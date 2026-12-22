@@ -19,6 +19,8 @@
 
 use std::fmt;
 
+use nrese_rdf::{DatatypeRef, NamedNodeRef};
+
 use crate::eval::Poller;
 
 pub const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
@@ -30,7 +32,7 @@ pub const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
 /// engine's dictionary; tests use a local one.
 pub trait Vocabulary {
     fn iri(&mut self, iri: &str) -> u64;
-    fn literal(&mut self, lexical: &str, datatype: &str) -> u64;
+    fn literal(&mut self, lexical: &str, datatype: DatatypeRef<'_>) -> u64;
     /// A language-tagged string (user rules may mention one).
     fn language_literal(&mut self, lexical: &str, language: &str) -> u64;
     /// The ids blank nodes take, `low..=high`, where they are one range: GraphDB's
@@ -671,7 +673,10 @@ fn term(
         let (lexical, datatype) = rest
             .split_once("\"^^")
             .ok_or_else(|| format!("expected \"…\"^^type: {text}"))?;
-        return Ok(Term::Const(vocabulary.literal(lexical, &expand(datatype)?)));
+        let iri = expand(datatype)?;
+        let datatype =
+            DatatypeRef::new(NamedNodeRef::new_unchecked(&iri)).map_err(|e| e.to_string())?;
+        return Ok(Term::Const(vocabulary.literal(lexical, datatype)));
     }
     Ok(Term::Const(vocabulary.iri(&expand(text)?)))
 }
@@ -705,6 +710,21 @@ mod tests {
         assert_eq!(error.position, Some(Position { line: 2, column: 4 }));
     }
 
+    /// Spec (RDF 1.2 Concepts §3.3): a literal has `rdf:langString` from its language tag
+    /// only, so a rule that names one without a tag names no literal: an error, not a
+    /// constant no statement holds.
+    #[test]
+    fn a_constant_of_a_language_datatype_is_refused() {
+        let rule = |datatype: &str| {
+            let text = format!("r: (?x rdf:value \"a\"^^{datatype}) -> (?x rdf:type rdf:List)\n");
+            parse_rules(&text, &mut LocalVocabulary::default())
+        };
+        assert!(rule("xsd:token").is_ok());
+        for datatype in ["rdf:langString", "rdf:dirLangString"] {
+            assert!(rule(datatype).is_err(), "{datatype}");
+        }
+    }
+
     #[test]
     fn parses_rules_with_guards_continuations_and_false_heads() {
         let mut vocabulary = LocalVocabulary::default();
@@ -726,7 +746,7 @@ mod tests {
         );
         assert_eq!(rules[0].variables(), 4);
         assert_eq!(rules[1].head, Head::Inconsistent);
-        let literal = vocabulary.literal("1", &format!("{XSD}nonNegativeInteger"));
+        let literal = vocabulary.literal("1", nrese_rdf::vocab::xsd::NON_NEGATIVE_INTEGER);
         assert_eq!(rules[2].body[0].0[2], Term::Const(literal));
     }
 

@@ -2576,7 +2576,9 @@ pub(super) fn decode_key(key: &[u8]) -> Term {
         TAG_TRIPLE => super::text_triple::decode(std::str::from_utf8(rest).unwrap_or_default()),
         _ => {
             let (datatype, lexical) = split_sep(rest);
-            Literal::new_typed_literal(lexical, NamedNode::new_unchecked(datatype)).into()
+            #[allow(clippy::disallowed_methods)] // a stored literal comes back as it was stored
+            let datatype = nrese_rdf::Datatype::stored(NamedNode::new_unchecked(datatype));
+            Literal::new_typed_literal(lexical, datatype).into()
         }
     }
 }
@@ -3488,6 +3490,7 @@ mod tests {
         let intern = |dictionary: &Dictionary, range: std::ops::Range<usize>| {
             for lexical in &lexicals[range] {
                 let datatype = NamedNodeRef::new_unchecked(nrese_vector::DATATYPE);
+                let datatype = nrese_rdf::DatatypeRef::new(datatype).unwrap();
                 dictionary.intern(LiteralRef::new_typed_literal(lexical, datatype).into());
             }
         };
@@ -3652,7 +3655,10 @@ mod tests {
                 Triple::new(
                     iri("s"),
                     iri("p"),
-                    Literal::new_typed_literal("x".repeat(65_536), long(1024)),
+                    Literal::new_typed_literal(
+                        "x".repeat(65_536),
+                        nrese_rdf::Datatype::new(long(1024)).unwrap(),
+                    ),
                 )
                 .into(),
             ),

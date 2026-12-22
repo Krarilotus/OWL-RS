@@ -207,16 +207,17 @@ impl Core {
                             .with_base_url(self.base.clone())
                             .expand(&active, property, &element, false)
                             .map(|items| items.into_vec());
+                        let emitted = expanded.and_then(|items| self.emit(&items));
                         // The element was read whole: a recovering parser skips it and
                         // goes on with the next.
-                        if expanded.is_ok() || self.recover {
+                        if emitted.is_ok() || self.recover {
                             self.state = State::Items {
                                 parser: parser.state(),
                                 active,
                                 property,
                             };
                         }
-                        self.emit(&expanded.map_err(processing)?);
+                        emitted.map_err(processing)?;
                     }
                 }
             }
@@ -290,8 +291,7 @@ impl Core {
                 .expand(&active, Some("@graph"), &element, false)
                 .map_err(processing)?
                 .into_vec();
-            self.emit(&items);
-            return Ok(());
+            return self.emit(&items).map_err(processing);
         }
         let document = SliceJsonParser::value_at(text, start)
             .with_max_depth(self.max_depth)
@@ -302,18 +302,26 @@ impl Core {
             .with_base_url(self.base.clone())
             .expand_document(&initial, &document)
             .map_err(processing)?;
-        self.emit(&items);
-        Ok(())
+        self.emit(&items).map_err(processing)
     }
 
-    fn emit(&mut self, items: &[Item]) {
+    /// The items' quads into the arena, or none of them and why they are refused.
+    fn emit(&mut self, items: &[Item]) -> Result<(), JsonLdError> {
         let mut emitter = Emitter {
             arena: &mut self.arena,
             names: &mut self.names,
             rdf_direction: self.processor.options.rdf_direction,
             unchecked: self.unchecked,
             scratch: String::new(),
+            refused: None,
         };
         emitter.document(items);
+        match emitter.refused {
+            None => Ok(()),
+            Some(refusal) => {
+                self.arena.clear();
+                Err(refusal)
+            }
+        }
     }
 }

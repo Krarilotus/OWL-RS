@@ -18,7 +18,7 @@
 use std::collections::HashMap;
 
 use nrese_rdf::vocab::xsd;
-use nrese_rdf::{BlankNode, GraphName, Literal, Term};
+use nrese_rdf::{BlankNode, DatatypeRef, GraphName, Literal, Term};
 use nrese_rdf_io::n3::{N3Parser, N3Quad, N3Term};
 
 use super::ir::{Atom, Guard, Head, ParseError, Rule, Term as IrTerm, Vocabulary};
@@ -350,7 +350,10 @@ fn literal(literal: &Literal, vocabulary: &mut impl Vocabulary) -> Result<u64, S
     }
     Ok(match literal.language() {
         Some(language) => vocabulary.language_literal(literal.value(), language),
-        None => vocabulary.literal(literal.value(), literal.datatype().as_str()),
+        None => {
+            let datatype = DatatypeRef::new(literal.datatype()).map_err(|e| e.to_string())?;
+            vocabulary.literal(literal.value(), datatype)
+        }
     })
 }
 

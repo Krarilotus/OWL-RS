@@ -3,10 +3,10 @@
 
 use std::io::BufRead;
 
-use nrese_rdf::vocab::{rdf, xsd};
+use nrese_rdf::vocab::xsd;
 use nrese_rdf::{
-    BaseDirection, BlankNode, Literal, MAX_TRIPLE_TERM_DEPTH, NamedNode, NamedOrBlankNode,
-    NamedOrBlankNodeRef, Term, TermRef, Triple, Variable,
+    BaseDirection, BlankNode, Datatype, Literal, MAX_TRIPLE_TERM_DEPTH, NamedNode,
+    NamedOrBlankNode, NamedOrBlankNodeRef, Term, TermRef, Triple, Variable,
 };
 
 use crate::error::{QueryResultsParseError, QueryResultsSyntaxError, TextPosition};
@@ -370,10 +370,8 @@ impl<'a> Cursor<'a> {
         }
         if rest.starts_with("^^<") {
             self.at += 2;
-            let datatype = self.iri()?;
-            if datatype == rdf::LANG_STRING || datatype == rdf::DIR_LANG_STRING {
-                return Err("a language-string datatype without a language tag".to_owned());
-            }
+            let datatype = Datatype::new(self.iri()?)
+                .map_err(|_| "a language-string datatype without a language tag")?;
             return Ok(Literal::new_typed_literal(value, datatype).into());
         }
         Ok(Literal::new_simple_literal(value).into())
@@ -478,7 +476,11 @@ mod tests {
             Literal::new_typed_literal("1.0E3", xsd::DOUBLE).into(),
             Literal::new_typed_literal("true", xsd::BOOLEAN).into(),
             Literal::new_typed_literal("01", xsd::BOOLEAN).into(),
-            Literal::new_typed_literal("x", NamedNode::new_unchecked("http://e/dt")).into(),
+            Literal::new_typed_literal(
+                "x",
+                nrese_rdf::Datatype::new(NamedNode::new_unchecked("http://e/dt")).unwrap(),
+            )
+            .into(),
             Triple::new(
                 BlankNode::new_unchecked("b"),
                 s.clone(),

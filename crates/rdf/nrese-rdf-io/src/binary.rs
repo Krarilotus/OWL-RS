@@ -29,8 +29,8 @@ use std::io::{self, Read};
 use std::sync::Arc;
 
 use nrese_rdf::{
-    BlankNode, GraphName, Literal, NamedNode, NamedOrBlankNode, Quad, QuadRef, Term, TermRef,
-    Triple,
+    BlankNode, Datatype, GraphName, Literal, NamedNode, NamedOrBlankNode, Quad, QuadRef, Term,
+    TermRef, Triple,
 };
 
 use crate::blank::BlankNodes;
@@ -352,7 +352,9 @@ impl<R: Read> BinaryParser<R> {
             DATATYPE_LITERAL_VALUE => {
                 let label = self.string()?;
                 let datatype = self.string()?;
-                Literal::new_typed_literal(label, self.iri(datatype)?).into()
+                let datatype = Datatype::new(self.iri(datatype)?)
+                    .map_err(|error| self.error(error.to_string()))?;
+                Literal::new_typed_literal(label, datatype).into()
             }
             TRIPLE_VALUE => {
                 self.within(above + 1)?;
@@ -622,10 +624,7 @@ mod tests {
             Quad::new(
                 ex("a"),
                 ex("q"),
-                Literal::new_typed_literal(
-                    "7",
-                    NamedNode::new_unchecked("http://www.w3.org/2001/XMLSchema#integer"),
-                ),
+                Literal::new_typed_literal("7", nrese_rdf::vocab::xsd::INTEGER),
                 GraphName::BlankNode(BlankNode::new_unchecked("g2")),
             ),
             Quad::new(

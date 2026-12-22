@@ -6,8 +6,10 @@
 //! written as it is met. What isn't well formed is skipped as the specification says:
 //! a subject, predicate, object or graph name that isn't an absolute IRI, a datatype that
 //! isn't one, a language tag that isn't BCP 47, and (no generalized RDF) a blank-node
-//! predicate. The terms go into an arena that is reused, so handing the quads out
-//! allocates nothing per term.
+//! predicate. A value typed `rdf:langString` or `rdf:dirLangString` is an error, not
+//! skipped: its datatype is an absolute IRI, but one a literal has from its language tag
+//! only (RDF 1.2 Concepts §3.3). The terms go into an arena that is reused, so handing the
+//! quads out allocates nothing per term.
 
 use std::fmt::Write;
 
@@ -15,14 +17,15 @@ use nrese_json::Value;
 use nrese_json::canonical::{shortest_digits, write_canonical};
 use nrese_rdf::vocab::{rdf, xsd};
 use nrese_rdf::{
-    BlankNodeRef, GraphNameRef, Iri, LiteralRef, NamedNodeRef, NamedOrBlankNodeRef, QuadRef,
-    TermRef,
+    BlankNodeRef, DatatypeRef, GraphNameRef, Iri, LiteralRef, NamedNodeRef, NamedOrBlankNodeRef,
+    QuadRef, TermRef,
 };
 
-use super::RdfDirection;
-use super::context::has_iri_form;
+use super::context::{error, has_iri_form};
 use super::items::{Item, ListObject, Node, ValueObject};
+use super::{JsonLdError, JsonLdErrorCode, RdfDirection};
 use crate::blank::BlankNodes;
+use crate::ntriples::read_datatype;
 
 const I18N: &str = "https://www.w3.org/ns/i18n#";
 const RDF_LANGUAGE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#language";
@@ -37,7 +40,7 @@ enum Tag {
     Simple,
     Language(Span),
     Datatype(Span),
-    Static(&'static str),
+    Static(DatatypeRef<'static>),
 }
 
 /// A term in the arena.
@@ -110,13 +113,10 @@ impl QuadArena {
                     Tag::Language(language) => {
                         LiteralRef::new_language_tagged_literal_unchecked(value, self.str(language))
                     }
-                    Tag::Datatype(datatype) => LiteralRef::new_typed_literal(
-                        value,
-                        NamedNodeRef::new_unchecked(self.str(datatype)),
-                    ),
-                    Tag::Static(datatype) => {
-                        LiteralRef::new_typed_literal(value, NamedNodeRef::new_unchecked(datatype))
+                    Tag::Datatype(datatype) => {
+                        LiteralRef::new_typed_literal(value, read_datatype(self.str(datatype)))
                     }
+                    Tag::Static(datatype) => LiteralRef::new_typed_literal(value, datatype),
                 })
             }
             other => self.node(other).into(),
@@ -197,6 +197,8 @@ pub(crate) struct Emitter<'a> {
     pub(crate) rdf_direction: Option<RdfDirection>,
     pub(crate) unchecked: bool,
     pub(crate) scratch: String,
+    /// The first value typed with a language datatype: the items are refused with it.
+    pub(crate) refused: Option<JsonLdError>,
 }
 
 impl Emitter<'_> {
@@ -337,36 +339,31 @@ impl Emitter<'_> {
             return None;
         }
         self.scratch.clear();
-        let mut default = xsd::STRING.as_str();
+        let mut default = xsd::STRING;
         if datatype == Some("@json") {
             write_canonical(&item.value, &mut self.scratch).ok()?;
-            default = rdf::JSON.as_str();
+            default = rdf::JSON;
         } else {
             match &item.value {
                 Value::Boolean(b) => {
                     self.scratch.push_str(if *b { "true" } else { "false" });
-                    default = xsd::BOOLEAN.as_str();
+                    default = xsd::BOOLEAN;
                 }
                 Value::Number(text) => {
                     let x: f64 = text.parse().ok()?;
                     if x.fract() != 0.0 || x.abs() >= 1e21 || datatype == Some(xsd::DOUBLE.as_str())
                     {
                         write_double(x, &mut self.scratch);
-                        default = xsd::DOUBLE.as_str();
+                        default = xsd::DOUBLE;
                     } else {
                         let _ = write!(self.scratch, "{:.0}", x);
                         if self.scratch == "-0" {
                             self.scratch.replace_range(.., "0");
                         }
-                        default = xsd::INTEGER.as_str();
+                        default = xsd::INTEGER;
                     }
                 }
-                Value::String(s) => {
-                    self.scratch.push_str(s);
-                    if item.language.is_some() {
-                        default = rdf::LANG_STRING.as_str();
-                    }
-                }
+                Value::String(s) => self.scratch.push_str(s),
                 _ => return None,
             }
         }
@@ -417,8 +414,16 @@ impl Emitter<'_> {
         }
         let tag = match datatype.filter(|d| *d != "@json") {
             Some(d) if d == xsd::STRING.as_str() => Tag::Simple,
-            Some(d) => Tag::Datatype(self.arena.push_str(d)),
-            None if default == xsd::STRING.as_str() => Tag::Simple,
+            Some(d) => {
+                if let Err(refusal) = DatatypeRef::new(NamedNodeRef::new_unchecked(d)) {
+                    self.refused.get_or_insert_with(|| {
+                        error(JsonLdErrorCode::InvalidTypedValue, refusal.to_string())
+                    });
+                    return None;
+                }
+                Tag::Datatype(self.arena.push_str(d))
+            }
+            None if default == xsd::STRING => Tag::Simple,
             None => Tag::Static(default),
         };
         Some(T::Literal(value, tag))

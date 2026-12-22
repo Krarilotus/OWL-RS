@@ -1040,10 +1040,7 @@ mod tests {
         );
         assert_eq!(
             term("\"1\"^^<http://www.w3.org/2001/XMLSchema#int>").unwrap(),
-            Term::from(Literal::new_typed_literal(
-                "1",
-                NamedNode::new("http://www.w3.org/2001/XMLSchema#int").unwrap()
-            ))
+            Term::from(Literal::new_typed_literal("1", nrese_rdf::vocab::xsd::INT))
         );
         assert_eq!(
             term("\"caf\\u00E9\"").unwrap(),

@@ -6,7 +6,7 @@ use nrese_xsd::{
     GMonthDay, GYear, GYearMonth, Integer, Time, YearMonthDuration,
 };
 
-use crate::term::{Literal, LiteralRef, NamedNodeRef};
+use crate::term::{DatatypeRef, Literal, LiteralRef};
 use crate::vocab::xsd;
 
 macro_rules! xsd_literal {
@@ -67,7 +67,7 @@ xsd_literal!(
 /// A literal that isn't a well-formed literal of the datatype.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("not a well-formed literal of {0}")]
-pub struct NotOfDatatype(pub NamedNodeRef<'static>);
+pub struct NotOfDatatype(pub DatatypeRef<'static>);
 
 #[cfg(test)]
 mod tests {

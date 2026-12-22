@@ -131,6 +131,13 @@ come with. What is in is on
   results readers (XML, TSV, JSON) read a triple term to the same 128 levels: a deeper
   binding returned by another server over `SERVICE` fails the call, and under `SERVICE SILENT`
   its bindings are dropped.
+- <a id="language-datatypes"></a>`"x"^^rdf:langString` is no literal: a literal has
+  `rdf:langString` only with a language tag, and `rdf:dirLangString` only with a tag and a base
+  direction. Every RDF format, every results format, and a constant in a query, an update or a
+  rule refuses one without, and `STRDT` gives no value for the two. A store written by an earlier
+  version can hold such a literal, since its RDF/XML, JSON-LD and Binary RDF readers and SPARQL
+  took one. It is answered as it was stored, but `DELETE DATA` can't name it: remove it with
+  `DELETE { ?s ?p ?o } WHERE { ?s ?p ?o FILTER(DATATYPE(?o) = rdf:langString && LANG(?o) = "") }`.
 - N3 has no form for a triple term, so the library's two N3 writers (`n3::N3Serializer`,
   and `RdfSerializer` for `RdfFormat::N3`) refuse a graph that holds one, and the error names
   the term. N-Triples, N-Quads, Turtle and TriG write and read triple terms.

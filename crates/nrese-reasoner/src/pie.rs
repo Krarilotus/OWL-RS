@@ -46,6 +46,8 @@
 
 use std::collections::HashMap;
 
+use nrese_rdf::{DatatypeRef, NamedNodeRef};
+
 use super::ir::{Atom, Guard, Head, ParseError, Rule, Term, Vocabulary};
 use super::n3::N3Program;
 use super::vocabulary::LocalVocabulary;
@@ -406,11 +408,13 @@ fn constant(
         Token::Literal {
             lexical, datatype, ..
         } => {
-            let datatype = datatype.as_deref().map_or_else(
+            let iri = datatype.as_deref().map_or_else(
                 || "http://www.w3.org/2001/XMLSchema#string".to_owned(),
                 |datatype| expand(datatype, prefixes),
             );
-            vocabulary.literal(lexical, &datatype)
+            let datatype =
+                DatatypeRef::new(NamedNodeRef::new_unchecked(&iri)).map_err(|e| e.to_string())?;
+            vocabulary.literal(lexical, datatype)
         }
     })
 }

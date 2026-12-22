@@ -1416,7 +1416,10 @@ fn a_checkpoint_orders_equal_long_texts() {
     let text = "abcdefgh".repeat(32 << 10);
     let objects = [
         Literal::new_simple_literal(&text),
-        Literal::new_typed_literal(&text, NamedNode::new_unchecked("http://example.com/type")),
+        Literal::new_typed_literal(
+            &text,
+            nrese_rdf::Datatype::new(NamedNode::new_unchecked("http://example.com/type")).unwrap(),
+        ),
     ];
     let engine = Engine::open(dir.path(), config()).unwrap();
     let mut tx = engine.transaction();

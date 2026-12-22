@@ -9,10 +9,10 @@
 use std::io::BufRead;
 use std::sync::Arc;
 
-use nrese_rdf::vocab::{rdf, xsd};
+use nrese_rdf::vocab::xsd;
 use nrese_rdf::{
-    BlankNode, Literal, MAX_TRIPLE_TERM_DEPTH, NamedNode, NamedOrBlankNode, NamedOrBlankNodeRef,
-    Term, TermRef, Triple, Variable,
+    BlankNode, Datatype, Literal, MAX_TRIPLE_TERM_DEPTH, NamedNode, NamedOrBlankNode,
+    NamedOrBlankNodeRef, Term, TermRef, Triple, Variable,
 };
 use quick_xml::NsReader;
 use quick_xml::events::{BytesStart, Event};
@@ -510,9 +510,8 @@ impl<R: BufRead> XmlSolutions<R> {
                     (None, _, Some(datatype)) => {
                         let datatype = NamedNode::new(datatype)
                             .map_err(|e| syntax(format!("an invalid datatype: {e}")))?;
-                        if datatype == rdf::LANG_STRING || datatype == rdf::DIR_LANG_STRING {
-                            return Err(syntax("a language-string datatype without xml:lang"));
-                        }
+                        let datatype = Datatype::new(datatype)
+                            .map_err(|_| syntax("a language-string datatype without xml:lang"))?;
                         Literal::new_typed_literal(value, datatype).into()
                     }
                     (None, _, None) => Literal::new_simple_literal(value).into(),

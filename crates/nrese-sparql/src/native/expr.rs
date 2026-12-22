@@ -12,7 +12,7 @@ use std::sync::{Mutex, OnceLock};
 use md5::{Digest, Md5};
 use nrese_rdf::Iri;
 use nrese_rdf::vocab::xsd;
-use nrese_rdf::{BlankNode, Literal, NamedNode, Term, Variable};
+use nrese_rdf::{BlankNode, Datatype, DatatypeRef, Literal, NamedNode, Term, Variable};
 use nrese_sparql_syntax::algebra::{Expression, Function};
 use regex::Regex;
 use sha1::Sha1;
@@ -744,6 +744,7 @@ impl Evaluator {
                 let Term::NamedNode(datatype) = arg(1)? else {
                     return None;
                 };
+                let datatype = Datatype::new(datatype).ok()?;
                 (value.language().is_none() && value.datatype() == xsd::STRING)
                     .then(|| Literal::new_typed_literal(value.value(), datatype).into())
             }
@@ -961,7 +962,7 @@ fn arithmetic(operator: Operator, (x, y): (Value, Value)) -> Option<Term> {
 /// canonical form.
 fn cast(name: &str, term: Term) -> Option<Term> {
     use nrese_xsd::{Boolean, Date, DateTime};
-    let typed = |value: String, datatype: nrese_rdf::NamedNodeRef<'_>| -> Option<Term> {
+    let typed = |value: String, datatype: DatatypeRef<'_>| -> Option<Term> {
         Some(Literal::new_typed_literal(value, datatype).into())
     };
     if name == xsd::STRING.as_str() {

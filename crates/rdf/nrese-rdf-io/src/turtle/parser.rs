@@ -24,8 +24,8 @@ use std::io::{self, Read};
 
 use nrese_rdf::vocab::{rdf, xsd};
 use nrese_rdf::{
-    BaseDirection, BlankNodeRef, GraphNameRef, Iri, LiteralRef, NamedNodeRef, NamedOrBlankNodeRef,
-    QuadRef, TermRef, TripleRef,
+    BaseDirection, BlankNodeRef, DatatypeRef, GraphNameRef, Iri, LiteralRef, NamedNodeRef,
+    NamedOrBlankNodeRef, QuadRef, TermRef, TripleRef,
 };
 
 use super::lexer::{
@@ -36,6 +36,7 @@ use crate::blank::BlankNodes;
 use crate::error::{
     MAX_STATEMENT_TEXT, RdfParseError, RdfSyntaxError, SkippedStatement, TextPosition,
 };
+use crate::ntriples::read_datatype;
 use crate::text::{NOT_IN_IRI, decode_iri, decode_string};
 
 mod n3;
@@ -296,7 +297,7 @@ enum Lit {
     Language(Span),
     DirectionalLanguage(Span, BaseDirection),
     Typed(Span),
-    TypedStatic(NamedNodeRef<'static>),
+    TypedStatic(DatatypeRef<'static>),
 }
 
 #[derive(Clone, Copy)]
@@ -818,11 +819,10 @@ impl<'a, R: Read> TurtleParser<'a, R> {
                         )
                         .into()
                     }
-                    Lit::Typed(datatype) => LiteralRef::new_typed_literal(
-                        text(value),
-                        NamedNodeRef::new_unchecked(text(datatype)),
-                    )
-                    .into(),
+                    Lit::Typed(datatype) => {
+                        LiteralRef::new_typed_literal(text(value), read_datatype(text(datatype)))
+                            .into()
+                    }
                     Lit::TypedStatic(datatype) => {
                         LiteralRef::new_typed_literal(text(value), datatype).into()
                     }
@@ -1730,7 +1730,7 @@ impl<'a, R: Read> TurtleParser<'a, R> {
                     let datatype = self.take()?;
                     let span = self.iri(&datatype)?;
                     let iri = &self.arena[span.start as usize..span.end as usize];
-                    if crate::ntriples::is_language_string(iri) {
+                    if DatatypeRef::new(NamedNodeRef::new_unchecked(iri)).is_err() {
                         return Err(self.error(
                             datatype.start,
                             "a language-string datatype without a language tag",

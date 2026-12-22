@@ -135,7 +135,8 @@ impl Make for Table {
     }
 
     fn literal(&mut self, lexical: &str, datatype: &str) -> Term {
-        self.id(Literal::new_typed_literal(lexical, NamedNode::new_unchecked(datatype)).into())
+        let datatype = nrese_rdf::Datatype::new(NamedNode::new_unchecked(datatype)).unwrap();
+        self.id(Literal::new_typed_literal(lexical, datatype).into())
     }
 }
 

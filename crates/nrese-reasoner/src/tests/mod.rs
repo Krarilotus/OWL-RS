@@ -68,7 +68,6 @@ fn a_named_only_key_over_representatives_answers_as_over_the_classes() {
         let lists = ListVocabulary::new(&mut vocabulary).named_keys(Some(blank_nodes));
         let schema = Schema::owl(&mut vocabulary);
         let (rdf, owl) = (super::ir::RDF, super::ir::OWL);
-        let integer = format!("{}integer", super::ir::XSD);
         let mut iri = |name: String| vocabulary.iri(&name);
         let [ty, same_as, has_key, first, rest, nil, class] = [
             format!("{rdf}type"),
@@ -108,7 +107,7 @@ fn a_named_only_key_over_representatives_answers_as_over_the_classes() {
         }
         let cells: Vec<u64> = (0..width).map(|k| iri(format!("{EX}l{k}"))).collect();
         let literals: Vec<u64> = (0..2)
-            .map(|v| vocabulary.literal(&v.to_string(), &integer))
+            .map(|v| vocabulary.literal(&v.to_string(), nrese_rdf::vocab::xsd::INTEGER))
             .collect();
         input.push([class, has_key, cells[0]]);
         for (k, &(property, _)) in properties.iter().enumerate() {

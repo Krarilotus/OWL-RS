@@ -28,8 +28,8 @@ use std::sync::Arc;
 
 use nrese_rdf::vocab::rdf;
 use nrese_rdf::{
-    BaseDirection, BlankNode, GraphName, Iri, Literal, NamedNode, NamedOrBlankNode, Quad, Term,
-    Triple,
+    BaseDirection, BlankNode, Datatype, GraphName, Iri, Literal, NamedNode, NamedOrBlankNode, Quad,
+    Term, Triple,
 };
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
@@ -70,7 +70,7 @@ enum Frame {
         reified: Option<NamedNode>,
         /// `rdf:annotation` or `rdf:annotationNodeID`: the statement's reifier.
         annotation: Option<NamedOrBlankNode>,
-        datatype: Option<NamedNode>,
+        datatype: Option<Datatype>,
         /// The object its attributes give (`rdf:resource`, `rdf:nodeID`, or a blank node
         /// carrying property attributes); then the element must be empty.
         object: Option<NamedOrBlankNode>,
@@ -1206,7 +1206,11 @@ impl<R: BufRead> RdfXmlParser<R> {
                 Some("parseType") => parse_type = Some(attribute.value.clone()),
                 Some("resource") => resource = Some(self.resolve(&attribute.value)?),
                 Some("nodeID") => node_id = Some(self.labelled(&attribute.value)?),
-                Some("datatype") => datatype = Some(self.resolve(&attribute.value)?),
+                Some("datatype") => {
+                    let iri = self.resolve(&attribute.value)?;
+                    datatype =
+                        Some(Datatype::new(iri).map_err(|error| self.error(error.to_string()))?);
+                }
                 Some("type") => properties.push((
                     rdf::TYPE.into_owned(),
                     Term::from(self.resolve(&attribute.value)?),

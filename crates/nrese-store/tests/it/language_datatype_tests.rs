@@ -27,7 +27,7 @@ fn iri(text: &str) -> NamedNode {
 }
 
 fn typed(datatype: &str) -> Term {
-    Literal::new_typed_literal("7", iri(datatype)).into()
+    Literal::new_typed_literal("7", nrese_rdf::Datatype::new(iri(datatype)).unwrap()).into()
 }
 
 /// `document` with every `from` replaced by `to`, at least one, the lengths equal.

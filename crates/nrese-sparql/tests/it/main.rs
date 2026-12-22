@@ -35,6 +35,7 @@ mod result_cache_tests;
 mod set_join_key_explain_tests;
 mod set_join_key_tests;
 mod set_join_key_witness_tests;
+mod stored_language_datatype_tests;
 mod support;
 mod text_search_scope_tests;
 mod text_search_tests;

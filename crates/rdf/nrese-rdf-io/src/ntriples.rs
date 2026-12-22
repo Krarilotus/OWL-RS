@@ -11,8 +11,8 @@ use std::ops::Range;
 
 use memchr::{memchr, memchr2};
 use nrese_rdf::{
-    BaseDirection, BlankNode, BlankNodeRef, GraphNameRef, Iri, LiteralRef, NamedNode, NamedNodeRef,
-    NamedOrBlankNode, NamedOrBlankNodeRef, QuadRef, Term, TermRef, Triple, TripleRef,
+    BaseDirection, BlankNode, BlankNodeRef, DatatypeRef, GraphNameRef, Iri, LiteralRef, NamedNode,
+    NamedNodeRef, NamedOrBlankNode, NamedOrBlankNodeRef, QuadRef, Term, TermRef, Triple, TripleRef,
 };
 
 use crate::blank::BlankNodes;
@@ -247,11 +247,9 @@ impl LineParser {
                     )
                     .into()
                 }
-                LiteralKind::Typed(datatype) => LiteralRef::new_typed_literal(
-                    text(value),
-                    NamedNodeRef::new_unchecked(text(datatype)),
-                )
-                .into(),
+                LiteralKind::Typed(datatype) => {
+                    LiteralRef::new_typed_literal(text(value), read_datatype(text(datatype))).into()
+                }
             },
             Object::Triple => unreachable!("triple terms are owned"),
         }
@@ -334,7 +332,8 @@ impl LineParser {
                         }
                         let start = *i;
                         let datatype = self.iri(line, i, DATATYPE)?;
-                        if is_language_string(self.text(line, &datatype)) {
+                        let iri = NamedNodeRef::new_unchecked(self.text(line, &datatype));
+                        if DatatypeRef::new(iri).is_err() {
                             return Err((
                                 start..*i,
                                 "a language-string datatype without a language tag",
@@ -630,10 +629,10 @@ fn lang_dir(bytes: &[u8], at: usize) -> Result<LangDir, Failure> {
     })
 }
 
-/// `rdf:langString` or `rdf:dirLangString`: a literal gets them from a language tag only.
-pub(crate) fn is_language_string(datatype: &str) -> bool {
-    datatype == nrese_rdf::vocab::rdf::LANG_STRING.as_str()
-        || datatype == nrese_rdf::vocab::rdf::DIR_LANG_STRING.as_str()
+/// The datatype of a literal already read, by its text in the reader's buffer: the reader
+/// refused a language datatype where it read it, with its place in the document.
+pub(crate) fn read_datatype(iri: &str) -> DatatypeRef<'_> {
+    DatatypeRef::new(NamedNodeRef::new_unchecked(iri)).expect("refused where it was read")
 }
 
 fn skip_space(bytes: &[u8], mut i: usize) -> usize {
@@ -884,7 +883,7 @@ mod tests {
             ),
             (
                 "\"1\"^^<http://www.w3.org/2001/XMLSchema#int>",
-                Literal::new_typed_literal("1", iri("http://www.w3.org/2001/XMLSchema#int")).into(),
+                Literal::new_typed_literal("1", nrese_rdf::vocab::xsd::INT).into(),
             ),
             ("<<( <http://e/s> <http://e/p> \"o\" )>>", triple.into()),
             (" <http://e/a>\t", iri("http://e/a").into()),
@@ -920,8 +919,11 @@ mod tests {
         let objects: Vec<nrese_rdf::Term> = vec![
             Literal::new_simple_literal(text.clone()).into(),
             Literal::new_language_tagged_literal_unchecked(text.clone(), "en-gb").into(),
-            Literal::new_typed_literal(text.clone(), NamedNode::new_unchecked("http://e/dt"))
-                .into(),
+            Literal::new_typed_literal(
+                text.clone(),
+                nrese_rdf::Datatype::new(NamedNode::new_unchecked("http://e/dt")).unwrap(),
+            )
+            .into(),
             BlankNode::new_unchecked("b1").into(),
             s.clone().into(),
             Literal::new_directional_language_tagged_literal_unchecked(

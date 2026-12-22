@@ -3,6 +3,8 @@
 
 use std::collections::HashMap;
 
+use nrese_rdf::DatatypeRef;
+
 use super::ir::Vocabulary;
 
 /// Interns terms into dense ids, keyed by their N-Triples form.
@@ -39,8 +41,8 @@ impl Vocabulary for LocalVocabulary {
         self.term(&format!("<{iri}>"))
     }
 
-    fn literal(&mut self, lexical: &str, datatype: &str) -> u64 {
-        self.term(&format!("\"{lexical}\"^^<{datatype}>"))
+    fn literal(&mut self, lexical: &str, datatype: DatatypeRef<'_>) -> u64 {
+        self.term(&format!("\"{lexical}\"^^{datatype}"))
     }
 
     fn language_literal(&mut self, lexical: &str, language: &str) -> u64 {

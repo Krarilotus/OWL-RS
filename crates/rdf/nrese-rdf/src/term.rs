@@ -9,7 +9,7 @@ use crate::iri::{Iri, IriParseError};
 use crate::triple::Triple;
 use crate::vocab::{rdf, xsd};
 
-/// Why a text isn't a blank node identifier or a language tag.
+/// Why a text isn't a blank node identifier, a language tag or a datatype.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("invalid {what} {text:?}")]
 pub struct TermParseError {
@@ -262,6 +262,122 @@ impl From<BlankNodeRef<'_>> for BlankNode {
 }
 
 // ---------------------------------------------------------------------------------------
+// Datatypes
+
+/// The datatype of a literal without a language tag: any IRI but `rdf:langString` and
+/// `rdf:dirLangString`, which a literal has if and only if it has a tag (RDF 1.2 Concepts
+/// §3.3). A typed literal is made of one, so none is made of those two.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+pub struct Datatype {
+    iri: NamedNode,
+}
+
+/// A borrowed [`Datatype`]. It reads as its IRI; the constants of [`crate::vocab`] that name
+/// datatypes are of this type.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+pub struct DatatypeRef<'a> {
+    iri: NamedNodeRef<'a>,
+}
+
+impl Datatype {
+    /// `iri` unless it is a datatype literals have from their language tag.
+    pub fn new(iri: NamedNode) -> Result<Self, TermParseError> {
+        DatatypeRef::new(iri.as_ref())?;
+        Ok(Self { iri })
+    }
+
+    /// Unchecked, for a literal a store already holds: earlier versions stored
+    /// `"x"^^rdf:langString`, and it reads back as it was stored. Its callers are listed by
+    /// `clippy.toml`'s `disallowed-methods`; whatever comes in anew goes through
+    /// [`Self::new`].
+    pub fn stored(iri: NamedNode) -> Self {
+        Self { iri }
+    }
+}
+
+impl<'a> DatatypeRef<'a> {
+    /// `iri` unless it is a datatype literals have from their language tag.
+    pub fn new(iri: NamedNodeRef<'a>) -> Result<Self, TermParseError> {
+        if iri == rdf::LANG_STRING || iri == rdf::DIR_LANG_STRING {
+            return Err(TermParseError {
+                what: "datatype of a literal without a language tag",
+                text: iri.as_str().to_owned(),
+            });
+        }
+        Ok(Self { iri })
+    }
+
+    /// [`Datatype::stored`], borrowed.
+    pub const fn stored(iri: NamedNodeRef<'a>) -> Self {
+        Self { iri }
+    }
+
+    /// Its IRI's text.
+    pub const fn as_str(self) -> &'a str {
+        self.iri.as_str()
+    }
+
+    /// A constant of [`crate::vocab`], which names no language datatype as one of these.
+    pub(crate) const fn constant(iri: &'a str) -> Self {
+        Self {
+            iri: NamedNodeRef::new_unchecked(iri),
+        }
+    }
+}
+
+impl<'a> std::ops::Deref for DatatypeRef<'a> {
+    type Target = NamedNodeRef<'a>;
+
+    fn deref(&self) -> &NamedNodeRef<'a> {
+        &self.iri
+    }
+}
+
+impl fmt::Display for DatatypeRef<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.iri.fmt(f)
+    }
+}
+
+impl From<DatatypeRef<'_>> for Datatype {
+    fn from(datatype: DatatypeRef<'_>) -> Self {
+        Self {
+            iri: datatype.iri.into_owned(),
+        }
+    }
+}
+
+impl<'a> From<DatatypeRef<'a>> for NamedNodeRef<'a> {
+    fn from(datatype: DatatypeRef<'a>) -> Self {
+        datatype.iri
+    }
+}
+
+impl From<DatatypeRef<'_>> for NamedNode {
+    fn from(datatype: DatatypeRef<'_>) -> Self {
+        datatype.iri.into_owned()
+    }
+}
+
+impl PartialEq<DatatypeRef<'_>> for NamedNodeRef<'_> {
+    fn eq(&self, other: &DatatypeRef<'_>) -> bool {
+        *self == other.iri
+    }
+}
+
+impl PartialEq<NamedNodeRef<'_>> for DatatypeRef<'_> {
+    fn eq(&self, other: &NamedNodeRef<'_>) -> bool {
+        self.iri == *other
+    }
+}
+
+impl PartialEq<DatatypeRef<'_>> for NamedNode {
+    fn eq(&self, other: &DatatypeRef<'_>) -> bool {
+        *self == other.iri
+    }
+}
+
+// ---------------------------------------------------------------------------------------
 // Literals
 
 /// A literal (RDF 1.2 Concepts §3.3): a lexical form with a language tag (and possibly a
@@ -344,8 +460,8 @@ impl Literal {
     }
 
     /// A literal of `datatype`; of `xsd:string`, a simple literal.
-    pub fn new_typed_literal(value: impl Into<String>, datatype: impl Into<NamedNode>) -> Self {
-        let datatype = datatype.into();
+    pub fn new_typed_literal(value: impl Into<String>, datatype: impl Into<Datatype>) -> Self {
+        let datatype = datatype.into().iri;
         Self {
             value: value.into(),
             kind: if datatype == xsd::STRING {
@@ -401,6 +517,15 @@ impl Literal {
         Self {
             value: value.into(),
             kind: Kind::DirectionalLanguage(language.into(), direction),
+        }
+    }
+
+    /// A literal of this one's datatype, or language tag and base direction, with another
+    /// lexical form.
+    pub fn with_value(&self, value: impl Into<String>) -> Self {
+        Self {
+            value: value.into(),
+            kind: self.kind.clone(),
         }
     }
 
@@ -488,8 +613,8 @@ impl<'a> LiteralRef<'a> {
         }
     }
 
-    pub fn new_typed_literal(value: &'a str, datatype: impl Into<NamedNodeRef<'a>>) -> Self {
-        let datatype = datatype.into();
+    pub fn new_typed_literal(value: &'a str, datatype: impl Into<DatatypeRef<'a>>) -> Self {
+        let datatype = datatype.into().iri;
         Self {
             value,
             kind: if datatype == xsd::STRING {
@@ -538,7 +663,7 @@ impl<'a> LiteralRef<'a> {
 
     pub fn datatype(self) -> NamedNodeRef<'a> {
         match self.kind {
-            KindRef::Simple => xsd::STRING,
+            KindRef::Simple => xsd::STRING.into(),
             KindRef::Language(_) => rdf::LANG_STRING,
             KindRef::DirectionalLanguage(..) => rdf::DIR_LANG_STRING,
             KindRef::Typed(datatype) => datatype,
@@ -1410,6 +1535,41 @@ mod tests {
         assert_eq!(tagged.datatype(), rdf::LANG_STRING);
     }
 
+    /// Spec (RDF 1.2 Concepts §3.3): a literal has one of the two language datatypes if and
+    /// only if it has a language tag, so neither is a datatype to type a literal with; any
+    /// other IRI is, one that differs in letter case too.
+    #[test]
+    fn a_language_datatype_types_no_literal() {
+        for iri in [rdf::LANG_STRING, rdf::DIR_LANG_STRING] {
+            assert!(DatatypeRef::new(iri).is_err(), "{iri}");
+            assert!(Datatype::new(iri.into_owned()).is_err(), "{iri}");
+        }
+        let other = NamedNode::new_unchecked(format!("{}langstring", rdf::NAMESPACE));
+        let literal = Literal::new_typed_literal("a", Datatype::new(other.clone()).unwrap());
+        assert_eq!(literal.datatype(), other.as_ref());
+    }
+
+    /// Spec ([`Literal::with_value`]): only the lexical form changes, for every kind of
+    /// literal.
+    #[test]
+    fn another_value_keeps_the_datatype_and_the_tag() {
+        let tagged = |value| Literal::new_language_tagged_literal(value, "en").unwrap();
+        let directed = |value| {
+            Literal::new_directional_language_tagged_literal(value, "ar", BaseDirection::Rtl)
+                .unwrap()
+        };
+        let typed = |value| Literal::new_typed_literal(value, xsd::INTEGER);
+        let simple = |value| Literal::new_simple_literal(value);
+        for (from, to) in [
+            (tagged("1"), tagged("2")),
+            (directed("1"), directed("2")),
+            (typed("1"), typed("2")),
+            (simple("1"), simple("2")),
+        ] {
+            assert_eq!(from.with_value("2"), to);
+        }
+    }
+
     #[test]
     fn identifiers_and_tags_are_checked() {
         assert!(BlankNode::new("a1").is_ok());
@@ -1446,7 +1606,7 @@ mod tests {
         let node = || NamedNode::new(iri).unwrap();
         let tagged = Term::from(Literal::new_language_tagged_literal("hello", "en").unwrap());
         assert!(tagged.heap_bytes() >= "hello".len() + "en".len());
-        let typed = Literal::new_typed_literal("1", node());
+        let typed = Literal::new_typed_literal("1", Datatype::new(node()).unwrap());
         assert!(typed.heap_bytes() >= "1".len() + iri.len());
         let triple = Term::Triple(Box::new(Triple::new(node(), node(), tagged.clone())));
         let parts = std::mem::size_of::<Triple>() + 2 * iri.len() + tagged.heap_bytes();

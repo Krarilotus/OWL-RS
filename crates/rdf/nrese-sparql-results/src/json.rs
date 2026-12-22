@@ -12,10 +12,10 @@ use std::io::Read;
 use std::sync::Arc;
 
 use nrese_json::{JsonEvent, ReaderJsonParser, SliceJsonParser, escape};
-use nrese_rdf::vocab::{rdf, xsd};
+use nrese_rdf::vocab::xsd;
 use nrese_rdf::{
-    BlankNode, Literal, MAX_TRIPLE_TERM_DEPTH, NamedNode, NamedOrBlankNode, NamedOrBlankNodeRef,
-    Term, TermRef, Triple, Variable,
+    BlankNode, Datatype, Literal, MAX_TRIPLE_TERM_DEPTH, NamedNode, NamedOrBlankNode,
+    NamedOrBlankNodeRef, Term, TermRef, Triple, Variable,
 };
 
 use crate::error::{QueryResultsParseError, QueryResultsSyntaxError};
@@ -525,9 +525,8 @@ fn read_term(events: &mut impl Events, depth: usize) -> Result<Term, QueryResult
                 (None, Some(datatype), _) => {
                     let datatype = NamedNode::new(datatype)
                         .map_err(|e| syntax(format!("an invalid datatype: {e}")))?;
-                    if datatype == rdf::LANG_STRING || datatype == rdf::DIR_LANG_STRING {
-                        return Err(syntax("a language-string datatype without 'xml:lang'"));
-                    }
+                    let datatype = Datatype::new(datatype)
+                        .map_err(|_| syntax("a language-string datatype without 'xml:lang'"))?;
                     Ok(Literal::new_typed_literal(value, datatype).into())
                 }
                 (None, None, _) => Ok(Literal::new_simple_literal(value).into()),

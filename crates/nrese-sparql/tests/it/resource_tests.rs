@@ -68,13 +68,12 @@ fn rows_without_columns_never_release_another_holders_charge() {
         tx.insert(quad.as_ref());
     }
     // k statements with the object k, for k = 1..=200.
-    let integer = node("http://www.w3.org/2001/XMLSchema#integer");
     for k in 1..=counts {
         for j in 0..k {
             let quad = Quad::new(
                 node(&format!("urn:t{k}-{j}")),
                 node("urn:q"),
-                Literal::new_typed_literal(k.to_string(), integer.clone()),
+                Literal::new_typed_literal(k.to_string(), nrese_rdf::vocab::xsd::INTEGER),
                 GraphName::DefaultGraph,
             );
             tx.insert(quad.as_ref());
