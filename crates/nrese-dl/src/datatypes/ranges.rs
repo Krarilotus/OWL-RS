@@ -207,15 +207,18 @@ impl Ranges {
         matches!(self.get(id), DataRange::Literal)
     }
 
-    /// Whether `id` is every value: `rdfs:Literal`, or a datatype defined as it.
+    /// Whether `id` is every value: `rdfs:Literal`, a union with one, or a datatype defined as one.
     pub fn is_every_value(&self, id: RangeId) -> bool {
-        let definition = |&r: &RangeId| match self.get(r) {
-            DataRange::Datatype(t) => self.definitions.get(t).copied(),
-            _ => None,
-        };
-        // More steps than definitions: a cycle.
-        let steps = std::iter::successors(Some(id), definition).take(self.definitions.len() + 1);
-        steps.last().is_some_and(|r| self.is_literal(r))
+        let (mut todo, mut seen) = (vec![id], std::collections::HashSet::new());
+        while let Some(id) = todo.pop() {
+            match self.get(id) {
+                DataRange::Literal => return true,
+                DataRange::Or(any) if seen.insert(id) => todo.extend(any),
+                DataRange::Datatype(t) if seen.insert(id) => todo.extend(self.definitions.get(t)),
+                _ => {}
+            }
+        }
+        false
     }
 
     /// Whether `id` is an undefined datatype that has a value under every reading.
