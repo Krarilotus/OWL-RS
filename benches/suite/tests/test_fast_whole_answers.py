@@ -1,6 +1,6 @@
 """What a case can check beyond a query's row count: a replayed log's answers in one digest
-(`log.answers`), and a query's whole answer (`answers.NAME`), benches/cases/README.md "Paths"; and
-the recall of a vector case, read from the same written answers.
+(`log.answers`), a query's whole answer (`answers.NAME`), and its rows in any order (`bag.NAME`),
+benches/cases/README.md "Paths"; and the recall of a vector case, read from the same written answers.
 
     python -m unittest discover benches/suite/tests
 """
@@ -139,6 +139,48 @@ class WholeAnswer(unittest.TestCase):
         for folder, name in checked:
             text = (ROOT / "benches/fast/queries" / folder / f"{name}.rq").read_text(encoding="utf-8")
             self.assertRegex(text, r"\bORDER BY\b", f"{folder}/{name}")
+
+
+class RowsInAnyOrder(unittest.TestCase):
+    """Spec: `bag.NAME` is the query's whole answer whatever the order of its rows: what a query
+    without ORDER BY leaves open is never wrong, and any other difference is."""
+
+    ANSWER = "?s\t?n\n<a>\t1\n<b>\t2\n<b>\t2\n"
+    QUERIES = [{"name": "pairs@one", "rows": 3, "p50_ms": 1.0, "samples_ms": [1.0]}]
+    CASE = {**CASE, "queries": "q-star",
+            "check": {"bag.pairs@one": digest("?s\t?n\n" + "".join(sorted(ANSWER.splitlines(True)[1:])))}}
+
+    def status(self, text: str | None, stale: str | None = None) -> str:
+        return measured(self.CASE, self.QUERIES, files={"pairs@one": text} if text else {},
+                        stale={"pairs@one": stale} if stale else {})[0]["status"]
+
+    def test_only_the_order_of_the_rows_is_free(self):
+        self.assertEqual(self.status(self.ANSWER), "ok")
+        self.assertEqual(self.status("?s\t?n\n<b>\t2\n<a>\t1\n<b>\t2\n"), "ok")
+        for what, text in (("a value", "?s\t?n\n<a>\t1\n<b>\t2\n<b>\t3\n"), ("how often", "?s\t?n\n<a>\t1\n<a>\t1\n<b>\t2\n"),
+                           ("a row", "?s\t?n\n<a>\t1\n<b>\t2\n"), ("the variables", self.ANSWER.replace("?n", "?m")),
+                           ("which row is the header", "<a>\t1\n?s\t?n\n<b>\t2\n<b>\t2\n")):
+            with self.subTest(what):
+                self.assertEqual(self.status(text), "wrong")
+
+    def test_an_answer_an_earlier_run_left_is_not_this_run_s(self):
+        self.assertEqual(self.status(None, stale=self.ANSWER), "wrong")
+
+    def test_a_query_refused_at_its_memory_limit_is_no_wrong_answer(self):
+        record = measured(self.CASE, [{"name": "pairs@one", "error": REFUSAL}])[0]
+        self.assertEqual((record["status"], [c["ok"] for c in record["checks"]]), ("query-memory-limit", [None]))
+
+
+class SeriesAfterCommits(unittest.TestCase):
+    """Spec: a case that measures its queries again after commits (`--then-commits`) plans a series for
+    every query in every state, as the perf lab names them: one that goes missing is missed."""
+
+    def test_every_query_has_a_series_in_every_state(self):
+        case = {**CASE, "queries": "q-star", "args": ["--then-commits", "/src/a/one.ru", "--runs", "3",
+                                                      "--then-commits", "/src/a/edited.ru"]}
+        self.assertEqual(fast.case_manifest([case])["series"]["whole"],
+                         ["star-city", "star-count", "star-city@one", "star-count@one",
+                          "star-city@edited", "star-count@edited"])
 
 
 class VectorRecall(unittest.TestCase):

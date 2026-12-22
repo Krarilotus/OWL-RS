@@ -2060,6 +2060,86 @@ mod results_tests {
         assert_eq!(failed, None, "no answer, no file");
         assert_eq!(answered.as_deref(), Some("?n\n7\n"));
     }
+
+    /// `--then-commits` over 100 loaded statements, a file per `(name, updates)`: how the run
+    /// ended, the queries reported and the states.
+    fn after_commits(
+        test: &str,
+        files: &[(&str, &str)],
+    ) -> (
+        Result<(), String>,
+        Vec<serde_json::Value>,
+        serde_json::Value,
+    ) {
+        let dir = std::env::temp_dir().join(format!("nrese-{test}-{}", std::process::id()));
+        let path = |name: &str| dir.join(name).display().to_string();
+        std::fs::create_dir_all(dir.join("queries")).expect("a directory");
+        std::fs::write(dir.join("queries/q.rq"), "SELECT ?s { ?s <e:p> ?o }").expect("written");
+        let loaded: String = (0..100)
+            .map(|i| format!("<e:s{i}> <e:p> <e:o> .\n"))
+            .collect();
+        std::fs::write(dir.join("data.nt"), loaded).expect("written");
+        let mut raw = vec!["--load".to_owned(), path("data.nt")];
+        raw.extend(["--queries".to_owned(), path("queries")]);
+        for (name, updates) in files {
+            let file = format!("{name}.ru");
+            std::fs::write(dir.join(&file), updates).expect("written");
+            raw.extend(["--then-commits".to_owned(), path(&file)]);
+        }
+        let mut report = Report::default();
+        let ended =
+            parse_args(raw).and_then(|args| run(&args, &mut report).map_err(|e| e.to_string()));
+        std::fs::remove_dir_all(&dir).expect("removed");
+        let json = |text: &str| serde_json::from_str(text).expect("JSON");
+        let states = report.sections.iter().find(|(name, _)| *name == "states");
+        (
+            ended,
+            report.queries.iter().map(|q| json(q)).collect(),
+            states.map_or(serde_json::Value::Null, |(_, text)| json(text)),
+        )
+    }
+
+    /// Spec: each file's updates are commits of their own after the load, and the query set
+    /// answers from the store as they left it. A state tells how many runs its index has and how
+    /// many statements its commits removed, so a merge that folded them into the load shows.
+    #[test]
+    fn the_queries_are_measured_again_after_each_file_of_commits() {
+        let insert = |i: usize| format!("INSERT DATA {{ <e:n{i}> <e:p> <e:o> }}\n");
+        let one = insert(0);
+        let edit = insert(1) + "DELETE DATA { <e:s0> <e:p> <e:o> }\n";
+        // As many statements as a merge with the loaded ones takes.
+        let many: String = (2..42)
+            .map(|i| format!("<e:n{i}> <e:p> <e:o> . "))
+            .collect();
+        let many = format!("INSERT DATA {{ {many} }}\n");
+        let files = [("one", &*one), ("edit", &*edit), ("many", &*many)];
+        let (ended, queries, states) = after_commits("states", &files);
+        assert_eq!(ended, Ok(()));
+        let rows: Vec<_> = queries.iter().map(|q| (&q["name"], &q["rows"])).collect();
+        let expected = [("q", 100), ("q@one", 101), ("q@edit", 101), ("q@many", 141)];
+        assert_eq!(rows.len(), expected.len());
+        for ((name, rows), (wanted, count)) in rows.into_iter().zip(expected) {
+            assert_eq!((name, rows), (&wanted.into(), &count.into()));
+        }
+        for (state, runs, removed) in [
+            ("loaded", 1, 0),
+            ("one", 2, 0),
+            ("edit", 2, 1),
+            ("many", 1, 0),
+        ] {
+            let state = (state, &states[state]["runs"], &states[state]["removed"]);
+            assert_eq!(state, (state.0, &runs.into(), &removed.into()));
+        }
+    }
+
+    /// Spec: a state is what its commits made it, so a refused one ends the run.
+    #[test]
+    fn a_refused_commit_measures_no_state() {
+        let (ended, queries, _) = after_commits("refused", &[("wrong", "INSERT nothing\n")]);
+        assert!(ended.is_err());
+        let names: Vec<_> = queries.iter().map(|q| &q["name"]).collect();
+        assert_eq!(names, ["q"], "the loaded store's alone");
+    }
 }
 
 /// The timeout of every timed run, by one thread for the whole process (benches/PROTOCOL.md §5;
