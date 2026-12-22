@@ -9,9 +9,9 @@ const SAME_AS: &str = "http://www.w3.org/2002/07/owl#sameAs";
 const OBJECTS: [&str; 5] = ["\"a\"", "\"a\"@en", "\"a\"@de", "1", "\"1\"^^xsd:decimal"];
 /// A check that fails once for each value of ex:p2 at its subjects: drawn into every third
 /// case's shapes, so the batch compares focus-node failures that edits bring and take away.
-const FAILING: &str = "ex:F sh:targetSubjectsOf ex:p2 ; sh:sparql ex:Fail .
-    ex:Fail sh:select '''SELECT $this ?failure WHERE {
-        $this <http://example.com/p2> ?v BIND(true AS ?failure) }''' .";
+/// One statement per line, as a shrink cuts the shapes.
+const FAILING: &str = "\nex:F sh:targetSubjectsOf ex:p2 ; sh:sparql ex:Fail .
+ex:Fail sh:select '''SELECT $this ?failure WHERE { $this <http://example.com/p2> ?v BIND(true AS ?failure) }''' .\n";
 const TEMPLATES: [&str; 2] = [
     "SELECT $this ?value WHERE { $this <http://example.com/p0> ?value FILTER(isLiteral(?value)) }",
     "SELECT $this ?value ('unexpected'@en AS ?message) WHERE { $this <http://example.com/p1> ?value }",
