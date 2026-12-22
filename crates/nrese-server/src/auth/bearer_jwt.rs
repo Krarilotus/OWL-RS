@@ -9,8 +9,6 @@ use crate::auth::{AccessGrant, Authenticated, Identity, extract_bearer_token};
 use crate::error::ApiError;
 
 /// Defaults for `auth.bearer_jwt.*`, shared with `config::settings`.
-pub const DEFAULT_READ_ROLE: &str = "nrese.read";
-pub const DEFAULT_ADMIN_ROLE: &str = "nrese.admin";
 pub const DEFAULT_LEEWAY_SECONDS: u64 = 30;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

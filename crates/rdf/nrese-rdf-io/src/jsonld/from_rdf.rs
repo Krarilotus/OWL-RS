@@ -13,11 +13,10 @@ use nrese_json::{Object, Value};
 use nrese_rdf::vocab::{rdf, xsd};
 use nrese_rdf::{GraphNameRef, NamedOrBlankNodeRef, QuadRef, TermRef};
 
-use super::{JsonLdError, JsonLdErrorCode as Code, JsonLdProcessingMode, RdfDirection};
-
-const I18N: &str = "https://www.w3.org/ns/i18n#";
-const RDF_LANGUAGE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#language";
-const RDF_DIRECTION: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#direction";
+use super::{
+    I18N, JsonLdError, JsonLdErrorCode as Code, JsonLdProcessingMode, RDF_DIRECTION, RDF_LANGUAGE,
+    RdfDirection,
+};
 
 /// The options of Serialize RDF as JSON-LD.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
