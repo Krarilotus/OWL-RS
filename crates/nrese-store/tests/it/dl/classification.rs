@@ -66,6 +66,132 @@ fn a_subsumption_through_a_union_is_found_by_the_tableau_driver() {
     assert!(!types.contains(&format!("{EX}B")));
 }
 
+/// A property no individual has a value of holds its range in every model, whatever the range's
+/// datatype means, so it changes no answer: a class hierarchy, the individuals' types and a
+/// read are as complete with it as without. `:x` is a `:B` or a `:C`, so a `:D` but no `:B`
+/// for sure, which only the engines tell.
+#[test]
+fn a_range_no_value_reaches_leaves_every_dl_answer_complete() {
+    const UNION: &str = ":A rdfs:subClassOf [ owl:unionOf ( :B :C ) ] . :B rdfs:subClassOf :D .
+         :C rdfs:subClassOf :D . :x a :A . :y a :B .";
+    let mut wrong = Vec::new();
+    for range in ["xsd:date", ":myType"] {
+        let named = format!(
+            ":birth a owl:DatatypeProperty ; rdfs:range {range} . :age a owl:DatatypeProperty ."
+        );
+        let mut answers = |data: &str, expected: &[(&str, &[&str])], pairs: &[(&str, &str)]| {
+            let dl = pipeline();
+            insert(&dl, &format!("{named} {data}")).expect("a store with a model");
+            let real = dl.store().realise(&ReadScope::All).expect("realisation");
+            let types: Vec<(String, Vec<String>)> = expected
+                .iter()
+                .map(|(a, classes)| {
+                    let classes = classes.iter().map(|c| format!("{EX}{c}")).collect();
+                    (format!("{EX}{a}"), classes)
+                })
+                .collect();
+            if !real.complete() || real.types != types {
+                wrong.push(format!(
+                    "{range}: types {:?}, {:?}",
+                    real.types, real.incomplete
+                ));
+            }
+            let classes = dl
+                .store()
+                .classify(&ReadScope::All)
+                .expect("classification");
+            if !classes.complete() || !pairs.iter().all(|(a, b)| has(&classes.subsumptions, a, b)) {
+                wrong.push(format!(
+                    "{range}: classes {:?}, {:?}",
+                    classes.subsumptions, classes.incomplete
+                ));
+            }
+            let (rows, status) = super::queries::query(&dl, "SELECT ?x { ?x a :B }");
+            let own = expected
+                .iter()
+                .filter(|(_, classes)| classes.contains(&"B"));
+            if !status.is_complete() || rows.len() != own.count() {
+                wrong.push(format!("{range}: read {rows:?}, {status:?}"));
+            }
+        };
+        answers(":p a :Person ; :age 5 .", &[("p", &["Person"])], &[]);
+        answers(
+            &format!("{UNION} :x :age 5 ."),
+            &[("x", &["A", "D"]), ("y", &["B", "D"])],
+            &[("A", "D"), ("B", "D"), ("C", "D")],
+        );
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Where an answer rests on what a datatype means that the engines have no values for, on one
+/// whose impossible literals nothing notices, or on a literal that denotes nothing, neither the
+/// class hierarchy nor the individuals' types are told complete.
+#[test]
+fn no_dl_answer_is_complete_that_rests_on_a_datatype_the_engines_cant_judge() {
+    let some = |range: &str| {
+        format!(
+            ":A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :born ;
+             owl:someValuesFrom {range} ] ."
+        )
+    };
+    let mut wrong = Vec::new();
+    for (name, data) in [
+        (
+            "a member needs a value",
+            format!("{} :a a :A .", some(":myType")),
+        ),
+        ("a class needs a value", some(":myType")),
+        (
+            "a date under the range",
+            r#":born rdfs:range xsd:date . :a a :A ; :born "2001-01-01"^^xsd:date ."#.to_owned(),
+        ),
+        (
+            "a value of its own under the range",
+            r#":born rdfs:range :myType . :a a :A ; :born "x"^^:myType ."#.to_owned(),
+        ),
+        (
+            "two values under a functional property",
+            r#":born a owl:FunctionalProperty . :a a :A ; :born "x"^^:myType , "y"^^:myType ."#
+                .to_owned(),
+        ),
+        ("JSON", ":born rdfs:range rdf:JSON . :a a :A .".to_owned()),
+        (
+            "any simple type",
+            ":born rdfs:range xsd:anySimpleType . :a a :A .".to_owned(),
+        ),
+        (
+            "an impossible date",
+            r#":a a :A ; :born "2001-02-29"^^xsd:date ."#.to_owned(),
+        ),
+    ] {
+        let dl = pipeline();
+        insert(&dl, &format!(":born a owl:DatatypeProperty . {data}")).expect("a store");
+        let real = dl.store().realise(&ReadScope::All).expect("realisation");
+        let classes = dl
+            .store()
+            .classify(&ReadScope::All)
+            .expect("classification");
+        if real.complete() || classes.complete() {
+            let told = (real.complete(), classes.complete());
+            wrong.push(format!("{name}: types and classes complete {told:?}"));
+        }
+    }
+    // Beside an irregular role hierarchy, which the EL classifier answers, it reads a datatype
+    // it doesn't know as a class: no member of `:Q` can have a value of `xsd:error`.
+    let report = irregular(
+        ":Q rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :d ;
+         owl:someValuesFrom xsd:error ] .",
+    );
+    if report.complete() {
+        wrong.push(format!(
+            "an irregular hierarchy: complete by {}",
+            report.engine
+        ));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 #[test]
 fn a_horn_ontology_is_classified_by_the_context_core_and_follows_commits() {
     let dl = pipeline();
