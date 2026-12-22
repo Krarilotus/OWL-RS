@@ -331,33 +331,31 @@ fn path_ends(followed: &[BTreeSet<u64>], nt: &mut Nt, e: &mut Expect) -> std::io
     Ok(())
 }
 
-/// Groups of 1, 1,000 and 100,000 people, where there are as many, each person `at` theirs, and
-/// for each group `OUT.moveN.ru`, one `DELETE/INSERT ... WHERE` a line: all who are `at` the group
-/// become its `former` ones, then all are `at` it again, and so on. Every update matches the whole
-/// group. Their number is odd, so at the end the group is `former` and the others are untouched.
+/// Groups of 1, 1,000 and 100,000 people, where there are as many, each `at` the first of the
+/// group's stages, which `next` chains, and for each group `OUT.moveN.ru`, one `DELETE/INSERT ...
+/// WHERE` a line: each moves the whole group to the next stage, never back, so that every commit
+/// after the first finds the same work. They end at the last stage only if every update moved them.
 fn moves(people: u64, nt: &mut Nt, out: &str, e: &mut Expect) -> std::io::Result<()> {
-    let groups = [(1, 201), (1000, 51), (100_000, 11)];
-    let groups = groups.into_iter().filter(|&(size, _)| size <= people);
-    let all: u64 = groups.clone().map(|(size, _)| size).sum();
-    for (size, updates) in groups {
-        for i in 0..size {
-            nt.t(&ex(format!("u{i}")), &ex("at"), &ex(format!("g{size}")))?;
+    for (size, updates) in [(1, 1000), (1000, 200), (100_000, 20)] {
+        if size > people {
+            break;
         }
-        let turn = |i| match i % 2 {
-            0 => ("at", "former"),
-            _ => ("former", "at"),
-        };
+        let stage = |k| format!("g{size}-{k}");
+        for i in 0..size {
+            nt.t(&ex(format!("u{i}")), &ex("at"), &ex(stage(0)))?;
+        }
         let mut file = BufWriter::new(File::create(format!("{out}.move{size}.ru"))?);
-        for (from, to) in (0..updates).map(turn) {
+        for k in 0..updates {
+            let (from, to) = (stage(k), stage(k + 1));
+            nt.t(&ex(&from), &ex("next"), &ex(&to))?;
             writeln!(
                 file,
-                "PREFIX e: <{EX}> DELETE {{ ?p e:{from} e:g{size} }} INSERT {{ ?p e:{to} e:g{size} }} \
-                 WHERE {{ ?p e:{from} e:g{size} }}"
+                "PREFIX e: <{EX}> DELETE {{ ?p e:at e:{from} }} INSERT {{ ?p e:at e:{to} }} \
+                 WHERE {{ ?p e:at e:{from} }}"
             )?;
         }
         file.flush()?;
         e.insert(format!("move{size}_updates"), json!(updates));
-        e.insert(format!("move{size}_left"), json!(all - size));
     }
     Ok(())
 }
