@@ -249,3 +249,38 @@ async fn a_title_with_line_ends_reads_back_from_the_xml_list_as_set() {
         pairs(&[("nrese", "NRESE"), ("lines", title)])
     );
 }
+
+/// Such a character is refused at a namespace's edge too, where trimming white space would
+/// take it (U+000B and U+000C), and alone; the binding there was stays.
+#[tokio::test]
+async fn a_character_at_a_namespaces_edge_is_refused_and_the_binding_stays() {
+    let app = test_app().unwrap();
+    let engine = "/api/v1/repositories/nrese/namespaces";
+    let plain = Some("text/plain");
+    let mut wrong = Vec::new();
+    for route in [&*format!("{REPO}/namespaces"), engine] {
+        let uri = format!("{route}/ex");
+        for character in ['\u{B}', '\u{C}'] {
+            for iri in [
+                format!("http://new/{character}"),
+                format!("{character}http://new/"),
+                character.to_string(),
+            ] {
+                let (status, text) =
+                    send(&app, Method::PUT, &uri, plain, None, " http://old/\n").await;
+                assert_eq!(status, StatusCode::NO_CONTENT, "{text}");
+                let answer = send(&app, Method::PUT, &uri, plain, None, &iri).await;
+                if let Some(why) = unlike_refusal(answer, "namespace", character) {
+                    wrong.push(format!("{uri}, {iri:?}: {why}"));
+                }
+                let bound = kept(&app, engine).await;
+                if bound["ex"] != "http://old/" {
+                    wrong.push(format!("{uri}, {iri:?}: now bound to {}", bound["ex"]));
+                }
+            }
+        }
+        let (status, text) = send(&app, Method::PUT, &uri, plain, None, " \n").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "an empty one: {text}");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
