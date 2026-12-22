@@ -236,6 +236,8 @@ route = {}
 cap_gb = 4
 systems = ["jena:owl-horst", "graphdb:owl-horst", "anzograph:owl-horst", "qlever:rewritten", "oxigraph:rewritten", "virtuoso:rewritten"]
 home_turf = "jena"
+# The suite's count of every statement is no query of LUBM's; it makes Jena's rules derive everything at once.
+settings = { SKIP_COUNT = "1" }
 
 [[case]]
 name = "ql-lubm10"

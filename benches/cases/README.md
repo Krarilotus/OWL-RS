@@ -75,7 +75,7 @@ est_min = 20
 | `outcome`, `known`, `frontier` | a known product issue: the outcome a run ends as (`memory-limit`, `gave-up`, `timeout`, `unsupported`, `wrong`), what the issue is (required with an outcome), and the settings to run it once more past its limit (`cap_gb`, `timeout_s`) |
 | `systems` | the comparators, `SYSTEM:SEMANTICS`: `plain` (the same SPARQL on the same data), `closure` (NRESE's closure, for stores without reasoning), `rewritten` (NRESE's rewritten queries), or the system's own `rdfs`, `rdfs-plus`, `owl-horst`, `owl2-rl`, `owl2-ql`, `custom`, `el`, `dl`, `shacl`, `text`, `geosparql`, `federation`, `vector`. A system is a key of [../suite/systems.toml](../suite/systems.toml). `[]`: NRESE only. Required |
 | `home_turf` | the competitor whose documented strength the case is ([../CATALOG.md](../CATALOG.md) §6); the standings count the case for it |
-| `rewrite`, `hangs`, `tracks` | what rewriting can express (`expressible`, `per-query`, `not-expressible`); comparator pairs known to hang (`"system:semantics" = "why"`, not run again); comparator settings tracks (defaults, best configuration) |
+| `rewrite`, `hangs`, `settings`, `tracks` | what rewriting can express (`expressible`, `per-query`, `not-expressible`); comparator pairs known to hang (`"system:semantics" = "why"`, not run again); the suite's settings for every comparison of the case (`SKIP_COUNT = "1"`); comparator settings tracks (defaults, best configuration), each beside those |
 | `guards` | the wins of docs/design/performance.md §0 the case measures |
 
 Areas: `access`, `cache`, `concurrency`, `dl`, `federation`, `geo`, `kernel`, `layout`, `load`,

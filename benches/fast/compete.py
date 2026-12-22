@@ -274,7 +274,8 @@ def summarise_suite(rows: list[dict], answered: TimingVerdicts | None = None) ->
         system = r["system"] + (" (cache on)" if r.get("cache") == "on" else "")
         s = out.setdefault(system, {"queries": {}, "status": "ok", "notes": [], "publish": r["publish"]})
         s["_pair"] = pairs.get((r["workload"], r["tier"], r["system"]))
-        if r["status"] not in ("ok", ""):
+        # A count of everything the case leaves out (SKIP_COUNT) is no failure of the system's.
+        if r["status"] not in ("ok", "") and (r["task"], r["status"]) != ("count", "skipped"):
             s["status"] = r["status"] if s["status"] == "ok" else s["status"]
             if r.get("note"):
                 s["notes"].append(f"{r['task']} {r['item']}: {r['note']}")
@@ -707,7 +708,7 @@ def compete(args) -> int:
         tracks = first.get("tracks") or {"": {}}
         for track, settings in tracks.items():
             rows, answered = suite_run(first, semantics, sorted(group["systems"]), args.runs, stamp, queries,
-                                       track, {k: str(v) for k, v in settings.items()},
+                                       track, {k: str(v) for k, v in {**first.get("settings", {}), **settings}.items()},
                                        expect=expects.get(first["name"]))
             summary = summarise_suite(rows, answered)
             label = f"{semantics}@{track}" if track else semantics
