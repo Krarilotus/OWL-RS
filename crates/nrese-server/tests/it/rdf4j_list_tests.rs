@@ -12,6 +12,7 @@ use nrese_store::StoreConfig;
 use serde_json::json;
 
 use crate::rdf4j_protocol_tests::{REPO, send};
+use crate::rest_repositories_tests::{config, config_part, multipart, multipart_type};
 use crate::support::{store_dir, test_app, test_app_with_store_config};
 
 const JSON: Option<&str> = Some("application/json");
@@ -124,81 +125,106 @@ async fn stored_values_xml_cannot_carry_leave_the_lists_readable() {
     assert_eq!(status, StatusCode::OK, "{text}");
 }
 
+/// The JSON the engine API answers `GET uri` with: settings and namespaces as they are kept.
+async fn kept(app: &Router, uri: &str) -> serde_json::Value {
+    let (status, text) = send(app, Method::GET, uri, None, None, "").await;
+    assert_eq!(status, StatusCode::OK, "{uri}: {text}");
+    serde_json::from_str(&text).unwrap()
+}
+
+/// What is wrong with an answer that must refuse `field` for `character`: 400, both named.
+fn unlike_refusal(
+    (status, text): (StatusCode, String),
+    field: &str,
+    character: char,
+) -> Option<String> {
+    let problem: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+    let detail = problem["detail"].as_str().unwrap_or_default();
+    let code = format!("U+{:04X}", u32::from(character));
+    let named = detail.contains(&format!("the {field} ")) && detail.contains(&code);
+    (status != StatusCode::BAD_REQUEST || !named)
+        .then(|| format!("{code} in the {field}: {status} {text}"))
+}
+
 /// A title, prefix or namespace with a character XML 1.0 can't carry is refused where it is
 /// set, on every route that sets one: 400, naming the field and the character, nothing kept.
+/// Each case has an id or a prefix of its own, so that none is refused for another's.
 #[tokio::test]
 async fn values_xml_cannot_carry_are_refused_when_set() {
     let app = test_app().unwrap();
     let v1 = "/api/v1/repositories";
-    let turtle = Some("text/turtle");
-    let plain = Some("text/plain");
+    let (turtle, plain) = (Some("text/turtle"), Some("text/plain"));
+    let form = multipart_type();
+    let (rdf4j, engine) = (
+        format!("{REPO}/namespaces"),
+        format!("{v1}/nrese/namespaces"),
+    );
     let mut wrong = Vec::new();
     for character in ['\u{1}', '\u{B}', '\u{1F}', '\u{FFFE}', '\u{FFFF}'] {
         let code = format!("{:04X}", u32::from(character));
         let title = json!({"title": format!("a{character}b")}).to_string();
-        let label = format!(
-            "[] a <http://www.openrdf.org/config/repository#Repository> ;\n\
-             <http://www.w3.org/2000/01/rdf-schema#label> \"a\\u{code}b\" .\n"
-        );
+        let configured = |id: &str| {
+            let ruleset = "graphdb:ruleset \"empty\" ;";
+            config(id, ruleset, &format!("a\\u{code}b"))
+        };
+        let (by_rdf4j, by_rest) = (format!("rdf4j-{code}"), format!("rest-{code}"));
+        let label = configured(&by_rdf4j);
+        let parts = multipart(b"", &[config_part(&configured(&by_rest))]);
+        let parts = String::from_utf8(parts).unwrap();
         let iri = format!("http://e/{character}x");
-        // `p` and the character, percent-encoded.
-        let prefix = serde_urlencoded::to_string([("p", character.to_string())])
+        // The character, percent-encoded.
+        let encoded = serde_urlencoded::to_string([("", character.to_string())])
             .unwrap()
             .replace('=', "");
-        let (rdf4j, engine) = (
-            format!("{REPO}/namespaces"),
-            format!("{v1}/nrese/namespaces"),
-        );
-        let put = Method::PUT;
+        let (put, patch, post) = (Method::PUT, Method::PATCH, Method::POST);
         let cases = [
-            (&put, format!("{v1}/new"), JSON, &*title, "title"),
-            (&Method::PATCH, format!("{v1}/nrese"), JSON, &title, "title"),
-            (&put, "/repositories/new".into(), turtle, &label, "title"),
-            (&put, format!("{rdf4j}/ex"), plain, &iri, "namespace"),
-            (&put, format!("{engine}/ex"), plain, &iri, "namespace"),
+            (&put, format!("{v1}/v1-{code}"), JSON, &*title, "title"),
+            (&patch, format!("{v1}/nrese"), JSON, &title, "title"),
             (
                 &put,
-                format!("{rdf4j}/{prefix}"),
+                format!("/repositories/{by_rdf4j}"),
+                turtle,
+                &label,
+                "title",
+            ),
+            (
+                &post,
+                "/rest/repositories".into(),
+                Some(&*form),
+                &parts,
+                "title",
+            ),
+            (&put, format!("{rdf4j}/r{code}"), plain, &iri, "namespace"),
+            (&put, format!("{engine}/e{code}"), plain, &iri, "namespace"),
+            (
+                &put,
+                format!("{rdf4j}/r{encoded}"),
                 plain,
                 "http://e/",
                 "prefix",
             ),
             (
                 &put,
-                format!("{engine}/{prefix}"),
+                format!("{engine}/e{encoded}"),
                 plain,
                 "http://e/",
                 "prefix",
             ),
         ];
         for (method, uri, content_type, body, field) in cases {
-            let (status, text) = send(&app, method.clone(), &uri, content_type, None, body).await;
-            let detail = serde_json::from_str::<serde_json::Value>(&text)
-                .map(|problem| problem["detail"].as_str().unwrap_or_default().to_owned())
-                .unwrap_or_default();
-            let named =
-                detail.contains(&format!("the {field} ")) && detail.contains(&format!("U+{code}"));
-            if status != StatusCode::BAD_REQUEST || !named {
-                wrong.push(format!(
-                    "U+{code} {method} {uri} ({field}): {status} {text}"
-                ));
+            let answer = send(&app, method.clone(), &uri, content_type, None, body).await;
+            if let Some(why) = unlike_refusal(answer, field, character) {
+                wrong.push(format!("{method} {uri}: {why}"));
             }
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-    let json = QueryResultsFormat::Json;
-    assert_eq!(
-        list(&app, "/repositories", json, ["id", "title"]).await,
-        pairs(&[("nrese", "NRESE")])
-    );
-    let bound = list(
-        &app,
-        &format!("{REPO}/namespaces"),
-        json,
-        ["prefix", "namespace"],
-    )
-    .await;
-    let prefixes: Vec<&str> = bound.iter().map(|[prefix, _]| prefix.as_str()).collect();
+    let repositories = kept(&app, v1).await;
+    assert_eq!(repositories.as_array().unwrap().len(), 1, "{repositories}");
+    let own = kept(&app, &format!("{v1}/nrese")).await;
+    assert!(own["settings"].is_null(), "{own}");
+    let bound = kept(&app, &engine).await;
+    let prefixes: Vec<_> = bound.as_object().unwrap().keys().collect();
     assert_eq!(prefixes, ["owl", "rdf", "rdfs", "xsd"]);
 }
 
