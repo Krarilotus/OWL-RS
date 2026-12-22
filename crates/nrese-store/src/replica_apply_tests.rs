@@ -11,7 +11,9 @@ use nrese_exec::stop::StopSource;
 use nrese_reasoner::rulesets::Ruleset;
 
 use super::hooks;
-use crate::{SparqlQueryRequest, SparqlUpdateRequest, StoreConfig, StoreService};
+use crate::{
+    ReceiptKind, SparqlQueryRequest, SparqlUpdateRequest, StoreConfig, StoreError, StoreService,
+};
 
 const PREFIXES: &str = "PREFIX : <urn:case:> PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> ";
 
@@ -30,8 +32,8 @@ fn holds(store: &StoreService, pattern: &str) -> bool {
     payload["boolean"].as_bool().expect("an ASK answer")
 }
 
-fn receipt(store: &StoreService) -> String {
-    format!("{:?}", store.published_receipt().kind())
+fn receipt(store: &StoreService) -> ReceiptKind {
+    store.published_receipt().kind()
 }
 
 /// A writable store with data and its RDFS closure, so its reasoning marker is on disk; a
@@ -83,23 +85,29 @@ fn a_store_that_is_not_a_replica_refuses_a_log_and_keeps_its_state() {
     let case = case();
     let store = &case.writable;
     let marker = case.writable_dir.path().join(super::REASONING_MARKER);
-    assert!(marker.exists(), "the closure's marker");
+    let marker_bytes = || std::fs::read(&marker).ok();
     let state = || store.reasoning_state().map(|state| state.to_text());
-    let (state_before, receipt_before) = (state(), receipt(store));
+    let (marker_before, state_before, receipt_before) = (marker_bytes(), state(), receipt(store));
+    assert!(marker_before.is_some(), "the closure's marker");
     assert!(state_before.is_some(), "the closure is certified");
     let result = store.apply_replication_log(
         &case.batch.frames,
         &case.batch.expectation(case.after),
         &StopSource::none(),
     );
-    assert!(result.is_err(), "applied on a writable store: {result:?}");
-    let error = result.unwrap_err().to_string();
-    assert!(error.contains("replica"), "{error}");
+    assert!(
+        matches!(result, Err(StoreError::NotAReplica)),
+        "applied on a writable store: {result:?}"
+    );
     assert_eq!(store.current_revision(), case.after, "revision");
     assert!(!holds(store, ":s :p :o"), "the record's statement");
     assert!(holds(store, ":a a :Dog"), "its own statement");
     assert!(holds(store, ":a a :Animal"), "its own inference");
-    assert!(marker.exists(), "the reasoning marker on disk");
+    assert_eq!(
+        marker_bytes(),
+        marker_before,
+        "the reasoning marker on disk"
+    );
     assert_eq!(state(), state_before, "the reasoning record");
     assert_eq!(receipt(store), receipt_before, "the receipt");
 }
@@ -127,7 +135,7 @@ fn a_replica_applies_the_same_log() {
     assert_eq!((applied.revision, applied.stopped), (case.after + 1, false));
     assert_eq!(replica.current_revision(), case.after + 1);
     assert!(holds(&replica, ":s :p :o"), "the record's statement");
-    assert_eq!(receipt(&replica), "Replica");
+    assert_eq!(receipt(&replica), ReceiptKind::Replica);
 }
 
 /// A replica's apply stopped after the first of two records keeps that record, published as
@@ -161,5 +169,5 @@ fn a_replica_stopped_after_one_record_keeps_it_and_no_more() {
     assert_eq!(replica.current_revision(), after + 1);
     assert!(holds(&replica, ":first :p :o"), "the first record");
     assert!(!holds(&replica, ":second :p :o"), "the second record");
-    assert_eq!(receipt(&replica), "Replica");
+    assert_eq!(receipt(&replica), ReceiptKind::Replica);
 }
