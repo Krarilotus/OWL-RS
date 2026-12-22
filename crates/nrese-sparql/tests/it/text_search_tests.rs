@@ -2045,6 +2045,76 @@ fn a_values_before_a_search_s_groups_starts_the_join() {
     answers_as_written(&one, "an unconnected VALUES", &query, &[&["s0", "1"]]);
 }
 
+/// Spec: SPARQL 1.1 §18.5 Join: groups side by side in a part of the query that holds no search
+/// are joined as in any query, and so are those with a relation computed from geometries, which
+/// no statement holds. `ex:a`, labelled "needle", lies in `ex:box` and is a `ex:T` that `ex:p`
+/// leads from.
+#[test]
+fn groups_away_from_a_search_and_geometries_beside_one_are_joined() {
+    let engine = engine_of(
+        "@prefix ex: <http://example.com/> .
+         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+         @prefix geo: <http://www.opengis.net/ont/geosparql#> .
+         ex:box geo:asWKT \"POLYGON((0 0, 10 0, 10 10, 0 10, 0 0))\"^^geo:wktLiteral .
+         ex:a geo:asWKT \"POINT(1 1)\"^^geo:wktLiteral ; rdfs:label \"needle\" ; a ex:T ; ex:p ex:o .
+         ex:b geo:asWKT \"POINT(20 2)\"^^geo:wktLiteral ; rdfs:label \"needle too\" ; a ex:T .",
+    );
+    let (hits, groups) = (
+        "{ ?l bds:search \"needle\" } { ?s rdfs:label ?l }",
+        "{ ?s a ex:T } { ?s ex:p ?o }",
+    );
+    let within = "<http://www.opengis.net/ont/geosparql#sfWithin>";
+    let one: &[&[&str]] = &[&["a"]];
+    let cases = [
+        (
+            "a subquery",
+            format!("{hits} {{ SELECT ?s {{ {groups} }} }}"),
+            one,
+        ),
+        (
+            "an OPTIONAL",
+            format!("{hits} OPTIONAL {{ {groups} }} FILTER(BOUND(?o))"),
+            one,
+        ),
+        (
+            "an EXISTS",
+            format!("{hits} FILTER EXISTS {{ {groups} }}"),
+            one,
+        ),
+        (
+            "a UNION",
+            format!("{{ {hits} {{ ?s ex:p ?n }} }} UNION {{ {groups} }}"),
+            &[&["a"], &["a"]],
+        ),
+        (
+            "a geometry relation after them",
+            format!("{hits} {{ ?s {within} ex:box }}"),
+            one,
+        ),
+        (
+            "one before them",
+            format!("{{ ?s {within} ex:box . ?s a ex:T }} {hits}"),
+            one,
+        ),
+        (
+            "one between them",
+            format!(
+                "{{ ?l bds:search \"needle\" }} {{ ?s {within} ?box }} {{ ?s rdfs:label ?l }} {{ ?box <http://www.opengis.net/ont/geosparql#asWKT> ?w }} FILTER(?box != ?s)"
+            ),
+            one,
+        ),
+    ];
+    let cases: Vec<(&str, String, &[&[&str]])> = (cases.into_iter())
+        .map(|(name, pattern, want)| (name, format!("SELECT ?s {{ {pattern} }}"), want))
+        .collect();
+    let cases: Vec<(&str, &str, &[&[&str]])> = (cases
+        .iter()
+        .map(|(name, query, want)| (*name, query.as_str(), *want)))
+    .collect();
+    let wrong = wrong_answers(&engine, &cases);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Spec: SPARQL 1.1 §18.5 Join, within a query's memory: beside searches in groups of their own
 /// a plain group is read from the rows, never on its own. 3,000 labels of one hub are hits of
 /// the one search, one of them of the other, and 3,000 subjects link to the hub: its labels and
