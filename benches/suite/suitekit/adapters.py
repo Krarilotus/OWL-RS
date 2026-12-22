@@ -495,8 +495,8 @@ class Nrese(Adapter):
         return Step(measured,
                     asserted=last_int(r"bulk load complete.*?inserted=(\d+)", text),
                     inferred=last_int(r"inferred stack rematerialised.*?inferred=(\d+)", text),
-                    note=("reasoning included in the load; " if regime != "none" else "") +
-                    "load time: container start, parsing, the indexes, a synced checkpoint, the planner's statistics")
+                    note="load time: container start, parsing, the indexes, a synced checkpoint, the planner's statistics" +
+                    (", the reasoning" if regime != "none" else ""))
 
     def serve(self, ctx, store, regime):
         port = ctx.listen(8080)
@@ -1016,7 +1016,7 @@ class Rdf4j(Adapter):
         hosts.evidence_path(ctx.logs / "load.log").write_text("\n".join(log), encoding="utf-8")
         peak, kind, memory_note = self.stop_memory(ctx)
         return Step(Measured(ms, peak, rc, late, memory_kind=kind, memory_note=memory_note),
-                    note="server start-up excluded; SPARQL LOAD per file" + why)
+                    note="load time: SPARQL LOAD per file, all indexes; not in it: the server's start" + why)
 
     def serve(self, ctx, store, regime):
         spec = self.spec(ctx, ctx.name("serve"), store, ctx.listen(8080))

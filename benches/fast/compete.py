@@ -280,8 +280,9 @@ def summarise_suite(rows: list[dict], answered: TimingVerdicts | None = None) ->
             s["status"] = r["status"] if s["status"] == "ok" else s["status"]
             if r.get("note"):
                 s["notes"].append(f"{r['task']} {r['item']}: {r['note']}")
-        if r["task"] == "load" and r["ms"]:
-            s["load_ms"] = float(r["ms"])
+        if r["task"] == "load" and r["ms"] and r["status"] == "ok":
+            s.setdefault("loads", []).append({"run": r["run"], "ms": float(r["ms"]), "note": r.get("note") or ""})
+            s["load_ms"] = statistics.median(load["ms"] for load in s["loads"])
             s["load_peak_mib"] = float(r["peak_mib"]) if r["peak_mib"] else None
         if r["task"] == "reason" and r["ms"]:
             s["reason_ms"] = float(r["ms"])
@@ -320,6 +321,12 @@ def summarise_suite(rows: list[dict], answered: TimingVerdicts | None = None) ->
     return out
 
 
+def load_holds(side: dict) -> str:
+    """What a side's load time holds, as its adapter says it; a repetition whose step after the load failed first."""
+    notes = [load["note"].partition("; docker stats")[0] for load in side.get("loads", [])]
+    return next((note for note in notes if "FAILED" in note), notes[-1] if notes else "")
+
+
 def verdicts(summary: dict[str, dict]) -> dict[str, dict]:
     """Per system beside NRESE (in the same cache mode): whether the answers match, what is missing, and the times
     of both. The queries' sums stand only where every answer is there, checked and alike on both sides."""
@@ -354,7 +361,8 @@ def verdicts(summary: dict[str, dict]) -> dict[str, dict]:
         summed = eligible and bool(timed) and len(timed) == len(same)
         v = {"status": s["status"], "answers": answers, "queries_compared": len(same),
              "their_query_ms": round(theirs, 2) if summed else None, "nrese_query_ms": round(ours, 2) if summed else None,
-             "load_ms": s.get("load_ms"), "nrese_load_ms": nrese.get("load_ms"),
+             "load_ms": s.get("load_ms"), "load_holds": load_holds(s),
+             "nrese_load_ms": nrese.get("load_ms"), "nrese_load_holds": load_holds(nrese),
              "statements": s.get("statements"), "nrese_statements": nrese.get("statements"),
              "publish": s["publish"], "notes": s["notes"][:3]}
         out[system] = v
@@ -752,6 +760,6 @@ def print_case(name: str, result: dict):
             restricted = " (restricted: stays local)" if v["publish"] != "free" else ""
             print(f"  {semantics:<10} {system:<9} {v['status']:<8} answers {v['answers']:<10} "
                   f"queries {v['their_query_ms']} ms, NRESE's {v['nrese_query_ms']}; "
-                  f"load {v['load_ms']} ms, NRESE's {v['nrese_load_ms']}{restricted}")
+                  f"load {v['load_ms']} ms ({v['load_holds']}), NRESE's {v['nrese_load_ms']} ({v['nrese_load_holds']}){restricted}")
     for missing in result["no_runner"]:
         print(f"  no runner: {missing}")
