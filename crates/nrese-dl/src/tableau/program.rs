@@ -326,7 +326,8 @@ impl Omissions {
 /// reports unsupported where that leaves answers a lower bound (`leaves_out`), and those
 /// the reader couldn't take as OWL 2 DL, a name of two kinds read as one among them
 /// (`joins_kinds`, whatever its treatment). Known before any test: with one, no test can show
-/// a class satisfiable or a subsumption absent.
+/// a class satisfiable or a subsumption absent. An undefined datatype isn't one
+/// (`denies_model`): a model that needs its values says so itself (`answer_of`).
 pub fn left_out(ontology: &Ontology, normalised: &Normalised) -> Omissions {
     left_out_within(ontology, normalised, &mut Poll::unstopped()).expect("never stops")
 }
@@ -348,7 +349,7 @@ pub fn left_out_within(
     let mut role_regularity = 0;
     for d in &ontology.diagnostics {
         poll.tick(1)?;
-        fatal += usize::from(d.is_fatal() || d.joins_kinds());
+        fatal += usize::from(d.denies_model() || d.joins_kinds());
         role_regularity += usize::from(matches!(
             d,
             nrese_owl::Diagnostic::IrregularPropertyHierarchy { .. }

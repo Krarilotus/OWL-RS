@@ -67,7 +67,7 @@ impl Budget {
 }
 
 /// Why a model of `ontology` says nothing for the source: parts of the source weren't
-/// read (fatal diagnostics), so they may have no model. An inconsistency found stands.
+/// read (`Diagnostic::denies_model`), so they may have no model. An inconsistency found stands.
 /// Names nothing ([`nameless`]).
 pub fn left_out(ontology: &Ontology) -> Option<String> {
     left_out_within(ontology, &mut Poll::unstopped()).expect("never stops")
@@ -75,7 +75,12 @@ pub fn left_out(ontology: &Ontology) -> Option<String> {
 
 /// [`left_out`], each diagnostic a unit of `poll`'s.
 pub fn left_out_within(ontology: &Ontology, poll: &mut Poll<'_>) -> Result<Option<String>, Stop> {
-    left_out_by(ontology, nrese_owl::Diagnostic::is_fatal, &nameless, poll)
+    left_out_by(
+        ontology,
+        nrese_owl::Diagnostic::denies_model,
+        &nameless,
+        poll,
+    )
 }
 
 /// [`left_out`]'s sentence, of the diagnostics `which` picks, its terms as `name` writes them;

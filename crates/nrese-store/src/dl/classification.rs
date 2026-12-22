@@ -244,9 +244,10 @@ fn run<T>(
 /// below one through the property hierarchy. The classifier applies a range on the edges
 /// class axioms create, not on those a chain composes; the EL++ update's condition on the
 /// ranges above a chain's superproperty is taken conservatively, refusing every such range.
-/// O(axioms + property inclusions).
+/// Nor an undefined datatype, which it may read as a class. O(axioms + property inclusions).
 fn el_complete_for(o: &Ontology) -> bool {
-    if o.axioms.iter().any(Axiom::is_assertion) {
+    let undefined = |d: &nrese_owl::Diagnostic| d.is_fatal() && !d.denies_model();
+    if o.axioms.iter().any(Axiom::is_assertion) || o.diagnostics.iter().any(undefined) {
         return false;
     }
     let mut chained: Vec<Term> = Vec::new();
