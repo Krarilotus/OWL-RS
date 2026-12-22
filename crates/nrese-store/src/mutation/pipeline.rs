@@ -719,6 +719,8 @@ impl MutationPipeline {
             let supports = self.store.supports();
             let touched = supports.wants_commits().then(|| supports.touched(&tx));
             let before = tx.base().revision();
+            // The version the gate checked: a commit that changes nothing publishes no other.
+            let base = tx.base().clone();
             // Its rights hold from here through the publication (contracts.md, lock order).
             let rights = ticket.hold_rights()?;
             // In quarantine (the base's record holds the rules' hold) the commit checks only its
@@ -775,11 +777,17 @@ impl MutationPipeline {
                     summary.revision,
                 );
                 if gate.record_verdict {
-                    self.store.dl().record(crate::dl::DlStatus {
+                    let status = crate::dl::DlStatus {
                         revision: summary.revision,
                         consistency: gate.checked,
                         left_out,
-                    });
+                    };
+                    // Nothing published: the gate checked the base's own data, so its verdict
+                    // is that version's, where it has none yet (not a newer one's).
+                    if summary.revision == before {
+                        crate::service::PublicationBasis::record_dl_unset(&base, status.clone());
+                    }
+                    self.store.dl().record(status);
                 }
             }
             // A no-op keeps its base. A commit that changed the reading cannot keep a program

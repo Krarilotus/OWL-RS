@@ -3336,3 +3336,28 @@ fn an_exact_verdict_is_not_carried_across_an_insert_that_entails_by_cases() {
         "the pinned revision's answer"
     );
 }
+
+/// A write that changes nothing records its check on the version it checked only where that
+/// version has none: a check of the same data that was stopped or ran out of time never
+/// replaces one decided before it.
+#[test]
+fn a_later_check_of_the_same_data_never_replaces_a_recorded_one() {
+    use crate::dl::{Checked, DlStatus, Verdict};
+    use crate::service::PublicationBasis;
+    let store = StoreService::new(crate::StoreConfig::in_memory()).unwrap();
+    let snapshot = store.engine().snapshot();
+    let status = |verdict| DlStatus {
+        revision: snapshot.revision(),
+        consistency: Checked {
+            verdict,
+            engine: "rules",
+            elapsed: std::time::Duration::ZERO,
+        },
+        left_out: None,
+    };
+    PublicationBasis::record_dl_unset(&snapshot, status(Verdict::Consistent));
+    let stopped = Verdict::Unknown("the deadline passed".to_owned());
+    PublicationBasis::record_dl_unset(&snapshot, status(stopped));
+    let kept = PublicationBasis::dl_status(&snapshot).expect("a record");
+    assert_eq!(kept.consistency.verdict, Verdict::Consistent);
+}

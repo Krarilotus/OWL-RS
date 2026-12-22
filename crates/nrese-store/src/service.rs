@@ -329,6 +329,15 @@ impl PublicationBasis {
         upper
     }
 
+    /// [`Self::record_dl`] where the version has no status yet: a later check of the same
+    /// data, stopped or out of time, never replaces one decided before it.
+    pub(crate) fn record_dl_unset(snapshot: &Snapshot, status: crate::dl::DlStatus) {
+        if let Some(basis) = Self::of(snapshot) {
+            let mut recorded = basis.dl_status.lock().unwrap_or_else(|p| p.into_inner());
+            recorded.get_or_insert(status);
+        }
+    }
+
     pub(crate) fn record_dl(snapshot: &Snapshot, status: crate::dl::DlStatus) {
         if let Some(basis) = Self::of(snapshot) {
             *basis.dl_status.lock().unwrap_or_else(|p| p.into_inner()) = Some(status);
