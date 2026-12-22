@@ -544,7 +544,10 @@ def dl_run(case: dict, systems: list[str], runs: int) -> dict:
         for found in results.values():
             found["taxonomy"] = found["answer"]
         out["nrese_taxonomy"] = nrese_taxonomy(case, work, results) if nrese["answer"] else None
-        nrese["answer"] = out["nrese_taxonomy"]  # comparable only over a reference's signature
+        # Comparable only over a reference's signature; where none classified, a reference that called the ontology
+        # inconsistent still disagrees with a classification.
+        classified = any(found["status"] == "classified" for found in results.values())
+        nrese["answer"] = out["nrese_taxonomy"] if classified else nrese["answer"] and "classified"
         # A reference taxonomy for the fast run's check (`reference` in cases.toml): ELK's
         # for EL cases, else the first reasoner's that classified.
         keep = next((r for r in ("elk", "konclude", "hermit", "openllet") if results.get(r, {}).get("status") == "classified"), None)
