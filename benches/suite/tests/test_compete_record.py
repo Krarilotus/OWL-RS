@@ -361,7 +361,7 @@ class ReasonsWhenAsked(unittest.TestCase):
     answered once: the load, the server's start, the count of everything where it ran, and each query's first
     execution, on both sides. Jena's load is its server's start; NRESE's server starts after its load."""
 
-    def rows(self, tmp, count="skipped"):
+    def rows(self, tmp, count="skipped", theirs=100):
         writer = Writer(Path(tmp) / "results.csv")
         for system, load, first, warm in (("nrese", 900.0, 20.0, 10.0), ("jena", 100.0, 4000.0, 1.0)):
             for run in (1, 2, 3):
@@ -372,8 +372,9 @@ class ReasonsWhenAsked(unittest.TestCase):
                     writer.write(Result(**base, task="restart", ms=200.0))
                 writer.write(Result(**base, task="count", status=count, ms=50.0 if count == "ok" else "", rows=""))
                 for item in ("q1", "q2"):
-                    writer.write(Result(**base, task="query", item=item, repeat=0, ms=first, rows=100))
-                    writer.write(Result(**base, task="query", item=item, repeat=1, ms=warm, rows=100))
+                    answered = theirs if (system, item) == ("jena", "q2") else 100
+                    writer.write(Result(**base, task="query", item=item, repeat=0, ms=first, rows=answered))
+                    writer.write(Result(**base, task="query", item=item, repeat=1, ms=warm, rows=answered))
         return read(Path(tmp) / "results.csv")
 
     def test_the_record_keeps_the_time_until_every_query_is_answered_once(self):
@@ -382,6 +383,12 @@ class ReasonsWhenAsked(unittest.TestCase):
                 found = compete.verdicts(compete.summarise_suite(self.rows(tmp, count)))["jena"]
                 self.assertEqual((found.get("nrese_until_answered_ms"), found.get("until_answered_ms")), (ours, theirs))
                 self.assertIn(where, found["rules_ran"])
+
+    def test_answers_that_differ_leave_no_such_time_and_the_record_says_why(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            found = compete.verdicts(compete.summarise_suite(self.rows(tmp, theirs=99)))["jena"]
+        self.assertEqual((found["nrese_until_answered_ms"], found["until_answered_ms"]), (None, None))
+        self.assertIn("differ: q2", found["until_answered_missing"])
 
     def test_versus_judges_it_by_that_time_not_by_queries_after_its_rules_ran(self):
         with tempfile.TemporaryDirectory() as tmp:
