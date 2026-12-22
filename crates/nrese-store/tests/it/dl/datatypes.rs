@@ -523,7 +523,8 @@ fn a_store_that_depends_on_an_undefined_datatype_is_told_neither() {
 
 /// A property's range, or its being functional, says nothing while the property has no value: each
 /// store has a model under every reading of the datatype, whatever data other properties have.
-/// With a value of the datatype it depends on the reading, and without it again it doesn't.
+/// With a value the axiom says something, and the engines have no values for these datatypes:
+/// `unknown`, also where a model exists (a date under `xsd:date`). Without it, proved again.
 #[test]
 fn a_range_of_a_property_without_a_value_keeps_the_proof_beside_other_data() {
     const CONSISTENT: &str = " consistent; read complete";

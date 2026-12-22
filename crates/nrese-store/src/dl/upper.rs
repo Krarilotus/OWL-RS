@@ -1242,8 +1242,7 @@ impl UpperVersion {
             let mut stated = view.quads_for_pattern_in(ReadModel::Materialised, &of_p);
             // Over equality classes a statement may stand under another name of `p`.
             !self.classes().is_empty()
-                || self.stack.count_predicate(p) > 0
-                || self.facts.triples.iter().any(|t| t[1] == p)
+                || self.stack.count_predicate(p) + self.eligible.count_predicate(p) > 0
                 || stated.next().is_some()
         };
         self.program.proves_consistency(holds) && self.clashes() == 0 && !self.values_unread
