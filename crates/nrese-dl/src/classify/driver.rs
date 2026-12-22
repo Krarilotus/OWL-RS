@@ -936,6 +936,66 @@ mod tests {
         assert_eq!(tests.from_model.load(Relaxed), 0);
     }
 
+    /// What the Horn part proved holds whatever stops the run after it: a stop while the
+    /// hypertableau's program is compiled keeps the pairs and the classes with no instance.
+    #[test]
+    fn a_stop_compiling_the_program_keeps_what_the_horn_part_proved() {
+        use nrese_owl::{Axiom, ClassExpr};
+        let mut o = Ontology::default();
+        let [a, b, c, x, none] =
+            [1, 2, 3, 4, 5].map(|t| nrese_owl::ExprId(o.classes.intern(ClassExpr::Class(t))));
+        let nothing = nrese_owl::ExprId(o.classes.intern(ClassExpr::Nothing));
+        let either = nrese_owl::ExprId(o.classes.intern(ClassExpr::Or(vec![b, c])));
+        for (sub, sup) in [(a, b), (b, c), (none, nothing), (x, either)] {
+            o.axioms.push(Axiom::SubClassOf(sub, sup));
+            o.sources.push(Vec::new());
+        }
+        // No time for a test or its program; the Horn part has the run's, unlimited.
+        let options = Options {
+            tableau: crate::tableau::Config {
+                timeout: Some(Duration::ZERO),
+                ..crate::tableau::Config::default()
+            },
+            timeout: None,
+            ..Options::default()
+        };
+        let taxonomy = crate::classify::classify(&o, &options);
+        assert!(!taxonomy.complete(), "premise: the program is stopped");
+        let found = &taxonomy.classification;
+        for pair in [(1, 2), (1, 3), (2, 3)] {
+            assert!(found.subsumptions.contains(&pair), "{pair:?}: {found:?}");
+        }
+        assert_eq!(found.unsatisfiable, [5], "{found:?}");
+    }
+
+    /// The same where the program without the individuals is what a stop cuts short: the
+    /// classes the Horn part proved equivalent to `owl:Thing` stay.
+    #[test]
+    fn a_stop_preparing_the_terminology_keeps_the_universal_classes_proved() {
+        use nrese_owl::{Axiom, ClassExpr, ExprId};
+        let mut o = Ontology::default();
+        let class = ExprId(o.classes.intern(ClassExpr::Class(1)));
+        o.axioms.push(Axiom::ClassAssertion(class, 100));
+        let normalised = nrese_owl::normalise(&o);
+        let classes = [1];
+        let full = Prepared::new(&o, &normalised, &classes, &[]);
+        let options = Options {
+            tableau: crate::tableau::Config {
+                timeout: Some(Duration::ZERO),
+                ..crate::tableau::Config::default()
+            },
+            ..Options::default()
+        };
+        let mut driver = Driver::new(&o, &normalised, &classes, &options, Deadline::new(None));
+        assert!(driver.terminology_first(&full), "premise");
+        let (_, top) = driver.tableau_phases(&full, None, true, vec![0]);
+        assert!(
+            !driver.incomplete.is_empty(),
+            "premise: the program is stopped"
+        );
+        assert_eq!(top, [0]);
+    }
+
     /// Spec ([`Taxonomy::stopped`]): a phase its run's cancellation cut short leaves the
     /// taxonomy marked stopped, though the run has no deadline at all.
     #[test]
