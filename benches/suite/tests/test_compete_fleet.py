@@ -1,0 +1,116 @@
+"""Comparison jobs on the fleet (benches/fast/compete_fleet.py): `fast.py compete` on named cases, one job per case
+and kind of comparator, each timing a named NRESE revision's build.
+
+Spec: benches/PROTOCOL.md (every system of a comparison on the same CPUs and the same kind of memory limit, the
+container's) and fleet Spec 9 as tests/test_launch_owner.py reads it (every container of a declared job matches
+one declared container, by memory and CPUs). So a job's one declaration is the memory and CPUs every container of
+it runs under, NRESE's and its comparators' alike."""
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "fast"))
+import isolation  # noqa: E402,F401
+import compete_fleet  # noqa: E402
+import fast  # noqa: E402
+
+CASE = {"name": "mixed", "cap_gb": 4, "semantics": "none", "data": "gen:x",
+        "systems": ["oxigraph:plain", "jena:plain", "hermit:dl", "elk:el", "graphdb:plain", "qlever:rewritten"]}
+REV = "a" * 40
+
+
+def made(case=CASE, **given):
+    args = {"runs": 3, "cpus": 8, "start_within_min": 240, "host": "lab", "harness": "b" * 40, "systems": None}
+    return compete_fleet.jobs([case], REV, **{**args, **given})
+
+
+def step(job) -> list[str]:
+    return job["steps"][0]
+
+
+class CompeteJobs(unittest.TestCase):
+    def test_each_kind_of_comparator_is_a_job_whose_one_declaration_every_container_runs_under(self):
+        jobs, skipped = made()
+        by_kind = {job["env"]["COMPETE_KIND"]: job for job in jobs}
+        self.assertEqual(sorted(by_kind), ["dl", "suite"])
+        # The suite's stores at the suite's floor of 8 GB, the DL kit's at its JVM's 10 GB (compete.DL_MEMORY_GB).
+        for kind, memory in (("suite", 8), ("dl", 10)):
+            job = by_kind[kind]
+            self.assertEqual(job["containers"], [{"name": "compete", "memory_gb": memory, "cpus": 8}])
+            self.assertEqual((job["env"]["NRESE_SUITE_MEMORY_GB"], job["env"]["NRESE_SUITE_CPUS"],
+                              job["env"]["DOCKER_CPUS"]), (str(memory), "8", "8"))
+
+    def test_a_job_competes_only_its_own_comparators_on_the_named_build(self):
+        jobs, _ = made()
+        argv = {job["env"]["COMPETE_KIND"]: step(job) for job in jobs}
+        self.assertIn("oxigraph,jena", argv["suite"])
+        self.assertIn("hermit,elk", argv["dl"])
+        for job_argv in argv.values():
+            self.assertEqual(job_argv[-5:], [REV, "mixed", job_argv[-3], "3", job_argv[-1]])
+            self.assertIn("release-gate.sh build", job_argv[2])
+            # The suite times through its own client, built before compete runs (compete passes --skip-build).
+            self.assertLess(job_argv[2].index("benches/nrese-bench-harness/Cargo.toml"), job_argv[2].index("fast.py compete"))
+
+    def test_a_job_takes_one_git_input_its_checkout(self):
+        # The fleet stages one git input per job, its checkout (F150): a second would never be staged.
+        for job in made()[0]:
+            self.assertEqual(job["inputs"], [{"name": "checkout", "source": {"git": str(fast.ROOT), "rev": "b" * 40}}])
+
+    def test_a_named_build_is_held_only_when_the_harness_history_holds_it(self):
+        # release-gate.sh build REV runs in the job's checkout of the harness: a revision its history lacks (a
+        # release head on another line) is never found there, so no job is written for it (merge it in first).
+        head = compete_fleet.git_rev("HEAD")
+        parent = compete_fleet.git_rev("HEAD~1")
+        self.assertTrue(compete_fleet.held(parent, head))
+        self.assertTrue(compete_fleet.held(head, head))
+        self.assertFalse(compete_fleet.held(head, parent))
+        self.assertFalse(compete_fleet.held("0" * 40, head))
+
+    def test_what_these_jobs_cannot_run_is_listed_not_run(self):
+        # A licensed store needs its licence; a rewritten query set's printer asks its own memory.
+        jobs, skipped = made()
+        self.assertEqual(sorted(skipped), ["mixed graphdb:plain", "mixed qlever:rewritten"])
+        self.assertNotIn("graphdb", " ".join(" ".join(step(job)) for job in jobs))
+
+    def test_a_job_waits_on_free_capacity_and_never_starts_after_its_deadline(self):
+        for job in made(start_within_min=90)[0]:
+            self.assertEqual((job["purpose"], job["start_deadline_min"], job["requires"]["hosts"]),
+                             ("background", 90, ["lab"]))
+
+    def test_without_a_host_the_fleet_places_each_job_its_systems_together(self):
+        # A job is the unit of like with like: wherever the fleet puts it, all its systems share that host.
+        for job in made(host=None)[0]:
+            self.assertNotIn("hosts", job["requires"])
+            self.assertNotIn("pin_reason", job)
+            self.assertEqual(len(job["steps"]), 1)
+
+    def test_systems_narrow_the_comparators(self):
+        jobs, _ = made(systems={"hermit"})
+        self.assertEqual([job["env"]["COMPETE_KIND"] for job in jobs], ["dl"])
+        self.assertIn("hermit", step(jobs[0]))
+        self.assertNotIn("hermit,elk", step(jobs[0]))
+
+
+class UnmeasuredUnderADeclaration(unittest.TestCase):
+    def test_a_data_generator_runs_under_a_larger_declaration_a_measured_container_does_not(self):
+        # A generator's cap is a ceiling, not a measurement: under a job declaring 10 GB it takes the declaration.
+        declared = {"FLEET_JOB": "j", "NRESE_SUITE_MEMORY_GB": "10", "NRESE_SUITE_CPUS": "8"}
+        done = SimpleNamespace(returncode=0, stdout="", stderr="")
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, declared), \
+                patch.object(fast, "RUNTIME", "docker"), patch.object(fast, "SCRATCH", Path(tmp)), \
+                patch.object(fast, "pinned", side_effect=lambda tag: tag), \
+                patch.object(fast, "docker", return_value=done) as docker:
+            fast.container("gen", 8, ["true"], measured=False)
+            argv = docker.call_args.args[0]
+            self.assertEqual(argv[argv.index("--memory") + 1], f"{10 * 2**30}b")
+            with self.assertRaises(ValueError):
+                fast.container("case", 8, ["true"])
+
+
+if __name__ == "__main__":
+    unittest.main()

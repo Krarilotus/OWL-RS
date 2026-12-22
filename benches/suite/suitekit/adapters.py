@@ -579,7 +579,7 @@ class Qlever(Adapter):
     result_cache = True
 
     def images(self, ctx):
-        return [ctx.setting("QLEVER_IMAGE", "adfreiburg/qlever:commit-0998359ab0")]
+        return [ctx.setting("QLEVER_IMAGE", "adfreiburg/qlever:0.7.0")]
 
     def load(self, ctx, store, inputs, regime):
         fmt = "nt" if all_ntriples(inputs) else "nq" if all(i.endswith(".nq") for i in inputs) else "ttl"
@@ -639,7 +639,7 @@ class Oxigraph(Adapter):
     key = "oxigraph"
 
     def images(self, ctx):
-        return [ctx.setting("OXIGRAPH_IMAGE", "ghcr.io/oxigraph/oxigraph:0.5.13")]
+        return [ctx.setting("OXIGRAPH_IMAGE", "ghcr.io/oxigraph/oxigraph:0.5.14")]
 
     def load(self, ctx, store, inputs, regime, log_name="load.log"):
         files = [a for i in inputs for a in ("--file", i)]
@@ -671,10 +671,10 @@ class Jena(Adapter):
         return []
 
     def builds(self):
-        return [("nrese-bench/jena:6.2.0", "competitors/jena")]
+        return [("nrese-bench/jena:6.3.0", "competitors/jena")]
 
     def image(self, ctx):
-        return ctx.setting("JENA_IMAGE", "nrese-bench/jena:6.2.0")
+        return ctx.setting("JENA_IMAGE", "nrese-bench/jena:6.3.0")
 
     def in_memory(self, regime):
         return regime != "none"
@@ -852,7 +852,7 @@ class MillenniumDB(Adapter):
     runtimes = {"docker", "rootfs"}
 
     def images(self, ctx):
-        return [ctx.setting("MILLENNIUMDB_IMAGE", "nrese-bench/millenniumdb:ecbf6dd")]
+        return [ctx.setting("MILLENNIUMDB_IMAGE", "nrese-bench/millenniumdb:f1141c3")]
 
     def script_builds(self, ctx):
         # benches/sparql/images.sh millenniumdb: its source at MDB_COMMIT (the Dockerfile's default).

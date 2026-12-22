@@ -174,7 +174,11 @@ def run_args(root: Path | str, owner: str, name: str | None = None, memory: str 
     if declared_c and cpus is not None and _nano_cpus(cpus) != _nano_cpus(declared_c):
         raise ValueError(f"a container asking {cpus} CPUs in a fleet job that declares {declared_c} for its containers")
     cpus = declared_c or cpus
+    # Under a quiet slot every container started is the measurement's own (nrese.quiet, the slot's token), as every
+    # process it runs is: the slot's watcher (scripts/lib/quiet-watch.py) pauses a busy one of the job without it.
+    token = (os.environ if environ is None else environ).get("NRESE_QUIET_TOKEN")
     return ["run", *(name_args(name, root, owner, environ) if name else labels(root, owner, environ)),
+            *(["--label", f"nrese.quiet={token}"] if token else []),
             *(["--memory", memory, "--memory-swap", memory] if memory else []), *(["--cpus", str(cpus)] if cpus else [])]
 
 

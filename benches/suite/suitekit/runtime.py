@@ -595,10 +595,8 @@ class DockerRuntime(Runtime):
         # Every system on the same CPUs when a run asks for it (DOCKER_CPUS, e.g. "8"), given once, by
         # ns.run_args, as its memory: in a fleet job that declares CPUs, those (fleet Spec 9).
         cpus = os.environ.get("DOCKER_CPUS") or None
+        # Under a quiet slot, ns.run_args labels it the measurement's own (the watcher pauses the others).
         args = [ns.executable(), *ns.run_args(ROOT, OWNER, spec.name, spec.memory, cpus=cpus), "--init"]
-        # A measurement's own container: the quiet slot's watcher pauses the others.
-        if os.environ.get("NRESE_QUIET_TOKEN"):
-            args += ["--label", f"nrese.quiet={os.environ['NRESE_QUIET_TOKEN']}"]
         # A queue job's containers: its host's guard stops them with the job (the measurement queue before the fleet).
         if os.environ.get("QUEUE_JOB"):
             args += ["--label", f"nrese.queue={os.environ['QUEUE_JOB']}"]

@@ -8,13 +8,14 @@
 # images, `python benches/suite/suite.py images --digests [systems]` prints this table's lines.
 # Each system at its current stable release (since
 # 8 Nov 2026), its version and the day pinned beside it. Pulled and checked against the registry's
-# digest on 8 Nov 2026 (fleet jobs image-tags-1, image-digests-1). Licensed systems' pins name an
+# digest on 8 Nov 2026 (fleet jobs image-tags-1, image-digests-1); QLever and Oxigraph again on
+# 14 Dec 2026 (benches/competitors/README.md, pin changes). Licensed systems' pins name an
 # image, never a result.
 [pins]
-# QLever publishes no release tags: latest as of 8 Nov 2026 09:50 CET, = pr-3880.
-"adfreiburg/qlever:commit-0998359ab0" = "sha256:02acf43dddaf04ec440696ff24539a949c716b5ed79efe6afebfa4d574b1cd84"
-# Oxigraph 0.5.13, pinned 8 Nov 2026 (ghcr lists no digests: this one is the pull's).
-"ghcr.io/oxigraph/oxigraph:0.5.13" = "sha256:260454ee29c091d2cdb99dd156212594ff3127850627adb4cfdcd9b1e425d480"
+# QLever 0.7.0 (release of 4 Dec 2026), pinned 14 Dec 2026: the pull's digest, the registry's index digest.
+"adfreiburg/qlever:0.7.0" = "sha256:fb65a14a58af969dde7a1bcc2a225372735967f97573560d53a42ba73ca50c8a"
+# Oxigraph 0.5.14, pinned 14 Dec 2026 (ghcr lists no digests: this one is the pull's).
+"ghcr.io/oxigraph/oxigraph:0.5.14" = "sha256:85b1102114e7d6d234fe893adad291c6dfa2fb0967fe95c4761bf9d54b430f19"
 # Virtuoso Open Source 7.2.17, pinned 8 Nov 2026.
 "openlink/virtuoso-opensource-7:7.2.17" = "sha256:0dbe1ab4fa0cb7bbafc1f6c0c2b0a5d6f22d918dbd17672f2ddb24580aa6756a"
 # RDF4J 6.1.0 (Tomcat), pinned 8 Nov 2026.

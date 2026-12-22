@@ -75,6 +75,19 @@ def bench_volume() -> str:
 TARGET_VOLUME = ns.name("target", ROOT)
 CARGO_VOLUME = ns.shared("cargo")
 OWNER = "fast"
+
+
+def target_mount() -> str:
+    """What the containers mount as /target: the directory of prebuilt binaries a job names
+    (NRESE_TARGET_VOLUME, absolute), as the suite's adapters take it (adapters.target_mount), so
+    one harness times any revision's build; else this checkout's own build volume. A volume name
+    from outside is refused: another job's name would be its build to time."""
+    given = os.environ.get("NRESE_TARGET_VOLUME", "")
+    if not given:
+        return TARGET_VOLUME
+    if not os.path.isabs(given):
+        raise SystemExit(f"NRESE_TARGET_VOLUME={given}: a directory of binaries (absolute), not a volume name")
+    return given
 # Its scratch in the shared fast volume.
 VOLUME_SCRATCH = f"/fast/scratch/{ns.name('scratch', ROOT)}"
 # The host lock under which shared fast data is made (generated or concatenated): one job at a time.
@@ -183,7 +196,21 @@ def files(script: str) -> subprocess.CompletedProcess:
     mounts = ["-v", f"{data_volume()}:/fast", "-v", f"{bench_volume()}:/data:ro"]
     if fast_inputs() is not None:
         mounts += ["-v", f"{host_path(fast_inputs())}:/inputs:ro"]
-    return docker(["run", "--rm", *mounts, "alpine", "sh", "-c", script])
+    return docker([*run_args(), "--rm", *mounts, "alpine", "sh", "-c", script])
+
+
+def run_args(name: str | None = None, memory: str | None = None, cpus: str | None = None) -> list[str]:
+    """`docker run` for every container fast.py and compete.py start: the suite's one launcher (ns.run_args).
+    In a fleet job declaring its containers, each carries the job's label and the declared memory and CPUs,
+    and a container asking another size is refused before it starts (the fleet would stop the step at it).
+    Under fast's quiet slot (its token in ENV), each is the measurement's own."""
+    token = {"NRESE_QUIET_TOKEN": ENV["NRESE_QUIET_TOKEN"]} if ENV.get("NRESE_QUIET_TOKEN") else {}
+    return ns.run_args(ROOT, OWNER, name, memory, environ={**os.environ, **token}, cpus=cpus)
+
+
+def cpus() -> str | None:
+    """Every measured container's CPUs, where a run gives all the same (DOCKER_CPUS, as the suite)."""
+    return os.environ.get("DOCKER_CPUS")
 
 
 def docker(args: list[str], timeout: float | None = None, capture: bool = True) -> subprocess.CompletedProcess:
@@ -198,20 +225,9 @@ def capped(gb: float) -> float:
     return min(gb, float(limit)) if limit else gb
 
 
-def quiet_label() -> list[str]:
-    """The quiet slot's token as a container label: the measurement's own containers."""
-    token = ENV.get("NRESE_QUIET_TOKEN") or os.environ.get("NRESE_QUIET_TOKEN")
-    labels = ["--label", f"nrese.quiet={token}"] if token else []
-    # A queue job's containers: its host's guard stops them with the job (the measurement queue before the fleet).
-    if os.environ.get("QUEUE_JOB"):
-        labels += ["--label", f"nrese.queue={os.environ['QUEUE_JOB']}"]
-    return labels
-
-
-def cpu_args() -> list[str]:
-    """`--cpus N` when a run gives every container the same CPUs (DOCKER_CPUS, as the suite)."""
-    cpus = os.environ.get("DOCKER_CPUS")
-    return ["--cpus", cpus] if cpus else []
+def queue_label() -> list[str]:
+    """A queue job's containers: its host's guard stops them with the job (the measurement queue before the fleet)."""
+    return ["--label", f"nrese.queue={os.environ['QUEUE_JOB']}"] if os.environ.get("QUEUE_JOB") else []
 
 
 @contextlib.contextmanager
@@ -381,9 +397,11 @@ def container(kind: str, cap_gb: float, command: list[str], env: dict | None = N
     SCRATCH.mkdir(parents=True, exist_ok=True)
     if runtime() == "native":
         return process(name, cap_gb, command, env, timeout, measured)
-    argv = ["run", "--rm", *ns.name_args(name, ROOT, OWNER), f"--memory={cap_gb}g", f"--memory-swap={cap_gb}g", *cpu_args(),
-            *quiet_label(),
-            "-v", f"{TARGET_VOLUME}:/target:ro", "-v", f"{data_volume()}:/fast",
+    memory, declared = f"{cap_gb}g", ns.declared_memory()
+    if not measured and declared and ns._bytes(memory) <= ns._bytes(declared):
+        memory = declared  # an unmeasured container's cap (a generator's) is a ceiling: a job's larger one is kept
+    argv = [*run_args(name, memory, cpus()), "--rm", *queue_label(),
+            "-v", f"{target_mount()}:/target:ro", "-v", f"{data_volume()}:/fast",
             "-v", f"{bench_volume()}:/data:ro", "-v", f"{host_path(ROOT)}:/src:ro",
             "-v", f"{host_path(SCRATCH)}:/out"]
     for key, value in (env or {}).items():
@@ -623,15 +641,15 @@ def build(args) -> int:
     if runtime() == "native":
         sys.exit("the native runtime builds nothing: a build host's binaries come in NRESE_FAST_BIN "
                  "(scripts/cargo-guarded.sh build --release --locked with the packages of fast.py BUILD)")
+    if os.environ.get("NRESE_TARGET_VOLUME"):
+        sys.exit("a named build (NRESE_TARGET_VOLUME) is timed as it is: fast.py builds nothing")
     pin_images([rust_image()])
     jobs =os.environ.get("CARGO_BUILD_JOBS", "4")
     cap = os.environ.get("NRESE_MEMORY_CAP_GB", "8")
     docker(ns.volume("create", TARGET_VOLUME, ROOT, OWNER))
     print(f"build volume {TARGET_VOLUME} (fast.py clean --build removes it)", flush=True)
     for packages in BUILD:
-        command = ["run", "--rm", *ns.name_args(ns.name("fast-build", ROOT), ROOT, OWNER),
-                   f"--memory={cap}g", f"--memory-swap={cap}g",
-                   f"--cpus={jobs}", "-v", f"{host_path(ROOT)}:/src:ro", "-v", f"{TARGET_VOLUME}:/target",
+        command = [*run_args(ns.name("fast-build", ROOT), f"{cap}g", jobs), "--rm", "-v", f"{host_path(ROOT)}:/src:ro", "-v", f"{TARGET_VOLUME}:/target",
                    "-v", f"{CARGO_VOLUME}:/usr/local/cargo/registry", "-e", "CARGO_TARGET_DIR=/target",
                    "-e", f"CARGO_BUILD_JOBS={jobs}", "-e", f"NRESE_MEMORY_CAP_GB={cap}", "-w", "/src", pinned(rust_image()),
                    "bash", "scripts/cargo-guarded.sh", "build", "--release", "--locked", "--quiet", *packages]
@@ -925,8 +943,8 @@ def ensure_ore(name: str):
     print(f"  converting {name} to N-Triples", flush=True)
     script = (f"mkdir -p /fast/ore && cp /ore/{name}.owl /fast/ore/{name}.owl && "
               f"printf '{name}\\tconvert\\tntriples\\t/fast/ore/{name}.owl\\n' > /fast/ore/{name}.manifest.tsv")
-    docker(["run", "--rm", "-v", f"{data_volume()}:/fast", "-v", f"{host_path(ore_dir())}:/ore:ro", "alpine", "sh", "-c", script])
-    docker(["run", "--rm", "--memory=10g", "-v", f"{data_volume()}:/fast", pinned(dl_image()), "batch",
+    docker([*run_args(), "--rm", "-v", f"{data_volume()}:/fast", "-v", f"{host_path(ore_dir())}:/ore:ro", "alpine", "sh", "-c", script])
+    docker([*run_args(memory="10g"), "--rm", "-v", f"{data_volume()}:/fast", pinned(dl_image()), "batch",
             f"/fast/ore/{name}.manifest.tsv", f"/fast/ore/{name}.results.tsv", "/fast/ore", "600"], timeout=900)
     files(f"rm -f /fast/ore/{name}.owl /fast/ore/{name}.manifest.tsv /fast/ore/{name}.results.tsv")
     if files(f"test -s {target}").returncode != 0:

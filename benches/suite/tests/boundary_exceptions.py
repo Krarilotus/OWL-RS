@@ -120,7 +120,7 @@ STARTS = {
     ("benches/fast/release_gate.py", "stop_tree", "subprocess.run", "['taskkill', '/T', '/F', '/PID', str(process.pid)]"),
     ("benches/suite/suitekit/processes.py", "stop", "subprocess.run", "['taskkill', '/T', '/F', '/PID', str(process.pid)]"),
     # Fixed Docker commands convert or generate input data.
-    ("benches/reasoning/datalog/datalog.py", "prepare_oxford", "subprocess.run", "['docker', 'run', '--rm', '-u', f'{os.getuid()}:{os.getgid()}', '-v', f'{staging}:/in:ro', '--entrypoint', '/opt/apache-jena-6.2.0/bin/riot', 'nrese-bench/jena:6.2.0', '--quiet', '--output=nt', f'/in/{turtle}']"),
+    ("benches/reasoning/datalog/datalog.py", "prepare_oxford", "subprocess.run", "['docker', 'run', '--rm', '-u', f'{os.getuid()}:{os.getgid()}', '-v', f'{staging}:/in:ro', '--entrypoint', '/opt/apache-jena-6.3.0/bin/riot', 'nrese-bench/jena:6.3.0', '--quiet', '--output=nt', f'/in/{turtle}']"),
     ("benches/reasoning/maintenance/maintenance.py", "prepare", "subprocess.run", "['docker', 'run', '--rm', '-u', f'{os.getuid()}:{os.getgid()}', '-v', f'{out}:/out', '-w', '/out', 'nrese-bench/lubm-uba', '-u', str(n + 1), '-f', 'NTRIPLES', '--consolidate', 'Maximal', '-t', '8', '-q', '-o', '/out/gen']"),
     # Git tree and blob streams for a new scratch checkout.
     ("benches/suite/suitekit/driver.py", "export_commit", "subprocess.run", "[*git, 'ls-tree', '-r', '-z', '--full-tree', commit]"),

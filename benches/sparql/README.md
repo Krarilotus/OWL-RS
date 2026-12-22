@@ -43,8 +43,8 @@ system (QLever's 26 GB for queries becomes 23 GB, its 6 GB cache 5 GB; NRESE get
 |---|---|---|
 | QLever | image `adfreiburg/qlever` commit 3d7f1e9 (29 Sep 2026); index settings `{"num-triples-per-batch": 1000000}`, vocabulary `in-memory-compressed`; server `-m 26G -c 6G -s 180s`, runtime `group-by-hash-map-enabled=true` (the paper's Qleverfile) | as for DBLP, memory for the 100 M set |
 | Virtuoso | 7.2.17; `NumberOfBuffers` 2720000, `MaxDirtyBuffers` 2000000 (virtuoso.ini's values for 32 GB, the paper's) | the same buffers; `ServerThreads` 100 and `ThreadsPerQuery` 8 as the report's virtuoso.ini |
-| MillenniumDB | built from ecbf6dd (the paper's commit) on Ubuntu 24.04 ([../competitors/millenniumdb/Dockerfile](../competitors/millenniumdb/Dockerfile)); `--threads 2 --versioned-buffer 22GB --unversioned-buffer 2GB --strings-static 4GB --strings-dynamic 4GB --timeout 180` | - |
-| Jena | 6.2.0, `tdb2.xloader` as the paper loads DBLP; Fuseki `--timeout` at the query limit; heap within the container | `tdb2.tdbloader` |
+| MillenniumDB | built from release v1.1.1 (f1141c3; the paper ran ecbf6dd) on Ubuntu 24.04 ([../competitors/millenniumdb/Dockerfile](../competitors/millenniumdb/Dockerfile)); `--threads 2 --versioned-buffer 22GB --unversioned-buffer 2GB --strings-static 4GB --strings-dynamic 4GB --timeout 180` | - |
+| Jena | 6.3.0, `tdb2.xloader` as the paper loads DBLP; Fuseki `--timeout` at the query limit; heap within the container | `tdb2.tdbloader` |
 | NRESE | on-disk store; the memory QLever's configuration gives its queries, per query and in all (`QUERY_MEMORY_MIB`, `TOTAL_QUERY_MEMORY_MIB`; 23 GB on the timed host) | the same |
 
 The settings are environment variables of the suite's adapters (`QLEVER_INDEX_SETTINGS`,
