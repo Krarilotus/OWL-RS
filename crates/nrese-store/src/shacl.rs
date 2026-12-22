@@ -316,7 +316,8 @@ fn changes_graph(tx: &Transaction<'_>, graph: TermId) -> bool {
 /// whether or not the SHACL gate is on ([`StoreError::ShaclShapes`], one message per
 /// problem, as `view`'s committer may be told them: [`EvidenceView::shapes_error`]).
 /// Where it changes them, the shapes it leaves: their number, nested ones included, and
-/// whether they can report nothing ([`Shapes::is_vacuous`]), kept with the publication.
+/// whether they can report nothing ([`Shapes::is_vacuous`]) or check nothing
+/// ([`Shapes::has_active_obligations`]), kept with the publication.
 ///
 /// [`EvidenceView::shapes_error`]: crate::mutation::evidence::EvidenceView::shapes_error
 pub(crate) fn managed_shapes(
@@ -442,7 +443,9 @@ fn introduced_in<V: ValidationView>(
             data,
             resources,
         )?;
-        let cause = if shapes_after.borrow().is_vacuous() {
+        // A data write's own check keeps `is_vacuous` below: there `no-shapes` is refused
+        // under `refuse`, and that outcome stays as it is.
+        let cause = if !shapes_after.borrow().has_active_obligations() {
             Some(ShaclCause::NoShapes)
         } else if !clean {
             Some(ShaclCause::ShapesChange)
@@ -798,12 +801,27 @@ pub struct ShaclGateState {
     /// Whether the shapes can report nothing: no shape and no `sh:entailment`. An enforcing
     /// gate then has no validation decision. `None` where a count isn't available.
     pub vacuous: Option<bool>,
+    /// Whether the shapes check anything: an active shape with a target, or an
+    /// `sh:entailment` ([`Shapes::has_active_obligations`]). `None` where a count isn't
+    /// available.
+    pub obligations: Option<bool>,
     /// Why the shapes weren't counted.
     pub not_counted: Option<String>,
 }
 
-/// The result of compiling the watched graph, without the compiled shapes.
-pub(crate) struct ShapesCounted(pub(crate) Result<(usize, bool), Box<str>>);
+/// The result of compiling the watched graph, without the compiled shapes: their number,
+/// whether they are vacuous, and whether they have active obligations.
+pub(crate) struct ShapesCounted(pub(crate) Result<(usize, bool, bool), Box<str>>);
+
+impl ShapesCounted {
+    pub(crate) fn of(shapes: &Shapes) -> Self {
+        Self(Ok((
+            shapes.len(),
+            shapes.is_vacuous(),
+            shapes.has_active_obligations(),
+        )))
+    }
+}
 
 /// A display bound for the info response and its startup log. Validation reports all errors.
 pub(crate) const SHAPES_DIAGNOSTIC_BYTES: usize = 512;
@@ -902,21 +920,21 @@ impl StoreService {
                 cancel.as_ref(),
             );
             match result {
-                Some(Ok(shapes)) => Ok((shapes.len(), shapes.is_vacuous())),
-                Some(Err(errors)) => Err(not_compiled(&errors)),
+                Some(Ok(shapes)) => ShapesCounted::of(&shapes),
+                Some(Err(errors)) => ShapesCounted(Err(not_compiled(&errors))),
                 None => {
                     defer(&self.shapes_deferred.stopped, cell.changed_at());
                     return;
                 }
             }
         } else {
-            Ok((0, true))
+            ShapesCounted(Ok((0, true, false)))
         };
         if stop.check().is_err() {
             defer(&self.shapes_deferred.stopped, cell.changed_at());
             return;
         }
-        cell.keep(std::sync::Arc::new(ShapesCounted(counted)));
+        cell.keep(std::sync::Arc::new(counted));
     }
 
     /// The SHACL gate's state ([`ShaclGateState`]): its policy and the shapes as kept,
@@ -937,10 +955,13 @@ impl StoreService {
                 .expect("shapes count")
                 .0
         });
-        let (shapes, vacuous, not_counted) = match counted {
-            Some(Ok((shapes, vacuous))) => (Some(*shapes), Some(*vacuous), None),
-            Some(Err(why)) => (None, None, Some(why.to_string())),
+        let (shapes, vacuous, obligations, not_counted) = match counted {
+            Some(Ok((shapes, vacuous, obligations))) => {
+                (Some(*shapes), Some(*vacuous), Some(*obligations), None)
+            }
+            Some(Err(why)) => (None, None, None, Some(why.to_string())),
             None => (
+                None,
                 None,
                 None,
                 Some(self.shapes_deferred.why(cell.changed_at()).to_owned()),
@@ -952,14 +973,15 @@ impl StoreService {
             revision: cell.changed_at(),
             shapes,
             vacuous,
+            obligations,
             not_counted,
         }
     }
 
     /// Logs the SHACL gate of `repository` at its start: its policy and its shapes. Warns
-    /// when a gate that is on checks nothing: no shapes are compiled from the shapes graph
-    /// (every write passes it), or its shapes don't compile (every write is refused until
-    /// the shapes graph is repaired or replaced).
+    /// when a gate that is on checks nothing: no shapes are compiled from the shapes graph,
+    /// or none is active with a target (every write passes it), or its shapes don't compile
+    /// (every write is refused until the shapes graph is repaired or replaced).
     pub fn log_shacl_gate_state(&self, repository: &str) {
         let state = self.shacl_gate_state();
         let gate = state.gate.name();
@@ -972,6 +994,13 @@ impl StoreService {
                 severity,
                 shapes = state.shapes,
                 "SHACL gate: no shapes are compiled from the shapes graph, so it checks nothing"
+            ),
+            (Some(_), _) if on && state.obligations == Some(false) => tracing::warn!(
+                repository,
+                gate,
+                severity,
+                shapes = state.shapes,
+                "SHACL gate: no active shape has a target, so it checks nothing"
             ),
             (None, _)
                 if on

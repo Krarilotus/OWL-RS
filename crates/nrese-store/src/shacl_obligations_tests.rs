@@ -116,3 +116,50 @@ fn under_refuse_the_same_writes_are_admitted() {
         assert_eq!(store.current_revision(), before + 2, "{case}");
     }
 }
+
+/// The gate's kept state says whether the stored shapes check anything, the predicate's own
+/// table; `vacuous` keeps its meaning (no shape and no `sh:entailment`).
+#[test]
+fn the_kept_state_says_whether_the_shapes_check_anything() {
+    let shape = "ex:S a sh:NodeShape ; sh:property [ sh:path ex:p ; sh:maxCount 0 ]";
+    for (case, statements, obligations, vacuous) in [
+        ("no shapes graph", None, false, true),
+        (
+            "an active shape with a target",
+            Some(format!("{shape} ; sh:targetNode ex:s .")),
+            true,
+            false,
+        ),
+        (
+            "a deactivated shape with a target",
+            Some(format!(
+                "{shape} ; sh:targetNode ex:s ; sh:deactivated true ."
+            )),
+            false,
+            false,
+        ),
+        (
+            "a shape without a target",
+            Some(format!("{shape} .")),
+            false,
+            false,
+        ),
+        (
+            "an sh:entailment alone",
+            Some("ex:graph sh:entailment <http://www.w3.org/ns/entailment/RDFS> .".to_owned()),
+            true,
+            false,
+        ),
+    ] {
+        let store = StoreService::new(StoreConfig::in_memory()).expect("store");
+        if let Some(statements) = statements {
+            let insert = format!("{PREFIXES} INSERT DATA {{ {} }}", shapes(&statements));
+            store
+                .update_ungated(&SparqlUpdateRequest::new(insert))
+                .expect(case);
+        }
+        let state = store.shacl_gate_state();
+        assert_eq!(state.obligations, Some(obligations), "{case}: {state:?}");
+        assert_eq!(state.vacuous, Some(vacuous), "{case}: {state:?}");
+    }
+}

@@ -42,6 +42,14 @@ impl Shapes {
         self.shapes.is_empty() && self.entailments.is_empty()
     }
 
+    /// Whether validating against these shapes checks anything: an active shape with a
+    /// target, where every validation starts (SHACL §2.1), or an `sh:entailment`, a failure
+    /// of every validation. Deactivated shapes and shapes without a target don't count: they
+    /// are reached only from these.
+    pub fn has_active_obligations(&self) -> bool {
+        !self.entailments.is_empty() || self.targeted().next().is_some()
+    }
+
     /// Whether any shape, nested ones included, has a SHACL-SPARQL constraint (`sh:sparql`
     /// or a SPARQL-based constraint component): validating it evaluates queries over the
     /// view's [`nrese_sparql::ReadView::evaluation_snapshot`], not through its quad reads,
