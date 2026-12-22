@@ -65,7 +65,8 @@ pub fn validate<V: ReadView + Sync>(
     data: Selection,
     resources: &Resources,
 ) -> Result<ValidationReport, QueryEvaluationError> {
-    let (raw, failures, held) = validate::validate_raw(view, shapes, data, resources, false)?;
+    let (raw, failures, held) =
+        validate::validate_raw(view, shapes, data, resources, false, false)?;
     // The raw results are freed as they are decoded, then their charge returned.
     let report = report::decode(view, shapes, raw, failures, resources);
     drop(held);

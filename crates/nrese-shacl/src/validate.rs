@@ -182,7 +182,8 @@ fn path_bytes(path: &Path) -> usize {
 /// then their charge returned.
 pub(crate) struct Failures {
     pub(crate) list: Vec<String>,
-    /// The key of each focus-node failure, `list[graph_wide..]`'s, in its order.
+    /// The key of each focus-node failure, `list[graph_wide..]`'s, in its order, where the
+    /// validator was keyed ([`Validator::keyed`]); else none.
     pub(crate) keys: Vec<FailureKey>,
     pub(crate) held: Reservation,
     /// How many of `list`'s first entries are graph-wide (an unsupported `sh:entailment`):
@@ -192,58 +193,87 @@ pub(crate) struct Failures {
 
 /// A focus-node failure as it is compared across two compilations (design 9a §6.3): the
 /// shape's node, the focus node and the constraint, its `sh:sourceConstraint` or, for a
-/// component's validator, the component with its parameters' values. Its text is not part
-/// of it: two constraints can fail with the same words. Terms by id, of the one dictionary
-/// both states share.
-#[derive(Clone, PartialEq, Eq, Hash)]
+/// component's validator, the component with its parameters' predicates and values
+/// ([`crate::model::SparqlCheck::constraint`]). Its text is not part of it: two constraints
+/// can fail with the same words. Terms by id, of the one dictionary both states share.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct FailureKey {
     shape: TermId,
     focus: TermId,
     source: Option<TermId>,
     component: Component,
-    parameters: Box<[TermId]>,
+    parameters: Box<[(TermId, TermId)]>,
 }
 
-/// The size a failure is charged at where it is kept ([`charge_to`]), and released at: its
-/// text, and its key where it has a focus node, each slot twice (for the vectors' growth).
-pub(crate) fn failure_bytes(failure: &str, key: Option<&FailureKey>) -> usize {
-    let key = key.map_or(0, |key| {
-        2 * std::mem::size_of::<FailureKey>() + std::mem::size_of_val(&*key.parameters)
-    });
-    2 * std::mem::size_of::<String>() + failure.len() + key
+/// The size a failure's text is charged at where it is kept ([`charge_to`]), and released
+/// at: its slot twice (for the vector's growth), and the text.
+pub(crate) fn failure_bytes(failure: &str) -> usize {
+    2 * std::mem::size_of::<String>() + failure.len()
 }
 
-/// A later validation's focus-node failures by key, each with how many of it the earlier
-/// side has matched, never more than the later side has: as large as the later failures'
-/// keys, each charged before it is added. The earlier side's evaluations match only while
-/// the map is open ([`Matches::open`]).
+/// The size a failure's key is charged at, where one is kept for a comparison
+/// ([`KeptFailures::Keyed`]), and released at when it is freed ([`subtract`]): its slot
+/// twice, and its parameters.
+fn key_bytes(key: &FailureKey) -> usize {
+    2 * std::mem::size_of::<FailureKey>() + std::mem::size_of_val(&*key.parameters)
+}
+
+/// How many entries the indexing and the subtraction of failures take between checks of
+/// their resources.
+const CHECK_EVERY: usize = 1024;
+
+/// A later validation's focus-node failures by key, each taken by at most one earlier
+/// failure with its key, so what the earlier side matches doesn't depend on the order its
+/// evaluations run in. Indexed once every later failure is made ([`Matches::index`]); the
+/// earlier side's evaluations match only while it is open ([`Matches::open`]).
 pub(crate) struct Matches {
-    counts: std::sync::Mutex<HashMap<FailureKey, (usize, usize)>>,
+    index: OnceLock<Index>,
     open: std::sync::atomic::AtomicBool,
     held: std::sync::Mutex<Reservation>,
+}
+
+/// The later failures' keys, the positions of the keys in key order, and whether the
+/// failure at each of those is taken.
+struct Index {
+    keys: Vec<FailureKey>,
+    order: Vec<usize>,
+    taken: Vec<std::sync::atomic::AtomicBool>,
 }
 
 impl Matches {
     pub(crate) fn new(resources: &Resources) -> Self {
         Self {
-            counts: std::sync::Mutex::default(),
+            index: OnceLock::new(),
             open: std::sync::atomic::AtomicBool::new(true),
             held: std::sync::Mutex::new(Reservation::new(Arc::new(resources.memory.part()))),
         }
     }
 
-    /// Adds `keys`, of the later side's failures, each charged first (with its entry's slot
-    /// twice, for the map's growth).
-    pub(crate) fn add(&self, keys: &[FailureKey]) -> Result<(), QueryEvaluationError> {
-        let entry = 2 * (std::mem::size_of::<(FailureKey, (usize, usize))>() + 1);
-        let bytes = keys
-            .iter()
-            .map(|key| entry + std::mem::size_of_val(&*key.parameters));
-        lock(&self.held).charge(bytes.sum())?;
-        let mut counts = lock(&self.counts);
-        for key in keys {
-            counts.entry(key.clone()).or_default().0 += 1;
+    /// Takes `keys`, the later side's, and sorts their positions by key, each position
+    /// charged first; checks `resources` as it goes and around the sort.
+    pub(crate) fn index(
+        &self,
+        keys: Vec<FailureKey>,
+        resources: &Resources,
+    ) -> Result<(), QueryEvaluationError> {
+        let position = std::mem::size_of::<usize>() + std::mem::size_of::<bool>();
+        lock(&self.held).charge(keys.len() * position)?;
+        let (mut order, mut taken) = (
+            Vec::with_capacity(keys.len()),
+            Vec::with_capacity(keys.len()),
+        );
+        for at in 0..keys.len() {
+            if at % CHECK_EVERY == 0 {
+                resources.check()?;
+            }
+            order.push(at);
+            taken.push(std::sync::atomic::AtomicBool::new(false));
         }
+        resources.check()?;
+        order.sort_unstable_by(|&a, &b| keys[a].cmp(&keys[b]));
+        resources.check()?;
+        let indexed = self.index.set(Index { keys, order, taken });
+        assert!(indexed.is_ok(), "the later failures are indexed once");
         Ok(())
     }
 
@@ -252,15 +282,26 @@ impl Matches {
         self.open.store(open, std::sync::atomic::Ordering::Release);
     }
 
-    /// An earlier failure with `key`: it matches a later one with the same key not yet matched.
+    /// An earlier failure with `key`: it takes a later one with the same key not yet taken.
     fn matched(&self, key: &FailureKey) {
-        if !self.open.load(std::sync::atomic::Ordering::Acquire) {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        if !self.open.load(Acquire) {
             return;
         }
-        if let Some((later, matched)) = lock(&self.counts).get_mut(key)
-            && *matched < *later
-        {
-            *matched += 1;
+        let Some(index) = self.index.get() else {
+            return;
+        };
+        let first = index.order.partition_point(|&at| index.keys[at] < *key);
+        for (position, &at) in index.order.iter().enumerate().skip(first) {
+            if index.keys[at] != *key {
+                return;
+            }
+            if index.taken[position]
+                .compare_exchange(false, true, AcqRel, Acquire)
+                .is_ok()
+            {
+                return;
+            }
         }
     }
 }
@@ -271,43 +312,52 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Takes from `failures` a focus-node failure for each one of its key the earlier side
-/// matched: what is left is the change's, the graph-wide failures whole. It polls
-/// `resources` as it goes, returns the charge of what it removes and shrinks the lists to
-/// what they keep, then frees `matches` and returns its charge.
+/// Takes from `failures` each focus-node failure an earlier one took: what is left is the
+/// change's, the graph-wide failures whole. Every key is freed, with the texts it removes,
+/// then their charge returned; it polls `resources` as it goes, then frees `matches` and
+/// returns its charge.
 pub(crate) fn subtract(
     failures: &mut Failures,
     matches: Matches,
     resources: &Resources,
 ) -> Result<(), QueryEvaluationError> {
-    let Matches { counts, held, .. } = matches;
-    let mut counts = counts
+    let Matches { index, held, .. } = matches;
+    let mut held = held
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Which failures were taken, in their own order.
+    let (keys, taken) = match index.into_inner() {
+        Some(Index { keys, order, taken }) => {
+            held.charge(keys.len() * std::mem::size_of::<bool>())?;
+            let mut removed = vec![false; keys.len()];
+            for (position, (&at, taken)) in order.iter().zip(&taken).enumerate() {
+                if position % CHECK_EVERY == 0 {
+                    resources.check()?;
+                }
+                removed[at] = taken.load(std::sync::atomic::Ordering::Acquire);
+            }
+            (keys, removed)
+        }
+        None => (std::mem::take(&mut failures.keys), Vec::new()),
+    };
     let wide = failures.graph_wide;
     let (mut kept, mut released) = (wide, 0);
     for at in wide..failures.list.len() {
-        if at % 1024 == 0 {
+        if at % CHECK_EVERY == 0 {
             resources.check()?;
         }
-        let key = &failures.keys[at - wide];
-        if let Some((_, matched)) = counts.get_mut(key)
-            && *matched > 0
-        {
-            *matched -= 1;
-            released += failure_bytes(&failures.list[at], Some(key));
+        released += keys.get(at - wide).map_or(0, key_bytes);
+        if taken.get(at - wide).copied().unwrap_or(false) {
+            released += failure_bytes(&failures.list[at]);
             continue;
         }
         failures.list.swap(kept, at);
-        failures.keys.swap(kept - wide, at - wide);
         kept += 1;
     }
     failures.list.truncate(kept);
-    failures.keys.truncate(kept - wide);
     failures.list.shrink_to_fit();
-    failures.keys.shrink_to_fit();
+    drop((keys, taken));
     failures.held.release(released);
-    drop(counts);
     drop(held);
     resources.check()
 }
@@ -315,7 +365,11 @@ pub(crate) fn subtract(
 /// Which failures a validator keeps.
 #[derive(Clone, Copy)]
 enum KeptFailures<'a> {
+    /// Every failure's text, and no key: nothing compares them.
     All,
+    /// Every failure's text, and each focus-node one's key, for a comparison with another
+    /// state's ([`Validator::keyed`]).
+    Keyed,
     /// None is made or charged ([`validate_raw_results`]).
     None,
     /// None is kept: each focus-node failure is matched against the later side's, by key,
@@ -364,18 +418,22 @@ impl TaskResults {
 /// `resources`' envelope. Focus nodes are validated in parallel; the results keep the
 /// sequential order. A stop of `resources` is the outcome instead
 /// ([`Validator::into_failures`]). `compares`: the results will be compared with another
-/// state's ([`Validator::comparing`]).
+/// state's ([`Validator::comparing`]); `keyed`: the failures too ([`Validator::keyed`]).
 pub(crate) fn validate_raw<V: ReadView + Sync>(
     view: &V,
     shapes: &Shapes,
     data: Selection,
     resources: &Resources,
     compares: bool,
+    keyed: bool,
 ) -> Result<Kept, QueryEvaluationError> {
     resources.check()?;
     let mut validator = Validator::new(view, shapes, data, resources);
     if compares {
         validator = validator.comparing();
+    }
+    if keyed {
+        validator = validator.keyed();
     }
     let results = validate_every_focus(&validator, shapes);
     let (failures, held) = validator.into_failures()?;
@@ -682,7 +740,10 @@ impl<'a, V: ReadView> Validator<'a, V> {
         }
         // The shapes graph's `sh:entailment` values are failures of every validation (SHACL
         // §1.5: no entailment regime is supported), the first ones, charged as the others are.
-        if matches!(validator.keep_failures, KeptFailures::All) {
+        if matches!(
+            validator.keep_failures,
+            KeptFailures::All | KeptFailures::Keyed
+        ) {
             for &regime in &shapes.entailments {
                 let regime = graph
                     .decode(regime)
@@ -694,7 +755,7 @@ impl<'a, V: ReadView> Validator<'a, V> {
                 if charge_to(
                     &validator.held_failures,
                     &validator.stop,
-                    failure_bytes(&failure, None),
+                    failure_bytes(&failure),
                 ) {
                     let failures = validator.failures.get_mut();
                     let failures = failures.unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -722,6 +783,15 @@ impl<'a, V: ReadView> Validator<'a, V> {
     /// [`validate_shapes_change`]: crate::validate_shapes_change
     pub(crate) fn comparing(mut self) -> Self {
         self.compares = true;
+        self
+    }
+
+    /// The validator, keeping each focus-node failure's key beside its text, charged with it,
+    /// for a comparison with another state's failures ([`Matches`]); without it none is made.
+    pub(crate) fn keyed(mut self) -> Self {
+        if matches!(self.keep_failures, KeptFailures::All) {
+            self.keep_failures = KeptFailures::Keyed;
+        }
         self
     }
 
@@ -867,15 +937,11 @@ impl<'a, V: ReadView> Validator<'a, V> {
         lock(&self.failures).1.len()
     }
 
-    /// Adds its focus-node failures from the `from`th on to `matches`: how many.
-    pub(crate) fn match_later(
-        &self,
-        from: usize,
-        matches: &Matches,
-    ) -> Result<usize, QueryEvaluationError> {
-        let failures = lock(&self.failures);
-        matches.add(&failures.1[from..])?;
-        Ok(failures.1.len() - from)
+    /// Indexes its focus-node failures' keys in `matches` ([`Matches::index`]), which holds
+    /// them from then on; they keep their charge, which [`subtract`] returns.
+    pub(crate) fn index_failures(&self, matches: &Matches) -> Result<(), QueryEvaluationError> {
+        let keys = std::mem::take(&mut lock(&self.failures).1);
+        matches.index(keys, self.resources)
     }
 
     /// Whether a stop was met: the results made are then dropped before the validator (and
@@ -1288,22 +1354,21 @@ impl<'a, V: ReadView> Validator<'a, V> {
             messages,
         };
         let failure = |problem: &str, parameters: &[(nrese_rdf::Variable, TermId)]| {
-            // Where failures are thrown away, none is made.
-            if matches!(self.keep_failures, KeptFailures::None) {
-                return;
-            }
-            let key = FailureKey {
+            let key = || FailureKey {
                 shape: shape.node,
                 focus,
                 source: check.source,
                 component: check.component,
-                parameters: parameters.iter().map(|(_, value)| *value).collect(),
+                parameters: check.constraint(parameters),
             };
-            // The state before's is matched by its key, its text never made.
-            if let KeptFailures::Matching(matches) = self.keep_failures {
-                matches.matched(&key);
-                return;
-            }
+            let key = match self.keep_failures {
+                // Where failures are thrown away, none is made.
+                KeptFailures::None => return,
+                // The state before's is matched by its key, its text never made.
+                KeptFailures::Matching(matches) => return matches.matched(&key()),
+                KeptFailures::All => None,
+                KeptFailures::Keyed => Some(key()),
+            };
             let at = self
                 .graph
                 .decode(focus)
@@ -1311,14 +1376,11 @@ impl<'a, V: ReadView> Validator<'a, V> {
             let failure = format!("a SPARQL constraint at focus node {at}: {problem}");
             // Charged first, to the failures' own charge, which the report takes over with
             // them.
-            if charge_to(
-                &self.held_failures,
-                &self.stop,
-                failure_bytes(&failure, Some(&key)),
-            ) {
+            let bytes = failure_bytes(&failure) + key.as_ref().map_or(0, key_bytes);
+            if charge_to(&self.held_failures, &self.stop, bytes) {
                 let mut failures = lock(&self.failures);
                 failures.0.push(failure);
-                failures.1.push(key);
+                failures.1.extend(key);
             }
         };
         // Each combination of the parameters' values is a constraint of its own (SHACL §6.2),
