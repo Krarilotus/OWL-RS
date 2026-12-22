@@ -30,7 +30,7 @@ fn statements(from: usize) -> Vec<Quad> {
 /// the largest inline window: printed for the contracts page.
 #[test]
 fn a_change_of_rights_publishes_after_a_write_publishing_under_them() {
-    let system = StoreService::new(StoreConfig::in_memory()).unwrap();
+    let system = crate::SystemStore::new(StoreConfig::in_memory()).unwrap();
     let access = Arc::new(AccessControl::open(system, "urn:nrese:").unwrap());
     let reason = "test";
     access
@@ -84,7 +84,7 @@ fn a_change_of_rights_publishes_after_a_write_publishing_under_them() {
 /// no grant of the state's.
 #[test]
 fn a_check_requires_the_grant_that_admitted_its_write() {
-    let system = StoreService::new(StoreConfig::in_memory()).unwrap();
+    let system = crate::SystemStore::new(StoreConfig::in_memory()).unwrap();
     let access = Arc::new(AccessControl::open(system, "urn:nrese:").unwrap());
     let open = AccessPolicy {
         default: Fallback::Allow,
@@ -134,7 +134,7 @@ fn a_write_refused_for_its_rights_in_quarantine_keeps_the_assessment() {
     store.rematerialise(Ruleset::Owl2Rl).unwrap();
     let before = format!("{:?}", store.consistency());
     assert!(store.is_quarantined(), "in quarantine: {before}");
-    let system = StoreService::new(StoreConfig::in_memory()).unwrap();
+    let system = crate::SystemStore::new(StoreConfig::in_memory()).unwrap();
     let access = Arc::new(AccessControl::open(system, "urn:nrese:").unwrap());
     access
         .apply(&admin(), Change::Import(policy()), "test")

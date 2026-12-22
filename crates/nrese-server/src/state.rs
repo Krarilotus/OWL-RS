@@ -574,8 +574,9 @@ fn open_access(
 ) -> anyhow::Result<nrese_store::access::AccessControl> {
     use anyhow::Context;
     use nrese_store::access::{AccessControl, Change, Principal};
-    let store = StoreService::with_runtime(access_config(template), Arc::clone(runtime))
-        .context("the system store (access state)")?;
+    let store =
+        nrese_store::SystemStore::with_runtime(access_config(template), Arc::clone(runtime))
+            .context("the system store (access state)")?;
     let access = AccessControl::open(store, &policy.workspace_base)
         .map_err(|error| anyhow::anyhow!("the access state: {error}"))?;
     if let Some(file) = &policy.access {

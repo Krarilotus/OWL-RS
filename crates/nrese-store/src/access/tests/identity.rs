@@ -26,7 +26,7 @@ fn local_user(name: &str, password: &str) -> Change {
 
 /// A store holding `state` as an access state from before ids (records without one), with
 /// the one history record that made it, as an upgraded store holds them.
-fn seeded(state: &AccessState) -> StoreService {
+fn seeded(state: &AccessState) -> SystemStore {
     let quads = encoded(state);
     let record = seed_record(1, &quads);
     with_statements(&quads, &[record])
@@ -52,8 +52,8 @@ fn seed_record(number: u64, quads: &[nrese_rdf::Quad]) -> ChangeRecord {
 }
 
 /// A store holding `quads` in the state graph and `records` in the history graph.
-fn with_statements(quads: &[nrese_rdf::Quad], records: &[ChangeRecord]) -> StoreService {
-    let store = StoreService::new(StoreConfig::in_memory()).unwrap();
+fn with_statements(quads: &[nrese_rdf::Quad], records: &[ChangeRecord]) -> SystemStore {
+    let store = SystemStore::new(StoreConfig::in_memory()).unwrap();
     let mut all = quads.to_vec();
     for record in records {
         all.extend(crate::access::control::record_quads(record));
@@ -66,7 +66,7 @@ fn with_statements(quads: &[nrese_rdf::Quad], records: &[ChangeRecord]) -> Store
 }
 
 /// An enforcing access state in `store`.
-fn enforcing(store: &StoreService) -> AccessControl {
+fn enforcing(store: &SystemStore) -> AccessControl {
     let control = AccessControl::open(store.clone(), "urn:nrese:").unwrap();
     control
         .apply(&admin(), Change::Import(policy()), "enforced")
@@ -121,7 +121,7 @@ fn a_reused_name_starts_empty() {
     let (alice, bob) = (user("alice"), user("bob"));
 
     // C1: Alice's workspace, removed; Bob creates one of that name.
-    let store = StoreService::new(StoreConfig::in_memory()).unwrap();
+    let store = SystemStore::new(StoreConfig::in_memory()).unwrap();
     let control = enforcing(&store);
     control
         .apply(&alice, workspace("project"), "start")
@@ -162,7 +162,7 @@ fn a_reused_name_starts_empty() {
 
     // C4: removed, the service restarted, then created again.
     let dir = tempfile::tempdir().unwrap();
-    let open = || StoreService::new(StoreConfig::on_disk(dir.path())).unwrap();
+    let open = || SystemStore::new(StoreConfig::on_disk(dir.path())).unwrap();
     let graph = {
         let control = enforcing(&open());
         control.apply(&alice, workspace("lab"), "start").unwrap();
@@ -179,7 +179,7 @@ fn a_reused_name_starts_empty() {
 
     // C6: a local user removed and created again; C7 (guard): a user without a local
     // login keeps its personal space when a record is made for it.
-    let store = StoreService::new(StoreConfig::in_memory()).unwrap();
+    let store = SystemStore::new(StoreConfig::in_memory()).unwrap();
     let control = enforcing(&store);
     control
         .apply(
@@ -280,7 +280,7 @@ fn keeps(control: &AccessControl, who: &Principal, space: &str, graph: &str) -> 
 /// name a fresh space.
 #[test]
 fn a_user_s_own_space_never_moves() {
-    let store = StoreService::new(StoreConfig::in_memory()).unwrap();
+    let store = SystemStore::new(StoreConfig::in_memory()).unwrap();
     let control = enforcing(&store);
     let (dave, erin, frank) = (user("dave"), user("erin"), user("frank"));
     let role = |name: &str| Change::PutUser {

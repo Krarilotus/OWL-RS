@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use nrese_rdf::{GraphName, NamedNode};
 
 use super::*;
-use crate::{StoreConfig, StoreService};
+use crate::{StoreConfig, SystemStore};
 
 mod publication;
 mod sessions;
@@ -316,7 +316,7 @@ fn the_state_round_trips_through_rdf() {
 fn changes_are_kept_with_their_history_and_survive_a_restart() {
     let dir = tempfile::tempdir().unwrap();
     let open = || {
-        let store = StoreService::new(StoreConfig::on_disk(dir.path())).unwrap();
+        let store = SystemStore::new(StoreConfig::on_disk(dir.path())).unwrap();
         AccessControl::open(store, "urn:nrese:").unwrap()
     };
     {
@@ -409,7 +409,7 @@ fn changes_are_kept_with_their_history_and_survive_a_restart() {
 
 #[test]
 fn local_logins_check_passwords_open_sessions_and_throttle_failures() {
-    let store = StoreService::new(StoreConfig::in_memory()).unwrap();
+    let store = SystemStore::new(StoreConfig::in_memory()).unwrap();
     let limits = LoginLimits {
         failures: 3,
         ..LoginLimits::default()
@@ -493,7 +493,7 @@ fn local_logins_check_passwords_open_sessions_and_throttle_failures() {
 #[test]
 fn failed_logins_slow_down_the_guesser_not_the_user() {
     use std::net::IpAddr;
-    let store = StoreService::new(StoreConfig::in_memory()).unwrap();
+    let store = SystemStore::new(StoreConfig::in_memory()).unwrap();
     let limits = LoginLimits {
         failures: 2,
         address_failures: 4,
@@ -567,7 +567,7 @@ fn failed_logins_slow_down_the_guesser_not_the_user() {
 fn a_user_name_with_a_bar_saves_queries() {
     let dir = tempfile::tempdir().unwrap();
     let open = || {
-        let store = StoreService::new(StoreConfig::on_disk(dir.path())).unwrap();
+        let store = SystemStore::new(StoreConfig::on_disk(dir.path())).unwrap();
         AccessControl::open(store, "urn:nrese:").unwrap()
     };
     let draft = QueryDraft {
@@ -600,7 +600,7 @@ fn a_user_name_with_a_bar_saves_queries() {
 fn saved_queries_belong_to_spaces() {
     let dir = tempfile::tempdir().unwrap();
     let open = || {
-        let store = StoreService::new(StoreConfig::on_disk(dir.path())).unwrap();
+        let store = SystemStore::new(StoreConfig::on_disk(dir.path())).unwrap();
         AccessControl::open(store, "urn:nrese:").unwrap()
     };
     let draft = |query: &str| QueryDraft {
@@ -702,7 +702,7 @@ fn saved_queries_belong_to_spaces() {
 #[test]
 fn a_saved_querys_check_holds_nothing_at_the_server_once_done() {
     let dir = tempfile::tempdir().unwrap();
-    let store = StoreService::new(StoreConfig::on_disk(dir.path())).unwrap();
+    let store = SystemStore::new(StoreConfig::on_disk(dir.path())).unwrap();
     let control = AccessControl::open(store, "urn:nrese:").unwrap();
     let draft = |query: &str| QueryDraft {
         query: query.to_owned(),
@@ -733,7 +733,7 @@ fn a_saved_querys_check_holds_nothing_at_the_server_once_done() {
 fn roles_grant_service_and_keep_it() {
     let dir = tempfile::tempdir().unwrap();
     let open = || {
-        let store = StoreService::new(StoreConfig::on_disk(dir.path())).unwrap();
+        let store = SystemStore::new(StoreConfig::on_disk(dir.path())).unwrap();
         AccessControl::open(store, "urn:nrese:").unwrap()
     };
     {

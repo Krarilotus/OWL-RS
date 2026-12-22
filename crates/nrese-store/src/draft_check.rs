@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use crate::query::{GraphResultFormat, QueryResultKind, SparqlQueryRequest};
 use crate::{
     CancellationToken, GraphTarget, GraphWriteRequest, ReadModel, ReadScope, ShaclValidation,
-    ShaclValidationRequest, ShapesSource, StoreConfig, StoreError, StoreService, ValidatedGraphs,
+    ShaclValidationRequest, ShapesSource, StoreConfig, StoreError, SystemStore, ValidatedGraphs,
 };
 
 /// The protocol a draft-check request and reply follow.
@@ -235,7 +235,7 @@ fn request_time(limits: &DraftLimits) -> Option<Duration> {
 }
 
 /// A throwaway store holding `graphs` in its default graph, within the triple limit.
-fn store_with(graphs: &[Option<&str>], limits: &DraftLimits) -> Result<StoreService, DraftOutcome> {
+fn store_with(graphs: &[Option<&str>], limits: &DraftLimits) -> Result<SystemStore, DraftOutcome> {
     let statements: u64 = graphs
         .iter()
         .flatten()
@@ -261,7 +261,7 @@ fn store_with(graphs: &[Option<&str>], limits: &DraftLimits) -> Result<StoreServ
         config.dl.timeout = Some(config.dl.timeout.map_or(request, |own| own.min(request)));
     }
     let store =
-        StoreService::new(config).map_err(|error| failed(format!("no scratch store: {error}")))?;
+        SystemStore::new(config).map_err(|error| failed(format!("no scratch store: {error}")))?;
     for text in graphs.iter().flatten() {
         store
             .graph_write_ungated(&GraphWriteRequest {

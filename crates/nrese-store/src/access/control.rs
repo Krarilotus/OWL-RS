@@ -20,7 +20,7 @@ use nrese_rdf::{Literal, NamedNode, Quad, Term};
 use super::login::{LoginLimits, Logins, hash_password};
 use super::rdf::{self, iri, term};
 use super::{AccessError, AccessState, AccessView, Change, Principal};
-use crate::{SparqlUpdateRequest, StatementPattern, StoreService};
+use crate::{SparqlUpdateRequest, StatementPattern, SystemStore};
 
 /// The graph of the access state in the system store.
 pub const STATE_GRAPH: &str = "urn:nrese:system:access";
@@ -48,7 +48,7 @@ pub struct ChangeRecord {
 
 /// The access state, kept in `store`.
 pub struct AccessControl {
-    pub(super) store: StoreService,
+    pub(super) store: SystemStore,
     state: RwLock<Arc<AccessState>>,
     /// The saved queries ([`super::queries`]); writes hold its lock.
     pub(super) queries: RwLock<super::queries::Queries>,
@@ -135,21 +135,27 @@ pub(super) fn data(quads: &[Quad]) -> String {
 impl AccessControl {
     /// The access state kept in `store`; workspace prefixes under `base`.
     ///
-    /// Its writes pass no gate, so a repository's store is never its store: handed one, it
-    /// doesn't compile.
+    /// Its writes pass no gate, so a repository's store is never its store: a system store
+    /// compiles, and one line apart, a repository's store doesn't.
+    ///
+    /// ```no_run
+    /// fn open(system: nrese_store::SystemStore) {
+    ///     let _ = nrese_store::access::AccessControl::open(system, "urn:nrese:");
+    /// }
+    /// ```
     ///
     /// ```compile_fail
     /// fn open(repository: nrese_store::StoreService) {
     ///     let _ = nrese_store::access::AccessControl::open(repository, "urn:nrese:");
     /// }
     /// ```
-    pub fn open(store: StoreService, base: &str) -> Result<Self, AccessError> {
+    pub fn open(store: SystemStore, base: &str) -> Result<Self, AccessError> {
         Self::open_with(store, base, LoginLimits::default())
     }
 
     /// [`Self::open`] with local logins bounded by `limits`.
     pub fn open_with(
-        store: StoreService,
+        store: SystemStore,
         base: &str,
         limits: LoginLimits,
     ) -> Result<Self, AccessError> {
@@ -160,7 +166,7 @@ impl AccessControl {
     /// login verifies).
     #[cfg(test)]
     pub(super) fn open_verifying_with(
-        store: StoreService,
+        store: SystemStore,
         base: &str,
         limits: LoginLimits,
         verify: fn(&str, &str) -> bool,
@@ -168,7 +174,7 @@ impl AccessControl {
         Self::open_logins(store, base, Logins::verifying_with(limits, verify))
     }
 
-    fn open_logins(store: StoreService, base: &str, logins: Logins) -> Result<Self, AccessError> {
+    fn open_logins(store: SystemStore, base: &str, logins: Logins) -> Result<Self, AccessError> {
         let quads = store
             .statements(
                 &crate::ReadContext::all().infer(false),
