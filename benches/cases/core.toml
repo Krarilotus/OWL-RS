@@ -2871,6 +2871,25 @@ systems = ["qlever:plain"]
 home_turf = "qlever"
 guards = ["the caching work package: QLever caches every plan subtree, NRESE whole results"]
 [[case]]
+name = "cache-never-repeated"
+area = "cache"
+what = "what the result cache costs queries that never repeat: two stars, an OPTIONAL chain and two aggregates, each run once per process, with the cache off and at the size a store has by default. The time is the sum of the five first runs; a run's observations name each query's own. No timed run is answered from the cache (cache_hits), so a difference is what filling it costs"
+semantics = "none"
+data = "social people=300000"
+queries = "cache-never-repeated"
+args = ["--warmup", "0", "--runs", "1"]
+sweep = [["--cache-bytes", "0"], ["--cache-bytes", "default"]]
+repeat = 5
+metric = "sum_p50_ms"
+check = { "bag.likes-per-city" = "62185d8a493c7b83", "q.likes-per-city.cache_hits" = 0, "bag.optional-chain" = "8cb86044311eaf87", "q.optional-chain.cache_hits" = 0, "bag.score-by-tag" = "ad39d550caa27e96", "q.score-by-tag.cache_hits" = 0, "bag.star-city" = "5856de02e3eaed97", "q.star-city.cache_hits" = 0, "bag.star-count" = "2cb9a03d63c929ea", "q.star-count.cache_hits" = 0 }
+route = {}
+# 3 GB: a server under this cap takes the store's default too (2 % of its memory, at least that).
+cap_gb = 3
+systems = []
+est_min = 2
+pinned = "NRESE's answers, each the same rows as Oxigraph 0.4.11's on the same file"
+
+[[case]]
 name = "cache-replay-cached"
 area = "cache"
 what = "the same query log with the result cache on (256 MiB) alone, checked: a recurring query is answered from the cache (N11's timing)"
