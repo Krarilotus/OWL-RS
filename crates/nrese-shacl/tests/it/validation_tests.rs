@@ -846,6 +846,36 @@ fn an_unsupported_entailment_is_a_failure() {
     assert!(!report.conforms());
 }
 
+/// The same failure has no focus node, so a change's validation reports it whatever the
+/// change reaches: here a change with no statement at all.
+#[test]
+fn an_unsupported_entailment_fails_a_change_that_reaches_nothing() {
+    let engine = engine(
+        "ex:a ex:name \"A\" .",
+        "ex:S sh:entailment <http://www.w3.org/ns/entailment/RDFS> .",
+    );
+    let before = engine.snapshot();
+    let shapes = compiled(&before);
+    let after = engine.snapshot();
+    let report = nrese_shacl::validate_changes(
+        &before,
+        &after,
+        &shapes,
+        DEFAULT,
+        &[],
+        &Resources::default(),
+    )
+    .expect("the change's validation");
+    assert!(
+        report
+            .failures
+            .iter()
+            .any(|failure| failure.contains("http://www.w3.org/ns/entailment/RDFS")),
+        "{:?}",
+        report.failures
+    );
+}
+
 /// Whether anything applies (the vacuous-pass flag) follows what can fail (SYN-56, B-1406): a
 /// node that fails a shape had something applicable. `sh:not` of a shape without constraints
 /// always fails (the empty shape conforms); `sh:or ()` and `sh:xone ( [] [] )` always fail;

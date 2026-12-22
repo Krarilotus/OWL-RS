@@ -1094,3 +1094,7 @@ impl StoreService {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "shacl_witness_tests.rs"]
+mod witness_tests;
