@@ -697,3 +697,31 @@ fn the_report_is_by_term_then_by_pair() {
         .collect();
     assert_eq!(found, expected);
 }
+
+/// Spec (§5.8.1: no IRI is both a class and a datatype; §5.1: `owl:Thing` and `owl:Nothing`
+/// are classes): either one used as a datatype is a name of two kinds, named by an axiom,
+/// whether anything else says it is a class or not; used as the classes they are, they have
+/// one kind.
+#[test]
+fn a_built_in_class_used_as_a_datatype_has_two_kinds() {
+    let owl = |local: &str| format!("http://www.w3.org/2002/07/owl#{local}");
+    for (statements, name) in [
+        ("owl:Thing a rdfs:Datatype .", "Thing"),
+        ("owl:Nothing a rdfs:Datatype .", "Nothing"),
+        (
+            "ex:d a owl:DatatypeProperty ; rdfs:range owl:Thing .",
+            "Thing",
+        ),
+    ] {
+        assert_eq!(
+            turtle(statements),
+            [(owl(name), CLASS_DATATYPE, true)],
+            "{statements}"
+        );
+    }
+    assert_eq!(
+        turtle("ex:C rdfs:subClassOf owl:Thing . owl:Nothing a owl:Class ; rdfs:subClassOf ex:C ."),
+        Vec::<Report>::new(),
+        "as classes"
+    );
+}
