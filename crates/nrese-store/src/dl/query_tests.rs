@@ -3360,9 +3360,78 @@ fn a_decided_check_replaces_an_undecided_one_never_the_other_way() {
     ] {
         let store = StoreService::new(crate::StoreConfig::in_memory()).unwrap();
         let snapshot = store.engine().snapshot();
-        PublicationBasis::record_dl_unless_decided(&snapshot, status(&snapshot, first));
-        PublicationBasis::record_dl_unless_decided(&snapshot, status(&snapshot, then));
+        PublicationBasis::record_dl(&snapshot, status(&snapshot, first));
+        PublicationBasis::record_dl(&snapshot, status(&snapshot, then));
         let kept = PublicationBasis::dl_status(&snapshot).expect("a record");
         assert_eq!(kept.consistency.verdict, Verdict::Consistent);
     }
+}
+
+/// Spec (review of the no-op status, its blocking race): a read's check that ends undecided
+/// after a write that changes nothing has recorded `consistent` on the same version leaves
+/// that verdict standing. A reopened store has no record; its engines may hold one byte, so
+/// the read's check (on a view without a proof) gives up, while the rules prove the write's.
+/// The read's undecided result is held at the seam after its engine's verdict until the
+/// write has recorded.
+#[test]
+fn a_read_that_ends_undecided_never_undoes_a_writes_decided_check() {
+    use crate::dl::Verdict;
+    use crate::service::PublicationBasis;
+    use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
+    let dl = || {
+        Arc::new(ReasonerService::new(ReasonerConfig::for_mode(
+            ReasoningMode::Owl2Dl,
+        )))
+    };
+    let dir = tempfile::tempdir().expect("store directory");
+    let mut config = crate::StoreConfig::on_disk(dir.path());
+    let store = Arc::new(StoreService::new(config.clone()).unwrap());
+    let pipeline = crate::MutationPipeline::new(Arc::clone(&store), dl());
+    commit(
+        &pipeline,
+        "INSERT DATA { :A rdfs:subClassOf :B . :a a :A . :b a :A . }",
+    );
+    drop(pipeline);
+    drop(store);
+    config.dl.memory_bytes = Some(1);
+    let store = Arc::new(StoreService::new(config).expect("reopen store"));
+    store.use_dl(true, false);
+    let pipeline = std::rc::Rc::new(crate::MutationPipeline::new(Arc::clone(&store), dl()));
+    let snapshot = store.engine().snapshot();
+    assert!(
+        PublicationBasis::dl_status(&snapshot).is_none(),
+        "no record after the reopen"
+    );
+    let (writer, version) = (std::rc::Rc::clone(&pipeline), snapshot.clone());
+    crate::dl::consistency::AFTER_ENGINE_VERDICT.set(Some(Box::new(move || {
+        commit(&writer, "INSERT DATA { :a a :A . }");
+        let written = PublicationBasis::dl_status(&version).map(|s| s.consistency.verdict);
+        assert_eq!(
+            written,
+            Some(Verdict::Consistent),
+            "the write recorded its check"
+        );
+    })));
+    let read = consistency_at(
+        &store,
+        &snapshot,
+        &unproved_view(&snapshot),
+        &CancellationToken::new(),
+        Deadline::after(store.config().dl.timeout),
+        &nrese_exec::Envelope::unlimited(),
+    );
+    let held = crate::dl::consistency::AFTER_ENGINE_VERDICT
+        .take()
+        .is_none();
+    assert!(held, "the read's check reached the seam");
+    assert!(
+        matches!(read, Verdict::Unknown(_)),
+        "the read's check gave up: {read:?}"
+    );
+    assert!(
+        store.engine().snapshot().same_version(&snapshot),
+        "the write published nothing"
+    );
+    let kept = PublicationBasis::dl_status(&snapshot).expect("a record");
+    assert_eq!(kept.consistency.verdict, Verdict::Consistent);
 }

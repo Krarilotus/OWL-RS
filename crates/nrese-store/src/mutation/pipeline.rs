@@ -787,7 +787,7 @@ impl MutationPipeline {
                     };
                     // Nothing published: the verdict is the checked version's, not a newer one's.
                     if let Some(base) = base.as_ref().filter(|_| summary.revision == before) {
-                        PublicationBasis::record_dl_unless_decided(base, status.clone());
+                        PublicationBasis::record_dl(base, status.clone());
                     }
                     self.store.dl().record(status);
                 }

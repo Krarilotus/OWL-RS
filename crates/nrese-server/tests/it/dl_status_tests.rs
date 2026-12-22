@@ -64,24 +64,30 @@ fn written(dir: &std::path::Path, update: &str) -> Result<(), Box<dyn std::error
     Ok(())
 }
 
-/// An empty update, and a load that brings no statement, are checked: the empty data is
-/// consistent, and a fresh store tells it after either, as v1.5.0 did.
+/// An empty update is checked: the empty data is consistent, and a fresh store tells it, as
+/// v1.5.0 did.
 #[tokio::test]
-async fn an_empty_write_on_a_fresh_store_tells_its_check() -> Result<(), Box<dyn std::error::Error>>
+async fn an_empty_update_on_a_fresh_store_tells_its_check() -> Result<(), Box<dyn std::error::Error>>
 {
-    for write in ["update", "load"] {
-        let app = app(StoreConfig::in_memory())?;
-        assert_eq!(told(&app).await?, "unknown", "{write}: nothing checked yet");
-        let status = match write {
-            "update" => update(&app, "INSERT DATA { }").await?,
-            _ => {
-                let turtle = "@prefix ex: <http://example.com/> .";
-                post(&app, "/dataset/data?default", "text/turtle", turtle).await?
-            }
-        };
-        assert!(status.is_success(), "{write}: {status}");
-        assert_eq!(told(&app).await?, "consistent", "{write}");
-    }
+    let app = app(StoreConfig::in_memory())?;
+    assert_eq!(told(&app).await?, "unknown", "nothing checked yet");
+    let status = update(&app, "INSERT DATA { }").await?;
+    assert!(status.is_success(), "{status}");
+    assert_eq!(told(&app).await?, "consistent");
+    Ok(())
+}
+
+/// A load that brings no statement is checked like an empty update: a fresh store tells
+/// `consistent` after it, as v1.5.0 did.
+#[tokio::test]
+async fn a_load_with_no_statement_on_a_fresh_store_tells_its_check()
+-> Result<(), Box<dyn std::error::Error>> {
+    let app = app(StoreConfig::in_memory())?;
+    assert_eq!(told(&app).await?, "unknown", "nothing checked yet");
+    let turtle = "@prefix ex: <http://example.com/> .";
+    let status = post(&app, "/dataset/data?default", "text/turtle", turtle).await?;
+    assert!(status.is_success(), "{status}");
+    assert_eq!(told(&app).await?, "consistent");
     Ok(())
 }
 
