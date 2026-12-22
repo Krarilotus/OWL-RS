@@ -251,6 +251,9 @@ impl RuleProgram {
         if let Some(user) = &self.user {
             rules.extend(user.compile(vocabulary)?.rules);
         }
+        for (place, rule) in (0..).zip(&mut rules) {
+            rule.source = Some(place);
+        }
         Ok((rules, built_in))
     }
 

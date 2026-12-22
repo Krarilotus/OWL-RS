@@ -66,7 +66,7 @@ pub fn explain_violation_until(
     ground: Option<&GroundProgram>,
     stop: Stop<'_>,
 ) -> crate::RejectExplanation {
-    use crate::ir::{Head, Term};
+    use crate::ir::Term;
     let decode = |id: u64| decoded(tx.decode(TermId::from_raw(id)), id);
     let value = |term: Term| match term {
         Term::Const(c) => Some(c),
@@ -83,26 +83,21 @@ pub fn explain_violation_until(
             .next()
             .is_some()
     };
-    // Rules can share a name (`eq-diff1` has two forms, a user's rule may be named like a
-    // built-in one): the broken one is the one whose premises hold.
-    let named = || {
-        let rules = program.rules.iter();
-        rules.filter(|r| r.name == violation.rule && r.head == Head::Inconsistent)
+    // The rule that fired: a name can be several rules' (`eq-diff1` has two forms, a user's
+    // rule may be named like a built-in one), and says what is wrong only of a built-in one.
+    let place = violation.source.map(|place| place as usize);
+    let rule = place.and_then(|place| program.rules.get(place));
+    let meaning = match place.is_some_and(|place| place >= program.built_in) {
+        true => describe(""),
+        false => describe(&violation.rule),
     };
-    let broken = |rule: &&crate::ir::Rule| {
-        (rule.body.iter()).all(|atom| match atom.0.map(value) {
-            [Some(s), Some(p), Some(o)] => holds([s, p, o]),
-            _ => false,
-        })
-    };
-    let width = |rule: &&crate::ir::Rule| rule.variables() == violation.bindings.len();
-    let rule = named().find(broken).or_else(|| named().find(width));
     // Two disjoint properties' facts that give one subject one value have no rule of their
     // own: their bindings are the two facts ([`super::datatypes::disjoint_values_within`]).
     let mut value_clash = Vec::new();
     // prp-pdw's declaration too, in the direction the state holds it: before the two facts,
     // as a rule lists its schema premise first, so the instance stays the focus.
-    if let ("prp-pdw-value", &[_, p, _, q, _], Some(pdw)) = (
+    if let (None, "prp-pdw-value", &[_, p, _, q, _], Some(pdw)) = (
+        place,
         violation.rule.as_str(),
         violation.bindings.as_slice(),
         program.property_disjoint_with,
@@ -113,9 +108,11 @@ pub fn explain_violation_until(
                 .find(|&fact| holds(fact)),
         );
     }
-    if let ("prp-pdw-value" | "prp-adp-value", &[x, p, y, q, z]) =
-        (violation.rule.as_str(), violation.bindings.as_slice())
-    {
+    if let (None, "prp-pdw-value" | "prp-adp-value", &[x, p, y, q, z]) = (
+        place,
+        violation.rule.as_str(),
+        violation.bindings.as_slice(),
+    ) {
         value_clash.extend([[x, p, y], [x, q, z]]);
     }
     if rule.is_some() || !value_clash.is_empty() {
@@ -225,17 +222,12 @@ pub fn explain_violation_until(
     };
     let summary = if premises.is_empty() && withheld == 0 {
         let bindings: Vec<String> = violation.bindings.iter().map(|&id| decode(id)).collect();
-        format!(
-            "{} ({}): {}",
-            violation.rule,
-            describe(&violation.rule),
-            bindings.join(", ")
-        )
+        format!("{} ({}): {}", violation.rule, meaning, bindings.join(", "))
     } else {
         format!(
             "{} ({}): {}{via}{hidden}",
             violation.rule,
-            describe(&violation.rule),
+            meaning,
             premises.join("; ")
         )
     };

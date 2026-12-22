@@ -605,6 +605,7 @@ fn compile_rule(
         body,
         guards,
         head,
+        source: None,
     };
     if !rule.fits() {
         return Err(super::n3::too_many_atoms());
