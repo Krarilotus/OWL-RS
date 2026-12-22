@@ -484,6 +484,12 @@ class TimedBuild(unittest.TestCase):
                 Sides([("ok", 2.0, "consistent")], hermit=[("consistent", 30)])))
         self.assertEqual(found["nrese"], {"commit": revision, "tree": git("rev-parse", "HEAD^{tree}")})
 
+    def test_a_build_without_a_stated_revision_is_never_said_to_be_the_harness_s(self):
+        with patch.dict("os.environ", {"NRESE_FAST_REVISION": ""}):
+            sides = Sides([("ok", 2.0, "consistent")], hermit=[("consistent", 30)])
+            found, _ = competed({**DL, "systems": ["hermit:dl"]}, 1, sides.run_case, sides.docker)
+        self.assertEqual(found["nrese"], {"commit": "revision not given", "tree": ""})
+
 
 class StatementCounts(unittest.TestCase):
     """On the same plain data two stores hold the same statements; one that holds fewer loaded less, and is no match."""
