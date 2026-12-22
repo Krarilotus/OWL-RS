@@ -651,12 +651,10 @@ impl<A> Compiler<'_, A> {
         let unchecked = &mut self.program.unchecked;
         for &(clause, property) in &self.skolem_data {
             if read.contains(&property)
-                && let Err(at) = unchecked.binary_search_by_key(&clause, |&(c, _)| c)
+                && let Err(at) = unchecked.binary_search_by_key(&clause, |&(c, ..)| c)
             {
-                unchecked.insert(
-                    at,
-                    (clause, "a data existential's value a comparison reads"),
-                );
+                let why = "a data existential's value a comparison reads";
+                unchecked.insert(at, (clause, why, None));
             }
         }
     }

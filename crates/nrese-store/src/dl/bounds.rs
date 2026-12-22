@@ -1525,7 +1525,7 @@ pub(crate) fn prepare_with_memory(
                         });
                 match change {
                     Ok(Some((version, change))) => {
-                        let proves_consistency = version.proves_consistency();
+                        let proves_consistency = version.proves_consistency(&pending);
                         let mut published = PublicationBasis::upper(before)
                             .expect("the delta advances the base publication's upper bound");
                         published.upper = Ok(version);
@@ -1625,7 +1625,7 @@ pub(crate) fn prepare_with_memory(
     Preparation {
         base,
         decided_by: "upper-bound",
-        proves_consistency: upper.as_ref().is_ok_and(|u| u.proves_consistency()),
+        proves_consistency: upper.as_ref().is_ok_and(|u| u.proves_consistency(&pending)),
         prepared: Prepared::Rebuilt(Box::new(upper)),
         anonymous,
         left_out: Some(left_out),
@@ -2459,7 +2459,7 @@ fn parts(
         named_gap_classes: HashSet::new(),
         named_gap_predicates: HashSet::new(),
         facts: upper.stack.len(),
-        proves_consistency: upper.proves_consistency(),
+        proves_consistency: upper.proves_consistency(snapshot),
         rules: false,
     };
     let classes = upper.classes();

@@ -1234,9 +1234,19 @@ impl UpperVersion {
     }
 
     /// Whether U1 proves the ontology consistent (PAGOdA, Theorem 5.5 (i)): no clash, and
-    /// U1 checks every `⊥` ([`bounds::Program::proves_consistency`]).
-    pub fn proves_consistency(&self) -> bool {
-        self.program.proves_consistency() && self.clashes() == 0 && !self.values_unread
+    /// U1 checks every `⊥` ([`bounds::Program::proves_consistency`]) but one that reads a value
+    /// of a property neither `view`, the materialised view U1 is over, nor U1 has a statement of.
+    pub fn proves_consistency(&self, view: &Snapshot) -> bool {
+        let holds = |p| {
+            let of_p = pattern([None, Some(p), None]);
+            let mut stated = view.quads_for_pattern_in(ReadModel::Materialised, &of_p);
+            // Over equality classes a statement may stand under another name of `p`.
+            !self.classes().is_empty()
+                || self.stack.count_predicate(p) > 0
+                || self.facts.triples.iter().any(|t| t[1] == p)
+                || stated.next().is_some()
+        };
+        self.program.proves_consistency(holds) && self.clashes() == 0 && !self.values_unread
     }
 
     /// U1's `owl:sameAs` classes: its stack is over their representatives, each other

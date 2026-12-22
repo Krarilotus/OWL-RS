@@ -560,7 +560,7 @@ fn u1_proves_no_consistency_over_a_key_it_did_not_compile() {
     let upper = support::upper(&mut table, &program, &input);
     let clash = upper.facts.iter().any(|f| f[1] == program.names.clash);
     assert!(
-        clash || !program.proves_consistency(),
+        clash || !program.proves_consistency(|_| true),
         "proved consistent; incomplete {:?}",
         program.incomplete
     );
@@ -773,7 +773,7 @@ fn a_proof_of_consistency_needs_a_model() {
 {axioms}"
         ));
         let clash = e.upper.facts.iter().any(|f| f[1] == e.program.names.clash);
-        if (!clash && e.program.proves_consistency()) != proved {
+        if (!clash && e.program.proves_consistency(|_| true)) != proved {
             let unchecked = &e.program.unchecked;
             wrong.push(format!(
                 "{name}: proved {}, clash {clash}, unchecked {unchecked:?}",
@@ -803,7 +803,7 @@ fn each_datatype_with_values_outside_the_map_keeps_the_proof_of_consistency() {
 :A a owl:Class . :d a owl:DatatypeProperty . :a a :A .
 :A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :d ; owl:someValuesFrom {datatype} ] ."
         ));
-        if !e.program.proves_consistency() {
+        if !e.program.proves_consistency(|_| true) {
             wrong.push(datatype);
         }
     }
@@ -831,7 +831,11 @@ fn an_invented_data_value_alone_keeps_the_proof_of_consistency() {
         "{incomplete:?}"
     );
     assert!(!e.upper.facts.iter().any(|f| f[1] == e.program.names.clash));
-    assert!(e.program.proves_consistency(), "{:?}", e.program.unchecked);
+    assert!(
+        e.program.proves_consistency(|_| true),
+        "{:?}",
+        e.program.unchecked
+    );
 }
 
 /// Where U1 doesn't contain every certain answer, the bounds' answer is never exact. A key

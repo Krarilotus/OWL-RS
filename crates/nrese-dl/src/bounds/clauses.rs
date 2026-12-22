@@ -233,7 +233,11 @@ impl<A> Compiler<'_, A> {
             }
         }
         if let Some(why) = unchecked {
-            self.program.unchecked.push((index, why));
+            let read = clause.body.iter().find_map(|a| match a {
+                BodyAtom::Data(p, ..) if *p != self.top_data => Some(*p),
+                _ => None,
+            });
+            self.program.unchecked.push((index, why, read));
         }
         if clause.head.len() == false_atoms {
             // `⊥`: an empty head, or only false atoms.

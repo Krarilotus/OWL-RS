@@ -138,7 +138,7 @@ impl Bounds {
         };
         let mut bounds = Self {
             rdf_type: names.rdf_type,
-            proves: program.proves_consistency(),
+            proves: program.proves_consistency(|_| true),
             incomplete: !program.incomplete.is_empty(),
             ..Self::default()
         };
