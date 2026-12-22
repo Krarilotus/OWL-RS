@@ -9,8 +9,6 @@
 //! `owl:sameAs`): never a literal, which OWL 2 RL's closure can equate with another
 //! (`prp-key`, `prp-fp` over data values) where the Direct Semantics has no assertion.
 
-use std::collections::BTreeMap;
-
 use hashbrown::{HashMap, HashSet};
 use nrese_owl::{Term, TermKind, Terms};
 
@@ -47,40 +45,6 @@ pub enum Answer {
     /// U1 doesn't contain every certain answer ([`Program::incomplete`]): L's answers,
     /// certain, maybe not all.
     Unbounded(Vec<Triple>),
-}
-
-/// One predicate's bounds: a class (`rdf:type` facts) or a property.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PredicateGap {
-    /// The class, for class memberships; else the property.
-    pub predicate: Term,
-    pub class: bool,
-    pub lower: usize,
-    pub upper: usize,
-    /// `|U1 \ L|` on the predicate.
-    pub gap: usize,
-    /// `|L \ U1|`: must be 0 (L ⊆ U1).
-    pub lower_only: usize,
-    /// Subjects with values U1 doesn't enumerate ([`Bounds::is_open`]).
-    pub open: usize,
-}
-
-/// The gap over every predicate, and how much the bounds settle alone.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct GapReport {
-    pub predicates: Vec<PredicateGap>,
-    pub lower: usize,
-    pub upper: usize,
-    pub gap: usize,
-    pub lower_only: usize,
-    /// Predicate queries (`C(?x)`, `R(?x, ?y)`) whose bounds agree.
-    pub exact_queries: usize,
-    /// Subjects with values U1 doesn't enumerate, over every data property.
-    pub open: usize,
-    /// Terms a clash was derived at in U1.
-    pub clashes: usize,
-    /// Whether U1 proves the ontology consistent ([`Bounds::consistent`]).
-    pub consistent: bool,
 }
 
 /// A predicate key: `(rdf:type, class)` for class memberships, `(property, 0)` else.
@@ -259,52 +223,5 @@ impl Bounds {
             candidates,
             open,
         }
-    }
-
-    /// The gap per predicate, sorted by its size (largest first).
-    pub fn report(&self) -> GapReport {
-        let mut keys: BTreeMap<Key, ()> = BTreeMap::new();
-        keys.extend(self.lower.keys().map(|&k| (k, ())));
-        keys.extend(self.upper.keys().map(|&k| (k, ())));
-        keys.extend(self.open.keys().map(|&p| ((p, 0), ())));
-        let mut report = GapReport {
-            clashes: self.clashes.len(),
-            consistent: self.consistent(),
-            ..GapReport::default()
-        };
-        for (key, ()) in keys {
-            let empty = HashSet::new();
-            let upper = self.upper.get(&key).unwrap_or(&empty);
-            let lower = self.lower.get(&key).map_or(&[][..], Vec::as_slice);
-            let lower_only = lower.iter().filter(|t| !self.covers(&key, t)).count();
-            // L's facts U1 holds as facts (an open value holds the others).
-            let both = lower.iter().filter(|t| upper.contains(*t)).count();
-            let gap = upper.len() - both;
-            let class = key.0 == self.rdf_type;
-            let open = if class {
-                0
-            } else {
-                self.open.get(&key.0).map_or(0, HashSet::len)
-            };
-            report.predicates.push(PredicateGap {
-                predicate: if class { key.1 } else { key.0 },
-                class,
-                lower: lower.len(),
-                upper: upper.len(),
-                gap,
-                lower_only,
-                open,
-            });
-            report.lower += lower.len();
-            report.upper += upper.len();
-            report.gap += gap;
-            report.lower_only += lower_only;
-            report.open += open;
-            report.exact_queries += usize::from(gap == 0 && open == 0);
-        }
-        report
-            .predicates
-            .sort_by(|a, b| b.gap.cmp(&a.gap).then(a.predicate.cmp(&b.predicate)));
-        report
     }
 }
