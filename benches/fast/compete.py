@@ -399,8 +399,13 @@ def verdicts(summary: dict[str, dict], ran: dict | None = None) -> dict[str, dic
              "statements": s.get("statements"), "nrese_statements": nrese.get("statements"),
              "publish": s["publish"], "notes": s["notes"][:3]}
         if reasons_when_asked(system, s.get("regime") or ""):
-            # Its rules are in neither its load nor the sums above: comparable is the time until all is answered once.
-            v |= {"until_answered_ms": s["until_answered_ms"], "nrese_until_answered_ms": nrese["until_answered_ms"],
+            # Its rules are in neither its load nor the sums above: comparable is the time until all is answered once,
+            # where every answer is checked and alike and every repetition whole.
+            reached = [side["until_answered_ms"] if eligible else None for side in (s, nrese)]
+            if None in reached:
+                reached = [None, None]
+                v["until_answered_missing"] = answers if not eligible else "a query's first execution is missing"
+            v |= {"until_answered_ms": reached[0], "nrese_until_answered_ms": reached[1],
                   "rules_ran": "in the count of every statement" if s["counted"] else "in the queries' first executions"}
         out[system] = v
     return out
