@@ -116,6 +116,41 @@ class Settings(unittest.TestCase):
         env = self.virtuoso(clients=64, DOCKER_MEMORY="8g", **sweep["tracks"]["defaults"])
         self.assertEqual((env["VIRT_PARAMETERS_SERVERTHREADS"], env.get("VIRT_HTTPSERVER_SERVERTHREADS")), ("10", None))
 
+    def load(self, adapter, inputs=("/data/x.nt",), answer=lambda command: 0, **settings):
+        box = Box(answer)
+        step = adapter.load(self.context(box, DOCKER_MEMORY="8g", DOCKER_CPUS="8", **settings), "store", list(inputs), "none")
+        return box, step
+
+    def test_every_store_s_load_says_what_its_time_holds(self):
+        for adapter in (adapters.Nrese, adapters.Qlever, adapters.Oxigraph, adapters.Jena, adapters.Virtuoso):
+            with self.subTest(adapter.key):
+                self.assertIn("load time:", self.load(adapter())[1].note)
+
+    def test_virtuoso_loads_a_file_in_parts_with_its_guide_s_number_of_loaders(self):
+        # Its bulk loader guide: at most cores / 2.5 loaders, and a data set split into several files, as one loader
+        # reads one file. One file for six loaders left five of them idle.
+        box, step = self.load(adapters.Virtuoso())
+        sent = [" ".join(command) for command in box.commands]
+        self.assertEqual(sum("rdf_loader_run()" in c for c in sent), 3)
+        self.assertEqual(["ld_dir('/data'," in c for c in sent if "ld_dir(" in c], [False])
+        self.assertTrue(any("split " in c and "/data/x.nt" in c for c in sent))
+        self.assertTrue(any(c.endswith("rm -rf /database/parts") for c in sent), sent[-1])
+
+    def test_a_file_virtuoso_can_t_have_in_parts_stays_whole(self):
+        # A blank node's label names one node within its file only: cut in two, the data would change.
+        box, _ = self.load(adapters.Virtuoso(), answer=lambda command: 1 if "split " in " ".join(command) else 0)
+        self.assertTrue(any("ld_dir('/data', 'x.nt'" in " ".join(c) for c in box.commands))
+
+    def test_what_the_documentation_runs_after_a_load_runs_apart_from_its_time(self):
+        # Oxigraph's README: `oxigraph optimize` after the last load. Jena's optimizer page: load, then tdbstats.
+        for adapter, command in ((adapters.Oxigraph, "optimize"), (adapters.Jena, "tdb2.tdbstats")):
+            with self.subTest(adapter.key):
+                box, step = self.load(adapter())
+                self.assertEqual(len(box.specs), 2)
+                self.assertIn(command, " ".join(box.specs[1].command))
+                self.assertEqual(step.measured.ms, 5.0)
+                self.assertIn("not in this time", step.note)
+
 
 if __name__ == "__main__":
     unittest.main()
