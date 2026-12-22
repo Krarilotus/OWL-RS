@@ -709,6 +709,24 @@ fn a_proof_of_consistency_needs_a_model() {
             format!("{} :d rdfs:range rdfs:Literal .", some("xsd:date")),
             true,
         ),
+        (
+            "a date where the property's range is a datatype defined as every value",
+            format!(
+                "{} :V a rdfs:Datatype ; owl:equivalentClass rdfs:Literal . \
+                 :W a rdfs:Datatype ; owl:equivalentClass :V . :d rdfs:range :W .",
+                some("xsd:date")
+            ),
+            true,
+        ),
+        (
+            "a date where the property's range is a datatype defined by itself",
+            format!(
+                "{} :V a rdfs:Datatype ; owl:equivalentClass :W . \
+                 :W a rdfs:Datatype ; owl:equivalentClass :V . :d rdfs:range :W .",
+                some("xsd:date")
+            ),
+            false,
+        ),
         ("a datatype in the map", some("xsd:dateTime"), true),
         // `xsd:boolean` has two values, so three distinct ones can't exist.
         (

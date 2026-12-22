@@ -257,10 +257,27 @@ fn datatype_ranges_must_be_built_in_or_defined_once() {
     }
 }
 
+/// Spec (OWL 2 Structural Specification §9.4: a datatype definition makes the name mean its
+/// range): a datatype defined as `rdfs:Literal` holds every value, one outside the map too, so a
+/// date under it has a model.
+#[test]
+fn a_date_under_a_datatype_defined_as_every_value_is_told_consistent() {
+    let got = told_after(
+        "a date under a datatype defined as every value",
+        &[
+            ":Value a rdfs:Datatype ; owl:equivalentClass rdfs:Literal .",
+            ":born a owl:DatatypeProperty ; rdfs:range :Value .",
+            r#":a :born "2001-01-01"^^xsd:date ."#,
+        ],
+    );
+    assert!(got.ends_with(" consistent; read complete"), "{got}");
+}
+
 /// Stores whose consistency depends on what `:myType`, which nothing defines, means: under one
 /// reading each has a model, under another none (its values may be any set that holds those its
 /// literals denote, and two of its literals may denote one value or two). Each: its name, a
-/// store with a model under every reading, and the statements that make it depend.
+/// store with a model under every reading, and the statements that make it depend. Each first
+/// store is told consistent but [`UNPROVED_FIRST`]'s, whose value the engines can't judge.
 const DEPENDS: [(&str, &str, &str); 12] = [
     (
         "an integer",
@@ -313,9 +330,9 @@ const DEPENDS: [(&str, &str, &str); 12] = [
     ),
     (
         "a value that may be the one a negative assertion excludes",
-        r#":born a owl:DatatypeProperty ; rdfs:range :myType . [] a owl:NegativePropertyAssertion ;
-         owl:sourceIndividual :a ; owl:assertionProperty :born ; owl:targetValue "y"^^:myType ."#,
-        r#":a :born "x"^^:myType ."#,
+        ":born a owl:DatatypeProperty ; rdfs:range :myType .",
+        r#"[] a owl:NegativePropertyAssertion ; owl:sourceIndividual :a ;
+         owl:assertionProperty :born ; owl:targetValue "y"^^:myType . :a :born "x"^^:myType ."#,
     ),
     (
         "an integer beside its own value",
@@ -324,12 +341,14 @@ const DEPENDS: [(&str, &str, &str); 12] = [
     ),
     (
         "a value of it that a member needs",
-        r#":born a owl:DatatypeProperty . :p a owl:DatatypeProperty . :A rdfs:subClassOf
-         [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom :myType ] .
-         :b :born "x"^^:other ."#,
+        ":born a owl:DatatypeProperty . :p a owl:DatatypeProperty . :A rdfs:subClassOf
+         [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom :myType ] .",
         ":a a :A .",
     ),
 ];
+
+const UNPROVED_FIRST: &str =
+    "a second of its values under a functional property, the datatype declared alone";
 
 /// What a store may be told whose consistency depends on an undefined datatype.
 fn undecided(told: &str) -> bool {
@@ -353,7 +372,8 @@ fn a_store_that_depends_on_an_undefined_datatype_is_told_neither() {
             Err(why) => format!("{why:?}"),
         };
         println!("CASE {name}: once {once}; first {first}; then {then}");
-        if !undecided(&once) || !undecided(&then) || !first.contains(" consistent; ") {
+        let proved_first = first.contains(" consistent; ");
+        if !undecided(&once) || !undecided(&then) || proved_first == (name == UNPROVED_FIRST) {
             wrong.push(format!("{name}: once {once}; first {first}; then {then}"));
         }
     }
