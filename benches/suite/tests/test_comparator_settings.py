@@ -112,6 +112,10 @@ class Settings(unittest.TestCase):
         self.assertEqual((env.get("VIRT_HTTPSERVER_SERVERTHREADS"), env.get("VIRT_HTTPSERVER_MAXKEEPALIVES")), ("64", "64"))
         self.assertGreater(int(env["VIRT_PARAMETERS_SERVERTHREADS"]), 64)
         self.assertGreaterEqual(int(env["VIRT_PARAMETERS_SERVERTHREADS"]), 100)
+        # The image's virtuoso.ini names both MaxClientConnections (10), which the server reads where it finds no
+        # ServerThreads (viconfig.c): one value under both names.
+        for section in ("PARAMETERS", "HTTPSERVER"):
+            self.assertEqual(env.get(f"VIRT_{section}_MAXCLIENTCONNECTIONS"), env[f"VIRT_{section}_SERVERTHREADS"])
         # The track of the defaults stays Virtuoso's own.
         env = self.virtuoso(clients=64, DOCKER_MEMORY="8g", **sweep["tracks"]["defaults"])
         self.assertEqual((env["VIRT_PARAMETERS_SERVERTHREADS"], env.get("VIRT_HTTPSERVER_SERVERTHREADS")), ("10", None))
