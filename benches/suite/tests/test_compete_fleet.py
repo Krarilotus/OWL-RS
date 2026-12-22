@@ -57,10 +57,16 @@ class CompeteJobs(unittest.TestCase):
             self.assertLess(job_argv[2].index("benches/nrese-bench-harness/Cargo.toml"), job_argv[2].index("fast.py compete"))
 
     def test_a_dl_job_runs_the_kit_s_image_of_its_own_checkout(self):
-        # Under its one tag a host may still have an older image, whose runner starts Konclude without its CPUs.
+        # Under its one tag a host may still have an older image, whose runner starts Konclude without its CPUs. The
+        # job's own image has the job's own tag, gone with the job: other runs on the host keep the image they had.
         script = step(next(job for job in made()[0] if job["env"]["COMPETE_KIND"] == "dl"))[2]
-        self.assertIn("docker build -q -t nrese-bench/dl-reference benches/reasoning/dl", script)
+        own = "nrese-bench/dl-reference:$GATE_NAME"
+        self.assertIn(f'export NRESE_DL_IMAGE="{own}"', script)
+        self.assertIn('docker build -q -t "$NRESE_DL_IMAGE" benches/reasoning/dl', script)
         self.assertLess(script.index("docker build"), script.index("fast.py compete"))
+        self.assertIn(f"docker image rm {own}", script[script.index("trap "):script.index(" EXIT")])
+        with patch.dict(os.environ, {"NRESE_DL_IMAGE": "nrese-bench/dl-reference:x"}):
+            self.assertEqual(fast.dl_image(), "nrese-bench/dl-reference:x")
 
     def test_a_job_takes_one_git_input_its_checkout(self):
         # The fleet stages one git input per job, its checkout (F150): a second would never be staged.
