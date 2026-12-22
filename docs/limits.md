@@ -53,11 +53,6 @@ come with. What is in is on
   ([full-text search](ops/http-api.md#sparql)). Words without `AND` match as any of them, as
   `OR` would. To require words, join them with `AND` (every word is then needed), and to search
   one property, name it in `text:query`'s list.
-- Two groups written side by side, `{ { … } { … } }`, are read as one group, so a full-text
-  search and the other group's triples are taken together. For one,
-  `SELECT ?o ?r { { ?o bds:search "alpha" } { ?o bds:relevance ?r } }` applies the second
-  group's option to the search and gives each match with its relevance, where the groups as
-  written give no row (with no `bds:relevance` statement stored). Not fixed yet.
 - Under `SELECT DISTINCT`, a vector search (`SERVICE nrv:search`) whose query vector comes from
   outside the `SERVICE` (a `VALUES`, say) can fail with an argument error: the vector isn't
   passed in. Not fixed yet.
