@@ -451,3 +451,29 @@ fn a_pre_bound_endpoint_that_is_no_iri_is_never_called() {
         assert_eq!(endpoint.1.lock().unwrap().len(), 0, "{value}: called");
     }
 }
+
+/// NRESE reads a blank node label on both sides of a path or a `VALUES` as one node:
+/// `<urn:k>`, which has both the edge and the value, answers, and `<urn:l>`, with a value
+/// alone, doesn't. The letter of SPARQL 1.1 (§5.1.1, §19.6) is stricter: a label may stand in
+/// one basic graph pattern only, and a path that stays one (§18.2.2.5) or a `VALUES` ends it.
+#[test]
+fn a_label_on_both_sides_of_a_path_or_values_is_one_node() {
+    let engine = engine(&[
+        (iri("urn:k").into(), "urn:p", iri("urn:b").into()),
+        (iri("urn:k").into(), "urn:q", iri("urn:both").into()),
+        (iri("urn:l").into(), "urn:q", iri("urn:other").into()),
+        (iri("urn:a").into(), "urn:p", iri("urn:b").into()),
+    ]);
+    for between in [
+        "<urn:a> <urn:p>+ <urn:b> .",
+        "<urn:a> <urn:p>/<urn:q>* <urn:b> .",
+        "VALUES ?z { 1 }",
+    ] {
+        assert_rows(
+            &engine,
+            &format!("SELECT ?v WHERE {{ _:k <urn:p> <urn:b> . {between} _:k <urn:q> ?v }}"),
+            &QueryOptions::default(),
+            &["<urn:both>"],
+        );
+    }
+}

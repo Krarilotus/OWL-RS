@@ -1817,6 +1817,65 @@ fn a_search_keeps_its_argument_list_beside_a_path() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Spec: SPARQL 1.1 §4.1.4 and §18.2.2.5: the triples of an object's `[ … ]` stand with the
+/// triple that holds it. A path among them that stays a path ends the search's basic graph
+/// pattern there, so a score asked for after it is a statement no data has; without one the
+/// score is the search's.
+#[test]
+fn a_path_in_an_object_s_own_properties_ends_a_search_s_pattern() {
+    let engine = engine_of(
+        "@prefix ex: <http://example.com/> .
+         ex:a ex:l \"alpha\" ; ex:in ex:x . ex:x ex:p ex:b .",
+    );
+    let wrong = wrong_answers(
+        &engine,
+        &[
+            (
+                "a step",
+                "SELECT ?s ?r { ?s luc:idx \"alpha\" ; ex:in [ ex:p ex:b ] ; luc:score ?r }",
+                &[&["a", "1"]],
+            ),
+            (
+                "a repeated step",
+                "SELECT ?s ?r { ?s luc:idx \"alpha\" ; ex:in [ ex:p+ ex:b ] ; luc:score ?r }",
+                &[],
+            ),
+            (
+                "a repeated step, the score before it",
+                "SELECT ?s ?r { ?s luc:idx \"alpha\" ; luc:score ?r ; ex:in [ ex:p+ ex:b ] }",
+                &[&["a", "1"]],
+            ),
+        ],
+    );
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec: SPARQL 1.1 §5.1 and §18.2.2.5: a VALUES ends a basic graph pattern and a FILTER
+/// doesn't: a search after the one keeps its option across the other, and an option on the
+/// VALUES' other side is a statement no data has.
+#[test]
+fn a_search_after_a_values_keeps_its_option_across_a_filter() {
+    let engine = alpha_engine();
+    let wrong = wrong_answers(
+        &engine,
+        &[
+            (
+                "across a FILTER",
+                "SELECT ?o ?r { VALUES ?k { 1 } ?o bds:search \"alpha\" . FILTER(?k = 1) \
+                 ?o bds:relevance ?r }",
+                &[&["alpha one", "1"]],
+            ),
+            (
+                "across the VALUES",
+                "SELECT ?o ?r { ?o bds:search \"alpha\" . VALUES ?k { 1 } FILTER(?k = 1) \
+                 ?o bds:relevance ?r }",
+                &[],
+            ),
+        ],
+    );
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Spec: SPARQL 1.1 §5.1: triple patterns with filters among them are one basic graph
 /// pattern, so a list written out before a FILTER, one with a group inside too, is still the
 /// argument of the search after it.
