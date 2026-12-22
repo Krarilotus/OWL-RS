@@ -75,6 +75,8 @@
 //!   commits: after the measurement above, FILE's updates are applied, one commit per line, and
 //!   every query measured as `NAME@STEM` (FILE's stem); a second file goes on from there. The
 //!   report's `states` tell what each measurement ran on (`modes::State`).
+//!   `--cache-bytes N` gives the store a result cache (0, the lab's default: none; `default`: the
+//!   one a store has that sets none); a query's `cache_hits` are those of its measured runs.
 //!   `--clients N` runs the query set on N threads for `--duration-s`. `--threads N` sizes the thread pool (1: single-threaded). `--export`
 //!   writes the store's statements, inferred ones included, as N-Triples (the closure the
 //!   stores without reasoning load). `--canonicalize` canonicalises blank nodes.
@@ -609,9 +611,10 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
                 args.readers = value()?.parse().map_err(|e| format!("--readers: {e}"))?
             }
             "--cache-bytes" => {
-                args.cache_bytes = value()?
-                    .parse()
-                    .map_err(|e| format!("--cache-bytes: {e}"))?
+                args.cache_bytes = match value()?.as_str() {
+                    "default" => nrese_store::DEFAULT_QUERY_CACHE_BYTES,
+                    bytes => bytes.parse().map_err(|e| format!("--cache-bytes: {e}"))?,
+                }
             }
             "--checkpoint-after-wal-bytes" => {
                 args.checkpoint_after_wal_bytes = Some(
@@ -761,6 +764,8 @@ struct Measured {
     /// Page faults of the first execution, and the later executions' mean.
     first_faults: Option<u64>,
     faults: Option<u64>,
+    /// What the result cache answered in the measured runs (0 without one).
+    cache_hits: u64,
 }
 
 /// Runs the query `executions` times back to back under one timeout: the rows of an execution
@@ -844,6 +849,7 @@ fn measure(store: &StoreService, text: &str, args: &Args, batch: usize) -> Measu
                 error: Some(e.to_string()),
                 first_faults: None,
                 faults: None,
+                cache_hits: 0,
             };
         }
     };
@@ -854,6 +860,7 @@ fn measure(store: &StoreService, text: &str, args: &Args, batch: usize) -> Measu
         error: None,
         first_faults: None,
         faults: None,
+        cache_hits: 0,
     };
     // Page faults are read before the first execution, after it, and after the last sample,
     // never between two later samples: a read there (a /proc file on Linux) left the next
@@ -862,7 +869,11 @@ fn measure(store: &StoreService, text: &str, args: &Args, batch: usize) -> Measu
     let start = nrese_exec::memory::page_faults();
     let mut after_first = None;
     let mut later_executions = 0u64;
+    let mut hits = 0;
     for i in 0..args.warmup + args.runs {
+        if i == args.warmup {
+            hits = store.query_cache_stats().hits;
+        }
         let executions = if i >= args.warmup { batch } else { 1 };
         match run_once(store, &prepared, args.timeout, executions) {
             Ok((rows, elapsed)) => {
@@ -891,6 +902,7 @@ fn measure(store: &StoreService, text: &str, args: &Args, batch: usize) -> Measu
             n => (end.saturating_sub(first) as f64 / n as f64).round() as u64,
         });
     }
+    measured.cache_hits = store.query_cache_stats().hits.saturating_sub(hits);
     measured.times.sort();
     measured
 }
@@ -1979,7 +1991,7 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
             "{name:<28} {:>10} {p50:>11.2} {min:>10.2} {max:>10.2} {ratio:>9}",
             m.rows
         );
-        let mut extra = String::new();
+        let mut extra = format!(",\n      \"cache_hits\": {}", m.cache_hits);
         if let Some(first) = m.first {
             extra.push_str(&format!(",\n      \"first_ms\": {:.3}", ms(first)));
         }

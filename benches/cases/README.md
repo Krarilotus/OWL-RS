@@ -108,6 +108,8 @@ Paths in a perf-lab result: `reason.inferred`, `reason.rounds`, `reason.p50_ms`,
   the statements its commits removed. The state is the file's stem, before the first `loaded`.
   One run left means a merge folded the commits into the load, and the case no longer times
   what it names. `commits` and `merges` tell how many there were.
+- `q.QUERY.cache_hits`: what the result cache (`--cache-bytes`) answered in the query's timed runs,
+  whole results and parts. 0 where a case says that its queries never repeat.
 - `log.answers`: a digest of a replayed log (`@cache-log`): every entry's rows and, of a one-row
   answer, its value. Both are reported anyway, so the check runs nothing more; the content of the
   longer answers is not in it.
