@@ -702,7 +702,7 @@ class Suite:
                         self.queries(ctx, plan, key, system, endpoint, {**base, "cache": mode}, run)
                 base["cache"] = modes[-1]
         except Exception as e:  # a system that fails mustn't stop the suite
-            self.emit(base, task="load" if endpoint is None else "serve", status="failed", note=str(e)[:300])
+            self.emit(base, task="load" if endpoint is None else "serve", status="failed", note=str(e))
         finally:
             def stop():
                 self.stop_server(ctx, system, base, served=endpoint is not None)

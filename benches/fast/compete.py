@@ -259,7 +259,7 @@ def summarise_suite(rows: list[dict], answered: TimingVerdicts | None = None) ->
         if r["status"] not in ("ok", ""):
             s["status"] = r["status"] if s["status"] == "ok" else s["status"]
             if r.get("note"):
-                s["notes"].append(f"{r['task']} {r['item']}: {r['note'][:120]}")
+                s["notes"].append(f"{r['task']} {r['item']}: {r['note']}")
         if r["task"] == "load" and r["ms"]:
             s["load_ms"] = float(r["ms"])
             s["load_peak_mib"] = float(r["peak_mib"]) if r["peak_mib"] else None
