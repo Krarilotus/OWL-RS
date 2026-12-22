@@ -2487,8 +2487,8 @@ impl<'a> Context<'a> {
     /// at least `limit` rows if there are as many, else all. The limit goes down to where
     /// rows are made: a basic graph pattern stops joining once it has enough
     /// ([`Context::bgp`]), an OPTIONAL needs only `limit` rows of its left side (a left join
-    /// keeps every left row), a projection passes it through. Anything else is evaluated
-    /// whole.
+    /// keeps every left row; not of a vector search, which ranks them all), a projection
+    /// passes it through. Anything else is evaluated whole.
     fn eval_limited(&self, pattern: &GraphPattern, limit: usize) -> NativeResult<Solutions> {
         match pattern {
             GraphPattern::Project { inner, variables } => {
@@ -2499,8 +2499,24 @@ impl<'a> Context<'a> {
                 left,
                 right,
                 expression,
-            } if !self.as_written => {
-                let left = self.eval_limited(left, limit)?;
+            } if !self.as_written
+                && !matches!(&**right, GraphPattern::Service { name, .. } if vectors::is_search(name)) =>
+            {
+                let mut left = self.eval_limited(left, limit)?;
+                // A call is given the rows it is asked for, and no more. Beside none, one that
+                // must be made is made on its own, for its error.
+                if let GraphPattern::Service {
+                    name,
+                    inner,
+                    silent,
+                } = &**right
+                {
+                    left.table.slice(0, Some(limit));
+                    if !left.table.is_empty() || !sideways::calls_required_service(right, false) {
+                        let attach = federation::Attach::Optional(expression.as_ref());
+                        return self.service_attached(name, inner, *silent, left, attach);
+                    }
+                }
                 self.optional(left, right, expression.as_ref())
             }
             GraphPattern::Bgp { .. } => {
