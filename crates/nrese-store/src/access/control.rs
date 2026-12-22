@@ -134,6 +134,15 @@ pub(super) fn data(quads: &[Quad]) -> String {
 
 impl AccessControl {
     /// The access state kept in `store`; workspace prefixes under `base`.
+    ///
+    /// Its writes pass no gate, so a repository's store is never its store: handed one, it
+    /// doesn't compile.
+    ///
+    /// ```compile_fail
+    /// fn open(repository: nrese_store::StoreService) {
+    ///     let _ = nrese_store::access::AccessControl::open(repository, "urn:nrese:");
+    /// }
+    /// ```
     pub fn open(store: StoreService, base: &str) -> Result<Self, AccessError> {
         Self::open_with(store, base, LoginLimits::default())
     }
