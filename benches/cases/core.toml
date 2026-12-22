@@ -1798,7 +1798,7 @@ est_min = 1
 [[case]]
 name = "update-where-100k"
 area = "maintenance"
-what = "one `DELETE/INSERT ... WHERE` that matches 100,000 people, without reasoning, in memory: 20 updates, one commit each, move the same people from stage to stage, never back. A commit this large leaves its merge to the background, where it can overlap the next commit, each time in the same way. The time is the median commit, its WHERE included; the commits' own peak is phase_peaks.commits"
+what = "one `DELETE/INSERT ... WHERE` that matches 100,000 people, without reasoning, in memory: 20 updates, one commit each, move the same people from stage to stage, never back. A commit this large leaves its merge to the background, where it can overlap the next commit, for longer or shorter. The time is the median commit, its WHERE included; the commits' own peak is phase_peaks.commits"
 semantics = "none"
 data = "social people=125000 moves=1"
 args = ["--commits", "{data}.move100000.ru"]
