@@ -20,7 +20,7 @@ use super::items::Item;
 use super::to_rdf::{BlankNames, Emitter, QuadArena};
 use super::{JsonLdError, JsonLdErrorCode, JsonLdOptions};
 use crate::blank::BlankNodes;
-use crate::error::{RdfParseError, RdfSyntaxError, TextPosition};
+use crate::error::{RdfParseError, RdfSyntaxError, SkippedStatement, TextPosition};
 
 /// The settings of [`crate::RdfParser`] JSON-LD uses.
 pub(crate) struct JsonLdSettings {
@@ -42,6 +42,8 @@ enum State {
         parser: JsonParserState,
         active: Arc<Context>,
         property: Option<&'static str>,
+        /// Where the document's `@context` stands in the text (empty: it has none).
+        context: Range<usize>,
     },
     Done,
 }
@@ -82,13 +84,20 @@ fn syntax(error: JsonSyntaxError) -> RdfParseError {
     .into()
 }
 
-fn processing(error: JsonLdError) -> RdfParseError {
+fn processing(error: JsonLdError) -> RdfSyntaxError {
     RdfSyntaxError::new(
         error.to_string(),
         TextPosition::default()..TextPosition::default(),
     )
     .without_lines()
-    .into()
+}
+
+/// Where the value ending at `after` starts, with only whitespace and the `separator`
+/// before it since `before`.
+fn value_start(text: &str, before: usize, after: usize, separator: char) -> usize {
+    let value = text[before..after]
+        .trim_start_matches(|c: char| matches!(c, ' ' | '\t' | '\r' | '\n') || c == separator);
+    after - value.len()
 }
 
 impl<'a> JsonLdParser<'a> {
@@ -180,6 +189,7 @@ impl Core {
                             parser: parser.state(),
                             active,
                             property: None,
+                            context: 0..0,
                         };
                     }
                     JsonEvent::StartObject => {
@@ -196,8 +206,10 @@ impl Core {
                 parser,
                 active,
                 property,
+                context,
             } => {
                 let mut parser = SliceJsonParser::resume(text, parser);
+                let before = parser.offset();
                 match parser.next_value().map_err(syntax)? {
                     None => {
                         parser.next_event().map_err(syntax)?;
@@ -206,7 +218,20 @@ impl Core {
                         let expanded = Expander::new(&mut self.processor)
                             .with_base_url(self.base.clone())
                             .expand(&active, property, &element, false)
-                            .map(|items| items.into_vec());
+                            .map(|items| items.into_vec())
+                            .map_err(|error| {
+                                let after = parser.offset();
+                                let at = |offset: usize| TextPosition {
+                                    offset: offset as u64,
+                                    ..TextPosition::default()
+                                };
+                                let start = value_start(text, before, after, ',');
+                                processing(error).with_statement(SkippedStatement {
+                                    span: at(start)..at(after),
+                                    context: text[context.clone()].to_owned(),
+                                    graph: None,
+                                })
+                            });
                         // The element was read whole: a recovering parser skips it and
                         // goes on with the next.
                         if expanded.is_ok() || self.recover {
@@ -214,9 +239,10 @@ impl Core {
                                 parser: parser.state(),
                                 active,
                                 property,
+                                context,
                             };
                         }
-                        self.emit(&expanded.map_err(processing)?);
+                        self.emit(&expanded?);
                     }
                 }
             }
@@ -232,11 +258,15 @@ impl Core {
         start: usize,
     ) -> Result<(), RdfParseError> {
         let mut context = None;
+        let mut context_at = 0..0;
         let mut others: Vec<(Cow<'_, str>, Range<usize>)> = Vec::new();
         loop {
             match parser.next_event().map_err(syntax)? {
                 JsonEvent::ObjectKey(key) if key == "@context" => {
+                    let before = parser.offset();
                     context = parser.next_value().map_err(syntax)?;
+                    let after = parser.offset();
+                    context_at = value_start(text, before, after, ':')..after;
                 }
                 JsonEvent::ObjectKey(key) => {
                     let range = parser
@@ -281,6 +311,7 @@ impl Core {
                     parser: graph.state(),
                     active,
                     property: Some("@graph"),
+                    context: context_at,
                 };
                 return Ok(());
             }

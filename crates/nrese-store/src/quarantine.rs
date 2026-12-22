@@ -2,10 +2,10 @@
 //! someone resolves them (docs/design/quarantine.md).
 //!
 //! - **What is kept.** Each statement verbatim, as the parser skipped it (a line of
-//!   N-Triples or N-Quads, a Turtle or TriG statement up to its `.`), with what reading it
-//!   again needs (the `@base` and `@prefix` directives in effect, its TriG block's graph,
-//!   the load's graph and base IRI), its file, the document's line, the reason and the load.
-//!   RDF/XML and JSON-LD give the line and the reason; their text is not kept.
+//!   N-Triples or N-Quads, a Turtle or TriG statement up to its `.`, an outermost RDF/XML
+//!   node element, an element of a JSON-LD document's array), with what reading it again
+//!   needs ([`QuarantinedStatement::context`], its TriG block's graph, the load's graph and
+//!   base IRI), its file, the document's line, the reason and the load.
 //! - **Invisible.** A quarantined statement is never in the dataset: queries, reasoning,
 //!   exports and statistics don't see it, by construction.
 //! - **Resolution.** Listed and exported as JSON lines; re-admitted, as kept or fixed, and
@@ -27,7 +27,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use nrese_rdf::{GraphName, GraphNameRef, NamedNode, NamedOrBlankNodeRef, TermRef};
-use nrese_rdf_io::{RdfFormat, RdfSyntaxError};
+use nrese_rdf_io::{RdfFormat, RdfSyntaxError, TextPosition};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{StoreError, StoreResult};
@@ -86,23 +86,25 @@ pub struct QuarantinedStatement {
     pub load: String,
     pub file: String,
     /// Where it starts in the document, from 1; the column counts characters. 0 where the
-    /// parser doesn't know it (RDF/XML, JSON-LD): `reason` then says what it knows.
+    /// parser doesn't know it: `reason` then says what it knows.
     pub line: u64,
     pub column: u64,
     pub reason: String,
     /// The file's format, as its extension (`nt`, `ttl`, …).
     pub format: String,
-    /// The statement verbatim (lossy where it isn't UTF-8, see `not_utf8`); none for
-    /// RDF/XML and JSON-LD.
+    /// The statement verbatim (lossy where it isn't UTF-8, see `not_utf8`). Records of RDF/XML
+    /// and JSON-LD written before their text was kept have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
-    /// The text is the first `MAX_TEXT` bytes of a longer statement.
+    /// The text is the first `MAX_TEXT` bytes of a longer statement, or an RDF/XML or JSON-LD
+    /// `context` longer than that was left out.
     #[serde(default, skip_serializing_if = "is_false")]
     pub truncated: bool,
     /// The statement's bytes aren't UTF-8: `text` has replacement characters for them.
     #[serde(default, skip_serializing_if = "is_false")]
     pub not_utf8: bool,
-    /// The directives in effect (Turtle, TriG), as `@base` and `@prefix` lines.
+    /// What was in effect, as [`nrese_rdf_io::SkippedStatement::context`] has it: directives,
+    /// an RDF/XML document's start, a JSON-LD document's `@context`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub context: String,
     /// Its TriG block's graph, `<iri>` or `_:label`.
@@ -214,8 +216,9 @@ pub struct QuarantineItem {
 /// What re-admitting a quarantined statement takes besides its id.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Readmission {
-    /// The statement to admit in place of the quarantined text (a fix); its directives,
-    /// graph and base still apply. Needed where no text was kept (RDF/XML, JSON-LD).
+    /// The statement to admit in place of the quarantined text (a fix); its context, graph
+    /// and base still apply. Needed where the statement wasn't kept whole; one whose context
+    /// was left out brings its own.
     pub text: Option<String>,
     /// Applied to the text, in order.
     pub repairs: Vec<Repair>,
@@ -718,7 +721,14 @@ impl Quarantine {
             Some(graph) => format!("{graph} {{\n{text}\n}}\n"),
             None => format!("{text}\n"),
         };
-        let document = format!("{}{body}", statement.context);
+        let context = &statement.context;
+        let document = match format {
+            GraphResultFormat::RdfXml => format!("{context}{body}{}", rdf_end_tag(context)),
+            GraphResultFormat::JsonLd if !context.is_empty() => {
+                format!("{{\"@context\": {context}, \"@graph\": [{body}]}}")
+            }
+            _ => format!("{context}{body}"),
+        };
         // Read as it goes: whether a statement names a blank node.
         let mut has_blank_nodes = false;
         crate::rdf_io::each_payload_quad(
@@ -970,6 +980,38 @@ fn now() -> u64 {
         .as_secs()
 }
 
+/// The end tag of the `rdf:RDF` element an RDF/XML record's `context` opens, if it does: its
+/// start tag stands after the document type.
+fn rdf_end_tag(context: &str) -> String {
+    let start = context.rsplit_once("]>\n").map_or(context, |(_, tag)| tag);
+    match start.strip_prefix('<') {
+        Some(tag) => {
+            let name = tag.split([' ', '\t', '\r', '\n', '>']).next();
+            format!("</{}>", name.unwrap_or_default())
+        }
+        None => String::new(),
+    }
+}
+
+/// Moves `at`, a position in `file`, to the byte `offset`, counting the lines and characters
+/// between. A file's errors come in its order, so all of a load's read it once.
+fn move_to(file: &mut File, at: &mut TextPosition, offset: u64) -> io::Result<()> {
+    if offset < at.offset {
+        *at = TextPosition::default();
+    }
+    file.seek(SeekFrom::Start(at.offset))?;
+    for byte in BufReader::new(file.take(offset - at.offset)).bytes() {
+        match byte? {
+            b'\n' => (at.line, at.column) = (at.line + 1, 0),
+            // A character's first byte.
+            byte if byte & 0xC0 != 0x80 => at.column += 1,
+            _ => {}
+        }
+    }
+    at.offset = offset;
+    Ok(())
+}
+
 /// The payload format a statement of `format` is admitted in.
 fn payload_format(format: RdfFormat) -> Option<GraphResultFormat> {
     Some(match format {
@@ -1173,8 +1215,9 @@ struct Collecting {
     out: Option<BufWriter<File>>,
     /// The statements (in memory).
     held: Vec<QuarantinedStatement>,
-    /// The load's files, open for the text of their statements.
-    sources: HashMap<usize, File>,
+    /// The load's files, open for the text of their statements, and the last position whose
+    /// line was counted there.
+    sources: HashMap<usize, (File, TextPosition)>,
     /// The first statements in the files' order, by file and offset.
     examples: Vec<((usize, u64), QuarantinedStatement)>,
 }
@@ -1192,7 +1235,7 @@ impl Collector<'_> {
     pub(crate) fn add(&self, file: usize, error: &RdfSyntaxError) -> StoreResult<()> {
         let source = &self.files[file];
         let skipped = error.statement();
-        let start = skipped.map_or(error.location().start, |s| s.span.start);
+        let mut start = skipped.map_or(error.location().start, |s| s.span.start);
         let n = self.count.fetch_add(1, Ordering::Relaxed);
         if n < LOGGED {
             tracing::warn!(file = %source.path.display(), %error, "quarantined a statement");
@@ -1200,15 +1243,19 @@ impl Collector<'_> {
             tracing::warn!(file = %source.path.display(), "more statements quarantined; only counted from here");
         }
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        let (text, truncated, not_utf8) = match skipped {
+        let (text, mut truncated, not_utf8) = match skipped {
             None => (None, false, false),
             Some(skipped) => {
-                let reader = match inner.sources.entry(file) {
+                let (reader, counted) = match inner.sources.entry(file) {
                     std::collections::hash_map::Entry::Occupied(open) => open.into_mut(),
                     std::collections::hash_map::Entry::Vacant(slot) => {
-                        slot.insert(File::open(&source.path)?)
+                        slot.insert((File::open(&source.path)?, TextPosition::default()))
                     }
                 };
+                if !error.knows_lines() {
+                    move_to(reader, counted, start.offset)?;
+                    start = *counted;
+                }
                 let length = skipped.span.end.offset.saturating_sub(start.offset);
                 let mut bytes = Vec::new();
                 reader.seek(SeekFrom::Start(start.offset))?;
@@ -1220,14 +1267,21 @@ impl Collector<'_> {
                 (Some(text), length > MAX_TEXT, not_utf8)
             }
         };
-        let lines = error.knows_lines();
+        let mut context = skipped.map_or("", |s| s.context.as_str());
+        // Part of one of these reads as nothing.
+        if context.len() as u64 > MAX_TEXT
+            && matches!(source.format, RdfFormat::RdfXml | RdfFormat::JsonLd)
+        {
+            (context, truncated) = ("", true);
+        }
+        let placed = error.knows_lines() || skipped.is_some();
         let statement = QuarantinedStatement {
             id: format!("{}.{file}.{}", self.load, start.offset),
             load: self.load.clone(),
             file: source.path.display().to_string(),
-            line: if lines { start.line + 1 } else { 0 },
-            column: if lines { start.column + 1 } else { 0 },
-            reason: if lines {
+            line: if placed { start.line + 1 } else { 0 },
+            column: if placed { start.column + 1 } else { 0 },
+            reason: if error.knows_lines() {
                 error.message().to_owned()
             } else {
                 error.to_string()
@@ -1236,7 +1290,7 @@ impl Collector<'_> {
             text,
             truncated,
             not_utf8,
-            context: skipped.map(|s| s.context.clone()).unwrap_or_default(),
+            context: context.to_owned(),
             graph: skipped.and_then(|s| s.graph.clone()),
             target: (!source.format.supports_datasets())
                 .then(|| self.target.clone())
