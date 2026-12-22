@@ -13,6 +13,8 @@ pub struct Matcher {
 }
 
 impl Matcher {
+    /// The flags of `regex` must stand in its text, where [`super::expr::compile_regex`] writes
+    /// them: the ending is read from there.
     pub fn new(regex: Regex) -> Self {
         let ending = ending(regex.as_str()).map(Box::new);
         Self { regex, ending }

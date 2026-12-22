@@ -89,6 +89,29 @@ fn ill_formed_shapes_are_errors_that_name_the_shape() {
     }
 }
 
+/// SHACL 1.0 §4.4.3: a value conforms to `sh:pattern` if SPARQL's REGEX with `sh:flags`
+/// matches it, so a flag also holds for the fixed text a pattern ends in.
+#[test]
+fn sh_pattern_matches_under_its_flags() {
+    for (value, flags, conforms) in [
+        ("ABCXYZ", "; sh:flags \"i\"", true),
+        ("ABCXY", "; sh:flags \"i\"", false),
+        ("ABCXYZ", "", false),
+        ("ABCxyz", "", true),
+    ] {
+        let store = engine(
+            &format!("ex:a ex:p \"{value}\" ."),
+            &format!(
+                "ex:S a sh:NodeShape ; sh:targetNode ex:a ;
+                 sh:property [ sh:path ex:p ; sh:pattern \"\\\\w+xyz\" {flags} ] ."
+            ),
+        );
+        let snapshot = store.snapshot();
+        let report = validate(&snapshot, &compiled(&snapshot), DEFAULT);
+        assert_eq!(report.conforms(), conforms, "{value} {flags}");
+    }
+}
+
 /// SHACL 1.0 §4.1.2: a literal matches `sh:datatype` only if it isn't ill-typed. Which
 /// lexical forms a datatype has is the engine's one datatype map (nrese-xsd's), as OWL
 /// reads it: the same literal isn't ill-typed to one and well-typed to the other. Each row:

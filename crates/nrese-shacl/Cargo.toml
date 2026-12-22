@@ -16,7 +16,6 @@ nrese-sparql-syntax = { path = "../rdf/nrese-sparql-syntax" }
 nrese-rdf = { path = "../rdf/nrese-rdf" }
 nrese-xsd = { path = "../rdf/nrese-xsd" }
 rayon = { workspace = true }
-regex = { workspace = true }
 
 [dev-dependencies]
 nrese-engine = { path = "../nrese-engine", features = ["witness"] }

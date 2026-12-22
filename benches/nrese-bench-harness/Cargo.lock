@@ -1108,7 +1108,6 @@ dependencies = [
  "nrese-sparql-syntax",
  "nrese-xsd",
  "rayon",
- "regex",
 ]
 
 [[package]]

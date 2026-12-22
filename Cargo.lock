@@ -1325,7 +1325,6 @@ dependencies = [
  "nrese-sparql-syntax",
  "nrese-xsd",
  "rayon",
- "regex",
  "serde",
  "tempfile",
  "toml",
