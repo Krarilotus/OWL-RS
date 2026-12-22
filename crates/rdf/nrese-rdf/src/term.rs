@@ -373,15 +373,24 @@ impl TermRef<'_> {
     /// nothing.
     #[inline]
     pub fn untagged_as_plain(self) -> Option<Term> {
-        let mut innermost = self;
-        while let TermRef::Triple(triple) = innermost {
-            innermost = triple.object.as_ref();
-        }
-        match innermost {
+        match self {
             TermRef::Literal(LiteralRef {
                 value,
                 kind: KindRef::Typed(datatype),
             }) if needs_tag(datatype) => Some(self.around(value)),
+            TermRef::Triple(triple) => {
+                let mut object = &triple.object;
+                while let Term::Triple(triple) = object {
+                    object = &triple.object;
+                }
+                match object {
+                    Term::Literal(Literal {
+                        value,
+                        kind: Kind::Typed(datatype),
+                    }) if needs_tag(datatype.as_ref()) => Some(self.around(value)),
+                    _ => None,
+                }
+            }
             _ => None,
         }
     }
@@ -581,6 +590,7 @@ impl Literal {
         self.as_ref().is_plain()
     }
 
+    #[inline]
     pub fn as_ref(&self) -> LiteralRef<'_> {
         LiteralRef {
             value: &self.value,
@@ -947,6 +957,7 @@ pub enum TermRef<'a> {
 }
 
 impl Term {
+    #[inline]
     pub fn as_ref(&self) -> TermRef<'_> {
         match self {
             Self::NamedNode(n) => TermRef::NamedNode(n.as_ref()),
