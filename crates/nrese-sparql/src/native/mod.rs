@@ -1117,7 +1117,7 @@ fn construct<'a>(
                 let refused = std::mem::take(&mut last_check).then(|| evaluator.refusal());
                 return refused
                     .flatten()
-                    .map(|refused| Err(QueryEvaluationError::TermTooDeep(refused).into()));
+                    .map(|refused| Err(QueryEvaluationError::from(refused).into()));
             }
             // One check per row, and one per 256 entries of a wide template; an error
             // ends the iteration.
@@ -2041,12 +2041,11 @@ impl<'a> Context<'a> {
             .map_or(Ok(()), CancellationToken::check)?)
     }
 
-    /// Fails a request that would build a triple term past the ceiling
-    /// ([`Evaluator::triple`]): refused whole, before any part of its evaluation is kept or
-    /// written.
+    /// Fails a request that would build something past a limit ([`Evaluator::refuse`]):
+    /// refused whole, before any part of its evaluation is kept or written.
     fn built_within(&self) -> NativeResult<()> {
         match self.evaluator.refusal() {
-            Some(refused) => Err(QueryEvaluationError::TermTooDeep(refused).into()),
+            Some(refused) => Err(QueryEvaluationError::from(refused).into()),
             None => Ok(()),
         }
     }
