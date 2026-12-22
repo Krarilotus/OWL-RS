@@ -236,7 +236,6 @@ query: SELECT ?x WHERE { :start :r _:m . BIND(1 AS ?v) ?x :p _:w . _:m :p _:w . 
 oracle: SELECT ?x WHERE { :start :r ?m . BIND(1 AS ?v) ?x :p _:w . ?m :p _:w . }
 kept: ?x ?m
 hand: :a
-carried: a label across BIND: the standard refuses it, its scope is the label scope's own change
 
 name: a guard key across BIND
 data: :a :r :u . :u a :C . :u :k :tag . :w :p :d . :w :k :tag .
@@ -244,7 +243,6 @@ query: SELECT ?x ?y WHERE { ?x :r _:m . BIND(1 AS ?v) _:m :p [] . _:m :k ?y . }
 oracle: SELECT ?x ?y WHERE { ?x :r ?m . BIND(1 AS ?v) ?m :p [] . ?m :k ?y . }
 kept: ?x ?y ?m
 hand: :a :tag
-carried: a label across BIND: the standard refuses it, its scope is the label scope's own change
 
 name: a fold across BIND
 data: :a :r :u . :b :r :v . :u a :C . :w :p :d .
@@ -252,10 +250,39 @@ query: SELECT ?x WHERE { ?x :r _:m . BIND(1 AS ?v) _:m :p [] . }
 oracle: SELECT ?x WHERE { ?x :r ?m . BIND(1 AS ?v) ?m :p [] . }
 kept: ?x ?m
 hand: :a
-carried: a label across BIND: the standard refuses it, its scope is the label scope's own change
 
 name: a label on both sides of a VALUES
 data: :a a :C . :u :q :v .
 query: SELECT ?x WHERE { ?x :p _:m . VALUES ?k { 1 } :a :p _:m }
 kept: ?x
 hand: :a
+
+name: a variable on one side of a path, beside a label on both
+data: :a a :C . :a :t :k . :u :q :v .
+query: SELECT ?x WHERE { ?x :p ?w . ?x :t _:k . :u :q+ :v . :a :t _:k }
+kept: ?x
+hand: :a
+
+name: a triple term beside a label on both sides of a VALUES
+data: :a a :C . :z :t <<( :s :r :o )>> .
+query: SELECT ?x ?v WHERE { ?x :p _:m . VALUES ?k { 1 } :a :p _:m . :z :t <<( ?v :r :o )>> }
+kept: ?x ?v
+hand: :s :a
+
+name: a variable joined through a label's triples on both sides of a path
+data: :a a :C . :a :t :k . :b :t :k . :b a :C . :u :q :v .
+query: SELECT DISTINCT ?x WHERE { _:k2 :t :k . ?x :p ?w . ?x :t _:k . :u :q+ :v . ?y :p ?w . ?y :t _:k { ?n :p [] } }
+kept: ?x ?w
+hand: none
+
+name: a label on both sides of a BIND that draws
+data: :a a :C . :u :q :v .
+query: SELECT ?x WHERE { ?x :p _:m . BIND(RAND() AS ?k) :a :p _:m }
+kept: ?x
+hand: :a
+
+name: a label on both sides of a BIND that reads one side and is read by the other
+data: :a a :C . :u :q :v .
+query: SELECT ?x ?k WHERE { ?x :p _:m . BIND(IRI(STR(?x)) AS ?k) ?k :p _:m }
+kept: ?x ?k
+hand: :a :a

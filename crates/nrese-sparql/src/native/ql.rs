@@ -21,7 +21,7 @@ use nrese_owl::diagnostics::reserved_vocabulary;
 use nrese_owl::ql::{
     Atom, Basic, Branch, Budget, Cq, Limits, Outcome, Part, Probe, QTerm, Tbox, rewrite_with,
 };
-use nrese_rdf::{BlankNode, Literal, NamedNode, Term, Variable};
+use nrese_rdf::{BlankNode, Literal, NamedNode, Term, Variable, vocab::rdf};
 use nrese_sparql_syntax::algebra::{Expression, Function, GraphPattern};
 use nrese_sparql_syntax::internal;
 use nrese_sparql_syntax::term::{NamedNodePattern, TermPattern, TriplePattern};
@@ -154,18 +154,15 @@ pub(crate) fn rewrite_query(
         Some(vars) => Needed::Only(vars.into_iter().collect()),
     };
     // A blank node another node mentions is the variable it stands for, everywhere: only one
-    // confined to its basic graph pattern is existential (design §2), once the patterns of a
-    // group that share it are one.
-    let (split, lowered) = shared_blanks(pattern);
+    // confined to its basic graph pattern, once [`gathered`], is existential (design §2).
+    let (shared, lowered) = shared_blanks(pattern);
     let converted;
-    let pattern = if split.is_empty() && lowered.is_empty() {
+    let pattern = if shared.is_empty() && lowered.is_empty() {
         pattern
     } else {
         let mut copy = pattern.clone();
-        gather(&mut copy, &split);
-        let (split, lowered) = shared_blanks(&copy);
-        rewriter.named = split.iter().map(internal::blank_variable).collect();
-        as_variables(&mut copy, &split.union(&lowered).cloned().collect());
+        rewriter.named = shared.iter().map(internal::blank_variable).collect();
+        as_variables(&mut copy, &shared.union(&lowered).cloned().collect());
         converted = copy;
         &converted
     };
@@ -173,48 +170,27 @@ pub(crate) fn rewrite_query(
     (out, rewriter.report)
 }
 
-/// In each group of `pattern`, the triples connected with a blank node of `labels` made one
-/// basic graph pattern, where the first of them stands. A label on both sides of a path or a
-/// `VALUES` is one existential (SPARQL 1.1 Query's erratum query-17: a label may be reused
-/// across property paths), so the rewriting reads its triples as one conjunctive query.
-/// Triples no variable connects with it stay where they are: no cross product is added.
-fn gather(pattern: &mut GraphPattern, labels: &HashSet<BlankNode>) {
-    let mut stack = vec![NodeMut::Pattern(pattern)];
+/// `pattern` as the rewriting reads it where patterns of one group share a blank node (`None` if
+/// none do): a label on both sides of a path, a `VALUES` or a `BIND` is one existential (SPARQL
+/// 1.1 Query's erratum query-17: a label may be reused across property paths), so the triples
+/// connected with it are brought into one basic graph pattern, one conjunctive query.
+pub(crate) fn gathered(pattern: &GraphPattern) -> Option<GraphPattern> {
+    let labels: HashSet<Variable> = (shared_blanks(pattern).0.iter())
+        .map(internal::blank_variable)
+        .collect();
+    if labels.is_empty() {
+        return None;
+    }
+    let mut copy = pattern.clone();
+    let mut stack = vec![NodeMut::Pattern(&mut copy)];
     while let Some(node) = stack.pop() {
         match node {
             NodeMut::Pattern(GraphPattern::Service { .. }) => {}
             NodeMut::Pattern(p) => {
                 if let GraphPattern::Join { inputs } = p {
-                    let mut triples = Vec::new();
-                    let mut keys: Vec<Vec<(usize, Variable)>> = Vec::new();
-                    for (i, input) in inputs.iter_mut().enumerate() {
-                        let GraphPattern::Bgp { patterns } = input else {
-                            continue;
-                        };
-                        for t in std::mem::take(patterns) {
-                            let mut blanks = Vec::new();
-                            blank_nodes(&t.subject, &mut blanks);
-                            blank_nodes(&t.object, &mut blanks);
-                            // A variable connects within its own pattern, a label across them.
-                            let of = |b: &BlankNode| if labels.contains(b) { 0 } else { i + 1 };
-                            let mut key: Vec<_> = (blanks.iter())
-                                .map(|b| (of(b), internal::blank_variable(b)))
-                                .collect();
-                            let one = GraphPattern::Bgp { patterns: vec![t] };
-                            key.extend(mentioned(&one).into_iter().map(|v| (i + 1, v)));
-                            keys.push(key);
-                            triples.push((i, one));
-                        }
-                    }
-                    let roots = crate::plan::components(keys.iter().map(Vec::as_slice));
-                    let homes: Vec<usize> = roots.into_iter().map(|r| triples[r].0).collect();
-                    for ((_, one), home) in triples.into_iter().zip(homes) {
-                        if let (GraphPattern::Bgp { patterns }, GraphPattern::Bgp { patterns: t }) =
-                            (&mut inputs[home], one)
-                        {
-                            patterns.extend(t);
-                        }
-                    }
+                    drop_loops(inputs);
+                    across_bind(inputs, &labels);
+                    gather(inputs, &labels);
                     *p = GraphPattern::join_all(std::mem::take(inputs));
                 }
                 stack.extend(p.children_mut());
@@ -222,6 +198,194 @@ fn gather(pattern: &mut GraphPattern, labels: &HashSet<BlankNode>) {
             NodeMut::Expression(e) => stack.extend(e.children_mut()),
         }
     }
+    Some(copy)
+}
+
+/// Leaves out each path from a blank node to itself that may take no step, where a triple of
+/// the group holds the node: it pairs every node of the graph with itself, once (SPARQL 1.1
+/// §18.4, `*` and `?`; an alternative may count twice).
+fn drop_loops(inputs: &mut Vec<GraphPattern>) {
+    use nrese_sparql_syntax::algebra::PropertyPathExpression::{ZeroOrMore, ZeroOrOne};
+    let mut held: Vec<TermPattern> = Vec::new();
+    let mut stack: Vec<&GraphPattern> = inputs.iter().collect();
+    while let Some(p) = stack.pop() {
+        match p {
+            GraphPattern::Bgp { patterns } => held.extend(
+                (patterns.iter().filter(|t| moves(t, false)))
+                    .flat_map(|t| [t.subject.clone(), t.object.clone()]),
+            ),
+            GraphPattern::Extend { inner, .. } => stack.push(inner),
+            GraphPattern::Join { inputs } => stack.extend(inputs),
+            _ => {}
+        }
+    }
+    inputs.retain(|p| {
+        !matches!(p, GraphPattern::Path {
+            subject: subject @ TermPattern::BlankNode(_),
+            path: ZeroOrMore(_) | ZeroOrOne(_),
+            object,
+        } if subject == object && held.contains(subject))
+    });
+}
+
+/// Brings the triples connected with a label on both sides of the group's `BIND`s to one side:
+/// those after them before, unless they name a variable the `BIND`s bind or may read unbound;
+/// else those before them after, unless the `BIND`s read a variable of theirs. Not across an
+/// expression that draws, which has a value for each solution before it.
+fn across_bind(inputs: &mut Vec<GraphPattern>, labels: &HashSet<Variable>) {
+    let [GraphPattern::Extend { inner, bindings }, after @ ..] = &mut inputs[..] else {
+        return;
+    };
+    let within = |p: &GraphPattern| {
+        let mut found = HashSet::new();
+        p.find_local(|n| {
+            if let Node::Pattern(GraphPattern::Bgp { patterns }) = n {
+                found.extend(patterns.iter().flat_map(touched));
+            }
+            None::<()>
+        });
+        found
+    };
+    let (before, later) = (within(inner), after.iter().flat_map(within).collect());
+    let both: HashSet<Variable> = (before.intersection(&later))
+        .filter(|v| labels.contains(v))
+        .cloned()
+        .collect();
+    let draws = |e: &Expression| e.find(&mut super::pushdown::draw);
+    if both.is_empty() || bindings.iter().any(|(_, e)| draws(e)) {
+        return;
+    }
+    let read: HashSet<Variable> = bindings.iter().flat_map(|(_, e)| used(e)).collect();
+    let certain = super::pushdown::certain(inner);
+    let mut late: HashSet<Variable> = bindings.iter().map(|(v, _)| v.clone()).collect();
+    late.extend(read.iter().filter(|v| !certain.contains(v)).cloned());
+    if let Some(mut up) = taken(after, &both, &late) {
+        up.insert(0, std::mem::take(&mut **inner));
+        **inner = GraphPattern::join_all(up);
+        return;
+    }
+    let inside = match &mut **inner {
+        GraphPattern::Join { inputs } => &mut inputs[..],
+        one => std::slice::from_mut(one),
+    };
+    let down = taken(inside, &both, &read);
+    inputs.extend(down.into_iter().flatten());
+}
+
+/// The triples of each basic graph pattern of `inputs` that are connected with `labels`, taken
+/// out as patterns of their own; `None`, and nothing taken, if one names a variable of `not`.
+fn taken(
+    inputs: &mut [GraphPattern],
+    labels: &HashSet<Variable>,
+    not: &HashSet<Variable>,
+) -> Option<Vec<GraphPattern>> {
+    let mut parts = Vec::new();
+    for (i, input) in inputs.iter().enumerate() {
+        let GraphPattern::Bgp { patterns } = input else {
+            continue;
+        };
+        let (mut stay, mut left) = parted(patterns.clone());
+        let (mut reached, mut out) = (labels.clone(), Vec::new());
+        loop {
+            let near = |t: &TriplePattern| touched(t).iter().any(|v| reached.contains(v));
+            let (now, far): (Vec<_>, Vec<_>) = left.into_iter().partition(near);
+            left = far;
+            if now.is_empty() {
+                break;
+            }
+            reached.extend(now.iter().flat_map(touched));
+            out.extend(now);
+        }
+        if out.iter().flat_map(touched).any(|v| not.contains(&v)) {
+            return None;
+        }
+        stay.extend(left);
+        parts.push((i, stay, out));
+    }
+    let take = |(i, stay, out): (usize, _, _)| {
+        inputs[i] = GraphPattern::Bgp { patterns: stay };
+        GraphPattern::Bgp { patterns: out }
+    };
+    Some(parts.into_iter().map(take).collect())
+}
+
+/// The triples of a group's `inputs` that are connected with one of `labels` made one basic
+/// graph pattern, where the first of them stands. Triples no variable connects with it stay
+/// where they are: no cross product is added. A variable that two inputs mention as written
+/// isn't existential in the pattern it is moved to: [`written`] keeps it mentioned beside it.
+fn gather(inputs: &mut Vec<GraphPattern>, labels: &HashSet<Variable>) {
+    let (mut seen, mut twice) = (HashSet::new(), HashSet::new());
+    for input in inputs.iter() {
+        let mentions: HashSet<Variable> = mentioned(input).into_iter().collect();
+        twice.extend(mentions.into_iter().filter(|v| !seen.insert(v.clone())));
+    }
+    let (mut triples, mut keys) = (Vec::new(), Vec::new());
+    for (i, input) in inputs.iter_mut().enumerate() {
+        if let GraphPattern::Bgp { patterns } = input {
+            let (stay, may_move) = parted(std::mem::take(patterns));
+            *patterns = stay;
+            for t in may_move {
+                // A variable connects within its own pattern, a label across them.
+                let of = |v: &Variable| if labels.contains(v) { 0 } else { i + 1 };
+                keys.push(touched(&t).into_iter().map(|v| (of(&v), v)).collect());
+                triples.push((i, t));
+            }
+        }
+    }
+    let roots = crate::plan::components(keys.iter().map(|key: &Vec<_>| &key[..]));
+    let homes: Vec<usize> = roots.into_iter().map(|r| triples[r].0).collect();
+    let mut moved = false;
+    for ((i, t), home) in triples.into_iter().zip(homes) {
+        moved |= i != home;
+        if let GraphPattern::Bgp { patterns } = &mut inputs[home] {
+            patterns.push(t);
+        }
+    }
+    if moved {
+        inputs.push(written(twice));
+    }
+}
+
+/// One solution that binds nothing and mentions `variables`: a join's identity, which
+/// [`Rewriter::walk`] leaves out.
+fn written(variables: impl IntoIterator<Item = Variable>) -> GraphPattern {
+    let mark = std::iter::once(internal::variable("written", 0));
+    let variables: Vec<Variable> = mark.chain(variables).collect();
+    GraphPattern::Values {
+        bindings: vec![vec![None; variables.len()]],
+        variables,
+    }
+}
+
+fn is_written(pattern: &GraphPattern) -> bool {
+    matches!(pattern, GraphPattern::Values { variables, .. }
+        if variables.first() == Some(&internal::variable("written", 0)))
+}
+
+/// Whether `t` may stand in another pattern of its group. A text search may not: it reads the
+/// pattern it is written in, its options and, with `lists`, the lists beside it. Nor may a
+/// variable predicate, into which one may be put.
+fn moves(t: &TriplePattern, lists: bool) -> bool {
+    matches!(&t.predicate, NamedNodePattern::NamedNode(p)
+        if !super::search::names_search(p.as_str())
+            && !(lists && [rdf::FIRST, rdf::REST].iter().any(|l| l.as_str() == p.as_str())))
+}
+
+/// The triples of a pattern that stay in it, and those that may move.
+fn parted(patterns: Vec<TriplePattern>) -> (Vec<TriplePattern>, Vec<TriplePattern>) {
+    let lists = patterns.iter().any(|t| !moves(t, false));
+    patterns.into_iter().partition(|t| !moves(t, lists))
+}
+
+/// The variables of `t`, its blank nodes as the ones they stand for.
+fn touched(t: &TriplePattern) -> Vec<Variable> {
+    let mut blanks = Vec::new();
+    blank_nodes(&t.subject, &mut blanks);
+    blank_nodes(&t.object, &mut blanks);
+    let mut out: Vec<Variable> = blanks.iter().map(internal::blank_variable).collect();
+    let patterns = vec![t.clone()];
+    out.extend(mentioned(&GraphPattern::Bgp { patterns }));
+    out
 }
 
 /// The blank nodes of `pattern` that a node other than their own mentions: a second basic
@@ -330,8 +494,8 @@ struct Rewriter<'a> {
     /// The `k`-th has the id `UNSEEN - k`, which no [`TermId`] has (tag 15 is no kind:
     /// `an_unseen_constants_id_is_no_term_id`).
     unseen: std::cell::RefCell<Vec<Term>>,
-    /// The blank nodes that a path, or a pattern [`gather`] can't reach, still shares: read as
-    /// named nodes.
+    /// The blank nodes that a path, or a pattern [`gathered`] can't reach, still shares: they
+    /// match stored terms only.
     named: HashSet<Variable>,
     report: QlReport,
 }
@@ -359,8 +523,8 @@ impl Rewriter<'_> {
         {
             self.report.completeness.incomplete(
                 "ql",
-                "a blank node that a property path or a second basic graph pattern shares is \
-                 read as a named node"
+                "a blank node that a property path or a second basic graph pattern shares must \
+                 match a stored term: matches that need an anonymous individual may be missing"
                     .to_owned(),
             );
         }
@@ -385,10 +549,12 @@ impl Rewriter<'_> {
             // Each input needs what the others mention.
             P::Join { inputs } => {
                 let mentions: Vec<Vec<Variable>> = inputs.iter().map(mentioned).collect();
-                P::Join {
+                let one = inputs.iter().filter(|input| !is_written(input)).count() == 1;
+                let join = P::Join {
                     inputs: inputs
                         .iter()
                         .enumerate()
+                        .filter(|(_, input)| !is_written(input))
                         .map(|(i, input)| {
                             let others = mentions
                                 .iter()
@@ -398,7 +564,8 @@ impl Rewriter<'_> {
                             self.walk(input, &needed.with(others), set)
                         })
                         .collect(),
-                }
+                };
+                if one { P::join_all(vec![join]) } else { join }
             }
             P::LeftJoin {
                 left,

@@ -129,6 +129,8 @@ pub fn print<V: ReadView>(
         Query::Describe { pattern, .. } => (pattern, None, true),
     };
     let reserved = needed.clone().unwrap_or_default();
+    let gathered = crate::native::ql::gathered(pattern);
+    let pattern = gathered.as_ref().unwrap_or(pattern);
     let (rewritten, report) =
         // Without the data check: the printed query holds for any data.
         crate::native::ql::rewrite_query(

@@ -119,11 +119,14 @@ generalisations):
   that need an RL rule to fire on an anonymous individual. Such a miss is never silent:
   §7.
 
-**A blank node label on both sides of a path or a `VALUES`** is one existential (SPARQL 1.1
-Query's erratum query-17 lets a label be reused across property paths). The triples of the
-group connected with it are read as one basic graph pattern, the others stay where they are.
-Where a path uses the label itself, or a `BIND` parts its patterns, it is read as a named
-node, and the answer says so (§7).
+**A blank node label on both sides of a path, a `VALUES` or a `BIND`** is one existential
+(SPARQL 1.1 Query's erratum query-17 lets a label be reused across property paths). The
+triples of the group connected with it are read as one basic graph pattern, before a triple
+term's parts are taken out; the others stay where they are, a text search and its options
+among them. A path from the label to itself that may take no step says nothing beside a triple
+that holds the label, and goes. In three cases the label matches stored terms only, and the
+answer says so (§7): another path uses it, a `BIND` between draws a value, or a `BIND` reads the
+triples before it and is read by those after it.
 
 **Tree witnesses** (Kikot et al.), per basic graph pattern: a connected set `tᵢ` of the
 pattern's existential variables (blank nodes, and variables nothing outside the pattern

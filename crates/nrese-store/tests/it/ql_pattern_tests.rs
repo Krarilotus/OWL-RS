@@ -1008,9 +1008,10 @@ fn witnesses_answer_their_rows_by_hand() {
 /// Spec (docs/design/ql-rewriting.md §7): an answer that may miss rows never says `complete`.
 /// A label on both sides of a path or a `VALUES` is one existential (SPARQL 1.1 Query's erratum
 /// query-17): `:a`, whose `:p` successor is anonymous, answers, and completely, as within one
-/// pattern. Where a path uses the label itself, or a `BIND` parts its patterns, it is read as
-/// a named node, and the answer says so: `sound-only`, and `unsound` where it is subtracted.
-/// With the rewriting off there is no such status.
+/// pattern. So is one on both sides of a `BIND`, unless the `BIND` draws a value, or reads the
+/// triples before it and is read by those after it. There, and where a path leads from the label
+/// to another node, it matches stored terms only, and the answer says so: `sound-only`, and
+/// `unsound` where it is subtracted. With the rewriting off there is no such status.
 #[test]
 fn a_shared_label_answers_completely_or_says_that_it_does_not() {
     let world = World::new(
@@ -1027,9 +1028,39 @@ fn a_shared_label_answers_completely_or_says_that_it_does_not() {
             Some(":a"),
             "complete",
         ),
-        ("?x :p _:m . _:m :q* ?y", None, "sound-only"),
-        ("?x :p _:m . BIND(1 AS ?k) :a :p _:m", None, "sound-only"),
-        ("?x :p ?n MINUS { ?x :p _:m . _:m :q* ?y }", None, "unsound"),
+        (
+            "?x :p _:m . BIND(1 AS ?k) :a :p _:m",
+            Some(":a"),
+            "complete",
+        ),
+        (
+            "?x :p _:m . BIND(:a AS ?k) ?k :p _:m",
+            Some(":a"),
+            "complete",
+        ),
+        (
+            "?x :p _:m . BIND(STR(?y) AS ?k) ?y :p _:m . :b :p _:m",
+            Some(":b"),
+            "complete",
+        ),
+        (
+            "?x :p _:m . BIND(RAND() AS ?k) :b :p _:m",
+            Some(":b"),
+            "sound-only",
+        ),
+        ("?x :p _:m . _:m :q* ?y", Some(":b"), "sound-only"),
+        (
+            "?x :p _:m . :a :p _:m . _:m :q* _:m",
+            Some(":a"),
+            "complete",
+        ),
+        (
+            "?x :p _:m . :a :p _:m . _:m :q? _:m",
+            Some(":a"),
+            "complete",
+        ),
+        ("?x :p _:m . _:m :q+ _:m", None, "sound-only"),
+        ("?x :p :n MINUS { ?x :p _:m . _:m :q* ?y }", None, "unsound"),
     ] {
         let request = SparqlQueryRequest::all(format!("{PREFIXES}SELECT ?x WHERE {{ {pattern} }}"));
         let result = world.on.execute_query(&request).unwrap();
@@ -1037,11 +1068,76 @@ fn a_shared_label_answers_completely_or_says_that_it_does_not() {
         let got = Answer::new(&header, found).short();
         let told = result.completeness.expect("a status").header();
         let named = told.contains(shared) == (word != "complete");
-        let right = rows.is_none_or(|rows| got == format!("[x] 1 rows: ({rows})"));
-        if !right || !told.starts_with(&format!("{word};")) || !named {
+        let right = rows.map_or("[x] 0 rows: ".into(), |r| format!("[x] 1 rows: ({r})"));
+        if got != right || !told.starts_with(&format!("{word};")) || !named {
             wrong.push(format!("{pattern}: {got}, {told}"));
         }
         assert!(world.off.execute_query(&request).unwrap().ql.is_none());
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec (docs/ops/http-api.md, Full-text search): a search reads the basic graph pattern it is
+/// written in, with the rewriting on as with it off, whatever a label connects it with: beyond a
+/// path or a `VALUES` a score is the stored statement, or none. `{ ?n :p [] }` is rewritten, so
+/// the query runs as the rewriting leaves it.
+#[test]
+fn a_label_brings_a_search_nothing_from_another_pattern() {
+    let data = ":a a :C . :n :p :m . :u :q :v . :s :label \"alpha\" ; :link :z .";
+    let world = |more: &str| World::new(&format!("{}{data}{more}", restrictions(AXIOMS)), AXIOMS);
+    let score = "<http://www.ontotext.com/owlim/lucene#score>";
+    let (unscored, scored) = (world(""), world(&format!(" :s {score} 7 .")));
+    let search = "?s <http://www.ontotext.com/owlim/lucene#idx> \"alpha\" ; :link _:m .";
+    let listed = "?s <http://jena.apache.org/text#query> (:label \"alpha\") ; :link _:m .";
+    let mut wrong = Vec::new();
+    for (world, pattern, rows) in [
+        (
+            &unscored,
+            format!("{search} ?s {score} ?r . VALUES ?k {{ 1 }} ?s :link _:m"),
+            "1",
+        ),
+        (
+            &unscored,
+            format!("{search} VALUES ?k {{ 1 }} ?s :link _:m ; {score} ?r"),
+            "0",
+        ),
+        (
+            &scored,
+            format!("{search} VALUES ?k {{ 1 }} ?s :link _:m ; {score} ?r"),
+            "7",
+        ),
+        (
+            &scored,
+            format!("{search} :u :q+ :v . ?s :link _:m ; {score} ?r"),
+            "7",
+        ),
+        (
+            &scored,
+            format!("{listed} VALUES ?k {{ 1 }} ?s :link _:m ; {score} ?r"),
+            "7",
+        ),
+        (
+            &scored,
+            format!("?s :link _:m ; {score} ?r . VALUES ?k {{ 1 }} {listed}"),
+            "7",
+        ),
+    ] {
+        let want = match rows {
+            "0" => "[r s] 0 rows: ".to_owned(),
+            "1" => "[r s] 1 rows: (\"1\"^^<http://www.w3.org/2001/XMLSchema#double :s)".to_owned(),
+            r => format!("[r s] 1 rows: ({r} :s)"),
+        };
+        for on in [false, true] {
+            let query = format!("SELECT DISTINCT ?r ?s WHERE {{ {pattern} {{ ?n :p [] }} }}");
+            for (route, got) in world.routes(&query, on) {
+                let got = got.map(|a| a.short().replace("\"1.0E0\"", "\"1\""));
+                if got.as_ref() != Ok(&want) {
+                    wrong.push(format!(
+                        "{route}, rewriting {on}: {got:?}, right {want}: {pattern}"
+                    ));
+                }
+            }
+        }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
