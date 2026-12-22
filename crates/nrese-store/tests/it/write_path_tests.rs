@@ -438,3 +438,50 @@ fn a_write_past_the_gates_outside_the_system_store_is_found() {
         );
     }
 }
+
+/// Which statements and inferences a read sees is decided in one place, `scopes/`
+/// (docs/ARCHITECTURE.md §2.1): a rule repeated elsewhere is a route that can answer a reader
+/// from graphs another route withholds. The places that still ask a reader's or a query's
+/// kind for themselves are listed with their number; they choose a status, a refusal or a
+/// way to compute, never the data, and the list only gets shorter.
+#[test]
+fn what_a_read_sees_is_decided_in_scopes_alone() {
+    const LEFT: [(&str, &str, usize); 5] = [
+        (".inference_scope", "src/service.rs", 7),
+        // The access rules, which say it.
+        (".inferred_by_support", "src/access/mod.rs", 1),
+        (".inferred_by_support", "src/dl/query/mod.rs", 3),
+        (".inferred_by_support", "src/service.rs", 2),
+        // How a view of the store's closure is computed.
+        (".inferred_by_support", "src/support.rs", 1),
+    ];
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    sources(&root, &root.join("src"), &mut files);
+    assert!(files.len() > 50, "{} files", files.len());
+    let mut wrong = Vec::new();
+    for (name, text) in &files {
+        if name.starts_with("src/scopes/") || name.ends_with("_tests.rs") {
+            continue;
+        }
+        for asked in [".inference_scope", ".inferred_by_support", "Reading::of("] {
+            let ends = |rest: &str| !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_');
+            let found = text
+                .lines()
+                .map(|line| line.split("//").next().unwrap_or(""))
+                .flat_map(|code| {
+                    code.match_indices(asked)
+                        .filter(|(at, _)| asked.ends_with('(') || ends(&code[at + asked.len()..]))
+                })
+                .count();
+            let left = LEFT
+                .iter()
+                .find(|(what, file, _)| *what == asked && file == name)
+                .map_or(0, |(.., number)| *number);
+            if found != left {
+                wrong.push(format!("{name}: {asked} {found} times, {left} listed"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
