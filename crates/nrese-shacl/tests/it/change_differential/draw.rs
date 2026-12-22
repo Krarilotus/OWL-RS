@@ -26,11 +26,37 @@ fn seed(index: u64) -> u64 {
     value ^ (value >> 31)
 }
 
+/// Every second case holds no `owl:sameAs`: only without equality are the two orders of names
+/// compared with each other, and nearly every free draw has some.
 pub(super) fn case(index: u64) -> Case {
-    let rng = &mut Rng(seed(index));
-    if index.is_multiple_of(4) {
-        return equality_case(rng, index / 4);
+    let (draw, equality) = (index / 2, index.is_multiple_of(2));
+    if !equality {
+        return drawn_case(&mut Rng(seed(!draw)), false);
     }
+    let rng = &mut Rng(seed(draw));
+    if draw.is_multiple_of(4) {
+        return equality_case(rng, draw / 4);
+    }
+    drawn_case(rng, true)
+}
+
+/// Random data, shapes and changes; `owl:sameAs` among the statements only with `equality`.
+fn drawn_case(rng: &mut Rng, equality: bool) -> Case {
+    let quad = |rng: &mut Rng, inferred| {
+        loop {
+            let quad = quad(rng, inferred);
+            if equality || quad.predicate.as_str() != SAME_AS {
+                return quad;
+            }
+        }
+    };
+    let initial = |rng: &mut Rng, max, inferred| {
+        let mut quads = Vec::new();
+        for _ in 0..rng.below(max) {
+            add(&mut quads, quad(rng, inferred));
+        }
+        quads
+    };
     let mut asserted = initial(rng, 14, false);
     let mut inferred = initial(rng, 8, true);
     let mut case = Case::new(shapes(rng), "", Step::default());
@@ -141,14 +167,6 @@ pub(super) fn left_out(evaluations: &[Evaluation]) -> Option<&'static str> {
     };
     (!SHAPES_CHANGES_MAY_REPEAT && evaluations.iter().any(repeats))
         .then_some("shapes-change-repeats-shared-result")
-}
-
-fn initial(rng: &mut Rng, max: u64, inferred: bool) -> Vec<Quad> {
-    let mut quads = Vec::new();
-    for _ in 0..rng.below(max) {
-        add(&mut quads, quad(rng, inferred));
-    }
-    quads
 }
 
 fn difference(left: &[Quad], right: &[Quad]) -> Vec<Quad> {

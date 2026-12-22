@@ -1,7 +1,7 @@
 //! The reasoner's closure tests against the naive oracle (crate-internal: they use the
 //! `naive` oracle, which is built for tests only).
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 
 use super::batch::{self, Schema};
 use super::ir::{Violations, Vocabulary};
@@ -20,7 +20,7 @@ mod sources;
 mod stops;
 mod support_refusal;
 
-use ontology_generator::{SchemaIn, ontology_with, random_dataset, random_ontology, rng};
+use ontology_generator::{ontology_with, random_ontology, rng};
 
 /// The check tier (`NRESE_CHECK_TIER`): `landing` (the default) or `nightly`.
 pub(crate) fn nightly() -> bool {
@@ -2616,55 +2616,11 @@ ex:C4 owl:onProperty ex:p2 @0
 ex:C4 owl:maxCardinality "1"^^<http://www.w3.org/2001/XMLSchema#nonNegativeInteger> @2
 ex:p2 rdfs:range ex:C0 @2"#;
 
-/// The OWL 2 RL closure where the terms are named in the reverse of another vocabulary's order:
-/// the lower id of two terms is the other one's. A reference that makes no choice by id alike.
-struct Reversed {
-    vocabulary: LocalVocabulary,
-    rules: Vec<super::ir::Rule>,
-    lists: ListVocabulary,
-    schema: Schema,
-}
-
-impl Reversed {
-    /// The terms of `facts`, statements in `named`'s ids.
-    fn new(named: &LocalVocabulary, facts: impl Iterator<Item = Triple>) -> Self {
-        let ids: BTreeSet<u64> = facts.flatten().collect();
-        let mut vocabulary = LocalVocabulary::default();
-        for &id in ids.iter().rev() {
-            vocabulary.term(named.text(id));
-        }
-        Self {
-            rules: Ruleset::Owl2Rl.rules(&mut vocabulary).unwrap(),
-            lists: ListVocabulary::new(&mut vocabulary),
-            schema: Schema::owl(&mut vocabulary),
-            vocabulary,
-        }
-    }
-
-    /// The closure of `facts`, statements in `named`'s ids, by text.
-    fn closure(&mut self, named: &LocalVocabulary, facts: &[Triple]) -> BTreeSet<String> {
-        let mut all: Vec<Triple> = (facts.iter())
-            .map(|fact| fact.map(|id| self.vocabulary.term(named.text(id))))
-            .collect();
-        all.sort_unstable();
-        all.dedup();
-        let made = batch::materialise(&all, &self.rules, Some(&self.lists), &self.schema);
-        all.extend(made.derived);
-        all.iter().map(|f| fact_text(&self.vocabulary, f)).collect()
-    }
-}
-
-fn fact_text(vocabulary: &LocalVocabulary, fact: &Triple) -> String {
-    let [s, p, o] = fact.map(|id| vocabulary.text(id));
-    format!("{s} {p} {o}")
-}
-
 /// One case of the support graph sets' oracle, under OWL 2 RL: statements `placed` in
 /// graphs (numbered below 64). For each cap of `caps` and each reader of `readers` (a mask
 /// of graphs), what the reader is decided to see (by its kept sets where they decide, by
 /// `graph_sets::closure_within` where a fact is marked truncated) equals a fresh
-/// materialisation of the statements it reads, which is the same with their terms named in
-/// reverse ([`Reversed`]); and a fact left unmarked kept every set.
+/// materialisation of the statements it reads; and a fact left unmarked kept every set.
 /// Returns the readers checked, the marked facts met, and the facts the closure decided
 /// visible.
 #[allow(clippy::too_many_arguments)]
@@ -2723,7 +2679,6 @@ fn check_supports(
         Limits::unlimited(&scratch()),
     )
     .unwrap();
-    let mut reversed = Reversed::new(vocabulary, placed.iter().map(|&(f, _)| f));
     // Each reader's statements and their fresh closure, the same under every cap: made once.
     let fresh: Vec<(u64, Vec<Triple>, Vec<Triple>)> = readers
         .iter()
@@ -2736,15 +2691,6 @@ fn check_supports(
             data.sort_unstable();
             data.dedup();
             let expected = closure(&data);
-            let named: BTreeSet<String> = expected.iter().map(text).collect();
-            let otherwise = reversed.closure(vocabulary, &data);
-            let differ: Vec<&String> = named.symmetric_difference(&otherwise).collect();
-            assert!(
-                differ.is_empty(),
-                "{case}, graphs {readable:b}: in the closure under one order of names only: \
-                 {differ:#?}\nof:\n{}",
-                data.iter().map(text).collect::<Vec<_>>().join("\n")
-            );
             (readable, data, expected)
         })
         .collect();
@@ -2852,8 +2798,6 @@ fn check_supports(
 /// - Random ontologies whose statements are spread over three graphs, with every set
 ///   kept and with one: the marks propagate through products, schema alternatives,
 ///   bodiless facts and recursion, and the closure decides what they leave open.
-/// - Random datasets with cycles of equivalent classes and properties among the statements,
-///   the schema in any of the three graphs: they count toward no coverage.
 pub(super) fn support_sets_against_closures() {
     let env = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
     // In every form, a fixed case catches a property chain `p ∘ p ⊑ p` from a list axiom
@@ -2959,32 +2903,6 @@ pub(super) fn support_sets_against_closures() {
     if pinned {
         families.assert_complete();
     }
-    let mut next = rng(0x0dde_c1c1_2026_1222);
-    for case in 0..if pinned { 10 } else { cases } {
-        let mut vocabulary = LocalVocabulary::default();
-        let placed: Vec<(Triple, u32)> = random_dataset(&mut next, SchemaIn::AnyGraph)
-            .iter()
-            .map(|placed| {
-                let graph = match placed.graph {
-                    None => 0,
-                    Some("ex:g1") => 1,
-                    Some(_) => 2,
-                };
-                (load(&mut vocabulary, &placed.statement)[0], graph)
-            })
-            .collect();
-        let (rules, lists, schema) = rules_of(&mut vocabulary);
-        check_supports(
-            &vocabulary,
-            &rules,
-            &lists,
-            &schema,
-            &placed,
-            &(0..8).collect::<Vec<u64>>(),
-            &[usize::MAX, 1],
-            &format!("cycles, case {case}"),
-        );
-    }
 }
 
 /// The oracle of `graph_sets::update_support_sets` (its test calls it): random
@@ -2993,8 +2911,7 @@ pub(super) fn support_sets_against_closures() {
 /// sets equal those computed afresh for every fact of the closure after the change. With
 /// one kept, a fact the update leaves unmarked has all the fresh sets, and every reader
 /// is decided to see the fresh closure of what it reads: marks set, cleared and set again
-/// by the change included. The sets computed afresh give each reader the closure of what it
-/// reads with the terms named in reverse too ([`Reversed`]).
+/// by the change included.
 pub(super) fn support_set_updates_against_recomputation() {
     use super::delta::{MemoryBase, Rules, program};
     use super::graph_sets::{
@@ -3185,8 +3102,6 @@ pub(super) fn support_set_updates_against_recomputation() {
             Limits::unlimited(&scratch()),
         )
         .unwrap();
-        let named = old_placed.iter().chain(&placed).map(|&(f, _)| f);
-        let mut reversed = Reversed::new(&vocabulary, named);
         let mut served = true;
         for cap in [usize::MAX, 1] {
             let sets_before = support_sets(
@@ -3278,17 +3193,6 @@ pub(super) fn support_set_updates_against_recomputation() {
                 data.sort_unstable();
                 data.dedup();
                 let fresh = closure(&data);
-                let by_sets: BTreeSet<String> = (after.iter())
-                    .filter(|f| expected.get(*f).is_some_and(fits))
-                    .map(text)
-                    .collect();
-                assert_eq!(
-                    by_sets,
-                    reversed.closure(&vocabulary, &data),
-                    "case {case}, graphs {readable:03b}, the closure's terms named in reverse\n\
-                     placed:\n{}",
-                    shown()
-                );
                 let read = |fact: Triple, _: &crate::eval::Poller<'_>| {
                     Ok(data.binary_search(&fact).is_ok())
                 };

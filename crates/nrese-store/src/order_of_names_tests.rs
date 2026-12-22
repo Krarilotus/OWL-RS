@@ -63,12 +63,13 @@ pub(crate) fn name(store: &StoreService, terms: &[Term]) {
     }
 }
 
-/// How many cases a test draws: `landing`, or 200 in the nightly tier and for a seed of its own.
-fn cases(landing: usize) -> usize {
-    let nightly = std::env::var("NRESE_CHECK_TIER").as_deref() == Ok("nightly");
-    match nightly || std::env::var_os("NRESE_FUZZ_SEED").is_some() {
+/// How many cases a test draws, whatever the seed: 24, or 200 in the nightly tier. While they
+/// lack the coverage its last assertion asks for, it draws on (up to ten times as many), so
+/// that coverage never depends on the seed.
+fn cases() -> usize {
+    match std::env::var("NRESE_CHECK_TIER").as_deref() == Ok("nightly") {
         true => 200,
-        false => landing,
+        false => 24,
     }
 }
 
@@ -149,8 +150,11 @@ fn a_restricted_reader_reads_the_closure_of_its_own_graphs_in_either_order() {
         inferred_by_support: true,
         ..GraphAccess::default()
     }));
-    let (cases, mut hides, mut wrong) = (cases(24), 0, Vec::new());
-    for case in 0..cases {
+    let (cases, mut hides, mut wrong) = (cases(), 0, Vec::new());
+    for case in 0..10 * cases {
+        if case >= cases && hides > cases {
+            break;
+        }
         let data = drawn(&mut next);
         let own: Vec<Quad> = (data.iter())
             .filter(|quad| quad.graph_name != hidden)
@@ -177,9 +181,8 @@ fn a_restricted_reader_reads_the_closure_of_its_own_graphs_in_either_order() {
     }
     assert!(
         wrong.is_empty(),
-        "{} of {} stores answer otherwise:\n{}",
+        "{} stores answer otherwise:\n{}",
         wrong.len(),
-        2 * cases,
         wrong.join("\n")
     );
     assert!(hides > cases, "only {hides} stores hold more than is read");
@@ -271,8 +274,11 @@ fn introduced(
 #[test]
 fn changes_under_the_rules_validate_alike_in_either_order() {
     let mut next = rng(0x5ac1_0dde_2026_1222);
-    let (cases, mut introducing, mut wrong) = (cases(24), 0, Vec::new());
-    for case in 0..cases {
+    let (cases, mut introducing, mut wrong) = (cases(), 0, Vec::new());
+    for case in 0..10 * cases {
+        if case >= cases && introducing > cases / 4 {
+            break;
+        }
         let mut data = drawn(&mut next);
         let shapes = drawn_shapes(&mut next);
         let start: Vec<Quad> = shapes.into_iter().chain(data.clone()).collect();
@@ -326,7 +332,7 @@ fn changes_under_the_rules_validate_alike_in_either_order() {
     }
     assert!(
         wrong.is_empty(),
-        "{} reports differ over {cases} cases:\n{}",
+        "{} reports differ:\n{}",
         wrong.len(),
         wrong.join("\n")
     );

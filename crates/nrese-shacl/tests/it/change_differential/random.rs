@@ -8,8 +8,9 @@ use super::observe::{Deviation, compare, difference};
 use super::stops::Outcome;
 use super::{draw, matrix, shrink, witnesses};
 
-/// Draws per invocation; each seed draws different cases.
-const DRAWS: u64 = 64;
+/// Draws per invocation; each seed draws different cases. Every second one has no equality
+/// ([`draw::case`]).
+const DRAWS: u64 = 128;
 
 pub(super) enum Verdict {
     /// With the number of evaluations whose change introduces a result: draws that never
