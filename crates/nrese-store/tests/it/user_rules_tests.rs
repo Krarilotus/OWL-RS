@@ -233,3 +233,68 @@ fn graphdb_rulesets_are_read_as_user_rules() {
         "{rejected:?}"
     );
 }
+
+/// A refusal's evidence is the premises that clash. Spec: README, a refused write says why;
+/// OWL 2 Profiles §4.3, Table 4: `eq-diff1` over `eq-ref` (`x owl:sameAs x`) forbids
+/// `x owl:differentFrom x`, which has one name where its other form has two.
+/// A user's consistency rule may have a built-in rule's name, here `eq-diff1`: whichever of
+/// the rules of one name is broken, the report shows that rule's premises.
+#[test]
+fn a_refusal_shows_the_premises_of_the_broken_rule_among_rules_of_one_name() {
+    const NAMED: &str = r#"
+Prefices { ex : http://example.com/ }
+Rules
+{
+Consistency: eq-diff1
+  x <ex:parent> y
+  y <ex:parent> x
+  ---------------
+}
+"#;
+    let owl = "http://www.w3.org/2002/07/owl#";
+    let user = Arc::new(UserRules::pie("named.pie", NAMED).expect("the ruleset compiles"));
+    let different = |a: &str, b: &str| format!("<{EX}{a}> <{owl}differentFrom> <{EX}{b}>");
+    let parent = |a: &str, b: &str| format!("<{EX}{a}> <{EX}parent> <{EX}{b}>");
+    let mut wrong = Vec::new();
+    for rules in [None, Some(user)] {
+        let users = rules.is_some();
+        let mut cases = vec![("one name", vec![different("eve", "eve")])];
+        if users {
+            let both = vec![parent("eve", "ben"), parent("ben", "eve")];
+            cases.push(("the user's", both));
+        }
+        for (case, premises) in cases {
+            let config = ReasonerConfig::for_mode(ReasoningMode::Owl2Rl)
+                .with_rules(rules.clone())
+                .expect("a mode for the rules");
+            let store = StoreService::new(in_memory_store_config()).expect("store");
+            let pipeline =
+                MutationPipeline::new(Arc::new(store), Arc::new(ReasonerService::new(config)));
+            let result = pipeline.apply(
+                insert(&premises.join(" . ")),
+                &nrese_store::Requester::all(),
+                &MutationTicket::new(),
+            );
+            let Err(MutationError::Rejected(reject)) = result else {
+                panic!("{case}: a refusal, not {result:?}");
+            };
+            // A user rule's report is beside the built-in rules' where both are kept.
+            let reports = reject.explanation.iter();
+            let reports = reports.chain(reject.rule_reject.iter().map(|(report, _)| report));
+            let mut shown = Vec::new();
+            for report in reports {
+                let mut evidence: Vec<String> = (report.evidence.iter())
+                    .map(|e| format!("<{}> <{}> <{}>", e.subject, e.predicate, e.object))
+                    .collect();
+                evidence.sort();
+                shown.push(evidence);
+            }
+            let mut expected = premises.clone();
+            expected.sort();
+            if !shown.contains(&expected) {
+                wrong.push(format!("user rules: {users}, {case}: {shown:#?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "other premises shown: {wrong:#?}");
+}
