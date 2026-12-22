@@ -694,15 +694,16 @@ fn failure_component(values: usize, named: bool) -> String {
 }
 
 /// The failures a validation keeps are charged once, and the report takes
-/// them over with their charge. 8192 failures of 85 bytes are charged 133 bytes each kept:
-/// 1,089,536 bytes, which a 1.5 MiB envelope affords once (not twice). The report is
+/// them over with their charge. 8192 failures of 85 bytes are charged 269 bytes each kept
+/// (the text's slot and the key's, each twice, the text and the key's one parameter):
+/// 2,203,648 bytes, which a 3 MiB envelope affords once (not twice). The report is
 /// returned, with every failure.
 #[test]
 fn a_failure_report_that_fits_once_is_returned() {
     let store = engine("ex:b ex:q ex:c .", &failure_component(8192, false));
     let snapshot = store.snapshot();
     let resources = Resources {
-        memory: nrese_exec::Envelope::new(Some(3 << 19), None),
+        memory: nrese_exec::Envelope::new(Some(3 << 20), None),
         ..Resources::default()
     };
     let outcome = nrese_shacl::validate(&snapshot, &compiled(&snapshot), DEFAULT, &resources)
@@ -710,13 +711,14 @@ fn a_failure_report_that_fits_once_is_returned() {
     assert!(matches!(outcome, Ok((0, 8192))), "{outcome:?}");
 }
 
-/// Incremental: a change's validation keeps the failures of the state after
-/// (charged once, taken over by the report) and drops those of the state before with their
-/// charge. 4096 failures in each state (544,768 bytes each): both states fit a 1.25 MiB
-/// envelope while they are validated; the state after's, charged a second time beside the
-/// state before's, would not.
+/// Incremental: a change's validation keeps the failures of the state after, charged once,
+/// and matches the state before's against them by key in a charged map, making none of its
+/// own. 4096 failures in each state at the node the change has the walk evaluate, the same on
+/// both sides, so none is the change's: the later ones (1,101,824 bytes) and the map
+/// (696,320 bytes) fit a 2.25 MiB envelope at once; the later ones charged a second time
+/// would not.
 #[test]
-fn a_change_s_failures_are_charged_once_and_the_earlier_ones_returned() {
+fn a_change_s_failures_are_charged_once_beside_their_comparison() {
     let store = engine("ex:b ex:q ex:c .", &failure_component(4096, true));
     let before = store.snapshot();
     let compiled_before = compiled(&before);
@@ -730,7 +732,7 @@ fn a_change_s_failures_are_charged_once_and_the_earlier_ones_returned() {
     let changed: Vec<_> = tx.inserted().collect();
     let after = tx.pending_snapshot();
     let resources = Resources {
-        memory: nrese_exec::Envelope::new(Some(5 << 18), None),
+        memory: nrese_exec::Envelope::new(Some(9 << 18), None),
         ..Resources::default()
     };
     let outcome = nrese_shacl::validate_changes(
@@ -742,7 +744,7 @@ fn a_change_s_failures_are_charged_once_and_the_earlier_ones_returned() {
         &resources,
     )
     .map(|report| (report.results.len(), report.failures.len()));
-    assert!(matches!(outcome, Ok((0, 4096))), "{outcome:?}");
+    assert!(matches!(outcome, Ok((0, 0))), "{outcome:?}");
 }
 
 /// RSH-07: a validation runs on its caller's resources, its SHACL-SPARQL queries included,
