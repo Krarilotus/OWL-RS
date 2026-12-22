@@ -584,6 +584,8 @@ fn u1_proves_no_consistency_over_a_key_it_did_not_compile() {
 /// assertion or the key is on another property (PR #30). Not where a model may have no value
 /// for the datatype: a name nothing defines, `xsd:error`, which has none, `xsd:NOTATION` and
 /// `xsd:ENTITY`, whose values a schema declares, and the type of complex content `xsd:anyType`.
+/// Nor where an axiom names a datatype of XML Schema or RDF whose impossible literals nothing
+/// notices (`rdf:JSON`): the data may hold one.
 #[test]
 fn a_proof_of_consistency_needs_a_model() {
     let data = ":A a owl:Class . :d a owl:DatatypeProperty . :q a owl:DatatypeProperty . \
@@ -670,6 +672,21 @@ fn a_proof_of_consistency_needs_a_model() {
         ("an entity", some("xsd:ENTITY"), false),
         ("entities", some("xsd:ENTITIES"), false),
         ("the type of any content", some("xsd:anyType"), false),
+        (
+            "JSON, whose literals aren't judged",
+            some("rdf:JSON"),
+            false,
+        ),
+        (
+            "a name of JSON alone",
+            format!("{data} rdf:JSON a rdfs:Datatype ."),
+            false,
+        ),
+        (
+            "a name of XML Schema's nothing defines",
+            format!("{data} xsd:datetime a rdfs:Datatype ."),
+            false,
+        ),
         (
             "a date and a datatype nothing defines",
             format!("{} :q rdfs:range :T .", some("xsd:date")),
@@ -774,8 +791,7 @@ fn each_datatype_with_values_outside_the_map_keeps_the_proof_of_consistency() {
     let mut wrong = Vec::new();
     for datatype in "xsd:date xsd:time xsd:gYearMonth xsd:gYear xsd:gMonthDay xsd:gDay xsd:gMonth \
         xsd:duration xsd:yearMonthDuration xsd:dayTimeDuration xsd:ID xsd:IDREF xsd:IDREFS \
-        xsd:NMTOKENS xsd:QName xsd:anySimpleType xsd:anyAtomicType rdf:HTML rdf:JSON \
-        rdf:dirLangString rdf:langString"
+        xsd:NMTOKENS xsd:QName xsd:anySimpleType xsd:anyAtomicType rdf:HTML rdf:langString"
         .split_whitespace()
     {
         let e = example(&format!(

@@ -273,6 +273,35 @@ fn a_date_under_a_datatype_defined_as_every_value_is_told_consistent() {
     assert!(got.ends_with(" consistent; read complete"), "{got}");
 }
 
+/// An impossible literal of these datatypes isn't noticed, so a store whose axioms name one isn't
+/// told consistent, whatever literal it holds: `{` is no JSON text, `1` no name (XML Schema 1.1
+/// Part 2 §3.3.10 and §3.4.13), and a directional string has a language.
+#[test]
+fn a_datatype_whose_literals_arent_judged_leaves_no_proof_where_an_axiom_names_it() {
+    const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+    let mut wrong = Vec::new();
+    for (datatype, form) in [
+        (format!("<{RDF}JSON>"), "{"),
+        (format!("<{RDF}dirLangString>"), "x"),
+        ("xsd:ENTITY".to_owned(), "1"),
+        ("xsd:ENTITIES".to_owned(), "1"),
+        ("xsd:NOTATION".to_owned(), "1"),
+        ("xsd:datetime".to_owned(), "x"),
+    ] {
+        let named = format!("{DATA} {datatype} a rdfs:Datatype .");
+        let literal = format!(":a :born \"{form}\"^^{datatype} .");
+        let once = told_after(&datatype, &[&named, &literal]);
+        let dl = pipeline();
+        insert(&dl, &named).expect("a declaration");
+        insert(&dl, &literal).expect("a literal");
+        let then = told(&dl, &datatype);
+        if !undecided(&once) || !undecided(&then) {
+            wrong.push(format!("{datatype}: once {once}; then {then}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Stores whose consistency depends on what `:myType`, which nothing defines, means: under one
 /// reading each has a model, under another none (its values may be any set that holds those its
 /// literals denote, and two of its literals may denote one value or two). Each: its name, a

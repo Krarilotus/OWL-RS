@@ -160,8 +160,7 @@ pub fn compile_within<A>(
         top_object,
         top_data,
     };
-    c.program.left_out =
-        (ontology.diagnostics.iter()).any(|d| d.denies_a_model() || d.joins_kinds());
+    c.program.left_out = (ontology.diagnostics.iter()).any(|d| d.denies_model() || d.joins_kinds());
     // Datatype definitions only refine data ranges, which `ranges` evaluates; keys are
     // rules here (`axiom`), which the clauses leave to the engines that apply them.
     c.program.incomplete = normalised

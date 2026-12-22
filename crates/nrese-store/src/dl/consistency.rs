@@ -191,7 +191,7 @@ fn naming_before(
             let mut unpolled = Poll::unstopped();
             left_out_by(
                 ontology,
-                nrese_owl::Diagnostic::denies_a_model,
+                nrese_owl::Diagnostic::denies_model,
                 name,
                 &mut unpolled,
             )
