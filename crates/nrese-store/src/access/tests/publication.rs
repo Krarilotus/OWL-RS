@@ -30,13 +30,13 @@ fn statements(from: usize) -> Vec<Quad> {
 /// the largest inline window: printed for the contracts page.
 #[test]
 fn a_change_of_rights_publishes_after_a_write_publishing_under_them() {
-    let system = StoreService::new(StoreConfig::in_memory()).unwrap();
+    let system = crate::SystemStore::new(StoreConfig::in_memory()).unwrap();
     let access = Arc::new(AccessControl::open(system, "urn:nrese:").unwrap());
     let reason = "test";
     access
         .apply(&admin(), Change::Import(policy()), reason)
         .unwrap();
-    let dataset = StoreService::new(StoreConfig::in_memory()).unwrap();
+    let dataset = crate::StoreService::new(StoreConfig::in_memory()).unwrap();
     let mut first = dataset.engine().transaction();
     for quad in statements(0) {
         first.insert(quad.as_ref());
@@ -84,7 +84,7 @@ fn a_change_of_rights_publishes_after_a_write_publishing_under_them() {
 /// no grant of the state's.
 #[test]
 fn a_check_requires_the_grant_that_admitted_its_write() {
-    let system = StoreService::new(StoreConfig::in_memory()).unwrap();
+    let system = crate::SystemStore::new(StoreConfig::in_memory()).unwrap();
     let access = Arc::new(AccessControl::open(system, "urn:nrese:").unwrap());
     let open = AccessPolicy {
         default: Fallback::Allow,
@@ -119,7 +119,7 @@ fn a_check_requires_the_grant_that_admitted_its_write() {
 fn a_write_refused_for_its_rights_in_quarantine_keeps_the_assessment() {
     use crate::{MutationCommand, MutationError, MutationPipeline, MutationTicket};
     use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode, rulesets::Ruleset};
-    let store = Arc::new(StoreService::new(StoreConfig::in_memory()).unwrap());
+    let store = Arc::new(crate::StoreService::new(StoreConfig::in_memory()).unwrap());
     let mut clash = store.engine().transaction();
     let nothing = NamedNode::new_unchecked("http://www.w3.org/2002/07/owl#Nothing");
     let a = NamedNode::new_unchecked("urn:x:a");
@@ -134,7 +134,7 @@ fn a_write_refused_for_its_rights_in_quarantine_keeps_the_assessment() {
     store.rematerialise(Ruleset::Owl2Rl).unwrap();
     let before = format!("{:?}", store.consistency());
     assert!(store.is_quarantined(), "in quarantine: {before}");
-    let system = StoreService::new(StoreConfig::in_memory()).unwrap();
+    let system = crate::SystemStore::new(StoreConfig::in_memory()).unwrap();
     let access = Arc::new(AccessControl::open(system, "urn:nrese:").unwrap());
     access
         .apply(&admin(), Change::Import(policy()), "test")

@@ -42,7 +42,7 @@ fn set_password(password: &str) -> Change {
 /// her password is being verified. What the login answered, and whom its token (if
 /// any) is the session of afterwards.
 fn login_while(during: &[Change]) -> (Result<(), AccessError>, Option<String>) {
-    let store = StoreService::new(StoreConfig::in_memory()).unwrap();
+    let store = SystemStore::new(StoreConfig::in_memory()).unwrap();
     let control =
         AccessControl::open_verifying_with(store, "urn:nrese:", LoginLimits::default(), pausing)
             .unwrap();

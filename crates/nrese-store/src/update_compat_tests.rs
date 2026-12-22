@@ -847,7 +847,9 @@ fn a_saved_update_is_refused_as_its_run_is() {
         .execute_update_str(&update)
         .expect_err("the run: applied");
     assert!(run.to_string().contains(ALIASES_NESTED), "the run: {run}");
-    let control = crate::access::AccessControl::open((**writer.store()).clone(), "urn:nrese:");
+    // The access state lives in a system store of its own, as a server keeps it.
+    let system = crate::SystemStore::new(crate::StoreConfig::in_memory()).unwrap();
+    let control = crate::access::AccessControl::open(system, "urn:nrese:");
     let alice = crate::access::Principal {
         user: Some("alice".to_owned()),
         ..Default::default()

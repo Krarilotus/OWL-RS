@@ -138,7 +138,7 @@ pub use scope::{EntryPoint, ReadContext, ReadScope, Requester, WriteScope};
 pub use service::LoadPanic;
 pub use service::{
     Publication, QueryRun, Receipt, ReceiptKind, RecordPublication, ShaclCause, StoreService,
-    WriteEffect,
+    SystemStore, WriteEffect,
 };
 pub use sessions::{SESSION_IDLE, Sessions};
 pub use shacl::{

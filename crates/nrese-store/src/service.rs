@@ -10,9 +10,7 @@ use crate::bulk_load::{BulkLoadReport, BulkLoadRequest, bulk_load};
 use crate::config::{StoreConfig, StoreMode};
 use crate::dl::query::{Revision, answer, certify_closure, plan_status};
 use crate::error::{StoreError, StoreResult};
-use crate::graph_store::{
-    GraphReadRequest, GraphReadResult, GraphTarget, GraphWriteReport, GraphWriteRequest,
-};
+use crate::graph_store::{GraphReadRequest, GraphReadResult, GraphTarget};
 use crate::graph_store_executor::{graph_exists, write_graph};
 use crate::loader::preload_ontology;
 use crate::mutation::disposition::{Disposition, Route};
@@ -35,8 +33,10 @@ pub use claim::Claim;
 pub(crate) use claim::{Evidence, RulesEntailment};
 
 mod receipt;
+mod system_store;
 pub(crate) use receipt::severity;
 pub use receipt::{Publication, Receipt, ReceiptKind, RecordPublication, ShaclCause, WriteEffect};
+pub use system_store::SystemStore;
 
 /// One run of a prepared query, opened by the store that runs it ([`StoreService::open_run`]),
 /// with the memory envelope everything of the run draws on: its evaluations, retained results
@@ -3608,10 +3608,10 @@ impl StoreService {
         self.settings.services.get().cloned()
     }
 
-    /// Applies and commits `command` for `requester` without validation gates: only for the
-    /// store's own writes (its system graphs, scratch stores) and its unit tests. Every
+    /// Applies and commits `command` for `requester` without validation gates: only for a
+    /// system or scratch store's writes ([`SystemStore`]) and the store's unit tests. Every
     /// other write goes through [`crate::MutationPipeline`].
-    pub(crate) fn apply_ungated(
+    fn apply_ungated(
         &self,
         command: &MutationCommand,
         requester: &crate::Requester,
@@ -3636,10 +3636,19 @@ impl StoreService {
         Ok(report.committed(summary.revision))
     }
 
-    // The store's own writes, every graph, no gates (see `apply`). Everything else goes
+    // A system store's writes, every graph, no gates (see `apply`). Everything else goes
     // through the mutation pipeline, which has the same methods, gated.
 
+    /// The store's unit tests write past the gates as a system store does.
+    #[cfg(test)]
     pub(crate) fn update_ungated(
+        &self,
+        request: &SparqlUpdateRequest,
+    ) -> StoreResult<UpdateExecutionReport> {
+        self.update_past_gates(request)
+    }
+
+    fn update_past_gates(
         &self,
         request: &SparqlUpdateRequest,
     ) -> StoreResult<UpdateExecutionReport> {
@@ -3660,10 +3669,10 @@ impl StoreService {
         self.update_ungated(&SparqlUpdateRequest::new(update))
     }
 
-    pub(crate) fn graph_write_ungated(
+    fn graph_write_past_gates(
         &self,
-        request: &GraphWriteRequest,
-    ) -> StoreResult<GraphWriteReport> {
+        request: &crate::GraphWriteRequest,
+    ) -> StoreResult<crate::GraphWriteReport> {
         match self.apply_ungated(
             &MutationCommand::GraphWrite(request.clone()),
             &crate::Requester::all(),
