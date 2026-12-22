@@ -466,11 +466,22 @@ fn beside_an_invented_value_exact_answers_are_still_refused() {
     );
 }
 
-/// Another gap beside the invented value (an empty key, which U1 doesn't cover) keeps the read to
-/// L: no candidate checked.
+/// Another gap beside the invented value keeps the read to L: no candidate checked. The gap is
+/// a property chain of 256 properties, longer than U1's rules take: `p8` 256 times under `p9`,
+/// both with no data. The view names only its first gap, so the premise is the count: two.
 #[test]
 fn beside_another_gap_the_read_keeps_to_the_lower_bound() {
-    let dl = committed(&[DECLARATIONS], &["f:C3 owl:hasKey ( ) .", SELF_LINK]);
+    let chain = format!(
+        "f:p8 rdf:type owl:ObjectProperty . f:p9 rdf:type owl:ObjectProperty .
+        f:p9 owl:propertyChainAxiom ( {}) .",
+        "f:p8 ".repeat(256)
+    );
+    let dl = committed(&[DECLARATIONS, &chain], &[SELF_LINK]);
+    let unavailable = dl.store().dl_bounds().unavailable.unwrap_or_default();
+    assert!(
+        unavailable.contains("doesn't cover 2 axiom(s)"),
+        "the premise, U1's other gap: {unavailable}"
+    );
     let (got, status) = read(&dl, SELF_LINK_READ);
     assert!(
         !status.is_complete(),
