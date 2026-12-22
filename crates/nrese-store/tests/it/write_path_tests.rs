@@ -314,7 +314,36 @@ fn no_public_method_commits_outside_the_pipeline() {
         );
     }
     assert!(files.len() > 50, "{} files", files.len());
-    let ungated_callers = [
+    let mut commits = 0;
+    for (name, text) in &files {
+        let lines: Vec<&str> = text.lines().collect();
+        for (at, line) in lines.iter().enumerate() {
+            let code = line.split("//").next().unwrap_or("");
+            if code.contains(".commit()") {
+                commits += 1;
+                let signature = enclosing_fn(&lines, at);
+                assert!(
+                    name == "nrese-store/src/mutation/pipeline.rs"
+                        || !signature.starts_with("pub fn")
+                            && !signature.starts_with("pub async fn"),
+                    "{name}:{}: a public function commits past the pipeline: {signature}",
+                    at + 1
+                );
+            }
+        }
+        let past = writes_past_the_gates(name, text);
+        assert!(past.is_empty(), "{}", past.join("\n"));
+    }
+    // The pipeline's two commits, the store's own write and its ontology preload at least.
+    assert!(commits >= 4, "{commits} commits found");
+}
+
+/// The lines of source `name`, holding `text`, that write past the gates where `name` may
+/// not: a call of an ungated write (`*_ungated`) outside the listed callers, or of the
+/// service's private writers past the gates (`*_past_gates`) outside the system store and
+/// the unit tests' shim.
+fn writes_past_the_gates(name: &str, text: &str) -> Vec<String> {
+    const UNGATED_CALLERS: [&str; 15] = [
         "nrese-store/src/service.rs",
         "nrese-store/src/access/control.rs",
         "nrese-store/src/access/queries.rs",
@@ -340,32 +369,69 @@ fn no_public_method_commits_outside_the_pipeline() {
         // An access state from before ids, as an upgraded store holds it (SYN-64).
         "nrese-store/src/access/tests/identity.rs",
     ];
-    let mut commits = 0;
-    for (name, text) in &files {
-        let lines: Vec<&str> = text.lines().collect();
-        for (at, line) in lines.iter().enumerate() {
-            let code = line.split("//").next().unwrap_or("");
-            if code.contains(".commit()") {
-                commits += 1;
-                let signature = enclosing_fn(&lines, at);
-                assert!(
-                    name == "nrese-store/src/mutation/pipeline.rs"
-                        || !signature.starts_with("pub fn")
-                            && !signature.starts_with("pub async fn"),
-                    "{name}:{}: a public function commits past the pipeline: {signature}",
-                    at + 1
-                );
-            }
-            if code.contains("_ungated(") && !code.contains("fn ") {
-                assert!(
-                    ungated_callers.contains(&name.as_str()),
-                    "{name}:{}: an ungated write outside the store's own: {}",
-                    at + 1,
-                    line.trim()
-                );
-            }
+    let lines: Vec<&str> = text.lines().collect();
+    // The service's unit-test shim: the line before the function's is `#[cfg(test)]`.
+    let in_test_shim = |at: usize| {
+        let signature = enclosing_fn(&lines, at);
+        let start = lines[..=at]
+            .iter()
+            .rposition(|line| line.trim_start() == signature)
+            .unwrap_or(0);
+        signature == "pub(crate) fn update_ungated("
+            && start > 0
+            && lines[start - 1].trim() == "#[cfg(test)]"
+    };
+    let mut found = Vec::new();
+    for (at, line) in lines.iter().enumerate() {
+        let code = line.split("//").next().unwrap_or("");
+        if code.contains("fn ") {
+            continue;
+        }
+        if code.contains("_ungated(") && !UNGATED_CALLERS.contains(&name) {
+            found.push(format!(
+                "{name}:{}: an ungated write outside the store's own: {}",
+                at + 1,
+                line.trim()
+            ));
+        }
+        let past_gates_caller = name == "nrese-store/src/service/system_store.rs"
+            || name == "nrese-store/src/service.rs" && in_test_shim(at);
+        if code.contains("_past_gates(") && !past_gates_caller {
+            found.push(format!(
+                "{name}:{}: a write past the gates outside the system store: {}",
+                at + 1,
+                line.trim()
+            ));
         }
     }
-    // The pipeline's two commits, the store's own write and its ontology preload at least.
-    assert!(commits >= 4, "{commits} commits found");
+    found
+}
+
+/// The store's private writers past the gates (`*_past_gates`) are called by the system
+/// store alone, and by the unit tests' shim in the service: the check finds a call anywhere
+/// else, in the service's other functions too.
+#[test]
+fn a_write_past_the_gates_outside_the_system_store_is_found() {
+    let elsewhere =
+        "fn write_elsewhere(store: &StoreService) {\n    store.update_past_gates(&request);\n}\n";
+    let other_function =
+        "    fn write_elsewhere(&self) {\n        self.update_past_gates(request)\n    }\n";
+    for (name, text) in [
+        ("nrese-store/src/service/elsewhere.rs", elsewhere),
+        ("nrese-store/src/service.rs", other_function),
+    ] {
+        assert_eq!(writes_past_the_gates(name, text).len(), 1, "{name}");
+    }
+    let wrapper = "    pub(crate) fn update_ungated(&self) {\n        self.0.update_past_gates(request)\n    }\n";
+    let shim = "    #[cfg(test)]\n    pub(crate) fn update_ungated(\n        &self,\n    ) {\n        self.update_past_gates(request)\n    }\n";
+    for (name, text) in [
+        ("nrese-store/src/service/system_store.rs", wrapper),
+        ("nrese-store/src/service.rs", shim),
+    ] {
+        assert_eq!(
+            writes_past_the_gates(name, text),
+            Vec::<String>::new(),
+            "{name}"
+        );
+    }
 }

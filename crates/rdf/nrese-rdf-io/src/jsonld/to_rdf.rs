@@ -19,14 +19,10 @@ use nrese_rdf::{
     TermRef,
 };
 
-use super::RdfDirection;
 use super::context::has_iri_form;
 use super::items::{Item, ListObject, Node, ValueObject};
+use super::{I18N, RDF_DIRECTION, RDF_LANGUAGE, RdfDirection};
 use crate::blank::BlankNodes;
-
-const I18N: &str = "https://www.w3.org/ns/i18n#";
-const RDF_LANGUAGE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#language";
-const RDF_DIRECTION: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#direction";
 
 /// A piece of the arena's text.
 #[derive(Debug, Clone, Copy)]

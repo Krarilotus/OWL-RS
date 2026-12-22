@@ -276,6 +276,8 @@ impl DatatypeTheory {
                         under: s,
                         approximate: None,
                         limited: None,
+                        foreign_over: false,
+                        foreign_under: false,
                     }
                 }
                 Of::Range(r) => ranges.eval(*r).clone(),

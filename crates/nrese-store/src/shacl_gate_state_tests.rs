@@ -572,7 +572,11 @@ fn assert_publication(publication: &Publication, revision: u64, kind: ReceiptKin
 #[test]
 fn published_shapes_never_show_the_old_count() {
     for (path, expected) in [("pipeline", Some(1)), ("bulk", None), ("replica", None)] {
-        let store = Arc::new(StoreService::new(StoreConfig::in_memory()).unwrap());
+        let config = StoreConfig {
+            replica: path == "replica",
+            ..StoreConfig::in_memory()
+        };
+        let store = Arc::new(StoreService::new(config).unwrap());
         let dir = tempfile::tempdir().unwrap();
         let observed = Arc::new(std::sync::OnceLock::new());
         let state = Arc::clone(&observed);
@@ -635,7 +639,11 @@ fn the_shapes_revision_names_the_write_that_changed_the_shapes() {
         "data committed before ungated refresh",
     ] {
         let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(StoreService::new(StoreConfig::in_memory()).unwrap());
+        let config = StoreConfig {
+            replica: path.contains("replica batch"),
+            ..StoreConfig::in_memory()
+        };
+        let store = Arc::new(StoreService::new(config).unwrap());
         let first = store.current_revision() + 1;
         match path {
             "append elsewhere" | "replace with identical shapes" => {
@@ -700,7 +708,11 @@ fn the_kept_diagnostic_is_bounded() {
 fn stopped_writers_leave_the_shapes_for_the_next_refresh() {
     for path in ["replica", "bulk"] {
         let dir = tempfile::tempdir().unwrap();
-        let store = StoreService::new(StoreConfig::in_memory()).unwrap();
+        let store = StoreService::new(StoreConfig {
+            replica: path == "replica",
+            ..StoreConfig::in_memory()
+        })
+        .unwrap();
         let first = store.current_revision() + 1;
         let mut primary = None;
         if path == "bulk" {

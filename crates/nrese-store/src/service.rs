@@ -10,9 +10,7 @@ use crate::bulk_load::{BulkLoadReport, BulkLoadRequest, bulk_load};
 use crate::config::{StoreConfig, StoreMode};
 use crate::dl::query::{Revision, answer, certify_closure, plan_status};
 use crate::error::{StoreError, StoreResult};
-use crate::graph_store::{
-    GraphReadRequest, GraphReadResult, GraphTarget, GraphWriteReport, GraphWriteRequest,
-};
+use crate::graph_store::{GraphReadRequest, GraphReadResult, GraphTarget};
 use crate::graph_store_executor::{graph_exists, write_graph};
 use crate::loader::preload_ontology;
 use crate::mutation::disposition::{Disposition, Route};
@@ -35,8 +33,10 @@ pub use claim::Claim;
 pub(crate) use claim::{Evidence, RulesEntailment};
 
 mod receipt;
+mod system_store;
 pub(crate) use receipt::severity;
 pub use receipt::{Publication, Receipt, ReceiptKind, RecordPublication, ShaclCause, WriteEffect};
+pub use system_store::SystemStore;
 
 /// One run of a prepared query, opened by the store that runs it ([`StoreService::open_run`]),
 /// with the memory envelope everything of the run draws on: its evaluations, retained results
@@ -3523,13 +3523,18 @@ impl StoreService {
     ///
     /// The answer says what it carries (`expected`): one that doesn't hold exactly that is
     /// refused with nothing applied. `stop` ends it between records; what was published
-    /// before stays ([`nrese_engine::Applied`]).
+    /// before stays ([`nrese_engine::Applied`]). On a store that isn't a read replica
+    /// ([`crate::StoreConfig::replica`]) it is refused before anything changes, its marker
+    /// included ([`crate::StoreError::NotAReplica`]).
     pub fn apply_replication_log(
         &self,
         frames: &[u8],
         expected: &nrese_engine::LogExpectation,
         stop: &StopSource,
     ) -> StoreResult<nrese_engine::Applied> {
+        if !self.config.replica {
+            return Err(crate::StoreError::NotAReplica);
+        }
         // A marker left from a start as a primary would vouch, after a restart, for the
         // records applied here (nothing reasons on a replica to write one again).
         if self.marker.load(std::sync::atomic::Ordering::Acquire) {
@@ -3540,6 +3545,8 @@ impl StoreService {
         let applied = self
             .engine
             .apply_log_with_certificate(frames, expected, stop, || {
+                #[cfg(test)]
+                hooks::run(&hooks::REPLICA_RECORD);
                 Some(self.unreasoned_basis(receipt))
             });
         #[cfg(test)]
@@ -3601,10 +3608,10 @@ impl StoreService {
         self.settings.services.get().cloned()
     }
 
-    /// Applies and commits `command` for `requester` without validation gates: only for the
-    /// store's own writes (its system graphs, scratch stores) and its unit tests. Every
+    /// Applies and commits `command` for `requester` without validation gates: only for a
+    /// system or scratch store's writes ([`SystemStore`]) and the store's unit tests. Every
     /// other write goes through [`crate::MutationPipeline`].
-    pub(crate) fn apply_ungated(
+    fn apply_ungated(
         &self,
         command: &MutationCommand,
         requester: &crate::Requester,
@@ -3629,10 +3636,19 @@ impl StoreService {
         Ok(report.committed(summary.revision))
     }
 
-    // The store's own writes, every graph, no gates (see `apply`). Everything else goes
+    // A system store's writes, every graph, no gates (see `apply`). Everything else goes
     // through the mutation pipeline, which has the same methods, gated.
 
+    /// The store's unit tests write past the gates as a system store does.
+    #[cfg(test)]
     pub(crate) fn update_ungated(
+        &self,
+        request: &SparqlUpdateRequest,
+    ) -> StoreResult<UpdateExecutionReport> {
+        self.update_past_gates(request)
+    }
+
+    fn update_past_gates(
         &self,
         request: &SparqlUpdateRequest,
     ) -> StoreResult<UpdateExecutionReport> {
@@ -3653,10 +3669,10 @@ impl StoreService {
         self.update_ungated(&SparqlUpdateRequest::new(update))
     }
 
-    pub(crate) fn graph_write_ungated(
+    fn graph_write_past_gates(
         &self,
-        request: &GraphWriteRequest,
-    ) -> StoreResult<GraphWriteReport> {
+        request: &crate::GraphWriteRequest,
+    ) -> StoreResult<crate::GraphWriteReport> {
         match self.apply_ungated(
             &MutationCommand::GraphWrite(request.clone()),
             &crate::Requester::all(),
@@ -4676,6 +4692,8 @@ pub(crate) mod hooks {
         pub(crate) static AFTER_PUBLICATION: Hook = const { RefCell::new(None) };
         /// A write has published and is about to return or refresh its shapes count.
         pub(crate) static AFTER_WRITE_PUBLICATION: Hook = const { RefCell::new(None) };
+        /// A replica's log apply has passed a record's stop check and is about to publish it.
+        pub(crate) static REPLICA_RECORD: Hook = const { RefCell::new(None) };
         /// A change of the QL rewriting setting has read the certificate and is about to
         /// install the rewriting it calls for.
         pub(crate) static AFTER_QL_READ: Hook = const { RefCell::new(None) };
@@ -6196,6 +6214,10 @@ mod run_envelope_tests;
 #[cfg(test)]
 #[path = "record_stop_tests.rs"]
 mod record_stop_tests;
+
+#[cfg(test)]
+#[path = "replica_apply_tests.rs"]
+mod replica_apply_tests;
 
 /// A rematerialisation under `reasoner.equality = "compact"` is read as it will be certified
 /// from the moment its stack is published: a reader between the publication and the
