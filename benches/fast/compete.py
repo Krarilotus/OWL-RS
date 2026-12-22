@@ -6,7 +6,8 @@ Who runs what:
 - SPARQL stores and rule reasoners (QLever, Oxigraph, Virtuoso, Jena, RDF4J, Nemo's
   OWL 2 RL encoding, owlrl, and the licensed ones) go through the suite's driver
   (benches/suite, workload `fast`, tier `CASE~SEMANTICS`), beside an NRESE server on the
-  same data and semantics: loads, statement counts and the case's queries, cache off.
+  same data and semantics: loads, statement counts and the case's queries, a system with
+  a result cache with it off, then on after a restart (PROTOCOL.md section 3).
   `closure` loads the closure NRESE exported (perf_lab --export); `plain` the data as it
   is.
 - The DL reasoners (HermiT, Openllet, Konclude, ELK) run in the DL kit's image
@@ -201,12 +202,11 @@ def export_closure(case: dict) -> str | None:
 
 def suite_run(case: dict, semantics: str, systems: list[str], runs: int, stamp: str,
               queries: Path | None = None, track: str = "", settings: dict | None = None,
-              cache: str = "off", expect: dict | None = None) -> tuple[list[dict], TimingVerdicts]:
+              expect: dict | None = None) -> tuple[list[dict], TimingVerdicts]:
     """The suite's driver on tier CASE~SEMANTICS for NRESE and `systems`; its rows and its
     answer verdicts (answers.json, as answers.TimingVerdicts). A track
     (the case's `tracks`) adds its settings, such as how many queries a store answers at
-    once; `cache` the result-cache modes of the systems that have one (`off,on` for a
-    replayed log)."""
+    once."""
     tier = f"{case['name']}~{semantics}"
     out = results_home() / stamp / (tier.replace("~", "-") + (f"-{track}" if track else ""))
     cap = int(fast.capped(max(int(case["cap_gb"]), 8)))
@@ -225,7 +225,7 @@ def suite_run(case: dict, semantics: str, systems: list[str], runs: int, stamp: 
     env.update(settings or {})
     command = [sys.executable, str(fast.ROOT / "benches/suite/suite.py"), "run",
                "--systems", ",".join(["nrese", *systems]), "--workloads", "fast", "--tier", f"fast={tier}",
-               "--runs", str(runs), "--query-runs", "2", "--cache", cache, "--skip-build",
+               "--runs", str(runs), "--query-runs", "2", "--cache", "off,on", "--skip-build",
                "--data", f"volume:{fast.data_volume()}", "--results", str(out), "--query-timeout-s", "120",
                "--timeout-s", "900", "--answers", "full",
                "--answers-reference", ",".join((case.get("expect") or {}).get("answers") or [ANSWER_REFERENCES])]
@@ -605,7 +605,6 @@ def compete(args) -> int:
         for track, settings in tracks.items():
             rows, answered = suite_run(first, semantics, sorted(group["systems"]), args.runs, stamp, queries,
                                        track, {k: str(v) for k, v in settings.items()},
-                                       "off,on" if first.get("queries") == "@cache-log" else "off",
                                        expect=expects.get(first["name"]))
             summary = summarise_suite(rows, answered)
             label = f"{semantics}@{track}" if track else semantics

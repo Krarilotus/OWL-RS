@@ -93,7 +93,8 @@ def side(rows: list[dict], cache: str) -> dict:
             out["checks"][r["item"]].add(r["status"])
         elif r["task"] == "load" and r["status"] == "ok" and number(r["ms"]) is not None:
             out["load"].append(number(r["ms"]))
-        elif r["task"] == "serve" and number(r["peak_mib"]) is not None:
+        elif (r["task"] == "serve" and number(r["peak_mib"]) is not None
+              and (r.get("cache") or "-") in (cache, "-")):  # the server of the mode compared, not of the other
             out["peaks"].append(number(r["peak_mib"]))
             out["kind"].add(r.get("memory_kind") or ("sampled" if r.get("runtime") == "docker" else "lifetime"))
     return out

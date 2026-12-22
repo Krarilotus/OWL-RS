@@ -280,7 +280,9 @@ semantics it names, and on nothing else:
   licences; their results stay in `results/` (git-ignored).
 
 SPARQL systems go through the suite's driver (`benches/suite`, workload `fast`, tier
-`CASE~SEMANTICS`), with an NRESE server beside them on the same data, all over HTTP; the DL
+`CASE~SEMANTICS`), with an NRESE server beside them on the same data, all over HTTP. A system
+with a result cache runs with it off, then on after a restart, and each mode is compared with
+NRESE's own; one without a cache with NRESE's cache off. The DL
 reasoners through the DL kit's image. Answer counts must equal NRESE's before a time is
 compared. A case whose semantics only NRESE has (rdfs-full, rdfs-plus without a licence,
 owl2-ql, compact equality, canonicalisation) has no comparator: its own column.
