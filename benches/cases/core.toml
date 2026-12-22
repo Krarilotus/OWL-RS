@@ -1749,15 +1749,32 @@ route = {}
 cap_gb = 6
 systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]
 args = ["--runs", "300"]
+
 [[case]]
 name = "q-topk-shapes"
 area = "query"
-what = "what a top-k's shape costs, over q-topk's data: OFFSET, heavy ties, a key of mixed terms, k = 1, input in and against its order, groups by count, a LIMIT above the input; and k = 100 over 7 k, 55 k and 600 k rows (n1 to n3)"
+what = "what a top-k's shape costs, over q-topk's data: OFFSET, heavy ties, k = 1, the top 20 of 259 k groups by count (counting them included), a LIMIT above the input; and k = 100 over 7 k, 55 k and 600 k rows (n1 to n3)"
 semantics = "none"
 data = "social people=300000"
 queries = "q-topk-shapes"
 metric = "sum_p50_ms"
-check = { "answers.c-offset" = "13fa944d1e0b527a", "answers.d-ties" = "5366bdb1b8e884d5", "answers.e-mixed" = "edc5b6c837aa7824", "answers.e-numbers" = "9101956e17b945c4", "answers.f-first" = "860c8d643a8c4f26", "answers.g-ascending" = "08810ed28ad9a6b6", "answers.h-descending" = "b26623862131c240", "answers.i-groups" = "0c2a97bbbc9c94c5", "answers.j-groups-tiebreak" = "376d7165e5f718b3", "answers.k-short-input" = "ea8581e6d0aba1a3", "answers.n1-small" = "c55bce04a2868565", "answers.n2-medium" = "0e80e4b185abe45b", "answers.n3-large" = "c24cb0a04df6d598" }
+check = { "answers.c-offset" = "13fa944d1e0b527a", "answers.d-ties" = "5366bdb1b8e884d5", "answers.f-first" = "860c8d643a8c4f26", "answers.i-groups" = "0c2a97bbbc9c94c5", "answers.j-groups-tiebreak" = "376d7165e5f718b3", "answers.k-short-input" = "ea8581e6d0aba1a3", "answers.n1-small" = "c55bce04a2868565", "answers.n2-medium" = "0e80e4b185abe45b", "answers.n3-large" = "c24cb0a04df6d598" }
+route = {}
+cap_gb = 6
+systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]
+args = ["--runs", "20"]
+est_min = 1
+pinned = "NRESE's answers, each equal term for term, in order, to Oxigraph 0.4.11's on the same file"
+
+[[case]]
+name = "q-topk-computed-key"
+area = "query"
+what = "ORDER BY with LIMIT 100 on a key computed for every row, over q-topk's data: a key of mixed terms, one of integers and decimals, and a number cut from an IRI, up and down. The time is the key's computation with its ordering, and nearly all of it the computation: q-topk-shapes times the ordering"
+semantics = "none"
+data = "social people=300000"
+queries = "q-topk-computed-key"
+metric = "sum_p50_ms"
+check = { "answers.e-mixed" = "edc5b6c837aa7824", "answers.e-numbers" = "9101956e17b945c4", "answers.g-ascending" = "08810ed28ad9a6b6", "answers.h-descending" = "b26623862131c240" }
 route = {}
 cap_gb = 6
 systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]
