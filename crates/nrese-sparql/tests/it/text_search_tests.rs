@@ -1351,14 +1351,20 @@ fn a_search_put_in_beside_a_vector_search_runs_once() {
     assert_eq!(searches, 1, "{steps:#?}");
 }
 
-/// Spec: a search whose predicate an `EXISTS` that draws puts in is read within its group:
-/// such an `EXISTS` is evaluated for each row, with the row's values in it. The `bds:`
-/// option in the other group is a statement no data has, so it holds for no row.
+/// Spec: an `EXISTS` that draws is evaluated for each row, with the row's values put in, so
+/// a predicate put in there is a search and finds its matches, also where the pattern has
+/// rows of its own to start from: `s30`'s label is the one that matches "30".
 #[test]
-fn a_search_put_in_by_an_exists_that_draws_keeps_its_groups() {
-    let query = "SELECT ?p { VALUES (?p ?q) { (bds:search bds:relevance) } FILTER EXISTS { \
-                 { ?o ?p \"alpha\" } VALUES ?x { 1 } { ?o ?q ?r } FILTER(RAND() < 2) } }";
-    answers_as_written(&alpha_engine(), "an option apart", query, &[]);
+fn a_search_put_in_by_an_exists_that_draws_finds_its_matches() {
+    let engine = vectors_engine();
+    let search: &[&[&str]] = &[&["http://www.bigdata.com/rdf/search#search"]];
+    for (subject, want) in [("ex:s30", search), ("ex:s31", &[])] {
+        let query = format!(
+            "SELECT ?p {{ VALUES ?p {{ bds:search }} FILTER EXISTS {{ \
+             VALUES ?s {{ {subject} }} ?l ?p \"30\" . ?s rdfs:label ?l FILTER(RAND() < 2) }} }}"
+        );
+        answers_as_written(&engine, subject, &query, want);
+    }
 }
 
 /// Spec: a solution has one value per variable (SPARQL 1.1 §18.1.8). A search gives no row
