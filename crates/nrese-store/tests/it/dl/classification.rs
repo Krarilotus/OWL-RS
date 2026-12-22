@@ -272,6 +272,67 @@ fn a_realisation_lists_the_types_that_take_no_choice_where_no_model_counts() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Spec (OWL 2 Structural Specification §5.7: a literal's form is in its datatype's lexical
+/// space): a store with a literal that denotes nothing isn't known consistent, whether an axiom
+/// reaches the literal or not, so neither report is complete, and both say so as the store's own
+/// verdict does. What they list stands. A valid literal in its place changes nothing.
+#[test]
+fn no_report_beside_a_literal_of_no_value_is_complete() {
+    let in_a_label = |form: &str| format!(r#":p rdfs:label "{form}"^^xsd:integer ."#);
+    let in_a_range = |form: &str| {
+        format!(
+            r#":born a owl:DatatypeProperty ; rdfs:range xsd:date , [ a rdfs:Datatype ;
+             owl:oneOf ( "{form}"^^xsd:date ) ] ."#
+        )
+    };
+    let mut wrong = Vec::new();
+    for (literal, valid) in [
+        (in_a_label("x"), false),
+        (in_a_label("1"), true),
+        (in_a_range("2001-02-29"), false),
+        (in_a_range("2000-02-29"), true),
+    ] {
+        let dl = pipeline();
+        let store = format!(":Student rdfs:subClassOf :Person . :p a :Student . {literal}");
+        insert(&dl, &store).expect("a commit");
+        let real = dl.store().realise(&ReadScope::All).expect("realisation");
+        let classes = dl
+            .store()
+            .classify(&ReadScope::All)
+            .expect("classification");
+        let told = &dl
+            .store()
+            .dl()
+            .status()
+            .expect("a status")
+            .consistency
+            .verdict;
+        let types = [("p", ["Person", "Student"])].map(|(a, classes)| {
+            (
+                format!("{EX}{a}"),
+                classes.map(|c| format!("{EX}{c}")).to_vec(),
+            )
+        });
+        if real.types != types
+            || real.complete() != valid
+            || real.consistency.as_str() != told.as_str()
+            || (real.claim.as_str() == "sound-only") == valid
+            || classes.complete() != valid
+            || classes.consistency != real.consistency
+            || !has(&classes.subsumptions, "Student", "Person")
+        {
+            wrong.push(format!(
+                "{literal} {:?}, {}, {:?}, the classes' {:?}, the store's {told:?}",
+                real.types,
+                real.claim.as_str(),
+                real.consistency,
+                classes.consistency
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 #[test]
 fn classification_needs_a_scope_that_reads_everything() {
     let dl = pipeline();
