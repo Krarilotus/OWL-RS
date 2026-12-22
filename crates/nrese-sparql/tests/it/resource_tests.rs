@@ -546,3 +546,67 @@ fn a_join_past_memory_names_its_rows_and_the_room() {
     }
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
+
+/// A MINUS whose sides share no variable removes no row (SPARQL 1.1 §18.5), and its right
+/// side's memory is free again once it is done: 64 of them, each with 1,000 rows on the
+/// right, answer within memory that holds a few such tables and not 64. The right side is
+/// a plain pattern, then a text search.
+#[test]
+fn a_minus_that_shares_no_variable_frees_its_right_side() {
+    use nrese_rdf::{GraphName, Literal, NamedNode, Quad};
+
+    let node = |name: String| NamedNode::new_unchecked(format!("urn:{name}"));
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let mut tx = engine.transaction();
+    let label = |s: String, text: String| {
+        Quad::new(
+            node(s),
+            node("label".into()),
+            Literal::new_simple_literal(text),
+            GraphName::DefaultGraph,
+        )
+    };
+    tx.insert(label("a".into(), "alpha".into()).as_ref());
+    for i in 0..1000 {
+        tx.insert(label(format!("b{i}"), format!("beta {i}")).as_ref());
+        let (s, o) = (node(format!("t{i}")), node(format!("u{i}")));
+        tx.insert(Quad::new(s, node("c".into()), o, GraphName::DefaultGraph).as_ref());
+    }
+    tx.commit().unwrap();
+    let snapshot = engine.snapshot();
+    let search = "<http://jena.apache.org/text#query>";
+    let mut wrong = Vec::new();
+    for (left, right) in [
+        (
+            "?s <urn:label> \"alpha\"".to_owned(),
+            "?t <urn:c> ?u".to_owned(),
+        ),
+        (
+            format!("?s {search} \"alpha\""),
+            format!("?t {search} \"beta\""),
+        ),
+    ] {
+        let minus = format!(" MINUS {{ {right} }}");
+        let query = format!("SELECT ?s WHERE {{ {left}{} }}", minus.repeat(64));
+        let options = QueryOptions {
+            resources: Resources {
+                memory: nrese_exec::Envelope::new(Some(1 << 18), None),
+                ..Default::default()
+            },
+            ..QueryOptions::default()
+        };
+        let parsed = SparqlParser::new().parse_query(&query).unwrap();
+        let got = match evaluate_query(&snapshot, &parsed, &options) {
+            Ok(nrese_sparql::QueryResults::Solutions(rows)) => rows
+                .map(|row| row.map(|row| row[0].to_string()))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| error.to_string()),
+            Ok(_) => panic!("solutions"),
+            Err(error) => Err(error.to_string()),
+        };
+        if got != Ok(vec!["<urn:a>".to_owned()]) {
+            wrong.push(format!("64 of {{ {right} }}: {got:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}

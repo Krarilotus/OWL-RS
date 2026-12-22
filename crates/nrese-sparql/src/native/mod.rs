@@ -2732,6 +2732,7 @@ impl<'a> Context<'a> {
                 let (left, right) = (self.eval(left)?, self.eval(right)?);
                 let (lk, rk) = shared_columns(&left, &right);
                 if lk.is_empty() {
+                    self.consumed(right);
                     return Ok(left);
                 }
                 let mut table = left.table;
@@ -2836,23 +2837,23 @@ impl<'a> Context<'a> {
                 start,
                 length,
             } => {
+                // The rows up to the slice's end; all, where the sum is past 64 bits.
+                let wanted = length.map(|length| start.saturating_add(length));
                 // LIMIT over one (filtered, projected) pattern: stream the scan, stop early.
-                if let Some(length) = length
-                    && let Some(solutions) = self.limited_scan(inner, start + length)?
+                if let Some(wanted) = wanted
+                    && let Some(mut solutions) = self.limited_scan(inner, wanted)?
                 {
-                    let mut solutions = solutions;
-                    solutions.table.slice(*start, Some(*length));
+                    solutions.table.slice(*start, *length);
                     return Ok(solutions);
                 }
-                // ORDER BY + LIMIT: only the first start + length rows need a full order.
+                // ORDER BY + LIMIT: only the first `wanted` rows need a full order.
                 if let GraphPattern::OrderBy {
                     inner: sorted,
                     expression,
                 } = &**inner
                 {
                     let solutions = self.eval(sorted)?;
-                    let mut solutions =
-                        self.order_by(solutions, expression, length.map(|l| start + l))?;
+                    let mut solutions = self.order_by(solutions, expression, wanted)?;
                     solutions.table.slice(*start, *length);
                     return Ok(solutions);
                 }
@@ -2866,14 +2867,13 @@ impl<'a> Context<'a> {
                     } = &**projected
                 {
                     let solutions = self.eval(sorted)?;
-                    let solutions =
-                        self.order_by(solutions, expression, length.map(|l| start + l))?;
+                    let solutions = self.order_by(solutions, expression, wanted)?;
                     let mut solutions = self.project(solutions, variables)?;
                     solutions.table.slice(*start, *length);
                     return Ok(solutions);
                 }
-                let mut solutions = match length {
-                    Some(length) => self.eval_limited(inner, start + length)?,
+                let mut solutions = match wanted {
+                    Some(wanted) => self.eval_limited(inner, wanted)?,
                     None => self.eval(inner)?,
                 };
                 solutions.table.slice(*start, *length);
@@ -3301,6 +3301,11 @@ impl<'a> Context<'a> {
             if !rest.is_empty() {
                 result = if first.is_empty() {
                     self.bgp(&rest, hints, filters)?
+                } else if let Some(parts) = search::split(&rest) {
+                    if result.table.is_empty() {
+                        return Ok(self.empty_of(triples));
+                    }
+                    self.searched(parts, Some(result), filters)?
                 } else {
                     self.bgp_from(result, &rest, filters)?
                 };
@@ -3311,19 +3316,8 @@ impl<'a> Context<'a> {
             return self.filter_bound(result, filters);
         }
         // Full-text searches start the joins (`search`).
-        if let Some((searches, rest)) = search::split(triples) {
-            let mut result = self.unit()?;
-            for search in &searches {
-                let start = Instant::now();
-                let found = self.search(search)?;
-                if self.trace.is_some() {
-                    let rows = found.table.len();
-                    self.note("text search", format!("{search:?}"), None, rows, start);
-                }
-                result = self.join(result, found)?;
-            }
-            result = self.filter_bound(result, filters)?;
-            return self.bgp_from(result, &rest, filters);
+        if let Some(parts) = search::split(triples) {
+            return self.searched(parts, None, filters);
         }
         // Fast path for a single-triple BGP with no hints, filters, limit, trace, or cache:
         // scans directly without allocating join-planning vectors (`scans`, `ranged`, `counts`,
@@ -3866,8 +3860,77 @@ impl<'a> Context<'a> {
         })
     }
 
+    /// The rows of a basic graph pattern as [`search::split`] took it apart, joined to those of
+    /// `seed`: the searches start the joins, whatever the seed, each with its lookup before it
+    /// meets another, and the variables made for them are dropped at the end. The seed's rows
+    /// join as soon as the searches' share a variable with them, over the fewest triple
+    /// patterns that get there, so that the others are read for the rows both allow; where
+    /// nothing connects them, each side is joined on its own first.
+    fn searched(
+        &self,
+        (searches, rest, private): (Vec<search::Search>, Vec<TriplePattern>, Vec<Variable>),
+        mut seed: Option<Solutions>,
+        filters: &mut Vec<(&Expression, Vec<Variable>)>,
+    ) -> NativeResult<Solutions> {
+        let shares =
+            |rows: &Solutions, vars: &[Variable]| vars.iter().any(|v| rows.column(v).is_some());
+        let mut result = self.unit()?;
+        for search in &searches {
+            let start = Instant::now();
+            let mut found = self.search(search)?;
+            if self.trace.is_some() {
+                let rows = found.table.len();
+                self.note("text search", format!("{search:?}"), None, rows, start);
+            }
+            if let Some(lookup) = &search.lookup {
+                found = self.stated_from(found, std::slice::from_ref(lookup), filters)?;
+            }
+            if let Some(rows) = seed.take_if(|seed| shares(&found, &seed.vars)) {
+                found = self.join(rows, found)?;
+            }
+            result = self.join(result, found)?;
+        }
+        result = self.filter_bound(result, filters)?;
+        let result = match seed {
+            None => self.bgp_from(result, &rest, filters)?,
+            Some(seed) => {
+                let (mut near, others) = search::outwards(&seed.vars, rest);
+                while !shares(&result, &seed.vars)
+                    && let Some(at) = near
+                        .iter()
+                        .position(|t| shares(&result, &triple_variables(t)))
+                {
+                    result = self.bgp_from(result, &[near.remove(at)], filters)?;
+                }
+                if shares(&result, &seed.vars) {
+                    result = self.join(seed, result)?;
+                    result = self.filter_bound(result, filters)?;
+                    near.extend(others);
+                    self.bgp_from(result, &near, filters)?
+                } else {
+                    let seed = self.bgp_from(seed, &near, filters)?;
+                    let result = self.bgp_from(result, &others, filters)?;
+                    self.join(seed, result)?
+                }
+            }
+        };
+        if private.is_empty() {
+            return Ok(result);
+        }
+        let named: Vec<Variable> = result
+            .vars
+            .iter()
+            .filter(|v| !private.contains(v))
+            .cloned()
+            .collect();
+        self.project(result, &named)
+    }
+
     /// Joins `triples` to `result`, a pattern connected to what is bound first, each by
-    /// probing the index where the running result is small.
+    /// probing the index where the running result is small. No text search is among them:
+    /// [`Self::bgp`] splits those off ([`Self::searched`]), and no other caller runs for a
+    /// query that may hold one, which is evaluated as written ([`search::as_written`]), or
+    /// for a part that may ([`search::may_hold`]).
     fn bgp_from(
         &self,
         mut result: Solutions,
@@ -3902,6 +3965,16 @@ impl<'a> Context<'a> {
                 .collect();
             return self.filter_among(result, filters, &bound);
         }
+        self.stated_from(result, triples, filters)
+    }
+
+    /// [`Self::bgp_from`] of stored statements, whatever the predicates.
+    fn stated_from(
+        &self,
+        mut result: Solutions,
+        triples: &[TriplePattern],
+        filters: &mut Vec<(&Expression, Vec<Variable>)>,
+    ) -> NativeResult<Solutions> {
         let mut scans = Vec::with_capacity(triples.len());
         for triple in triples {
             match self.scan_pattern(triple) {

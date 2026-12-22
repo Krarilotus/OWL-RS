@@ -1173,6 +1173,457 @@ fn a_query_without_a_search_keeps_its_plan_beside_a_joined_exists() {
     assert!(fired.contains(&"join-groups"), "planned: {fired:?}");
 }
 
+/// Spec: SPARQL 1.1 §18.5: MINUS drops no row of a side that shares no variable with it, and
+/// OPTIONAL extends a row by every compatible one, as any two without a shared variable are.
+/// Two `text:query` calls whose queries name no common variable share none: what a call makes
+/// for a literal or property the query doesn't name is no variable of the query. First each
+/// with those named.
+#[test]
+fn two_text_queries_without_a_common_variable_share_none() {
+    let engine = engine_of(
+        "@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+         <http://example.org/a> rdfs:label \"alpha beta\" .
+         <http://example.org/b> rdfs:label \"gamma\" .",
+    );
+    let (a, b) = ("http://example.org/a", "http://example.org/b");
+    let mut wrong = Vec::new();
+    for (query, want) in [
+        (
+            "SELECT ?s { (?s ?x ?l) text:query (rdfs:label \"alpha\") \
+             MINUS { (?t ?y ?m) text:query (rdfs:label \"beta\") } }",
+            table(&[&[a]]),
+        ),
+        (
+            "SELECT ?s { ?s text:query \"alpha\" MINUS { ?t text:query \"beta\" } }",
+            table(&[&[a]]),
+        ),
+        (
+            "SELECT ?s ?t { (?s ?x ?l) text:query (rdfs:label \"alpha\") \
+             OPTIONAL { (?t ?y ?m) text:query (rdfs:label \"gamma\") } }",
+            table(&[&[a, b]]),
+        ),
+        (
+            "SELECT ?s ?t { ?s text:query \"alpha\" OPTIONAL { ?t text:query \"gamma\" } }",
+            table(&[&[a, b]]),
+        ),
+    ] {
+        let got = sorted(rows(&engine, query, &QueryOptions::default()));
+        if got != want {
+            wrong.push(format!("{query}: got {got:?}, want {want:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec: SPARQL 1.1 §18.5: `COUNT(DISTINCT *)` counts the distinct solutions over the
+/// query's variables. `a` has two literals matching "alpha", under two properties: two
+/// solutions, both `?s` = `a`, so one distinct.
+#[test]
+fn a_text_query_binds_only_the_variables_it_names() {
+    let engine = engine_of(
+        "@prefix ex: <http://example.com/> . ex:a ex:p \"alpha one\" ; ex:q \"alpha two\" .",
+    );
+    let query = "SELECT (COUNT(DISTINCT *) AS ?d) (COUNT(*) AS ?n) { ?s text:query \"alpha\" }";
+    let got = rows(&engine, query, &QueryOptions::default());
+    assert_eq!(got, table(&[&["1", "2"]]));
+}
+
+/// `a` and `b` inside `box`, `c` outside it; `a` and `c` labelled "needle", `b` "other".
+fn boxed_engine() -> Engine {
+    engine_of(
+        "@prefix ex: <http://example.com/> .
+         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+         @prefix geo: <http://www.opengis.net/ont/geosparql#> .
+         ex:box geo:asWKT \"POLYGON((0 0, 10 0, 10 10, 0 10, 0 0))\"^^geo:wktLiteral .
+         ex:a geo:asWKT \"POINT(1 1)\"^^geo:wktLiteral ; rdfs:label \"needle\" .
+         ex:b geo:asWKT \"POINT(2 2)\"^^geo:wktLiteral ; rdfs:label \"other\" .
+         ex:c geo:asWKT \"POINT(50 50)\"^^geo:wktLiteral ; rdfs:label \"needle\" .",
+    )
+}
+
+/// The features inside `box` whose label matches "needle", in two search vocabularies: `a`.
+const NEEDLES_IN_THE_BOX: [&str; 2] = [
+    "PREFIX geo: <http://www.opengis.net/ont/geosparql#> \
+     SELECT ?g { ?g geo:sfWithin ex:box . ?g text:query \"needle\" }",
+    "PREFIX geo: <http://www.opengis.net/ont/geosparql#> \
+     SELECT ?g { ?g geo:sfWithin ex:box . ?l bds:search \"needle\" . ?g rdfs:label ?l }",
+];
+
+/// Spec: a text search in a group with a spatial relation whose one side is fixed finds its
+/// matches, and the group's rows are those both allow.
+#[test]
+fn a_search_beside_a_relation_with_a_fixed_side_finds_its_matches() {
+    let engine = boxed_engine();
+    for query in NEEDLES_IN_THE_BOX {
+        answers_as_written(&engine, "beside a relation", query, &[&["a"]]);
+    }
+}
+
+/// Spec: a text search beside a spatial relation is run once for its group, however many
+/// features the relation gives.
+#[test]
+fn a_search_beside_a_relation_runs_once() {
+    let engine = boxed_engine();
+    for query in NEEDLES_IN_THE_BOX {
+        let options = QueryOptions::default();
+        assert_eq!(rows(&engine, query, &options), table(&[&["a"]]), "{query}");
+        let steps = explain_query(&engine.snapshot(), &parsed(query), &options)
+            .unwrap()
+            .steps;
+        let searches = steps.iter().filter(|s| s.operator == "text search").count();
+        assert_eq!(searches, 1, "{query}: {steps:#?}");
+    }
+}
+
+/// 60 subjects `s0`, `s1`, …, each with a vector and a label of its own, "needle 0",
+/// "needle 1", …; the nearest to [`NEAREST`]'s vector is `s0`, then `s1`, and so on.
+fn vectors_engine() -> Engine {
+    let mut turtle = String::from(
+        "@prefix ex: <http://example.com/> .
+         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n",
+    );
+    for i in 0..60 {
+        let (sin, cos) = f64::from(i * 3).to_radians().sin_cos();
+        turtle.push_str(&format!(
+            "ex:s{i} ex:vec \"[{cos:.6}, {sin:.6}]\"^^<urn:nrese:vector:vector> ; \
+             rdfs:label \"needle {i}\" .\n"
+        ));
+    }
+    engine_of(&turtle)
+}
+
+/// The nearest vector, of those the rest of the group allows.
+const NEAREST: &str = "SERVICE <urn:nrese:vector:search> { ?v <urn:nrese:vector:near> \
+     \"[1, 0]\"^^<urn:nrese:vector:vector> ; <urn:nrese:vector:k> 1 }";
+
+/// Spec: a text search in an OPTIONAL extends the nearest hit of a vector search as it
+/// extends any row.
+#[test]
+fn a_search_in_an_optional_extends_a_vector_search_s_hit() {
+    let query = format!(
+        "SELECT ?s ?l {{ ?s ex:vec ?v \
+         OPTIONAL {{ ?l bds:search \"needle\" . ?s rdfs:label ?l }} {NEAREST} }}"
+    );
+    let got = rows(&vectors_engine(), &query, &QueryOptions::default());
+    assert_eq!(got, table(&[&["s0", "needle 0"]]));
+}
+
+/// Spec: SPARQL 1.1 §18.6: a group is evaluated on its own before an OPTIONAL joins it, so
+/// a filter in it reads what the group binds, not the row it will extend. `text:query`'s
+/// fourth output, the graph, stays unbound: `BOUND(?v)` holds for no row there and
+/// `!BOUND(?v)` for each, though the vector search binds a `?v` outside.
+#[test]
+fn a_filter_beside_a_search_reads_its_own_group_only() {
+    let engine = vectors_engine();
+    let mut wrong = Vec::new();
+    for (filter, want) in [
+        ("BOUND(?v)", table(&[&["s0", "-"]])),
+        ("!BOUND(?v)", table(&[&["s0", "1"]])),
+    ] {
+        let query = format!(
+            "SELECT ?s ?hit {{ ?s ex:vec ?v OPTIONAL {{ \
+             {{ (?s ?score ?l ?v) text:query \"needle\" . ?s rdfs:label ?l FILTER({filter}) }} \
+             BIND(1 AS ?hit) }} {NEAREST} }}"
+        );
+        let got = rows(&engine, &query, &QueryOptions::default());
+        if got != want {
+            wrong.push(format!("{filter}: got {got:?}, want {want:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec: a search a `LATERAL` puts in is run once for each value put in, however many hits
+/// of a vector search beside it are tried: only `s30`'s label matches.
+#[test]
+fn a_search_put_in_beside_a_vector_search_runs_once() {
+    let engine = vectors_engine();
+    let query = format!(
+        "SELECT ?s {{ ?s ex:vec ?v VALUES ?p {{ bds:search }} LATERAL {{ ?l ?p \"30\" }} \
+         ?s rdfs:label ?l {NEAREST} }}"
+    );
+    let options = QueryOptions::default();
+    assert_eq!(rows(&engine, &query, &options), table(&[&["s30"]]));
+    let steps = explain_query(&engine.snapshot(), &parsed(&query), &options)
+        .unwrap()
+        .steps;
+    let searches = steps.iter().filter(|s| s.operator == "text search").count();
+    assert_eq!(searches, 1, "{steps:#?}");
+}
+
+/// Spec: an `EXISTS` that draws is evaluated for each row, with the row's values put in, so
+/// a predicate put in there is a search and finds its matches, also where the pattern has
+/// rows of its own to start from: `s30`'s label is the one that matches "30".
+#[test]
+fn a_search_put_in_by_an_exists_that_draws_finds_its_matches() {
+    let engine = vectors_engine();
+    let search: &[&[&str]] = &[&["http://www.bigdata.com/rdf/search#search"]];
+    for (subject, want) in [("ex:s30", search), ("ex:s31", &[])] {
+        let query = format!(
+            "SELECT ?p {{ VALUES ?p {{ bds:search }} FILTER EXISTS {{ \
+             VALUES ?s {{ {subject} }} ?l ?p \"30\" . ?s rdfs:label ?l FILTER(RAND() < 2) }} }}"
+        );
+        answers_as_written(&engine, subject, &query, want);
+    }
+}
+
+/// Spec: a solution has one value per variable (SPARQL 1.1 §18.1.8). A search gives no row
+/// where a variable stands in two of its outputs and they differ, nor where an output has a
+/// value already (a `LATERAL` or an `EXISTS` put it in) and the match's is another. "needle"
+/// is one literal, of `a` and `c`, at rank 1 and relevance 1. Each with a control that has
+/// its rows.
+#[test]
+fn a_search_gives_one_value_per_variable() {
+    let boxed = boxed_engine();
+    let graphs = engine();
+    let (a, a_c): (&[&[&str]], &[&[&str]]) = (&[&["a"]], &[&["a"], &["c"]]);
+    let double = "<http://www.w3.org/2001/XMLSchema#double>";
+    let beside = "?g geo:sfWithin ex:box . ?l bds:search \"needle\" ; bds:rank";
+    let lateral =
+        |given: &str, body: &str| format!("SELECT ?g {{ VALUES {given} LATERAL {{ {body} }} }}");
+    let in_box = format!("{beside} ?r . ?g rdfs:label ?l");
+    let exists = |rank: u32| {
+        format!(
+            "SELECT ?r {{ VALUES ?r {{ {rank} }} \
+             FILTER EXISTS {{ SELECT ?r ?l WHERE {{ {in_box} }} LIMIT 1 }} }}"
+        )
+    };
+    let named = |rank: &str| format!("GRAPH ?n {{ ?o bds:search \"bridge\" ; bds:rank {rank} }}");
+    let score = |of: &str| format!("?x {{ \"{of}\"^^{double} }}");
+    let (jena, property) = (
+        "(?g ?x ?l) text:query \"needle\"",
+        "(?g ?x ?l ?n ?q) text:query \"needle\"",
+    );
+    let luc = "?g luc:labels \"needle\" ; luc:score ?x";
+    let mut wrong = Vec::new();
+    for (name, engine, query, want) in [
+        (
+            "the literal as the rank",
+            &boxed,
+            format!("SELECT ?g {{ {beside} ?l . FILTER(?g = ex:a) }}"),
+            table(&[]),
+        ),
+        (
+            "the literal and the rank",
+            &boxed,
+            format!("SELECT ?g {{ {beside} ?r . FILTER(?g = ex:a) }}"),
+            table(a),
+        ),
+        (
+            "rank 2 put in",
+            &boxed,
+            lateral("?r { 2 }", &in_box),
+            table(&[]),
+        ),
+        (
+            "rank 1 put in",
+            &boxed,
+            lateral("?r { 1 }", &in_box),
+            table(a),
+        ),
+        ("rank 2 in an EXISTS", &boxed, exists(2), table(&[])),
+        ("rank 1 in an EXISTS", &boxed, exists(1), table(&[&["1"]])),
+        (
+            "per graph, the literal as the rank",
+            &graphs,
+            format!("SELECT ?o {{ {} }}", named("?o")),
+            table(&[]),
+        ),
+        (
+            "per graph, the literal and the rank",
+            &graphs,
+            format!("SELECT ?o {{ {} }}", named("?r")),
+            table(&[&["A bridge in another graph"]]),
+        ),
+        (
+            "per graph, rank 2 put in",
+            &graphs,
+            format!(
+                "SELECT ?r {{ VALUES ?r {{ 2 }} LATERAL {{ {} }} }}",
+                named("?r")
+            ),
+            table(&[]),
+        ),
+        (
+            "per graph, rank 1 put in",
+            &graphs,
+            format!(
+                "SELECT ?r {{ VALUES ?r {{ 1 }} LATERAL {{ {} }} }}",
+                named("?r")
+            ),
+            table(&[&["1"]]),
+        ),
+        (
+            "another literal",
+            &boxed,
+            lateral("?l { \"other\" }", jena),
+            table(&[]),
+        ),
+        (
+            "the literal",
+            &boxed,
+            lateral("?l { \"needle\" }", jena),
+            table(a_c),
+        ),
+        (
+            "another score",
+            &boxed,
+            lateral(&score("0.5"), jena),
+            table(&[]),
+        ),
+        ("the score", &boxed, lateral(&score("1"), jena), table(a_c)),
+        (
+            "another property",
+            &boxed,
+            lateral("?q { ex:p }", property),
+            table(&[]),
+        ),
+        (
+            "the property",
+            &boxed,
+            lateral("?q { rdfs:label }", property),
+            table(a_c),
+        ),
+        (
+            "another luc:score",
+            &boxed,
+            lateral(&score("0.5"), luc),
+            table(&[]),
+        ),
+        (
+            "the luc:score",
+            &boxed,
+            lateral(&score("1"), luc),
+            table(a_c),
+        ),
+    ] {
+        let query = format!("PREFIX geo: <http://www.opengis.net/ont/geosparql#> {query}");
+        let got = sorted(rows(engine, &query, &QueryOptions::default()));
+        if got != want {
+            wrong.push(format!("{name}: got {got:?}, want {want:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec: beside a spatial relation with a fixed side, a text search's matches elsewhere
+/// cost no rows of their own. `c` lies outside the box, and it and `e`, which is about it,
+/// have 300 values each under `ex:p` and `ex:q`: 90,000 pairs, past the 1 MiB given. The
+/// answer is the one pair of `a`, or of `d`, which is about `a`: the search on the feature
+/// itself, one step from it, and sharing nothing with it. Beside a box the data lacks there
+/// is no answer, and nothing is read for one. Nor are two searches' 301 matches each paired
+/// with the other's before they meet at a subject: `c` has 300 labels of each kind, and each
+/// "gamma" and "delta" but `a`'s its own subject.
+#[test]
+fn a_search_beside_a_relation_reads_no_pairs_of_matches_elsewhere() {
+    let mut turtle = String::from(
+        "@prefix ex: <http://example.com/> .
+         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+         @prefix geo: <http://www.opengis.net/ont/geosparql#> .
+         ex:box geo:asWKT \"POLYGON((0 0, 10 0, 10 10, 0 10, 0 0))\"^^geo:wktLiteral .
+         ex:a geo:asWKT \"POINT(1 1)\"^^geo:wktLiteral .
+         ex:c geo:asWKT \"POINT(50 50)\"^^geo:wktLiteral .
+         ex:a <http://jena.apache.org/text#query> \"needle\" ; ex:p ex:x ; ex:q ex:y .
+         ex:a <http://jena.apache.org/text#query> \"alpha\", \"beta\" .
+         ex:a rdfs:label \"gamma\", \"delta\" .
+         ex:d ex:about ex:a ; rdfs:label \"needle\" ; ex:p ex:x2 ; ex:q ex:y2 .
+         ex:c rdfs:label \"needle\" . ex:e ex:about ex:c ; rdfs:label \"needle\" .\n",
+    );
+    for i in 0..300 {
+        turtle.push_str(&format!("ex:c ex:p ex:x{i} ; ex:q ex:y{i} .\n"));
+        turtle.push_str(&format!("ex:e ex:p ex:x{i} ; ex:q ex:y{i} .\n"));
+        turtle.push_str(&format!("ex:c rdfs:label \"alpha {i}\", \"beta {i}\" .\n"));
+        turtle.push_str(&format!("ex:f{i} rdfs:label \"gamma {i}\" .\n"));
+        turtle.push_str(&format!("ex:h{i} rdfs:label \"delta {i}\" .\n"));
+    }
+    let engine = engine_of(&turtle);
+    let options = QueryOptions {
+        resources: nrese_sparql::Resources {
+            memory: nrese_exec::Envelope::new(Some(1 << 20), None),
+            ..Default::default()
+        },
+        ..QueryOptions::default()
+    };
+    let mut wrong = Vec::new();
+    for (shape, body, want) in [
+        (
+            "on the feature",
+            "?s geo:sfWithin ex:box . ?s text:query \"needle\"",
+            Some(["a", "x", "y"]),
+        ),
+        (
+            "one step away",
+            "?g geo:sfWithin ex:box . ?s ex:about ?g . \
+             ?l bds:search \"needle\" . ?s rdfs:label ?l",
+            Some(["d", "x2", "y2"]),
+        ),
+        (
+            "sharing nothing",
+            "?s geo:sfWithin ex:box . ?l bds:search \"needle\"",
+            Some(["a", "x", "y"]),
+        ),
+        (
+            "beside a box the data lacks",
+            "?g geo:sfWithin ex:missing . ?s text:query \"needle\"",
+            None,
+        ),
+        (
+            "two searches in the box",
+            "?s geo:sfWithin ex:box . ?s text:query \"alpha\" . ?s text:query \"beta\"",
+            Some(["a", "x", "y"]),
+        ),
+        (
+            "two searches alone",
+            "?s text:query \"gamma\" . ?s text:query \"delta\"",
+            Some(["a", "x", "y"]),
+        ),
+    ] {
+        let query = parsed(&format!(
+            "PREFIX geo: <http://www.opengis.net/ont/geosparql#> \
+             SELECT ?s ?x ?y {{ {body} . ?s ex:p ?x . ?s ex:q ?y }}"
+        ));
+        let got = match evaluate_query(&engine.snapshot(), &query, &options) {
+            Ok(QueryResults::Solutions(rows)) => rows
+                .map(|row| row.map(|row| [0, 1, 2].map(|column| row[column].to_string())))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| error.to_string()),
+            Ok(_) => panic!("solutions"),
+            Err(error) => Err(error.to_string()),
+        };
+        let want = want.map(|pair| pair.map(|name| ex(name).to_string()));
+        if got != Ok(want.into_iter().collect::<Vec<_>>()) {
+            wrong.push(format!("{shape}: {got:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec: what joins a `text:query`'s literal to its subject is a statement of the data, `?s
+/// <property> literal`, whatever the property and with a value in the literal's place: never
+/// a second search, nor a relation computed from geometries.
+#[test]
+fn a_text_query_reads_its_property_s_statements() {
+    let mut wrong = Vec::new();
+    for (statement, query) in [
+        (
+            "ex:a <http://www.bigdata.com/rdf/search#search> \"needle\" .",
+            "SELECT ?s { (?s ?score \"needle\") text:query (bds:search \"needle\") }",
+        ),
+        (
+            "ex:a <http://www.opengis.net/ont/geosparql#sfWithin> \"needle\" .",
+            "PREFIX geo: <http://www.opengis.net/ont/geosparql#> \
+             SELECT ?s { (?s ?r \"needle\" ?unused geo:sfWithin) text:query \"needle\" }",
+        ),
+    ] {
+        let engine = engine_of(&format!("@prefix ex: <{EX}> . {statement}"));
+        let got = rows(&engine, query, &QueryOptions::default());
+        if got != table(&[&["a"]]) {
+            wrong.push(format!("{query}: got {got:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Each of `cases` (its name, query and answers) that gives other answers, optimised or as
 /// written, with what it gives.
 fn wrong_answers(engine: &Engine, cases: &[(&str, &str, &[&[&str]])]) -> Vec<String> {

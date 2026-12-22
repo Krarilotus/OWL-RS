@@ -146,7 +146,12 @@ impl Context<'_> {
                 continue;
             }
             let (estimate, draws) = beside(s);
-            if let Some(search) = super::vectors::probing(inner, estimate, draws)? {
+            // Beside a text search the vector search goes after it: a hit's values are no
+            // seed for a search's group, whose outputs may stay unbound, and a search put in
+            // would run once per hit.
+            if let Some(search) = super::vectors::probing(inner, estimate, draws)?
+                && !(self.as_written && super::search::may_hold(&rest(s)))
+            {
                 start = Some((s, search, estimate));
                 break;
             }
