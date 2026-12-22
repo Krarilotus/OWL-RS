@@ -674,6 +674,23 @@ impl PathEvaluator<'_> {
         reachable_within(node, include, Probes(ends), &self.pool, &self.cancelled())
     }
 
+    /// Whether `step`, followed once or more from `node`, reaches `end`: [`Self::search`], ended
+    /// by the first node whose ends have it ([`Stop::Rows`]: one answer is all there is). An end
+    /// not reached costs the whole search.
+    fn finds(&self, step: &Path, node: u64, end: u64) -> bool {
+        let searched = self.searched(node, false, |node| {
+            let ends = self.ends_of(step, node, true)?;
+            match ends.contains(&end) {
+                true => Err(Stop::Rows),
+                false => Ok(ends),
+            }
+        });
+        let found = matches!(searched, Err(Stop::Rows));
+        // A refused charge is the evaluator's refusal, as any search's.
+        self.closed(searched);
+        found
+    }
+
     /// The ends of `path` from `node`, for a set-valued path (a search's step, `p?`): each
     /// at least once, an alternative's put together as a support ([`Self::either`]).
     fn support_from(&self, path: &Path, node: u64) -> Buf<'_, u64> {
@@ -1271,10 +1288,10 @@ impl PathEvaluator<'_> {
                 if start == end {
                     self.is_node(start)
                 } else {
-                    self.search(p, start, false, true).contains(&end)
+                    self.finds(p, start, end)
                 }
             }
-            Path::OneOrMore(p) => self.search(p, start, false, true).contains(&end),
+            Path::OneOrMore(p) => self.finds(p, start, end),
             Path::ZeroOrOne(p) => {
                 if start == end {
                     self.is_node(start)
