@@ -125,7 +125,7 @@ impl Program {
 
     /// Whether a run of a program with list rules over `snapshot` would leave out a list
     /// axiom (any list diagnostic). Only the list vocabulary is bound, by the snapshot's ids
-    /// ([`Self::list_vocabulary`]); no rule is compiled.
+    /// (`list_vocabulary`); no rule is compiled.
     pub fn leaves_out_a_list(snapshot: &Snapshot) -> bool {
         let lists = Self::list_vocabulary(snapshot);
         let base = explain::SnapshotBase {

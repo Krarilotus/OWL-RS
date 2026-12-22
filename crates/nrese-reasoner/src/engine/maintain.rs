@@ -660,11 +660,10 @@ pub fn maintain_with_report_budget(
     // A first load's facts no store holds are among them (above).
     let mut literal_equality =
         (update.insert.iter()).any(|&fact| super::equates_literal(fact, program.same_as));
-    // A change after which an axiom's list is read otherwise (left out where it was read,
-    // read where it was left out, or left out for another reason): the delta can't follow
-    // the rules it gave or gives, so the change is rebuilt and judged by the rebuild's
-    // report. A list left out before and after, for the same reason, gives no rules either
-    // way and leaves the change to its delta.
+    // A change after which an axiom's list is read otherwise (left out where it was read, or
+    // read where it was left out): the delta can't follow the rules it gave or gives, so the
+    // change is rebuilt and judged by the rebuild's report. A list left out before and after,
+    // whatever the reasons, gives no rules either way and leaves the change to its delta.
     let relisted = delta_ran
         && update.policy.plan != delta::policy::Plan::Rebuild
         && update.lists_read_otherwise;

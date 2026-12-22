@@ -129,11 +129,11 @@ pub struct SharedClasses(std::sync::Arc<std::sync::RwLock<nrese_exec::classes::C
 
 impl SharedClasses {
     pub fn set(&self, classes: &nrese_exec::classes::Classes) {
-        *self.0.write().expect("classes lock") = classes.clone();
+        *self.0.write().unwrap_or_else(|p| p.into_inner()) = classes.clone();
     }
 
     pub fn read(&self) -> std::sync::RwLockReadGuard<'_, nrese_exec::classes::Classes> {
-        self.0.read().expect("classes lock")
+        self.0.read().unwrap_or_else(|p| p.into_inner())
     }
 }
 

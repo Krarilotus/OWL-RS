@@ -589,7 +589,7 @@ impl Schema {
         self.rdf_type
     }
 
-    /// The id of `owl:sameAs`: what the equality rules are over ([`super::equality_rules`]).
+    /// The id of `owl:sameAs`: what the equality rules are over (`equality_rules`).
     pub fn same_as(&self) -> u64 {
         self.same_as
     }
