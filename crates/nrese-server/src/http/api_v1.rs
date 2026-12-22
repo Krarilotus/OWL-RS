@@ -215,7 +215,7 @@ pub async fn namespace_put(
         .store()
         .namespaces()
         .set(&prefix, iri)
-        .map_err(|error| ApiError::internal(error.to_string()))?;
+        .map_err(super::rdf4j::store_error)?;
     Ok(StatusCode::NO_CONTENT)
 }
 

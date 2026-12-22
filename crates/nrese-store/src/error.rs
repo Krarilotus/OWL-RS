@@ -52,6 +52,9 @@ pub enum StoreError {
     SparqlUpdate(#[from] UpdateError),
     #[error("invalid graph IRI: {0}")]
     InvalidGraphIri(String),
+    /// A namespace binding that is refused: what is wrong with its prefix or namespace.
+    #[error("{0}")]
+    InvalidNamespace(String),
     #[error("RDF parse error: {0}")]
     RdfParse(#[from] RdfParseError),
     /// The shapes graph is ill-formed; one message per problem.
@@ -345,6 +348,7 @@ impl StoreError {
             Self::SparqlSyntax(_)
             | Self::SparqlUpdate(_)
             | Self::InvalidGraphIri(_)
+            | Self::InvalidNamespace(_)
             | Self::TermTooDeep(_)
             | Self::RdfParse(RdfParseError::Syntax(_))
             | Self::ShaclShapes(_)

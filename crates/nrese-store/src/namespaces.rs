@@ -92,13 +92,18 @@ impl Namespaces {
             .cloned()
     }
 
-    /// Binds `prefix` to `iri`, replacing an earlier binding.
+    /// Binds `prefix` to `iri`, replacing an earlier binding. Refused
+    /// ([`StoreError::InvalidNamespace`]): an empty IRI, and a character XML 1.0 can't carry
+    /// in either.
     pub fn set(&self, prefix: &str, iri: &str) -> StoreResult<()> {
         if iri.trim().is_empty() {
-            return Err(StoreError::Configuration(format!(
+            return Err(StoreError::InvalidNamespace(format!(
                 "namespace '{prefix}' needs an IRI"
             )));
         }
+        carried_by_xml("prefix", prefix)
+            .and_then(|()| carried_by_xml("namespace", iri))
+            .map_err(StoreError::InvalidNamespace)?;
         self.change(|map| {
             map.insert(prefix.to_owned(), iri.trim().to_owned());
         })
@@ -142,6 +147,22 @@ impl Namespaces {
         }
         *self.map.lock().unwrap_or_else(PoisonError::into_inner) = next;
         Ok(())
+    }
+}
+
+/// Refuses a `field` whose `text` holds a character XML 1.0 can't carry, not even as a
+/// character reference (§2.2). Checked where a value that clients list as XML is set, never
+/// where it is read: a store that holds one from before still opens and lists.
+pub(crate) fn carried_by_xml(field: &str, text: &str) -> Result<(), String> {
+    match text
+        .chars()
+        .find(|&c| !nrese_xsd::owl::text::is_xml_char(c))
+    {
+        Some(c) => Err(format!(
+            "the {field} holds U+{:04X}, which XML 1.0 can't carry: clients also list it as XML",
+            u32::from(c)
+        )),
+        None => Ok(()),
     }
 }
 
