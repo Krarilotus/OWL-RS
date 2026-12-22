@@ -112,8 +112,9 @@ fn replace_takes_the_match_that_starts_first() {
         (" xzbacbbac", r"(?:\s+.\w+acbb|b)a(?:c|d)", "[ xzbacbbac]"),
         ("!aaabaa", "(?:[ac-z]{3}|[ac-z])(?:aba|baa)", "![aaabaa]"),
         ("xabcabc", "(?:.abc)?a+b+c.*", "[xabcabc]"),
-        // The same kinds of pattern where no match lies inside another.
-        ("zabb", "abb|b", "z[abb]"),
+        // Of two alternatives that match from the same start the first, not the longer.
+        ("zabbb", ".abb|.abbb|b", "[zabb][b]"),
+        // Matches one after the other, or after a text that only ends like one.
         ("cabac", "(?:ab|c)*c", "[c]aba[c]"),
         ("cabac", "(?:ab|c)*c[de]*", "[c]aba[c]"),
         (
