@@ -1817,6 +1817,22 @@ est_min = 1
 pinned = "NRESE's answers, each the same rows as Oxigraph 0.4.11's on the same file; the forms of one question have one digest"
 
 [[case]]
+name = "q-limit-shapes"
+area = "query"
+what = "do LIMIT 10 and ASK stop once they have their rows? LIMIT 10 over an expression in the SELECT, a UNION of 600 k and 1.2 M rows, an OPTIONAL and a join of three patterns, and ASK over the UNION; limit-pattern and ask-pattern, the first pattern alone, are the forms that do stop"
+semantics = "none"
+data = "social people=300000"
+queries = "q-limit-shapes"
+args = ["--runs", "30", "--batch", "100", "--batch-queries", "ask-pattern,limit-pattern"]
+metric = "sum_p50_ms"
+check = { "bag.ask-pattern" = "4f2d9aecdf335b07", "bag.ask-union" = "4f2d9aecdf335b07", "q.limit-expression.rows" = 10, "q.limit-join.rows" = 10, "q.limit-optional.rows" = 10, "q.limit-pattern.rows" = 10, "q.limit-union.rows" = 10 }
+route = {}
+cap_gb = 6
+systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]
+est_min = 1
+pinned = "ask-*: Oxigraph 0.4.11's answer. A LIMIT without an order has many right answers, so the case checks only how many rows come; NRESE's were each among Oxigraph's rows without the LIMIT on the same file"
+
+[[case]]
 name = "op-group"
 area = "operator"
 what = "COUNT … GROUP BY on one pattern, NOT EXISTS by a group walk, COUNT DISTINCT"
