@@ -232,12 +232,12 @@ pub(crate) struct Matches {
     held: std::sync::Mutex<Reservation>,
 }
 
-/// The later failures' keys, the positions of the keys in key order, and whether the
-/// failure at each of those is taken.
+/// The later failures' keys, the positions of the keys in key order, and at the first
+/// position of each run of equal keys how many of the run are taken (the run's first ones).
 struct Index {
     keys: Vec<FailureKey>,
     order: Vec<usize>,
-    taken: Vec<std::sync::atomic::AtomicBool>,
+    taken: Vec<std::sync::atomic::AtomicUsize>,
 }
 
 impl Matches {
@@ -256,7 +256,7 @@ impl Matches {
         keys: Vec<FailureKey>,
         resources: &Resources,
     ) -> Result<(), QueryEvaluationError> {
-        let position = std::mem::size_of::<usize>() + std::mem::size_of::<bool>();
+        let position = 2 * std::mem::size_of::<usize>();
         lock(&self.held).charge(keys.len() * position)?;
         let (mut order, mut taken) = (
             Vec::with_capacity(keys.len()),
@@ -267,7 +267,7 @@ impl Matches {
                 resources.check()?;
             }
             order.push(at);
-            taken.push(std::sync::atomic::AtomicBool::new(false));
+            taken.push(std::sync::atomic::AtomicUsize::new(0));
         }
         resources.check()?;
         order.sort_unstable_by(|&a, &b| keys[a].cmp(&keys[b]));
@@ -282,7 +282,8 @@ impl Matches {
         self.open.store(open, std::sync::atomic::Ordering::Release);
     }
 
-    /// An earlier failure with `key`: it takes a later one with the same key not yet taken.
+    /// An earlier failure with `key`: it takes a later one with the same key not yet taken,
+    /// the run of equal keys found by two binary searches and counted at its first position.
     fn matched(&self, key: &FailureKey) {
         use std::sync::atomic::Ordering::{AcqRel, Acquire};
         if !self.open.load(Acquire) {
@@ -292,16 +293,10 @@ impl Matches {
             return;
         };
         let first = index.order.partition_point(|&at| index.keys[at] < *key);
-        for (position, &at) in index.order.iter().enumerate().skip(first) {
-            if index.keys[at] != *key {
-                return;
-            }
-            if index.taken[position]
-                .compare_exchange(false, true, AcqRel, Acquire)
-                .is_ok()
-            {
-                return;
-            }
+        let run = index.order[first..].partition_point(|&at| index.keys[at] == *key);
+        if run > 0 {
+            let _ = index.taken[first]
+                .fetch_update(AcqRel, Acquire, |taken| (taken < run).then_some(taken + 1));
         }
     }
 }
@@ -330,11 +325,17 @@ pub(crate) fn subtract(
         Some(Index { keys, order, taken }) => {
             held.charge(keys.len() * std::mem::size_of::<bool>())?;
             let mut removed = vec![false; keys.len()];
+            // A run's taken count is at its first position: its first ones are removed.
+            let mut left = 0;
             for (position, (&at, taken)) in order.iter().zip(&taken).enumerate() {
                 if position % CHECK_EVERY == 0 {
                     resources.check()?;
                 }
-                removed[at] = taken.load(std::sync::atomic::Ordering::Acquire);
+                left = left.max(taken.load(std::sync::atomic::Ordering::Acquire));
+                if left > 0 {
+                    removed[at] = true;
+                    left -= 1;
+                }
             }
             (keys, removed)
         }
@@ -1354,20 +1355,35 @@ impl<'a, V: ReadView> Validator<'a, V> {
             messages,
         };
         let failure = |problem: &str, parameters: &[(nrese_rdf::Variable, TermId)]| {
-            let key = || FailureKey {
-                shape: shape.node,
-                focus,
-                source: check.source,
-                component: check.component,
-                parameters: check.constraint(parameters),
+            // A stop while its parameters are sorted is the validation's.
+            let key = || match check.constraint(parameters, self.resources) {
+                Ok(parameters) => Some(FailureKey {
+                    shape: shape.node,
+                    focus,
+                    source: check.source,
+                    component: check.component,
+                    parameters,
+                }),
+                Err(stop) => {
+                    let _ = self.stop.set(stop);
+                    None
+                }
             };
             let key = match self.keep_failures {
                 // Where failures are thrown away, none is made.
                 KeptFailures::None => return,
                 // The state before's is matched by its key, its text never made.
-                KeptFailures::Matching(matches) => return matches.matched(&key()),
+                KeptFailures::Matching(matches) => {
+                    if let Some(key) = key() {
+                        matches.matched(&key);
+                    }
+                    return;
+                }
                 KeptFailures::All => None,
-                KeptFailures::Keyed => Some(key()),
+                KeptFailures::Keyed => match key() {
+                    Some(key) => Some(key),
+                    None => return,
+                },
             };
             let at = self
                 .graph

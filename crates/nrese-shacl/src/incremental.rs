@@ -298,15 +298,11 @@ fn validate_data_incrementally<V: ReadView + Sync>(
             Ok(())
         };
         // Each root's results are compared as it is taken, one root at a time, with no
-        // earlier failure matched. Its failures are matched once every root's later ones are
-        // indexed, so which earlier failures match doesn't depend on the order the roots are
-        // taken in: where the later side failed at a focus node, the earlier evaluations of
-        // the roots compared run again for their failures, their results freed. Where the
-        // shapes can fail at a focus node (a SPARQL check), each root compared is kept for
-        // that, charged, with its affected nodes.
-        let failing = shapes.uses_sparql();
-        let mut compared = Vec::new();
-        let mut held_compared = Reservation::new(Arc::new(resources.memory.part()));
+        // earlier failure matched. The failures are matched once every root's later ones are
+        // indexed, against every earlier failure whatever route made it: where the later side
+        // failed at a focus node, the earlier side runs once more for each root that can
+        // fail there, its results freed root by root, so neither the order of the roots nor
+        // a route the change removed decides which failures remain.
         for shape in shapes.targeted() {
             // After a stop in either state the difference means nothing: it is the outcome.
             if validator_after.stopped() || validator_before.stopped() {
@@ -352,30 +348,35 @@ fn validate_data_incrementally<V: ReadView + Sync>(
                 continue;
             }
             compare(shape, &affected, after_results)?;
-            if failing {
-                // The entry's slot twice, for the vector's growth.
-                held_compared.charge(2 * std::mem::size_of::<(ShapeRef, Option<Reached<'_>>)>())?;
-                compared.push((shape, affected));
-            }
         }
         let stopped = || validator_after.stopped() || validator_before.stopped();
         if validator_after.focus_failures() > 0 && !stopped() {
             validator_after.index_failures(&matches)?;
-            for (shape, affected) in &compared {
+            for shape in shapes.targeted() {
                 if stopped() {
                     break;
                 }
+                // Only a root whose active references reach a SPARQL check can fail at a
+                // focus node (the traversal tells a closed shape alike): each such root's
+                // earlier side whole, whatever its later side found.
+                if predicates(shapes, shape, &mut BTreeSet::new(), resources, &walk_budget)? {
+                    continue;
+                }
                 matches.open(true);
-                let results = earlier(*shape, affected);
+                let results = earlier(shape, &None);
                 matches.open(false);
-                let bytes = results.iter().map(RawResult::retained_bytes).sum();
+                let mut bytes = 0;
+                for (i, result) in results.iter().enumerate() {
+                    if i % CHECK_EVERY == 0 {
+                        resources.check()?;
+                    }
+                    bytes += result.retained_bytes();
+                }
                 drop(results);
                 validator_before.release(bytes);
                 resources.check()?;
             }
         }
-        drop(compared);
-        drop(held_compared);
     }
     // A stop in either state is the outcome: what was introduced is freed before the
     // validators (and their charges) go.

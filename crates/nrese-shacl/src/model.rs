@@ -340,18 +340,22 @@ impl SparqlCheck {
     /// of the shapes compare it: each parameter's predicate with its value, sorted, so the
     /// order the parameters are declared in is not part of it, the parameters a shape has
     /// values for are.
+    /// `resources` are checked around the sort.
     pub(crate) fn constraint(
         &self,
         chosen: &[(nrese_rdf::Variable, TermId)],
-    ) -> Box<[(TermId, TermId)]> {
+        resources: &nrese_sparql::Resources,
+    ) -> Result<Box<[(TermId, TermId)]>, nrese_sparql::QueryEvaluationError> {
         let mut pairs: Box<[(TermId, TermId)]> = self
             .parameters
             .iter()
             .zip(chosen)
             .map(|(parameter, (_, value))| (parameter.predicate, *value))
             .collect();
+        resources.check()?;
         pairs.sort_unstable();
-        pairs
+        resources.check()?;
+        Ok(pairs)
     }
 }
 
