@@ -1284,8 +1284,10 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
             script = f"rm -rf {scratch} && mkdir -p {scratch} && {' '.join(setup)} >/dev/null 2>&1 && "
         # A case that checks whole answers (`answers.NAME`) has each written, one more execution of the
         # query after its timed ones; no other case does.
+        # The vector cases' recall is read from the written answers too.
         whole = any(path.startswith("answers.") for path in case.get("check", {}))
-        if whole or case.get("queries", "").startswith("@vectors"):
+        vectors = case.get("queries", "").startswith("@vectors")
+        if whole or vectors:
             command += ["--results", f"/out/results/{case['name']}"]
         samples_runs = []
         code = 0
@@ -1322,7 +1324,7 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
                 reporting = ["--shacl-report", f"/out/{report_nt.name}"] if shapes else []
                 if shapes:
                     made.append(report_nt)
-                for old in (SCRATCH / "results" / case["name"]).glob("*.out") if whole else ():
+                for old in (SCRATCH / "results" / case["name"]).glob("*.out") if whole or vectors else ():
                     old.unlink()  # an earlier process's answers are never this one's
                 # The setup (a store on disk) runs once; each repeat is a fresh process opening it.
                 shell = fresh + (script if index == 0 else "") + " ".join(f"'{c}'" for c in [*command, *reporting, *entry])
@@ -1347,8 +1349,17 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
                         result["shacl"].update(counts)
                 result["_sweep"] = " ".join(entry)
                 result["_page_cache"] = mode
-                if case.get("queries", "").startswith("@vectors") and code == 0:
-                    result["recall"] = vector_recall(case, expect)
+                if vectors and code == 0:
+                    errors = {q["name"]: str(q["error"])[:300] for q in result.get("queries") or [] if "error" in q}
+                    if errors:
+                        # No recall without every answer. A refusal is named as one below; any other
+                        # error fails the run, as the perf lab's exit did before it went on past one.
+                        result["_unanswered"] = {"recall": f"not answered: {', '.join(sorted(errors))}"}
+                        if failed := sorted(errors.keys() - refused_queries(result).keys()):
+                            record["status"] = "failed"
+                            record["notes"] += [f"{q}: {errors[q]}" for q in failed]
+                    else:
+                        result["recall"] = vector_recall(case, expect)
                 if case.get("queries") == "@cache-log":
                     result["log"] = {"answers": log_answers(result)}
                 if whole:
@@ -1363,7 +1374,7 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
                 observation["routes"] = [route(p, w, result) for p, w in case.get("route", {}).items()]
                 observations.append(observation)
                 samples_runs.append(result)
-                if code != 0:
+                if code != 0 or record["status"] == "failed":
                     break
         finally:
             for report_nt in made:  # only the paths this measurement named, each its own invocation's
@@ -1902,6 +1913,8 @@ def check(path: str, want, result: dict, expect: dict, alt_expect: dict) -> dict
              else expected)
     if got is None and path in (result.get("_unreadable") or {}):  # its source couldn't be read: fails
         return {"path": path, "expected": shown, "got": None, "ok": False, "note": result["_unreadable"][path]}
+    if got is None and path in (result.get("_unanswered") or {}):  # no answer to judge: neither right nor wrong
+        return {"path": path, "expected": shown, "got": None, "ok": None, "note": result["_unanswered"][path]}
     if got is None and not OPTIONS["routes"]:
         # A perf lab without --routes reports no query's value, status or operators: such a
         # check is unchecked (ok None), not a wrong answer; its rows still are checked.
