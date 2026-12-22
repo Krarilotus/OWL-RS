@@ -24,12 +24,12 @@ pub(super) enum TripleOrPath {
 }
 
 impl TripleOrPath {
-    fn ends(&self) -> [&TermPattern; 2] {
+    fn ends_at(&self, term: &TermPattern) -> bool {
         match self {
-            Self::Triple(t) => [&t.subject, &t.object],
+            Self::Triple(t) => t.subject == *term || t.object == *term,
             Self::Path {
                 subject, object, ..
-            } => [subject, object],
+            } => subject == term || object == term,
         }
     }
 }
@@ -502,8 +502,9 @@ impl<'a> Parser<'a> {
     }
 
     /// The triples of `subject` and its properties; the last one takes the subject and
-    /// each verb's last object its verb, without a copy. What an end adds stands directly
-    /// before the step that holds it, so that no path parts the two.
+    /// each verb's last object its verb, without a copy. What the ends add stands directly
+    /// before the step that holds them, the paths first: a path ends a basic graph pattern
+    /// ([`block`]), and a search reads its lists in its own.
     fn add_properties(
         &mut self,
         subject: Focused<TermPattern>,
@@ -535,27 +536,31 @@ impl<'a> Parser<'a> {
                     let some = |term: &TermPattern, patterns: Vec<_>| {
                         (!patterns.is_empty()).then(|| (term.clone(), patterns))
                     };
-                    let mut ends = [
+                    let ends = [
                         some(&s, take(&mut added)),
                         some(&object.focus.term, object.patterns),
                     ];
                     self.add_triple_or_path(s, v, object.focus, out)?;
-                    // The object's last, next to the step: a search's argument list stands with
-                    // its call, whatever path the subject's hold. An inverse makes the subject
-                    // the object.
-                    if let Some((s, _)) = &ends[0]
-                        && out[at..].iter().any(|step| step.ends()[1] == s)
+                    // Always found: a triple or path holds both ends, a sequence's first step
+                    // its subject and its last its object, an inverse them swapped.
+                    let step = |term: &TermPattern| {
+                        at + (out[at..].iter().position(|step| step.ends_at(term))).unwrap_or(0)
+                    };
+                    let mut added: Vec<(usize, Vec<TripleOrPath>)> = (ends.into_iter().flatten())
+                        .map(|(term, patterns)| (step(&term), patterns))
+                        .collect();
+                    if let [(first, all), (second, more)] = &mut added[..]
+                        && first == second
                     {
-                        ends.reverse();
+                        all.append(more);
                     }
-                    for (term, patterns) in ends.into_iter().flatten() {
-                        // Always found: a triple or path holds both ends, a sequence's first
-                        // step its subject and its last its object, an inverse them swapped.
-                        let step = out[at..]
-                            .iter()
-                            .position(|step| step.ends().contains(&&term));
-                        let step = at + step.unwrap_or(0);
-                        out.splice(step..step, patterns);
+                    // The later step first: the earlier one's place holds.
+                    added.sort_by_key(|(step, _)| std::cmp::Reverse(*step));
+                    for (step, patterns) in added {
+                        let path = |p: &TripleOrPath| matches!(p, TripleOrPath::Path { .. });
+                        let (paths, triples): (Vec<_>, Vec<_>) =
+                            patterns.into_iter().partition(path);
+                        out.splice(step..step, paths.into_iter().chain(triples));
                     }
                 }
             }

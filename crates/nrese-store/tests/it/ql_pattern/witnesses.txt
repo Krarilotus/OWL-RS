@@ -310,3 +310,21 @@ data: :a a :C ; :name "http://e/u" . :c a :C ; :name "http://e/w" . :u :q :v . :
 query: SELECT ?x ?z WHERE { ?x :p _:m . ?x :name ?n . BIND(IRI(?n) AS ?k) ?k :q ?z . :a :p _:m }
 kept: ?x ?z
 hand: :a :v
+
+name: a label on one side of a VALUES and in a search's list on the other, an output it leaves unbound
+data: :a a :C . :s :label "alpha" .
+query: SELECT ?s ?x WHERE { ?x :p _:m . VALUES ?k { 1 } (?s ?r ?l _:m) <http://jena.apache.org/text#query> "alpha" }
+kept: ?s ?x
+hand: :s :a
+
+name: a path from the node of a search's list
+data: :a a :C . :s :label "alpha" . :u :q :v .
+query: SELECT ?s ?x WHERE { [ :q+ :v ; <http://www.w3.org/1999/02/22-rdf-syntax-ns#first> ?s ; <http://www.w3.org/1999/02/22-rdf-syntax-ns#rest> <http://www.w3.org/1999/02/22-rdf-syntax-ns#nil> ] <http://jena.apache.org/text#query> "alpha" . VALUES ?k { 1 } ?x :p [] }
+kept: ?s ?x
+hand: :s :a
+
+name: a label on both sides of a BIND that reads what a search certainly binds, in an OPTIONAL
+data: :a a :C ; :label "alpha" .
+query: SELECT ?s ?hit WHERE { VALUES ?s { :a } OPTIONAL { { ?s <http://jena.apache.org/text#query> "alpha" } UNION { VALUES ?s { :a } } ?x :p _:m . BIND(sameTerm(?s, ?x) AS ?z) ?s :p _:m } BIND(IF(BOUND(?z), :yes, :no) AS ?hit) }
+kept: ?s ?x
+hand: :yes :a | :yes :a

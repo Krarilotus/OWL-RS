@@ -1808,6 +1808,14 @@ fn a_search_keeps_its_argument_list_beside_a_path() {
                 &[&["g"]],
             ),
             (
+                "lists at both ends, one with a path beside it",
+                "SELECT ?s { [ ex:r+ ex:b ; \
+                 <http://www.w3.org/1999/02/22-rdf-syntax-ns#first> \"alpha\" ; \
+                 <http://www.w3.org/1999/02/22-rdf-syntax-ns#rest> \
+                 <http://www.w3.org/1999/02/22-rdf-syntax-ns#nil> ] ^text:query (?s ?score) }",
+                &[&["a"]],
+            ),
+            (
                 "in an object's own property list",
                 "SELECT ?s { ?s ex:q [ ex:r+ ex:b ; text:query (ex:l \"alpha\") ] }",
                 &[&["s"]],
@@ -2037,10 +2045,12 @@ fn a_values_before_a_search_s_groups_starts_the_join() {
     answers_as_written(&one, "an unconnected VALUES", &query, &[&["s0", "1"]]);
 }
 
-/// Spec: SPARQL 1.1 §18.5 Join, within a query's memory: two searches in groups of their own
-/// are joined before the groups after them. 3,000 labels of one hub are hits of the one search,
-/// one of them of the other, and 3,000 subjects link to the hub: 3,000 answers in 64 MiB, where
-/// the subjects of every hit of the first make 9,000,000 rows. So too as the request writes it.
+/// Spec: SPARQL 1.1 §18.5 Join, within a query's memory: beside searches in groups of their own
+/// a plain group is read from the rows, never on its own. 3,000 labels of one hub are hits of
+/// the one search, one of them of the other, and 3,000 subjects link to the hub: its labels and
+/// its subjects are 9,000,000 pairs, the answers 3,000, in 64 MiB. So too after a `VALUES`,
+/// and where a triple joins the two searches' hits. A request to evaluate as written has each
+/// group evaluated on its own, which the first of these queries allows.
 #[test]
 fn two_searches_meet_before_the_groups_beside_them() {
     let n = 3000;
@@ -2055,11 +2065,31 @@ fn two_searches_meet_before_the_groups_beside_them() {
          @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
          {data}"
     ));
-    let query = parsed(
-        "SELECT ?s ?l { { ?l bds:search \"needle\" } { ?l bds:search \"rare\" } \
-         { ?k rdfs:label ?l } { ?s ex:link ?k } }",
-    );
-    for as_written in [false, true] {
+    let (needle, rare) = ("{ ?l bds:search \"needle\" }", "{ ?l bds:search \"rare\" }");
+    let pairs = "{ ?k rdfs:label ?l . ?s ex:link ?k }";
+    for (groups, n, as_written) in [
+        (
+            format!("{needle} {rare} {{ ?k rdfs:label ?l }} {{ ?s ex:link ?k }}"),
+            n,
+            false,
+        ),
+        (
+            format!("{needle} {rare} {{ ?k rdfs:label ?l }} {{ ?s ex:link ?k }}"),
+            n,
+            true,
+        ),
+        (format!("{rare} {needle} {pairs}"), n, false),
+        (format!("{pairs} {needle} {rare}"), n, false),
+        (format!("VALUES ?s {{ ex:s0 }} {pairs} {rare}"), 1, false),
+        (
+            format!(
+                "{needle} {{ ?m bds:search \"rare\" }} {{ ?k rdfs:label ?l }} {{ ?k rdfs:label ?m }}"
+            ),
+            n,
+            false,
+        ),
+    ] {
+        let query = parsed(&format!("SELECT ?s ?l {{ {groups} }}"));
         let options = QueryOptions {
             as_written,
             resources: nrese_sparql::Resources {
@@ -2068,6 +2098,6 @@ fn two_searches_meet_before_the_groups_beside_them() {
             },
             ..QueryOptions::default()
         };
-        assert_eq!(count(&engine, &query, &options), n, "{as_written}");
+        assert_eq!(count(&engine, &query, &options), n, "{groups} {as_written}");
     }
 }

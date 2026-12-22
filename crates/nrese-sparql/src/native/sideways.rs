@@ -209,34 +209,6 @@ fn triples(pattern: &GraphPattern) -> Option<&[TriplePattern]> {
 }
 
 impl Context<'_> {
-    /// The join of `inputs` with the basic graph patterns it starts with read as one, up to the
-    /// first other input: the plain ones as part of the one that may hold a search, which so
-    /// starts their joins too. A relation computed from geometries stays apart. `None` where
-    /// nothing changes: beside two searches too, whose hits are to meet first, and where the
-    /// request asks for the groups as written.
-    fn beside_a_search(&self, inputs: &[GraphPattern]) -> Option<GraphPattern> {
-        if !self.as_written || self.asked_as_written {
-            return None;
-        }
-        let run: Vec<&[TriplePattern]> = inputs.iter().map_while(triples).collect();
-        let may = |i: &usize| super::search::may_hold(&inputs[*i]);
-        let (searches, plain): (Vec<usize>, Vec<usize>) = (0..run.len()).partition(may);
-        let [at] = searches[..] else {
-            return None;
-        };
-        let spatial = |i: &usize| run[*i].iter().any(|triple| self.is_spatial(triple));
-        let (apart, beside): (Vec<usize>, Vec<usize>) = plain.into_iter().partition(spatial);
-        if beside.is_empty() {
-            return None;
-        }
-        let parts = std::iter::once(&at).chain(&beside);
-        let patterns = parts.flat_map(|&i| run[i]).cloned().collect();
-        let mut out = vec![GraphPattern::Bgp { patterns }];
-        out.extend(apart.into_iter().map(|i| inputs[i].clone()));
-        out.extend_from_slice(&inputs[run.len()..]);
-        Some(GraphPattern::join_all(out))
-    }
-
     /// A cost estimate of `pattern` alone: the rows of its most selective triple pattern,
     /// summed over union branches. Only its order of magnitude matters.
     pub(super) fn estimate(&self, pattern: &GraphPattern) -> f64 {
@@ -305,10 +277,19 @@ impl Context<'_> {
     /// none; among the connected ones, in written order; a cross product only when nothing
     /// connected is left. Where every next input connects, that is the written order. Under
     /// an `ORDER BY` inside, or as written, the rest go in written order.
+    ///
+    /// As written for a search the query may hold, not because the request asks for it, no plain
+    /// pattern is evaluated on its own where it shares a variable: the basic graph patterns the
+    /// join starts with are joined in one go, their searches first, each with the options and
+    /// lists of its own pattern, then all their other triples ([`Self::searched`]); a plain one
+    /// after them is read from the rows.
     pub(super) fn join_inputs(&self, inputs: &[GraphPattern]) -> NativeResult<Solutions> {
-        if let Some(fewer) = self.beside_a_search(inputs) {
-            return self.eval(&fewer);
-        }
+        let for_search = self.as_written && !self.asked_as_written;
+        let plain = |p: &GraphPattern| triples(p).is_some() && !super::search::may_hold(p);
+        let run: Vec<_> = (inputs.iter())
+            .map_while(|p| triples(p).filter(|_| for_search))
+            .collect();
+        let together = (run.len() > 1).then(|| super::search::split_each(&run));
         let values = |p: &GraphPattern| matches!(p, GraphPattern::Values { .. });
         let candidates = || {
             inputs
@@ -335,12 +316,23 @@ impl Context<'_> {
         let Some(first) = inputs.get(start) else {
             return self.unit();
         };
-        let rows = self.eval(first)?;
-        let waiting = (0..inputs.len()).filter(|&i| i != start).collect();
+        let (rows, waiting): (_, Vec<usize>) = match together {
+            Some(parts) => {
+                let rows = self.searched(parts, None, &mut Vec::new())?;
+                (rows, (run.len()..inputs.len()).collect())
+            }
+            None => {
+                let waiting = (0..inputs.len()).filter(|&i| i != start).collect();
+                (self.eval(first)?, waiting)
+            }
+        };
         let step = |rows: Solutions, input: &GraphPattern| match (self.as_written, as_path(input)) {
             (_, Some(path)) => {
                 let reached = self.path_from(&rows, &path)?;
                 self.join(rows, reached)
+            }
+            (true, None) if for_search && plain(input) && connects(&rows, &[], input) => {
+                self.bgp_from(rows, triples(input).unwrap_or_default(), &mut Vec::new())
             }
             (true, None) => {
                 let other = self.eval(input)?;
