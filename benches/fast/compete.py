@@ -106,6 +106,10 @@ def runner(case: dict, system: str, semantics: str, licensed: bool = False) -> t
     if system in LICENSED and not licensed:
         return None, "licensed; fast.py compete --licensed"
     if system in DL_SYSTEMS and semantics in ("dl", "el"):
+        if case.get("tool") not in ("tableau", "classify-el", "classify-horn"):
+            return None, "NRESE reports counts there, no answer a reference's could be compared with"
+        if case.get("data_alt"):
+            return None, "NRESE is timed over two files there, a reference over one"
         return "dl", ""
     if semantics == "rewritten":
         return "rewritten", ""
