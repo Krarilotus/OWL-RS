@@ -213,6 +213,8 @@ pub fn commits(
     );
     let mut sections = vec![("commits", commits)];
     if !first_reads.is_empty() {
+        // In the commits' order: which commits a reader waits after.
+        let samples = samples_ms(&first_reads);
         let (p50, p99, max) = percentiles(&mut first_reads);
         let (a50, a99, _) = percentiles(&mut again);
         eprintln!(
@@ -225,9 +227,8 @@ pub fn commits(
             format!(
                 "{{\"reads\": {}, \"rows\": {first_rows}, \"p50_ms\": {p50:.4}, \"p99_ms\": {p99:.4}, \
                  \"max_ms\": {max:.3}, \"again_p50_ms\": {a50:.4}, \"again_p99_ms\": {a99:.4}, \
-                 \"samples_ms\": [{}]}}",
+                 \"samples_ms\": [{samples}]}}",
                 first_reads.len(),
-                samples_ms(&first_reads)
             ),
         ));
     }
