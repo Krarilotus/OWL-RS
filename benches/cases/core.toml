@@ -1718,11 +1718,14 @@ data = "social people=300000 paths=1"
 queries = "path-ends"
 metric = "sum_p50_ms"
 # Yes, yes, no (the digests of the two JSON answers); the whole search finds everyone and the far
-# end, and none of those apart. The one apart has no early end: its search is always a whole one.
+# end, and none of those apart. The one apart ends no search from u0 early. From its
+# own end a search stops after the ring's 1,000: a fast `apart` doesn't prove that failed searches
+# got cheap.
 check = { "bag.near" = "4f2d9aecdf335b07", "bag.far" = "4f2d9aecdf335b07", "bag.apart" = "626f8812eeff6e9a", "q.whole-search.value" = "expect.reached" }
 route = {}
 cap_gb = 6
-systems = ["oxigraph:plain", "jena:plain", "virtuoso:plain"]
+systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]
+not_run = { "qlever:plain" = "its small answers wait on a reused connection, and both ways of measuring that are not yet there" }
 args = ["--runs", "10"]
 est_min = 1
 pinned = "the generator's own search (perf_lab generate, path_ends), and Oxigraph's answers on the same file"
@@ -1730,7 +1733,7 @@ pinned = "the generator's own search (perf_lab generate, path_ends), and Oxigrap
 [[case]]
 name = "q-path-teams"
 area = "query"
-what = "everyone whom each member of a team reaches, counted: from 100, 4,000 and 4,500 of 5,000 people who all reach each other. Up to 4,096 starting values the product searches from each alone, above that it reads the edges once: 4,000 and 4,500 ask nearly the same in the two ways. The time is the three medians' sum"
+what = "everyone whom each member of a team reaches, counted: from 100, 4,000 and 4,500 of 5,000 people who all reach each other. Today the product searches from each alone up to 4,096 starting values, and above that it reads the edges once: 4,000 and 4,500 ask nearly the same in the two ways. The time is the three medians' sum"
 semantics = "none"
 data = "social people=5000 paths=1"
 queries = "path-teams"
@@ -1738,15 +1741,16 @@ metric = "sum_p50_ms"
 check = { "q.team100.value" = "expect.reached_by_team100", "q.team4000.value" = "expect.reached_by_team4000", "q.team4500.value" = "expect.reached_by_team4500" }
 route = {}
 cap_gb = 6
-systems = ["oxigraph:plain", "jena:plain", "virtuoso:plain"]
+systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]
+not_run = { "qlever:plain" = "its small answers wait on a reused connection, and both ways of measuring that are not yet there" }
 args = ["--runs", "3"]
-est_min = 2
+est_min = 3
 pinned = "the generator's own search, and Oxigraph's answers on the same file"
 
 [[case]]
 name = "q-construct"
 area = "query"
-what = "a CONSTRUCT over a million rows, written whole as N-Triples: once every row gives a triple of its own, once eight rows give the same one (125,000 triples); beside them the same million rows as a SELECT. The time is the three medians' sum; the time to the first byte is not in it, it needs a server"
+what = "a CONSTRUCT over a million rows, written whole as N-Triples: once every row gives a triple of its own, once eight rows on average give the same one (125,000 triples); beside them the same million rows as a SELECT. The time is the three medians' sum; the time to the first byte is not in it, it needs a server"
 semantics = "none"
 data = "social people=125000 moves=1"
 queries = "construct"
@@ -1762,14 +1766,14 @@ pinned = "the rows from the generator; the digests from Oxigraph's own answers o
 [[case]]
 name = "update-where-1"
 area = "maintenance"
-what = "one `DELETE/INSERT ... WHERE` that matches one person, without reasoning, in memory: 201 updates, one commit each, move the same people from one group to another and back. The time is the median commit, its WHERE included"
+what = "one `DELETE/INSERT ... WHERE` that matches one person, without reasoning, in memory: 1,000 updates, one commit each, move the person from stage to stage, never back. The time is the median commit, its WHERE included; the commits' own peak is phase_peaks.commits, the case's is the load's"
 semantics = "none"
 data = "social people=125000 moves=1"
 args = ["--commits", "{data}.move1.ru"]
 queries = "moves"
 metric = "commits.p50_ms"
-# The number of updates is odd: the group is left empty, the others are as they were loaded.
-check = { "commits.commits" = "expect.move1_updates", "q.former.value" = 1, "q.at.value" = "expect.move1_left" }
+# An update that moves nobody leaves the group short of the last stage.
+check = { "commits.commits" = "expect.move1_updates", "q.last.value" = 1, "q.before-last.value" = 0 }
 route = {}
 cap_gb = 6
 systems = []
@@ -1778,14 +1782,14 @@ est_min = 1
 [[case]]
 name = "update-where-1k"
 area = "maintenance"
-what = "one `DELETE/INSERT ... WHERE` that matches 1,000 people, without reasoning, in memory: 51 updates, one commit each, move the same people from one group to another and back. The time is the median commit, its WHERE included"
+what = "one `DELETE/INSERT ... WHERE` that matches 1,000 people, without reasoning, in memory: 200 updates, one commit each, move the same people from stage to stage, never back. The time is the median commit, its WHERE included; the commits' own peak is phase_peaks.commits, the case's is the load's"
 semantics = "none"
 data = "social people=125000 moves=1"
 args = ["--commits", "{data}.move1000.ru"]
 queries = "moves"
 metric = "commits.p50_ms"
-# The number of updates is odd: the group is left empty, the others are as they were loaded.
-check = { "commits.commits" = "expect.move1000_updates", "q.former.value" = 1000, "q.at.value" = "expect.move1000_left" }
+# An update that moves nobody leaves the group short of the last stage.
+check = { "commits.commits" = "expect.move1000_updates", "q.last.value" = 1000, "q.before-last.value" = 0 }
 route = {}
 cap_gb = 6
 systems = []
@@ -1794,14 +1798,14 @@ est_min = 1
 [[case]]
 name = "update-where-100k"
 area = "maintenance"
-what = "one `DELETE/INSERT ... WHERE` that matches 100,000 people, without reasoning, in memory: 11 updates, one commit each, move the same people from one group to another and back. The time is the median commit, its WHERE included"
+what = "one `DELETE/INSERT ... WHERE` that matches 100,000 people, without reasoning, in memory: 20 updates, one commit each, move the same people from stage to stage, never back. A commit this large leaves its merge to the background, where it can overlap the next commit, each time in the same way. The time is the median commit, its WHERE included; the commits' own peak is phase_peaks.commits, the case's is the load's"
 semantics = "none"
 data = "social people=125000 moves=1"
 args = ["--commits", "{data}.move100000.ru"]
 queries = "moves"
 metric = "commits.p50_ms"
-# The number of updates is odd: the group is left empty, the others are as they were loaded.
-check = { "commits.commits" = "expect.move100000_updates", "q.former.value" = 100000, "q.at.value" = "expect.move100000_left" }
+# An update that moves nobody leaves the group short of the last stage.
+check = { "commits.commits" = "expect.move100000_updates", "q.last.value" = 100000, "q.before-last.value" = 0 }
 route = {}
 cap_gb = 6
 systems = []
