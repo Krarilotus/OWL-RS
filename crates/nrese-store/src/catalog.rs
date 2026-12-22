@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode, UserRules};
+use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode, RuleFormat, UserRules};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
@@ -115,14 +115,17 @@ pub struct RepositoryRules {
 }
 
 impl RepositoryRules {
-    /// The rules, compiled to check them.
-    fn compile(&self) -> Result<UserRules, String> {
-        let rules = match self.format.as_str() {
-            "pie" => UserRules::pie(self.name.clone(), self.text.clone()),
-            "n3" => UserRules::n3(self.name.clone(), self.text.clone()),
+    /// The rules, compiled to check them, as a repository that has them opens them; with why
+    /// they would be refused as new ones, where they would be ([`UserRules::stored`]).
+    fn compile(&self) -> Result<(UserRules, Option<String>), String> {
+        let format = match self.format.as_str() {
+            "pie" => RuleFormat::Pie,
+            "n3" => RuleFormat::N3,
             other => return Err(format!("rules format must be 'n3' or 'pie', not '{other}'")),
         };
-        rules.map_err(|error| error.to_string())
+        UserRules::stored(&self.name, &self.text, format)
+            .map(|(rules, refusal)| (rules, refusal.map(|why| why.to_string())))
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -209,6 +212,7 @@ impl RepositorySettings {
 
     /// The repository's reasoner configuration, if the settings choose one (else the
     /// server's applies). Rules need a mode: the server's reasoning would leave them out.
+    /// Rules an earlier version accepted are taken; [`check`] refuses them as new ones.
     pub fn reasoner_config(&self) -> Result<Option<ReasonerConfig>, String> {
         let Some(mode) = self.reasoning_mode() else {
             return match self.rules {
@@ -221,7 +225,7 @@ impl RepositorySettings {
         let rules = self
             .rules
             .as_ref()
-            .map(|rules| rules.compile().map(Arc::new))
+            .map(|rules| rules.compile().map(|(rules, _)| Arc::new(rules)))
             .transpose()?;
         ReasonerConfig::for_mode(mode)
             .with_rules(rules)
@@ -537,7 +541,7 @@ impl Catalog {
         let default_settings = stored_default_settings(&template)
             .map_err(CatalogError::Store)?
             .unwrap_or_default();
-        let effective = check(&default_settings)
+        let effective = check_for(Some(DEFAULT_REPOSITORY), &default_settings)
             .and_then(|()| Effective::of(&default_settings, &template))
             .map_err(|error| {
                 let file = default_settings_file(&template).unwrap_or_default();
@@ -603,7 +607,7 @@ impl Catalog {
                     Ok(bytes) => serde_json::from_slice(&bytes)
                         .map_err(|error| error.to_string())
                         .and_then(|settings| {
-                            check(&settings)
+                            check_for(Some(&id), &settings)
                                 .map(|()| settings)
                                 .map_err(|error| error.to_string())
                         })
@@ -946,7 +950,7 @@ impl Catalog {
         }
         let before = repository.settings.read().clone();
         let settings = edit(&before)?;
-        check(&settings)?;
+        check_for((settings.rules == before.rules).then_some(id), &settings)?;
         let effective = Effective::of(&settings, &self.template)?;
         // A settings file in place but not made durable: neither the old state nor the new
         // one is known to survive, so the repository serves nothing until a restart, which
@@ -1256,6 +1260,12 @@ impl Drop for RebuildHold {
 /// Refuses settings that name an unknown reasoning mode, rules without a mode, or rules
 /// that don't compile.
 pub fn check(settings: &RepositorySettings) -> Result<(), CatalogError> {
+    check_for(None, settings)
+}
+
+/// [`check`]; where repository `keeps` has the rules already, those an earlier version
+/// accepted stay, with a warning.
+fn check_for(keeps: Option<&str>, settings: &RepositorySettings) -> Result<(), CatalogError> {
     if let Some(name) = &settings.reasoning
         && settings.reasoning_mode().is_none()
     {
@@ -1290,6 +1300,14 @@ pub fn check(settings: &RepositorySettings) -> Result<(), CatalogError> {
         )));
     }
     settings.reasoner_config().map_err(CatalogError::Invalid)?;
+    if let Some(rules) = &settings.rules
+        && let (_, Some(refusal)) = rules.compile().map_err(CatalogError::Invalid)?
+    {
+        let Some(id) = keeps else {
+            return Err(CatalogError::Invalid(refusal));
+        };
+        tracing::warn!(repository = %id, "stored rules keep their meaning, but would be refused as new ones: {refusal}");
+    }
     Ok(())
 }
 

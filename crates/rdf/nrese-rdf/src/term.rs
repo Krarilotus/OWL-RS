@@ -266,7 +266,8 @@ impl From<BlankNodeRef<'_>> for BlankNode {
 
 /// The datatype of a literal without a language tag: any IRI but `rdf:langString` and
 /// `rdf:dirLangString`, which a literal has if and only if it has a tag (RDF 1.2 Concepts
-/// §3.3). A typed literal is made of one, so none is made of those two.
+/// §3.3). A typed literal is made of one, so [`Self::new`] keeps it from being of those two;
+/// [`Self::stored`] doesn't.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub struct Datatype {
     iri: NamedNode,
@@ -286,10 +287,9 @@ impl Datatype {
         Ok(Self { iri })
     }
 
-    /// Unchecked, for a literal a store already holds: earlier versions stored
-    /// `"x"^^rdf:langString`, and it reads back as it was stored. Its callers are listed by
-    /// `clippy.toml`'s `disallowed-methods`; whatever comes in anew goes through
-    /// [`Self::new`].
+    /// Unchecked, for a literal a store already holds or a stored rule names: earlier versions
+    /// took `"x"^^rdf:langString`, and it reads as it did. Only [`Self::new`] is for what comes
+    /// in anew: `clippy.toml` holds this workspace's callers to that, nothing holds others.
     pub fn stored(iri: NamedNode) -> Self {
         Self { iri }
     }
@@ -325,14 +325,6 @@ impl<'a> DatatypeRef<'a> {
     }
 }
 
-impl<'a> std::ops::Deref for DatatypeRef<'a> {
-    type Target = NamedNodeRef<'a>;
-
-    fn deref(&self) -> &NamedNodeRef<'a> {
-        &self.iri
-    }
-}
-
 impl fmt::Display for DatatypeRef<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.iri.fmt(f)
@@ -353,12 +345,6 @@ impl<'a> From<DatatypeRef<'a>> for NamedNodeRef<'a> {
     }
 }
 
-impl From<DatatypeRef<'_>> for NamedNode {
-    fn from(datatype: DatatypeRef<'_>) -> Self {
-        datatype.iri.into_owned()
-    }
-}
-
 impl PartialEq<DatatypeRef<'_>> for NamedNodeRef<'_> {
     fn eq(&self, other: &DatatypeRef<'_>) -> bool {
         *self == other.iri
@@ -368,12 +354,6 @@ impl PartialEq<DatatypeRef<'_>> for NamedNodeRef<'_> {
 impl PartialEq<NamedNodeRef<'_>> for DatatypeRef<'_> {
     fn eq(&self, other: &NamedNodeRef<'_>) -> bool {
         self.iri == *other
-    }
-}
-
-impl PartialEq<DatatypeRef<'_>> for NamedNode {
-    fn eq(&self, other: &DatatypeRef<'_>) -> bool {
-        *self == other.iri
     }
 }
 
@@ -464,7 +444,7 @@ impl Literal {
         let datatype = datatype.into().iri;
         Self {
             value: value.into(),
-            kind: if datatype == xsd::STRING {
+            kind: if datatype.as_ref() == xsd::STRING {
                 Kind::Simple
             } else {
                 Kind::Typed(datatype)

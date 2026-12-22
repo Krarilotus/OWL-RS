@@ -8,18 +8,15 @@ macro_rules! vocabulary {
     })?) => {
         $(#[$doc])*
         pub mod $module {
-            #[allow(unused_imports)] // a vocabulary may be datatypes only, or have none
-            use crate::term::{DatatypeRef, NamedNodeRef};
-
             pub const NAMESPACE: &str = $namespace;
 
             $(
-                pub const $name: NamedNodeRef<'static> =
-                    NamedNodeRef::new_unchecked(concat!($namespace, $local));
+                pub const $name: $crate::NamedNodeRef<'static> =
+                    $crate::NamedNodeRef::new_unchecked(concat!($namespace, $local));
             )*
             $($(
-                pub const $datatype: DatatypeRef<'static> =
-                    DatatypeRef::constant(concat!($namespace, $datatype_local));
+                pub const $datatype: $crate::DatatypeRef<'static> =
+                    $crate::DatatypeRef::constant(concat!($namespace, $datatype_local));
             )*)?
         }
     };

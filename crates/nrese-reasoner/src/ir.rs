@@ -635,6 +635,13 @@ fn tokens(text: &str) -> Vec<String> {
     out
 }
 
+/// The datatype `iri` of a rule's constant: an IRI, so without the U+0000 that ends one in a
+/// dictionary key, and none that needs a language tag.
+pub(crate) fn constant_datatype(iri: &str) -> Result<DatatypeRef<'_>, String> {
+    let iri = NamedNodeRef::new(iri).map_err(|error| error.to_string())?;
+    DatatypeRef::new(iri).map_err(|error| error.to_string())
+}
+
 fn expand(prefixed: &str) -> Result<String, String> {
     let (prefix, local) = prefixed
         .split_once(':')
@@ -671,9 +678,9 @@ fn term(
             .split_once("\"^^")
             .ok_or_else(|| format!("expected \"…\"^^type: {text}"))?;
         let iri = expand(datatype)?;
-        let datatype =
-            DatatypeRef::new(NamedNodeRef::new_unchecked(&iri)).map_err(|e| e.to_string())?;
-        return Ok(Term::Const(vocabulary.literal(lexical, datatype)));
+        return Ok(Term::Const(
+            vocabulary.literal(lexical, constant_datatype(&iri)?),
+        ));
     }
     Ok(Term::Const(vocabulary.iri(&expand(text)?)))
 }
