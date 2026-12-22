@@ -436,13 +436,14 @@ fn introduced_in<V: ValidationView>(
             return Ok(None);
         }
         let shapes_before = shapes_before.flatten();
-        let armed = shapes_after.borrow().has_active_obligations();
-        if !armed
-            && shapes_before
+        if !shapes_after.borrow().has_active_obligations() {
+            // Validating against these can find nothing.
+            resources.check()?;
+            let disarms = shapes_before
                 .as_ref()
-                .is_some_and(|shapes| shapes.borrow().has_active_obligations())
-        {
-            return Ok(None);
+                .is_some_and(|shapes| shapes.borrow().has_active_obligations());
+            let nothing = (ValidationReport::default(), Some(ShaclCause::NoShapes));
+            return Ok((!disarms).then_some(nothing));
         }
         let (report, clean) = validate_shapes_change_with_outcome(
             before,
@@ -452,13 +453,7 @@ fn introduced_in<V: ValidationView>(
             data,
             resources,
         )?;
-        let cause = if !armed {
-            Some(ShaclCause::NoShapes)
-        } else if !clean {
-            Some(ShaclCause::ShapesChange)
-        } else {
-            None
-        };
+        let cause = (!clean).then_some(ShaclCause::ShapesChange);
         return Ok(Some((report, cause)));
     }
     let Some(shapes) = compiled(before)?.map_err(compile_error)? else {
@@ -974,9 +969,9 @@ impl StoreService {
     }
 
     /// Logs the SHACL gate of `repository` at its start: its policy and its shapes. Warns
-    /// when a gate that is on checks nothing: no shapes are compiled from the shapes graph,
-    /// or none is active with a target (every write passes it), or its shapes don't compile
-    /// (every write is refused until the shapes graph is repaired or replaced).
+    /// when a gate that is on checks nothing ([`ShaclGateState::vacuous`]), telling no shapes
+    /// from none that is active with a target, and when its shapes don't compile (every write
+    /// is refused until the shapes graph is repaired or replaced).
     pub fn log_shacl_gate_state(&self, repository: &str) {
         let state = self.shacl_gate_state();
         let gate = state.gate.name();
