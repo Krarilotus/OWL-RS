@@ -189,7 +189,6 @@ impl StoreService {
                 incomplete: &incomplete,
                 verdict: consistency.clone(),
                 outside: outside.clone(),
-                joined_kinds: false,
             },
         );
         Ok(ClassificationReport {
@@ -241,7 +240,6 @@ impl StoreService {
                 incomplete: &incomplete,
                 verdict: consistency.clone(),
                 outside: None,
-                joined_kinds: r.joined_kinds && consistency != Verdict::Inconsistent,
             },
         );
         Ok(RealisationReport {

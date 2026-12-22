@@ -26,7 +26,7 @@ use nrese_rdf::{LiteralRef, NamedNodeRef, TermRef};
 use nrese_reasoner::classify::Classification;
 use nrese_reasoner::eval::Stop;
 
-use super::source;
+use super::{consistency, source};
 use crate::StoreService;
 
 /// The latest complete results, by revision. Kept, not charged to any envelope: each is
@@ -96,7 +96,8 @@ pub(crate) fn taxonomy(
         || match latest(&cache.realisation, revision) {
             Some(realisation) => realisation.taxonomy.clone(),
             None => {
-                let taxonomy = run(store, snapshot, classify::classify, Taxonomy::refused, stop);
+                let (classify, refused) = (classify::classify, Taxonomy::refused);
+                let taxonomy = run(store, snapshot, classify, refused, in_doubt, stop);
                 // What the shared workers freed is offered back before the answer is built
                 // from the taxonomy ([`nrese_engine::memory::release_idle`]).
                 nrese_engine::memory::release_idle();
@@ -125,6 +126,7 @@ pub(crate) fn realisation(
                 snapshot,
                 classify::realise,
                 Realisation::refused,
+                |r, why| in_doubt(&mut r.taxonomy, why),
                 stop,
             )
         },
@@ -201,8 +203,18 @@ fn latest<T>(slot: &Slot<T>, revision: u64) -> Option<Arc<T>> {
     }
 }
 
+/// What `taxonomy` lists is proved, but the model behind it settles nothing, for the reason `why`.
+fn in_doubt(taxonomy: &mut Taxonomy, why: String) {
+    let consistency = &mut taxonomy.classification.consistency;
+    if *consistency != Verdict::Inconsistent {
+        *consistency = Verdict::Unknown(why.clone());
+        taxonomy.incomplete.push(why);
+    }
+}
+
 /// `engine` over `snapshot`'s asserted ontology, within one timeout that includes
-/// reading the ontology.
+/// reading the ontology; `doubt` marks what it finds where the source breaks a restriction the
+/// engines can work beside ([`consistency::set_aside`]).
 /// A stopped reading leaves the consistency unknown and the classification incomplete.
 /// It offers back nothing the shared workers freed: only a classification does, once this
 /// returns ([`taxonomy`]): its peak is the one the release fixes; whether the other
@@ -212,6 +224,7 @@ fn run<T>(
     snapshot: &Snapshot,
     engine: fn(&nrese_owl::Ontology, &classify::Options) -> T,
     refused: fn(String) -> T,
+    doubt: fn(&mut T, String),
     cancelled: Stop<'_>,
 ) -> T {
     let started = Instant::now();
@@ -230,10 +243,19 @@ fn run<T>(
         .timeout
         .map(|limit| limit.saturating_sub(started.elapsed()));
     match read {
-        Ok(ontology) => super::gate::cancellable(&stop, |cancel| {
-            options.tableau.cancel = Some(cancel);
-            engine(&ontology, &options)
-        }),
+        Ok(mut ontology) => {
+            let written = |t| consistency::as_written(snapshot.decode(TermId::from_raw(t))?);
+            let name = |t| written(t).unwrap_or_else(|| consistency::nameless(t));
+            let why = consistency::set_aside(&mut ontology, &name);
+            let mut found = super::gate::cancellable(&stop, |cancel| {
+                options.tableau.cancel = Some(cancel);
+                engine(&ontology, &options)
+            });
+            if let Some(why) = why {
+                doubt(&mut found, why);
+            }
+            found
+        }
         Err(_) => refused(source::stopped("the revision", &task)),
     }
 }
@@ -244,10 +266,9 @@ fn run<T>(
 /// below one through the property hierarchy. The classifier applies a range on the edges
 /// class axioms create, not on those a chain composes; the EL++ update's condition on the
 /// ranges above a chain's superproperty is taken conservatively, refusing every such range.
-/// Nor an undefined datatype, which it may read as a class. O(axioms + property inclusions).
+/// Nor a restriction [`consistency::set_aside`] sets aside. O(axioms + property inclusions).
 fn el_complete_for(o: &Ontology) -> bool {
-    let undefined = |d: &nrese_owl::Diagnostic| d.is_fatal() && !d.denies_model();
-    if o.axioms.iter().any(Axiom::is_assertion) || o.diagnostics.iter().any(undefined) {
+    if o.axioms.iter().any(Axiom::is_assertion) || o.diagnostics.iter().any(consistency::aside) {
         return false;
     }
     let mut chained: Vec<Term> = Vec::new();
@@ -760,10 +781,23 @@ mod tests {
         fn no_engine<T>(_: &nrese_owl::Ontology, _: &classify::Options) -> T {
             panic!("an engine ran after the limit couldn't be found")
         }
-        run(&store, &snapshot, no_engine, Taxonomy::refused, &|| false);
-        run(&store, &snapshot, no_engine, Realisation::refused, &|| {
-            false
-        });
+        let never = || false;
+        run(
+            &store,
+            &snapshot,
+            no_engine,
+            Taxonomy::refused,
+            in_doubt,
+            &never,
+        );
+        run(
+            &store,
+            &snapshot,
+            no_engine,
+            Realisation::refused,
+            |_, _| (),
+            &never,
+        );
         let taxonomy = taxonomy(&store, &snapshot);
         let realisation = realisation(&store, &snapshot);
         for (consistency, incomplete) in [

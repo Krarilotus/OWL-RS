@@ -38,8 +38,6 @@ pub struct Realisation {
     pub types: Vec<Vec<Term>>,
     /// Why it isn't complete (empty: it is).
     pub incomplete: Vec<String>,
-    /// Whether the engines read a name of two kinds as one, so that a type over it may not hold.
-    pub joined_kinds: bool,
     pub profile: Profile,
 }
 
@@ -52,7 +50,6 @@ impl Realisation {
             individuals: Vec::new(),
             types: Vec::new(),
             incomplete: vec![why],
-            joined_kinds: false,
             profile: Profile::default(),
         }
     }
@@ -72,7 +69,6 @@ pub fn realise(ontology: &Ontology, options: &Options) -> Realisation {
     let mut r = Realisation {
         individuals: individuals.clone(),
         incomplete: taxonomy.incomplete.clone(),
-        joined_kinds: ontology.diagnostics.iter().any(|d| d.joins_kinds()),
         profile: taxonomy.profile.clone(),
         types: Vec::new(),
         taxonomy,
@@ -214,15 +210,17 @@ impl<'a> Work<'a> {
             program.consistency_with_base(&config, want, self.options.reuse_model);
         self.stats.tests += 1;
         self.stats.work.accumulate(&out.telemetry);
-        for labels in &out.labels {
-            for (a, label) in labels.individuals.iter().enumerate() {
-                for &k in label.iter().flat_map(|label| &label.known) {
-                    self.prove(a, k);
-                }
-            }
-        }
         match (&out.answer, &out.labels) {
-            (Answer::Consistent, Some(labels)) => self.observe(labels),
+            (Answer::Consistent, Some(labels)) => {
+                for (a, label) in labels.individuals.iter().enumerate() {
+                    if let Some(label) = label {
+                        for &k in &label.known {
+                            self.prove(a, k);
+                        }
+                    }
+                }
+                self.observe(labels);
+            }
             (other, _) => {
                 self.incomplete.push(format!(
                     "the individuals' model not found ({}): {}",

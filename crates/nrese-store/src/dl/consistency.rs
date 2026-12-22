@@ -209,6 +209,20 @@ fn naming_before(
     checked
 }
 
+/// Whether `d` is a restriction of OWL 2 DL the source breaks where every axiom is read still:
+/// what the engines prove beside it holds.
+pub(crate) fn aside(d: &nrese_owl::Diagnostic) -> bool {
+    d.denies_model() && matches!(d, nrese_owl::Diagnostic::GlobalRestriction { .. })
+}
+
+/// Takes the findings [`aside`] out of `ontology`, so that the engines start. That they find a
+/// model says nothing for the source then, for the reason returned.
+pub(crate) fn set_aside(ontology: &mut Ontology, name: &dyn Fn(u64) -> String) -> Option<String> {
+    let why = left_out_by(ontology, aside, name, &mut Poll::unstopped()).expect("never stops");
+    ontology.diagnostics.retain(|d| !aside(d));
+    why
+}
+
 /// Why no verdict of the engines on `ontology` speaks of the source, whatever the
 /// treatment: names an axiom reads as two kinds, which they read as one
 /// ([`nrese_owl::Diagnostic::joins_kinds`]); its terms as `name` writes them.
