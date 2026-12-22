@@ -1963,9 +1963,9 @@ mod churn_tests {
 mod path_ends_tests {
     use std::collections::{HashMap, VecDeque};
 
-    const PEOPLE: usize = 5000;
+    pub const PEOPLE: usize = 5000;
 
-    fn written(name: &str, option: &[&str]) -> String {
+    pub fn written(name: &str, option: &[&str]) -> String {
         let file = std::env::temp_dir().join(format!("nrese-{name}-{}.nt", std::process::id()));
         let mut args = vec!["social".to_owned(), file.to_string_lossy().into_owned()];
         args.push(format!("people={PEOPLE}"));
@@ -2021,5 +2021,55 @@ mod path_ends_tests {
             assert_eq!(teams.get(ex(&format!("team{size}")).as_str()), Some(&size));
         }
         assert!(data.starts_with(&plain), "the data every other case reads");
+    }
+}
+
+/// What the update cases rely on in `social ... moves=1`, followed update by update.
+#[cfg(test)]
+mod moves_tests {
+    use super::path_ends_tests::{PEOPLE, written};
+    use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn every_update_moves_the_whole_group_on_to_a_stage_nobody_held() {
+        let file = std::env::temp_dir().join(format!("nrese-moves-{}.nt", std::process::id()));
+        let file = file.to_string_lossy().into_owned();
+        let read = |path: &str| {
+            let text = std::fs::read_to_string(path).expect("written");
+            std::fs::remove_file(path).expect("removed");
+            text
+        };
+        let people = format!("people={PEOPLE}");
+        super::main(&["social", &file, &people, "moves=1"].map(str::to_owned)).expect("written");
+        let data = read(&file);
+        let plain = written("unmoved", &[]);
+        assert!(data.starts_with(&plain), "the data every other case reads");
+        // How many are at each stage as loaded, by the pattern that finds them.
+        let mut holders = HashMap::new();
+        for (_, held) in data.lines().filter_map(|line| line.split_once(' ')) {
+            let held = held.replace(&format!("<{}", super::EX), "e:");
+            let held = held.trim_end_matches(" .").replace('>', "");
+            *holders.entry(format!("?p {held}")).or_insert(0) += 1;
+        }
+        for size in [1, 1000] {
+            let updates = read(&format!("{file}.move{size}.ru"));
+            let (mut now, mut held) = (None, HashSet::new());
+            for update in updates.lines() {
+                let parts: Vec<_> = update.split(['{', '}']).map(str::trim).collect();
+                let [_, from, "INSERT", to, "WHERE", matched, ""] = parts[..] else {
+                    panic!("another shape: {update}");
+                };
+                assert_eq!(from, matched, "it deletes what it matches");
+                match now {
+                    None => assert_eq!(holders.get(from), Some(&size), "the whole group"),
+                    Some(now) => assert_eq!(from, now, "where the update before left them"),
+                }
+                held.insert(from);
+                assert!(!held.contains(to), "{to}: back where they were");
+                assert!(!holders.contains_key(to), "{to}: others are there");
+                now = Some(to);
+            }
+            assert!(held.len() > 2, "stages between the first and the last");
+        }
     }
 }
