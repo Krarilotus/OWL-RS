@@ -370,8 +370,7 @@ fn a_shapes_change_that_leaves_nothing_to_check_reads_no_data() {
 }
 
 /// A stop that arrives once both shapes are compiled is the outcome of a change that leaves
-/// nothing to check: never a verdict. Parent failure where it disarms; mutant check where
-/// nothing was armed before.
+/// nothing to check, whether or not something was armed before: never a verdict.
 #[test]
 fn a_stop_is_the_outcome_of_a_shapes_change_that_leaves_nothing_to_check() {
     for (case, stored) in [("it disarms", ARMED), ("nothing armed before", DEACTIVATED)] {
