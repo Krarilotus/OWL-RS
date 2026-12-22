@@ -2,8 +2,8 @@
 
 This page gives the order of work, the detail of the "planned" list in the
 [scope](what-it-covers.md#scope), and a stage marked done here is in the code. 1.5 is released as
-`v1.5.0` ([release notes](releases/v1.5.md)). What is done is in [STATUS.md](STATUS.md), the items
-checked for 1.5's merge to `main` are in the status table of the
+`v1.5.0` ([release notes](releases/v1.5.md)) and `v1.5.1` ([release notes](releases/v1.5.1.md)).
+What is done is in [STATUS.md](STATUS.md), the items checked for 1.5's merge to `main` are in the status table of the
 [merge checklist](plan/2026-10-05-v2-merge-checklist.md), dated 5 October, and why things
 are decided as they are is in [adr/](adr/), above all
 [ADR-0010](adr/0010-standing-product-decisions.md).
