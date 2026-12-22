@@ -548,12 +548,16 @@ fn parse_rule(name: &str, source: &str, vocabulary: &mut impl Vocabulary) -> Res
         }
         Head::Facts(atoms)
     };
-    Ok(Rule {
+    let rule = Rule {
         name: name.to_owned(),
         body,
         guards,
         head,
-    })
+    };
+    if !rule.fits() {
+        return Err(super::n3::too_many_atoms());
+    }
+    Ok(rule)
 }
 
 /// Splits on commas outside parentheses and quotes.

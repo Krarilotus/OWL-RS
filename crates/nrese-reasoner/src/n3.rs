@@ -306,7 +306,7 @@ fn formula<'a>(
 }
 
 /// A fact outside formulas, as ids.
-/// A user rule past the rule format ([`Rule::fits`]): a parse error.
+/// A rule past the rule format ([`Rule::fits`]): a parse error.
 pub(crate) fn too_many_atoms() -> String {
     format!(
         "more than {} atoms in a rule's premises or conclusion",
