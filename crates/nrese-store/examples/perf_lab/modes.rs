@@ -789,6 +789,46 @@ pub fn upload(
     ))
 }
 
+/// `commits`' readings of what a writer waits for.
+#[cfg(test)]
+mod commit_tests {
+    use std::sync::Arc;
+
+    use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
+    use nrese_store::{MutationPipeline, StoreConfig, StoreService};
+
+    const EX: &str = "http://example.org/fast/";
+
+    /// `updates`, one commit each, on an empty store under OWL 2 RL: the `commits` section.
+    fn run(name: &str, updates: &[String]) -> serde_json::Value {
+        let store = StoreService::new(StoreConfig::in_memory()).expect("an in-memory store");
+        let reasoner = ReasonerService::new(ReasonerConfig::for_mode(ReasoningMode::Owl2Rl));
+        let pipeline = MutationPipeline::new(Arc::new(store), Arc::new(reasoner));
+        let file = std::env::temp_dir().join(format!("nrese-{name}-{}.ru", std::process::id()));
+        std::fs::write(&file, updates.join("\n")).expect("the updates written");
+        let measured = super::commits(&pipeline, &file, &[], 0);
+        std::fs::remove_file(&file).expect("the updates removed");
+        serde_json::from_str(&measured.expect("measured")).expect("a JSON object")
+    }
+
+    #[test]
+    fn a_refused_commit_s_time_is_its_own_reading_and_no_commit_s() {
+        let disjoint = "<http://www.w3.org/2002/07/owl#disjointWith>";
+        let commits = run(
+            "refused",
+            &[
+                format!("INSERT DATA {{ <{EX}A> {disjoint} <{EX}B> . <{EX}x> a <{EX}A> }}"),
+                format!("INSERT DATA {{ <{EX}x> a <{EX}B> }}"),
+            ],
+        );
+        assert!(commits["error"].is_string(), "the second commit is refused");
+        assert_eq!(commits["commits"], 1, "a refused commit is no commit");
+        assert_eq!(commits["samples_ms"].as_array().map(Vec::len), Some(1));
+        let refused = commits["refused_ms"].as_f64();
+        assert!(refused.is_some_and(|ms| ms > 0.0), "{refused:?}");
+    }
+}
+
 /// `parse_and_plan`'s query object: the plan's counts and no `rows`, since no query runs (the
 /// gate would compare rows as an answer).
 #[cfg(test)]
