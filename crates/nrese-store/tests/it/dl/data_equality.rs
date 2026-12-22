@@ -7,6 +7,11 @@
 //! the reason, never `complete` (`docs/spec/reasoning-semantics.md`: a complete answer holds every
 //! certain one), and EXPLAIN's plan says the same before it runs.
 //!
+//! Where the invented value is U1's only gap, U1's candidates are still put to the exact
+//! engines, and those they prove are returned: a proved row is entailed whatever fixes the value.
+//! The read stays `sound-only` (U1 may lack a certain answer). A read U1 adds no candidate to is
+//! streamed over L as before; any other gap keeps the read to L.
+//!
 //! The cases, by hand from the Direct Semantics:
 //! - **Smallest.** `p1`'s range is `∃d1.xsd:integer`, `d1 ⊑ d0`, `d0` functional, `a1 d0 1`,
 //!   `a0 p1 a1`: `a1`'s `d1`-value is a `d0`-value of `a1`, so 1: `(a1, 1)`.
@@ -109,6 +114,12 @@ fn read(dl: &MutationPipeline, query: &str) -> (BTreeSet<Vec<String>>, Status) {
     let prepared = s.prepare_query(&SparqlQueryRequest::all(query.to_owned()));
     let status = run_dl(s, &prepared.expect("the read"), &mut out).expect("the read runs");
     let json: Value = serde_json::from_slice(&out).expect("JSON results");
+    let status = status.expect("an owl2-dl read has a status");
+    // An ASK's answer as the one row `true` or `false`.
+    if let Some(answer) = json["boolean"].as_bool() {
+        let answer = if answer { "true" } else { "false" };
+        return (rows(&[&[answer]]), status);
+    }
     let term = |x: &Value| {
         let value = x["value"].as_str().unwrap_or("");
         match x["datatype"] == INT {
@@ -129,10 +140,7 @@ fn read(dl: &MutationPipeline, query: &str) -> (BTreeSet<Vec<String>>, Status) {
             .map(|v| term(&b[v.as_str().unwrap_or("")]))
             .collect()
     };
-    (
-        bindings.iter().map(row).collect(),
-        status.expect("an owl2-dl read has a status"),
-    )
+    (bindings.iter().map(row).collect(), status)
 }
 
 fn rows(of: &[&[&str]]) -> BTreeSet<Vec<String>> {
@@ -303,4 +311,219 @@ fn a_ground_same_as_read_gives_the_reason_too() {
     let same = "SELECT * { <http://example.org/fuzz#a1> \
         <http://www.w3.org/2002/07/owl#sameAs> <http://example.org/fuzz#nowhere> . }";
     says_sound_only(&smallest(), same, &[]);
+}
+
+/// An invented value no read below touches: `C9 ⊑ ∃d1.xsd:integer`, `a9 ∈ C9`.
+const INVENTED: &str = "f:C9 rdf:type owl:Class . f:a9 rdf:type owl:NamedIndividual .
+    f:C9 rdfs:subClassOf [ rdf:type owl:Restriction ; owl:onProperty f:d1 ;
+    owl:someValuesFrom xsd:integer ] . f:a9 a f:C9 .";
+
+/// `C1` is the disjoint union of itself and `≤0 p1.C1`, so that second class is in `C1` and
+/// disjoint from it: empty. So every element has a `p1` link to some `C1`, `a3` too (an unnamed
+/// element may stand for the unprojected `?y0`), and `?y2` is `a3`: the ASK holds.
+const EVERY_P1: &str = "f:C1 owl:disjointUnionOf ( f:C1 [ rdf:type owl:Restriction ;
+    owl:onProperty f:p1 ; owl:maxQualifiedCardinality \"0\"^^xsd:nonNegativeInteger ;
+    owl:onClass f:C1 ] ) . f:a3 a f:C1 .";
+const EVERY_P1_ASK: &str = "ASK { <http://example.org/fuzz#a3> <http://example.org/fuzz#p1> ?y0 .
+    <http://example.org/fuzz#a3> a <http://example.org/fuzz#C1> .
+    ?y2 <http://example.org/fuzz#p1> ?y0 }";
+
+/// `C2 ≡ {a0, a1} ⊔ ∃p2.C2`, `a0, a2 ∈ C2`, `a0 p2 a2`, `a1 p2 a2`. If `a2` is `a0`, it has `a0`'s
+/// `p2` link; if `a1`, `a1`'s; else it is in `∃p2.C2`. So `a2` has a `p2` link in every model, as
+/// `a0` and `a1` (in `C2` by the enumeration) have theirs: `a0`, `a1`, `a2`.
+const BY_CASES: &str = "f:C2 owl:equivalentClass [ rdf:type owl:Class ; owl:unionOf (
+    [ rdf:type owl:Class ; owl:oneOf ( f:a0 f:a1 ) ]
+    [ rdf:type owl:Restriction ; owl:onProperty f:p2 ; owl:someValuesFrom f:C2 ] ) ] .
+    f:a0 a f:C2 . f:a2 a f:C2 . f:a0 f:p2 f:a2 . f:a1 f:p2 f:a2 .";
+const BY_CASES_READ: &str = "SELECT ?x WHERE { ?x <http://example.org/fuzz#p2> ?y0 .
+    ?x a <http://example.org/fuzz#C2> . ?x <http://example.org/fuzz#p2> ?y2 }";
+
+/// `p1`'s inverse is a subproperty of `p2`, so `a2 p1 a2` gives `a2 p2 a2`; `≥0 p0.(∃d0.xsd:integer)`
+/// holds of every element, so `∃p2.(≥0 p0.(∃d0.xsd:integer)) ⊑ C0` puts `a2` in `C0`: `a2`.
+const INVERSE_SUB: &str = "_:inverse owl:inverseOf f:p1 . _:inverse rdfs:subPropertyOf f:p2 .
+    [ rdf:type owl:Restriction ; owl:onProperty f:p2 ; owl:someValuesFrom [
+    rdf:type owl:Restriction ; owl:onProperty f:p0 ;
+    owl:minQualifiedCardinality \"0\"^^xsd:nonNegativeInteger ; owl:onClass [
+    rdf:type owl:Restriction ; owl:onProperty f:d0 ; owl:someValuesFrom xsd:integer ] ] ]
+    rdfs:subClassOf f:C0 . f:a2 f:p1 f:a2 .";
+const INVERSE_SUB_READ: &str = "SELECT ?x WHERE { ?x a <http://example.org/fuzz#C0> .
+    ?x <http://example.org/fuzz#p2> ?y1 }";
+
+/// The invented value in the proof: `a1 p2 a2` and `p2`'s range `∃d0.(xsd:integer ≤ 0)` give
+/// `a2` a `d0` value; `d0`'s domain `∃p1.Self` gives `a2 p1 a2`, so `a2 p0 a2` (`p0` is `p1`'s
+/// inverse); `a2 ∈ C2`, so `a2 ∈ ∃p0.C2 ⊑ C0`: `a2` for `C0 ⊓ C2`.
+const SELF_LINK: &str = "f:p0 owl:inverseOf f:p1 .
+    f:p2 rdfs:range [ rdf:type owl:Restriction ; owl:onProperty f:d0 ; owl:someValuesFrom [
+    rdf:type rdfs:Datatype ; owl:onDatatype xsd:integer ;
+    owl:withRestrictions ( [ xsd:maxInclusive \"0\"^^xsd:integer ] ) ] ] .
+    f:d0 rdfs:domain [ rdf:type owl:Restriction ; owl:onProperty f:p1 ; owl:hasSelf true ] .
+    [ rdf:type owl:Restriction ; owl:onProperty f:p0 ; owl:someValuesFrom f:C2 ]
+    rdfs:subClassOf f:C0 . f:a2 a f:C2 . f:a1 f:p2 f:a2 .";
+const SELF_LINK_READ: &str = "SELECT ?x WHERE { ?x a <http://example.org/fuzz#C0> .
+    ?x a <http://example.org/fuzz#C2> }";
+
+/// `query`'s rows are exactly `entailed`, `sound-only`, with the reason [`WHY`].
+fn proves(dl: &MutationPipeline, query: &str, entailed: &[&[&str]]) -> Status {
+    let (got, status) = read(dl, query);
+    let reasons = status.reasons();
+    assert_eq!(
+        got,
+        rows(entailed),
+        "the rows: {:?} {reasons:?}",
+        status.paths
+    );
+    assert_eq!(
+        status.shared.as_str(),
+        "sound-only",
+        "the word: {reasons:?}"
+    );
+    assert!(
+        reasons.iter().any(|r| r.contains(WHY)),
+        "the reason: {reasons:?}"
+    );
+    status
+}
+
+#[test]
+fn beside_an_invented_value_an_ask_an_unnamed_link_answers_holds() {
+    let dl = committed(&[DECLARATIONS], &[INVENTED, EVERY_P1]);
+    proves(&dl, EVERY_P1_ASK, &[&["true"]]);
+}
+
+#[test]
+fn beside_an_invented_value_a_link_proved_by_cases_is_returned() {
+    let dl = committed(&[DECLARATIONS], &[INVENTED, BY_CASES]);
+    proves(&dl, BY_CASES_READ, &[&["a0"], &["a1"], &["a2"]]);
+}
+
+#[test]
+fn beside_an_invented_value_a_link_through_an_inverse_subproperty_is_returned() {
+    let dl = committed(&[DECLARATIONS], &[INVENTED, INVERSE_SUB]);
+    proves(&dl, INVERSE_SUB_READ, &[&["a2"]]);
+}
+
+#[test]
+fn a_membership_proved_through_the_invented_value_itself_is_returned() {
+    let dl = committed(&[DECLARATIONS], &[SELF_LINK]);
+    proves(&dl, SELF_LINK_READ, &[&["a2"]]);
+}
+
+/// `a0 ∈ C1 ⊔ C2` doesn't make `a0` a `C1`: U1 puts it in both, and the exact engines refute it.
+#[test]
+fn beside_an_invented_value_a_candidate_not_proved_stays_out() {
+    let union = "f:a0 a [ rdf:type owl:Class ; owl:unionOf ( f:C1 f:C2 ) ] .";
+    let dl = committed(&[DECLARATIONS], &[INVENTED, union]);
+    let status = proves(&dl, IN_C1, &[]);
+    let refuted = status.bounds.map(|c| c.refuted);
+    let paths = &status.paths;
+    assert_eq!(refuted, Some(1), "the candidate a0 decided: {paths:?}");
+}
+
+/// What U1 adds nothing to (`p2`: `a1 p2 a2` alone) is streamed over L, no candidate checked.
+#[test]
+fn beside_an_invented_value_a_read_with_no_candidates_is_streamed_over_the_lower_bound() {
+    let dl = committed(&[DECLARATIONS], &[SELF_LINK]);
+    let read = "SELECT ?x WHERE { ?x <http://example.org/fuzz#p2> ?y }";
+    let status = proves(&dl, read, &[&["a1"]]);
+    assert!(status.bounds.is_none(), "no candidate: {:?}", status.paths);
+}
+
+/// A non-monotone read and a CONSTRUCT keep to L, as before: no candidate checked.
+#[test]
+fn beside_an_invented_value_a_non_monotone_read_and_a_construct_keep_to_the_lower_bound() {
+    let dl = committed(&[DECLARATIONS], &[SELF_LINK]);
+    let not_monotone = "SELECT ?x WHERE { ?x a <http://example.org/fuzz#C2> .
+        FILTER NOT EXISTS { ?x a <http://example.org/fuzz#C0> } }";
+    let construct = "CONSTRUCT { ?x a <http://example.org/fuzz#C0> } WHERE {
+        ?x a <http://example.org/fuzz#C0> . ?x a <http://example.org/fuzz#C2> }";
+    for query in [not_monotone, construct] {
+        let store = dl.store();
+        let prepared = store.prepare_query(&SparqlQueryRequest::all(query.to_owned()));
+        let status = run_dl(store, &prepared.expect("the read"), &mut Vec::new());
+        let status = status.expect("the read runs").expect("a status");
+        let reasons = status.reasons();
+        assert!(!status.is_complete(), "the word: {query}: {reasons:?}");
+        assert!(
+            status.bounds.is_none(),
+            "no candidate: {query}: {:?}",
+            status.paths
+        );
+        assert!(reasons.iter().any(|r| r.contains(WHY)), "{reasons:?}");
+    }
+}
+
+/// `dl.answers = exact` refuses a read that isn't complete, as before, with no candidate listed.
+#[test]
+fn beside_an_invented_value_exact_answers_are_still_refused() {
+    let dl = committed(&[DECLARATIONS], &[SELF_LINK]);
+    let mut request = SparqlQueryRequest::all(SELF_LINK_READ.to_owned());
+    request.dl_answers = Some(nrese_store::DlAnswers::Exact);
+    let prepared = dl.store().prepare_query(&request).expect("the read");
+    let refused = run_dl(dl.store(), &prepared, &mut Vec::new());
+    assert!(
+        matches!(&refused, Err(nrese_store::StoreError::Incomplete(r)) if r.unresolved.is_empty()),
+        "refused as incomplete, no candidate listed: {refused:?}"
+    );
+}
+
+/// Another gap beside the invented value keeps the read to L: no candidate checked. The gap is
+/// a property chain of 256 properties, longer than U1's rules take: `p8` 256 times under `p9`,
+/// both with no data. The view names only its first gap, so the premise is the count: two.
+#[test]
+fn beside_another_gap_the_read_keeps_to_the_lower_bound() {
+    let chain = format!(
+        "f:p8 rdf:type owl:ObjectProperty . f:p9 rdf:type owl:ObjectProperty .
+        f:p9 owl:propertyChainAxiom ( {}) .",
+        "f:p8 ".repeat(256)
+    );
+    let dl = committed(&[DECLARATIONS, &chain], &[SELF_LINK]);
+    let unavailable = dl.store().dl_bounds().unavailable.unwrap_or_default();
+    assert!(
+        unavailable.contains("doesn't cover 2 axiom(s)"),
+        "the premise, U1's other gap: {unavailable}"
+    );
+    let (got, status) = read(&dl, SELF_LINK_READ);
+    assert!(
+        !status.is_complete(),
+        "the word: {got:?} {:?}",
+        status.reasons()
+    );
+    assert!(
+        status.bounds.is_none(),
+        "no candidate: {got:?} {:?}",
+        status.paths
+    );
+}
+
+/// The plan says what the run does: candidates to decide where U1 adds some to what the query
+/// reads, none where it adds none, and none where the run keeps to L whatever U1 adds: under
+/// `dl.answers = sound` and for a CONSTRUCT.
+#[test]
+fn beside_an_invented_value_the_plan_tells_of_candidates_where_the_run_has_some() {
+    let dl = committed(&[DECLARATIONS], &[SELF_LINK]);
+    let store = dl.store();
+    let read = "SELECT ?x WHERE { ?x <http://example.org/fuzz#p2> ?y }";
+    let construct = "CONSTRUCT { ?x a <http://example.org/fuzz#C0> } WHERE {
+        ?x a <http://example.org/fuzz#C0> . ?x a <http://example.org/fuzz#C2> }";
+    let sound = Some(nrese_store::DlAnswers::Sound);
+    let cases = [
+        (SELF_LINK_READ, None, true),
+        (read, None, false),
+        (SELF_LINK_READ, sound, false),
+        (construct, None, false),
+    ];
+    for (query, mode, candidates) in cases {
+        let mut request = SparqlQueryRequest::all(query.to_owned());
+        request.dl_answers = mode;
+        let prepared = store.prepare_query(&request);
+        let planned = store.plan_query(&prepared.expect("prepared"), &CancellationToken::new());
+        let claim = planned.expect("planned").completeness.expect("a status");
+        let reasons: Vec<&str> = claim.reasons.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(
+            reasons.iter().any(|r| r.contains("has candidates")),
+            candidates,
+            "the plan: {query} {mode:?}: {reasons:?}"
+        );
+        assert!(!claim.complete && reasons.iter().any(|r| r.contains(WHY)));
+    }
 }
