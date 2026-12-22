@@ -64,49 +64,127 @@ fn source(answer: Result<MutationCommitReport, MutationError>) -> StoreError {
     }
 }
 
-/// Parent failure: the gate's SHACL-SPARQL query past the write's memory (the
-/// server's query memory, 64 KiB: forty subjects of ex:p make a 64,000-row product) refuses
-/// a writer of ex:g with the class and its limit, the refusal a writer of every graph gets
-/// without its amounts; that writer, the control, is told them.
-#[test]
-fn a_gate_memory_refusal_tells_a_restricted_writer_its_class_and_limit_only() {
+/// The server's query memory in these tests, the one limit a restricted caller is told.
+const QUERY_MEMORY: usize = 64 * 1024;
+
+/// Forty subjects of ex:p in ex:g: three of them joined make a 64,000-row product, past
+/// [`QUERY_MEMORY`].
+fn forty() -> String {
+    (0..40)
+        .map(|i| format!("<{EX}s{i}> <{EX}p> <{EX}o> . "))
+        .collect()
+}
+
+/// What the gate tells `requester` of a write of [`forty`] into ex:g under enforcing shapes
+/// whose SHACL-SPARQL query is that product, the shapes graph also asking for the
+/// entailment regime `regime` (none where empty).
+fn gate_refusal(requester: &Requester, regime: &str) -> StoreError {
     let wide = "SELECT $this ?value ?b ?c WHERE { ?value <http://example.com/p> ?x .
         ?b <http://example.com/p> ?y . ?c <http://example.com/p> ?z }";
+    let entailment = match regime {
+        "" => String::new(),
+        regime => format!("<{EX}any> <http://www.w3.org/ns/shacl#entailment> <{regime}> ."),
+    };
     let shapes = format!(
         "<{DEFAULT_SHAPES_GRAPH}> {{ <{EX}Wide> a <http://www.w3.org/ns/shacl#NodeShape> ;
            <http://www.w3.org/ns/shacl#targetNode> <{EX}a> ;
-           <http://www.w3.org/ns/shacl#sparql> [ <http://www.w3.org/ns/shacl#select> '''{wide}''' ] . }}"
+           <http://www.w3.org/ns/shacl#sparql> [ <http://www.w3.org/ns/shacl#select> '''{wide}''' ] .
+           {entailment} }}"
     );
-    let data: String = (0..40)
-        .map(|i| format!("<{EX}s{i}> <{EX}p> <{EX}o> . "))
-        .collect();
-    let insert = format!("INSERT DATA {{ GRAPH <{EX}g> {{ {data} }} }}");
-    let refused = |requester: &Requester| {
-        let config = StoreConfig {
-            shacl_gate: ShaclGate::Enforce(GateSeverity::Violation),
-            total_query_memory_bytes: 64 * 1024,
-            ..StoreConfig::in_memory()
-        };
-        let pipeline = seeded(config, &shapes, ReasoningMode::Disabled);
-        source(write(&pipeline, requester, &insert))
+    let config = StoreConfig {
+        shacl_gate: ShaclGate::Enforce(GateSeverity::Violation),
+        total_query_memory_bytes: QUERY_MEMORY,
+        ..StoreConfig::in_memory()
     };
-    let told = refused(&Requester::all());
+    let pipeline = seeded(config, &shapes, ReasoningMode::Disabled);
+    let insert = format!("INSERT DATA {{ GRAPH <{EX}g> {{ {} }} }}", forty());
+    source(write(&pipeline, requester, &insert))
+}
+
+/// The refusal a restricted caller is to be told: the class, and the configured query
+/// memory.
+fn told_the_setting(refusal: &StoreError) -> bool {
+    matches!(
+        refusal,
+        StoreError::MemoryLimitWithoutAmounts {
+            limit: Some(QUERY_MEMORY),
+            shared: true
+        }
+    )
+}
+
+/// Parent failure: the gate's SHACL-SPARQL join past the server's query memory
+/// refuses a writer of ex:g with the class and the configured limit, 64 KiB, not the
+/// join's working allowance; a writer of every graph, the control, is told the join's
+/// diagnostic with its amounts.
+#[test]
+fn a_gate_memory_refusal_tells_a_restricted_writer_its_class_and_limit_only() {
+    let told = gate_refusal(&Requester::all(), "");
     let StoreError::SparqlEvaluation(nrese_sparql::QueryEvaluationError::MemoryLimit(amounts)) =
         &told
     else {
         panic!("the control isn't told the amounts: {told:?}");
     };
-    assert!(amounts.requested > 0 && amounts.shared, "{amounts:?}");
-    let limit = amounts.limit;
-    let restricted = refused(&restricted());
+    assert!(
+        amounts.requested > 0 && amounts.shared && amounts.rows.is_some(),
+        "{amounts:?}"
+    );
+    let restricted = gate_refusal(&restricted(), "");
+    assert!(told_the_setting(&restricted), "{restricted:?}");
+}
+
+/// Parent failure: the same refusal is told alike to a writer of ex:g whatever else the
+/// validation holds that it can't see: here the failure of a hidden shapes graph's
+/// `sh:entailment`, charged before the join runs, as long or longer.
+#[test]
+fn a_hidden_charge_beside_a_gate_memory_refusal_is_not_told() {
+    let short = gate_refusal(&restricted(), "http://example.com/e");
+    let long = gate_refusal(
+        &restricted(),
+        &format!("http://example.com/e/{}", "x".repeat(512)),
+    );
+    assert!(told_the_setting(&short), "{short:?}");
+    assert_eq!(format!("{long:?}"), format!("{short:?}"));
+}
+
+/// Parent failure, a read: the same join, run as a query by a reader of ex:g, is refused
+/// with the class and the configured limit; a reader of every graph, the control, is told
+/// the join's diagnostic.
+#[test]
+fn a_join_memory_refusal_tells_a_restricted_reader_its_class_and_limit_only() {
+    let config = StoreConfig {
+        total_query_memory_bytes: QUERY_MEMORY,
+        ..StoreConfig::in_memory()
+    };
+    let pipeline = seeded(
+        config,
+        &format!("<{EX}g> {{ {} }}", forty()),
+        ReasoningMode::Disabled,
+    );
+    let query = format!(
+        "SELECT * WHERE {{ GRAPH <{EX}g> {{ ?a <{EX}p> ?x . ?b <{EX}p> ?y . ?c <{EX}p> ?z }} }}"
+    );
+    let read = |scope: ReadScope| {
+        let store = pipeline.store();
+        let prepared = store
+            .prepare_query(&crate::SparqlQueryRequest::new(&query, scope))
+            .expect("prepared");
+        store
+            .run_query(&prepared, &crate::CancellationToken::new(), std::io::sink())
+            .expect_err("refused")
+    };
+    let told = read(ReadScope::All);
     assert!(
         matches!(
-            restricted,
-            StoreError::MemoryLimitWithoutAmounts { limit: Some(l), shared: true } if l == limit
+            &told,
+            StoreError::SparqlEvaluation(nrese_sparql::QueryEvaluationError::MemoryLimit(
+                amounts
+            )) if amounts.rows.is_some()
         ),
-        "{restricted:?}"
+        "{told:?}"
     );
-    assert_eq!(restricted.to_string(), told.without_amounts().to_string());
+    let restricted = read(restricted().read);
+    assert!(told_the_setting(&restricted), "{restricted:?}");
 }
 
 /// Control: the preflight's rebuild of a stale RDFS closure, which would
