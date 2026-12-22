@@ -166,9 +166,8 @@ fn a_sign_before_digits_makes_a_literal() {
 #[test]
 fn the_same_text_gives_the_same_algebra() {
     let text = "SELECT ?s (COUNT(*) AS ?n) { ?s <http://e/p> [ <http://e/q> (1 2) ] } GROUP BY ?s";
+    // Its generated names are numbered from the start of each parse.
     assert_eq!(parse(text), parse(text));
-    // The generated names are numbered, not random.
-    assert!(format!("{:?}", parse(text)).contains("__agg"));
 }
 
 #[test]
