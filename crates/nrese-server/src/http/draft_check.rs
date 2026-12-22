@@ -29,7 +29,7 @@ use serde_json::value::RawValue;
 use crate::error::ApiError;
 use crate::http::blocking::CancelOnDrop;
 use crate::http::guard;
-use crate::http::strict_scope::ScopeIn;
+use crate::http::json_walk::ScopeIn;
 use crate::state::AppState;
 
 /// This server's build as draft-check evidence names it: the version, the semantics
