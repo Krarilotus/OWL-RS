@@ -77,10 +77,26 @@ pub fn explain_violation_until(
     let mut list_evidence = Vec::new();
     let mut via = Vec::new();
     let proof = OnceCell::new();
-    let rule = program
-        .rules
-        .iter()
-        .find(|r| r.name == violation.rule && r.head == Head::Inconsistent);
+    let holds = |[s, p, o]: Triple| {
+        let bound = pattern([Some(s), Some(p), Some(o)], GraphSelector::Any);
+        tx.quads_for_pattern_in(ReadModel::Materialised, &bound)
+            .next()
+            .is_some()
+    };
+    // Rules can share a name (`eq-diff1` has two forms, a user's rule may be named like a
+    // built-in one): the broken one is the one whose premises hold.
+    let named = || {
+        let rules = program.rules.iter();
+        rules.filter(|r| r.name == violation.rule && r.head == Head::Inconsistent)
+    };
+    let broken = |rule: &&crate::ir::Rule| {
+        (rule.body.iter()).all(|atom| match atom.0.map(value) {
+            [Some(s), Some(p), Some(o)] => holds([s, p, o]),
+            _ => false,
+        })
+    };
+    let width = |rule: &&crate::ir::Rule| rule.variables() == violation.bindings.len();
+    let rule = named().find(broken).or_else(|| named().find(width));
     // Two disjoint properties' facts that give one subject one value have no rule of their
     // own: their bindings are the two facts ([`super::datatypes::disjoint_values_within`]).
     let mut value_clash = Vec::new();
@@ -91,12 +107,6 @@ pub fn explain_violation_until(
         violation.bindings.as_slice(),
         program.property_disjoint_with,
     ) {
-        let holds = |[s, d, o]: Triple| {
-            let bound = pattern([Some(s), Some(d), Some(o)], GraphSelector::Any);
-            tx.quads_for_pattern_in(ReadModel::Materialised, &bound)
-                .next()
-                .is_some()
-        };
         value_clash.extend(
             [[p, pdw, q], [q, pdw, p]]
                 .into_iter()
