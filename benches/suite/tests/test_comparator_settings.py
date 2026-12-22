@@ -130,6 +130,13 @@ class Settings(unittest.TestCase):
             with self.subTest(adapter.key):
                 self.assertIn("load time:", self.load(adapter())[1].note)
 
+    def test_a_reasoner_that_works_when_asked_says_that_its_load_holds_no_rules(self):
+        box = Box()
+        note = adapters.Jena().load(self.context(box, DOCKER_MEMORY="8g"), "store", ["/data/x.nt"], "owl-horst").note
+        self.assertIn("load time:", note)
+        self.assertIn("no rule", note)
+        self.assertNotIn("(count)", note)
+
     def test_virtuoso_loads_a_file_in_parts_with_its_guide_s_number_of_loaders(self):
         # Its bulk loader guide: at most cores / 2.5 loaders, and a data set split into several files, as one loader
         # reads one file. One file for six loaders left five of them idle.
