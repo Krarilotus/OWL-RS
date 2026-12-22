@@ -2102,10 +2102,12 @@ mod results_tests {
         assert_eq!(answered.as_deref(), Some("?n\n7\n"));
     }
 
-    /// `--then-commits` over 100 loaded statements, a file per `(name, updates)`: how the run
-    /// ended, the queries reported and the states.
-    fn after_commits(
+    /// A run of `queries` over 100 loaded statements, with the arguments `more` and a file of
+    /// `--then-commits` per `(name, updates)`: how it ended, the queries reported and the states.
+    fn lab(
         test: &str,
+        queries: &[(&str, &str)],
+        more: &[&str],
         files: &[(&str, &str)],
     ) -> (
         Result<(), String>,
@@ -2115,13 +2117,17 @@ mod results_tests {
         let dir = std::env::temp_dir().join(format!("nrese-{test}-{}", std::process::id()));
         let path = |name: &str| dir.join(name).display().to_string();
         std::fs::create_dir_all(dir.join("queries")).expect("a directory");
-        std::fs::write(dir.join("queries/q.rq"), "SELECT ?s { ?s <e:p> ?o }").expect("written");
+        for (name, text) in queries {
+            std::fs::write(dir.join(format!("queries/{name}.rq")), text).expect("written");
+        }
         let loaded: String = (0..100)
             .map(|i| format!("<e:s{i}> <e:p> <e:o> .\n"))
             .collect();
         std::fs::write(dir.join("data.nt"), loaded).expect("written");
         let mut raw = vec!["--load".to_owned(), path("data.nt")];
         raw.extend(["--queries".to_owned(), path("queries")]);
+        raw.extend(["--results".to_owned(), path("answers")]);
+        raw.extend(more.iter().map(|&arg| arg.to_owned()));
         for (name, updates) in files {
             let file = format!("{name}.ru");
             std::fs::write(dir.join(&file), updates).expect("written");
@@ -2140,6 +2146,8 @@ mod results_tests {
         )
     }
 
+    const LOADED: (&str, &str) = ("q", "SELECT ?s { ?s <e:p> ?o }");
+
     /// Spec: each file's updates are commits of their own after the load, and the query set
     /// answers from the store as they left it. A state tells how many runs its index has and how
     /// many statements its commits removed, so a merge that folded them into the load shows.
@@ -2154,7 +2162,7 @@ mod results_tests {
             .collect();
         let many = format!("INSERT DATA {{ {many} }}\n");
         let files = [("one", &*one), ("edit", &*edit), ("many", &*many)];
-        let (ended, queries, states) = after_commits("states", &files);
+        let (ended, queries, states) = lab("states", &[LOADED], &[], &files);
         assert_eq!(ended, Ok(()));
         let rows: Vec<_> = queries.iter().map(|q| (&q["name"], &q["rows"])).collect();
         let expected = [("q", 100), ("q@one", 101), ("q@edit", 101), ("q@many", 141)];
@@ -2176,10 +2184,38 @@ mod results_tests {
     /// Spec: a state is what its commits made it, so a refused one ends the run.
     #[test]
     fn a_refused_commit_measures_no_state() {
-        let (ended, queries, _) = after_commits("refused", &[("wrong", "INSERT nothing\n")]);
+        let (ended, queries, _) = lab("refused", &[LOADED], &[], &[("wrong", "INSERT nothing\n")]);
         assert!(ended.is_err());
         let names: Vec<_> = queries.iter().map(|q| &q["name"]).collect();
         assert_eq!(names, ["q"], "the loaded store's alone");
+    }
+
+    /// Spec: `cache_hits` tells whether the result cache answered a query's timed runs: the first
+    /// run of a query is none, whatever ran it again after its time was taken (its answer
+    /// written), and the same query asked again is one.
+    #[test]
+    fn a_query_s_cache_hits_are_those_of_its_timed_runs() {
+        // Ten thousand pairs summed into one row: worth keeping.
+        let heavy =
+            "SELECT (SUM(STRLEN(CONCAT(STR(?a), STR(?b)))) AS ?n) { ?a <e:p> ?x . ?b <e:p> ?y }";
+        let once = ["--warmup", "0", "--runs", "1", "--cache-bytes", "default"];
+        let queries = [("a-first", heavy), ("b-again", heavy)];
+        let (ended, queries, _) = lab("hits", &queries, &once, &[]);
+        assert_eq!(ended, Ok(()));
+        let hits: Vec<_> = queries.iter().map(|q| q["cache_hits"].as_u64()).collect();
+        assert_eq!(hits[0], Some(0));
+        assert!(hits[1] > Some(0), "{hits:?}");
+    }
+
+    /// Spec: `--cache-bytes default` is the cache a store has that sets none.
+    #[test]
+    fn the_default_cache_is_the_store_s_own() {
+        let raw = ["--cache-bytes", "default"].map(str::to_owned).to_vec();
+        let args = parse_args(raw).map(|args| args.cache_bytes);
+        assert_eq!(
+            args,
+            Ok(nrese_store::StoreConfig::default().query_cache_bytes)
+        );
     }
 }
 
