@@ -1719,7 +1719,7 @@ queries = "path-ends"
 metric = "sum_p50_ms"
 # Yes, yes, no (the digests of the two JSON answers); the whole search finds everyone and the far
 # end, and none of those apart. The one apart has no early end: its search is always a whole one.
-check = { "answers.near" = "4f2d9aecdf335b07", "answers.far" = "4f2d9aecdf335b07", "answers.apart" = "626f8812eeff6e9a", "q.whole-search.value" = "expect.reached" }
+check = { "bag.near" = "4f2d9aecdf335b07", "bag.far" = "4f2d9aecdf335b07", "bag.apart" = "626f8812eeff6e9a", "q.whole-search.value" = "expect.reached" }
 route = {}
 cap_gb = 6
 systems = ["oxigraph:plain", "jena:plain", "virtuoso:plain"]
