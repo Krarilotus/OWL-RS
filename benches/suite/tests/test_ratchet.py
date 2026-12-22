@@ -96,14 +96,14 @@ class Ratchet(unittest.TestCase):
 
     def test_each_guarded_count_asks_for_its_reason_and_takes_it(self):
         # Each count grows by a number of its own, so none can stand for another.
-        files = {SRC + "long.rs": "// x\n" * 601,
+        files = {SRC + "long.rs": "// x\n" * 4801,  # one file, eight steps
                  SRC + "texts.rs": "".join(f'const T{n}: &str = "one text";\n' for n in range(3)),
                  SRC + "items.rs": "pub fn lonely() {}\npub(crate) struct Alone;\npub const SINGLE: u8 = 1;\n",
                  SRC + "lints.rs": grown(2) + "#![expect(\n    dead_code)]\n#[cfg_attr(not(test), allow(x))]\n",
                  SRC + "unsafes.rs": "fn f() { unsafe { g() } }\n" * 5,
                  **{f"crates/c{n}/src/lib.rs": "// no forbid\n" for n in range(6)},
                  SRC + "charges.rs": "".join(f"fn read_charged_{n}() {{}}\n" for n in range(7))}
-        wanted = ["file-steps\t+1", "repeated-texts\t+2", "unused-public\t+3", "lint-exceptions\t+4",
+        wanted = ["file-steps\t+8", "repeated-texts\t+2", "unused-public\t+3", "lint-exceptions\t+4",
                   "unsafe-sites\t+5", "crates-without-forbid\t+6", "charged\t+7"]
         out = self.asks("asks", self.commit(files, self.base), *wanted)
         for named in (SRC + "long.rs", "one text", "lonely", "Alone", "SINGLE", SRC + "lints.rs", SRC + "unsafes.rs",
@@ -112,7 +112,14 @@ class Ratchet(unittest.TestCase):
         lines = re.findall(r"(?m)^\S+\t\+\d+\t.*$", out)
         unwritten = self.commit({reasons("x"): "\n".join(lines) + "\n"})
         self.asks("the lines as printed, no reason written", unwritten, *wanted)
-        self.passes("takes", self.commit({reasons("x"): "".join(f"{line}\ta reason\n" for line in wanted)}))
+        written = "".join(f"{line}\ta reason\n" for line in wanted)
+        self.passes("takes", self.commit({reasons("x"): written}))
+        self.passes("takes, behind a byte-order mark", self.commit({reasons("x"): "\ufeff" + written}))
+
+    def test_it_says_how_many_more_there_are_than_it_names(self):
+        out = self.asks("ten named", self.commit({f"{SRC}x{n}.rs": grown(1) for n in range(12)}, self.base),
+                        "lint-exceptions\t+12")
+        self.assertEqual((out.count("+1 " + SRC), "and 2 more" in out), (10, True), f"SPEC the rest is counted\n{out}")
 
     def test_what_does_not_grow_a_count_asks_nothing(self):
         self.passes("a fall", self.commit({SRC + "old.rs": None}, self.base))
@@ -122,6 +129,8 @@ class Ratchet(unittest.TestCase):
             "crates/a/src/x_tests.rs": grown(3), "crates/a/tests/t.rs": grown(3),
             SRC + "inline.rs": "#[cfg(test)]\nmod tests {\n" + grown(3) + "}\n",
             SRC + "comment.rs": "// unsafe { #[allow(x)] }\n",
+            SRC + "shared.rs": "pub fn shared() {}\n",  # used in the next file, whose repeated value is no text
+            SRC + "numbers.rs": "const M: u8 = 7;\nconst N: u8 = 7;\nfn g() { shared() }\n",
             SRC + "old.rs": None, SRC + "moved.rs": grown(1)}, self.base))
 
     def test_in_a_train_one_packages_saving_does_not_cover_anothers_growth(self):
@@ -131,6 +140,7 @@ class Ratchet(unittest.TestCase):
         self.passes("train: the saving", first, landing=self.base)
         out = self.asks("train", self.merge(first, grows), "lint-exceptions\t+1", landing=self.base)
         self.assertIn(SRC + "x.rs", out)
+        self.assertIn("in the package, before its merge", out, "SPEC train: a reason on top would be another step's")
 
     def test_in_a_landing_the_plain_commits_between_two_merges_are_one_step(self):
         side = self.commit({"side.txt": "side\n"}, self.base)
@@ -197,9 +207,12 @@ class Ratchet(unittest.TestCase):
 
     def test_what_it_cannot_check_it_refuses_with_an_exit_of_its_own(self):
         unreadable = self.commit({SRC + "x.rs": "// \udcff\n"}, self.base)
-        broken = self.commit({"scripts/ratchet.py": "def judge(\n"}, self.base)
+        broken, silent, ends = (self.commit({"scripts/ratchet.py": own}, self.base) for own in (
+            "def judge(\n", "def judge(tip, base, landing):\n    pass\n", "raise SystemExit(0)\n"))
         for name, tip, landing, said in (("a file that isn't text", unreadable, None, SRC + "x.rs"),
                                          ("the tip's own copy is broken", broken, None, "SyntaxError"),
+                                         ("the tip's own copy gives no answer", silent, None, "TypeError"),
+                                         ("the tip's own copy ends itself", ends, None, "SystemExit"),
                                          ("git fails: no such base", self.base, "f" * 40, "no base")):
             with self.subTest(name):
                 code, out = self.ratchet(tip, landing)
