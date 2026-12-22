@@ -443,9 +443,6 @@ impl<'a> Parser<'a> {
         if sparql_12 && !self.options.sparql_12 {
             return Err(self.error_at(at, format!("{word} needs SPARQL 1.2")));
         }
-        if function == Function::Adjust && !self.options.adjust {
-            return Err(self.error_at(at, "ADJUST (SEP-0002) is not enabled"));
-        }
         self.pos += word.len();
         let args = match arity {
             Arity::List => self.expression_list()?,

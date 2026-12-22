@@ -246,11 +246,6 @@ impl TermId {
         matches!(self.kind(), TermKind::Date | TermKind::DateTime)
             .then(|| inline::timezone_code(self.payload()))
     }
-
-    /// Value of an inline boolean term, if this is one.
-    pub fn as_inline_boolean(self) -> Option<bool> {
-        (self.kind() == TermKind::Boolean).then(|| self.payload() != 0)
-    }
 }
 
 pub(crate) use inline::{inline_to_literal, try_inline_literal};

@@ -1506,6 +1506,31 @@ fn a_search_gives_one_value_per_variable() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// The rows of `query` (`true` or `false` for an ASK) evaluated within `bytes` of memory, or
+/// its error.
+fn rows_within(engine: &Engine, bytes: usize, query: &str) -> Result<Vec<Vec<String>>, String> {
+    let options = QueryOptions {
+        resources: nrese_sparql::Resources {
+            memory: nrese_exec::Envelope::new(Some(bytes), None),
+            ..Default::default()
+        },
+        ..QueryOptions::default()
+    };
+    let row = |row: nrese_sparql::QuerySolution| {
+        let values = row.values().iter().flatten();
+        values.map(|term| term.to_string()).collect()
+    };
+    match evaluate_query(&engine.snapshot(), &parsed(query), &options) {
+        Ok(QueryResults::Solutions(rows)) => {
+            let rows: Result<Vec<_>, _> = rows.map(|found| found.map(row)).collect();
+            rows.map_err(|error| error.to_string())
+        }
+        Ok(QueryResults::Boolean(holds)) => Ok(vec![vec![holds.to_string()]]),
+        Ok(_) => panic!("rows"),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 /// Spec: beside a spatial relation with a fixed side, a text search's matches elsewhere
 /// cost no rows of their own. `c` lies outside the box, and it and `e`, which is about it,
 /// have 300 values each under `ex:p` and `ex:q`: 90,000 pairs, past the 1 MiB given. The
@@ -1537,13 +1562,6 @@ fn a_search_beside_a_relation_reads_no_pairs_of_matches_elsewhere() {
         turtle.push_str(&format!("ex:h{i} rdfs:label \"delta {i}\" .\n"));
     }
     let engine = engine_of(&turtle);
-    let options = QueryOptions {
-        resources: nrese_sparql::Resources {
-            memory: nrese_exec::Envelope::new(Some(1 << 20), None),
-            ..Default::default()
-        },
-        ..QueryOptions::default()
-    };
     let mut wrong = Vec::new();
     for (shape, body, want) in [
         (
@@ -1577,20 +1595,18 @@ fn a_search_beside_a_relation_reads_no_pairs_of_matches_elsewhere() {
             "?s text:query \"gamma\" . ?s text:query \"delta\"",
             Some(["a", "x", "y"]),
         ),
+        (
+            "two searches, their subject's triples written out",
+            "?l bds:search \"gamma\" . ?m bds:search \"delta\" . ?s rdfs:label ?l, ?m",
+            Some(["a", "x", "y"]),
+        ),
     ] {
-        let query = parsed(&format!(
+        let query = format!(
             "PREFIX geo: <http://www.opengis.net/ont/geosparql#> \
              SELECT ?s ?x ?y {{ {body} . ?s ex:p ?x . ?s ex:q ?y }}"
-        ));
-        let got = match evaluate_query(&engine.snapshot(), &query, &options) {
-            Ok(QueryResults::Solutions(rows)) => rows
-                .map(|row| row.map(|row| [0, 1, 2].map(|column| row[column].to_string())))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|error| error.to_string()),
-            Ok(_) => panic!("solutions"),
-            Err(error) => Err(error.to_string()),
-        };
-        let want = want.map(|pair| pair.map(|name| ex(name).to_string()));
+        );
+        let got = rows_within(&engine, 1 << 20, &query);
+        let want = want.map(|pair| pair.map(|name| ex(name).to_string()).to_vec());
         if got != Ok(want.into_iter().collect::<Vec<_>>()) {
             wrong.push(format!("{shape}: {got:?}"));
         }
@@ -2169,5 +2185,58 @@ fn two_searches_meet_before_the_groups_beside_them() {
             ..QueryOptions::default()
         };
         assert_eq!(count(&engine, &query, &options), n, "{groups} {as_written}");
+    }
+}
+
+/// Spec: two searches whose subjects a statement links cost no pair of their subjects: 300
+/// subjects share one literal, two or three on each side, 90,000 pairs past the 1 MiB given, and
+/// one statement links `a0` to `b0`.
+#[test]
+fn two_searches_a_statement_links_read_no_pairs_of_their_subjects() {
+    let mut turtle = String::from("@prefix ex: <http://example.com/> . ex:a0 ex:link ex:b0 .\n");
+    for i in 0..300 {
+        let (half, kind) = (i % 2, i % 3);
+        turtle.push_str(&format!(
+            "ex:a{i} ex:p \"alpha\" ; ex:g \"gamma {kind}\" ; ex:i \"eta {half}\" .\n"
+        ));
+        turtle.push_str(&format!(
+            "ex:b{i} ex:q \"beta\" ; ex:h \"delta {kind}\" ; ex:j \"iota {half}\" .\n"
+        ));
+    }
+    let engine = engine_of(&turtle);
+    let want = vec![vec![ex("a0").to_string(), ex("b0").to_string()]];
+    let mut wrong = Vec::new();
+    for (left, right) in [
+        ("(ex:p \"alpha\")", "(ex:q \"beta\")"),
+        ("(ex:i \"eta\")", "(ex:j \"iota\")"),
+        ("(ex:g \"gamma\")", "(ex:h \"delta\")"),
+    ] {
+        let query = format!(
+            "SELECT ?a ?b {{ ?a text:query {left} . ?b text:query {right} . ?a ex:link ?b }}"
+        );
+        let got = rows_within(&engine, 1 << 20, &query);
+        if got.as_ref() != Ok(&want) {
+            wrong.push(format!("{left}, {right}: {got:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec: a search's rows are held once: the subjects of one literal, 16 bytes each, answer an
+/// ASK within the memory their one table takes to grow, and a quarter more. Beside a search
+/// without a match they are not read: the answer needs less than their table.
+#[test]
+fn a_search_holds_the_subjects_of_a_literal_once() {
+    let subjects = 1 << 15;
+    let mut turtle = String::from("@prefix ex: <http://example.com/> .\n");
+    for i in 0..subjects {
+        turtle.push_str(&format!("ex:s{i} ex:p \"alpha\" .\n"));
+    }
+    let engine = engine_of(&turtle);
+    let alone = "?s text:query (ex:p \"alpha\")";
+    let beside = format!("{alone} . ?t text:query (ex:p \"none\") . ?s ex:link ?t");
+    for (bytes, body, holds) in [(5 << 18, alone, "true"), (1 << 18, &beside, "false")] {
+        let got = rows_within(&engine, bytes, &format!("ASK {{ {body} }}"));
+        assert_eq!(got, Ok(vec![vec![holds.to_owned()]]), "{body}");
     }
 }

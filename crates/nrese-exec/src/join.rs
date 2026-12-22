@@ -1,7 +1,7 @@
 //! Joins on key columns.
 //!
 //! Every join has the same output schema: all columns of `left`, then the columns of
-//! `right` that aren't join keys, in order ([`output_columns`]). A key column appears once.
+//! `right` that aren't join keys, in order. A key column appears once.
 //!
 //! | Function | Algorithm | Use |
 //! |---|---|---|
@@ -246,22 +246,6 @@ fn chunked<E: Send>(
 
 /// A predicate over a combined output row (the filter of an OPTIONAL).
 pub type RowFilter<'a> = &'a dyn Fn(&[u64]) -> bool;
-
-/// `(side, column)` pairs of the output in order: `false` = left, `true` = right.
-pub fn output_columns(
-    left_width: usize,
-    right_width: usize,
-    right_keys: &[usize],
-) -> Vec<(bool, usize)> {
-    (0..left_width)
-        .map(|c| (false, c))
-        .chain(
-            (0..right_width)
-                .filter(|c| !right_keys.contains(c))
-                .map(|c| (true, c)),
-        )
-        .collect()
-}
 
 fn right_payload(right_width: usize, right_keys: &[usize]) -> Vec<usize> {
     (0..right_width)

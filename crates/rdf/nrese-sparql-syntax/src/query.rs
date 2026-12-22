@@ -54,15 +54,6 @@ impl Query {
         }
     }
 
-    pub fn dataset_mut(&mut self) -> Option<&mut QueryDataset> {
-        match self {
-            Self::Select { dataset, .. }
-            | Self::Construct { dataset, .. }
-            | Self::Describe { dataset, .. }
-            | Self::Ask { dataset, .. } => dataset.as_mut(),
-        }
-    }
-
     pub fn pattern(&self) -> &GraphPattern {
         match self {
             Self::Select { pattern, .. }
