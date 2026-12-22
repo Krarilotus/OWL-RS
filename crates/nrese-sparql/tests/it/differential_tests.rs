@@ -14,7 +14,8 @@ use std::cell::RefCell;
 use nrese_rdf::vocab::xsd;
 use nrese_rdf::{BlankNode, GraphName, Literal, NamedNode, Quad, Term};
 use nrese_sparql_reference::Dataset;
-use nrese_sparql_syntax::SparqlParser;
+use nrese_sparql_syntax::algebra::GraphPattern;
+use nrese_sparql_syntax::{Query, SparqlParser};
 
 const EX: &str = "http://example.com/";
 
@@ -632,4 +633,45 @@ fn a_bgp_of_70_patterns_runs() {
             "?n=\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>".to_owned()
         ])
     );
+}
+
+/// Spec: SPARQL 1.1 §15.4 (OFFSET 1 skips one solution), §15.5 (LIMIT is an upper bound on the
+/// solutions left) and §18.5 (Slice): of three solutions two are left, and no limit above two
+/// drops one of them, however large it is. 2^63 - 1 and 2^64 - 1, each over the shapes a limit
+/// is pushed into. A query's text always has a projection over its ORDER BY; the algebra needn't.
+#[test]
+fn a_limit_of_any_size_keeps_every_solution_after_the_offset() {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let mut tx = engine.transaction();
+    for (name, rank) in [("a", 1), ("b", 2), ("c", 3)] {
+        let (rank, graph) = (Literal::from(rank), GraphName::DefaultGraph);
+        tx.insert(Quad::new(ex(name), ex("rank"), rank, graph).as_ref());
+    }
+    tx.commit().unwrap();
+    let snapshot = engine.snapshot();
+    for (shape, projected) in [
+        ("{ ?s :rank ?n }", true),
+        ("{ ?s :rank ?n } ORDER BY ?n", false),
+        ("{ ?s :rank ?n } ORDER BY ?n", true),
+        ("{ ?s :rank ?n OPTIONAL { ?s :note ?m } }", true),
+    ] {
+        for limit in [i64::MAX as u64, u64::MAX] {
+            let text = format!("PREFIX : <{EX}> SELECT ?s {shape} LIMIT {limit} OFFSET 1");
+            let mut query = SparqlParser::new().parse_query(&text).unwrap();
+            if !projected
+                && let Query::Select { pattern, .. } = &mut query
+                && let GraphPattern::Slice { inner, .. } = pattern
+                && let GraphPattern::Project { inner: ordered, .. } = &**inner
+            {
+                *inner = ordered.clone();
+            }
+            let Ok(QueryResults::Solutions(solutions)) =
+                evaluate_query(&snapshot, &query, &QueryOptions::default())
+            else {
+                panic!("solutions: {text}");
+            };
+            let rows = solutions.map(Result::unwrap).count();
+            assert_eq!(rows, 2, "projected: {projected}, {text}");
+        }
+    }
 }
