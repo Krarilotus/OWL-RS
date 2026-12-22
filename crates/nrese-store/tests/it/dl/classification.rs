@@ -333,6 +333,32 @@ fn no_report_beside_a_literal_of_no_value_is_complete() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// *OWL 2 Direct Semantics* §2.2: the data domain holds the values of the datatype map and may
+/// hold more. A range that shuts out every datatype of the map leaves room for a date, so a class
+/// whose members need one can have an instance.
+#[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+fn a_class_that_needs_a_value_outside_the_map_is_not_told_unsatisfiable() {
+    let dl = pipeline();
+    insert(
+        &dl,
+        ":A a owl:Class . :d a owl:DatatypeProperty .
+         :A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :d ;
+             owl:someValuesFrom xsd:date ] .
+         :d rdfs:range [ a rdfs:Datatype ; owl:datatypeComplementOf
+             [ a rdfs:Datatype ; owl:unionOf
+               ( owl:real xsd:float xsd:double rdf:PlainLiteral xsd:boolean
+                 xsd:hexBinary xsd:base64Binary xsd:anyURI xsd:dateTime rdf:XMLLiteral ) ] ] .",
+    )
+    .expect("a store with a model");
+    let report = dl
+        .store()
+        .classify(&ReadScope::All)
+        .expect("classification");
+    let none: Vec<String> = Vec::new();
+    assert_eq!(report.unsatisfiable, none, "{:?}", report.incomplete);
+}
+
 #[test]
 fn classification_needs_a_scope_that_reads_everything() {
     let dl = pipeline();
