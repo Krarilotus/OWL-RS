@@ -177,6 +177,9 @@ async fn an_answered_check_echoes_the_request_identity() -> TestResult {
     Ok(())
 }
 
+/// The form a request is sent in, made from the request as an object.
+type Shape = fn(&Value) -> Value;
+
 /// `asked` as an array: its fields in the order the protocol lists them.
 fn positional(asked: &Value) -> Value {
     let fields = [
@@ -205,7 +208,7 @@ async fn check_with_scope(
 /// As [`check_with_scope`], the request given the form `shape` makes of it.
 async fn check_shaped_with_scope(
     app: &axum::Router,
-    shape: fn(&Value) -> Value,
+    shape: Shape,
     scope: &str,
 ) -> Result<(StatusCode, String), Box<dyn std::error::Error>> {
     let mut asked = request(&capabilities(app).await?);
@@ -289,8 +292,7 @@ async fn a_scope_a_strict_reader_refuses_is_a_bad_request() -> TestResult {
 #[tokio::test]
 async fn a_scope_in_an_array_request_is_read_as_strictly() -> TestResult {
     let app = test_app()?;
-    let shapes: [(&str, fn(&Value) -> Value); 2] =
-        [("object", Value::clone), ("array", positional)];
+    let shapes: [(&str, Shape); 2] = [("object", Value::clone), ("array", positional)];
     for (shape_name, shape) in shapes {
         for scope in [r#"{"a":[-1,2,0.5,"x",null,true,false]}"#, "-1", "\"x\""] {
             let (status, text) = check_shaped_with_scope(&app, shape, scope).await?;
