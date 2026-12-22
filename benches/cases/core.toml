@@ -1785,6 +1785,22 @@ est_min = 1
 pinned = "NRESE's answers, each equal term for term, in order, to Oxigraph 0.4.11's on the same file"
 
 [[case]]
+name = "q-after-commits"
+area = "query"
+what = "ordinary queries on a store as loaded and again after 1 small commit (@one), 100 (@hundred), and 2 more that replace a loaded title (@edited: a deletion lies in the index). Each commit adds a post that changes no answer, so a query's time against its own on the loaded store is the state's cost. Two groups, by name: untouched-* read only predicates that no commit writes, touched-* read some that every commit writes"
+semantics = "none"
+data = "social people=300000"
+queries = "q-after-commits"
+args = ["--runs", "40", "--then-commits", "/src/benches/fast/updates/after-load/one.ru", "--then-commits", "/src/benches/fast/updates/after-load/hundred.ru", "--then-commits", "/src/benches/fast/updates/after-load/edited.ru"]
+metric = "sum_p50_ms"
+check = { "states.loaded.runs" = 1, "states.one.runs" = 2, "states.hundred.runs" = ">= 2", "states.edited.runs" = ">= 2", "states.one.commits" = 1, "states.hundred.commits" = 99, "states.edited.commits" = 2, "states.one.removed" = 0, "states.hundred.removed" = 0, "states.edited.removed" = 1, "bag.touched-exists-best" = "23666567a48620ca", "bag.touched-exists-best@one" = "23666567a48620ca", "bag.touched-exists-best@hundred" = "23666567a48620ca", "bag.touched-exists-best@edited" = "23666567a48620ca", "q.touched-limit-join.rows" = 1000, "q.touched-limit-join@one.rows" = 1000, "q.touched-limit-join@hundred.rows" = 1000, "q.touched-limit-join@edited.rows" = 1000, "bag.touched-posts-of-15" = "aaf103c5bd94451e", "bag.touched-posts-of-15@one" = "aaf103c5bd94451e", "bag.touched-posts-of-15@hundred" = "aaf103c5bd94451e", "bag.touched-posts-of-15@edited" = "aaf103c5bd94451e", "bag.touched-tags-used" = "7013081b8e209308", "bag.touched-tags-used@one" = "7013081b8e209308", "bag.touched-tags-used@hundred" = "7013081b8e209308", "bag.touched-tags-used@edited" = "7013081b8e209308", "bag.touched-untitled" = "36cbab8f1213f358", "bag.touched-untitled@one" = "36cbab8f1213f358", "bag.touched-untitled@hundred" = "36cbab8f1213f358", "bag.touched-untitled@edited" = "36cbab8f1213f358", "bag.untouched-city-all" = "19ae63da93b2079f", "bag.untouched-city-all@one" = "19ae63da93b2079f", "bag.untouched-city-all@hundred" = "19ae63da93b2079f", "bag.untouched-city-all@edited" = "19ae63da93b2079f", "bag.untouched-star-city" = "5856de02e3eaed97", "bag.untouched-star-city@one" = "5856de02e3eaed97", "bag.untouched-star-city@hundred" = "5856de02e3eaed97", "bag.untouched-star-city@edited" = "5856de02e3eaed97", "bag.untouched-star-count" = "2cb9a03d63c929ea", "bag.untouched-star-count@one" = "2cb9a03d63c929ea", "bag.untouched-star-count@hundred" = "2cb9a03d63c929ea", "bag.untouched-star-count@edited" = "2cb9a03d63c929ea" }
+route = {}
+cap_gb = 6
+systems = []
+est_min = 1
+pinned = "NRESE's answers in every state, each the same rows as Oxigraph 0.4.11's on the same file after the same updates (touched-limit-join: its rows are among those without the LIMIT)"
+
+[[case]]
 name = "op-group"
 area = "operator"
 what = "COUNT … GROUP BY on one pattern, NOT EXISTS by a group walk, COUNT DISTINCT"

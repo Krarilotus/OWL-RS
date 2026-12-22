@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -23,7 +24,7 @@ from suitekit import cases  # noqa: E402
 
 READS = ("benches/cases/core.toml", "benches/cases/sparql.toml", "benches/competitors/queries/",
          "benches/datasets.toml", "benches/fast/compete.py", "benches/fast/fast.py", "benches/fast/queries/",
-         "benches/fast/release_gate.py", "benches/hosts.toml", "benches/reasoning/queries/lubm/",
+         "benches/fast/release_gate.py", "benches/fast/updates/", "benches/hosts.toml", "benches/reasoning/queries/lubm/",
          "benches/reasoning/queries/owl2bench/", "benches/suite/suitekit/*")
 
 
@@ -181,6 +182,28 @@ class SeriesAfterCommits(unittest.TestCase):
         self.assertEqual(fast.case_manifest([case])["series"]["whole"],
                          ["star-city", "star-count", "star-city@one", "star-count@one",
                           "star-city@edited", "star-count@edited"])
+
+
+class TouchedPredicates(unittest.TestCase):
+    """Spec: q-after-commits' groups are what their names say: a query named untouched reads no
+    predicate its commits write, and one named touched reads at least one."""
+
+    def test_the_groups_hold_by_predicate(self):
+        case = next(c for c in cases.load() if c["name"] == "q-after-commits")
+        files = [ROOT / a.removeprefix("/src/") for a in case["args"] if a.endswith(".ru")]
+        # A predicate is followed by its object: a name with a number, a variable, or a literal.
+        named = re.compile(r"(?<![?\w])(?:e:([a-z]+)|(a))\s+(?=[?\"\d]|e:\w)")
+        read = lambda path: {a or b for a, b in named.findall(path.read_text(encoding="utf-8"))}
+        written = set().union(*map(read, files))
+        self.assertEqual(written, {"author", "created", "score", "tag", "title"})
+        groups = {"untouched": 0, "touched": 0}
+        for path in sorted((ROOT / "benches/fast/queries/q-after-commits").glob("*.rq")):
+            group = path.stem.split("-")[0]
+            groups[group] += 1
+            with self.subTest(path.stem):
+                self.assertTrue(read(path))
+                self.assertEqual(bool(read(path) & written), group == "touched")
+        self.assertGreaterEqual(min(groups.values()), 2)
 
 
 class VectorRecall(unittest.TestCase):
