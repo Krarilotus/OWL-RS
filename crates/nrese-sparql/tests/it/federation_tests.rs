@@ -847,6 +847,40 @@ fn a_named_endpoint_beside_no_rows_is_asked_once_for_one_row() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Spec: SEP-0006: LATERAL evaluates its right side for each solution of its left. So a call in it
+/// is made for a solution, though no row stands beside the call in there, and for none it is not
+/// made: its endpoint may be down.
+#[test]
+fn a_call_in_a_lateral_is_made_for_the_solutions_on_its_left_alone() {
+    let (local, endpoints) = items_and_endpoints();
+    let mut wrong = Vec::new();
+    for (left, made) in [("", false), ("1", true)] {
+        for (name, answers) in [("down", 0), ("up", 1)] {
+            let call = format!("SERVICE <http://{name}.example/> {{ ?x :type ?c }}");
+            let group = format!("VALUES ?a {{ {left} }} LATERAL {{ VALUES ?x {{ }} {call} }}");
+            for query in [
+                format!("SELECT * {{ {group} }}"),
+                format!("SELECT ?a ?c {{ {group} }} LIMIT 1"),
+                format!("SELECT DISTINCT ?c {{ {group} }}"),
+                format!("ASK {{ {group} }}"),
+            ] {
+                let (answer, calls) = asked(&local, &endpoints, &query);
+                let right = match (made, name) {
+                    (true, "down") => answer.as_ref().is_err_and(|e| e.contains("down")),
+                    _ => none(&answer),
+                };
+                let asks = if made { vec![answers] } else { vec![] };
+                if !right || calls != asks {
+                    wrong.push(format!(
+                        "{query}: {answer:?}, asked for {calls:?}, not {asks:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// No solution: no row, or an ASK's `false`.
 fn none(answer: &Result<Vec<String>, String>) -> bool {
     (answer.as_ref()).is_ok_and(|rows| rows.is_empty() || rows == &["false".to_owned()])
