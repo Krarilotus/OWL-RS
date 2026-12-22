@@ -66,8 +66,8 @@ class Settings(unittest.TestCase):
                                 [], 60, settings, "t")
 
     def test_qlever_s_memory_and_cache_fit_its_container(self):
-        # QLever's own control tool gives queries 5 GB and the cache 2 GB (qleverfile.py: --memory-for-queries,
-        # --cache-max-size); in 8 GB the adapter allowed the queries 16 GB and the index build's sort 8 GB.
+        # `qlever-server --help`: -m limits queries and cache together ("the cache is part of the total memory limited by
+        # --memory-for-queries"). In 8 GB the adapter allowed 16 GB, and the index build's sort 8 GB.
         def flags(cache, **settings):
             box = Box()
             ctx = self.context(box, **settings)
@@ -78,8 +78,8 @@ class Settings(unittest.TestCase):
             return [argv[argv.index(flag) + 1] if flag in argv else None
                     for argv, flag in ((index, "--stxxl-memory"), (serve, "-m"), (serve, "-c"))]
 
-        self.assertEqual(flags("off", DOCKER_MEMORY="8g"), ["4G", "5G", None])
-        self.assertEqual(flags("on", DOCKER_MEMORY="8g"), ["4G", "5G", "2G"])
+        self.assertEqual(flags("off", DOCKER_MEMORY="8g"), ["4G", "6G", None])
+        self.assertEqual(flags("on", DOCKER_MEMORY="8g"), ["4G", "6G", "2G"])
         # A larger container changes nothing of what earlier runs gave it, and a case's own settings stay its own.
         self.assertEqual(flags("off", DOCKER_MEMORY="28g"), ["8G", "16G", None])
         self.assertEqual(flags("on", DOCKER_MEMORY="32g", QLEVER_MEMORY="26G", QLEVER_CACHE_MAX_SIZE="6G"),
