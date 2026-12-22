@@ -163,6 +163,15 @@ class RowsInAnyOrder(unittest.TestCase):
             with self.subTest(what):
                 self.assertEqual(self.status(text), "wrong")
 
+    def test_a_graph_has_no_header_whose_place_is_fixed(self):
+        graph = ["<b> <p> <c> .\n", "<a> <p> <b> .\n", "<c> <p> <a> .\n"]
+        case = {**self.CASE, "check": {"bag.pairs@one": digest("".join(sorted(graph)))}}
+        for what, lines, status in (("as written", graph, "ok"), ("another first", graph[::-1], "ok"),
+                                    ("one missing", graph[1:], "wrong"), ("one twice", graph + graph[:1], "wrong")):
+            with self.subTest(what):
+                files = {"pairs@one": "".join(lines)}
+                self.assertEqual(measured(case, self.QUERIES, files=files)[0]["status"], status)
+
     def test_an_answer_an_earlier_run_left_is_not_this_run_s(self):
         self.assertEqual(self.status(None, stale=self.ANSWER), "wrong")
 
