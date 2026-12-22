@@ -50,6 +50,26 @@ def reasons_when_asked(system: str, regime: str) -> bool:
     return found is not None and regime not in ("none", "-", "") and found.lazy(regime)
 
 
+def whole_repetitions(rows: list[dict], cache: str) -> set[str]:
+    """The repetitions of a system's rows whose every step ended: its load, its server's start, the count where it ran,
+    and each query asked in the cache mode `cache`, whatever its answer (a failed query is judged by itself)."""
+    seen, loaded, failed = defaultdict(set), set(), set()
+    for r in rows:
+        if r["status"] == "skipped" or r["item"].startswith("clients-"):
+            continue
+        asked = seen[r["run"]]
+        if r["task"] == "query" and r["item"] != "*":
+            if (r.get("cache") or "-") in (cache, "-"):
+                asked.add(r["item"])
+        elif r["status"] != "ok" and (r["item"] in ("", "*")):
+            failed.add(r["run"])
+        elif r["task"] == "load":
+            loaded.add(r["run"])
+    every = set().union(*seen.values())
+    loads = any(r["task"] == "load" for r in rows)  # a rule engine's kit may have none
+    return {run for run, asked in seen.items() if run not in failed and asked == every and (run in loaded or not loads)}
+
+
 def until_answered(rows: list[dict], cache: str) -> dict[str, float]:
     """Per repetition of a system's rows, the ms until each query was answered once: the load, the server's start where
     that is a step of its own, the count of every statement where it ran, each query's first execution. That is where a system that reasons when it is first asked
@@ -203,11 +223,11 @@ def versus(directory: Path, home_turfs: dict[str, str] | None = None) -> list[di
         if mine[0]["regime"] == "none" and all(held) and held[0] != held[1]:
             problems.append(f"statements: {'/'.join(sorted(held[1]))} against NRESE's {'/'.join(sorted(held[0]))}")
             bad |= set(both)
-        # Every repetition asked for, on both sides, or no ratio: the missing ones may be the slow ones.
-        done = {who: len({r["run"] for r in own if r["task"] == "load" and r["status"] == "ok"})
-                for who, own in (("nrese", ours), (system, mine))}
-        for who, n in done.items():
-            if n < (wanted := max(asked[(workload, tier, who)], *done.values())):
+        # Every repetition asked for, whole and on both sides, or no ratio: the missing ones may be the slow ones.
+        begun = max(len({r["run"] for r in own}) for own in (ours, mine))
+        for who, own in (("nrese", ours), (system, mine)):
+            n, wanted = len(whole_repetitions(own, "off")), max(asked[(workload, tier, who)], begun)
+            if n < wanted:
                 problems.append(f"repetitions: {n} of {wanted} ({who})")
                 bad |= set(both)
         for who, s, own in (("nrese", nrese, ours), (system, other, mine)):
