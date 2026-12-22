@@ -360,6 +360,41 @@ cap_gb = 6
 systems = ["graphdb:rdfs"]
 
 [[case]]
+name = "commits-first-read-rdfs"
+area = "maintenance"
+what = "a reader's first query after each of 2,000 one-statement commits under RDFS, run by the thread that committed as soon as its commit returns. The time is that whole read, its query's own cost included (first_reads.again_p50_ms has that cost, from the same query run once more). The query asks for the inferred statements the commits change and always finds some, 21 at most"
+semantics = "rdfs"
+data = "churn people=200000 changes=1000 links=1"
+args = ["--reason", "rdfs", "--commits", "{data}.commits.ru", "--first-read"]
+queries = "churn-first-read"
+repeat = 5
+metric = "first_reads.p99_ms"
+# The rows of the 1,000 reads after the adding commits, and of the 1,000 after the removing ones, are the
+# generator's counts of the members each commit leaves. Reads that lag behind their commits, or miss what
+# follows from them, change one or both. What two sums can't show: errors within a half that cancel out.
+check = { "commits.commits" = 2000, "first_reads.rows_after_adding" = "expect.club7_read_after_adding", "first_reads.rows_after_removing" = "expect.club7_read_after_removing", "closure_after_commits.equal" = "true" }
+route = { "commits.incremental" = "== true" }
+cap_gb = 2
+est_min = 1
+systems = []
+
+[[case]]
+name = "commits-first-read-rl"
+area = "maintenance"
+what = "the same first reads under OWL 2 RL, each timed whole"
+semantics = "owl2-rl"
+data = "churn people=200000 changes=1000 links=1"
+args = ["--reason", "owl2-rl", "--commits", "{data}.commits.ru", "--first-read"]
+queries = "churn-first-read"
+repeat = 5
+metric = "first_reads.p99_ms"
+check = { "commits.commits" = 2000, "first_reads.rows_after_adding" = "expect.club7_read_after_adding", "first_reads.rows_after_removing" = "expect.club7_read_after_removing", "closure_after_commits.equal" = "true" }
+route = { "commits.incremental" = "== true" }
+cap_gb = 2
+est_min = 1
+systems = []
+
+[[case]]
 name = "commits-plain"
 area = "maintenance"
 what = "20,000 commits without reasoning: the store's own write path, 4 readers alongside"
@@ -1716,6 +1751,39 @@ route = {}
 cap_gb = 6
 systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]
 args = ["--runs", "300"]
+
+[[case]]
+name = "q-topk-shapes"
+area = "query"
+what = "what a top-k's shape costs, over q-topk's data: OFFSET, heavy ties, k = 1, the top 20 of 259 k groups by count (counting them included), a LIMIT above the input; and k = 100 over 7 k, 55 k and 600 k rows (n1 to n3)"
+semantics = "none"
+data = "social people=300000"
+queries = "q-topk-shapes"
+metric = "sum_p50_ms"
+check = { "answers.c-offset" = "13fa944d1e0b527a", "answers.d-ties" = "5366bdb1b8e884d5", "answers.f-first" = "860c8d643a8c4f26", "answers.i-groups" = "0c2a97bbbc9c94c5", "answers.j-groups-tiebreak" = "376d7165e5f718b3", "answers.k-short-input" = "ea8581e6d0aba1a3", "answers.n1-small" = "c55bce04a2868565", "answers.n2-medium" = "0e80e4b185abe45b", "answers.n3-large" = "c24cb0a04df6d598" }
+route = {}
+cap_gb = 6
+systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]
+args = ["--runs", "20"]
+est_min = 1
+pinned = "NRESE's answers, each equal term for term, in order, to Oxigraph 0.4.11's on the same file"
+
+[[case]]
+name = "q-topk-computed-key"
+area = "query"
+what = "ORDER BY with LIMIT 100 on a key computed for every row, over q-topk's data: a key of mixed terms, one of integers and decimals, and a number cut from an IRI, up and down. The time is the key's computation with its ordering, and nearly all of it the computation: q-topk-shapes times the ordering"
+semantics = "none"
+data = "social people=300000"
+queries = "q-topk-computed-key"
+metric = "sum_p50_ms"
+check = { "answers.e-mixed" = "edc5b6c837aa7824", "answers.e-numbers" = "9101956e17b945c4", "answers.g-ascending" = "08810ed28ad9a6b6", "answers.h-descending" = "b26623862131c240" }
+route = {}
+cap_gb = 6
+systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]
+args = ["--runs", "20"]
+est_min = 1
+pinned = "NRESE's answers, each equal term for term, in order, to Oxigraph 0.4.11's on the same file"
+
 [[case]]
 name = "op-group"
 area = "operator"
@@ -2482,8 +2550,9 @@ queries = "@dbpedia-core"
 repeat = 3
 page_cache = ["warm", "cold", "store-cold"]
 metric = "cold_ms"
-check = {}
+check = { "q.q01-point-lookup.rows" = 31, "q.q02-born-in-berlin.rows" = 2126, "q.q03-top-birthplaces.rows" = 20, "q.q04-date-range.value" = "3326", "q.q05-population.rows" = 50, "q.q06-film-cast.rows" = 1587, "q.q07-subdivision-path.rows" = 21, "q.q08-label-text.rows" = 445, "q.q09-optional-death.rows" = 100000, "q.q10-types-count.rows" = 25, "q.q11-count-all.value" = "67046098", "q.q12-goals-per-team.rows" = 20, "q.q13-no-death.value" = "183189" }
 route = {}
+pinned = "Oxigraph 0.4.11 on the same file: these rows and counts, and every query's whole answer from the reopened store equal to its own by value"
 cap_gb = 10
 systems = []
 guards = ["investigation #7: prefetch the index directory when a store opens; the mmap restart win"]
@@ -2729,8 +2798,9 @@ queries = "@cache-log"
 args = ["--warmup", "0", "--runs", "1"]
 sweep = [["--cache-bytes", "0"], ["--cache-bytes", "268435456"]]
 metric = "sum_p50_ms"
-check = {}
+check = { "log.answers" = "c3e2c661d1f71079" }
 route = {}
+pinned = "log.answers: the digest of Oxigraph 0.4.11's rows and values for the 1,000 entries; every entry's whole answer, the cache off and on, equalled Oxigraph's or was another legal choice among ties or under a LIMIT"
 cap_gb = 6
 counters = ["cache.hits"]
 systems = ["qlever:plain"]
@@ -2832,6 +2902,44 @@ systems = []
 guards = ["U1's locks are leaves: no read waits for a commit's change of U1, no install for a read's build (SYN-22, P2-C6b)"]
 
 [[case]]
+name = "dlmode-commits-first-read"
+absent = { main = "OWL 2 DL reasoning mode" }
+area = "maintenance"
+what = "commits-first-read-rl's reads under owl2-dl, over a schema outside OWL 2 RL (a union on the right): a first read that finds rows, timed whole, its answer from the bounds' view of the revision just committed"
+semantics = "owl2-dl"
+data = "churn people=200000 changes=1000 links=1 violate=2"
+args = ["--reason", "owl2-dl", "--commits", "{data}.commits.ru", "--first-read"]
+queries = "churn-first-read"
+repeat = 3
+metric = "first_reads.p99_ms"
+# The last commit is refused (inconsistent only under OWL 2 DL), as in dlmode-commits-readers; no read follows it.
+check = { "commits.commits" = 2000, "first_reads.rows_after_adding" = "expect.club7_read_after_adding", "first_reads.rows_after_removing" = "expect.club7_read_after_removing", "commits.error" = "has inconsistent under OWL 2 DL" }
+route = { "commits.error" = "has touched-islands" }
+cap_gb = 4
+est_min = 1
+systems = []
+
+[[case]]
+name = "dlmode-commits-first-read-unknown"
+absent = { main = "OWL 2 DL reasoning mode" }
+area = "maintenance"
+what = "a first read under owl2-dl that finds nothing because it asks for a term no statement has: dlmode-commits-first-read's schema and people, 40 one-statement commits, and after each a query for the members of a club mentioned nowhere, timed whole"
+semantics = "owl2-dl"
+data = "churn people=200000 changes=20 links=1 violate=2"
+args = ["--reason", "owl2-dl", "--commits", "{data}.commits.ru", "--first-read"]
+queries = "churn-first-read-unknown"
+metric = "first_reads.p50_ms"
+# In a run each of the 40 waited about 0.4 s and the same query again 1 ms, while a club without members that
+# a statement does mention answered in 0.03 ms: the term makes the wait, not the empty answer.
+# Nothing is the right answer after every commit, so this check sees rows that shouldn't be there, but not a
+# read that lags: dlmode-commits-first-read does.
+check = { "commits.commits" = 40, "first_reads.reads" = 40, "first_reads.rows_after_adding" = 0, "first_reads.rows_after_removing" = 0, "commits.error" = "has inconsistent under OWL 2 DL" }
+route = { "commits.error" = "has touched-islands" }
+cap_gb = 4
+est_min = 1
+systems = []
+
+[[case]]
 name = "dlmode-commits-small"
 absent = { main = "OWL 2 DL reasoning mode" }
 area = "maintenance"
@@ -2860,6 +2968,74 @@ check = { "commits.commits" = 200, "commits.error" = "has violates 1 consistency
 # Decided by the RL check, before any DL engine.
 route = { "commits.error" = "lacks OWL 2 DL" }
 cap_gb = 4
+systems = []
+
+[[case]]
+name = "dlmode-refused-20k"
+absent = { main = "OWL 2 DL reasoning mode" }
+area = "maintenance"
+what = "the refusal itself, timed: dlmode-reject's last commit, which the OWL 2 RL gate rejects, over 20,000 people. One refusal a process, and the store afterwards holds what it held before"
+semantics = "owl2-dl"
+data = "churn people=20000 changes=100 violate=1"
+args = ["--reason", "owl2-dl", "--commits", "{data}.commits.ru"]
+queries = ""
+repeat = 5
+metric = "commits.refused_ms"
+check = { "commits.commits" = 200, "commits.error" = "has violates 1 consistency check", "held.quads" = "expect.statements", "closure_after_commits.equal" = "true" }
+route = { "commits.error" = "lacks OWL 2 DL" }
+cap_gb = 2
+est_min = 1
+systems = []
+
+[[case]]
+name = "dlmode-refused-200k"
+absent = { main = "OWL 2 DL reasoning mode" }
+area = "maintenance"
+what = "dlmode-refused-20k's refusal over ten times the people: whether a refused write's cost follows the write or the store"
+semantics = "owl2-dl"
+data = "churn people=200000 changes=100 violate=1"
+args = ["--reason", "owl2-dl", "--commits", "{data}.commits.ru"]
+queries = ""
+repeat = 5
+metric = "commits.refused_ms"
+check = { "commits.commits" = 200, "commits.error" = "has violates 1 consistency check", "held.quads" = "expect.statements", "closure_after_commits.equal" = "true" }
+route = { "commits.error" = "lacks OWL 2 DL" }
+cap_gb = 2
+est_min = 1
+systems = []
+
+[[case]]
+name = "dlmode-refused-dl-20k"
+absent = { main = "OWL 2 DL reasoning mode" }
+area = "maintenance"
+what = "the refusal itself, timed: dlmode-reject-dl's last commit, which only the OWL 2 DL gate can reject, over 20,000 people. One refusal a process, and the store afterwards holds what it held before"
+semantics = "owl2-dl"
+data = "churn people=20000 changes=100 violate=2"
+args = ["--reason", "owl2-dl", "--commits", "{data}.commits.ru"]
+queries = ""
+repeat = 5
+metric = "commits.refused_ms"
+check = { "commits.commits" = 200, "commits.error" = "has inconsistent under OWL 2 DL", "held.quads" = "expect.statements", "closure_after_commits.equal" = "true" }
+route = { "commits.error" = "has touched-islands" }
+cap_gb = 2
+est_min = 1
+systems = []
+
+[[case]]
+name = "dlmode-refused-dl-200k"
+absent = { main = "OWL 2 DL reasoning mode" }
+area = "maintenance"
+what = "dlmode-refused-dl-20k's refusal over ten times the people: whether a refused write's cost follows the write or the store"
+semantics = "owl2-dl"
+data = "churn people=200000 changes=100 violate=2"
+args = ["--reason", "owl2-dl", "--commits", "{data}.commits.ru"]
+queries = ""
+repeat = 5
+metric = "commits.refused_ms"
+check = { "commits.commits" = 200, "commits.error" = "has inconsistent under OWL 2 DL", "held.quads" = "expect.statements", "closure_after_commits.equal" = "true" }
+route = { "commits.error" = "has touched-islands" }
+cap_gb = 4
+est_min = 2
 systems = []
 
 [[case]]

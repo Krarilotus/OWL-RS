@@ -90,6 +90,23 @@ Paths in a perf-lab result: `reason.inferred`, `reason.rounds`, `reason.p50_ms`,
 `whole_ms`, their telemetry's counters (`branch_points`, `clauses`, `nodes_created`, ...),
 `hash`.
 
+- `commits.refused_ms`: the time of the commit that was refused (it ends the commits, and is
+  none of `commits.p50_ms`'s).
+- `first_reads.p50_ms`, `first_reads.p99_ms`: with `--first-read`, the query run right after each
+  commit by the thread that committed, timed whole. `first_reads.again_p50_ms`: the same query once
+  more on the same revision, its cost without the wait.
+- `first_reads.rows_after_adding`, `first_reads.rows_after_removing`: the first reads' rows, summed
+  apart over the commits that insert and the others. Checked both: reads that lag behind their
+  commits lose rows in the one and gain as many in the other. Reads that find nothing show no lag.
+- `answers.QUERY`: a digest of the query's whole answer as it is written, in its order. For a
+  query whose `ORDER BY` fixes one answer: a tie it leaves open would make a legal answer wrong.
+  Writing it runs the query once more after its timed runs.
+- `log.answers`: a digest of a replayed log (`@cache-log`): every entry's rows and, of a one-row
+  answer, its value. Both are reported anyway, so the check runs nothing more; the content of the
+  longer answers is not in it.
+- A query refused at its memory limit has no answer: its `answers.QUERY`, and a log's digest, are
+  then unjudged, never wrong, and the run fails for the refusal.
+
 A perf-lab case timed by its load (`load_s`) has a second series, `ready` (per sweep entry,
 `ready ENTRY`): the load plus the planner statistics build the load command runs before it
 returns, where the side has one (the perf lab's `statistics_ms`, timed apart); a side without
