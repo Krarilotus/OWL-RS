@@ -32,6 +32,7 @@ use nrese_engine::{Seek, TermId};
 use nrese_exec::join::{
     anti_join_in_place, compatible_mask, outer_join_with_undef, semi_join_in_place,
 };
+use nrese_exec::narrow::row_index;
 use nrese_exec::{IdTable, Reservation, UNDEF};
 
 use super::{
@@ -42,6 +43,11 @@ use super::{
 /// The most rows an `EXISTS` filter looks up ([`Context::looked_up`]). Evaluated, its pattern is
 /// often a group walk: over few groups that costs less than reading more rows' values.
 const LOOKED_UP_ROWS: usize = 128;
+
+/// Whether a table of `rows` rows can be sorted: its last row has a row number.
+pub(super) fn sortable(rows: usize) -> bool {
+    row_index(rows.saturating_sub(1)).is_ok()
+}
 
 /// Whether the native executor evaluates `expression` on solutions of `outer` (the
 /// variables in scope where it stands), `EXISTS` included.
@@ -528,8 +534,9 @@ impl Context<'_> {
     /// `pattern` needs of it. `None` where it is to be evaluated instead:
     ///
     /// - the rows aren't few against each triple pattern (by their number, before any value
-    ///   is read), or a shared variable is unbound in one. A look costs what a scan or a group
-    ///   walk does for 30 to 75 statements: a third of the rows [`Self::index_join`] allows;
+    ///   is read), are too many to sort, or a shared variable is unbound in one. A look costs
+    ///   what a scan or a group walk does for 30 to 75 statements: a third of the rows
+    ///   [`Self::index_join`] allows;
     /// - it isn't triple patterns alone, each read from one graph's index. (So it draws
     ///   nothing and calls nothing.) Several must meet in one shared variable and no other:
     ///   then they hold together where each holds.
@@ -547,7 +554,8 @@ impl Context<'_> {
         };
         let few = |count: u64| self.index_join(rows.table.len().saturating_mul(3), count);
         // No triple pattern has more statements than the store.
-        if self.as_written || !few(self.snapshot.len_in(self.model)) {
+        let all = self.snapshot.len_in(self.model);
+        if self.as_written || !few(all) || !sortable(rows.table.len()) {
             return Ok(None);
         }
         let start = std::time::Instant::now();
@@ -600,43 +608,50 @@ impl Context<'_> {
                 ordered: false,
             })
         })?;
-        let mut scratch = Reservation::new(&*self.budget);
-        scratch
-            .charge(sort_scratch_bytes(&keys.table))
-            .map_err(crate::QueryEvaluationError::MemoryLimit)?;
+        // The sort's scratch, then the mask in its place: a byte a value, less than the scratch.
+        let refused = crate::QueryEvaluationError::MemoryLimit;
+        let mut held = Reservation::new(&*self.budget);
+        held.charge(sort_scratch_bytes(&keys.table))
+            .map_err(refused)?;
         keys.table.dedup();
-        drop(scratch);
+        let asked = keys.table.len();
+        held.resize(asked).map_err(refused)?;
+        let mut mask = vec![false; asked];
         let mut cursors: Vec<_> = (scans.iter())
             .map(|_| self.snapshot.probe_cursor(self.model))
             .collect();
         // A canonical read looks a value up by its representative: the next value it names
         // says nothing of the values after this one.
         let passes_over = columns.len() == 1 && !self.snapshot.reads_canonically();
-        let asked = keys.table.len();
-        let mut mask = vec![false; asked];
         let (mut row, mut looks) = (0, 0usize);
         while row < asked {
-            if looks.is_multiple_of(1024) {
-                self.check()?;
-            }
-            looks += 1;
             let mut next = 0;
-            mask[row] = (scans.iter_mut().zip(&mut cursors)).all(|((_, scan, places), cursor)| {
+            mask[row] = true;
+            for ((_, scan, places), cursor) in scans.iter_mut().zip(&mut cursors) {
+                if looks.is_multiple_of(1024) {
+                    self.check()?;
+                }
+                looks += 1;
+                #[cfg(test)]
+                super::graph_tests::checkpoint();
                 for &(place, key) in places.iter() {
                     scan.slots[place] = Slot::Const(TermId::from_raw(keys.table.get(row, key)));
                 }
                 let quad = scan.quad_pattern();
-                let &[(place, _)] = &places[..] else {
-                    return cursor.exists(&quad);
+                let seek = match places[..] {
+                    [(place, _)] => cursor.seek(&quad, place),
+                    _ if cursor.exists(&quad) => Seek::Found,
+                    _ => Seek::Missing,
                 };
-                match cursor.seek(&quad, place) {
-                    Seek::Found => return true,
+                match seek {
+                    Seek::Found => continue,
                     Seek::Next(value) => next = value,
                     Seek::Exhausted => next = UNDEF,
                     Seek::Missing => {}
                 }
-                false
-            });
+                mask[row] = false;
+                break;
+            }
             row += 1;
             if passes_over {
                 row += keys.table.column(0)[row..].partition_point(|&value| value < next);

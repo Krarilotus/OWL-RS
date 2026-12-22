@@ -2,7 +2,7 @@
 //! looked up at the rows' values, not evaluated whole. What the answers are is SPARQL 1.1's
 //! (§18.6 `exists`, §18.5 `Minus`); what is read is EXPLAIN's.
 
-use nrese_engine::{EncodedTriple, Engine, EngineConfig};
+use nrese_engine::{EncodedTriple, Engine, EngineConfig, InferredSubset};
 use nrese_rdf::{GraphName, NamedNode, Quad, Variable};
 use nrese_sparql::{PlanStep, QueryOptions, QueryResults, ReadView, evaluate_query, explain_query};
 use nrese_sparql_syntax::{Query, SparqlParser};
@@ -202,6 +202,17 @@ fn a_look_sees_deletions_later_commits_inferences_and_pending_statements() {
         let with = ["alive", "inferred", "last", "later"];
         let without = ["dead", "never", "pending"];
         assert_split(&engine.snapshot(), question, options, &with, &without);
+        // A reader who may not see the inferred statement.
+        let hidden = InferredSubset::Without(vec![EncodedTriple::new(s, p, o).in_default_graph()]);
+        let restricted = engine.snapshot().with_inferred_subset(hidden);
+        let without = ["dead", "inferred", "never", "pending"];
+        assert_split(
+            &restricted,
+            question,
+            options,
+            &["alive", "last", "later"],
+            &without,
+        );
     }
     let mut tx = engine.transaction();
     tx.insert(quad("pending p o1").as_ref());
@@ -254,13 +265,48 @@ fn repeated_rows_keep_their_number_and_their_order() {
     }
 }
 
+/// Spec: `FROM <g>` and `GRAPH <g>` read the graph they name: a value that only the store's
+/// default graph has a statement for has none there.
+#[test]
+fn a_named_graph_is_asked_about_its_own_statements() {
+    let asked = ["a knows both", "a knows outside"].map(str::to_owned);
+    let known = ["both p o", "outside p o"].map(str::to_owned);
+    let fill = (0..1000).map(|i| format!("f{i} p o"));
+    let engine = engine(asked.iter().cloned().chain(known).chain(fill.clone()));
+    let mut tx = engine.transaction();
+    for statement in asked.into_iter().chain(["both p o".to_owned()]).chain(fill) {
+        let Quad {
+            subject,
+            predicate,
+            object,
+            ..
+        } = quad(&statement);
+        tx.insert(Quad::new(subject, predicate, object, ex("g")).as_ref());
+    }
+    tx.commit().unwrap();
+    for (body, holds) in forms(":a :knows ?x", "?x :p ?o") {
+        for text in [
+            format!("SELECT ?x FROM :g {{ {body} }}"),
+            format!("SELECT ?x {{ GRAPH :g {{ {body} }} }}"),
+        ] {
+            let found = rows(&engine.snapshot(), &text, &QueryOptions::default());
+            assert_eq!(found, [if holds { "both" } else { "outside" }], "{text}");
+        }
+    }
+}
+
 /// Spec: triple patterns that share more than the value asked for hold only together: a
 /// variable that two of them have, or one has twice, is one term.
 #[test]
 fn patterns_that_share_another_variable_hold_together() {
     let fill = (0..1000).flat_map(|i| [format!("f{i} p f{i}"), format!("f{i} q f{i}")]);
-    let mut statements: Vec<String> = ["apart", "same"].map(|x| format!("a knows {x}")).into();
-    statements.extend(["apart p o1", "apart q o2", "same p o1", "same q o1"].map(str::to_owned));
+    // `half` comes before the others, and `q` has more statements than `p`: it is found in
+    // the first pattern read and missed in the second.
+    let asked = ["half", "apart", "same"].map(|x| format!("a knows {x}"));
+    let mut statements: Vec<String> = asked.into();
+    statements.extend(["half p o1", "apart p o1", "apart q o2", "same p o1"].map(str::to_owned));
+    statements.extend(["same q o1", "a uses p", "a uses nothing"].map(str::to_owned));
+    statements.extend((0..10).map(|i| format!("g{i} q g{i}")));
     let engine = engine(statements.into_iter().chain(fill));
     let options = QueryOptions {
         index_joins: Some(true),
@@ -271,12 +317,17 @@ fn patterns_that_share_another_variable_hold_together() {
     let split = |inner: &str, with: &[&str], without: &[&str]| {
         assert_split(&snapshot, (outer, inner), &options, with, without);
     };
-    split("?x :p ?o ; :q ?o", &["same"], &["apart"]);
-    split("?x :p ?o ; :q ?r", &["apart", "same"], &[]);
-    split("?x :p [ ] ; :q :o2", &["apart"], &["same"]);
-    split("?x ?o ?o", &[], &["apart", "same"]);
-    split("?x :p ?o . ?o :q ?r", &[], &["apart", "same"]);
+    split("?x :p ?o ; :q ?o", &["same"], &["apart", "half"]);
+    split("?x :p _:b ; :q _:b", &["same"], &["apart", "half"]);
+    split("?x :p ?o ; :q ?r", &["apart", "same"], &["half"]);
+    split("?x :p [ ] ; :q :o2", &["apart"], &["half", "same"]);
+    split("?x ?o ?o", &[], &["apart", "half", "same"]);
+    split("?x :p ?o . ?o :q ?r", &[], &["apart", "half", "same"]);
+    // The value asked for as the predicate.
+    let question = (":a :uses ?x", "?s ?x :o1");
+    assert_split(&snapshot, question, &options, &["p"], &["nothing"]);
     // The empty group has one solution, whatever the row.
     let text = "SELECT ?x { :a :knows ?x FILTER EXISTS { } }";
-    assert_eq!(sorted(rows(&snapshot, text, &options)), ["apart", "same"]);
+    let all = ["apart", "half", "same"];
+    assert_eq!(sorted(rows(&snapshot, text, &options)), all);
 }
