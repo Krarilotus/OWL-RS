@@ -641,8 +641,10 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   their inferences without checking them against the shapes, and
   later commits are checked only for what they introduce. Validate with `GET /dataset/shacl`
   after one.
-- With no shapes stored, `enforce` with the default `gates.undecided = mark` can publish a write
-  unchecked. With `refuse`, the gate refuses a write it cannot check. Imports have no check yet.
+- While no active shape has a target, `enforce` with the default `gates.undecided = mark` can
+  publish a write unchecked. With `refuse`, the gate refuses a data write it cannot check, and a
+  shapes change that leaves no active shape with a target where there was one. Imports have no
+  check yet.
   To permit an unchecked import, use `gates.undecided = mark` (`NRESE_GATES_UNDECIDED=mark`).
   An upload of shapes that
   fails (one that runs past its timeout, say) stores none. The repository's info says which
