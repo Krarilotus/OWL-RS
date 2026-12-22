@@ -988,12 +988,10 @@ fn data_terms(o: &ReadView, terms: &dyn Terms, poll: &mut Poll<'_>) -> Result<Da
         }
     }
     // IRIs: as the source writes them, else those of the datatype map it has ids for.
-    let mut known: HashMap<Term, String> = HashMap::new();
-    for iri in crate::vocab::data_iris() {
-        if let Some(t) = terms.iri(&iri) {
-            known.insert(t, iri);
-        }
-    }
+    let data_iris = crate::vocab::DATA_IRIS.iter();
+    let known: HashMap<Term, &str> = data_iris
+        .filter_map(|&iri| Some((terms.iri(iri)?, iri)))
+        .collect();
     let mut out = DataTerms::default();
     for t in literals {
         poll.tick(1)?;
@@ -1013,7 +1011,10 @@ fn data_terms(o: &ReadView, terms: &dyn Terms, poll: &mut Poll<'_>) -> Result<Da
     }
     for t in iris {
         poll.tick(1)?;
-        if let Some(iri) = terms.iri_text(t).or_else(|| known.get(&t).cloned()) {
+        if let Some(iri) = terms
+            .iri_text(t)
+            .or_else(|| known.get(&t).map(|&iri| iri.to_owned()))
+        {
             out.iris.insert(t, iri);
         }
     }
@@ -2250,14 +2251,15 @@ impl<'a> Reader<'a> {
                 });
             }
             // The source may not give the datatype: then the lexical form alone decides.
-            let datatype = reader.terms.datatype(literal);
-            let mapped = parsed.is_some_and(|n| text == Some(n.to_string()))
-                && datatype
-                    .is_none_or(|d| d == "http://www.w3.org/2001/XMLSchema#nonNegativeInteger");
+            let mapped = |reader: &Self| {
+                parsed.is_some_and(|n| text == Some(n.to_string()))
+                    && (reader.terms.datatype(literal))
+                        .is_none_or(|d| d == "http://www.w3.org/2001/XMLSchema#nonNegativeInteger")
+            };
             // The rules read only a max cardinality: an exact or min one's spelling matters
             // to none.
             let max = [reader.v.owl_max_cardinality, reader.v.owl_max_qualified];
-            if max.contains(&predicate) && !mapped {
+            if max.contains(&predicate) && !mapped(reader) {
                 keep_least(
                     reader.terms,
                     reader.text,
