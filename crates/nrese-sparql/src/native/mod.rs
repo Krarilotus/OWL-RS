@@ -3302,6 +3302,8 @@ impl<'a> Context<'a> {
             if !rest.is_empty() {
                 result = if first.is_empty() {
                     self.bgp(&rest, hints, filters)?
+                } else if let Some(parts) = search::split(&rest) {
+                    self.searched(parts, Some(result), filters)?
                 } else {
                     self.bgp_from(result, &rest, filters)?
                 };
@@ -3312,8 +3314,8 @@ impl<'a> Context<'a> {
             return self.filter_bound(result, filters);
         }
         // Full-text searches start the joins (`search`).
-        if let Some((searches, rest, private)) = search::split(triples) {
-            return self.searched(&searches, &rest, &private, filters);
+        if let Some(parts) = search::split(triples) {
+            return self.searched(parts, None, filters);
         }
         // Fast path for a single-triple BGP with no hints, filters, limit, trace, or cache:
         // scans directly without allocating join-planning vectors (`scans`, `ranged`, `counts`,
@@ -3856,18 +3858,20 @@ impl<'a> Context<'a> {
         })
     }
 
-    /// The rows of a basic graph pattern's text searches and its other triple patterns, as
-    /// [`search::split`] gives them: the searches start the joins, and the `private` columns
-    /// are dropped at the end.
+    /// The rows of a basic graph pattern as [`search::split`] took it apart, joined to those of
+    /// `seed`: the searches start the joins, whatever the seed, and the variables made for
+    /// them are dropped at the end. The seed's rows join as soon as the searches' share a
+    /// variable with them, over the fewest triple patterns that get there, so that the
+    /// others are read for the rows both allow; where nothing connects them, each side is
+    /// joined on its own first.
     fn searched(
         &self,
-        searches: &[search::Search],
-        rest: &[TriplePattern],
-        private: &[Variable],
+        (searches, rest, private): (Vec<search::Search>, Vec<TriplePattern>, Vec<Variable>),
+        seed: Option<Solutions>,
         filters: &mut Vec<(&Expression, Vec<Variable>)>,
     ) -> NativeResult<Solutions> {
         let mut result = self.unit()?;
-        for search in searches {
+        for search in &searches {
             let start = Instant::now();
             let found = self.search(search)?;
             if self.trace.is_some() {
@@ -3877,7 +3881,32 @@ impl<'a> Context<'a> {
             result = self.join(result, found)?;
         }
         result = self.filter_bound(result, filters)?;
-        let result = self.bgp_from(result, rest, filters)?;
+        let result = match seed {
+            None => self.bgp_from(result, &rest, filters)?,
+            Some(seed) => {
+                let (mut near, others) = search::outwards(&seed.vars, rest);
+                let shares = |rows: &Solutions, vars: &[Variable]| {
+                    vars.iter().any(|v| rows.column(v).is_some())
+                };
+                while !shares(&result, &seed.vars)
+                    && let Some(at) = near
+                        .iter()
+                        .position(|t| shares(&result, &triple_variables(t)))
+                {
+                    result = self.bgp_from(result, &[near.remove(at)], filters)?;
+                }
+                if shares(&result, &seed.vars) {
+                    result = self.join(seed, result)?;
+                    result = self.filter_bound(result, filters)?;
+                    near.extend(others);
+                    self.bgp_from(result, &near, filters)?
+                } else {
+                    let seed = self.bgp_from(seed, &near, filters)?;
+                    let result = self.bgp_from(result, &others, filters)?;
+                    self.join(seed, result)?
+                }
+            }
+        };
         if private.is_empty() {
             return Ok(result);
         }
@@ -3891,20 +3920,16 @@ impl<'a> Context<'a> {
     }
 
     /// Joins `triples` to `result`, a pattern connected to what is bound first, each by
-    /// probing the index where the running result is small. Text searches among them are
-    /// evaluated with the other triples first, and their rows joined.
+    /// probing the index where the running result is small. No text search is among them:
+    /// [`Self::bgp`] splits those off ([`Self::searched`]), and no other caller runs for a
+    /// query that may hold one, which is evaluated as written ([`search::as_written`]), or
+    /// for a part that may ([`search::may_hold`]).
     fn bgp_from(
         &self,
         mut result: Solutions,
         triples: &[TriplePattern],
         filters: &mut Vec<(&Expression, Vec<Variable>)>,
     ) -> NativeResult<Solutions> {
-        // `filters` stay the caller's, which applies what is left: one may read a column that
-        // only `result` has.
-        if let Some((searches, rest, private)) = search::split(triples) {
-            let found = self.searched(&searches, &rest, &private, &mut Vec::new())?;
-            return self.join(result, found);
-        }
         // GeoSPARQL relations (`spatial`) join after the other patterns, unless none of those
         // shares a column with the rows: then a relation that does joins first.
         if let Some((first, later, rest)) = self.spatial_split(triples) {
