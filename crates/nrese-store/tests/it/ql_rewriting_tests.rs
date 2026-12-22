@@ -2327,7 +2327,7 @@ fn select_rows(payload: &[u8]) -> Vec<String> {
 fn an_unreadable_equality_names_no_individual() {
     use std::sync::Arc;
 
-    use nrese_sparql::GraphAccess;
+    use nrese_sparql::{GraphAccess, GraphPatterns};
     use nrese_store::{ReadScope, SparqlUpdateRequest};
 
     let store = StoreService::new(StoreConfig {
@@ -2347,8 +2347,11 @@ fn an_unreadable_equality_names_no_individual() {
     store.rematerialise(Ruleset::Owl2Ql).unwrap();
     store.use_reasoning_rules(Some(Ruleset::Owl2Ql.into()));
     let scope = ReadScope::Graphs(Arc::new(GraphAccess {
-        graphs: vec!["http://e/open".to_owned()],
-        default_graph: true,
+        patterns: GraphPatterns {
+            graphs: vec!["http://e/open".to_owned()],
+            default_graph: true,
+            ..GraphPatterns::default()
+        },
         inferred: true,
         inferred_by_support: true,
         ..GraphAccess::default()
@@ -2385,7 +2388,7 @@ fn an_unreadable_equality_names_no_individual() {
 fn rewritten_answers_follow_the_readers_graph_access() {
     use std::sync::Arc;
 
-    use nrese_sparql::GraphAccess;
+    use nrese_sparql::{GraphAccess, GraphPatterns};
     use nrese_store::{ReadScope, SparqlUpdateRequest};
 
     // Rewriting over the owl2-rl closure is asked for (`auto` is owl2-ql only).
@@ -2409,8 +2412,11 @@ fn rewritten_answers_follow_the_readers_graph_access() {
     store.use_reasoning_rules(Some(Ruleset::Owl2Rl.into()));
     let reader = |inferred: bool, by_support: bool| {
         ReadScope::Graphs(Arc::new(GraphAccess {
-            graphs: vec!["http://e/open".to_owned()],
-            default_graph: true,
+            patterns: GraphPatterns {
+                graphs: vec!["http://e/open".to_owned()],
+                default_graph: true,
+                ..GraphPatterns::default()
+            },
             inferred,
             inferred_by_support: by_support,
             ..GraphAccess::default()
@@ -2931,7 +2937,7 @@ fn negation_and_exists_answer_as_the_chase() {
 fn restricted_readers_get_nothing_from_graphs_they_cant_read() {
     use std::sync::Arc;
 
-    use nrese_sparql::GraphAccess;
+    use nrese_sparql::{GraphAccess, GraphPatterns};
     use nrese_store::{ReadScope, SparqlUpdateRequest};
 
     let store = StoreService::new(StoreConfig {
@@ -2960,8 +2966,11 @@ fn restricted_readers_get_nothing_from_graphs_they_cant_read() {
     store.rematerialise(Ruleset::Owl2Rl).unwrap();
     store.use_reasoning_rules(Some(Ruleset::Owl2Rl.into()));
     let supported = ReadScope::Graphs(Arc::new(GraphAccess {
-        graphs: vec!["http://e/open".to_owned()],
-        default_graph: true,
+        patterns: GraphPatterns {
+            graphs: vec!["http://e/open".to_owned()],
+            default_graph: true,
+            ..GraphPatterns::default()
+        },
         inferred: true,
         inferred_by_support: true,
         ..GraphAccess::default()
@@ -3161,8 +3170,11 @@ fn a_reader_of_some_graphs_over_a_store_in_quarantine_under_owl2_ql_is_not_compl
     assert_quarantined(&store);
     store.use_reasoning_rules(Some(Ruleset::Owl2Ql.into()));
     let reader = nrese_store::ReadScope::Graphs(std::sync::Arc::new(nrese_sparql::GraphAccess {
-        graphs: vec![format!("{E}open")],
-        default_graph: true,
+        patterns: nrese_sparql::GraphPatterns {
+            graphs: vec![format!("{E}open")],
+            default_graph: true,
+            ..nrese_sparql::GraphPatterns::default()
+        },
         inferred: true,
         inferred_by_support: true,
         ..nrese_sparql::GraphAccess::default()
@@ -3295,8 +3307,11 @@ fn a_rulesets_own_closure_keeps_its_status_for_copied_annotations() {
 /// and not `:hidden`.
 fn reader_by_support() -> nrese_store::ReadScope {
     nrese_store::ReadScope::Graphs(std::sync::Arc::new(nrese_sparql::GraphAccess {
-        graphs: vec![format!("{E}open")],
-        default_graph: true,
+        patterns: nrese_sparql::GraphPatterns {
+            graphs: vec![format!("{E}open")],
+            default_graph: true,
+            ..nrese_sparql::GraphPatterns::default()
+        },
         inferred: true,
         inferred_by_support: true,
         ..nrese_sparql::GraphAccess::default()

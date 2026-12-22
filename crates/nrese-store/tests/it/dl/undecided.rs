@@ -10,7 +10,7 @@ use std::time::Duration;
 use nrese_rdf::Triple;
 use nrese_rdf_io::{RdfFormat, RdfParser};
 use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode, RuleProgram};
-use nrese_sparql::GraphAccess;
+use nrese_sparql::{GraphAccess, GraphPatterns};
 use nrese_store::{
     ConsistencyStatus, DlAnswers, DlConfig, MutationCommand, MutationError, MutationPipeline,
     MutationTicket, ReadScope, RejectKind, Requester, SparqlUpdateRequest, StoreConfig, StoreError,
@@ -527,8 +527,11 @@ const BASE: &str = ":A a owl:Class ; owl:disjointWith :B . :B a owl:Class . \
 fn restricted() -> Requester {
     let open = || {
         Arc::new(GraphAccess {
-            graphs: vec!["http://example.com/open".to_owned()],
-            default_graph: true,
+            patterns: GraphPatterns {
+                graphs: vec!["http://example.com/open".to_owned()],
+                default_graph: true,
+                ..GraphPatterns::default()
+            },
             inferred: true,
             inferred_by_support: true,
             ..GraphAccess::default()

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use nrese_engine::{Engine, EngineConfig};
 use nrese_rdf::{GraphName, Quad, Term};
 use nrese_rdf_io::{RdfFormat, RdfParser};
-use nrese_sparql::{GraphAccess, QueryOptions, QueryResults, evaluate_query};
+use nrese_sparql::{GraphAccess, GraphPatterns, QueryOptions, QueryResults, evaluate_query};
 use nrese_sparql_reference::Dataset;
 use nrese_sparql_syntax::SparqlParser;
 
@@ -317,7 +317,10 @@ fn answers(case: &Case) -> (Vec<String>, Vec<String>) {
     let options = QueryOptions {
         access: case.access.map(|prefix| {
             Arc::new(GraphAccess {
-                prefixes: vec![prefix.to_owned()],
+                patterns: GraphPatterns {
+                    prefixes: vec![prefix.to_owned()],
+                    ..GraphPatterns::default()
+                },
                 ..GraphAccess::default()
             })
         }),

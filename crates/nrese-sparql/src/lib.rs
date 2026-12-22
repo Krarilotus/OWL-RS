@@ -27,6 +27,8 @@ pub use cache::{
     CachedOutput, OutputSlot, PinRequest, PinnedResult, ResultCache, ResultCacheStats,
 };
 pub use dataset::GraphAccess;
+mod graph_patterns;
+pub use graph_patterns::GraphPatterns;
 mod native;
 pub mod ql;
 pub mod query;

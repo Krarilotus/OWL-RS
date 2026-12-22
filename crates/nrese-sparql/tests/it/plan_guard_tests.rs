@@ -475,8 +475,11 @@ fn joins_over_a_graph_set_probe_the_index() {
     }
     tx.commit().unwrap();
     let readable = nrese_sparql::GraphAccess {
-        graphs: vec![format!("{EX}g0"), format!("{EX}g1")],
-        ..Default::default()
+        patterns: nrese_sparql::GraphPatterns {
+            graphs: vec![format!("{EX}g0"), format!("{EX}g1")],
+            ..nrese_sparql::GraphPatterns::default()
+        },
+        ..nrese_sparql::GraphAccess::default()
     };
     for (from, options) in [
         (

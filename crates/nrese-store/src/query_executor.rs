@@ -435,7 +435,7 @@ impl PreparedQuery {
     /// query or any of its clones); later ones keep that decision.
     pub(crate) fn announce_on(&self, view: &nrese_engine::Snapshot) {
         let access = self.access.as_deref();
-        let read = |graph| access.is_none_or(|a| a.allows_id(view, graph));
+        let read = |graph| access.is_none_or(|a| a.patterns.allows_id(view, graph));
         let holds = || view.holds_triple_terms(self.read_model, read);
         self.holds_rdf12.get_or_init(holds);
     }
@@ -623,7 +623,7 @@ fn scoped_dataset(
     request: &SparqlQueryRequest,
     query: &mut Query,
 ) -> StoreResult<(QueryDatasetSpecification, nrese_sparql::GraphAccess)> {
-    use nrese_sparql::{GraphAccess, QueryEvaluationError::Argument};
+    use nrese_sparql::{GraphAccess, GraphPatterns, QueryEvaluationError::Argument};
     let bad = |reason: &str| StoreError::from(Argument(reason.into()));
     if request.read_model.unwrap_or_default() != ReadModel::Materialised {
         return Err(bad("inference-scope=dataset conflicts with infer=false"));
@@ -664,16 +664,19 @@ fn scoped_dataset(
         ));
     }
     if let Some(access) = request.scope.access() {
-        graphs.retain(|iri| access.allows(iri));
+        graphs.retain(|iri| access.patterns.allows(iri));
     }
     graphs.sort_unstable();
     graphs.dedup();
     dataset.include_scoped_inference();
     let scope = GraphAccess {
-        graphs,
+        patterns: GraphPatterns {
+            graphs,
+            ..GraphPatterns::default()
+        },
         inferred: true,
         inferred_by_support: true,
-        ..Default::default()
+        ..GraphAccess::default()
     };
     Ok((dataset, scope))
 }

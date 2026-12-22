@@ -8,7 +8,7 @@ use std::sync::Arc;
 use nrese_engine::Transaction;
 use nrese_rdf::{GraphName, Literal, NamedNode, Quad, Triple};
 use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
-use nrese_sparql::GraphAccess;
+use nrese_sparql::{GraphAccess, GraphPatterns};
 use nrese_store::{
     DEFAULT_SHAPES_GRAPH, DeltaPlanner, GateSeverity, MutationCommand, MutationCommitReport,
     MutationError, MutationKind, MutationPipeline, MutationTicket, ReadScope, Requester, ShaclGate,
@@ -138,7 +138,10 @@ fn front_end_writes_go_through_every_gate() {
     let public_only = Requester::new(
         ReadScope::All,
         WriteScope::Graphs(Arc::new(GraphAccess {
-            prefixes: vec!["urn:g:public".to_owned()],
+            patterns: GraphPatterns {
+                prefixes: vec!["urn:g:public".to_owned()],
+                ..GraphPatterns::default()
+            },
             ..GraphAccess::default()
         })),
     );

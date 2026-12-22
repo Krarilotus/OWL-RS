@@ -352,7 +352,7 @@ fn check_writable(
     graphs.dedup();
     match graphs
         .into_iter()
-        .find(|&graph| !writable.allows_id(tx, graph))
+        .find(|&graph| !writable.patterns.allows_id(tx, graph))
     {
         None => Ok(()),
         Some(graph) => Err(crate::Refusal::Write(graph_name(tx, graph)).into()),
@@ -368,7 +368,7 @@ fn require_writable(
         return Ok(());
     };
     let graph = target.graph_name()?;
-    if writable.allows_graph(&graph) {
+    if writable.patterns.allows_graph(&graph) {
         Ok(())
     } else {
         Err(crate::Refusal::Write(graph).into())

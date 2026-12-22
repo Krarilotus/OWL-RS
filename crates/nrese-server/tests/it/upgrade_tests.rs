@@ -1162,9 +1162,12 @@ async fn a_skip_closure_a_rule_named_scm_cls_made_is_rebuilt_where_it_opens()
             let scope = match how {
                 "restricted" => {
                     nrese_store::ReadScope::Graphs(Arc::new(nrese_sparql::GraphAccess {
-                        default_graph: true,
+                        patterns: nrese_sparql::GraphPatterns {
+                            default_graph: true,
+                            ..nrese_sparql::GraphPatterns::default()
+                        },
                         inferred: true,
-                        ..Default::default()
+                        ..nrese_sparql::GraphAccess::default()
                     }))
                 }
                 _ => nrese_store::ReadScope::All,

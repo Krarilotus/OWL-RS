@@ -257,8 +257,11 @@ fn view_store(n: usize) -> Arc<StoreService> {
 /// graph out of its reach, it reads through a view of its own.
 fn open_reader() -> crate::ReadScope {
     crate::ReadScope::Graphs(Arc::new(nrese_sparql::GraphAccess {
-        graphs: vec![format!("{EX}open")],
-        default_graph: true,
+        patterns: nrese_sparql::GraphPatterns {
+            graphs: vec![format!("{EX}open")],
+            default_graph: true,
+            ..nrese_sparql::GraphPatterns::default()
+        },
         inferred: true,
         ..nrese_sparql::GraphAccess::default()
     }))

@@ -162,7 +162,7 @@ impl WriteScope {
     /// Fails unless the write may change `graph`.
     pub(crate) fn check(&self, graph: &nrese_rdf::GraphName) -> StoreResult<()> {
         match self.access() {
-            Some(access) if !access.allows_graph(graph) => {
+            Some(access) if !access.patterns.allows_graph(graph) => {
                 Err(Refusal::Write(graph.clone()).into())
             }
             _ => Ok(()),

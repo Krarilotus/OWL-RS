@@ -78,7 +78,7 @@ impl StatementPattern {
                 .collect(),
         };
         if let Some(access) = access {
-            graphs.retain(|&graph| access.allows_id(view, graph));
+            graphs.retain(|&graph| access.patterns.allows_id(view, graph));
         }
         graphs.sort_unstable();
         graphs.dedup();
@@ -225,7 +225,7 @@ fn remove_matching<T: nrese_sparql::UpdateTarget>(
                 if allowed.contains(&quad.graph) {
                     continue;
                 }
-                if !writable.allows_id(&view, quad.graph) {
+                if !writable.patterns.allows_id(&view, quad.graph) {
                     let graph = crate::mutation::command::graph_name(&*tx, quad.graph);
                     return requester.write.check(&graph);
                 }

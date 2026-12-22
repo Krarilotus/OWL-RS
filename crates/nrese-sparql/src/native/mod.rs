@@ -1822,7 +1822,7 @@ impl<'a> Context<'a> {
             dataset,
         );
         let resolved = match &options.access {
-            Some(access) => resolved.restricted(snapshot, access),
+            Some(access) => resolved.restricted(snapshot, &access.patterns),
             None => resolved,
         };
         let store_default = resolved.store_default;

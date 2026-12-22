@@ -6676,7 +6676,7 @@ fn a_merge_of_listed_graphs_takes_no_shortcut_through_other_graphs() {
 #[test]
 fn joins_over_graph_sets_by_probes_and_by_scans_equal_the_reference() {
     use nrese_rdf::NamedOrBlankNode;
-    use nrese_sparql::{GraphAccess, QueryDatasetSpecification};
+    use nrese_sparql::{GraphAccess, GraphPatterns, QueryDatasetSpecification};
     let mut rng = Rng::seeded(20_261_019);
     let (mut checked, mut probed, mut with_solutions) = (0, 0, 0);
     let covered = |checked: usize, probed: usize, with_solutions: usize| {
@@ -6760,13 +6760,16 @@ fn joins_over_graph_sets_by_probes_and_by_scans_equal_the_reference() {
                 }
                 _ => {
                     let access = GraphAccess {
-                        graphs: vec![format!("{EX}g0"), format!("{EX}g1")],
-                        default_graph: rng.below(2) == 0,
+                        patterns: GraphPatterns {
+                            graphs: vec![format!("{EX}g0"), format!("{EX}g1")],
+                            default_graph: rng.below(2) == 0,
+                            ..GraphPatterns::default()
+                        },
                         inferred: true,
                         ..GraphAccess::default()
                     };
                     let mut default: Vec<GraphName> = vec![ex("g0").into(), ex("g1").into()];
-                    if access.default_graph {
+                    if access.patterns.default_graph {
                         default.push(GraphName::DefaultGraph);
                     }
                     let oracle = QueryOptions {

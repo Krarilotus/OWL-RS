@@ -1,7 +1,7 @@
 //! The support graph sets and the closure that decides what their cap left open, when the
 //! rules change (`Supports::use_rules`) between a read's steps.
 
-use nrese_sparql::ReadView;
+use nrese_sparql::{GraphPatterns, ReadView};
 
 use super::*;
 
@@ -67,8 +67,11 @@ fn a_rule_change_during_a_read_leaves_it_its_rules_and_keeps_nothing_of_it() {
         cancellation: None,
     };
     let access = Arc::new(GraphAccess {
-        graphs: vec![format!("{EX}g16")],
-        default_graph: true,
+        patterns: GraphPatterns {
+            graphs: vec![format!("{EX}g16")],
+            default_graph: true,
+            ..GraphPatterns::default()
+        },
         inferred: true,
         inferred_by_support: true,
         ..GraphAccess::default()
@@ -116,8 +119,11 @@ fn an_updates_read_source_stops_with_its_cancellation() {
     let context = store.update_context(store.envelope(None), &cancelled);
     let reader = crate::Requester::new(
         crate::ReadScope::Graphs(Arc::new(GraphAccess {
-            graphs: vec![format!("{EX}g16")],
-            default_graph: true,
+            patterns: GraphPatterns {
+                graphs: vec![format!("{EX}g16")],
+                default_graph: true,
+                ..GraphPatterns::default()
+            },
             inferred: true,
             inferred_by_support: true,
             ..GraphAccess::default()
@@ -166,7 +172,7 @@ impl Seeded {
 fn asserted(view: &impl ReadView, access: &GraphAccess, fact: Triple) -> Asserted {
     let mut found = Asserted::Nowhere;
     for quad in view.quads_for_pattern_in(ReadModel::Asserted, &pattern(fact, GraphSelector::Any)) {
-        if access.allows_id(view, quad.graph) {
+        if access.patterns.allows_id(view, quad.graph) {
             return Asserted::InReach;
         }
         found = Asserted::OutOfReach;
@@ -294,8 +300,11 @@ fn a_pending_read_is_the_gathered_one() {
             .unwrap();
         store.use_reasoning_rules(Some(nrese_reasoner::rulesets::Ruleset::Owl2Rl.into()));
         let access = Arc::new(GraphAccess {
-            graphs: (1..=reach).map(|g| format!("urn:t:g{g}")).collect(),
-            default_graph: true,
+            patterns: GraphPatterns {
+                graphs: (1..=reach).map(|g| format!("urn:t:g{g}")).collect(),
+                default_graph: true,
+                ..GraphPatterns::default()
+            },
             inferred: true,
             inferred_by_support: seed % 2 == 0,
             ..GraphAccess::default()
@@ -343,7 +352,7 @@ fn a_pending_read_is_the_gathered_one() {
                 })() {
                     let in_view = view.contains_in(ReadModel::Inferred, &fact);
                     let of_base = tx.base().contains_in(ReadModel::Inferred, &fact);
-                    let readable = access.allows_graph(&quad.graph_name);
+                    let readable = access.patterns.allows_graph(&quad.graph_name);
                     base_inferred +=
                         usize::from(in_view && of_base && quad.graph_name.is_default_graph());
                     view_added += usize::from(in_view && !of_base && readable);
@@ -521,8 +530,11 @@ fn a_restricted_view_s_changes_are_counted_as_they_are_read() {
         "{changed} facts changed: the sets weren't updated"
     );
     let access = GraphAccess {
-        graphs: vec![format!("{EX}g16")],
-        default_graph: true,
+        patterns: GraphPatterns {
+            graphs: vec![format!("{EX}g16")],
+            default_graph: true,
+            ..GraphPatterns::default()
+        },
         inferred: true,
         inferred_by_support: true,
         ..GraphAccess::default()
@@ -651,8 +663,11 @@ fn hold(
 /// A reader of `graph` who sees what its graphs support (`by_support`), or every inference.
 fn reader_of(graph: &str, by_support: bool) -> Arc<GraphAccess> {
     Arc::new(GraphAccess {
-        graphs: vec![format!("{EX}{graph}")],
-        default_graph: true,
+        patterns: GraphPatterns {
+            graphs: vec![format!("{EX}{graph}")],
+            default_graph: true,
+            ..GraphPatterns::default()
+        },
         inferred: true,
         inferred_by_support: by_support,
         ..GraphAccess::default()

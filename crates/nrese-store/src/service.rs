@@ -3117,7 +3117,7 @@ impl StoreService {
     /// Whether the read's scope reads `target`: a graph it doesn't read doesn't exist for it.
     fn readable(&self, read: &crate::ReadContext<'_>, target: &GraphTarget) -> StoreResult<bool> {
         Ok(match read.scope.access() {
-            Some(access) => access.allows_graph(&target.graph_name()?),
+            Some(access) => access.patterns.allows_graph(&target.graph_name()?),
             None => true,
         })
     }
@@ -3379,14 +3379,14 @@ impl StoreService {
                 continue;
             }
             if graph == TermId::DEFAULT_GRAPH {
-                if access.is_none_or(|access| access.default_graph) {
+                if access.is_none_or(|access| access.patterns.default_graph) {
                     sizes.insert(0, (None, count));
                 }
                 continue;
             }
             let name = match snapshot.decode(graph) {
                 Some(nrese_rdf::Term::NamedNode(node)) => {
-                    if access.is_some_and(|access| !access.allows(node.as_str())) {
+                    if access.is_some_and(|access| !access.patterns.allows(node.as_str())) {
                         continue;
                     }
                     nrese_rdf::NamedOrBlankNode::NamedNode(node)
@@ -3590,7 +3590,7 @@ impl StoreService {
         let mut graphs = crate::statements::contexts(&self.engine.snapshot());
         if let Some(access) = scope.access() {
             graphs.retain(|graph| match graph {
-                nrese_rdf::Term::NamedNode(node) => access.allows(node.as_str()),
+                nrese_rdf::Term::NamedNode(node) => access.patterns.allows(node.as_str()),
                 _ => false,
             });
         }
@@ -5705,7 +5705,7 @@ mod context_tests {
         };
         use nrese_engine::{EncodedTriple, InferredMask};
         use nrese_reasoner::rulesets::Ruleset;
-        use nrese_sparql::{GraphAccess, QueryEvaluationError};
+        use nrese_sparql::{GraphAccess, GraphPatterns, QueryEvaluationError};
         use std::sync::Arc;
 
         let prefixes = "PREFIX : <http://example.org/> \
@@ -5803,39 +5803,45 @@ mod context_tests {
             (
                 "g1-no-inf",
                 Some(GraphAccess {
-                    graphs: vec!["urn:g1".to_owned()],
-                    prefixes: Vec::new(),
-                    default_graph: false,
+                    patterns: GraphPatterns {
+                        graphs: vec!["urn:g1".to_owned()],
+                        prefixes: Vec::new(),
+                        default_graph: false,
+                        excluded: Vec::new(),
+                        excluded_prefixes: Vec::new(),
+                    },
                     inferred: false,
                     inferred_by_support: false,
-                    excluded: Vec::new(),
-                    excluded_prefixes: Vec::new(),
                     service: false,
                 }),
             ),
             (
                 "g1-with-inf",
                 Some(GraphAccess {
-                    graphs: vec!["urn:g1".to_owned()],
-                    prefixes: Vec::new(),
-                    default_graph: true,
+                    patterns: GraphPatterns {
+                        graphs: vec!["urn:g1".to_owned()],
+                        prefixes: Vec::new(),
+                        default_graph: true,
+                        excluded: Vec::new(),
+                        excluded_prefixes: Vec::new(),
+                    },
                     inferred: true,
                     inferred_by_support: false,
-                    excluded: Vec::new(),
-                    excluded_prefixes: Vec::new(),
                     service: false,
                 }),
             ),
             (
                 "g1-by-support",
                 Some(GraphAccess {
-                    graphs: vec!["urn:g1".to_owned()],
-                    prefixes: Vec::new(),
-                    default_graph: false,
+                    patterns: GraphPatterns {
+                        graphs: vec!["urn:g1".to_owned()],
+                        prefixes: Vec::new(),
+                        default_graph: false,
+                        excluded: Vec::new(),
+                        excluded_prefixes: Vec::new(),
+                    },
                     inferred: true,
                     inferred_by_support: true,
-                    excluded: Vec::new(),
-                    excluded_prefixes: Vec::new(),
                     service: false,
                 }),
             ),

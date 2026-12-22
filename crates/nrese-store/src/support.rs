@@ -1076,7 +1076,7 @@ impl SupportSets {
         let mut readable: Kept<bool> =
             ChargedVec::with_capacity(Arc::clone(working), self.graphs.len())?;
         for &graph in self.graphs.iter() {
-            readable.push(access.allows_id(snapshot, graph))?;
+            readable.push(access.patterns.allows_id(snapshot, graph))?;
         }
         let mut visible: Kept<bool> =
             ChargedVec::with_capacity(Arc::clone(working), self.sets.sets.len())?;
@@ -1485,7 +1485,7 @@ fn asserted_counted(
         if poll.tick() {
             return None;
         }
-        if access.allows_id(view, quad.graph) {
+        if access.patterns.allows_id(view, quad.graph) {
             return Some(Asserted::InReach);
         }
         found = Asserted::OutOfReach;
@@ -2180,7 +2180,7 @@ impl Reading {
         self.access.inferred_by_support
             || snapshot
                 .named_graphs()
-                .any(|graph| !self.access.allows_id(snapshot, graph))
+                .any(|graph| !self.access.patterns.allows_id(snapshot, graph))
     }
 
     /// `snapshot`, a committed revision, as this reader reads it. Refused while the rules in
@@ -2308,6 +2308,7 @@ impl Reading {
             );
             if self
                 .access
+                .patterns
                 .allows_id(&PendingRead::new(tx, budget), quad.graph)
                 && view.contains_in(ReadModel::Inferred, &fact)
                 && !tx.base().contains_in(ReadModel::Inferred, &fact)
@@ -3076,7 +3077,7 @@ impl Supports {
         let mut readable: Kept<bool> =
             ChargedVec::with_capacity(Arc::clone(working), graphs.len())?;
         for &graph in graphs.iter() {
-            readable.push(access.allows_id(snapshot, graph))?;
+            readable.push(access.patterns.allows_id(snapshot, graph))?;
         }
         // A lookup in the closure's list, counted before it is made, then each graph entry
         // as it is read: on the reading task's poller.

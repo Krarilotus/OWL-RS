@@ -761,8 +761,8 @@ pub(crate) fn view_reason(
         }
     };
     resources.check().ok()?;
-    let allows_before = |graph| access.allows_id(tx.base(), graph);
-    let allows_after = |graph| access.allows_id(pending, graph);
+    let allows_before = |graph| access.patterns.allows_id(tx.base(), graph);
+    let allows_after = |graph| access.patterns.allows_id(pending, graph);
     let stopped = || resources.check().is_err();
     let (report, _) = introduced_in(
         tx,
