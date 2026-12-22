@@ -36,7 +36,7 @@ fn a_change_of_rights_publishes_after_a_write_publishing_under_them() {
     access
         .apply(&admin(), Change::Import(policy()), reason)
         .unwrap();
-    let dataset = StoreService::new(StoreConfig::in_memory()).unwrap();
+    let dataset = crate::StoreService::new(StoreConfig::in_memory()).unwrap();
     let mut first = dataset.engine().transaction();
     for quad in statements(0) {
         first.insert(quad.as_ref());
@@ -119,7 +119,7 @@ fn a_check_requires_the_grant_that_admitted_its_write() {
 fn a_write_refused_for_its_rights_in_quarantine_keeps_the_assessment() {
     use crate::{MutationCommand, MutationError, MutationPipeline, MutationTicket};
     use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode, rulesets::Ruleset};
-    let store = Arc::new(StoreService::new(StoreConfig::in_memory()).unwrap());
+    let store = Arc::new(crate::StoreService::new(StoreConfig::in_memory()).unwrap());
     let mut clash = store.engine().transaction();
     let nothing = NamedNode::new_unchecked("http://www.w3.org/2002/07/owl#Nothing");
     let a = NamedNode::new_unchecked("urn:x:a");
