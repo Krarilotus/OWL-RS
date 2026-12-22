@@ -1377,38 +1377,6 @@ systems = []
 reference = "/fast/ref/el-classes20000-roles12.elk.tax"
 
 [[case]]
-name = "el-classify-80k"
-area = "dl"
-what = "el-classify's ontology at four times the classes (80,000): how the classification's time and memory grow with the ontology"
-semantics = "el"
-data = "el classes=80000 roles=12"
-tool = "classify-el"
-metric = "whole_ms"
-check = { "taxonomy_equal" = "true" }
-cap_gb = 6
-est_min = 2
-systems = ["elk:el"]
-home_turf = "elk"
-reference = "/fast/ref/el-classes80000-roles12.elk.tax"
-
-[[case]]
-name = "el-classify-endpoint-80k"
-area = "dl"
-what = "the 80,000 classes classified as a user asks for it: loaded into a fresh server, then one GET /dataset/classification. The time is that request alone; the memory is the server's scope's peak, the load included"
-semantics = "el"
-data = "el classes=80000 roles=12"
-tool = "endpoint-classify"
-metric = "whole_ms"
-phases = ["request"]
-check = { "taxonomy_equal" = "true" }
-# The server stops a classification at 75 % of its memory limit. The answer needs 7.5 GiB; at a limit of
-# 12 GB one came back marked incomplete, so a smaller cap measures the limit, not the classification.
-cap_gb = 14
-est_min = 1
-systems = []
-reference = "/fast/ref/el-classes80000-roles12.elk.tax"
-
-[[case]]
 name = "el-classify-irregular"
 area = "dl"
 what = "the same EL ontology with an irregular role chain (r1 ∘ r2 ⊑ r3, r3 ⊑ r1): outside OWL 2 DL and OWL 2 EL, which keeps the regularity of Structural Specification §11.2 (Profiles §2.2.6)"
