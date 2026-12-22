@@ -81,7 +81,8 @@ fn join_readers(
 /// latencies, whether every commit was maintained incrementally (no full rematerialisation
 /// since `revision_before`), and the time of the commit that was refused, if one was (it ends
 /// the run). With `first_read` the thread that committed also reads after each commit, the
-/// queries in turn: the `first_reads` section, with the rows of all those reads together.
+/// queries in turn, and the same query once more: the `first_reads` section, with the rows of
+/// all the first reads together. What a first read waits for is what it takes above the second.
 pub fn commits(
     pipeline: &MutationPipeline,
     file: &Path,
@@ -95,7 +96,7 @@ pub fn commits(
         .filter(|_| first_read)
         .map(|q| PreparedQuery::parse(&crate::tsv_request(q)))
         .collect::<Result<_, _>>()?;
-    let (mut first_reads, mut first_rows) = (Vec::new(), 0u64);
+    let (mut first_reads, mut first_rows, mut again) = (Vec::new(), 0u64, Vec::new());
     let updates: Vec<String> = std::fs::read_to_string(file)?
         .lines()
         .filter(|l| !l.trim().is_empty())
@@ -128,11 +129,16 @@ pub fn commits(
         times.push(at.elapsed());
         if !after.is_empty() {
             let query = &after[first_reads.len() % after.len()];
-            let mut sink = CountingSink::default();
-            let at = Instant::now();
-            store.run_query(query, &CancellationToken::new(), &mut sink)?;
-            first_reads.push(at.elapsed());
-            first_rows += sink.lines.saturating_sub(1); // the TSV header
+            let read = || -> Result<(Duration, u64), Box<dyn std::error::Error>> {
+                let mut sink = CountingSink::default();
+                let at = Instant::now();
+                store.run_query(query, &CancellationToken::new(), &mut sink)?;
+                Ok((at.elapsed(), sink.lines.saturating_sub(1))) // the TSV header
+            };
+            let (first, rows) = read()?;
+            first_reads.push(first);
+            first_rows += rows;
+            again.push(read()?.0);
         }
         if let Some(run) = pipeline.last_reasoning_run() {
             inserted += run.inferred_inserted;
@@ -208,15 +214,18 @@ pub fn commits(
     let mut sections = vec![("commits", commits)];
     if !first_reads.is_empty() {
         let (p50, p99, max) = percentiles(&mut first_reads);
+        let (a50, a99, _) = percentiles(&mut again);
         eprintln!(
-            "first read after each commit: {}, p50 {p50:.3} ms, p99 {p99:.3} ms, max {max:.1} ms",
+            "first read after each commit: {}, p50 {p50:.4} ms, p99 {p99:.3} ms, max {max:.1} ms; \
+             again p50 {a50:.4} ms, p99 {a99:.3} ms",
             first_reads.len()
         );
         sections.push((
             "first_reads",
             format!(
                 "{{\"reads\": {}, \"rows\": {first_rows}, \"p50_ms\": {p50:.4}, \"p99_ms\": {p99:.4}, \
-                 \"max_ms\": {max:.3}, \"samples_ms\": [{}]}}",
+                 \"max_ms\": {max:.3}, \"again_p50_ms\": {a50:.4}, \"again_p99_ms\": {a99:.4}, \
+                 \"samples_ms\": [{}]}}",
                 first_reads.len(),
                 samples_ms(&first_reads)
             ),

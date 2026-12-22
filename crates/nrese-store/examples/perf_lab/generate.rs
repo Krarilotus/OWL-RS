@@ -692,7 +692,8 @@ fn ql_memberships(p: &Params, nt: &mut Nt, commits: &str) -> std::io::Result<Exp
 /// person with types and links and later remove them: after the last commit the store
 /// holds what it held before, so the closure must too. `schema=N`: N more classes in a
 /// tree of fan 8 under `Person`, which no commit touches; `delete=0`: the adding commits
-/// only; `links=1`: each commit is one statement, a new person's membership of a department.
+/// only; `links=1`: each commit is one statement, a new person's membership of a club, which
+/// has no other members.
 fn churn(p: &Params, nt: &mut Nt, commits: &str) -> std::io::Result<Expect> {
     let (people, changes) = (p.get("people", 200_000), p.get("changes", 1000));
     let sub = rdfs("subClassOf");
@@ -741,7 +742,7 @@ fn churn(p: &Params, nt: &mut Nt, commits: &str) -> std::io::Result<Expect> {
     let links = p.get("links", 0) == 1;
     let statements = |i: u64| {
         if links {
-            return format!("<{EX}new{i}> <{EX}memberOf> <{EX}dept{}>", i % 50);
+            return format!("<{EX}new{i}> <{EX}memberOf> <{EX}club{}>", i % 50);
         }
         format!(
             "<{EX}new{i}> a <{EX}GraduateStudent> ; <{EX}advisor> <{EX}prof{}> ; <{EX}memberOf> <{EX}dept{}>",
@@ -772,16 +773,14 @@ fn churn(p: &Params, nt: &mut Nt, commits: &str) -> std::io::Result<Expect> {
         )?;
     }
     out.flush()?;
-    // The members of department 7 a read after each adding and removing commit finds, over all
-    // of them together (a new person joins department i mod 50).
-    let in_dept7 = |n: u64| (n + 42) / 50; // of the people 0..n
-    let after_adding: u64 = (1..=changes).map(in_dept7).sum();
-    let after_removing: u64 = (1..=deletes).map(|n| in_dept7(changes) - in_dept7(n)).sum();
     let mut e = Expect::new();
-    e.insert(
-        "dept7_members_read".into(),
-        json!((changes + deletes) * in_dept7(people) + after_adding + after_removing),
-    );
+    if links {
+        // The members of club 7 a read after each commit finds, over all the commits together.
+        let joined = |n: u64| (n + 42) / 50; // of the new people 0..n
+        let adding: u64 = (1..=changes).map(joined).sum();
+        let removing: u64 = (1..=deletes).map(|n| joined(changes) - joined(n)).sum();
+        e.insert("club7_members_read".into(), json!(adding + removing));
+    }
     e.insert("people".into(), json!(people));
     e.insert(
         "commits".into(),

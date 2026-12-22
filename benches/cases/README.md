@@ -94,6 +94,8 @@ Paths in a perf-lab result: `reason.inferred`, `reason.rounds`, `reason.p50_ms`,
   none of `commits.p50_ms`'s).
 - `first_reads.p50_ms`, `first_reads.p99_ms`, `first_reads.rows`: with `--first-read`, the query
   run right after each commit by the thread that committed, and the rows of all those reads.
+  `first_reads.again_p50_ms`: the same query once more on the same revision, so that a first read's
+  wait can be told from the query's own cost.
 - `answers.QUERY`: a digest of the query's whole answer as it is written, in its order. For a
   query whose `ORDER BY` fixes one answer: a tie it leaves open would make a legal answer wrong.
   Writing it runs the query once more after its timed runs.

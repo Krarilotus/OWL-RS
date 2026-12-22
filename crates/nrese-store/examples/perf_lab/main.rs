@@ -69,7 +69,8 @@
 //!   threads running the query set meanwhile; after the commits the closure is computed
 //!   afresh and must have the same size. A commit that is refused ends them, its time apart
 //!   (`refused_ms`). With `--first-read` the thread that commits runs one query of the set right
-//!   after each commit, timed apart (`first_reads`): what a reader waits for the new revision.
+//!   after each commit, then the same once more, timed apart (`first_reads`): what a reader
+//!   waits for the new revision.
 //!   `--clients N` runs the query set on N threads for `--duration-s`. `--threads N` sizes the thread pool (1: single-threaded). `--export`
 //!   writes the store's statements, inferred ones included, as N-Triples (the closure the
 //!   stores without reasoning load). `--canonicalize` canonicalises blank nodes.
