@@ -1,0 +1,326 @@
+//! What a failed write tells its caller: nothing changed, the change is installed and a later
+//! step failed, or it is unknown. Each test reads the store first, then the answer.
+
+use std::io::ErrorKind;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
+use std::sync::Arc;
+
+use nrese_engine::EngineError;
+use nrese_engine::fault_points::{BulkInstallFailure, fail_dir_sync_of};
+use nrese_reasoner::rulesets::Ruleset;
+use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
+use tempfile::TempDir;
+
+use crate::metadata::tests::FAIL_DIR_SYNC;
+use crate::service::hooks;
+use crate::{
+    BulkLoadRequest, GraphTarget, InvalidStatements, LoadProgress, MutationCommand, MutationError,
+    MutationPipeline, MutationTicket, Publication, Readmission, RecordPublication, Requester,
+    SparqlUpdateRequest, StoreConfig, StoreError, StoreService, WriteEffect,
+};
+
+const TYPE: &str = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>";
+const FIDO: &str = "<http://example.org/fido> a <http://example.org/Dog>";
+const REX: &str = "<http://example.org/rex> a <http://example.org/Dog>";
+
+fn dog(name: &str) -> String {
+    format!("<http://example.org/{name}> {TYPE} <http://example.org/Dog> .\n")
+}
+
+/// `x` is in two disjoint classes.
+fn clash() -> String {
+    format!(
+        "<http://example.org/A> <http://www.w3.org/2002/07/owl#disjointWith> <http://example.org/B> .\n\
+         <http://example.org/x> {TYPE} <http://example.org/A> .\n\
+         <http://example.org/x> {TYPE} <http://example.org/B> .\n"
+    )
+}
+
+fn open(dir: &TempDir) -> Arc<StoreService> {
+    Arc::new(StoreService::new(StoreConfig::on_disk(root(dir))).expect("open store"))
+}
+
+fn root(dir: &TempDir) -> std::path::PathBuf {
+    dir.path().join("store")
+}
+
+fn request(dir: &Path, data: &str, invalid: InvalidStatements) -> BulkLoadRequest {
+    let file = dir.join("data.nt");
+    std::fs::write(&file, data).expect("write data");
+    BulkLoadRequest {
+        files: vec![file],
+        replace: false,
+        graph: GraphTarget::DefaultGraph,
+        invalid: Some(invalid),
+    }
+}
+
+fn load(store: &StoreService, dir: &TempDir, data: &str) {
+    let request = request(dir.path(), data, InvalidStatements::Quarantine);
+    store.bulk_load(&request).expect("seed load");
+}
+
+fn pipeline(store: &Arc<StoreService>, mode: ReasoningMode) -> MutationPipeline {
+    let reasoner = ReasonerService::new(ReasonerConfig::for_mode(mode));
+    MutationPipeline::new(Arc::clone(store), Arc::new(reasoner))
+}
+
+fn update(
+    pipeline: &MutationPipeline,
+    ticket: &MutationTicket,
+    text: &str,
+) -> Result<crate::MutationCommitReport, MutationError> {
+    let command = MutationCommand::Update(SparqlUpdateRequest::new(text));
+    pipeline.apply(command, &Requester::all(), ticket)
+}
+
+fn holds(store: &StoreService, pattern: &str) -> bool {
+    let answer = store
+        .execute_query_str(&format!("ASK {{ {pattern} }}"))
+        .expect("ask");
+    String::from_utf8_lossy(&answer.payload).contains("true")
+}
+
+fn says_installed(error: &impl std::fmt::Display, revision: u64) {
+    let told = error.to_string();
+    assert!(
+        told.contains(&format!("published at revision {revision}")),
+        "the error must say that revision {revision} is installed: {told}"
+    );
+}
+
+/// An I/O error before a load's install (its old reasoning marker can't be removed durably):
+/// the store is as it was, and the error claims no install.
+#[test]
+fn a_load_that_fails_before_its_install_changed_nothing() {
+    let dir = TempDir::new().expect("dir");
+    let store = open(&dir);
+    load(&store, &dir, &dog("fido"));
+    store.rematerialise(Ruleset::Rdfs).expect("rematerialise");
+    let before = store.current_revision();
+    let progress = LoadProgress::default();
+    let request = request(dir.path(), &dog("rex"), InvalidStatements::Strict);
+
+    FAIL_DIR_SYNC.set(true);
+    let result = store.bulk_load_with(&request, &progress);
+    FAIL_DIR_SYNC.set(false);
+
+    assert_eq!(store.current_revision(), before);
+    assert!(holds(&store, FIDO) && !holds(&store, REX));
+    assert_eq!(progress.load_effect(), WriteEffect::NothingPublished);
+    let error = result.expect_err("the load fails");
+    assert!(
+        matches!(error, StoreError::Engine(EngineError::Io(_))),
+        "{error:?}"
+    );
+}
+
+/// The same kind of error after a load's install: the store holds the data, and the error says
+/// so with the revision. Its kind alone can't tell the two apart.
+#[test]
+fn a_load_that_fails_after_its_install_names_the_revision() {
+    let dir = TempDir::new().expect("dir");
+    let store = open(&dir);
+    let revision = store.current_revision() + 1;
+    let request = request(dir.path(), &dog("rex"), InvalidStatements::Strict);
+
+    let _fault = BulkInstallFailure::arm(&root(&dir));
+    let result = store.bulk_load(&request);
+
+    assert_eq!(store.current_revision(), revision);
+    assert!(holds(&store, REX));
+    says_installed(&result.expect_err("the load fails"), revision);
+}
+
+/// A load whose checkpoint is in place but not made durable: the old data is served, and the
+/// error is the engine's own word that the outcome is unknown.
+#[test]
+fn a_load_whose_commit_is_uncertain_is_told_as_unknown() {
+    let dir = TempDir::new().expect("dir");
+    let store = open(&dir);
+    load(&store, &dir, &dog("fido"));
+    let before = store.current_revision();
+    let request = request(dir.path(), &dog("rex"), InvalidStatements::Strict);
+
+    fail_dir_sync_of(Some((&root(&dir), ErrorKind::Other)));
+    let result = store.bulk_load(&request);
+    fail_dir_sync_of(None);
+
+    assert_eq!(store.current_revision(), before);
+    assert!(holds(&store, FIDO) && !holds(&store, REX));
+    let error = result.expect_err("the load fails");
+    assert!(
+        matches!(error, StoreError::Engine(EngineError::CommitUnsettled { revision }) if revision == before + 1),
+        "{error:?}"
+    );
+}
+
+/// An I/O error before an update's commit (the marker of reasoning it doesn't maintain can't be
+/// removed durably): the store is as it was, and the error claims no install.
+#[test]
+fn an_update_that_fails_before_its_install_changed_nothing() {
+    let dir = TempDir::new().expect("dir");
+    let store = open(&dir);
+    load(&store, &dir, &dog("fido"));
+    store.rematerialise(Ruleset::Rdfs).expect("rematerialise");
+    let before = store.current_revision();
+    let pipeline = pipeline(&store, ReasoningMode::Disabled);
+    let ticket = MutationTicket::new();
+
+    FAIL_DIR_SYNC.set(true);
+    let result = update(&pipeline, &ticket, &format!("INSERT DATA {{ {REX} }}"));
+    FAIL_DIR_SYNC.set(false);
+
+    assert_eq!(store.current_revision(), before);
+    assert!(!holds(&store, REX));
+    assert_eq!(ticket.write_effect(), WriteEffect::NothingPublished);
+    let error = result.expect_err("the update fails");
+    assert!(
+        matches!(
+            error,
+            MutationError::Store {
+                source: StoreError::Io(_),
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+}
+
+/// A repair of an inconsistent store commits, then the check of the whole store after it
+/// fails: the repair is in the store, and the error says so with the repair's revision.
+#[test]
+fn an_update_whose_later_step_fails_names_its_revision() {
+    let dir = TempDir::new().expect("dir");
+    let store = open(&dir);
+    load(&store, &dir, &clash());
+    store.rematerialise(Ruleset::Owl2Rl).expect("rematerialise");
+    assert!(store.is_quarantined());
+    let pipeline = pipeline(&store, ReasoningMode::Owl2Rl);
+    let ticket = MutationTicket::new();
+    let clashing = "<http://example.org/x> a <http://example.org/B>";
+
+    hooks::BEFORE_REVALIDATION.set(Some(Box::new(|| FAIL_DIR_SYNC.set(true))));
+    let result = update(&pipeline, &ticket, &format!("DELETE DATA {{ {clashing} }}"));
+    hooks::BEFORE_REVALIDATION.set(None);
+    FAIL_DIR_SYNC.set(false);
+
+    assert!(!holds(&store, clashing));
+    let revision = ticket.write_effect().revision().expect("the repair's own");
+    says_installed(&result.expect_err("the later step fails"), revision);
+}
+
+/// The first update after a load rebuilds the inferences, and that rebuild's outcome is
+/// uncertain: the update is not in the store, and it is told as unknown.
+#[test]
+fn an_update_whose_rebuild_is_uncertain_is_told_as_unknown() {
+    let dir = TempDir::new().expect("dir");
+    let store = open(&dir);
+    load(&store, &dir, &dog("fido"));
+    let before = store.current_revision();
+    let pipeline = pipeline(&store, ReasoningMode::Rdfs);
+
+    fail_dir_sync_of(Some((&root(&dir), ErrorKind::Other)));
+    let result = update(
+        &pipeline,
+        &MutationTicket::new(),
+        &format!("INSERT DATA {{ {REX} }}"),
+    );
+    fail_dir_sync_of(None);
+
+    assert_eq!(store.current_revision(), before);
+    assert!(!holds(&store, REX));
+    let error = result.expect_err("the update fails");
+    assert!(
+        matches!(
+            error,
+            MutationError::Store {
+                source: StoreError::Engine(EngineError::CommitUnsettled { .. }),
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+}
+
+/// The rebuild before an update installs its inferences and then fails: the update itself
+/// changed nothing, so its error claims no install.
+#[test]
+fn an_update_refused_after_its_rebuild_claims_no_install() {
+    let dir = TempDir::new().expect("dir");
+    let store = open(&dir);
+    load(&store, &dir, &dog("fido"));
+    let before = store.current_revision();
+    let pipeline = pipeline(&store, ReasoningMode::Rdfs);
+    let ticket = MutationTicket::new();
+
+    FAIL_DIR_SYNC.set(true);
+    let result = update(&pipeline, &ticket, &format!("INSERT DATA {{ {REX} }}"));
+    FAIL_DIR_SYNC.set(false);
+
+    assert!(store.current_revision() > before, "the rebuild installed");
+    assert!(!holds(&store, REX));
+    assert_eq!(ticket.write_effect(), WriteEffect::NothingPublished);
+    let told = result.expect_err("the update fails").to_string();
+    assert!(!told.contains("published"), "{told}");
+}
+
+/// A quarantined statement is admitted into an inconsistent store, and the check after that
+/// commit fails: the statement is in the store and no longer open, and the error names the
+/// revision.
+#[test]
+fn a_readmission_whose_later_step_fails_is_still_resolved() {
+    let dir = TempDir::new().expect("dir");
+    let store = open(&dir);
+    load(&store, &dir, &format!("{}not a statement\n", clash()));
+    store.rematerialise(Ruleset::Owl2Rl).expect("rematerialise");
+    let quarantine = store.quarantine();
+    let open = quarantine.list(&Default::default()).expect("list");
+    assert_eq!((open.len(), quarantine.open_count()), (1, 1));
+    let pipeline = pipeline(&store, ReasoningMode::Owl2Rl);
+    let ticket = MutationTicket::new();
+    let readmission = Readmission {
+        text: Some(dog("rex")),
+        ..Default::default()
+    };
+
+    hooks::BEFORE_REVALIDATION.set(Some(Box::new(|| FAIL_DIR_SYNC.set(true))));
+    let id = &open[0].statement.id;
+    let result = crate::readmit(&pipeline, &Requester::all(), &ticket, id, &readmission);
+    hooks::BEFORE_REVALIDATION.set(None);
+    FAIL_DIR_SYNC.set(false);
+
+    assert!(holds(&store, REX));
+    assert_eq!(quarantine.open_count(), 0, "the statement is resolved");
+    let again = crate::readmit(
+        &pipeline,
+        &Requester::all(),
+        &MutationTicket::new(),
+        id,
+        &readmission,
+    );
+    assert!(again.is_err(), "it can't be admitted twice: {again:?}");
+    let revision = ticket.write_effect().revision().expect("the admission's");
+    says_installed(&result.expect_err("the later step fails"), revision);
+}
+
+/// A write route that installs and never reads its publication record would tell a later
+/// failure as if nothing had changed. Any test that runs such a route fails, with no list of
+/// routes: here one that forgets, and the same one reading its record.
+#[test]
+fn a_route_that_never_reads_its_record_fails_the_test_that_runs_it() {
+    let store = StoreService::new(StoreConfig::in_memory()).expect("store");
+    let install = |record: &RecordPublication| {
+        store
+            .rematerialise_noted(Ruleset::Rdfs, nrese_reasoner::eval::NEVER, Some(record))
+            .expect("rematerialise");
+    };
+    let forgets = catch_unwind(AssertUnwindSafe(|| {
+        install(&RecordPublication::default());
+    }));
+    assert!(forgets.is_err(), "the forgotten record went unnoticed");
+    let (answer, record) = Publication::record();
+    install(&record);
+    assert!(answer.effect().revision().is_some());
+}

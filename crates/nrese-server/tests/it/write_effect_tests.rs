@@ -1,0 +1,227 @@
+//! What a client is told of a write whose steps don't all succeed: an import whose quarantine
+//! record fails after the load, and a refusal in the first write after a load.
+
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode};
+use nrese_reasoner::{ReasonerConfig, ReasoningMode};
+use nrese_server::policy::PolicyConfig;
+use nrese_store::{
+    BulkLoadRequest, GateSeverity, GraphTarget, InvalidStatements, ShaclGate, StoreConfig,
+    UndecidedPolicy,
+};
+use serde_json::Value;
+use tokio::time::{Instant, sleep};
+use tower::util::ServiceExt;
+
+use crate::access_control_tests::{policy_of, token};
+use crate::engine_api_tests::send;
+use crate::support::{body_text, test_state_with_store_config};
+
+const IMPORT: &str = "/api/v1/repositories/nrese/import";
+
+const BASELINE: &str = concat!(
+    "<http://example.org/Dog> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <http://example.org/Animal> .\n",
+    "<http://example.org/fido> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/Dog> .\n",
+);
+
+const MIXED_ADDITION: &str = concat!(
+    "<http://example.org/rex> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/Dog> .\n",
+    "not a statement\n",
+);
+
+async fn animals(app: &Router) -> BTreeSet<String> {
+    let (status, body) = send(
+        app,
+        Method::POST,
+        "/api/v1/repositories/nrese/query",
+        Some("application/sparql-query"),
+        "SELECT ?x WHERE { ?x a <http://example.org/Animal> }",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let answer: Value = serde_json::from_str(&body).unwrap();
+    answer["results"]["bindings"]
+        .as_array()
+        .expect("bindings")
+        .iter()
+        .filter_map(|row| row["x"]["value"].as_str().map(str::to_owned))
+        .collect()
+}
+
+async fn ended_job(app: &Router, started: &str) -> Value {
+    let started: Value = serde_json::from_str(started).unwrap();
+    let path = started["path"].as_str().expect("job path");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (status, body) = send(app, Method::GET, path, None, "").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let job: Value = serde_json::from_str(&body).unwrap();
+        if job["state"] != "running" || Instant::now() >= deadline {
+            return job;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// An import's load is installed, then its quarantine record can't be kept: the inferences are
+/// still recomputed before the answer, so a query misses nothing, and the answer still names
+/// the load and the quarantine's failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_import_whose_quarantine_record_fails_still_recomputes_the_inferences() {
+    for asynchronous in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state_with_store_config(
+            StoreConfig::on_disk(dir.path()),
+            PolicyConfig::default(),
+            ReasonerConfig::for_mode(ReasoningMode::Owl2Rl),
+        )
+        .unwrap();
+        let store = state.store();
+        let app = nrese_server::build_app(state);
+        let ntriples = Some("application/n-triples");
+        let (status, body) = send(&app, Method::POST, IMPORT, ntriples, BASELINE).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        store.quarantine().fail_next_placement_sync();
+        let load_revision = store.current_revision() + 1;
+        let uri = format!("{IMPORT}?async={asynchronous}");
+        let (status, body) = send(&app, Method::POST, &uri, ntriples, MIXED_ADDITION).await;
+        let (load_effect, told) = if asynchronous {
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+            let job = ended_job(&app, &body).await;
+            let report = &job["report"];
+            (report["load_effect"].clone(), report["warning"].clone())
+        } else {
+            let problem: Value = serde_json::from_str(&body).unwrap();
+            (problem["load_effect"].clone(), problem["detail"].clone())
+        };
+
+        let expected = ["fido", "rex"].map(|name| format!("http://example.org/{name}"));
+        assert_eq!(
+            animals(&app).await,
+            BTreeSet::from(expected),
+            "async={asynchronous}: right after the import"
+        );
+        assert_eq!(load_effect["revision"], load_revision, "{load_effect}");
+        assert!(
+            told.as_str()
+                .unwrap_or_default()
+                .contains("quarantine record couldn't be kept"),
+            "async={asynchronous}: {told}"
+        );
+    }
+}
+
+const POLICY: &str = r#"
+default = "deny"
+
+[[role]]
+name = "analyst"
+read = ["http://example.org/g/*"]
+write = ["http://example.org/g/analyst"]
+default_graph = "read"
+"#;
+
+const SHAPES: &str = concat!(
+    "@prefix ex: <http://example.org/> .\n",
+    "@prefix sh: <http://www.w3.org/ns/shacl#> .\n",
+    "ex:PersonShape a sh:NodeShape ; sh:targetClass ex:Person ;\n",
+    "  sh:property [ sh:path ex:name ; sh:minCount 1 ; sh:message \"a person needs a name\" ] .\n",
+);
+
+/// The status and problem of a request by `role`, without the request's own id.
+async fn answered(
+    app: &Router,
+    role: &str,
+    (method, uri, content_type): (Method, &str, &str),
+    body: &str,
+) -> (StatusCode, Value) {
+    let request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("authorization", format!("Bearer {}", token(&[role])))
+        .header("content-type", content_type)
+        .body(Body::from(body.to_owned()))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let text = body_text(response).await.unwrap();
+    let mut problem = serde_json::from_str(&text).unwrap_or(Value::String(text));
+    if let Some(problem) = problem.as_object_mut() {
+        problem.remove("request_id");
+    }
+    (status, problem)
+}
+
+/// The first write after a load recomputes the inferences before it is judged. Refused then,
+/// it is answered as the same write is with no recomputation before it: the request's own
+/// fault, with the same words.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_in_the_first_write_after_a_load_is_just_that_refusal() {
+    let nameless = "INSERT DATA { <http://example.org/a> a <http://example.org/Person> }";
+    let elsewhere = "INSERT DATA { GRAPH <http://example.org/g/other> { <http://example.org/a> <http://example.org/p> 1 } }";
+    for (case, role, update, expected) in [
+        (
+            "a syntax error",
+            "nrese.admin",
+            "THIS IS NOT SPARQL",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "a SHACL refusal",
+            "nrese.admin",
+            nameless,
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "a missing right",
+            "analyst",
+            elsewhere,
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = StoreConfig::on_disk(dir.path().join("store"));
+        config.shacl_gate = ShaclGate::Enforce(GateSeverity::Violation);
+        config.gates_undecided = UndecidedPolicy::Mark;
+        let state = test_state_with_store_config(
+            config,
+            policy_of(POLICY).unwrap(),
+            ReasonerConfig::for_mode(ReasoningMode::Rdfs),
+        )
+        .unwrap();
+        let store = state.store();
+        let app = nrese_server::build_app(state);
+        let shapes = (
+            Method::PUT,
+            "/api/v1/repositories/nrese/shapes",
+            "text/turtle",
+        );
+        let (status, body) = answered(&app, "nrese.admin", shapes, SHAPES).await;
+        assert!(status.is_success(), "{status}: {body}");
+        let seed = dir.path().join("seed.nt");
+        std::fs::write(&seed, BASELINE).unwrap();
+        store
+            .bulk_load(&BulkLoadRequest {
+                files: vec![seed],
+                replace: false,
+                graph: GraphTarget::DefaultGraph,
+                invalid: Some(InvalidStatements::Strict),
+            })
+            .unwrap();
+
+        let loaded = store.current_revision();
+        let route = || (Method::POST, "/dataset/update", "application/sparql-update");
+        let first = answered(&app, role, route(), update).await;
+        let rebuilt = store.current_revision();
+        assert!(rebuilt > loaded, "{case}: the first write recomputes");
+        let second = answered(&app, role, route(), update).await;
+        assert_eq!(store.current_revision(), rebuilt, "{case}: only the first");
+        assert_eq!(first.0, expected, "{case}: {}", first.1);
+        assert_eq!(first, second, "{case}");
+    }
+}

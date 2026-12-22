@@ -259,4 +259,19 @@ mod tests {
             }
         );
     }
+
+    /// A pipeline route that commits and never tells its result by its ticket would tell a
+    /// later failure as if nothing had changed: any test that runs such a route fails.
+    #[test]
+    fn a_commit_whose_ticket_is_never_read_fails_the_test_that_runs_it() {
+        let store = crate::StoreService::new(crate::StoreConfig::in_memory()).unwrap();
+        let receipt = store.published_receipt();
+        let forgets = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let ticket = MutationTicket::new();
+            let report = super::MutationCommitReport::Applied { revision: 0 };
+            let tx = store.engine().transaction();
+            super::publishing(&ticket, report, tx, receipt, |tx| tx.commit()).unwrap();
+        }));
+        assert!(forgets.is_err(), "the forgotten ticket went unnoticed");
+    }
 }
