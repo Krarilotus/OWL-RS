@@ -100,6 +100,16 @@ class CompeteJobs(unittest.TestCase):
         self.assertEqual([entry.split(" (")[0] for entry in sorted(skipped)], ["mixed graphdb:plain", "mixed qlever:rewritten"])
         self.assertNotIn("graphdb", " ".join(" ".join(step(job)) for job in jobs))
 
+    def test_a_licensed_system_is_the_registry_s_word_whichever_it_is(self):
+        # suite/systems.toml `publish`: permission. A list beside it had left one of them out.
+        import tomllib
+        registry = tomllib.loads((fast.ROOT / "benches/suite/systems.toml").read_text(encoding="utf-8"))
+        licensed = sorted(name for name, system in registry.items() if system.get("publish") == "permission")
+        self.assertGreater(len(licensed), 3)
+        for name in licensed:
+            jobs, (entry,) = made({**CASE, "systems": [f"{name}:plain"]})
+            self.assertEqual((jobs, entry), ([], f"mixed {name}:plain (licensed; fast.py compete --licensed)"))
+
     def test_a_case_with_no_runner_writes_no_job_and_is_listed_with_its_reason(self):
         # Spec: PROTOCOL.md section 3, a pairing that can't run is reported as such. A job for it would only take a
         # host and end without a statement, as one did for a series of commits.
