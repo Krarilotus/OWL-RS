@@ -124,6 +124,15 @@ pub enum StoreError {
     /// reading ([`crate::StoreService::replication_log`]).
     #[error("a primary under `reasoner.equality = \"compact\"` serves no replica in this release")]
     CompactPrimary,
+    /// A primary's log given to a store that isn't a read replica
+    /// ([`crate::StoreConfig::replica`]): refused before anything of the store changes
+    /// ([`crate::StoreService::apply_replication_log`]).
+    #[error("a primary's log is applied only on a read replica; nothing was applied")]
+    NotAReplica,
+    /// A scratch store asked for on disk ([`crate::SystemStore::new`]): it is in memory, and
+    /// the server's own state is opened only beside its repository.
+    #[error("a scratch store is in memory only; nothing was opened")]
+    ScratchOnDisk,
     /// Under `owl2-dl` with exact answers asked for (`dl.answers = exact`), or for an OWL 2
     /// DL explanation that wasn't decided, or for a statement the rules' search found no
     /// derivation of within its limit: the store can't prove the answers complete, for the
@@ -372,6 +381,8 @@ impl StoreError {
             | Self::ClassificationCancelled
             | Self::NotRematerialised { .. }
             | Self::CompactPrimary
+            | Self::NotAReplica
+            | Self::ScratchOnDisk
             // Answered by the transport as what it is (the query is fine; its answers
             // can't be proven complete).
             | Self::Incomplete(_) => false,

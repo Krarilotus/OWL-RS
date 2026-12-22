@@ -25,7 +25,7 @@ use nrese_exec::Envelope;
 
 use super::{AccessError, AccessState, Level, Principal};
 use crate::query_executor::ParseCharge;
-use crate::{NamespaceMap, SparqlUpdateRequest, StoreService};
+use crate::{NamespaceMap, SparqlUpdateRequest, SystemStore};
 
 /// The graph of the saved queries in the system store.
 pub const QUERIES_GRAPH: &str = "urn:nrese:system:queries";
@@ -229,7 +229,7 @@ fn quads(query: &SavedQuery) -> Vec<Quad> {
 }
 
 /// The saved queries in the system store.
-pub(super) fn load(store: &StoreService) -> Result<Queries, AccessError> {
+pub(super) fn load(store: &SystemStore) -> Result<Queries, AccessError> {
     let quads = store
         .statements(
             &crate::ReadContext::all().infer(false),
