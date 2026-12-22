@@ -1895,14 +1895,15 @@ fn a_search_reads_its_list_across_a_filter_with_a_group_inside() {
 }
 
 /// Spec: SPARQL 1.1 §18.2.2.6: two groups side by side are joined, which the hits of a search
-/// in one can start (`search_results_seed_the_joins`): of 5,000 labels one is the hit's, and
-/// no step reads more rows than that, whichever group is written first.
+/// in one can start (`search_results_seed_the_joins`): of 5,000 labels, types and edges one is
+/// the hit's, and no step reads more rows than that, however many groups each hang on the one
+/// before and whichever is written first.
 #[test]
 fn a_group_beside_a_search_is_reached_from_its_hits() {
     let labels: String = (0..5000)
         .map(|i| match i {
-            4321 => "ex:s4321 rdfs:label \"needle\" .\n".to_owned(),
-            i => format!("ex:s{i} rdfs:label \"hay {i}\" .\n"),
+            4321 => "ex:s4321 rdfs:label \"needle\" ; a ex:T ; ex:p ex:o4321 .\n".to_owned(),
+            i => format!("ex:s{i} rdfs:label \"hay {i}\" ; a ex:T ; ex:p ex:o{i} .\n"),
         })
         .collect();
     let engine = engine_of(&format!(
@@ -1915,6 +1916,8 @@ fn a_group_beside_a_search_is_reached_from_its_hits() {
     for query in [
         "SELECT ?s { { ?o bds:search \"needle\" } { ?s rdfs:label ?o } }",
         "SELECT ?s { { ?s rdfs:label ?o } { ?o bds:search \"needle\" } }",
+        "SELECT ?s { { ?o bds:search \"needle\" } { ?s rdfs:label ?o } { ?s a ex:T } { ?s ex:p ?x } }",
+        "SELECT ?s { { ?s ex:p ?x } { ?s a ex:T } { ?s rdfs:label ?o } { ?o bds:search \"needle\" } }",
     ] {
         assert_eq!(
             rows(&engine, query, &options),
