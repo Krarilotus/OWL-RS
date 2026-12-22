@@ -130,6 +130,13 @@ pub(crate) struct LoadRun<'a> {
     publication: RecordPublication,
 }
 
+impl LoadRun<'_> {
+    /// The load's result, read against its record once, at its end.
+    pub(crate) fn told<T>(&self, result: StoreResult<T>) -> StoreResult<T> {
+        self.publication.told(result)
+    }
+}
+
 impl LoadProgress {
     pub(crate) fn begin(&self) -> LoadRun<'_> {
         let (answer, publication) = Publication::record();
@@ -291,13 +298,7 @@ pub(crate) fn bulk_load(
     let quarantined = collector
         .map(|collector| collector.commit(published))
         .transpose()
-        .map_err(|error| match published {
-            true => StoreError::LoadPublished {
-                revision: summary.revision,
-                reason: error,
-            },
-            false => StoreError::LoadQuarantineNotRecorded(error),
-        })?
+        .map_err(StoreError::LoadQuarantineNotRecorded)?
         .unwrap_or_default();
     if quarantined.count > 0 {
         tracing::warn!(

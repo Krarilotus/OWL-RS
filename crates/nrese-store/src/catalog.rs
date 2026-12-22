@@ -1011,7 +1011,7 @@ impl Catalog {
                 }
                 error
             };
-            match settle(&store, &reasoner, Some(recording)) {
+            match recording.told(settle(&store, &reasoner, Some(recording))) {
                 Ok(()) => {}
                 // One commit that didn't happen: the inferences are the old ones. A stop for
                 // the process's memory is told as one: nothing was published. If the store

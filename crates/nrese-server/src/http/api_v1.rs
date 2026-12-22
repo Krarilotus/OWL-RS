@@ -970,7 +970,7 @@ pub async fn import(
                         error.unpublished_message("send", Some(state.repositories().data_dir())),
                     )
                 }
-                ImportIssue::Load(error @ nrese_store::StoreError::LoadPublished { .. }) => {
+                ImportIssue::Load(error) if error.unkept_quarantine().is_some() => {
                     ApiError::internal(error.to_string())
                 }
                 ImportIssue::Load(error) if error.is_term_too_deep() => {
@@ -1019,7 +1019,10 @@ fn after_load(
     issue: Option<&nrese_store::StoreError>,
 ) -> Option<String> {
     let revision = load.revision()?;
-    let detail = issue.map_or_else(String::new, |issue| format!("{issue}. "));
+    let detail = match issue {
+        Some(nrese_store::StoreError::Installed { cause, .. }) => format!("{cause}. "),
+        _ => String::new(),
+    };
     Some(format!(
         "the load was published at revision {revision}, then the import stopped. {detail}Don't {retry} it again."
     ))
@@ -1051,7 +1054,11 @@ fn import_worker(
     let store = state.store();
     let loaded = store
         .bulk_load_with(request, progress)
-        .map_err(ImportIssue::Load)?;
+        .map_err(ImportIssue::Load);
+    // A load that is installed needs its inferences, whatever failed after it.
+    if progress.load_effect().revision().is_none() && loaded.is_err() {
+        return loaded.map(|loaded| (loaded, None));
+    }
     #[cfg(feature = "fault-points")]
     store.load_panic_point(nrese_store::LoadPanic::AfterReturn);
     drop(remove);
@@ -1059,11 +1066,13 @@ fn import_worker(
     let reasoning = state
         .repositories()
         .rebuild_registered(state.repository_id(), None)
-        .map_err(|error| ImportIssue::Settle {
-            revision: loaded.revision,
-            quarantined: loaded.load.clone(),
-            error,
-        })?;
+        .inspect_err(|error| tracing::error!(%error, "reasoning after an import's load failed"));
+    let loaded = loaded?;
+    let reasoning = reasoning.map_err(|error| ImportIssue::Settle {
+        revision: loaded.revision,
+        quarantined: loaded.load.clone(),
+        error,
+    })?;
     Ok((loaded, reasoning))
 }
 
@@ -1136,19 +1145,23 @@ fn start_import(
                 serde_json::to_value(import_report(&loaded, reasoning.as_ref(), load))
                     .map_err(|error| JobFailure::Failed(error.to_string()))
             }
-            Err(ImportIssue::Load(nrese_store::StoreError::LoadPublished { revision, reason })) => {
-                let warning = format!(
-                    "the quarantine record couldn't be kept: {reason}.{} Don't {retry} it again.",
-                    reason.published_note()
-                );
-                Ok(
-                    serde_json::json!({ "revision": revision, "warning": warning, "load_effect": load }),
-                )
-            }
-            Err(ImportIssue::Load(error)) => Err(match after_load(load, retry, Some(&error)) {
-                Some(detail) => JobFailure::Failed(detail),
-                None => JobFailure::of_load(error, retry, Some(state.repositories().data_dir())),
-            }),
+            Err(ImportIssue::Load(error)) => match error.unkept_quarantine() {
+                Some((revision, reason)) => {
+                    let warning = format!(
+                        "the quarantine record couldn't be kept: {reason}.{} Don't {retry} it again.",
+                        reason.published_note()
+                    );
+                    Ok(
+                        serde_json::json!({ "revision": revision, "warning": warning, "load_effect": load }),
+                    )
+                }
+                None => Err(match after_load(load, retry, Some(&error)) {
+                    Some(detail) => JobFailure::Failed(detail),
+                    None => {
+                        JobFailure::of_load(error, retry, Some(state.repositories().data_dir()))
+                    }
+                }),
+            },
             // A load that published and quarantined nothing is told by its reasoning's error
             // alone: there is nothing it must not be sent again for.
             Err(ImportIssue::Settle {

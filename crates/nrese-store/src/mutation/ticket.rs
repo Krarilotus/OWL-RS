@@ -1,11 +1,11 @@
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use nrese_engine::{CommitSummary, EngineError, Transaction};
 use nrese_sparql::CancellationToken;
 
-use super::{MutationCommitReport, MutationError};
-use crate::{Receipt, WriteEffect};
+use super::{MutationCommitReport, MutationError, MutationKind};
+use crate::{Receipt, StoreError, WriteEffect};
 
 type RightsHeld<'a> = std::sync::RwLockReadGuard<'a, Arc<crate::access::AccessState>>;
 
@@ -32,6 +32,21 @@ struct Record {
     report: OnceLock<MutationCommitReport>,
     revision: AtomicU64,
     publication: OnceLock<(u64, Receipt)>,
+    /// The pipeline told its result ([`MutationTicket::told`]).
+    told: AtomicBool,
+}
+
+/// As a publication record's: a commit whose route never told its result by this record fails
+/// any test that runs it.
+impl Drop for Record {
+    fn drop(&mut self) {
+        debug_assert!(
+            self.state.load(Ordering::Relaxed) != PUBLISHED
+                || self.told.load(Ordering::Relaxed)
+                || std::thread::panicking(),
+            "a write route committed and never read its ticket"
+        );
+    }
 }
 
 /// Records the race between a cancellation, a known error and the claim to commit,
@@ -163,6 +178,27 @@ impl MutationTicket {
             .get()
             .cloned()
             .map(|report| report.committed(revision))
+    }
+
+    /// `result` as the pipeline tells it, called once at its end: an error after the commit was
+    /// installed says so, whatever its kind.
+    pub(super) fn told<T>(
+        &self,
+        kind: MutationKind,
+        result: Result<T, MutationError>,
+    ) -> Result<T, MutationError> {
+        self.record.told.store(true, Ordering::Relaxed);
+        let Some(revision) = self.write_effect().revision() else {
+            return result;
+        };
+        result.map_err(|error| {
+            let cause = match error {
+                MutationError::Store { source, .. } => source,
+                error => StoreError::Io(std::io::Error::other(error)),
+            };
+            let source = StoreError::installed(revision, cause);
+            MutationError::Store { kind, source }
+        })
     }
 
     pub fn write_effect(&self) -> WriteEffect {

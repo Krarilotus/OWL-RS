@@ -1042,10 +1042,12 @@ pub fn readmit(
         note
     });
     let applied = pipeline.apply_noted(command, requester, ticket, note);
-    let revision = match applied {
-        Ok(MutationCommitReport::Applied { revision }) => revision,
-        Ok(other) => unreachable!("statements produced {other:?}"),
-        Err(error) => {
+    let (revision, later) = match (applied, ticket.write_effect().revision()) {
+        (Ok(MutationCommitReport::Applied { revision }), _) => (revision, Ok(())),
+        (Ok(other), _) => unreachable!("statements produced {other:?}"),
+        // Admitted, and a later step failed: resolved, and told of both.
+        (Err(error), Some(revision)) => (revision, Err(error)),
+        (Err(error), None) => {
             if noted.get().is_some() {
                 quarantine.state().deciding.insert(id.to_owned());
             }
@@ -1065,7 +1067,7 @@ pub fn readmit(
         }
         None => quarantine.record(resolution.clone()).map_err(store_error)?,
     }
-    Ok(resolution)
+    later.map(|()| resolution)
 }
 
 /// A file of a load, as its quarantine records it.
@@ -2066,6 +2068,11 @@ mod tests {
         }
     }
 
+    /// The revision of a load that published without its quarantine record, and why.
+    fn unkept<T>(result: &Result<T, StoreError>) -> Option<(u64, &QuarantineCommitError)> {
+        result.as_ref().err()?.unkept_quarantine()
+    }
+
     /// A load that published nothing, whose file's placement wasn't made durable, takes its
     /// file back: nothing of it is listed or counted, and sending it again is safe.
     #[test]
@@ -2151,7 +2158,7 @@ mod tests {
             quarantine.fail_next_placement_sync();
         });
 
-        let Err(StoreError::LoadPublished { revision, .. }) = &run.result else {
+        let Some((revision, _)) = unkept(&run.result) else {
             panic!("{:?}", run.result);
         };
         let listed = run.listed();
@@ -2192,10 +2199,8 @@ mod tests {
         let published = FailedCommit::run(MIXED_LOAD, |quarantine, _| {
             quarantine.fail_next_rename_after_moving();
         });
-        let Err(StoreError::LoadPublished {
-            reason: QuarantineCommitError::PossiblyListed { load, .. },
-            ..
-        }) = &published.result
+        let Some((_, QuarantineCommitError::PossiblyListed { load, .. })) =
+            unkept(&published.result)
         else {
             panic!("{:?}", published.result);
         };
@@ -2274,11 +2279,8 @@ mod tests {
             quarantine.fail_next_rename_and_existence_check();
         });
 
-        let Err(StoreError::LoadPublished {
-            revision,
-            reason: QuarantineCommitError::PossiblyListed { load, .. },
-            ..
-        }) = &run.result
+        let Some((revision, QuarantineCommitError::PossiblyListed { load, .. })) =
+            unkept(&run.result)
         else {
             panic!("{:?}", run.result);
         };
@@ -2314,10 +2316,8 @@ mod tests {
         quarantine.fail_next_rename_after_moving();
         quarantine.fail_next_existence_check();
         let uncounted = bulk_load();
-        let Err(StoreError::LoadPublished {
-            reason: QuarantineCommitError::PossiblyListed { load, seen, .. },
-            ..
-        }) = &uncounted
+        let Some((_, QuarantineCommitError::PossiblyListed { load, seen, .. })) =
+            unkept(&uncounted)
         else {
             panic!("{uncounted:?}");
         };

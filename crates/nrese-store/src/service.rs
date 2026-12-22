@@ -3718,7 +3718,7 @@ impl StoreService {
         let receipt = self.import_receipt();
         let invalidate =
             |writer: nrese_engine::WriterHeld<'_>, receipt| self.invalidate_held(writer, receipt);
-        let loaded = bulk_load(
+        let loaded = run.told(bulk_load(
             &self.engine,
             request,
             &run,
@@ -3726,7 +3726,7 @@ impl StoreService {
             &self.quarantine,
             receipt,
             &invalidate,
-        );
+        ));
         #[cfg(test)]
         hooks::run(&hooks::AFTER_WRITE_PUBLICATION);
         // A quarantine error can follow a publication. Count the shapes that are served.
@@ -4332,7 +4332,10 @@ impl StoreService {
         hooks::run(&hooks::AFTER_PUBLICATION);
         // From here the new inferences are published: a failure says so.
         self.record_reasoning(finished.writer(), &state)
-            .map_err(|source| crate::StoreError::InferencesNotRecorded(Box::new(source)))?;
+            .map_err(|error| {
+                let why = format!("the inferences couldn't be recorded: {error}");
+                StoreError::installed(summary.revision, std::io::Error::other(why).into())
+            })?;
         self.engine.notify_publication();
         drop(finished);
         if let Some(why) = undecided {
@@ -5400,7 +5403,7 @@ mod marker_tests {
     /// A reasoning marker whose publication failed after its rename is still cleared by the
     /// next clear of the inferences. A rematerialisation under RDFS
     /// of `a a C . C subClassOf D` publishes its inferences, renames its marker into place, and
-    /// the marker's directory sync then fails: `InferencesNotRecorded`. The inferences are
+    /// the marker's directory sync then fails: `Installed`. The inferences are
     /// cleared; the store must no longer claim them current, then or after a reopen, and a later
     /// RDFS rematerialisation derives `a a D`. Before the fix the marker stayed while the store
     /// took it for gone, so the clear left it: after it, the store claimed RDFS current with no
@@ -5434,7 +5437,7 @@ mod marker_tests {
         let refused = store.rematerialise(&program);
         FAIL_MARKER_SYNC.set(false);
         assert!(
-            matches!(refused, Err(crate::StoreError::InferencesNotRecorded(_))),
+            matches!(refused, Err(crate::StoreError::Installed { .. })),
             "{refused:?}"
         );
         store.clear_inferred().unwrap();

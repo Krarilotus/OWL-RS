@@ -67,10 +67,13 @@ pub enum StoreError {
     /// A materialisation was stopped; the previous inferred stack stands.
     #[error("materialisation cancelled")]
     MaterialisationCancelled,
-    /// A recomputation published its inferred statements, then couldn't record them (the
-    /// reasoning state file): the store holds the new inferences, unrecorded.
-    #[error("the inferences were recomputed and published, but not recorded: {0}")]
-    InferencesNotRecorded(#[source] Box<StoreError>),
+    /// A write installed `revision`, and a later step of it failed: the store holds the change.
+    /// Told from the route's install record, whatever the kind of `cause`.
+    #[error("{}", installed_message(*.revision, .cause))]
+    Installed {
+        revision: u64,
+        cause: Box<StoreError>,
+    },
     /// A long operation stopped because the process reached its memory limit
     /// ([`crate::StoreConfig::process_memory_bytes`]); nothing of it was applied.
     #[error(
@@ -95,16 +98,8 @@ pub enum StoreError {
         "the enforcing SHACL gate cannot check a bulk load. Load with gates.undecided = mark (NRESE_GATES_UNDECIDED=mark) to publish it as not validated."
     )]
     ShaclImportRefused,
-    #[error(
-        "the load completed at published revision {revision}. Its quarantine record couldn't be kept: {reason}.{} Don't send it again.",
-        .reason.published_note()
-    )]
-    LoadPublished {
-        revision: u64,
-        #[source]
-        reason: crate::quarantine::QuarantineCommitError,
-    },
-    /// The quarantine record could not be kept and the load published no changes.
+    /// The quarantine record could not be kept and the load published no changes; for a load
+    /// that did, the cause in [`Self::Installed`].
     #[error("{}", .0.unpublished_message("send", None))]
     LoadQuarantineNotRecorded(#[source] crate::quarantine::QuarantineCommitError),
     /// A classification or realisation request gave up waiting for the computation under
@@ -207,6 +202,29 @@ impl From<nrese_engine::SearchRefused> for StoreError {
 }
 
 impl StoreError {
+    /// `cause`, met by a write that had installed `revision`; one install is told once.
+    pub(crate) fn installed(revision: u64, cause: Self) -> Self {
+        match cause {
+            Self::Installed { revision: told, .. } if told == revision => cause,
+            cause => Self::Installed {
+                revision,
+                cause: Box::new(cause),
+            },
+        }
+    }
+
+    /// For a load that is installed but whose quarantine record couldn't be kept: its
+    /// revision and why.
+    pub fn unkept_quarantine(&self) -> Option<(u64, &crate::quarantine::QuarantineCommitError)> {
+        match self {
+            Self::Installed { revision, cause } => match &**cause {
+                Self::LoadQuarantineNotRecorded(reason) => Some((*revision, reason)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// This error with a memory refusal's bytes held and asked for left out (for a reader
     /// of some graphs: a scan of graphs it may not read can size them); any other as it is.
     pub(crate) fn without_amounts(self) -> Self {
@@ -370,12 +388,11 @@ impl StoreError {
             | Self::Engine(_)
             | Self::OntologyFileNotFound { .. }
             | Self::MaterialisationCancelled
-            | Self::InferencesNotRecorded(_)
+            | Self::Installed { .. }
             | Self::ProcessMemoryLimit { .. }
             | Self::MemoryUnreadable { .. }
             | Self::MemoryLimitWithoutAmounts { .. }
             | Self::LoadCancelled
-            | Self::LoadPublished { .. }
             | Self::LoadQuarantineNotRecorded(_)
             | Self::Undecided(_)
             | Self::ClassificationCancelled
@@ -387,6 +404,17 @@ impl StoreError {
             // can't be proven complete).
             | Self::Incomplete(_) => false,
         }
+    }
+}
+
+/// What an error after an install says: the revision, then what failed.
+fn installed_message(revision: u64, cause: &StoreError) -> String {
+    match cause {
+        StoreError::LoadQuarantineNotRecorded(reason) => format!(
+            "the load completed at published revision {revision}. Its quarantine record couldn't be kept: {reason}.{} Don't send it again.",
+            reason.published_note()
+        ),
+        cause => format!("published at revision {revision}, then failed: {cause}"),
     }
 }
 

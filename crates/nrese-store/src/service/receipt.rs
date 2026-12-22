@@ -89,6 +89,35 @@ struct Install {
     receipt: OnceLock<Receipt>,
     revision: AtomicU64,
     ready: AtomicBool,
+    /// The effect was asked for, by the route's end or by its caller.
+    read: AtomicBool,
+}
+
+impl Install {
+    fn effect(&self) -> WriteEffect {
+        self.read.store(true, Ordering::Relaxed);
+        if self.ready.load(Ordering::Acquire) {
+            WriteEffect::Published {
+                revision: self.revision.load(Ordering::Relaxed),
+                receipt: *self.receipt.get().expect("the install note has a receipt"),
+            }
+        } else {
+            WriteEffect::NothingPublished
+        }
+    }
+}
+
+/// A route that never reads its record tells a failure after its install as if nothing had
+/// changed. So any test that runs one fails, whether or not the route failed there.
+impl Drop for Install {
+    fn drop(&mut self) {
+        debug_assert!(
+            !self.ready.load(Ordering::Relaxed)
+                || self.read.load(Ordering::Relaxed)
+                || std::thread::panicking(),
+            "a write route installed a publication and never read its record"
+        );
+    }
 }
 
 impl Publication {
@@ -98,18 +127,7 @@ impl Publication {
     }
 
     pub fn effect(&self) -> WriteEffect {
-        if self.0.ready.load(Ordering::Acquire) {
-            WriteEffect::Published {
-                revision: self.0.revision.load(Ordering::Relaxed),
-                receipt: *self
-                    .0
-                    .receipt
-                    .get()
-                    .expect("the install note has a receipt"),
-            }
-        } else {
-            WriteEffect::NothingPublished
-        }
+        self.0.effect()
     }
 }
 
@@ -128,6 +146,17 @@ impl RecordPublication {
         })
     }
 
+    /// `result` as its route tells it, called once at the route's end: an error after the
+    /// install says so.
+    pub(crate) fn told<T>(&self, result: crate::StoreResult<T>) -> crate::StoreResult<T> {
+        let installed = self.0.effect().revision();
+        result.map_err(|error| match installed {
+            Some(revision) => StoreError::installed(revision, error),
+            None => error,
+        })
+    }
+
+    /// Whether the install happened, for a step before the route's end ([`Self::told`]).
     pub(crate) fn installed(&self) -> bool {
         self.0.ready.load(Ordering::Acquire)
     }
