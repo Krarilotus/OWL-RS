@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use nrese_store::access::{AccessControl, Change, Principal, SettingsPatch};
-use nrese_store::{Runtime, StoreConfig, StoreResult, StoreService, SystemStore};
+use nrese_store::{
+    Runtime, StoreConfig, StoreError, StoreResult, StoreRole, StoreService, SystemStore,
+};
 
 use crate::support::Writes;
 
@@ -19,6 +21,11 @@ fn repository(dir: &Path) -> StoreResult<StoreService> {
 fn system(data: &Path) -> StoreResult<SystemStore> {
     let runtime = Arc::new(Runtime::new(0, 0));
     SystemStore::beside(&StoreConfig::on_disk(data), runtime)
+}
+
+/// Whether an open was refused because its directory holds `role`.
+fn holds<T>(role: StoreRole, opened: StoreResult<T>) -> bool {
+    matches!(opened, Err(StoreError::OtherRole { role: held, .. }) if held == role)
 }
 
 /// How many changes the access state in `system` records.
@@ -92,7 +99,7 @@ fn a_store_opens_only_in_its_first_role() {
     };
     let before = entries(&dir);
     assert!(
-        system(data.path()).is_err(),
+        holds(StoreRole::Repository, system(data.path())),
         "a store opened in another role"
     );
     assert!(entries(&dir) == before, "the refused open wrote there");
@@ -108,7 +115,10 @@ fn a_store_opens_only_in_its_first_role_whichever_it_is() {
     let dir = data.path().join("system");
     change(system(data.path()).unwrap());
     let before = entries(&dir);
-    assert!(repository(&dir).is_err(), "a store opened in another role");
+    assert!(
+        holds(StoreRole::System, repository(&dir)),
+        "a store opened in another role"
+    );
     assert!(entries(&dir) == before, "the refused open wrote there");
     assert_eq!(changes(system(data.path()).unwrap()), 1);
 }
@@ -121,7 +131,10 @@ fn an_earlier_store_opens_only_in_its_role() {
     earlier("main-store", data.path());
     let dir = data.path().join("system");
     let before = entries(&dir);
-    assert!(repository(&dir).is_err(), "a store opened in another role");
+    assert!(
+        holds(StoreRole::System, repository(&dir)),
+        "a store opened in another role"
+    );
     assert!(entries(&dir) == before, "the refused open wrote there");
     assert_eq!(changes(system(data.path()).unwrap()), 7);
 }
@@ -137,7 +150,10 @@ fn an_earlier_store_keeps_the_role_its_contents_show() {
     std::fs::rename(root.join("rdfs"), &dir).unwrap();
     drop(repository(&root).unwrap());
     let before = entries(&dir);
-    assert!(system(&root).is_err(), "a store opened in another role");
+    assert!(
+        holds(StoreRole::Repository, system(&root)),
+        "a store opened in another role"
+    );
     assert!(entries(&dir) == before, "the refused open wrote there");
     assert_eq!(repository(&dir).unwrap().stats().unwrap().quad_count, 2);
 }
@@ -152,7 +168,10 @@ fn an_earlier_store_keeps_the_role_its_first_open_gave_it() {
     let moved = tempfile::tempdir().unwrap();
     let dir = moved.path().join("elsewhere");
     std::fs::rename(data.path().join("system"), &dir).unwrap();
-    assert!(repository(&dir).is_err(), "a store opened in another role");
+    assert!(
+        holds(StoreRole::System, repository(&dir)),
+        "a store opened in another role"
+    );
 }
 
 /// Control: each store of one data directory opens again in its own role, with what it

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use nrese_store::access::AccessControl;
-use nrese_store::{Runtime, StoreConfig, StoreService, SystemStore};
+use nrese_store::{Runtime, StoreConfig, StoreRole, StoreService, SystemStore};
 
 use super::upgrade_tests::{Server, configure};
 
@@ -51,13 +51,15 @@ fn changes(data: &Path) -> Result<usize, Box<dyn std::error::Error>> {
         .len())
 }
 
-/// A server that must refuse to start on `data` ends by itself.
-async fn refused_start(dir: &Path, data: &Path) -> Outcome {
+/// A server that must refuse to start on `data` ends by itself, naming what the directory
+/// it refuses holds.
+async fn refused_start(dir: &Path, data: &Path, holds: StoreRole) -> Outcome {
     match Server::start(&configure(dir, data)?).await {
         Ok(_) => Err("a store opened in another role".into()),
         Err(error) => {
             let error = error.to_string();
             assert!(error.contains("ended ("), "{error}");
+            assert!(error.contains(&format!("holds {holds} and")), "{error}");
             Ok(())
         }
     }
@@ -113,7 +115,7 @@ async fn a_server_starts_on_a_store_only_in_its_role() -> Outcome {
         server.update("system", insert).await?;
     }
     let before = entries(&inner.join("system"))?;
-    refused_start(dir.path(), &inner).await?;
+    refused_start(dir.path(), &inner, StoreRole::Repository).await?;
     assert!(
         entries(&inner.join("system"))? == before,
         "the refused open wrote there"
@@ -130,7 +132,7 @@ async fn a_server_starts_on_a_store_only_in_its_role_whichever_it_is() -> Outcom
     let root = dir.path().join("data");
     record_a_change(dir.path(), &root).await?;
     let before = entries(&root.join("system"))?;
-    refused_start(dir.path(), &root.join("system")).await?;
+    refused_start(dir.path(), &root.join("system"), StoreRole::System).await?;
     assert!(
         entries(&root.join("system"))? == before,
         "the refused open wrote there"

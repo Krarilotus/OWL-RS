@@ -713,9 +713,23 @@ impl StoreService {
         config: StoreConfig,
         runtime: std::sync::Arc<crate::Runtime>,
     ) -> StoreResult<Self> {
+        Self::open_as(config, runtime, crate::StoreRole::Repository)
+    }
+
+    /// [`Self::with_runtime`], a store on disk in the directory of a store of `role`.
+    fn open_as(
+        config: StoreConfig,
+        runtime: std::sync::Arc<crate::Runtime>,
+        role: crate::StoreRole,
+    ) -> StoreResult<Self> {
         config.validate()?;
         let process_memory = config.process_memory_bytes;
         process_memory.supported(nrese_exec::memory::READS_MEMORY)?;
+        // First: a directory refused leaves the process's settings to the first store accepted.
+        let lock = match config.mode {
+            StoreMode::InMemory => None,
+            StoreMode::OnDisk => Some(crate::store_role::claim(&config.data_dir, role)?),
+        };
         // The process's settings, set once (D16-489): a later store's differ and are left.
         crate::process_settings::apply_process_settings(&config);
         // Read once; both constructors take the same limit.
@@ -726,9 +740,9 @@ impl StoreService {
             compaction_memory: config.compaction_memory(),
             ..EngineConfig::default()
         };
-        let engine = match config.mode {
-            StoreMode::InMemory => Engine::new(defaults)?,
-            StoreMode::OnDisk => {
+        let engine = match lock {
+            None => Engine::new(defaults)?,
+            Some(lock) => {
                 let engine_config = EngineConfig {
                     durability: nrese_engine::DurabilityConfig {
                         verify_on_open: config.verify_on_open,
@@ -743,7 +757,7 @@ impl StoreService {
                     },
                     ..defaults
                 };
-                Engine::open(&config.data_dir, engine_config)?
+                Engine::open_locked(&config.data_dir, lock, engine_config)?
             }
         };
         engine.watch_graph(nrese_rdf::NamedNode::new_unchecked(
