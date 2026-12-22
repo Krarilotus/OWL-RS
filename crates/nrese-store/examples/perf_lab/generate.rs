@@ -179,7 +179,8 @@ pub fn main(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
 /// A social network for the query shapes: people who follow each other (each person
 /// closes a directed triangle and a 4-cycle with its neighbours), posts with authors,
-/// dates, tags and likes, a tag hierarchy. About 27 statements per person.
+/// dates, tags and likes, a tag hierarchy. About 27 statements per person. `paths=1` adds, after
+/// all that, what the path cases ask about ([`path_ends`]).
 fn social(p: &Params, rng: &mut Rng, nt: &mut Nt) -> std::io::Result<Expect> {
     let n = p.get("people", 300_000);
     let words = 5000;
@@ -193,6 +194,8 @@ fn social(p: &Params, rng: &mut Rng, nt: &mut Nt) -> std::io::Result<Expect> {
     );
     let (mut contains, mut starts, mut born_1990s, mut follow_edges) = (0u64, 0u64, 0u64, 0u64);
     let mut over_60 = 0u64;
+    let paths = p.get("paths", 0) == 1;
+    let mut followed = Vec::new();
     for i in 0..n {
         let u = ex(format!("u{i}"));
         nt.t(&u, &rdf("type"), &person)?;
@@ -216,9 +219,12 @@ fn social(p: &Params, rng: &mut Rng, nt: &mut Nt) -> std::io::Result<Expect> {
                 targets.insert(t);
             }
         }
-        for t in targets {
+        for t in &targets {
             nt.t(&u, &follows, &ex(format!("u{t}")))?;
             follow_edges += 1;
+        }
+        if paths {
+            followed.push(targets);
         }
     }
     let tags = 2000;
@@ -270,8 +276,55 @@ fn social(p: &Params, rng: &mut Rng, nt: &mut Nt) -> std::io::Result<Expect> {
     e.insert("older_than_60".into(), json!(over_60));
     e.insert("titled_posts".into(), json!(titled));
     e.insert("tags_used".into(), json!(used_tags.len()));
+    if paths {
+        path_ends(&followed, nt, &mut e)?;
+    }
     e.insert("distinct_statements".into(), json!(nt.count - duplicates));
     Ok(e)
+}
+
+/// The ends of the path cases, by who `followed` whom:
+/// - `far`, followed by one person only, the last a breadth-first search from `u0` finds: so the
+///   search finds `far` after everyone else;
+/// - `apart0` to `apart999`, a ring whose members follow one person each and whom nobody outside
+///   follows: a search from any person never finds them, and one from them finds everyone;
+/// - `team100`, `team4000` and `team4500`, the first so many people, where there are enough. Each
+///   person follows the next, so each reaches everyone, and `far`.
+fn path_ends(followed: &[BTreeSet<u64>], nt: &mut Nt, e: &mut Expect) -> std::io::Result<()> {
+    let mut found = vec![false; followed.len()];
+    let (mut ring, mut rings, mut last, mut reached) = (vec![0], 0u64, 0, 0u64);
+    while !ring.is_empty() {
+        let mut next = Vec::new();
+        for person in ring {
+            for &other in &followed[person as usize] {
+                if !std::mem::replace(&mut found[other as usize], true) {
+                    next.push(other);
+                    last = other;
+                    reached += 1;
+                }
+            }
+        }
+        rings += u64::from(!next.is_empty());
+        ring = next;
+    }
+    let follows = ex("follows");
+    nt.t(&ex(format!("u{last}")), &follows, &ex("far"))?;
+    let (people, apart) = (followed.len(), 1000);
+    for i in 0..apart {
+        let one = ex(format!("apart{i}"));
+        nt.t(&one, &follows, &ex(format!("apart{}", (i + 1) % apart)))?;
+        nt.t(&one, &follows, &ex(format!("u{}", i % people)))?;
+    }
+    e.insert("reached".into(), json!(reached + 1));
+    e.insert("steps_to_far".into(), json!(rings + 1));
+    for size in [100, 4000, 4500].into_iter().filter(|&size| size <= people) {
+        for i in 0..size {
+            nt.t(&ex(format!("u{i}")), &ex("in"), &ex(format!("team{size}")))?;
+        }
+        let pairs = size as u64 * (reached + 1);
+        e.insert(format!("reached_by_team{size}"), json!(pairs));
+    }
+    Ok(())
 }
 
 /// A deep class hierarchy: a tree of `fan`^`depth` classes, a spine of `spine` classes
