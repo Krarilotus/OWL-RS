@@ -146,8 +146,7 @@ class CompeteJobs(unittest.TestCase):
     def test_systems_narrow_the_comparators(self):
         jobs, _ = made(systems={"hermit"})
         self.assertEqual([job["env"]["COMPETE_KIND"] for job in jobs], ["dl"])
-        self.assertIn("hermit", step(jobs[0]))
-        self.assertNotIn("hermit,elk", step(jobs[0]))
+        self.assertEqual(step(jobs[0])[-3], "hermit:dl")
 
 
 class UnmeasuredUnderADeclaration(unittest.TestCase):
