@@ -329,9 +329,16 @@ impl PublicationBasis {
         upper
     }
 
+    /// Records `status` where the version has none, or an undecided one and `status` is
+    /// decided; never back, whichever check (a read's, a write's) ends first.
     pub(crate) fn record_dl(snapshot: &Snapshot, status: crate::dl::DlStatus) {
+        let decided = |s: &crate::dl::DlStatus| s.consistency.verdict.decided().is_some();
         if let Some(basis) = Self::of(snapshot) {
-            *basis.dl_status.lock().unwrap_or_else(|p| p.into_inner()) = Some(status);
+            let mut recorded = basis.dl_status.lock().unwrap_or_else(|p| p.into_inner());
+            match &*recorded {
+                Some(old) if decided(old) || !decided(&status) => {}
+                _ => *recorded = Some(status),
+            }
         }
     }
 }
