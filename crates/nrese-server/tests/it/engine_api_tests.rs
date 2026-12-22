@@ -382,7 +382,8 @@ async fn an_undecodable_repository_name_never_reaches_the_default_repository() {
     assert!(holds("kept").await);
 
     let undecodable = "/api/v1/repositories/%FF/data?default";
-    let (read, _) = send(&app, Method::GET, undecodable, None, "").await;
+    let (read, answer) = send(&app, Method::GET, undecodable, None, "").await;
+    assert!(!answer.contains("urn:kept"), "{read}: {answer}");
     let written = put(undecodable, "other").await;
     let refused = StatusCode::BAD_REQUEST;
     assert_eq!(
