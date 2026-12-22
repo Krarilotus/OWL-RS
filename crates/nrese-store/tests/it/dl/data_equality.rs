@@ -485,21 +485,33 @@ fn beside_another_gap_the_read_keeps_to_the_lower_bound() {
 }
 
 /// The plan says what the run does: candidates to decide where U1 adds some to what the query
-/// reads, none where it adds none.
+/// reads, none where it adds none, and none where the run keeps to L whatever U1 adds: under
+/// `dl.answers = sound` and for a CONSTRUCT.
 #[test]
 fn beside_an_invented_value_the_plan_tells_of_candidates_where_the_run_has_some() {
     let dl = committed(&[DECLARATIONS], &[SELF_LINK]);
     let store = dl.store();
     let read = "SELECT ?x WHERE { ?x <http://example.org/fuzz#p2> ?y }";
-    for (query, candidates) in [(SELF_LINK_READ, true), (read, false)] {
-        let prepared = store.prepare_query(&SparqlQueryRequest::all(query.to_owned()));
+    let construct = "CONSTRUCT { ?x a <http://example.org/fuzz#C0> } WHERE {
+        ?x a <http://example.org/fuzz#C0> . ?x a <http://example.org/fuzz#C2> }";
+    let sound = Some(nrese_store::DlAnswers::Sound);
+    let cases = [
+        (SELF_LINK_READ, None, true),
+        (read, None, false),
+        (SELF_LINK_READ, sound, false),
+        (construct, None, false),
+    ];
+    for (query, mode, candidates) in cases {
+        let mut request = SparqlQueryRequest::all(query.to_owned());
+        request.dl_answers = mode;
+        let prepared = store.prepare_query(&request);
         let planned = store.plan_query(&prepared.expect("prepared"), &CancellationToken::new());
         let claim = planned.expect("planned").completeness.expect("a status");
         let reasons: Vec<&str> = claim.reasons.iter().map(|r| r.text.as_str()).collect();
         assert_eq!(
             reasons.iter().any(|r| r.contains("has candidates")),
             candidates,
-            "the plan: {query}: {reasons:?}"
+            "the plan: {query} {mode:?}: {reasons:?}"
         );
         assert!(!claim.complete && reasons.iter().any(|r| r.contains(WHY)));
     }

@@ -1078,6 +1078,8 @@ pub(crate) enum UpperError {
 struct LazyUpper {
     snapshot: Snapshot,
     upper: UpperVersion,
+    /// Whether U1's only gap is a data value it invents ([`View::invents_only`]), read once.
+    invents_only: bool,
     /// L's taxonomy memberships beyond the RL closure, kept charged to `kept` until dropped.
     lower: ChargedVec<Triple>,
     kept: Arc<nrese_exec::Budget>,
@@ -1274,11 +1276,7 @@ impl View {
     /// Whether U1's only gap is a data value it invents ([`nrese_dl::bounds::INVENTED_VALUE`]):
     /// then it bounds no answer, but a candidate of it the exact engines prove is one.
     pub(crate) fn invents_only(&self) -> bool {
-        self.upper.as_ref().is_some_and(|lazy| {
-            let incomplete = &lazy.upper.program.incomplete;
-            let invented = |&(_, why): &(usize, &str)| why == nrese_dl::bounds::INVENTED_VALUE;
-            !incomplete.is_empty() && incomplete.iter().all(invented)
-        })
+        self.upper.as_ref().is_some_and(|lazy| lazy.invents_only)
     }
 
     /// Whether a fact matching `(subject, predicate, object)` exists in L ∪ U1, answering
@@ -2448,14 +2446,14 @@ fn parts(
     for &t in lower.iter() {
         lower_triples.push(encode(t)).ok()?;
     }
+    let (incomplete, invented) = (&upper.program.incomplete, nrese_dl::bounds::INVENTED_VALUE);
+    let invents_only = !incomplete.is_empty() && incomplete.iter().all(|&(_, w)| w == invented);
     let mut view = View {
         revision,
         lower: snapshot.clone(),
         lower_facts: lower.len(),
         upper: None,
-        unavailable: (!upper.program.incomplete.is_empty()).then(|| {
-            let incomplete = &upper.program.incomplete;
-            let invented = nrese_dl::bounds::INVENTED_VALUE;
+        unavailable: (!incomplete.is_empty()).then(|| {
             // An invented data value is named beside whichever gap comes first.
             let also = match incomplete.iter().any(|&(_, why)| why == invented) {
                 true if incomplete[0].1 != invented => format!("; {invented}"),
@@ -2538,6 +2536,7 @@ fn parts(
     view.upper = Some(LazyUpper {
         snapshot: snapshot.clone(),
         upper: upper.clone(),
+        invents_only,
         lower,
         kept: Arc::clone(kept),
         builds: BuildCell::default(),

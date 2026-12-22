@@ -345,12 +345,13 @@ pub(crate) fn plan_status(
     store: &StoreService,
     read: Revision<'_>,
     prepared: &PreparedQuery,
+    mode: DlAnswers,
     cancellation: &CancellationToken,
 ) -> StoreResult<crate::Claim> {
     let analysis = analyse(prepared.query());
     let decided = decided(store, read.snapshot(), prepared, cancellation)?;
     let status = match decided.as_ref() {
-        Ok(at) => plan_status_built(store, prepared, &analysis, at, cancellation)?,
+        Ok(at) => plan_status_built(store, (prepared, &analysis, mode), at, cancellation)?,
         Err(why) => fallback(store, prepared, why),
     };
     Ok(composed(
@@ -1797,8 +1798,7 @@ pub(crate) fn negation_rule(
 
 fn plan_status_built(
     store: &StoreService,
-    prepared: &PreparedQuery,
-    analysis: &Analysis,
+    (prepared, analysis, mode): (&PreparedQuery, &Analysis, DlAnswers),
     (snapshot, view): &(Snapshot, Arc<View>),
     cancellation: &CancellationToken,
 ) -> StoreResult<Status> {
@@ -1859,7 +1859,8 @@ fn plan_status_built(
         status.path("closed-predicates");
         return Ok(status);
     }
-    if view.unavailable.is_some() && !proves_candidates(analysis, view, snapshot) {
+    if view.unavailable.is_some() && !proves_candidates((prepared, analysis, mode), view, snapshot)
+    {
         return Ok(status);
     }
     status.add(
@@ -1990,11 +1991,19 @@ pub(crate) enum Read {
 }
 
 /// Whether a read goes on past a U1 that bounds no answer, to its candidates: its only gap a data
-/// value it invents ([`View::invents_only`]), and U1 has facts beyond L on what the query reads
-/// that an answer can name. Each candidate returned is proved, so the read stays sound; its
-/// status keeps U1's reason (added before every path), never `complete`.
-fn proves_candidates(analysis: &Analysis, view: &View, snapshot: &Snapshot) -> bool {
+/// value it invents ([`View::invents_only`]); in the default mode; a monotone read, no CONSTRUCT;
+/// and U1 has facts beyond L on what it reads that an answer can name. The plan and the run ask
+/// it alike. Each candidate returned is proved, so the read stays sound; its status keeps U1's
+/// reason (added before every path), never `complete`.
+fn proves_candidates(
+    (prepared, analysis, mode): (&PreparedQuery, &Analysis, DlAnswers),
+    view: &View,
+    snapshot: &Snapshot,
+) -> bool {
     view.invents_only()
+        && mode == DlAnswers::CertainWhereComplete
+        && analysis.not_monotone.is_none()
+        && !matches!(prepared.query(), Query::Construct { .. })
         && !no_gap(analysis, view, snapshot)
         && !no_named_gap(analysis, view, snapshot)
 }
@@ -2072,8 +2081,7 @@ fn decide_answers(
         #[cfg(not(debug_assertions))]
         return Ok(status.stream(lower_view(view)));
     }
-    if view.unavailable.is_some()
-        && (mode != DlAnswers::CertainWhereComplete || !proves_candidates(analysis, view, snapshot))
+    if view.unavailable.is_some() && !proves_candidates((prepared, analysis, mode), view, snapshot)
     {
         return Ok(status.stream(lower_view(view)));
     }

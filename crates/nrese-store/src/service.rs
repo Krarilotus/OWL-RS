@@ -3005,7 +3005,7 @@ impl StoreService {
             plan_prepared(&snapshot, prepared, &self.settings, cancellation, &memory)?;
         self.certify_ql(planned.ql.as_mut(), prepared, &snapshot);
         let claim = match self.dl_mode(prepared, &base) {
-            Some(_) => plan_status(self, at, prepared, cancellation)?,
+            Some(mode) => plan_status(self, at, prepared, mode, cancellation)?,
             None => self.status_outside_dl(prepared, planned.ql.as_ref(), at, None),
         };
         let ql = planned
