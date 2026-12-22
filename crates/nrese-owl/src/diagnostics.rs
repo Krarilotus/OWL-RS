@@ -104,6 +104,11 @@ impl<A: ?Sized> OntologyData<A> {
     }
 }
 
+/// What a [`Diagnostic::GlobalRestriction`] says of a datatype neither built in nor defined, its
+/// impossible literals noticed or not (`vocab::literals_judged`).
+pub(crate) const UNDEFINED: &str = "undefined datatype";
+pub(crate) const UNJUDGED: &str = "undefined datatype whose literals aren't judged";
+
 /// A problem found while reading.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Diagnostic {
@@ -247,6 +252,13 @@ impl Diagnostic {
             | Self::Reserved { .. }
             | Self::Rule { .. } => true,
         }
+    }
+
+    /// Whether a model of the read ontology says nothing of the source: a fatal diagnostic but an
+    /// undefined datatype's, whose values the engines say themselves where they can't judge.
+    pub fn denies_model(&self) -> bool {
+        let undefined = matches!(self, Self::GlobalRestriction { what, .. } if *what == UNDEFINED);
+        self.is_fatal() && !undefined
     }
 
     /// Whether the reader left an axiom out whose statements the OWL 2 RL rules may still

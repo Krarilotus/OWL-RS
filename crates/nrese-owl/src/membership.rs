@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use crate::diagnostics::{UNDEFINED, UNJUDGED};
 use crate::{Axiom, DataRange, Diagnostic, RangeId, ReadView, Term, Terms};
 
 /// Runs OWL 2 DL membership and typing checks over `ontology`, returning
@@ -86,7 +87,9 @@ impl<'a> Membership<'a> {
                     }
                 } else if !self.definitions.contains_key(&term) {
                     self.axiom = witness;
-                    self.report(term, "undefined datatype");
+                    let iri = self.terms.iri_text(term);
+                    let judged = iri.is_some_and(|iri| crate::vocab::literals_judged(&iri));
+                    self.report(term, if judged { UNDEFINED } else { UNJUDGED });
                 }
             }
             self.cycles();

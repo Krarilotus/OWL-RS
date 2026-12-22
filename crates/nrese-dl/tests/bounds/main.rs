@@ -560,7 +560,7 @@ fn u1_proves_no_consistency_over_a_key_it_did_not_compile() {
     let upper = support::upper(&mut table, &program, &input);
     let clash = upper.facts.iter().any(|f| f[1] == program.names.clash);
     assert!(
-        clash || !program.proves_consistency(),
+        clash || !program.proves_consistency(|_| true),
         "proved consistent; incomplete {:?}",
         program.incomplete
     );
@@ -579,8 +579,13 @@ fn u1_proves_no_consistency_over_a_key_it_did_not_compile() {
 ///   properties outside OWL 2 DL (`d⁻ = r`, `r⁻ = q`: `q` = `d`; F1's review, W1).
 ///
 /// With one, the proof stands: a defined datatype with values (`xsd:integer[≥ 0]`, PR #30),
-/// a datatype in the OWL 2 map (§4), and the forced value where the negative assertion
-/// or the key is on another property (PR #30).
+/// a datatype in the OWL 2 map (§4), one outside it whose values XML Schema or RDF gives (it has
+/// at least one, whatever the map says of it), and the forced value where the negative
+/// assertion or the key is on another property (PR #30). Not where a model may have no value
+/// for the datatype: a name nothing defines, `xsd:error`, which has none, `xsd:NOTATION` and
+/// `xsd:ENTITY`, whose values a schema declares, and the type of complex content `xsd:anyType`.
+/// Nor where an axiom names a datatype of XML Schema or RDF whose impossible literals nothing
+/// notices (`rdf:JSON`): the data may hold one.
 #[test]
 fn a_proof_of_consistency_needs_a_model() {
     let data = ":A a owl:Class . :d a owl:DatatypeProperty . :q a owl:DatatypeProperty . \
@@ -655,10 +660,90 @@ fn a_proof_of_consistency_needs_a_model() {
             ),
             true,
         ),
-        // Like the undefined range in the store's `tests/it/dl/datatypes.rs`, this gives
-        // no proof: OWL 2 Structural Specification §11.2 (w3c2012owl2syntax.txt:4884)
-        // requires a datatype outside the map and distinct from rdfs:Literal to be defined.
-        ("a datatype outside the map", some("xsd:date"), false),
+        ("a datatype outside the map", some("xsd:date"), true),
+        ("a datatype nothing defines", some(":T"), false),
+        (
+            "a datatype nothing defines or uses",
+            format!("{data} :T a rdfs:Datatype ."),
+            true,
+        ),
+        ("a datatype without values", some("xsd:error"), false),
+        ("notations", some("xsd:NOTATION"), false),
+        ("an entity", some("xsd:ENTITY"), false),
+        ("entities", some("xsd:ENTITIES"), false),
+        ("the type of any content", some("xsd:anyType"), false),
+        (
+            "JSON, whose literals aren't judged",
+            some("rdf:JSON"),
+            false,
+        ),
+        (
+            "a name of JSON alone",
+            format!("{data} rdf:JSON a rdfs:Datatype ."),
+            false,
+        ),
+        (
+            "a name of XML Schema's nothing defines",
+            format!("{data} xsd:datetime a rdfs:Datatype ."),
+            false,
+        ),
+        (
+            "a date and a datatype nothing defines",
+            format!("{} :q rdfs:range :T .", some("xsd:date")),
+            false,
+        ),
+        (
+            "two dates",
+            format!(
+                "{data} :A rdfs:subClassOf [ a owl:Restriction ; \
+             owl:onProperty :d ; owl:minQualifiedCardinality \"2\"^^xsd:nonNegativeInteger ; \
+             owl:onDataRange xsd:date ] ."
+            ),
+            false,
+        ),
+        (
+            "a date a negative assertion may exclude",
+            format!(
+                "{} [] a owl:NegativePropertyAssertion ; owl:sourceIndividual :a ; \
+                 owl:assertionProperty :d ; owl:targetValue \"2001-01-01\"^^xsd:date .",
+                some("xsd:date")
+            ),
+            false,
+        ),
+        // Every value of the map, and no date: `:a`'s value has no place.
+        (
+            "a date where the property's range is every datatype of the map",
+            format!(
+                "{} :d rdfs:range [ a rdfs:Datatype ; owl:unionOf ( owl:real xsd:float \
+                 xsd:double rdf:PlainLiteral xsd:boolean xsd:hexBinary xsd:base64Binary \
+                 xsd:anyURI xsd:dateTime rdf:XMLLiteral ) ] .",
+                some("xsd:date")
+            ),
+            false,
+        ),
+        (
+            "a date where the property's range is every value",
+            format!("{} :d rdfs:range rdfs:Literal .", some("xsd:date")),
+            true,
+        ),
+        (
+            "a date where the property's range is a datatype defined as every value",
+            format!(
+                "{} :V a rdfs:Datatype ; owl:equivalentClass rdfs:Literal . \
+                 :W a rdfs:Datatype ; owl:equivalentClass :V . :d rdfs:range :W .",
+                some("xsd:date")
+            ),
+            true,
+        ),
+        (
+            "a date where the property's range is a datatype defined by itself",
+            format!(
+                "{} :V a rdfs:Datatype ; owl:equivalentClass :W . \
+                 :W a rdfs:Datatype ; owl:equivalentClass :V . :d rdfs:range :W .",
+                some("xsd:date")
+            ),
+            false,
+        ),
         ("a datatype in the map", some("xsd:dateTime"), true),
         // `xsd:boolean` has two values, so three distinct ones can't exist.
         (
@@ -682,12 +767,13 @@ fn a_proof_of_consistency_needs_a_model() {
         let e = example(&format!(
             "@prefix : <http://example.org/kex#> .
 @prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
 @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
 @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
 {axioms}"
         ));
         let clash = e.upper.facts.iter().any(|f| f[1] == e.program.names.clash);
-        if (!clash && e.program.proves_consistency()) != proved {
+        if (!clash && e.program.proves_consistency(|_| true)) != proved {
             let unchecked = &e.program.unchecked;
             wrong.push(format!(
                 "{name}: proved {}, clash {clash}, unchecked {unchecked:?}",
@@ -696,6 +782,33 @@ fn a_proof_of_consistency_needs_a_model() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// XML Schema 1.1 and RDF 1.1/1.2 give each of these datatypes outside the OWL 2 map at least one
+/// value, so a class whose members have some value of it has a model. `xsd:anySimpleType` and
+/// `xsd:anyAtomicType` have values too, but an impossible literal of theirs isn't noticed.
+#[test]
+fn each_datatype_with_values_outside_the_map_keeps_the_proof_of_consistency() {
+    let mut wrong = Vec::new();
+    for datatype in "xsd:date xsd:time xsd:gYearMonth xsd:gYear xsd:gMonthDay xsd:gDay xsd:gMonth \
+        xsd:duration xsd:yearMonthDuration xsd:dayTimeDuration xsd:ID xsd:IDREF xsd:IDREFS \
+        xsd:NMTOKENS xsd:QName rdf:HTML rdf:langString"
+        .split_whitespace()
+    {
+        let e = example(&format!(
+            "@prefix : <http://example.org/kex#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+:A a owl:Class . :d a owl:DatatypeProperty . :a a :A .
+:A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :d ; owl:someValuesFrom {datatype} ] ."
+        ));
+        if !e.program.proves_consistency(|_| true) {
+            wrong.push(datatype);
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
 }
 
 /// A value U1 invents makes its answers incomplete, not its proof of consistency: the
@@ -719,7 +832,11 @@ fn an_invented_data_value_alone_keeps_the_proof_of_consistency() {
         "{incomplete:?}"
     );
     assert!(!e.upper.facts.iter().any(|f| f[1] == e.program.names.clash));
-    assert!(e.program.proves_consistency(), "{:?}", e.program.unchecked);
+    assert!(
+        e.program.proves_consistency(|_| true),
+        "{:?}",
+        e.program.unchecked
+    );
 }
 
 /// Where U1 doesn't contain every certain answer, the bounds' answer is never exact. A key

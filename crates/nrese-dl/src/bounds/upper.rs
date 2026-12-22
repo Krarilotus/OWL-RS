@@ -160,7 +160,7 @@ pub fn compile_within<A>(
         top_object,
         top_data,
     };
-    c.program.left_out = (ontology.diagnostics.iter()).any(|d| d.is_fatal() || d.joins_kinds());
+    c.program.left_out = (ontology.diagnostics.iter()).any(|d| d.denies_model() || d.joins_kinds());
     // Datatype definitions only refine data ranges, which `ranges` evaluates; keys are
     // rules here (`axiom`), which the clauses leave to the engines that apply them.
     c.program.incomplete = normalised
@@ -651,12 +651,10 @@ impl<A> Compiler<'_, A> {
         let unchecked = &mut self.program.unchecked;
         for &(clause, property) in &self.skolem_data {
             if read.contains(&property)
-                && let Err(at) = unchecked.binary_search_by_key(&clause, |&(c, _)| c)
+                && let Err(at) = unchecked.binary_search_by_key(&clause, |&(c, ..)| c)
             {
-                unchecked.insert(
-                    at,
-                    (clause, "a data existential's value a comparison reads"),
-                );
+                let why = "a data existential's value a comparison reads";
+                unchecked.insert(at, (clause, why, None));
             }
         }
     }

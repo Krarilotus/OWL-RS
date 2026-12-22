@@ -1432,10 +1432,11 @@ pub(crate) const UNCHECKED: &str = "the data are not yet checked for an ill-type
 /// Whether a version reading under `owl2-dl` (`dl`) or under the rules program named `ruleset`
 /// Whether `id` is an ill-typed literal (RDF 1.1 Concepts §3.3): a datatype of the OWL 2
 /// datatype map, a lexical form outside its lexical space, as the map's owner decides it
-/// (`nrese_xsd::owl::Value::parse`, which the RL datatype rules and the DL reader read too).
+/// (`nrese_xsd::owl::Value::parse`, which the RL datatype rules and the DL reader read too);
+/// or one of XML Schema's others, such as `xsd:date` (`is_ill_typed_outside_map`).
 /// An inline literal is a canonical form of its datatype, so only the dictionary's are read.
 pub(crate) fn is_ill_typed(id: TermId, decode: &dyn Fn(TermId) -> Option<Term>) -> bool {
-    use nrese_xsd::owl::{Datatype, LiteralError, Value};
+    use nrese_xsd::owl::{Datatype, LiteralError, Value, is_ill_typed_outside_map};
     if !id.kind().is_dictionary_literal() {
         return false;
     }
@@ -1445,7 +1446,7 @@ pub(crate) fn is_ill_typed(id: TermId, decode: &dyn Fn(TermId) -> Option<Term>) 
     Datatype::from_iri(literal.datatype().as_str()).is_some_and(|datatype| {
         let value = Value::parse(literal.value(), datatype, literal.language());
         matches!(value, Err(LiteralError::IllTyped(_)))
-    })
+    }) || is_ill_typed_outside_map(literal.datatype().as_str(), literal.value())
 }
 
 /// The ill-typed literal ([`is_ill_typed`]) of what the commit `tx` publishes, its base's being

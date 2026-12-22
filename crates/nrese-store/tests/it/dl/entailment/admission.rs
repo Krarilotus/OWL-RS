@@ -178,6 +178,16 @@ fn an_inadmissible_conclusion_over_an_inconsistent_premise_is_unknown() {
             ":d a owl:DatatypeProperty . :a :d \"abc\"^^xsd:integer .",
             false,
         ),
+        (
+            &base,
+            ":d a owl:DatatypeProperty . :a :d \"2001-02-29\"^^xsd:date .",
+            false,
+        ),
+        (
+            &base,
+            ":d a owl:DatatypeProperty . :a :d \"2000-02-29\"^^xsd:date .",
+            true,
+        ),
         (&base, "_:b owl:sameAs :a .", false),
         (&base, ":dt a rdfs:Datatype .", false),
         (

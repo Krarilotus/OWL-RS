@@ -207,6 +207,24 @@ impl Ranges {
         matches!(self.get(id), DataRange::Literal)
     }
 
+    /// Whether `id` is every value: `rdfs:Literal`, or a datatype defined as it.
+    pub fn is_every_value(&self, id: RangeId) -> bool {
+        let definition = |&r: &RangeId| match self.get(r) {
+            DataRange::Datatype(t) => self.definitions.get(t).copied(),
+            _ => None,
+        };
+        // More steps than definitions: a cycle.
+        let steps = std::iter::successors(Some(id), definition).take(self.definitions.len() + 1);
+        steps.last().is_some_and(|r| self.is_literal(r))
+    }
+
+    /// Whether `id` is an undefined datatype that has a value under every reading.
+    pub fn is_valued(&self, id: RangeId) -> bool {
+        matches!(self.get(id), DataRange::Datatype(t) if !self.definitions.contains_key(t)
+            && (self.data.iris.get(t))
+                .is_some_and(|iri| nrese_owl::vocab::VALUED_DATATYPES.contains(&iri.as_str())))
+    }
+
     /// Evaluates every range (call once all are interned).
     pub fn finish(&mut self) {
         self.finish_within(&mut Poll::unstopped())
