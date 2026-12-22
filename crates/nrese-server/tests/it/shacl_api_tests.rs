@@ -1271,6 +1271,18 @@ fn pattern_constraints(pattern: &str) -> [(String, bool); 2] {
     [(select, true), (ask, false)]
 }
 
+/// The answer of the ASK query `query`, which succeeds.
+async fn ask(app: &axum::Router, query: String) -> Result<bool, Box<dyn std::error::Error>> {
+    let headers = [
+        ("content-type", "application/sparql-query"),
+        ("accept", "application/sparql-results+json"),
+    ];
+    let response = send(app, Method::POST, "/dataset/query", &headers, query).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let answer: serde_json::Value = serde_json::from_str(&body_text(response).await?)?;
+    Ok(answer["boolean"].as_bool().ok_or("an ASK's answer")?)
+}
+
 /// Spec: a validation that needs a regular expression past this engine's size limit has no
 /// verdict: 400 with the limit named, whichever report format is asked for, and no
 /// `sh:conforms` in either. A constraint within the limit gives its verdict in both.
@@ -1295,20 +1307,18 @@ async fn a_validation_past_the_pattern_size_limit_answers_no_verdict_in_any_form
             let response = validate(shape.clone()).await?;
             assert_eq!(response.status(), StatusCode::OK, "{accept}, {shape}");
             let answer = body_text(response).await?;
-            let verdict = if accept == "application/json" {
+            let told = if accept == "application/json" {
                 let report: serde_json::Value = serde_json::from_str(&answer)?;
-                report["conforms"].as_bool()
+                report["conforms"] == conforms
             } else {
                 put(&app, "http://example.com/report", &answer).await?;
-                let found = query_text(
-                    app.clone(),
-                    "ASK { GRAPH <http://example.com/report> {
-                       ?report <http://www.w3.org/ns/shacl#conforms> true } }",
-                )
-                .await?;
-                Some(found.contains("true"))
+                let verdict = format!(
+                    "ASK {{ GRAPH <http://example.com/report> {{
+                       ?report <http://www.w3.org/ns/shacl#conforms> {conforms} }} }}"
+                );
+                ask(&app, verdict).await?
             };
-            assert_eq!(verdict, Some(conforms), "{accept}, {shape}: {answer}");
+            assert!(told, "{accept}, {shape}, conforms {conforms}: {answer}");
         }
     }
     Ok(())
@@ -1348,8 +1358,7 @@ async fn a_write_refused_for_a_pattern_past_the_size_limit_is_answered_with_the_
             status == StatusCode::BAD_REQUEST,
             "{pattern}: {answer}"
         );
-        let stored = query_text(app, &format!("ASK {{ {triple} }}")).await?;
-        let stored = stored.contains("true");
+        let stored = ask(&app, format!("ASK {{ {triple} }}")).await?;
         assert_eq!(stored, status == StatusCode::NO_CONTENT, "{pattern}");
     }
     Ok(())

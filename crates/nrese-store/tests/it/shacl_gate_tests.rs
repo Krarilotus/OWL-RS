@@ -657,7 +657,16 @@ fn a_constraint_past_the_pattern_size_limit_is_a_failure_for_the_gate() {
 /// limit is accepted, and so is one that removes the value.
 #[test]
 fn a_write_that_removes_the_need_of_a_pattern_past_the_size_limit_is_accepted() {
-    let [(past, _), _] = pattern_constraints(PAST_THE_LIMIT);
+    // Both the shapes and the data are loaded without passing the gate.
+    let shapes = format!(
+        r#"<http://example.com/Select> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/ns/shacl#NodeShape> .
+<http://example.com/Select> <http://www.w3.org/ns/shacl#targetNode> <http://example.com/a> .
+<http://example.com/Select> <http://www.w3.org/ns/shacl#sparql> <http://example.com/Q> .
+<http://example.com/Q> <http://www.w3.org/ns/shacl#select> "SELECT $this WHERE {{ $this <http://example.com/p> ?v FILTER REGEX(?v, \"{PAST_THE_LIMIT}\") }}" .
+<http://example.com/Select> <http://www.w3.org/ns/shacl#property> <http://example.com/Named> .
+<http://example.com/Named> <http://www.w3.org/ns/shacl#path> <http://example.com/name> .
+<http://example.com/Named> <http://www.w3.org/ns/shacl#minCount> "1"^^<http://www.w3.org/2001/XMLSchema#integer> ."#
+    );
     let replace = format!(
         "DELETE {{ GRAPH <{DEFAULT_SHAPES_GRAPH}> {{ ex:Q sh:select ?query }} }}
          INSERT {{ GRAPH <{DEFAULT_SHAPES_GRAPH}> {{ ex:Q sh:select ?within }} }}
@@ -673,10 +682,7 @@ fn a_write_that_removes_the_need_of_a_pattern_past_the_size_limit_is_accepted() 
         (ShaclGate::Report, remove),
     ] {
         let pipeline = pipeline(gate);
-        install_shape(
-            &pipeline,
-            &format!("{past} ex:Select sh:property [ sh:path ex:name ; sh:minCount 1 ]"),
-        );
+        load_shapes(&pipeline, &shapes);
         load_ntriples(
             pipeline.store(),
             GraphTarget::DefaultGraph,
