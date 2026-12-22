@@ -19,6 +19,9 @@
 //! | `Extend(P, ?v)`, `Graph(?v, P)` | below it | `?v` is not in `V` |
 //! | `Project(P, vars)` | below it | `V` is within `vars` |
 //!
+//! From outside, no conjunct goes into a group whose vector search ranks its rows ([`ranks`]):
+//! the search would rank fewer. It stays on top of that group.
+//!
 //! "Certainly bound": bound in every solution ([`certain`]). A variable that may be
 //! unbound (from an OPTIONAL, a `BIND` that can fail, one branch of a UNION) keeps its
 //! filter above, where the solution is complete.
@@ -183,6 +186,39 @@ fn place(
     })
 }
 
+/// [`place`] in a group of its own inside the one `conjunct` stands in: on top of the group if
+/// a vector search ranks its rows.
+fn enter(
+    conjunct: Expression,
+    variables: &[Variable],
+    group: GraphPattern,
+    charge: Charge<'_>,
+) -> GraphPattern {
+    if !ranks(&group) {
+        return place(conjunct, variables, group, charge);
+    }
+    GraphPattern::Filter {
+        expr: conjunct,
+        inner: Box::new(group),
+    }
+}
+
+/// Whether a vector search ranks the rows of `group`'s own patterns: one joined to them, or the
+/// OPTIONAL of them. A subquery, a UNION or a GRAPH in it is asked when it is entered.
+fn ranks(group: &GraphPattern) -> bool {
+    let call = |p: &GraphPattern| matches!(p, GraphPattern::Service { .. }) && ranks(p);
+    match group {
+        GraphPattern::Service { name, .. } => super::vectors::is_search(name),
+        GraphPattern::Join { inputs } => inputs.iter().any(call),
+        GraphPattern::LeftJoin { left, right, .. } => ranks(left) || call(right),
+        GraphPattern::Filter { inner, .. }
+        | GraphPattern::Extend { inner, .. }
+        | GraphPattern::OrderBy { inner, .. }
+        | GraphPattern::Minus { left: inner, .. } => ranks(inner),
+        _ => false,
+    }
+}
+
 /// A conjunct and the pattern it must stay above.
 type Unmoved = Box<(Expression, GraphPattern)>;
 
@@ -196,6 +232,8 @@ fn sink(
 ) -> Result<GraphPattern, Unmoved> {
     let placed =
         |inner: Box<GraphPattern>, conjunct| Box::new(place(conjunct, variables, *inner, charge));
+    let entered =
+        |inner: Box<GraphPattern>, conjunct| Box::new(enter(conjunct, variables, *inner, charge));
     // A copy per input it goes into.
     let copies =
         |inputs: usize| charge(inputs.saturating_mul(Node::Expression(&conjunct).held_bytes()));
@@ -213,7 +251,7 @@ fn sink(
                 inputs: inputs
                     .into_iter()
                     .map(|input| match covers(&input, variables) {
-                        true => place(conjunct.clone(), variables, input, charge),
+                        true => enter(conjunct.clone(), variables, input, charge),
                         false => input,
                     })
                     .collect(),
@@ -238,7 +276,7 @@ fn sink(
         GraphPattern::Union { inputs } => Ok(GraphPattern::Union {
             inputs: inputs
                 .into_iter()
-                .map(|input| place(conjunct.clone(), variables, input, charge))
+                .map(|input| enter(conjunct.clone(), variables, input, charge))
                 .collect(),
         }),
         // Conjuncts that end at the same place make one filter: the executor reads the
@@ -275,14 +313,14 @@ fn sink(
         GraphPattern::Graph { name, inner } if !matches!(&name, NamedNodePattern::Variable(v) if variables.contains(v)) => {
             Ok(GraphPattern::Graph {
                 name,
-                inner: placed(inner, conjunct),
+                inner: entered(inner, conjunct),
             })
         }
         GraphPattern::Project {
             inner,
             variables: projected,
         } if variables.iter().all(|v| projected.contains(v)) => Ok(GraphPattern::Project {
-            inner: placed(inner, conjunct),
+            inner: entered(inner, conjunct),
             variables: projected,
         }),
         GraphPattern::Distinct { inner } => Ok(GraphPattern::Distinct {
@@ -614,6 +652,44 @@ mod tests {
             pushed(hidden),
             written("{ SELECT ?a WHERE { ?a :p ?b } } { ?b :q+ ?c FILTER(?b = :x) }")
         );
+    }
+
+    /// Spec: SPARQL 1.1 §18.5: a filter outside a group changes no solution the group has, so it
+    /// stays on top of one whose vector search would rank fewer rows, and goes on into the arm
+    /// and the pattern beside it, and past an endpoint's SERVICE, which ranks nothing.
+    #[test]
+    fn a_filter_from_outside_stays_on_top_of_a_group_with_a_vector_search() {
+        let search = "SERVICE <urn:nrese:vector:search> { ?v <urn:nrese:vector:near> \"[1]\" }";
+        let group = format!("?a :e ?v . {search}");
+        let (filter, other) = ("FILTER(?a = :x)", "?a :p ?b . ?b :q+ ?c");
+        let below = format!("{{ ?a :p ?b {filter} }} ?b :q+ ?c");
+        for (from, to) in [
+            (
+                format!("{{ {group} }} UNION {{ {other} }} {filter}"),
+                format!("{{ {{ {group} }} {filter} }} UNION {{ {below} }}"),
+            ),
+            (
+                format!("{{ SELECT ?a WHERE {{ {group} }} }} {other} {filter}"),
+                format!("{{ SELECT ?a WHERE {{ {{ {group} }} {filter} }} }} {below}"),
+            ),
+            (
+                format!("GRAPH :g {{ {group} }} {filter}"),
+                format!("GRAPH :g {{ {{ {group} }} {filter} }}"),
+            ),
+            (
+                "{ SELECT ?a WHERE { ?a :e ?v . SERVICE :far { ?v :p ?w } } } FILTER(?a = :x)"
+                    .into(),
+                "{ SELECT ?a WHERE { { ?a :e ?v FILTER(?a = :x) } SERVICE :far { ?v :p ?w } } }"
+                    .into(),
+            ),
+            // Its own group's filter goes to what binds its variables.
+            (
+                format!("{group} {filter}"),
+                format!("{{ ?a :e ?v {filter} }} {search}"),
+            ),
+        ] {
+            assert_eq!(pushed(&from), written(&to), "{from}");
+        }
     }
 
     #[test]
