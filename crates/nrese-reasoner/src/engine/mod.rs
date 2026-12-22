@@ -46,9 +46,7 @@ pub use explain::{
     JustifiedStatement, explain_fact, explain_fact_until, explain_violation,
     explain_violation_until, justify_fact, justify_fact_until,
 };
-pub use maintain::{
-    EngineBase, Maintenance, maintain, maintain_with, maintain_with_report_budget, maintain_within,
-};
+pub use maintain::{EngineBase, Maintenance, maintain, maintain_with, maintain_within};
 pub use materialise::{
     Closure, equality_report_until, equality_report_with, materialise, materialise_until,
     materialise_with, materialise_within,

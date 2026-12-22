@@ -369,28 +369,6 @@ pub fn maintain_with(
     memory: &Arc<Budget>,
     uses_rebuilt_report: bool,
 ) -> Result<Maintenance, delta::Interrupted> {
-    maintain_with_report_budget(
-        program,
-        ground,
-        tx,
-        operation,
-        memory,
-        &|| Arc::clone(memory),
-        uses_rebuilt_report,
-    )
-}
-
-/// [`maintain_with`] with a separate budget for the working witnesses of a change to the
-/// hidden classes judged by its introduced clashes. Only the resulting report is charged to `memory`.
-pub fn maintain_with_report_budget(
-    program: &Program,
-    ground: Option<&GroundProgram>,
-    tx: &mut Transaction<'_>,
-    operation: &OperationStop<'_>,
-    memory: &Arc<Budget>,
-    working_memory: &dyn Fn() -> Arc<Budget>,
-    uses_rebuilt_report: bool,
-) -> Result<Maintenance, delta::Interrupted> {
     // Axioms that need an inferred copy published by this commit.
     let mut missing_axioms: Vec<Triple> = Vec::new();
     // Unnamed classes left out: as the commit leaves them; one it makes consumable

@@ -347,7 +347,6 @@ impl StoreService {
             &mut tx,
             &operation,
             &report,
-            &|| self.operation_memory(),
             base_consistent,
         )
         .map_err(|interrupted| {

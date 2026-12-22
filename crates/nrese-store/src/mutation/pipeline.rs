@@ -383,7 +383,6 @@ impl MutationPipeline {
             // The violations' list draws on the request's envelope: past it, the list stops
             // and the commit is still rejected (the change is inconsistent either way).
             let report_memory = Arc::new(envelope.part());
-            let working_memory = || self.store.operation_memory();
             // A rebuild's own report judges only over a base its record assessed consistent.
             let replica = self.store.config().replica;
             let base_consistent = matches!(
@@ -399,7 +398,6 @@ impl MutationPipeline {
                     &mut tx,
                     &operation,
                     &report_memory,
-                    &working_memory,
                     base_consistent,
                 )
                 .map_err(|interrupted| write_stop.interrupted(&memory, interrupted, store_error))?;
