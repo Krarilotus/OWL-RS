@@ -743,7 +743,7 @@ mod tests {
             let settled = region.settle();
             assert_eq!(settled.charged(), budget.used());
             let (pages, held) = settled.into_parts();
-            assert_eq!(pages[5], 5);
+            assert_eq!((pages[5], pages[123]), (5, 5));
             drop(pages);
             drop(held);
         });

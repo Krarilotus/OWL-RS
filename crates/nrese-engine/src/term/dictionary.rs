@@ -30,9 +30,8 @@
 //! engine, and no dictionary lock is held while code the dictionary doesn't own runs, except
 //! [`Dictionary::with_views`]', [`Dictionary::with_views_and_components`]' and
 //! [`Dictionary::for_each_key`]'s callbacks, which take no lock but `inner`'s recursive read.
-//! A vector search's `accept`
-//! runs with none ([`super::vectors::SearchInput`]). Parallel work under these locks goes through
-//! [`nrese_exec::slices`], never Rayon.
+//! A vector search's `accept` runs with none ([`super::vectors::SearchInput`]). Parallel work under
+//! these locks goes through [`nrese_exec::slices`], never Rayon.
 
 use std::cell::OnceCell;
 
