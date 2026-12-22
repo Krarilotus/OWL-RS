@@ -635,11 +635,32 @@ fn tokens(text: &str) -> Vec<String> {
     out
 }
 
-/// The datatype `iri` of a rule's constant: an IRI, so without the U+0000 that ends one in a
-/// dictionary key, and none that needs a language tag.
-pub(crate) fn constant_datatype(iri: &str) -> Result<DatatypeRef<'_>, String> {
-    let iri = NamedNodeRef::new(iri).map_err(|error| error.to_string())?;
-    DatatypeRef::new(iri).map_err(|error| error.to_string())
+/// The datatype `iri` of a rule's constant `lexical`: an IRI, so without the U+0000 that ends
+/// one in a dictionary key, and none that needs a language tag.
+pub(crate) fn constant_datatype<'a>(
+    lexical: &str,
+    iri: &'a str,
+) -> Result<DatatypeRef<'a>, String> {
+    let wrong = |why: &str| format!("\"{}\"^^<{}>: {why}", shown(lexical), shown(iri));
+    let node = NamedNodeRef::new(iri).map_err(|error| wrong(&error.to_string()))?;
+    DatatypeRef::new(node).map_err(|_| wrong("this datatype needs a language tag"))
+}
+
+/// `text` as a message shows it: its first 100 characters, on one line.
+pub(crate) fn shown(text: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in text.chars().enumerate() {
+        match c {
+            _ if i == 100 => {
+                out.push('…');
+                break;
+            }
+            '\u{2028}' | '\u{2029}' => out.extend(c.escape_default()),
+            _ if c.is_control() => out.extend(c.escape_default()),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 fn expand(prefixed: &str) -> Result<String, String> {
@@ -679,7 +700,7 @@ fn term(
             .ok_or_else(|| format!("expected \"…\"^^type: {text}"))?;
         let iri = expand(datatype)?;
         return Ok(Term::Const(
-            vocabulary.literal(lexical, constant_datatype(&iri)?),
+            vocabulary.literal(lexical, constant_datatype(lexical, &iri)?),
         ));
     }
     Ok(Term::Const(vocabulary.iri(&expand(text)?)))

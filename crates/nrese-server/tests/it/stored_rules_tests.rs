@@ -6,17 +6,18 @@ use super::upgrade_tests::{Server, configure};
 const LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString";
 const TOKEN: &str = "http://www.w3.org/2001/XMLSchema#token";
 
-/// One rule, `flagged`, whose premise names `"x"` of `datatype`.
+/// One rule, `flagged`, whose premise names a literal of two lines of `datatype`.
 fn ruleset(datatype: &str) -> String {
     format!(
-        "Prefices\n{{\n  e : http://e/\n}}\nRules\n{{\nId: flagged\n  s <e:p> \"x\"^^<{datatype}>\n  \
+        "Prefices\n{{\n  e : http://e/\n}}\nRules\n{{\nId: flagged\n  s <e:p> \"x\\ny\"^^<{datatype}>\n  \
          ---\n  s <e:is> s\n}}\n"
     )
 }
 
 /// Spec: the API refuses such rules, with the rule and the literal (another datatype is
 /// taken); a server whose stored repository and whose configured rules file hold them starts,
-/// serves both repositories, and warns once of each, naming the rule and the literal.
+/// serves both repositories, and warns once of each, naming the rule and the literal on one
+/// line. Another setting's change gives no further warning.
 #[tokio::test]
 async fn a_server_starts_with_the_rules_it_has_and_takes_no_new_ones()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -62,6 +63,13 @@ async fn a_server_starts_with_the_rules_it_has_and_takes_no_new_ones()
     std::fs::write(&config, text.replace(ours, &theirs))?;
 
     let server = Server::start(&config).await?;
+    server
+        .send(
+            reqwest::Method::PATCH,
+            repository,
+            r#"{"title": "A title"}"#,
+        )
+        .await?;
     for id in ["nrese", "named"] {
         server.query(id, "SELECT ?s WHERE { ?s ?p ?o }").await?;
     }
@@ -70,7 +78,7 @@ async fn a_server_starts_with_the_rules_it_has_and_takes_no_new_ones()
         .filter(|line| line.contains("WARN") && line.contains(LANG_STRING))
         .collect();
     for rule in ["server.pie#flagged", "named.pie#flagged"] {
-        let of_rule = |line: &&&str| line.contains(rule) && line.contains("\"x\"");
+        let of_rule = |line: &&&str| line.contains(rule) && line.contains(r#""x\ny""#);
         assert_eq!(
             warnings.iter().filter(of_rule).count(),
             1,

@@ -48,12 +48,13 @@ use std::collections::HashMap;
 
 use nrese_rdf::{DatatypeRef, NamedNodeRef};
 
-use super::ir::{Atom, Guard, Head, ParseError, Rule, Term, Vocabulary, constant_datatype};
+use super::ir::{Atom, Guard, Head, ParseError, Rule, Term, Vocabulary, constant_datatype, shown};
 use super::n3::N3Program;
 use super::vocabulary::LocalVocabulary;
 
 /// Compiles `text`, a `.pie` document (`name` prefixes errors). One already `stored` keeps the
-/// constants an earlier version took: of a datatype that needs a language tag, or is no IRI.
+/// constants an earlier version took: of a datatype that needs a language tag or is no IRI, or
+/// with a language tag that isn't well-formed.
 pub fn compile(
     name: &str,
     text: &str,
@@ -65,9 +66,9 @@ pub fn compile(
     let error = |rule: &str, line: usize, message: String| {
         let error = ParseError::new(
             if rule.is_empty() {
-                name.to_owned()
+                shown(name)
             } else {
-                format!("{name}#{rule}")
+                format!("{}#{}", shown(name), shown(rule))
             },
             message,
         );
@@ -408,7 +409,16 @@ fn constant(
             lexical,
             language: Some(language),
             ..
-        } => vocabulary.language_literal(lexical, language),
+        } => {
+            if !stored && !nrese_rdf::language::is_well_formed(language) {
+                return Err(format!(
+                    "\"{}\"@{}: a language tag that isn't well-formed BCP 47",
+                    shown(lexical),
+                    shown(language)
+                ));
+            }
+            vocabulary.language_literal(lexical, language)
+        }
         Token::Literal {
             lexical, datatype, ..
         } => {
@@ -418,10 +428,9 @@ fn constant(
             );
             let datatype = match stored && !iri.contains('\0') {
                 #[allow(clippy::disallowed_methods)] // a stored ruleset keeps its meaning
-                true => Ok(DatatypeRef::stored(NamedNodeRef::new_unchecked(&iri))),
-                false => constant_datatype(&iri),
+                true => DatatypeRef::stored(NamedNodeRef::new_unchecked(&iri)),
+                false => constant_datatype(lexical, &iri)?,
             };
-            let datatype = datatype.map_err(|why| format!("\"{lexical}\": {why}"))?;
             vocabulary.literal(lexical, datatype)
         }
     })

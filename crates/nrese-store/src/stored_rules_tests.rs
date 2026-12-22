@@ -1,7 +1,7 @@
 //! A repository's stored rules open as the version that accepted them read them. A GraphDB
-//! ruleset could name `"x"^^rdf:langString`, a literal RDF doesn't have (its datatype needs a
-//! language tag, RDF 1.2 Concepts §3.3): no program set anew may, and one already stored keeps
-//! its meaning.
+//! ruleset could name `"x"^^rdf:langString` or `"x"@`, literals RDF doesn't have (the datatype
+//! needs a language tag, and a tag isn't empty: RDF 1.2 Concepts §3.3): no program set anew
+//! may, and one already stored keeps its meaning.
 #![allow(clippy::disallowed_methods)] // literals an earlier version stored
 
 use std::path::Path;
@@ -15,10 +15,14 @@ use crate::{StoreConfig, StoreService};
 const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 const TOKEN: &str = "http://www.w3.org/2001/XMLSchema#token";
 
-/// Rules that name `"x"` of `datatype` in a premise (what has it `e:is`) and in a constraint
-/// (what has any other value `e:not`).
-fn settings(datatype: &str) -> RepositorySettings {
-    let literal = format!("\"x\"^^<{datatype}>");
+/// `"x"` of `datatype`, as a ruleset spells it.
+fn typed(datatype: &str) -> String {
+    format!("\"x\"^^<{datatype}>")
+}
+
+/// Rules that name `literal` in a premise (what has it `e:is`) and in a constraint (what has
+/// any other value `e:not`).
+fn settings(literal: &str) -> RepositorySettings {
     RepositorySettings {
         reasoning: Some("custom".to_owned()),
         rules: Some(RepositoryRules {
@@ -39,9 +43,9 @@ fn open(dir: &Path) -> Result<Catalog, CatalogError> {
     Catalog::open(store, ReasonerService::new(ReasonerConfig::default()))
 }
 
-/// Repository `r` in `dir`, holding `e:a e:p "x"^^<datatype>` and `e:b e:p "x"`, its settings
+/// Repository `r` in `dir`, holding `value` as `e:a`'s `e:p` and `"x"` as `e:b`'s, its settings
 /// file as an earlier version wrote it for a ruleset that names `named`.
-fn stored(dir: &Path, datatype: &str, named: &str) {
+fn stored(dir: &Path, value: Literal, named: &str) {
     let catalog = open(dir).expect("catalogue");
     let plain = RepositorySettings::default();
     catalog.create("r", plain).expect("created");
@@ -49,10 +53,7 @@ fn stored(dir: &Path, datatype: &str, named: &str) {
     let store = StoreService::clone(catalog.get("r").expect("r").pipeline.read().store());
     let mut tx = store.engine().transaction();
     for (subject, value) in [
-        (
-            "http://e/a",
-            Literal::new_typed_literal("x", Datatype::stored(iri(datatype))),
-        ),
+        ("http://e/a", value),
         ("http://e/b", Literal::new_simple_literal("x")),
     ] {
         let quad = Quad::new(
@@ -71,19 +72,29 @@ fn stored(dir: &Path, datatype: &str, named: &str) {
 /// Spec: a stored ruleset opens with its repository, and its constant matches the stored
 /// literal in a premise and tells others apart in a constraint, as when it was accepted.
 /// Setting the repository's title is no change of its rules. A ruleset set anew, on it or on
-/// another repository, is refused with the rule and the literal; so is no other datatype.
+/// another repository, is refused with the rule and the literal; so is no other datatype or tag.
 #[test]
 fn a_stored_ruleset_opens_and_keeps_its_meaning_and_a_new_one_is_refused() {
-    let languages = ["langString", "dirLangString"].map(|name| format!("{RDF}{name}"));
-    for (datatype, new) in [
-        (TOKEN, true),
-        (languages[0].as_str(), false),
-        (languages[1].as_str(), false),
+    let of = |datatype: &str| {
+        let iri = NamedNode::new_unchecked(datatype);
+        let value = Literal::new_typed_literal("x", Datatype::stored(iri));
+        (value, typed(datatype))
+    };
+    let tagged = |tag: &str| {
+        let value = Literal::new_language_tagged_literal_unchecked("x", tag);
+        (value, format!("\"x\"@{tag}"))
+    };
+    for ((value, literal), new) in [
+        (of(TOKEN), true),
+        (of(&format!("{RDF}langString")), false),
+        (of(&format!("{RDF}dirLangString")), false),
+        (tagged("en"), true),
+        (tagged(""), false),
     ] {
         let dir = tempfile::tempdir().expect("temp dir");
-        stored(dir.path(), datatype, datatype);
+        stored(dir.path(), value, &literal);
         let catalog = open(dir.path()).expect("catalogue");
-        assert_eq!(catalog.unavailable("r"), None, "{datatype}");
+        assert_eq!(catalog.unavailable("r"), None, "{literal}");
         let holds = |statement: &str| {
             let store = StoreService::clone(catalog.get("r").expect("r").pipeline.read().store());
             let answer = store
@@ -98,7 +109,7 @@ fn a_stored_ruleset_opens_and_keeps_its_meaning_and_a_new_one_is_refused() {
             "e:b e:not e:b",
         ]
         .map(holds);
-        assert_eq!(derived, [true, false, false, true], "{datatype}");
+        assert_eq!(derived, [true, false, false, true], "{literal}");
 
         let titled = |now: &RepositorySettings| {
             Ok(RepositorySettings {
@@ -106,21 +117,22 @@ fn a_stored_ruleset_opens_and_keeps_its_meaning_and_a_new_one_is_refused() {
                 ..now.clone()
             })
         };
-        assert_eq!(catalog.patch("r", titled), Ok(()), "{datatype}");
-        let mut changed = settings(datatype);
+        assert_eq!(catalog.patch("r", titled), Ok(()), "{literal}");
+        let mut changed = settings(&literal);
         if let Some(rules) = &mut changed.rules {
             rules.text.push('\n');
         }
         for (what, outcome) in [
             ("changed", catalog.change("r", changed)),
-            ("created", catalog.create("s", settings(datatype))),
+            ("created", catalog.create("s", settings(&literal))),
         ] {
             match outcome {
-                Ok(()) => assert!(new, "{what}: {datatype} is accepted"),
+                Ok(()) => assert!(new, "{what}: {literal} is accepted"),
                 Err(CatalogError::Invalid(why)) => assert!(
                     !new && why.contains("premise")
-                        && why.contains("\"x\"")
-                        && why.contains(datatype),
+                        && literal
+                            .split("^^")
+                            .all(|part| why.contains(part.trim_matches(['<', '>']))),
                     "{what}: {why}"
                 ),
                 Err(other) => panic!("{what}: {other:?}"),
@@ -129,12 +141,32 @@ fn a_stored_ruleset_opens_and_keeps_its_meaning_and_a_new_one_is_refused() {
     }
 }
 
+/// Spec: the configuration settings give a caller reads their rules as new ones: an axiom of
+/// either language datatype is refused, by name, and one of another datatype is taken.
+#[test]
+fn a_configuration_made_from_settings_takes_no_language_datatype() {
+    let configured = |datatype: &str| {
+        let mut settings = settings("\"x\"");
+        if let Some(rules) = &mut settings.rules {
+            rules.text = format!("Axioms\n{{\n  <urn:s> <urn:p> {}\n}}\n", typed(datatype));
+        }
+        settings.reasoner_config()
+    };
+    for name in ["langString", "dirLangString"] {
+        let datatype = format!("{RDF}{name}");
+        let refused = configured(&datatype).expect_err(name);
+        assert!(refused.contains(&datatype), "{refused}");
+    }
+    let config = configured(TOKEN).expect("another datatype");
+    assert!(config.is_some_and(|config| config.rules.is_some()));
+}
+
 /// Spec: the default repository's stored ruleset opens too.
 #[test]
 fn the_default_repositorys_stored_ruleset_opens() {
     let dir = tempfile::tempdir().expect("temp dir");
     drop(open(dir.path()).expect("catalogue"));
-    let named = format!("{RDF}langString");
+    let named = typed(&format!("{RDF}langString"));
     write_settings(&dir.path().join("repository.json"), &settings(&named)).expect("settings");
     assert_eq!(open(dir.path()).err(), None);
 }
@@ -145,7 +177,8 @@ fn the_default_repositorys_stored_ruleset_opens() {
 #[test]
 fn a_stored_ruleset_whose_datatype_holds_a_separator_does_not_open() {
     let dir = tempfile::tempdir().expect("temp dir");
-    stored(dir.path(), TOKEN, &format!("{RDF}langString\0z"));
+    let named = typed(&format!("{RDF}langString\0z"));
+    stored(dir.path(), Literal::new_simple_literal("x"), &named);
     let why = open(dir.path()).expect("catalogue").unavailable("r");
     assert!(
         why.as_ref().is_some_and(|why| why.contains("premise")),

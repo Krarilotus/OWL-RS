@@ -16,6 +16,7 @@ mod commit_cost;
 mod equality_shapes;
 mod list_tables;
 mod ontology_generator;
+mod rule_constants;
 mod sources;
 mod stops;
 mod support_refusal;

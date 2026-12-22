@@ -135,8 +135,9 @@ come with. What is in is on
   `rdf:langString` only with a language tag, and `rdf:dirLangString` only with a tag and a base
   direction. Every RDF format, every results format, and a constant in a query, an update or a
   new rule refuses one without, and `STRDT` gives no value for the two. A repository's stored
-  GraphDB ruleset, or the server's configured one, that names one still opens and matches as it
-  did, and the log warns of it at each start: correct the rule. A store written by an earlier
+  GraphDB ruleset, or the server's configured one, that names one, or a literal with a malformed
+  language tag (`"x"@`), still opens and matches as it did, and the log warns of it at each
+  start: correct the rule. A store written by an earlier
   version can hold such a literal, since its RDF/XML, JSON-LD and Binary RDF readers and SPARQL
   took one. It is answered as it was stored, but `DELETE DATA` can't name it: remove it with
   `DELETE { ?s ?p ?o } WHERE { ?s ?p ?o FILTER(DATATYPE(?o) = rdf:langString && LANG(?o) = "") }`.

@@ -212,24 +212,37 @@ impl RepositorySettings {
 
     /// The repository's reasoner configuration, if the settings choose one (else the
     /// server's applies). Rules need a mode: the server's reasoning would leave them out.
-    /// Rules an earlier version accepted are taken; [`check`] refuses them as new ones.
+    /// Its rules are read as new ones.
     pub fn reasoner_config(&self) -> Result<Option<ReasonerConfig>, String> {
+        match self.stored_reasoner_config()? {
+            (_, Some(refusal)) => Err(refusal),
+            (config, None) => Ok(config),
+        }
+    }
+
+    /// [`Self::reasoner_config`] of a repository that has these settings: rules an earlier
+    /// version accepted are taken, with why they would be refused as new ones.
+    fn stored_reasoner_config(&self) -> Result<(Option<ReasonerConfig>, Option<String>), String> {
         let Some(mode) = self.reasoning_mode() else {
             return match self.rules {
                 Some(_) => Err("rules need a reasoning mode ('custom' runs them alone, a \
                      ruleset's name adds them to it)"
                     .to_owned()),
-                None => Ok(None),
+                None => Ok((None, None)),
             };
         };
-        let rules = self
+        let compiled = self
             .rules
             .as_ref()
-            .map(|rules| rules.compile().map(|(rules, _)| Arc::new(rules)))
+            .map(RepositoryRules::compile)
             .transpose()?;
+        let (rules, refusal) = match compiled {
+            Some((rules, refusal)) => (Some(Arc::new(rules)), refusal),
+            None => (None, None),
+        };
         ReasonerConfig::for_mode(mode)
             .with_rules(rules)
-            .map(Some)
+            .map(|config| (Some(config), refusal))
             .map_err(|error| error.to_string())
     }
 }
@@ -249,10 +262,14 @@ pub struct Effective {
 }
 
 impl Effective {
-    /// `settings` resolved against `template`'s modes.
-    pub fn of(settings: &RepositorySettings, template: &StoreConfig) -> Result<Self, CatalogError> {
+    /// `settings`, checked ([`check`], or [`check_stored`] for a repository that has them),
+    /// resolved against `template`'s modes.
+    fn of(settings: &RepositorySettings, template: &StoreConfig) -> Result<Self, CatalogError> {
+        let (reasoning, _) = settings
+            .stored_reasoner_config()
+            .map_err(CatalogError::Invalid)?;
         Ok(Self {
-            reasoning: settings.reasoner_config().map_err(CatalogError::Invalid)?,
+            reasoning,
             ql_rewriting: settings
                 .ql_rewriting_mode()
                 .unwrap_or(template.ql_rewriting),
@@ -541,7 +558,7 @@ impl Catalog {
         let default_settings = stored_default_settings(&template)
             .map_err(CatalogError::Store)?
             .unwrap_or_default();
-        let effective = check_for(Some(DEFAULT_REPOSITORY), &default_settings)
+        let effective = check_opened(DEFAULT_REPOSITORY, &default_settings)
             .and_then(|()| Effective::of(&default_settings, &template))
             .map_err(|error| {
                 let file = default_settings_file(&template).unwrap_or_default();
@@ -607,7 +624,7 @@ impl Catalog {
                     Ok(bytes) => serde_json::from_slice(&bytes)
                         .map_err(|error| error.to_string())
                         .and_then(|settings| {
-                            check_for(Some(&id), &settings)
+                            check_opened(&id, &settings)
                                 .map(|()| settings)
                                 .map_err(|error| error.to_string())
                         })
@@ -950,7 +967,10 @@ impl Catalog {
         }
         let before = repository.settings.read().clone();
         let settings = edit(&before)?;
-        check_for((settings.rules == before.rules).then_some(id), &settings)?;
+        match settings.rules == before.rules {
+            true => drop(check_stored(&settings)?),
+            false => check(&settings)?,
+        }
         let effective = Effective::of(&settings, &self.template)?;
         // A settings file in place but not made durable: neither the old state nor the new
         // one is known to survive, so the repository serves nothing until a restart, which
@@ -1260,12 +1280,23 @@ impl Drop for RebuildHold {
 /// Refuses settings that name an unknown reasoning mode, rules without a mode, or rules
 /// that don't compile.
 pub fn check(settings: &RepositorySettings) -> Result<(), CatalogError> {
-    check_for(None, settings)
+    match check_stored(settings)? {
+        Some(refusal) => Err(CatalogError::Invalid(refusal)),
+        None => Ok(()),
+    }
 }
 
-/// [`check`]; where repository `keeps` has the rules already, those an earlier version
-/// accepted stay, with a warning.
-fn check_for(keeps: Option<&str>, settings: &RepositorySettings) -> Result<(), CatalogError> {
+/// [`check_stored`] as repository `id` opens, with a warning of rules that stay.
+fn check_opened(id: &str, settings: &RepositorySettings) -> Result<(), CatalogError> {
+    if let Some(refusal) = check_stored(settings)? {
+        tracing::warn!(repository = %id, "stored rules keep their meaning, but would be refused as new ones: {refusal}");
+    }
+    Ok(())
+}
+
+/// [`check`] of a repository that has the rules: those an earlier version accepted stay, and
+/// why they would be refused as new ones is returned.
+fn check_stored(settings: &RepositorySettings) -> Result<Option<String>, CatalogError> {
     if let Some(name) = &settings.reasoning
         && settings.reasoning_mode().is_none()
     {
@@ -1299,16 +1330,10 @@ fn check_for(keeps: Option<&str>, settings: &RepositorySettings) -> Result<(), C
             "query_timeout_ms must be between 1 and {MAX_QUERY_TIMEOUT_MS}, not {ms}"
         )));
     }
-    settings.reasoner_config().map_err(CatalogError::Invalid)?;
-    if let Some(rules) = &settings.rules
-        && let (_, Some(refusal)) = rules.compile().map_err(CatalogError::Invalid)?
-    {
-        let Some(id) = keeps else {
-            return Err(CatalogError::Invalid(refusal));
-        };
-        tracing::warn!(repository = %id, "stored rules keep their meaning, but would be refused as new ones: {refusal}");
-    }
-    Ok(())
+    let (_, refusal) = settings
+        .stored_reasoner_config()
+        .map_err(CatalogError::Invalid)?;
+    Ok(refusal)
 }
 
 /// Writes `settings` to `file`, whole or not at all (`crate::metadata`; an error may
