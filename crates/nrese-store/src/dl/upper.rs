@@ -9,7 +9,7 @@
 //! data. Queries read it through a snapshot of their own (`super::query`).
 //!
 //! **Maintained per commit** by the reasoner's delta executor (`nrese_reasoner::delta`),
-//! an ordinary incremental datalog materialisation: [`Upper::change`] (applied by [`Upper::apply`]) takes the
+//! an ordinary incremental datalog materialisation: [`Upper::change`] (applied by `Upper::apply`) takes the
 //! commit's changes to the materialised view (asserted and inferred) as the change of
 //! U1's input. A commit that changes the ontology's schema (anything but assertions over
 //! the signature U1 was compiled for) recompiles U1 and evaluates it afresh
@@ -24,7 +24,7 @@
 //! representative each, never as the pairs of a class (OWL2Bench DL-1: one class of about
 //! 78 k terms, 6 × 10⁹ pairs). The stack holds the closure over representatives and each
 //! other identity as `identity sameAs representative`, which the upper view reads expanded
-//! ([`Upper::classes`]). A U1 with classes is evaluated afresh on each commit, as is one a
+//! ([`UpperVersion::classes`]). A U1 with classes is evaluated afresh on each commit, as is one a
 //! commit's equality would give classes ([`Change::merges`]): the delta executor reads
 //! facts as stored, and a class that may split is never maintained.
 
@@ -1095,7 +1095,7 @@ impl Upper {
     }
 
     /// The stack's change for a commit, computed before it and applied after it
-    /// ([`Self::apply`]), so a commit that doesn't happen leaves U1 as it was: `view` is
+    /// (`Self::apply`), so a commit that doesn't happen leaves U1 as it was: `view` is
     /// the materialised view after the commit, `inserted` the facts new to the view,
     /// `deleted` those gone from it (each checked here against the view and the
     /// program's facts). U1 is only read, so it is shared while this runs. Cost: the

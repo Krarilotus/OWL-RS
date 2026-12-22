@@ -1572,7 +1572,7 @@ impl StoreService {
     }
 
     /// What the inferred stack is exact for, as the current version's record says
-    /// ([`Certificate::exact`]); `None` if unknown (never materialised, or a write that didn't
+    /// (`Certificate::exact`); `None` if unknown (never materialised, or a write that didn't
     /// maintain the inferences), and for a commit in quarantine until its revalidation's
     /// rebuild assesses the version (held, not assessed): the next commit rebuilds first.
     pub fn reasoning_state(&self) -> Option<crate::ReasoningState> {
@@ -1587,11 +1587,11 @@ impl StoreService {
     }
 
     /// Whether the data is consistent, starting from the current version's rules assessment
-    /// ([`Certificate::assessment`]; see [`crate::reasoning_state`] for the quarantine this
+    /// (`Certificate::assessment`; see [`crate::reasoning_state`] for the quarantine this
     /// reports). `Unknown` on a replica, and where no record the rules registered checked
     /// assessed the version. Under `owl2-dl` or `owl2-ql`, also for no clash where the version
     /// holds an ill-typed literal, which OWL 2 doesn't admit, or the search for one, on this
-    /// first need, stopped ([`Certificate::ill_typed`]). A clean OWL 2 QL assessment
+    /// first need, stopped (`Certificate::ill_typed`). A clean OWL 2 QL assessment
     /// remains undecided until a consistency check can decide it.
     pub fn consistency(&self) -> crate::ConsistencyStatus {
         let snapshot = self.engine.snapshot();
@@ -2709,7 +2709,7 @@ impl StoreService {
     /// sound, complete only for what it derives, never certain answers under OWL 2 DL. Under
     /// `owl2-dl`, the rules' closure without the bounds, the inferred statements alone or every
     /// statement (`Self::dl_mode`): sound only, unsound where a missing row can make a returned one
-    /// wrong (`NOT EXISTS`, …: [`crate::dl::query::certify_closure`]). As `prepared`'s reader is
+    /// wrong (`NOT EXISTS`, …: `crate::dl::query::certify_closure`). As `prepared`'s reader is
     /// told it (`status_for_its_reader`), but where reasoning is on a reader by support is told
     /// `not-certified` whatever its read tells: its status is its view's, known only as the read
     /// runs. The read's status is the authority; `not-certified` here says nothing of the data.
