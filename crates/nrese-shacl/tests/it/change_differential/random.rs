@@ -2,9 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::case::Case;
+use super::case::{Case, Evaluation};
 use super::gaps::{Allowances, Gap, Kind, Location};
-use super::observe::compare;
+use super::observe::{Deviation, compare, difference};
 use super::stops::Outcome;
 use super::{draw, matrix, shrink, witnesses};
 
@@ -22,25 +22,47 @@ pub(super) enum Verdict {
 }
 
 /// Runs every step of `case` through both entry points and compares each exactly with full
-/// validation. Only a verified entry of `gaps` at `location`, the case's own selector,
+/// validation, in a store that names the terms as they occur and in one that names them in
+/// reverse. Only a verified entry of `gaps` at `location`, the case's own selector,
 /// accepts a deviation, and an entry there that accepts none is closed. A case holding
-/// a restricted trigger is left out before any comparison.
+/// a restricted trigger is left out before any comparison. Last, the two stores must validate
+/// alike ([`by_order`]), except with equality: a stack then holds the closure over each
+/// class's lowest id, which a drawn stack isn't in both (`nrese-store`'s
+/// `order_of_names_tests` compares the orders over real closures).
 pub(super) fn check(case: &Case, location: &str, gaps: &[Gap]) -> Verdict {
-    let evaluations = match case.run() {
+    let [evaluations, reversed] = match case.run_in_both_orders() {
         Ok(evaluations) => evaluations,
         Err(error) => return Verdict::Fail(format!("error: {error}")),
     };
-    if let Some(gap) = draw::left_out(&evaluations) {
+    if let Some(gap) = draw::left_out(&evaluations).or_else(|| draw::left_out(&reversed)) {
         return Verdict::LeftOut(gap);
     }
-    let mut allowance = Allowances::default();
-    let mut introducing = 0;
-    for evaluation in &evaluations {
+    if let Err(deviation) = against_full(&evaluations, location, gaps) {
+        return Verdict::Fail(deviation);
+    }
+    if let Err(deviation) = against_full(&reversed, location, gaps) {
+        return Verdict::Fail(format!("named in reverse, {deviation}"));
+    }
+    if !case.equality
+        && let Some(difference) = by_order(&evaluations, &reversed)
+    {
+        return Verdict::Fail(difference);
+    }
+    let introduces = |evaluation: &&Evaluation| {
         let new = |key| !evaluation.before.results.contains_key(key);
-        introducing += usize::from(evaluation.after.results.keys().any(new));
+        evaluation.after.results.keys().any(new)
+    };
+    Verdict::Pass(evaluations.iter().filter(introduces).count())
+}
+
+/// Each change report of one store against full validation of the same store: the first
+/// deviation no entry of `gaps` accepts, or the entry that accepted none.
+fn against_full(evaluations: &[Evaluation], location: &str, gaps: &[Gap]) -> Result<(), String> {
+    let mut allowance = Allowances::default();
+    for evaluation in evaluations {
         let at = format!("step {}, {:?}", evaluation.step, evaluation.entry);
         let Outcome::Report(actual) = &evaluation.actual else {
-            return Verdict::Fail(format!("{at}: unexpected stop {:?}", evaluation.actual));
+            return Err(format!("{at}: unexpected stop {:?}", evaluation.actual));
         };
         let deviation = compare(&evaluation.before, &evaluation.after, actual);
         let here = Location {
@@ -52,15 +74,39 @@ pub(super) fn check(case: &Case, location: &str, gaps: &[Gap]) -> Verdict {
             if !kind.select(&deviation).is_empty()
                 && allowance.forgive(gaps, &here, kind, &deviation).is_none()
             {
-                return Verdict::Fail(format!("{at}: {deviation:?}"));
+                return Err(format!("{at}: {deviation:?}"));
             }
         }
     }
     let ran = BTreeSet::from([location.to_owned()]);
-    if let Some(closed) = allowance.unused(gaps, &ran).first() {
-        return Verdict::Fail(format!("{closed} shows nothing: fixed, delete the entry"));
+    match allowance.unused(gaps, &ran).first() {
+        Some(closed) => Err(format!("{closed} shows nothing: fixed, delete the entry")),
+        None => Ok(()),
     }
-    Verdict::Pass(introducing)
+}
+
+/// Spec (SHACL section 3.4: a report is a function of the data graph and the shapes graph):
+/// full validation and the change report say the same of `evaluations`' store and of the one
+/// that names its terms in reverse. The first difference, as named expected against in reverse.
+fn by_order(evaluations: &[Evaluation], reversed: &[Evaluation]) -> Option<String> {
+    evaluations.iter().zip(reversed).find_map(|(one, other)| {
+        let at = format!("step {}, {:?}, named in reverse", one.step, one.entry);
+        let (Outcome::Report(actual), Outcome::Report(actual_reversed)) =
+            (&one.actual, &other.actual)
+        else {
+            return Some(format!("{at}: unexpected stop {:?}", other.actual));
+        };
+        [
+            ("full before", &one.before, &other.before),
+            ("full after", &one.after, &other.after),
+            ("change report", actual, actual_reversed),
+        ]
+        .into_iter()
+        .find_map(|(what, one, other)| {
+            let deviation = difference(one, other);
+            (deviation != Deviation::default()).then(|| format!("{at}, {what}: {deviation:?}"))
+        })
+    })
 }
 
 /// Where a failing case's fixtures go: a path its replay line determines, made safe for

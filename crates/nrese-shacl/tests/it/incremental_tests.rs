@@ -1,6 +1,6 @@
 //! Incremental validation (C2) against full validation: on random data and random changes,
 //! the results `validate_changes` reports are exactly those full validation finds after
-//! the change and not before.
+//! the change and not before, whichever of the terms the store named first.
 
 use std::collections::BTreeSet;
 
@@ -8,9 +8,10 @@ use nrese_engine::{Engine, EngineConfig, GraphSelector, Snapshot, TermId};
 use nrese_rdf::vocab::xsd;
 use nrese_rdf::{GraphName, Literal, NamedNode, Quad, Term};
 use nrese_rdf_io::{RdfFormat, RdfParser};
-use nrese_shacl::{Selection, Shapes, compile, validate, validate_changes};
+use nrese_shacl::{Selection, Shapes, ValidationReport, compile, validate, validate_changes};
 use nrese_sparql::{QueryEvaluationError, Resources};
 
+use super::change_differential::case::{in_reverse, name};
 use super::change_differential::observe::{Observer, ResultKey};
 
 const EX: &str = "http://example.com/";
@@ -199,20 +200,25 @@ fn load(
     shapes_turtle: &str,
     data: impl IntoIterator<Item = Quad>,
 ) -> (Snapshot, Shapes) {
+    let quads: Vec<Quad> = shape_quads(shapes_turtle).into_iter().chain(data).collect();
+    load_quads(engine, &quads)
+}
+
+/// The shapes of `turtle`, in the shapes graph.
+fn shape_quads(turtle: &str) -> Vec<Quad> {
+    RdfParser::from_format(RdfFormat::Turtle)
+        .for_slice(turtle.as_bytes())
+        .map(|quad| {
+            let quad = quad.unwrap();
+            Quad::new(quad.subject, quad.predicate, quad.object, ex("shapes"))
+        })
+        .collect()
+}
+
+/// Commits `quads`, the shapes among them, and compiles these.
+fn load_quads(engine: &Engine, quads: &[Quad]) -> (Snapshot, Shapes) {
     let mut tx = engine.transaction();
-    let shapes_graph = ex("shapes");
-    let parser = RdfParser::from_format(RdfFormat::Turtle);
-    for quad in parser.for_slice(shapes_turtle.as_bytes()) {
-        let quad = quad.unwrap();
-        let quad = Quad::new(
-            quad.subject,
-            quad.predicate,
-            quad.object,
-            GraphName::NamedNode(shapes_graph.clone()),
-        );
-        tx.insert(quad.as_ref());
-    }
-    for quad in data {
+    for quad in quads {
         tx.insert(quad.as_ref());
     }
     tx.commit().unwrap();
@@ -229,9 +235,12 @@ fn load(
 }
 
 /// On random data and random changes, under `shapes`, the results `validate_changes`
-/// reports are exactly those full validation finds after the change and not before.
+/// reports are exactly those full validation finds after the change and not before. Each round
+/// runs in two stores, the second naming the terms in reverse: both report the same (SHACL
+/// section 3.4: a report is a function of the data graph and the shapes graph).
 fn differences_agree(shapes_turtle: &str, seed: u64) {
     let mut rng = Rng(fuzz(seed));
+    let shapes = shape_quads(shapes_turtle);
     let mut checked = 0;
     let covered = |checked: usize| checked > 20;
     // Draw on (up to ten times as many cases) until the run covers what the assertion
@@ -241,49 +250,76 @@ fn differences_agree(shapes_turtle: &str, seed: u64) {
         if round >= 200 && covered(checked) {
             break;
         }
-        let engine = Engine::new(EngineConfig::default()).unwrap();
-        let data = (0..rng.below(60)).map(|_| random_quad(&mut rng));
-        let (before, shapes) = load(&engine, shapes_turtle, data);
-
-        let mut tx = engine.transaction();
-        for _ in 0..1 + rng.below(6) {
+        let mut data: Vec<Quad> = Vec::new();
+        for _ in 0..rng.below(60) {
             let quad = random_quad(&mut rng);
-            if rng.below(2) == 0 {
-                tx.insert(quad.as_ref());
-            } else {
-                // Remove something that is there, mostly.
-                let existing: Vec<_> = before
-                    .quads_for_pattern(&nrese_engine::QuadPattern::in_graph(TermId::DEFAULT_GRAPH))
-                    .collect();
-                if existing.is_empty() {
-                    tx.insert(quad.as_ref());
-                } else {
-                    let pick = existing[rng.below(existing.len() as u64) as usize];
-                    tx.remove_encoded(pick);
-                }
+            if !data.contains(&quad) {
+                data.push(quad);
             }
         }
-        let changed: Vec<_> = tx.inserted().chain(tx.deleted()).collect();
-        let after = tx.pending_snapshot();
-        let resources = Resources::default();
-        let incremental = validate_changes(&before, &after, &shapes, DATA, &changed, &resources)
-            .expect("nothing stops it");
-        let observer = Observer::new(&before, &after, false);
-        let full_before = observer
-            .observe(&validate(&before, &shapes, DATA, &resources).expect("validated"))
-            .unwrap()
-            .result_set();
-        let full_after = observer
-            .observe(&validate(&after, &shapes, DATA, &resources).expect("validated"))
-            .unwrap()
-            .result_set();
-        let expected: BTreeSet<ResultKey> = full_after.difference(&full_before).cloned().collect();
+        let changes: Vec<Change> = (0..1 + rng.below(6))
+            .map(|_| {
+                let quad = random_quad(&mut rng);
+                if rng.below(2) == 0 || data.is_empty() {
+                    Change::Insert(quad)
+                } else {
+                    // Remove something that is there, mostly.
+                    Change::Remove(data[rng.below(data.len() as u64) as usize].clone())
+                }
+            })
+            .collect();
+        let start: Vec<Quad> = shapes.iter().chain(&data).cloned().collect();
+        let changed = changes.iter().map(|change| match change {
+            Change::Insert(quad) | Change::Remove(quad) => quad,
+        });
+        let reversed = in_reverse(start.iter().chain(changed));
+        let (incremental, expected) = introduced(&start, &changes, &[]);
         assert_eq!(
-            observer.observe(&incremental).unwrap().result_set(),
-            expected,
+            incremental, expected,
             "round {round}: incremental results differ from the full difference"
+        );
+        assert_eq!(
+            introduced(&start, &changes, &reversed),
+            (incremental, expected.clone()),
+            "round {round}: a store that names the terms in reverse reports otherwise"
         );
         checked += usize::from(!expected.is_empty());
     }
     assert!(covered(checked), "only {checked} rounds introduced results");
+}
+
+enum Change {
+    Insert(Quad),
+    Remove(Quad),
+}
+
+/// What `changes` to a store of `start` introduce, as the incremental validation reports it and
+/// as the difference of the full validations. The store names the terms `first` before any other.
+fn introduced(
+    start: &[Quad],
+    changes: &[Change],
+    first: &[Term],
+) -> (BTreeSet<ResultKey>, BTreeSet<ResultKey>) {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    name(&engine, first);
+    let (before, shapes) = load_quads(&engine, start);
+    let mut tx = engine.transaction();
+    for change in changes {
+        match change {
+            Change::Insert(quad) => tx.insert(quad.as_ref()),
+            Change::Remove(quad) => tx.remove(quad.as_ref()),
+        };
+    }
+    let changed: Vec<_> = tx.inserted().chain(tx.deleted()).collect();
+    let after = tx.pending_snapshot();
+    let resources = Resources::default();
+    let observer = Observer::new(&before, &after, false);
+    let results = |report: ValidationReport| observer.observe(&report).unwrap().result_set();
+    let full = |snapshot: &Snapshot| {
+        results(validate(snapshot, &shapes, DATA, &resources).expect("validated"))
+    };
+    let incremental = validate_changes(&before, &after, &shapes, DATA, &changed, &resources)
+        .expect("nothing stops it");
+    let expected = full(&after).difference(&full(&before)).cloned().collect();
+    (results(incremental), expected)
 }
