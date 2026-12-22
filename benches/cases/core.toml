@@ -1833,6 +1833,22 @@ est_min = 1
 pinned = "ask-*: Oxigraph 0.4.11's answer. A LIMIT without an order has many right answers, so the case checks only how many rows come; NRESE's were each among Oxigraph's rows without the LIMIT on the same file"
 
 [[case]]
+name = "q-distinct-selective"
+area = "query"
+what = "does DISTINCT make a query with a selective start read more? A person's follows with an OPTIONAL, the posts of 15 people over two patterns, and posts counted per followed person over an OPTIONAL, each without DISTINCT and with it (*-distinct). No row repeats, so both forms have one answer and the difference is the way there"
+semantics = "none"
+data = "social people=300000"
+queries = "q-distinct-selective"
+args = ["--runs", "300"]
+metric = "sum_p50_ms"
+check = { "bag.constant-optional-distinct" = "05665a394a2f17bc", "bag.constant-optional" = "05665a394a2f17bc", "bag.grouped-count-distinct" = "b69e20876005abf4", "bag.grouped-count" = "b69e20876005abf4", "bag.values-two-patterns-distinct" = "aaf103c5bd94451e", "bag.values-two-patterns" = "aaf103c5bd94451e" }
+route = {}
+cap_gb = 6
+systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]
+est_min = 1
+pinned = "NRESE's answers, each the same rows as Oxigraph 0.4.11's on the same file; both forms of a question have one digest"
+
+[[case]]
 name = "op-group"
 area = "operator"
 what = "COUNT … GROUP BY on one pattern, NOT EXISTS by a group walk, COUNT DISTINCT"
