@@ -1787,13 +1787,13 @@ pinned = "NRESE's answers, each equal term for term, in order, to Oxigraph 0.4.1
 [[case]]
 name = "q-after-commits"
 area = "query"
-what = "ordinary queries on a store as loaded (1 index run) and again after 1 small commit (@one: 2 runs), 100 (@hundred: only 4 runs, since small commits merge among themselves), and 2 more that replace a loaded title (@edited: 5 runs, a deletion among them). Each commit adds a post that changes no answer, so a query's time against its own on the loaded store is the state's cost. Two groups, by name: untouched-* read only predicates that no commit writes, touched-* read some that every commit writes"
+what = "ordinary queries on a store as loaded (1 index run) and again after 1 small commit (@one: 2 runs), 100 (@hundred: only 4 runs today, since small commits merge among themselves), and 2 more that replace a loaded title (@edited: 5 runs today, a deletion among them). No commit changes an answer, so a query's time against its own on the loaded store is the state's cost. Two groups, by name: untouched-* read only predicates that no commit writes, touched-* read some that each of the first 100 writes, a new post's. The edit writes titles alone: only touched-untitled reads the range with the deletion, the others meet one more run"
 semantics = "none"
 data = "social people=300000"
 queries = "q-after-commits"
 args = ["--runs", "40", "--then-commits", "/src/benches/fast/updates/after-load/one.ru", "--then-commits", "/src/benches/fast/updates/after-load/hundred.ru", "--then-commits", "/src/benches/fast/updates/after-load/edited.ru"]
 metric = "sum_p50_ms"
-check = { "states.loaded.runs" = 1, "states.one.runs" = 2, "states.hundred.runs" = ">= 2", "states.edited.runs" = ">= 2", "states.one.commits" = 1, "states.hundred.commits" = 99, "states.edited.commits" = 2, "states.one.removed" = 0, "states.hundred.removed" = 0, "states.edited.removed" = 1, "bag.touched-exists-best" = "23666567a48620ca", "bag.touched-exists-best@one" = "23666567a48620ca", "bag.touched-exists-best@hundred" = "23666567a48620ca", "bag.touched-exists-best@edited" = "23666567a48620ca", "q.touched-limit-join.rows" = 1000, "q.touched-limit-join@one.rows" = 1000, "q.touched-limit-join@hundred.rows" = 1000, "q.touched-limit-join@edited.rows" = 1000, "bag.touched-posts-of-15" = "aaf103c5bd94451e", "bag.touched-posts-of-15@one" = "aaf103c5bd94451e", "bag.touched-posts-of-15@hundred" = "aaf103c5bd94451e", "bag.touched-posts-of-15@edited" = "aaf103c5bd94451e", "bag.touched-tags-used" = "7013081b8e209308", "bag.touched-tags-used@one" = "7013081b8e209308", "bag.touched-tags-used@hundred" = "7013081b8e209308", "bag.touched-tags-used@edited" = "7013081b8e209308", "bag.touched-untitled" = "36cbab8f1213f358", "bag.touched-untitled@one" = "36cbab8f1213f358", "bag.touched-untitled@hundred" = "36cbab8f1213f358", "bag.touched-untitled@edited" = "36cbab8f1213f358", "bag.untouched-city-all" = "19ae63da93b2079f", "bag.untouched-city-all@one" = "19ae63da93b2079f", "bag.untouched-city-all@hundred" = "19ae63da93b2079f", "bag.untouched-city-all@edited" = "19ae63da93b2079f", "bag.untouched-star-city" = "5856de02e3eaed97", "bag.untouched-star-city@one" = "5856de02e3eaed97", "bag.untouched-star-city@hundred" = "5856de02e3eaed97", "bag.untouched-star-city@edited" = "5856de02e3eaed97", "bag.untouched-star-count" = "2cb9a03d63c929ea", "bag.untouched-star-count@one" = "2cb9a03d63c929ea", "bag.untouched-star-count@hundred" = "2cb9a03d63c929ea", "bag.untouched-star-count@edited" = "2cb9a03d63c929ea" }
+check = { "states.loaded.runs" = 1, "states.one.runs" = 2, "states.hundred.runs" = ">= 3", "states.edited.runs" = ">= 3", "states.one.commits" = 1, "states.hundred.commits" = 99, "states.edited.commits" = 2, "states.one.removed" = 0, "states.hundred.removed" = 0, "states.edited.removed" = 1, "bag.touched-exists-best" = "23666567a48620ca", "bag.touched-exists-best@one" = "23666567a48620ca", "bag.touched-exists-best@hundred" = "23666567a48620ca", "bag.touched-exists-best@edited" = "23666567a48620ca", "q.touched-limit-join.rows" = 1000, "q.touched-limit-join@one.rows" = 1000, "q.touched-limit-join@hundred.rows" = 1000, "q.touched-limit-join@edited.rows" = 1000, "bag.touched-posts-of-15" = "aaf103c5bd94451e", "bag.touched-posts-of-15@one" = "aaf103c5bd94451e", "bag.touched-posts-of-15@hundred" = "aaf103c5bd94451e", "bag.touched-posts-of-15@edited" = "aaf103c5bd94451e", "bag.touched-tags-used" = "7013081b8e209308", "bag.touched-tags-used@one" = "7013081b8e209308", "bag.touched-tags-used@hundred" = "7013081b8e209308", "bag.touched-tags-used@edited" = "7013081b8e209308", "bag.touched-untitled" = "36cbab8f1213f358", "bag.touched-untitled@one" = "36cbab8f1213f358", "bag.touched-untitled@hundred" = "36cbab8f1213f358", "bag.touched-untitled@edited" = "36cbab8f1213f358", "bag.untouched-city-all" = "19ae63da93b2079f", "bag.untouched-city-all@one" = "19ae63da93b2079f", "bag.untouched-city-all@hundred" = "19ae63da93b2079f", "bag.untouched-city-all@edited" = "19ae63da93b2079f", "bag.untouched-star-city" = "5856de02e3eaed97", "bag.untouched-star-city@one" = "5856de02e3eaed97", "bag.untouched-star-city@hundred" = "5856de02e3eaed97", "bag.untouched-star-city@edited" = "5856de02e3eaed97", "bag.untouched-star-count" = "2cb9a03d63c929ea", "bag.untouched-star-count@one" = "2cb9a03d63c929ea", "bag.untouched-star-count@hundred" = "2cb9a03d63c929ea", "bag.untouched-star-count@edited" = "2cb9a03d63c929ea" }
 route = {}
 cap_gb = 6
 systems = []
@@ -1823,7 +1823,7 @@ what = "do LIMIT 10 and ASK stop once they have their rows? LIMIT 10 over an exp
 semantics = "none"
 data = "social people=300000"
 queries = "q-limit-shapes"
-args = ["--runs", "30", "--batch", "100", "--batch-queries", "ask-pattern,limit-pattern"]
+args = ["--runs", "30"]
 metric = "sum_p50_ms"
 check = { "bag.ask-pattern" = "4f2d9aecdf335b07", "bag.ask-union" = "4f2d9aecdf335b07", "q.limit-expression.rows" = 10, "q.limit-join.rows" = 10, "q.limit-optional.rows" = 10, "q.limit-pattern.rows" = 10, "q.limit-union.rows" = 10 }
 route = {}
@@ -2873,7 +2873,7 @@ guards = ["the caching work package: QLever caches every plan subtree, NRESE who
 [[case]]
 name = "cache-never-repeated"
 area = "cache"
-what = "what the result cache costs queries that never repeat: two stars, an OPTIONAL chain and two aggregates, each run once per process, with the cache off and at the size a store has by default. The time is the sum of the five first runs; a run's observations name each query's own. No timed run is answered from the cache (cache_hits), so a difference is what filling it costs"
+what = "what the result cache costs queries that never repeat: two stars, an OPTIONAL chain and two aggregates, each timed once per process, with the cache off and at the size a store has by default. The time is the sum of the five first runs; a run's observations name each query's own. No timed run is answered from the cache (cache_hits). A difference is what filling it costs, and with it the effect of the untimed runs between the queries: each query runs again once its time is taken, for its answer and its plan, in full with the cache off and mostly from the cache with it on"
 semantics = "none"
 data = "social people=300000"
 queries = "cache-never-repeated"
@@ -2881,7 +2881,7 @@ args = ["--warmup", "0", "--runs", "1", "--cache-hits"]
 sweep = [["--cache-bytes", "0"], ["--cache-bytes", "default"]]
 repeat = 5
 metric = "sum_p50_ms"
-check = { "bag.likes-per-city" = "62185d8a493c7b83", "q.likes-per-city.cache_hits" = 0, "bag.optional-chain" = "8cb86044311eaf87", "q.optional-chain.cache_hits" = 0, "bag.score-by-tag" = "ad39d550caa27e96", "q.score-by-tag.cache_hits" = 0, "bag.star-city" = "5856de02e3eaed97", "q.star-city.cache_hits" = 0, "bag.star-count" = "2cb9a03d63c929ea", "q.star-count.cache_hits" = 0 }
+check = { "answers.likes-per-city" = "8b6c06ce64d43ac0", "q.likes-per-city.cache_hits" = 0, "bag.optional-chain" = "8cb86044311eaf87", "q.optional-chain.cache_hits" = 0, "bag.score-by-tag" = "ad39d550caa27e96", "q.score-by-tag.cache_hits" = 0, "bag.star-city" = "5856de02e3eaed97", "q.star-city.cache_hits" = 0, "bag.star-count" = "2cb9a03d63c929ea", "q.star-count.cache_hits" = 0 }
 route = {}
 # 3 GB: a server under this cap takes the store's default too (2 % of its memory, at least that).
 cap_gb = 3
