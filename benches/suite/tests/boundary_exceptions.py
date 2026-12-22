@@ -19,6 +19,7 @@ WRITES = {
     ("benches/fast/compete.py", "printed_dir", "write_text", "target / f'{name}.rq'"),
     ("benches/fast/compete.py", "suite_run", "write_text", "known"),
     ("benches/fast/compete.py", "nrese_taxonomy", "write_text", "signature_file"),
+    ("benches/fast/compete.py", "dl_reading", "write_text", "manifest"),
     ("benches/fast/compete.py", "merged_queries", "write_text", "directory / f\"{case['name']}--{query.name}\""),
     # Fast query and taxonomy intermediates used as inputs to the next step.
     ("benches/fast/fast.py", "vector_queries", "write_text", "directory / f'knn-{q}.rq'"),

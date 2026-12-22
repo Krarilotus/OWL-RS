@@ -283,7 +283,9 @@ SPARQL systems go through the suite's driver (`benches/suite`, workload `fast`, 
 `CASE~SEMANTICS`), with an NRESE server beside them on the same data, all over HTTP. A system
 with a result cache runs with it off, then on after a restart, and each mode is compared with
 NRESE's own; one without a cache with NRESE's cache off. The DL
-reasoners through the DL kit's image. Answer counts must equal NRESE's before a time is
+reasoners through the DL kit's image. A DL reasoner, Nemo's program and NRESE beside them run
+`--runs` times, interleaved, each time once in a fresh process; the record keeps every reading
+and says what a time covers. Answer counts must equal NRESE's before a time is
 compared. A case whose semantics only NRESE has (rdfs-full, rdfs-plus without a licence,
 owl2-ql, compact equality, canonicalisation) has no comparator: its own column.
 

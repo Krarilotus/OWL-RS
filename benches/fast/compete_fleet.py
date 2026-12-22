@@ -43,8 +43,8 @@ def kind(case: dict, system: str, semantics: str) -> tuple[str | None, str]:
 
 
 def memory_gb(case: dict, of: str) -> int:
-    """The memory compete gives every container of a case's runner (compete.suite_run, nrese_metric beside dl_run,
-    nemo_custom): NRESE's and the comparators'."""
+    """The memory compete gives every container of a case's runner (compete.suite_run, dl_run, nemo_run): NRESE's and
+    the comparators'."""
     cap = int(case["cap_gb"])
     return {"suite": max(cap, 8), "dl": max(cap, compete.DL_MEMORY_GB), "nemo": cap}[of]
 
