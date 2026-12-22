@@ -130,6 +130,19 @@ class Settings(unittest.TestCase):
             with self.subTest(adapter.key):
                 self.assertIn("load time:", self.load(adapter())[1].note)
 
+    def test_the_count_of_every_statement_is_of_the_data_loaded(self):
+        # Virtuoso answers a query without a graph from its own system graphs too: 5,763 statements nobody loaded.
+        asked = []
+
+        def post(url, data, timeout=0):
+            asked.append(data["query"])
+            return 200, '{"results": {"bindings": [{"n": {"value": "7"}}]}}'
+
+        with patch.object(adapters, "post", side_effect=post):
+            for graph in (None, "http://bench"):
+                adapters.count_all(self.context(Box()), adapters.Endpoint("http://q", write_graph=graph))
+        self.assertEqual(["FROM <http://bench>" in query for query in asked], [False, True])
+
     def test_a_reasoner_that_works_when_asked_says_that_its_load_holds_no_rules(self):
         box = Box()
         note = adapters.Jena().load(self.context(box, DOCKER_MEMORY="8g"), "store", ["/data/x.nt"], "owl-horst").note

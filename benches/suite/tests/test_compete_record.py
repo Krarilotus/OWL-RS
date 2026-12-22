@@ -444,6 +444,26 @@ class TimedBuild(unittest.TestCase):
         self.assertEqual(found["nrese"], {"commit": revision, "tree": git("rev-parse", "HEAD^{tree}")})
 
 
+class StatementCounts(unittest.TestCase):
+    """On the same plain data two stores hold the same statements; one that holds fewer loaded less, and is no match."""
+
+    def test_unequal_counts_leave_no_ratio_and_are_said(self):
+        for theirs, whole in ((500, True), (499, False)):
+            with self.subTest(theirs=theirs), tempfile.TemporaryDirectory() as tmp:
+                writer = Writer(Path(tmp) / "results.csv")
+                for system, count, ms in (("nrese", 500, 10.0), ("oxigraph", theirs, 40.0)):
+                    base = dict(date="d", host="h", runtime="docker", system=system, version="-", publish="free",
+                                workload="fast", tier="c~plain", regime="none", run=1)
+                    writer.write(Result(**base, task="load", ms=1000.0))
+                    writer.write(Result(**base, task="count", ms=1.0, rows=count))
+                    writer.write(Result(**base, task="query", item="q1", repeat=1, ms=ms, rows=100))
+                (entry,) = versus.versus(Path(tmp))
+                found = compete.verdicts(compete.summarise_suite(read(Path(tmp) / "results.csv")))["oxigraph"]
+                self.assertEqual(("time" in entry, found["nrese_query_ms"]), (whole, 10.0 if whole else None))
+                for said in () if whole else (entry["answers"], found["answers"]):
+                    self.assertIn("statements: 499 against NRESE's 500", said)
+
+
 class Checked(unittest.TestCase):
     """PROTOCOL.md section 2: a time counts only when its answer has been checked, by a known answer or a reference. The
     record names who checked NRESE's answer, or says "unchecked"; a ratio stands only between two checked answers."""
