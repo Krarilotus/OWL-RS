@@ -260,7 +260,8 @@ fn split_returns_none_for_plain_bgp_and_preserves_search_vocabularies() {
          SELECT ?s WHERE { ?s text:query \"bridge\" }"))
         .expect("jena search");
     assert_eq!(jena_searches.len(), 1);
-    assert_eq!(jena_rest.len(), 1);
+    // What joins the literal to its subject is the search's own, not the query's.
+    assert!(jena_rest.is_empty(), "{jena_rest:?}");
     // The literal and the property, neither named.
     assert_eq!(jena_private.len(), 2, "{jena_private:?}");
 
@@ -269,6 +270,6 @@ fn split_returns_none_for_plain_bgp_and_preserves_search_vocabularies() {
          SELECT ?s ?r WHERE { ?s luc:anyIndex \"bridge\" ; luc:score ?r }"))
         .expect("luc search");
     assert_eq!(luc_searches.len(), 1);
-    assert_eq!(luc_rest.len(), 1);
+    assert!(luc_rest.is_empty(), "{luc_rest:?}");
     assert_eq!(luc_private.len(), 2, "{luc_private:?}");
 }

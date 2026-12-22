@@ -96,6 +96,9 @@ pub(super) struct Search {
     language: Option<String>,
     /// Only literals that are objects of this property (`text:query`'s property).
     property: Option<NamedNode>,
+    /// What joins a `text:query`'s literal to its subject (`?s <property> ?literal`): read as
+    /// stored statements, whatever the property.
+    pub(super) lookup: Option<TriplePattern>,
 }
 
 impl Search {
@@ -115,6 +118,7 @@ impl Search {
             max_rank: None,
             language: None,
             property: None,
+            lookup: None,
         }
     }
 
@@ -418,12 +422,11 @@ fn lucene(text: &str) -> (String, bool) {
     (out.join(" "), all_words)
 }
 
-/// The `text:query` patterns among `triples` as searches, each with the triple pattern
-/// that joins its literal to the subject (`?s <property> ?literal`), the other triple
+/// The `text:query` patterns among `triples` as searches with their lookups, the other triple
 /// patterns, and the variables made for a literal or property without a name; `None` if
 /// there is none.
 fn jena(triples: &[TriplePattern]) -> Option<(Vec<Search>, Vec<TriplePattern>, Vec<Variable>)> {
-    let (mut searches, mut joins, mut consumed) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut searches, mut consumed) = (Vec::new(), Vec::new());
     let mut private = Vec::new();
     for (index, triple) in triples.iter().enumerate().filter(|(_, t)| is_jena(t)) {
         let n = searches.len();
@@ -490,7 +493,7 @@ fn jena(triples: &[TriplePattern]) -> Option<(Vec<Search>, Vec<TriplePattern>, V
             }
             (None, None) => NamedNodePattern::Variable(fresh("property")),
         };
-        joins.push(TriplePattern {
+        search.lookup = Some(TriplePattern {
             subject,
             predicate,
             object: literal,
@@ -504,7 +507,6 @@ fn jena(triples: &[TriplePattern]) -> Option<(Vec<Search>, Vec<TriplePattern>, V
         .enumerate()
         .filter(|(i, _)| !consumed.contains(i))
         .map(|(_, t)| t.clone())
-        .chain(joins)
         .collect();
     Some((searches, rest, private))
 }

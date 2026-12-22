@@ -3303,6 +3303,9 @@ impl<'a> Context<'a> {
                 result = if first.is_empty() {
                     self.bgp(&rest, hints, filters)?
                 } else if let Some(parts) = search::split(&rest) {
+                    if result.table.is_empty() {
+                        return Ok(self.empty_of(triples));
+                    }
                     self.searched(parts, Some(result), filters)?
                 } else {
                     self.bgp_from(result, &rest, filters)?
@@ -3859,24 +3862,32 @@ impl<'a> Context<'a> {
     }
 
     /// The rows of a basic graph pattern as [`search::split`] took it apart, joined to those of
-    /// `seed`: the searches start the joins, whatever the seed, and the variables made for
-    /// them are dropped at the end. The seed's rows join as soon as the searches' share a
-    /// variable with them, over the fewest triple patterns that get there, so that the
-    /// others are read for the rows both allow; where nothing connects them, each side is
-    /// joined on its own first.
+    /// `seed`: the searches start the joins, whatever the seed, each with its lookup before it
+    /// meets another, and the variables made for them are dropped at the end. The seed's rows
+    /// join as soon as the searches' share a variable with them, over the fewest triple
+    /// patterns that get there, so that the others are read for the rows both allow; where
+    /// nothing connects them, each side is joined on its own first.
     fn searched(
         &self,
         (searches, rest, private): (Vec<search::Search>, Vec<TriplePattern>, Vec<Variable>),
-        seed: Option<Solutions>,
+        mut seed: Option<Solutions>,
         filters: &mut Vec<(&Expression, Vec<Variable>)>,
     ) -> NativeResult<Solutions> {
+        let shares =
+            |rows: &Solutions, vars: &[Variable]| vars.iter().any(|v| rows.column(v).is_some());
         let mut result = self.unit()?;
         for search in &searches {
             let start = Instant::now();
-            let found = self.search(search)?;
+            let mut found = self.search(search)?;
             if self.trace.is_some() {
                 let rows = found.table.len();
                 self.note("text search", format!("{search:?}"), None, rows, start);
+            }
+            if let Some(lookup) = &search.lookup {
+                found = self.stated_from(found, std::slice::from_ref(lookup), filters)?;
+            }
+            if let Some(rows) = seed.take_if(|seed| shares(&found, &seed.vars)) {
+                found = self.join(rows, found)?;
             }
             result = self.join(result, found)?;
         }
@@ -3885,9 +3896,6 @@ impl<'a> Context<'a> {
             None => self.bgp_from(result, &rest, filters)?,
             Some(seed) => {
                 let (mut near, others) = search::outwards(&seed.vars, rest);
-                let shares = |rows: &Solutions, vars: &[Variable]| {
-                    vars.iter().any(|v| rows.column(v).is_some())
-                };
                 while !shares(&result, &seed.vars)
                     && let Some(at) = near
                         .iter()
@@ -3958,6 +3966,16 @@ impl<'a> Context<'a> {
                 .collect();
             return self.filter_among(result, filters, &bound);
         }
+        self.stated_from(result, triples, filters)
+    }
+
+    /// [`Self::bgp_from`] of stored statements, whatever the predicates.
+    fn stated_from(
+        &self,
+        mut result: Solutions,
+        triples: &[TriplePattern],
+        filters: &mut Vec<(&Expression, Vec<Variable>)>,
+    ) -> NativeResult<Solutions> {
         let mut scans = Vec::with_capacity(triples.len());
         for triple in triples {
             match self.scan_pattern(triple) {
