@@ -1510,7 +1510,10 @@ fn a_search_gives_one_value_per_variable() {
 /// cost no rows of their own. `c` lies outside the box, and it and `e`, which is about it,
 /// have 300 values each under `ex:p` and `ex:q`: 90,000 pairs, past the 1 MiB given. The
 /// answer is the one pair of `a`, or of `d`, which is about `a`: the search on the feature
-/// itself, one step from it, and sharing nothing with it.
+/// itself, one step from it, and sharing nothing with it. Beside a box the data lacks there
+/// is no answer, and nothing is read for one. Nor are two searches' 301 matches each paired
+/// with the other's before they meet at a subject: `c` has 300 labels of each kind, and each
+/// "gamma" and "delta" but `a`'s its own subject.
 #[test]
 fn a_search_beside_a_relation_reads_no_pairs_of_matches_elsewhere() {
     let mut turtle = String::from(
@@ -1521,12 +1524,17 @@ fn a_search_beside_a_relation_reads_no_pairs_of_matches_elsewhere() {
          ex:a geo:asWKT \"POINT(1 1)\"^^geo:wktLiteral .
          ex:c geo:asWKT \"POINT(50 50)\"^^geo:wktLiteral .
          ex:a <http://jena.apache.org/text#query> \"needle\" ; ex:p ex:x ; ex:q ex:y .
+         ex:a <http://jena.apache.org/text#query> \"alpha\", \"beta\" .
+         ex:a rdfs:label \"gamma\", \"delta\" .
          ex:d ex:about ex:a ; rdfs:label \"needle\" ; ex:p ex:x2 ; ex:q ex:y2 .
          ex:c rdfs:label \"needle\" . ex:e ex:about ex:c ; rdfs:label \"needle\" .\n",
     );
     for i in 0..300 {
         turtle.push_str(&format!("ex:c ex:p ex:x{i} ; ex:q ex:y{i} .\n"));
         turtle.push_str(&format!("ex:e ex:p ex:x{i} ; ex:q ex:y{i} .\n"));
+        turtle.push_str(&format!("ex:c rdfs:label \"alpha {i}\", \"beta {i}\" .\n"));
+        turtle.push_str(&format!("ex:f{i} rdfs:label \"gamma {i}\" .\n"));
+        turtle.push_str(&format!("ex:h{i} rdfs:label \"delta {i}\" .\n"));
     }
     let engine = engine_of(&turtle);
     let options = QueryOptions {
@@ -1541,18 +1549,33 @@ fn a_search_beside_a_relation_reads_no_pairs_of_matches_elsewhere() {
         (
             "on the feature",
             "?s geo:sfWithin ex:box . ?s text:query \"needle\"",
-            ["a", "x", "y"],
+            Some(["a", "x", "y"]),
         ),
         (
             "one step away",
             "?g geo:sfWithin ex:box . ?s ex:about ?g . \
              ?l bds:search \"needle\" . ?s rdfs:label ?l",
-            ["d", "x2", "y2"],
+            Some(["d", "x2", "y2"]),
         ),
         (
             "sharing nothing",
             "?s geo:sfWithin ex:box . ?l bds:search \"needle\"",
-            ["a", "x", "y"],
+            Some(["a", "x", "y"]),
+        ),
+        (
+            "beside a box the data lacks",
+            "?g geo:sfWithin ex:missing . ?s text:query \"needle\"",
+            None,
+        ),
+        (
+            "two searches in the box",
+            "?s geo:sfWithin ex:box . ?s text:query \"alpha\" . ?s text:query \"beta\"",
+            Some(["a", "x", "y"]),
+        ),
+        (
+            "two searches alone",
+            "?s text:query \"gamma\" . ?s text:query \"delta\"",
+            Some(["a", "x", "y"]),
         ),
     ] {
         let query = parsed(&format!(
@@ -1567,8 +1590,35 @@ fn a_search_beside_a_relation_reads_no_pairs_of_matches_elsewhere() {
             Ok(_) => panic!("solutions"),
             Err(error) => Err(error.to_string()),
         };
-        if got != Ok(vec![want.map(|name| ex(name).to_string())]) {
+        let want = want.map(|pair| pair.map(|name| ex(name).to_string()));
+        if got != Ok(want.into_iter().collect::<Vec<_>>()) {
             wrong.push(format!("{shape}: {got:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec: what joins a `text:query`'s literal to its subject is a statement of the data, `?s
+/// <property> literal`, whatever the property and with a value in the literal's place: never
+/// a second search, nor a relation computed from geometries.
+#[test]
+fn a_text_query_reads_its_property_s_statements() {
+    let mut wrong = Vec::new();
+    for (statement, query) in [
+        (
+            "ex:a <http://www.bigdata.com/rdf/search#search> \"needle\" .",
+            "SELECT ?s { (?s ?score \"needle\") text:query (bds:search \"needle\") }",
+        ),
+        (
+            "ex:a <http://www.opengis.net/ont/geosparql#sfWithin> \"needle\" .",
+            "PREFIX geo: <http://www.opengis.net/ont/geosparql#> \
+             SELECT ?s { (?s ?r \"needle\" ?unused geo:sfWithin) text:query \"needle\" }",
+        ),
+    ] {
+        let engine = engine_of(&format!("@prefix ex: <{EX}> . {statement}"));
+        let got = rows(&engine, query, &QueryOptions::default());
+        if got != table(&[&["a"]]) {
+            wrong.push(format!("{query}: got {got:?}"));
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
