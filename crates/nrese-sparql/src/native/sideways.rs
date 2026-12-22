@@ -201,6 +201,23 @@ fn reads_only_bound(read: &[Variable], certain: &[Variable], seed: &Solutions) -
 }
 
 impl Context<'_> {
+    /// Of two basic graph patterns alone, in a query evaluated as written for its search, the
+    /// one that may hold a search and the other, read from its hits: that moves no triple
+    /// between them. Not of more inputs: the search first may then be a cross product.
+    fn search_first<'p>(&self, inputs: &'p [GraphPattern]) -> Option<[&'p GraphPattern; 2]> {
+        let searched = self.as_written && !self.asked_as_written;
+        match inputs {
+            [a @ GraphPattern::Bgp { .. }, b @ GraphPattern::Bgp { .. }] if searched => {
+                match [a, b].map(super::search::may_hold) {
+                    [true, false] => Some([a, b]),
+                    [false, true] => Some([b, a]),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// A cost estimate of `pattern` alone: the rows of its most selective triple pattern,
     /// summed over union branches. Only its order of magnitude matters.
     pub(super) fn estimate(&self, pattern: &GraphPattern) -> f64 {
@@ -270,6 +287,10 @@ impl Context<'_> {
     /// connected is left. Where every next input connects, that is the written order. Under
     /// an `ORDER BY` inside, or as written, the rest go in written order.
     pub(super) fn join_inputs(&self, inputs: &[GraphPattern]) -> NativeResult<Solutions> {
+        if let Some([search, other]) = self.search_first(inputs) {
+            let hits = self.eval(search)?;
+            return self.eval_from(hits, other);
+        }
         let values = |p: &GraphPattern| matches!(p, GraphPattern::Values { .. });
         let candidates = || {
             inputs

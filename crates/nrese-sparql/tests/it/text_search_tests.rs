@@ -1932,6 +1932,13 @@ fn a_group_beside_a_search_is_reached_from_its_hits() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+    // An output the search leaves unbound (the graph) is compatible with every subject.
+    let unbound = "SELECT ?m { { (?s ?score ?l ?g) text:query \"needle\" } { ?g rdfs:label ?m } }";
+    assert_eq!(
+        count(&engine, &parsed(unbound), &options),
+        5000,
+        "{unbound}"
+    );
 }
 
 /// Spec: SPARQL 1.1 §18.5 Join, within a query's memory: beside a third input, a search that
