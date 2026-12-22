@@ -341,9 +341,9 @@ const DEPENDS: [(&str, &str, &str); 12] = [
     ),
     (
         "a value of it that a member needs",
-        ":born a owl:DatatypeProperty . :p a owl:DatatypeProperty . :A rdfs:subClassOf
-         [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom :myType ] .",
-        ":a a :A .",
+        ":born a owl:DatatypeProperty . :p a owl:DatatypeProperty . :a a :A .",
+        ":A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ;
+         owl:someValuesFrom :myType ] .",
     ),
 ];
 
@@ -372,8 +372,11 @@ fn a_store_that_depends_on_an_undefined_datatype_is_told_neither() {
             Err(why) => format!("{why:?}"),
         };
         println!("CASE {name}: once {once}; first {first}; then {then}");
-        let proved_first = first.contains(" consistent; ");
-        if !undecided(&once) || !undecided(&then) || proved_first == (name == UNPROVED_FIRST) {
+        let first_right = match name == UNPROVED_FIRST {
+            true => undecided(&first),
+            false => first.contains(" consistent; "),
+        };
+        if !undecided(&once) || !undecided(&then) || !first_right {
             wrong.push(format!("{name}: once {once}; first {first}; then {then}"));
         }
     }

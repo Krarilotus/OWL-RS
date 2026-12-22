@@ -756,3 +756,15 @@ async fn a_value_that_may_not_exist_leaves_the_consistency_unknown()
     }
     Ok(())
 }
+
+/// Nothing says which values `:myType` has, and no engine here judges one under a range, so the
+/// store isn't told consistent, nor the read complete.
+#[tokio::test]
+async fn a_value_of_an_undefined_datatype_under_its_range_leaves_the_consistency_unknown()
+-> Result<(), Box<dyn std::error::Error>> {
+    let data = r#":myType a rdfs:Datatype . :birth rdfs:range :myType . :p :birth "x"^^:myType ."#;
+    let (consistency, read) = told_of(data).await?;
+    assert_eq!(consistency, "unknown");
+    assert!(read.starts_with("sound-only; regime=owl2-dl"), "{read}");
+    Ok(())
+}
