@@ -148,7 +148,8 @@ class CountOfEverything(unittest.TestCase):
                 writer.write(Result(**base, system=system, task="count", status="skipped", note="SKIP_COUNT=1"))
                 writer.write(Result(**base, system=system, task="query", item="q1", repeat=1, ms=ms, rows=5))
             rows = read(Path(tmp) / "results.csv")
-        self.assertEqual(compete.verdicts(compete.summarise_suite(rows))["jena"]["query_winner"], "nrese")
+        found = compete.verdicts(compete.summarise_suite(rows))["jena"]
+        self.assertEqual((found["nrese_query_ms"], found["their_query_ms"]), (10.0, 40.0))
 
 
 class Images(unittest.TestCase):
@@ -354,7 +355,7 @@ class Checked(unittest.TestCase):
                                    {**verdict, "system": "jena", "note": "Java heap space"}])
         found = compete.verdicts(compete.summarise_suite(rows, recorded))["jena"]
         self.assertIn("unchecked", found["answers"])
-        self.assertIsNone(found["query_winner"])
+        self.assertIsNone(found["nrese_query_ms"])
 
 
 if __name__ == "__main__":
