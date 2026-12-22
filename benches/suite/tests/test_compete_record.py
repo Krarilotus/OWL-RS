@@ -38,7 +38,9 @@ def competed(case: dict, runs: int, run_case=None, docker=None, suite=None) -> t
         if any(str(part).endswith("suite.py") for part in command):
             suites.append(command)
             if suite:
-                suite(driver.arguments(command[command.index("run") + 1:]))
+                options = driver.arguments(command[command.index("run") + 1:])
+                options.environ = kwargs["environ"]
+                suite(options)
         return done
 
     args = SimpleNamespace(cases=case["name"], areas=None, systems=None, runs=runs, licensed=False, merge=False,
@@ -124,6 +126,29 @@ class FailedRequests(unittest.TestCase):
         note = compete.summarise_suite(rows)["virtuoso"]["clients"]["clients-64"]["note"]
         self.assertIn("no free thread", note)
         self.assertIn("operation timed out", note)
+
+
+class CountOfEverything(unittest.TestCase):
+    """LUBM under OWL-Horst beside a store that reasons when it is asked: counting every statement, a step of the
+    suite's own and no query of the benchmark, made it derive everything at once and run out of memory."""
+
+    def test_the_case_leaves_the_count_out(self):
+        case = next(c for c in fast.load_cases() if c["name"] == "horst-lubm10")
+        seen = []
+        competed({**case, "systems": ["jena:owl-horst"]}, 1, suite=lambda options: seen.append(options.environ.get("SKIP_COUNT")))
+        self.assertEqual(seen, ["1"])
+
+    def test_a_count_left_out_costs_no_verdict(self):
+        base = dict(date="d", host="h", runtime="docker", version="-", publish="free", workload="fast", tier="c~owl-horst",
+                    regime="owl-horst", run=1)
+        with tempfile.TemporaryDirectory() as tmp:
+            writer = Writer(Path(tmp) / "results.csv")
+            for system, ms in (("nrese", 10.0), ("jena", 40.0)):
+                writer.write(Result(**base, system=system, task="load", ms=1000.0))
+                writer.write(Result(**base, system=system, task="count", status="skipped", note="SKIP_COUNT=1"))
+                writer.write(Result(**base, system=system, task="query", item="q1", repeat=1, ms=ms, rows=5))
+            rows = read(Path(tmp) / "results.csv")
+        self.assertEqual(compete.verdicts(compete.summarise_suite(rows))["jena"]["query_winner"], "nrese")
 
 
 class Images(unittest.TestCase):
