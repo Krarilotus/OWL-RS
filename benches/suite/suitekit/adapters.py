@@ -100,6 +100,9 @@ class Context:
     # The services the workload needs beyond SPARQL (`geosparql`, `fulltext`): an adapter
     # configures its own index for each, as its documentation recommends for the workload.
     services: tuple[str, ...] = ()
+    # The most clients the workload's queries come from at once (Plan.clients): a server is given the threads
+    # its documentation recommends for them.
+    clients: int = 0
 
     @property
     def dry(self) -> bool:
@@ -773,13 +776,17 @@ class Jena(Adapter):
 VIRTUOSO_ENV = {
     "DBA_PASSWORD": "bench",
     "VIRT_PARAMETERS_DIRSALLOWED": "., /data, /rggs, /work, ../vad, /usr/share/proj",
-    "VIRT_PARAMETERS_NUMBEROFBUFFERS": "1360000",
-    "VIRT_PARAMETERS_MAXDIRTYBUFFERS": "1000000",
     # Complete results: no row cap, no cost-based rejection.
     "VIRT_SPARQL_RESULTSETMAXROWS": "1000000000",
     "VIRT_SPARQL_MAXQUERYEXECUTIONTIME": "0",
     "VIRT_SPARQL_MAXQUERYCOSTESTIMATIONTIME": "0",
 }
+
+
+# NumberOfBuffers and MaxDirtyBuffers by memory in GB, its documentation's table
+# (https://docs.openlinksw.com/virtuoso/rdfperformancetuning/, 16.18).
+VIRTUOSO_BUFFERS = {2: (170000, 130000), 4: (340000, 250000), 8: (680000, 500000), 16: (1360000, 1000000),
+                    32: (2720000, 2000000), 48: (4000000, 3000000), 64: (5450000, 4000000)}
 
 
 class Virtuoso(Adapter):
@@ -792,14 +799,22 @@ class Virtuoso(Adapter):
 
     def spec(self, ctx, name, store, port=None):
         env = dict(VIRTUOSO_ENV)
-        # Worker threads (ServerThreads; Virtuoso's default 10): VIRTUOSO_SERVER_THREADS,
-        # set by the concurrency case's tracks.
+        # Worker threads (ServerThreads; Virtuoso's default 10): VIRTUOSO_SERVER_THREADS, set by the
+        # concurrency case's defaults track. Else, for a workload with clients, its ini reference's
+        # (https://docs.openlinksw.com/virtuoso/ch-server/): an HTTP thread and a kept connection for each
+        # client, and the server's threads, which those are taken from, above them: 100 in most places.
         if ctx.setting("VIRTUOSO_SERVER_THREADS"):
             env["VIRT_PARAMETERS_SERVERTHREADS"] = ctx.setting("VIRTUOSO_SERVER_THREADS")
-        # The buffers of virtuoso.ini's table for the machine's memory (16 GB above; 32 GB:
-        # 2720000 and 2000000, as Sparqloscope's DBLP setup): VIRTUOSO_NUMBER_OF_BUFFERS and
+        elif ctx.clients:
+            env["VIRT_PARAMETERS_SERVERTHREADS"] = str(max(100, 2 * ctx.clients))
+            env["VIRT_HTTPSERVER_SERVERTHREADS"] = env["VIRT_HTTPSERVER_MAXKEEPALIVES"] = str(ctx.clients)
+        # The buffers of its documentation's table for the container's memory (the 16 GB row where it has no
+        # cap), or the case's own: VIRTUOSO_NUMBER_OF_BUFFERS and
         # VIRTUOSO_MAX_DIRTY_BUFFERS; VIRTUOSO_THREADS_PER_QUERY (ThreadsPerQuery) as the
         # BSBM V3.1 configuration sets it.
+        memory = docker_mib(ctx.memory) // 1024 if ctx.memory else 16
+        row = max((gb for gb in VIRTUOSO_BUFFERS if gb <= memory), default=2)
+        env["VIRT_PARAMETERS_NUMBEROFBUFFERS"], env["VIRT_PARAMETERS_MAXDIRTYBUFFERS"] = map(str, VIRTUOSO_BUFFERS[row])
         for setting, parameter in (("VIRTUOSO_NUMBER_OF_BUFFERS", "NUMBEROFBUFFERS"),
                                    ("VIRTUOSO_MAX_DIRTY_BUFFERS", "MAXDIRTYBUFFERS"),
                                    ("VIRTUOSO_THREADS_PER_QUERY", "THREADSPERQUERY")):

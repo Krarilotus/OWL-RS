@@ -626,6 +626,7 @@ class Suite:
         ctx = Context(self.runtime, self.root, work, logs, self.data, plan.mounts, self.args.timeout_s,
                       {**self.settings, "QUERY_TIMEOUT_S": str(self.args.query_timeout_s)}, run_id, plan.small)
         ctx.services = tuple(plan.services)
+        ctx.clients = max(getattr(plan, "clients", None) or [0])
         base = dict(date=self.date, host=self.host, runtime=self.runtime.kind, system=key, version="-",
                     publish=self.publish(key), workload=plan.workload, tier=plan.tier, regime=regime, run=run)
         self.say(f"\n{key} / {plan.workload} {plan.tier} / {regime} / run {run}")
