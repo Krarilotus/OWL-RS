@@ -234,3 +234,24 @@ pub(crate) fn equivalence_cycles(next: &mut dyn FnMut(usize) -> usize) -> Vec<St
     }
     statements
 }
+
+/// `names`, each once, in an order drawn from `seed`: to be interned before the first statement, so
+/// that ids don't follow the order in which the statements name their terms. A name's place depends
+/// on the seed and the name alone, so fewer names keep their order.
+#[allow(dead_code, reason = "each crate that includes this file uses its part")]
+pub(crate) fn drawn_order<T: ToString>(names: impl IntoIterator<Item = T>, seed: u64) -> Vec<T> {
+    let mut placed = std::collections::BTreeMap::new();
+    for name in names {
+        let text = name.to_string();
+        let mut key = text
+            .bytes()
+            .fold(seed ^ 0xcbf2_9ce4_8422_2325, |key, byte| {
+                (key ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+            });
+        // Names that differ in their last letter alone would stand together otherwise.
+        key = (key ^ (key >> 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        key ^= key >> 29;
+        placed.entry((key, text)).or_insert(name);
+    }
+    placed.into_values().collect()
+}
