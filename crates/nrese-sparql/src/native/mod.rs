@@ -1648,6 +1648,8 @@ struct Context<'a> {
     /// where its mode is decided: every fold of a join's inputs then keeps their written order
     /// ([`Context::fold_inputs`]), so that no reordered rows leave such a call unmade.
     calls_required: bool,
+    /// Whether an `EXISTS` pattern is being evaluated ([`Context::exists_eval`]).
+    in_exists: Cell<bool>,
     /// [`QueryOptions::cross_chunk_rows`].
     cross_chunk_rows: usize,
     /// [`QueryOptions::stream_rows`].
@@ -1870,6 +1872,7 @@ impl<'a> Context<'a> {
             as_written,
             draws: true,
             calls_required: false,
+            in_exists: Cell::new(false),
             spatial_rewrite: !options.geosparql_stated_only,
             cross_chunk_rows: options.cross_chunk_rows.unwrap_or(CROSS_CHUNK_ROWS).max(1),
             stream_rows: options.stream_rows,
@@ -2503,8 +2506,7 @@ impl<'a> Context<'a> {
                 && !matches!(&**right, GraphPattern::Service { name, .. } if vectors::is_search(name)) =>
             {
                 let mut left = self.eval_limited(left, limit)?;
-                // A call is given the rows it is asked for, and no more. Beside none, one that
-                // must be made is made on its own, for its error.
+                // A call is given the rows it is asked for, and no more.
                 if let GraphPattern::Service {
                     name,
                     inner,
@@ -2512,10 +2514,8 @@ impl<'a> Context<'a> {
                 } = &**right
                 {
                     left.table.slice(0, Some(limit));
-                    if !left.table.is_empty() || !sideways::calls_required_service(right, false) {
-                        let attach = federation::Attach::Optional(expression.as_ref());
-                        return self.service_attached(name, inner, *silent, left, attach);
-                    }
+                    let attach = federation::Attach::Optional(expression.as_ref());
+                    return self.service_attached(name, inner, *silent, left, attach);
                 }
                 self.optional(left, right, expression.as_ref())
             }

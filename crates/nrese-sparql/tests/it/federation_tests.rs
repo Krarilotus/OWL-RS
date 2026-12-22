@@ -799,3 +799,71 @@ fn an_endpoint_answers_for_the_rows_that_name_it_alone() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// Spec: SPARQL 1.1 Federated Query §3.2: a SERVICE with a written IRI is evaluated by itself,
+/// `eval(D(G), Service(IRI, P, false))`, an error where the call fails, so the query fails though
+/// no row stands beside the call; §2.3: under SILENT a failure is none, so there is nothing to
+/// ask for. One request, for one row at most: its answer joins nothing.
+#[test]
+fn a_named_endpoint_beside_no_rows_is_asked_once_for_one_row() {
+    let (local, endpoints) = items_and_endpoints();
+    let search = "OPTIONAL { SERVICE <urn:nrese:vector:search> { ?y <urn:nrese:vector:near> \"[1, 0]\"^^<urn:nrese:vector:vector> } }";
+    let mut wrong = Vec::new();
+    for (name, silent) in [
+        ("down", ""),
+        ("up", ""),
+        ("down", "SILENT "),
+        ("up", "SILENT "),
+    ] {
+        let call = |block: &str| format!("SERVICE {silent}<http://{name}.example/> {{ {block} }}");
+        let (shared, apart) = (call("?x :type ?c"), call("?a :type ?c"));
+        for group in [
+            format!("?x :none ?y . {shared}"),
+            format!("?x :none ?y . {apart}"),
+            format!("VALUES ?x {{ }} {shared}"),
+            format!("?x :none ?y OPTIONAL {{ {shared} }}"),
+            format!("?x :none ?y OPTIONAL {{ {apart} }}"),
+            format!("?x :none ?y OPTIONAL {{ {shared} }} {search}"),
+        ] {
+            for query in [
+                format!("SELECT * {{ {group} }}"),
+                format!("SELECT * {{ {group} }} LIMIT 1"),
+                format!("ASK {{ {group} }}"),
+            ] {
+                let (answer, calls) = asked(&local, &endpoints, &query);
+                let (right, asks) = match (name, silent) {
+                    ("down", "") => (answer.as_ref().is_err_and(|e| e.contains("down")), vec![0]),
+                    (_, "") => (none(&answer), vec![1]),
+                    _ => (none(&answer), vec![]),
+                };
+                if !right || calls != asks {
+                    wrong.push(format!(
+                        "{query}: {answer:?}, asked for {calls:?}, not {asks:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// No solution: no row, or an ASK's `false`.
+fn none(answer: &Result<Vec<String>, String>) -> bool {
+    (answer.as_ref()).is_ok_and(|rows| rows.is_empty() || rows == &["false".to_owned()])
+}
+
+/// Spec: SPARQL 1.1 §17.4.1.2: IF returns the value of the argument its condition picks. In the
+/// other one a call beside no rows is not made, and its endpoint, which is down, changes nothing.
+#[test]
+fn a_call_beside_no_rows_in_an_if_argument_not_returned_is_not_made() {
+    let (local, endpoints) = items_and_endpoints();
+    let call = "SERVICE <http://down.example/> { ?x :type ?c }";
+    for none in ["VALUES ?x { }", "?x :none ?y ."] {
+        let query = format!(
+            "SELECT (STR(?n) AS ?s) {{ BIND(IF(true, 1, EXISTS {{ {none} {call} }}) AS ?n) }}"
+        );
+        let (answer, calls) = asked(&local, &endpoints, &query);
+        assert_eq!(answer, Ok(vec!["\"1\"".to_owned()]), "{query}");
+        assert!(calls.is_empty(), "{query}: {calls:?}");
+    }
+}
