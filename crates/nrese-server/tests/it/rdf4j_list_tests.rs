@@ -59,7 +59,7 @@ fn pairs(rows: &[(&str, &str)]) -> Vec<[String; 2]> {
 /// A store that already holds a title, a prefix or a namespace with a character XML 1.0
 /// can't carry still lists every entry: that character is U+FFFD in the XML form, and the
 /// JSON form gives the value as it is stored. Such a repository's other settings can still
-/// be changed.
+/// be changed, but the title isn't taken again.
 #[tokio::test]
 async fn stored_values_xml_cannot_carry_leave_the_lists_readable() {
     let dir = store_dir().unwrap();
@@ -71,11 +71,18 @@ async fn stored_values_xml_cannot_carry_leave_the_lists_readable() {
         )
         .unwrap()
     };
-    let kept = "/api/v1/repositories/kept";
+    let repository = "/api/v1/repositories/kept";
     {
         let app = app();
-        let (status, text) =
-            send(&app, Method::PUT, kept, JSON, None, r#"{"title": "Kept"}"#).await;
+        let (status, text) = send(
+            &app,
+            Method::PUT,
+            repository,
+            JSON,
+            None,
+            r#"{"title": "Kept"}"#,
+        )
+        .await;
         assert_eq!(status, StatusCode::CREATED, "{text}");
     }
     // As an earlier version kept them: written into the files, as no route sets them.
@@ -120,9 +127,34 @@ async fn stored_values_xml_cannot_carry_leave_the_lists_readable() {
             ("q", "http://q/\u{1}x\u{FFFF}"),
         ])
     );
-    let other = r#"{"query_timeout_ms": 5000}"#;
-    let (status, text) = send(&app, Method::PATCH, kept, JSON, None, other).await;
-    assert_eq!(status, StatusCode::OK, "{text}");
+    // Sent again it is set again, and refused, with the change beside it; left out it stays;
+    // it can be removed and replaced.
+    let settings = |text: &str| -> serde_json::Value {
+        let view: serde_json::Value = serde_json::from_str(text).unwrap();
+        view["settings"].clone()
+    };
+    let stored = "a\u{1}b\u{FFFE}";
+    let again = json!({"title": stored, "query_timeout_ms": 5000}).to_string();
+    let answer = send(&app, Method::PATCH, repository, JSON, None, &again).await;
+    assert_eq!(unlike_refusal(answer, "title", '\u{1}'), None);
+    let (_, text) = send(&app, Method::GET, repository, None, None, "").await;
+    assert_eq!(settings(&text), json!({ "title": stored }), "unchanged");
+    for (patch, after) in [
+        (
+            json!({"query_timeout_ms": 6000}),
+            json!({"title": stored, "query_timeout_ms": 6000}),
+        ),
+        (json!({"title": null}), json!({"query_timeout_ms": 6000})),
+        (
+            json!({"title": "Mended"}),
+            json!({"title": "Mended", "query_timeout_ms": 6000}),
+        ),
+    ] {
+        let body = patch.to_string();
+        let (status, text) = send(&app, Method::PATCH, repository, JSON, None, &body).await;
+        assert_eq!(status, StatusCode::OK, "{patch}: {text}");
+        assert_eq!(settings(&text), after, "{patch}");
+    }
 }
 
 /// The JSON the engine API answers `GET uri` with: settings and namespaces as they are kept.
