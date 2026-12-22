@@ -1253,12 +1253,6 @@ const EXPLAINED: &[(&str, &str, &str)] = &[
         "spargebra reads `a + b + c` as `a + (b + c)`; the grammar's rule 116 associates to the left",
     ),
     (
-        "sparql10/i18n/normalization-02.rq",
-        "different algebra",
-        "an absolute IRI with dot segments: nrese resolves it as RFC 3986 section 5.2.2 says \
-         (and as nrese-rdf-io does for data), spargebra (oxiri) keeps the segments",
-    ),
-    (
         "sparql10/expr-builtin/case-insensitive-booleans.rq",
         "only nrese accepts",
         "TRUE and FALSE: keywords are case-insensitive (SPARQL 1.1 section 19.3), spargebra rejects them",

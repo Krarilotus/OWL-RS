@@ -49,13 +49,16 @@ Three causes:
    so searching or measuring a tree never recurses.
 4. **One stack for the product's query and update threads, sized from the limit.** Every
    thread on which the product parses or runs a query or an update has the same stack,
-   `QUERY_STACK` (`nrese_server::threads`):
+   `QUERY_STACK` (`nrese_sparql_syntax`, which `nrese_server::threads` re-exports):
    - the async runtime's threads: its workers parse the server's queries; its blocking
      threads parse updates and the queries a cache pin holds, plan, explain and run
      queries, and apply updates;
    - the process's parallel pool (Rayon's global one), on which filters over many rows and
      SHACL's constraints evaluate;
-   - the thread the server's commands run on, in place of the process's first thread.
+   - the thread the server's commands run on, in place of the process's first thread;
+     `serve` is the exception: it blocks on its runtime from the first thread, and its
+     start's parses of the kept shapes and the pinned queries run on a thread of this stack
+     (in the store's open, for every repository).
 
    Neither `RUST_MIN_STACK` nor the stack an operating system gives a process's first
    thread decides it.

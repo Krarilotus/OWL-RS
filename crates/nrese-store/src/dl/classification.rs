@@ -9,7 +9,7 @@
 //! The context core receives the store's explicit process-memory policy, including zero
 //! to disable its watch; opening another store cannot change that policy.
 //!
-//! Where an irregular role hierarchy is all the DL engines leave out, the EL classifier
+//! Where role automata are all the DL engines leave out, the EL classifier
 //! may answer instead ([`el_answer`]); its complete answers are kept per revision too.
 
 use std::collections::{HashMap, HashSet};
@@ -17,10 +17,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use nrese_dl::classify::{self, Realisation, Taxonomy};
+use nrese_dl::tableau::Omissions;
 use nrese_dl::verdict::Verdict;
 use nrese_engine::{ReadModel, Snapshot, TermId, TermKind};
 use nrese_exec::cell::{BuildCell, Claim, End, Ended, Joined, Kind};
-use nrese_owl::{Axiom, Characteristic, Ontology, Term, Unsupported};
+use nrese_owl::{Axiom, Characteristic, Ontology, Term};
 use nrese_rdf::{LiteralRef, NamedNodeRef, TermRef};
 use nrese_reasoner::classify::Classification;
 use nrese_reasoner::eval::Stop;
@@ -351,24 +352,53 @@ pub(crate) struct El {
     /// Why subsumptions may be missing: an object-property range, whose completeness the
     /// cited proof doesn't cover ([`el_outside`]).
     pub unproven: Option<String>,
+    /// What the answer says about itself ([`el_outside`]).
+    pub outside: nrese_sparql::Outside,
 }
 
-/// What the EL classifier's answers say about themselves, outside OWL 2 DL: the input's
-/// irregular role hierarchy, and the texts of what they guarantee and what not. The proof
-/// cited is the EL++ calculus's (Baader, Brandt and Lutz, "Pushing the EL Envelope", IJCAI
-/// 2005, Lemma 3 and Theorem 4): arbitrary role inclusions, no ranges.
-pub(crate) fn el_outside() -> nrese_sparql::Outside {
+/// What the EL classifier's answers say about themselves where the DL engines left out role
+/// automata ([`el_answer`]): what was left out, and the texts of what they guarantee and what
+/// not. Each cause is named on its own: the reader's finding that the role hierarchy is
+/// outside OWL 2 DL's global restrictions (*Structural Specification* §11.2,
+/// [`Omissions::irregular_hierarchy`]), and each of the engines' omissions
+/// ([`nrese_dl::tableau::left_out_label`]): the order their automata's construction needs,
+/// which also orders the plain role inclusions, or an automaton they could not build. Nothing
+/// here can tell that two causes are the same omission, so none hides another. Only with
+/// the reader's finding is the input said to break the global restrictions. The proof cited
+/// is the EL++ calculus's (Baader, Brandt and Lutz, "Pushing the EL Envelope", IJCAI 2005,
+/// Lemma 3 and Theorem 4): arbitrary role inclusions, no ranges.
+pub(crate) fn el_outside(left_out: &Omissions) -> nrese_sparql::Outside {
+    let irregular = left_out.irregular_hierarchy();
+    let mut what = Vec::new();
+    if irregular {
+        what.push("an irregular role hierarchy");
+    }
+    for &cause in left_out.causes() {
+        let label = nrese_dl::tableau::left_out_label(cause);
+        if !what.contains(&label) {
+            what.push(label);
+        }
+    }
     nrese_sparql::Outside {
-        what: vec![Unsupported::IrregularRoleHierarchy.as_str()],
+        what,
         by: "el",
         guaranteed: "Every subsumption listed holds under the OWL 2 Direct Semantics. Where \
              the input states no object-property range, none is missing (the EL++ completion \
              rules, Baader, Brandt and Lutz 2005, Lemma 3). These rules need no regular role \
              hierarchy.",
-        not_guaranteed: "That other OWL 2 DL reasoners give this answer: the input breaks \
-             OWL 2 DL's global restrictions; reasoners that check them refuse it. Completeness \
-             where the input states an object-property range. The OWL 2 RDF-Based Semantics. \
-             Realisation, which still answers only the DL engines' lower bound.",
+        not_guaranteed: match irregular {
+            true => {
+                "That other OWL 2 DL reasoners give this answer: the input breaks OWL 2 DL's \
+                 global restrictions; reasoners that check them refuse it. Completeness where \
+                 the input states an object-property range. The OWL 2 RDF-Based Semantics. \
+                 Realisation, which still answers only the DL engines' lower bound."
+            }
+            false => {
+                "Completeness where the input states an object-property range. The OWL 2 \
+                 RDF-Based Semantics. Realisation, which still answers only the DL engines' \
+                 lower bound."
+            }
+        },
     }
 }
 
@@ -380,6 +410,8 @@ pub(crate) enum ElRoute {
     /// answer stands, marked with why. The store's memory error where memory stopped it;
     /// `None`: `dl.timeout` passed.
     Stopped(Option<crate::StoreError>),
+    /// Stopped before its end by the caller's stop, as [`Self::Stopped`].
+    Cancelled,
 }
 
 /// The EL classifier's answer kept for `snapshot`'s revision, if there is one and the store
@@ -393,16 +425,18 @@ pub(crate) fn kept_el(store: &StoreService, snapshot: &Snapshot) -> Option<Arc<E
 }
 
 /// The EL classifier's classification of `snapshot`'s asserted statements, where `taxonomy`
-/// (the DL engines') left out an irregular role hierarchy and nothing else, and the EL
+/// (the DL engines') left out role automata and nothing else (an irregular role hierarchy,
+/// or one their construction can't take: [`el_outside`] says which), and the EL
 /// classifier is complete for the ontology: no assertion, no range with a chain
 /// ([`el_complete_for`]), nothing it skipped. Its completion rules (CR6) need no regular
 /// hierarchy. Taken only where the store answers outside OWL 2 DL by a proven procedure
 /// ([`crate::dl::OutsideProfile::Proven`], the default); `None` everywhere else, where
 /// the DL engines' answer stands as it is. It runs under the request's stop:
-/// `started` plus `dl.timeout`, and the store's memory watch with the process's limit
-/// ([`StoreService::memory_stop`]), polled as `nrese_reasoner::classify::classify_parallel_within`
-/// says; stopped, or with that time already passed before it would start,
-/// [`ElRoute::Stopped`].
+/// `started` plus `dl.timeout`, the store's memory watch with the process's limit
+/// ([`StoreService::memory_stop`]), and the caller's `cancelled`, polled as
+/// `nrese_reasoner::classify::classify_parallel_within` says; stopped, or with that time
+/// already passed before it would start, [`ElRoute::Stopped`], or [`ElRoute::Cancelled`]
+/// where only the caller's stop fired.
 ///
 /// Its consistency: with no assertion, `owl:Thing`'s satisfiability, read from a fresh class
 /// that no axiom names (unsatisfiable iff `owl:Thing` is), left out of the answer.
@@ -415,12 +449,13 @@ pub(crate) fn el_answer(
     snapshot: &Snapshot,
     taxonomy: &Taxonomy,
     started: Instant,
+    cancelled: Stop<'_>,
 ) -> Option<ElRoute> {
     // Outside OWL 2 DL: only where the store answers by a proven procedure.
     if store.outside_profile() != crate::dl::OutsideProfile::Proven {
         return None;
     }
-    // The driver's lower bound, where an irregular role hierarchy is all it left out.
+    // The driver's lower bound, where role automata are all it left out.
     if !taxonomy.left_out.only_role_automata_and_regularity() {
         return None;
     }
@@ -431,13 +466,18 @@ pub(crate) fn el_answer(
     use nrese_dl::limits::Deadline;
     let task = store.dl_stop(Some(deadline.map_or(Deadline::NONE, Deadline::at)));
     let memory_stop = &task.memory;
-    let stop = || task.reached();
+    let stop = || cancelled() || task.reached();
+    // Why it stopped: the memory watch, else `dl.timeout`, else the caller.
+    let stopped =
+        |interrupted: nrese_reasoner::delta::Interrupted| match memory_stop.error(interrupted) {
+            Some(error) => ElRoute::Stopped(Some(error)),
+            None if task.deadline.passed() => ElRoute::Stopped(None),
+            None => ElRoute::Cancelled,
+        };
     let ontology = match source::read_snapshot(snapshot, treatments, &stop) {
         Ok(ontology) => ontology,
         Err(_) => {
-            return Some(ElRoute::Stopped(
-                memory_stop.error(nrese_reasoner::delta::Interrupted::default()),
-            ));
+            return Some(stopped(nrese_reasoner::delta::Interrupted::default()));
         }
     };
     if !el_complete_for(&ontology) {
@@ -458,8 +498,7 @@ pub(crate) fn el_answer(
     drop(ontology);
     let room = || memory_stop.room();
     if stop() {
-        let interrupted = nrese_reasoner::delta::Interrupted::default();
-        return Some(ElRoute::Stopped(memory_stop.error(interrupted)));
+        return Some(stopped(nrese_reasoner::delta::Interrupted::default()));
     }
     let mut triples = nrese_exec::ChargedVec::new(memory);
     let id = |i: &str| snapshot.lookup(NamedNodeRef::new_unchecked(i).into());
@@ -509,7 +548,7 @@ pub(crate) fn el_answer(
     drop(triples);
     let mut classification = match run {
         Ok(classification) => classification,
-        Err(interrupted) => return Some(ElRoute::Stopped(memory_stop.error(interrupted))),
+        Err(interrupted) => return Some(stopped(interrupted)),
     };
     if !classification.skipped.is_empty() {
         return None;
@@ -539,6 +578,7 @@ pub(crate) fn el_answer(
         classification,
         consistency,
         unproven,
+        outside: el_outside(&taxonomy.left_out),
     });
     keep(&store.dl().classification.el, snapshot.revision(), &el);
     Some(ElRoute::Answered(el))
@@ -630,7 +670,8 @@ mod tests {
             taxonomy.incomplete
         );
         assert!(kept_el(&store, &snapshot).is_none());
-        let Some(ElRoute::Answered(el)) = el_answer(&store, &snapshot, &taxonomy, Instant::now())
+        let Some(ElRoute::Answered(el)) =
+            el_answer(&store, &snapshot, &taxonomy, Instant::now(), NEVER)
         else {
             panic!("the EL route didn't answer in time");
         };
@@ -641,7 +682,7 @@ mod tests {
         late.update_str_ungated(IRREGULAR).unwrap();
         let snapshot = late.engine().snapshot();
         assert!(matches!(
-            el_answer(&late, &snapshot, &taxonomy, Instant::now()),
+            el_answer(&late, &snapshot, &taxonomy, Instant::now(), NEVER),
             Some(ElRoute::Stopped(None))
         ));
         assert!(kept_el(&late, &snapshot).is_none());
@@ -662,7 +703,7 @@ mod tests {
         .with_capacity(unread);
         unreadable.update_str_ungated(IRREGULAR).unwrap();
         let snapshot = unreadable.engine().snapshot();
-        let stopped = el_answer(&unreadable, &snapshot, &taxonomy, Instant::now());
+        let stopped = el_answer(&unreadable, &snapshot, &taxonomy, Instant::now(), NEVER);
         assert!(
             matches!(
                 stopped,
@@ -673,6 +714,25 @@ mod tests {
             "the memory stop isn't told apart"
         );
         assert!(kept_el(&unreadable, &snapshot).is_none());
+    }
+
+    /// The EL route stops at its caller's stop, as the DL engines do, well before its
+    /// `dl.timeout`: a caller that has given up holds no worker for it. It answers no
+    /// classification, keeps nothing, and is told apart from `dl.timeout` (the input is
+    /// the irregular chain, which the DL engines leave to the EL route).
+    #[test]
+    fn an_el_run_stops_at_its_callers_stop() {
+        let store = StoreService::new(el_config(Duration::from_secs(3600))).unwrap();
+        store.update_str_ungated(IRREGULAR).unwrap();
+        let snapshot = store.engine().snapshot();
+        let taxonomy = taxonomy(&store, &snapshot);
+        assert!(taxonomy.left_out.only_role_automata_and_regularity());
+        let stopped = el_answer(&store, &snapshot, &taxonomy, Instant::now(), &|| true);
+        assert!(
+            matches!(stopped, Some(ElRoute::Cancelled)),
+            "the EL route ran past its caller's stop"
+        );
+        assert!(kept_el(&store, &snapshot).is_none());
     }
 
     /// D2, A-902: where the process's limit can't be found (its memory unread), no engine

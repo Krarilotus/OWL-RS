@@ -11,6 +11,8 @@
 mod attribution;
 pub(crate) mod command;
 pub(crate) mod disposition;
+#[cfg(test)]
+mod dl_gate_memory_tests;
 mod error;
 pub(crate) mod evidence;
 mod pipeline;
@@ -27,6 +29,8 @@ pub use command::{
 };
 pub use disposition::UndecidedPolicy;
 pub use error::{MutationError, MutationReject, RejectKind, UndecidedCause};
+#[cfg(any(test, feature = "fault-points"))]
+pub use pipeline::DeltaReasoningHold;
 pub use pipeline::MutationPipeline;
 pub use record::ReasoningRunRecord;
 pub use ticket::{MutationState, MutationTicket};

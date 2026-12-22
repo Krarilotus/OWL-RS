@@ -100,6 +100,13 @@ fn map_error(policy: &PolicyConfig, error: MutationError, timeout_message: &str)
                 ApiError::conflict(source.to_string())
             } else if source.is_term_too_deep() {
                 ApiError::bad_request(format!("{source} (rdf.max_triple_term_depth)"))
+            } else if let Some(stop @ StoreError::ProcessMemoryLimit { .. }) =
+                source.process_memory_stop()
+            {
+                // The process's limit, which every write's memory stop is (also one its
+                // pattern met): the server is busy, and the same write may succeed later. An
+                // unreadable memory stays its fault, told as the write's failure below.
+                crate::http::sparql::at_the_limit(stop)
             } else if !source.is_request_error() {
                 ApiError::internal(format!("{} failed: {source}", kind_name(kind)))
             } else if matches!(source, StoreError::SparqlSyntax(_)) {
@@ -239,11 +246,13 @@ mod tests {
         );
     }
 
-    /// DC-07: a commit stopped because the process's memory couldn't be read is the server's
-    /// fault, as one stopped at the memory limit is, and its message says what happened, not
-    /// that the limit was reached.
+    /// Spec: a commit stopped at the process's memory limit is refused for now, not failed:
+    /// 503 with `Retry-After`, as a shared budget with no room is (`docs/ops/http-api.md`), the
+    /// same write may succeed later. One stopped because the process's memory couldn't be read
+    /// is the server's fault (500), and its message says what happened, not that the limit was
+    /// reached.
     #[test]
-    fn an_unreadable_memory_stop_is_the_servers_fault_and_says_so() {
+    fn a_memory_stop_is_unavailable_for_now_and_an_unreadable_memory_the_servers_fault() {
         let kind = MutationKind::Update;
         let response = |source| {
             map_error(
@@ -255,7 +264,13 @@ mod tests {
         };
         let limit = response(StoreError::ProcessMemoryLimit { limit: 1 << 30 });
         let unread = response(StoreError::MemoryUnreadable { limit: 1 << 30 });
-        assert_eq!(limit.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(limit.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            limit
+                .headers()
+                .contains_key(axum::http::header::RETRY_AFTER),
+            "a stop at the limit says when to try again"
+        );
         assert_eq!(unread.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let message = StoreError::MemoryUnreadable { limit: 1 << 30 }.to_string();
         assert!(message.contains("couldn't be read"), "{message}");
@@ -263,5 +278,37 @@ mod tests {
             !message.contains("at the process's memory limit"),
             "{message}"
         );
+    }
+
+    /// Spec: an update whose `WHERE` met the process's memory stop, which its evaluation
+    /// carries as its dataset's failure, is answered as the stop itself: 503 with
+    /// `Retry-After` at the limit, 500 where the memory couldn't be read.
+    #[test]
+    fn a_memory_stop_met_by_an_updates_pattern_is_answered_as_the_stop() {
+        use nrese_sparql::{QueryEvaluationError, UpdateError};
+        let response = |stop| {
+            let source = StoreError::SparqlUpdate(UpdateError::Evaluation(
+                QueryEvaluationError::Dataset(Box::new(stop)),
+            ));
+            map_error(
+                &PolicyConfig::default(),
+                MutationError::Store {
+                    kind: MutationKind::Update,
+                    source,
+                },
+                "timeout",
+            )
+            .into_response()
+        };
+        let limit = response(StoreError::ProcessMemoryLimit { limit: 1 << 30 });
+        assert_eq!(limit.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            limit
+                .headers()
+                .contains_key(axum::http::header::RETRY_AFTER),
+            "a stop at the limit says when to try again"
+        );
+        let unread = response(StoreError::MemoryUnreadable { limit: 1 << 30 });
+        assert_eq!(unread.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 }

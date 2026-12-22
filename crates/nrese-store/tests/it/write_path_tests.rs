@@ -224,7 +224,6 @@ fn ql_setting_has_one_decider() {
                 ("nrese-store", "src/config.rs") => &[
                     "pub ql_consistency: QlConsistency,",
                     "ql_consistency: QlConsistency::Off,",
-                    "ql_consistency: QlConsistency::Off,",
                     "self.ql_consistency = setting;",
                     "if self.ql_consistency == QlConsistency::Off",
                 ],
@@ -232,10 +231,13 @@ fn ql_setting_has_one_decider() {
                 ("nrese-store", "src/service.rs") => {
                     &["#[path = \"ql_consistency/process_memory_tests.rs\"]"]
                 }
+                ("nrese-server", "src/config/pinning_tests.rs") => {
+                    &["ql_consistency: QlConsistency::Off,"]
+                }
                 ("nrese-server", "src/config/settings.rs") => &["\"reasoner.ql_consistency\","],
-                ("nrese-server", "src/config/store_env.rs") => &[
-                    "ql_consistency: match choice(source, names::QL_CONSISTENCY, &[\"off\", \"on\"])? {",
-                ],
+                ("nrese-server", "src/config/store_env.rs") => {
+                    &["ql_consistency: settings::QL_CONSISTENCY.read_choice("]
+                }
                 _ => &[],
             };
             let mentions: Vec<_> = source
@@ -254,11 +256,16 @@ fn ql_setting_has_one_decider() {
                 mentions, allowed,
                 "{krate}/{file}: setting reads belong in StoreConfig"
             );
+            // The decider lives in the config; the program it compiles is the same under
+            // either setting, so the config itself needs no decision.
+            if krate == "nrese-store" && file == "src/config.rs" {
+                assert!(
+                    source.contains("fn ql_assessment_mode("),
+                    "{file} must hold the decider"
+                );
+            }
             if krate == "nrese-store"
-                && matches!(
-                    file.as_str(),
-                    "src/config.rs" | "src/service.rs" | "src/entailment.rs"
-                )
+                && matches!(file.as_str(), "src/service.rs" | "src/entailment.rs")
             {
                 assert!(
                     source.contains(".ql_assessment_mode("),

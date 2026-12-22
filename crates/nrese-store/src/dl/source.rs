@@ -344,7 +344,13 @@ pub(crate) fn fold_snapshot(
     )
 }
 
-/// The folded asserted union together with the context for its assertion classifier.
+/// The folded asserted union together with the context for its assertion classifier, as the
+/// OWL 2 QL consistency assessment reads it: without the statements that declare a property
+/// an annotation property (`owl:AnnotationProperty`, or OWL 1's `owl:OntologyProperty`, which
+/// the mapping reads alike). The `owl2-ql` rules read an annotation property's statements as
+/// any property's, and so does the assessment, so a declaration in any graph, one a writer
+/// can't read included, changes none of its verdicts. The built-in annotation properties are
+/// the vocabulary's and stay annotations.
 pub(crate) fn fold_snapshot_with_context(
     snapshot: &Snapshot,
     treatments: &Treatments,
@@ -353,9 +359,30 @@ pub(crate) fn fold_snapshot_with_context(
     let view = PendingAssertions::snapshot(snapshot);
     let poll = super::query::polled(stop);
     let visit = |units| !poll.spend(units);
+    let rdf_type = view.lookup(nrese_rdf::vocab::rdf::TYPE.as_str());
+    let declarations = [
+        view.lookup("http://www.w3.org/2002/07/owl#AnnotationProperty"),
+        view.lookup("http://www.w3.org/2002/07/owl#OntologyProperty"),
+    ];
+    let declares_annotation =
+        |[_, p, o]: [TermId; 3]| Some(p) == rdf_type && declarations.contains(&Some(o));
     let (mut read, context) = nrese_owl::mapping::read_folded_with_context(
-        || view.scan(&visit).map(|quad| quad.map(statement)),
-        |spo| view.contains(spo.map(TermId::from_raw), &visit),
+        || {
+            view.scan(&visit)
+                .filter(|quad| {
+                    !quad
+                        .as_ref()
+                        .is_ok_and(|q| declares_annotation([q.subject, q.predicate, q.object]))
+                })
+                .map(|quad| quad.map(statement))
+        },
+        |spo| {
+            let spo = spo.map(TermId::from_raw);
+            if declares_annotation(spo) {
+                return Ok(false);
+            }
+            view.contains(spo, &visit)
+        },
         None::<fn(u64) -> bool>,
         &StoreTerms {
             decode: &|id| view.decode(id),
@@ -494,9 +521,18 @@ pub(crate) fn refused(what: &str) -> String {
 
 /// A stopped read leaves the task undecided.
 pub(crate) fn stopped(what: &str, task: &crate::service::DlStop) -> String {
-    if let Some(error) = task.memory.error(Default::default()) {
+    stopped_on(what, task.deadline, &task.memory)
+}
+
+/// [`stopped`] with a caller-supplied deadline and shared process-memory watch.
+pub(crate) fn stopped_on(
+    what: &str,
+    deadline: nrese_dl::limits::Deadline,
+    memory: &crate::service::MemoryStop,
+) -> String {
+    if let Some(error) = memory.error(Default::default()) {
         format!("reading {what}'s statements stopped at the memory watch: {error}")
-    } else if task.deadline.passed() {
+    } else if deadline.passed() {
         nrese_dl::limits::Limit::Time.reached(format!("reading {what}'s statements"))
     } else {
         format!("reading {what}'s statements was stopped")

@@ -245,15 +245,22 @@ impl Context<'_> {
             Claim::Bypass => self.eval_operator(pattern),
             Claim::Compute(computing) => {
                 let start = Instant::now();
-                // On an error the claim is dropped: whoever waits computes it.
+                // On an error the claim is dropped: whoever waits computes it. A request
+                // refused for a triple term past the ceiling publishes nothing: the part may
+                // lack its value or its row.
                 let solutions = self.eval_operator(pattern)?;
+                self.built_within()?;
                 let cost = start.elapsed();
                 // Weighed whole, its computed terms too, before any of them is copied; by its
-                // id table first, which no terms make lighter. A pin the cache can't hold is
-                // refused by `finish`.
-                let wants = |bytes| computing.wants(bytes, cost);
+                // id table first, which no terms make lighter. A pin request always makes its
+                // part; a pin the cache can't hold is refused by `finish`.
+                #[cfg(test)]
+                around_weighing(&scope.cache, token, &key, true);
+                let wants = |bytes| pin.is_some() || computing.wants(bytes, cost);
                 let held = wants(solutions.table.memory_bytes()).then(|| self.held(&solutions));
                 let held = held.filter(|held| wants(self.part_bytes(&solutions, held)));
+                #[cfg(test)]
+                around_weighing(&scope.cache, token, &key, false);
                 let wanted = held.is_some();
                 let part = held.and_then(|held| self.to_part(&solutions, &vars, &held));
                 if pin.is_some() && wanted && part.is_none() {
@@ -716,7 +723,9 @@ impl Context<'_> {
         let (Some((scope, token)), Some(keys)) = (self.admission(), self.prefix_keys(joins)) else {
             return;
         };
-        if length < 2 {
+        // A request refused for a triple term past the ceiling publishes nothing: the rows
+        // may lack the ones its filters dropped.
+        if length < 2 || self.built_within().is_err() {
             return;
         }
         let Some((key, vars)) = keys.key(length) else {
@@ -743,6 +752,27 @@ thread_local! {
     static KEY_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The most heap bytes of computed terms one part has copied ([`Context::to_part`]).
     static LARGEST_PART_COPY: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// A test's hook around a claimed part's weighing ([`around_weighing`]).
+    static AROUND_WEIGHING: std::cell::Cell<Option<WeighingHook>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Called with the cache, the admission and the part's key, and `true` right before the
+/// computing query weighs its part, `false` right after: what other queries do meanwhile.
+#[cfg(test)]
+type WeighingHook = fn(&ResultCache, nrese_engine::Admission<'_>, &Arc<[u8]>, bool);
+
+/// Runs the hook a test set in [`AROUND_WEIGHING`], if any.
+#[cfg(test)]
+fn around_weighing(
+    cache: &ResultCache,
+    token: nrese_engine::Admission<'_>,
+    part: &Arc<[u8]>,
+    before: bool,
+) {
+    if let Some(hook) = AROUND_WEIGHING.with(std::cell::Cell::get) {
+        hook(cache, token, part, before);
+    }
 }
 
 #[cfg(test)]
@@ -750,6 +780,7 @@ mod tests {
     use nrese_rdf::{GraphName, NamedNode, Quad};
     use nrese_sparql_syntax::SparqlParser;
 
+    use crate::results::QueryEvaluationError;
     use crate::{QueryOptions, QueryResults, ResultCache, evaluate_query};
 
     #[test]
@@ -1003,5 +1034,141 @@ mod tests {
             "a part copied {largest} bytes of terms; the cache keeps at most {}",
             cache.capacity() / 4
         );
+    }
+
+    /// A request refused for a triple term past the limit it would build leaves no part of
+    /// its evaluation in the cache: the same request again is refused too, never answered
+    /// from a part that lacks the value or the row.
+    ///
+    /// - Input: a cache admitting all; a store holding `:r :p` with a term 128 levels deep,
+    ///   and `:r :q :p`; `TRIPLE()` one level above it, in a `BIND`, in a filter over a
+    ///   `LIMIT` subquery, and in a filter over two patterns (the joins' prefix); each query
+    ///   run twice.
+    /// - Expected: every run refused, naming the term 129 levels deep and the limit of 128.
+    #[test]
+    fn a_request_refused_for_a_term_too_deep_leaves_no_part_cached() {
+        let node = |name: &str| NamedNode::new_unchecked(format!("http://e/{name}"));
+        let mut term = nrese_rdf::Term::from(node("leaf"));
+        for _ in 0..nrese_rdf::MAX_TRIPLE_TERM_DEPTH {
+            term = nrese_rdf::Triple::new(node("s"), node("p"), term).into();
+        }
+        let engine = nrese_engine::Engine::new(Default::default()).unwrap();
+        let mut tx = engine.transaction();
+        let quad = Quad::new(node("r"), node("p"), term, GraphName::DefaultGraph);
+        assert!(tx.insert(quad.as_ref()));
+        let quad = Quad::new(node("r"), node("q"), node("p"), GraphName::DefaultGraph);
+        assert!(tx.insert(quad.as_ref()));
+        tx.commit().unwrap();
+        let options = QueryOptions {
+            result_cache: Some(std::sync::Arc::new(
+                ResultCache::new(1 << 24).admitting_all(),
+            )),
+            ..QueryOptions::default()
+        };
+        let one_more = "TRIPLE(<http://e/s>, <http://e/p>, ?t)";
+        let read = "<http://e/r> <http://e/p> ?t";
+        let queries = [
+            format!("SELECT ?u WHERE {{ {read} BIND({one_more} AS ?u) }}"),
+            format!(
+                "SELECT ?t WHERE {{ {{ SELECT ?t WHERE {{ {read} }} LIMIT 1 }} \
+                 FILTER(isTRIPLE({one_more})) }}"
+            ),
+            format!(
+                "SELECT ?t WHERE {{ {read} . <http://e/r> <http://e/q> ?p \
+                 FILTER(isTRIPLE(TRIPLE(<http://e/s>, ?p, ?t))) }}"
+            ),
+        ];
+        let refused = nrese_rdf::TermTooDeep {
+            depth: nrese_rdf::MAX_TRIPLE_TERM_DEPTH + 1,
+            limit: nrese_rdf::MAX_TRIPLE_TERM_DEPTH,
+        };
+        for text in &queries {
+            let query = SparqlParser::new().parse_query(text).unwrap();
+            for run in ["first", "second"] {
+                let snapshot = engine.snapshot();
+                let answer = evaluate_query(&snapshot, &query, &options).map(|_| ());
+                assert!(
+                    matches!(answer, Err(QueryEvaluationError::TermTooDeep(r)) if r == refused),
+                    "{run} run of {text}: {answer:?}"
+                );
+            }
+        }
+    }
+
+    /// Before the weighing: the pin request's own pin is unpinned.
+    /// After it: another pin of the same part registers, as a claim of another query.
+    fn unpin_then_pin_again(
+        cache: &ResultCache,
+        token: nrese_engine::Admission<'_>,
+        part: &std::sync::Arc<[u8]>,
+        before: bool,
+    ) {
+        if before {
+            assert!(cache.unpin("first"), "the request's own pin");
+            return;
+        }
+        let second = crate::PinRequest {
+            name: "second".into(),
+            query: "SELECT …".into(),
+        };
+        let claim = cache.claim(token, part, Some(&second));
+        assert!(
+            matches!(claim, crate::cache::Claim::Bypass),
+            "the part is in flight"
+        );
+    }
+
+    /// A pin request makes its part whatever the cache's registry says when the part is
+    /// weighed: its own pin dropped before the weighing and another registered after it, the
+    /// part is made, and the cache keeps it under the other pin.
+    ///
+    /// - Input: a 16 KiB cache; 700 triples `<urn:sN> <urn:p> <urn:o>`; `SELECT ?s WHERE
+    ///   { ?s <urn:p> ?o }` pinned as `first` (700 rows, past the quarter an unpinned part
+    ///   may take); around its weighing, `first` unpinned before and `second` pinned after.
+    /// - Expected: 700 rows; `second` holds them at the snapshot's revision, the only pin.
+    #[test]
+    fn a_pin_request_makes_its_part_whatever_the_registry_says() {
+        let engine = nrese_engine::Engine::new(Default::default()).unwrap();
+        let mut tx = engine.transaction();
+        for i in 0..700 {
+            let quad = Quad::new(
+                NamedNode::new_unchecked(format!("urn:s{i}")),
+                NamedNode::new_unchecked("urn:p"),
+                NamedNode::new_unchecked("urn:o"),
+                GraphName::DefaultGraph,
+            );
+            tx.insert(quad.as_ref());
+        }
+        tx.commit().unwrap();
+        let snapshot = engine.snapshot();
+        let text = "SELECT ?s WHERE { ?s <urn:p> ?o }";
+        let query = SparqlParser::new().parse_query(text).unwrap();
+        let cache = std::sync::Arc::new(ResultCache::new(16 << 10));
+        let options = QueryOptions {
+            result_cache: Some(std::sync::Arc::clone(&cache)),
+            pin: Some(crate::PinRequest {
+                name: "first".into(),
+                query: text.into(),
+            }),
+            ..QueryOptions::default()
+        };
+        super::AROUND_WEIGHING.with(|hook| hook.set(Some(unpin_then_pin_again)));
+        let answer = evaluate_query(&snapshot, &query, &options);
+        super::AROUND_WEIGHING.with(|hook| hook.set(None));
+        let rows = match answer.unwrap() {
+            QueryResults::Solutions(solutions) => solutions.count(),
+            _ => unreachable!("a SELECT"),
+        };
+        let pins: Vec<_> = cache
+            .pins()
+            .into_iter()
+            .map(|pin| (pin.name, pin.revision, pin.rows))
+            .collect();
+        assert_eq!(
+            pins,
+            [("second".to_owned(), Some(snapshot.revision()), 700)],
+            "the part kept under the later pin"
+        );
+        assert_eq!(rows, 700);
     }
 }

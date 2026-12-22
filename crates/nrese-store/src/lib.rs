@@ -36,8 +36,6 @@ mod loader;
 mod metadata;
 pub mod mutation;
 pub mod namespaces;
-#[cfg(test)]
-mod pending_declarations_tests;
 mod process_settings;
 #[cfg(test)]
 mod process_settings_tests;
@@ -93,6 +91,7 @@ pub use graph_store::{
 };
 pub use image_backup::{
     ImageManifest, prune_wal_archive, read_manifest, restore_image, restore_until,
+    restore_until_within,
 };
 pub use mutation::{
     DeltaPlanner, MutationCommand, MutationCommitReport, MutationError, MutationKind,
@@ -108,8 +107,8 @@ pub use nrese_engine::memory::set_release as set_memory_release;
 /// Durable placement of what recovery reads (a replica's data directory, for the server).
 pub use nrese_engine::place;
 pub use nrese_engine::{
-    Applied, CorpusTuning, EngineError, IndexEncoding, LogCounts, LogExpectation, ReadModel,
-    VocabularyEncoding, WalDamage,
+    Applied, CorpusTuning, DEFAULT_READER_CORPUS_BYTES, EngineError, EngineStats, IndexEncoding,
+    LogCounts, LogExpectation, ReadModel, VocabularyEncoding, WalDamage,
 };
 pub use nrese_engine::{RestoreReport, RestoreStop};
 pub use nrese_shacl::{ValidationReport, ValidationResult};

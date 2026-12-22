@@ -12,8 +12,9 @@ come with. What is in is on
   follow a primary's log, but nothing promotes a replica or partitions the data
   ([replication](ops/replication.md)).
 - You need reasoned answers on a replica that say whether rows may be missing. A replica's
-  reasoned reads say `not-certified`, and a primary under `reasoner.equality = "compact"`
-  serves no replica ([replication](ops/replication.md#limits-of-this-first-step)).
+  reasoned reads say `not-certified`, and a primary under `reasoner.equality = "compact"` whose
+  rules reason with `owl:sameAs` serves no replica
+  ([replication](ops/replication.md#limits-of-this-first-step)).
 - You need named graphs as separate reasoning contexts. Rules read every graph, and
   inferences go to the default graph ([graph scope](spec/reasoning-semantics.md#graph-scope)); a
   query can take its inferences from its own graphs alone
@@ -35,9 +36,10 @@ come with. What is in is on
   Protocol or with `nrese-server load` ([loading data](ops/server-setup.md#loading-data)).
 - `SERVICE` calls only the endpoints `federation.allow` names
   ([configuration](ops/config-reference.md)).
-- `HAVING` may name a `SELECT` alias, an extension ([why](ops/http-api.md#sparql)). For
-  a query that runs the same on other stores, repeat the aggregate:
-  `HAVING (COUNT(?x) > 1)`.
+- `HAVING` may name a `SELECT` alias, in a query and in an update's `WHERE`, an extension
+  ([why](ops/http-api.md#sparql)), refused alike in both where the aliases, written out, nest
+  too deep or need more than the request's memory. For a query that runs the same on other
+  stores, repeat the aggregate: `HAVING (COUNT(?x) > 1)`.
 - Integers of any size order and compare by value, but arithmetic (`+`, `-`, `*`, `/`, `SUM`,
   `AVG`) on an integer beyond signed 64 bits is an overflow error (unbound), never a wrong number.
 - A default graph merged from several graphs keeps a blank node they share as one node,
@@ -53,21 +55,18 @@ come with. What is in is on
   one property, name it in `text:query`'s list.
 - A full-text search in the same group as a spatial relation with a fixed side
   (`{ ?g geo:sfWithin ex:box . ?g text:query "needle" }`) can miss matches: the search is read
-  there as a stored statement. Planned for v1.5.1.
+  there as a stored statement. Not fixed yet.
 - A full-text search joined with a vector search (`SERVICE nrv:search`) can miss its matches
   when the vector search runs first over many candidates: the search is then read as a stored
-  statement. Planned for v1.5.1.
+  statement. Not fixed yet.
 - Two groups written side by side, `{ { … } { … } }`, are read as one group, so a full-text
   search and the other group's triples are taken together. For one,
   `SELECT ?o ?r { { ?o bds:search "alpha" } { ?o bds:relevance ?r } }` applies the second
   group's option to the search and gives each match with its relevance, where the groups as
-  written give no row (with no `bds:relevance` statement stored). Planned for v1.5.1.
-- With computed spatial relations, `SELECT DISTINCT` over a spatial relation joined with other
-  triples (`SELECT DISTINCT ?g { ?g geo:sfWithin ?box . ?g a ex:Selected }`) can return only the
-  relations stated in the data and miss the computed ones. Planned for v1.5.1.
+  written give no row (with no `bds:relevance` statement stored). Not fixed yet.
 - Under `SELECT DISTINCT`, a vector search (`SERVICE nrv:search`) whose query vector comes from
   outside the `SERVICE` (a `VALUES`, say) can fail with an argument error: the vector isn't
-  passed in. Planned for v1.5.1.
+  passed in. Not fixed yet.
 - A named graph without statements doesn't exist. `CREATE GRAPH` stores nothing, and an
   emptied graph answers 404 ([Graph Store Protocol](ops/http-api.md#graph-store-protocol)).
   Read that 404 as an empty graph.
@@ -122,21 +121,29 @@ come with. What is in is on
 - <a id="triple-term-nesting"></a>A triple term nests at most 128 levels deep, and this limit
   has no unlimited value: the server walks a term by recursion, so
   [`rdf.max_triple_term_depth`](ops/config-reference.md#rdf.max_triple_term_depth) can only
-  lower it. A write that would store a deeper term is refused whole. A query that would build
-  one gets its rows without that value, and no error names the limit; in an update the `INSERT`
-  part then stores nothing for that solution while the `DELETE` part still applies. RDF 1.2
-  sets no such limit. The SPARQL results readers (XML, TSV, JSON) read a triple term to about
-  64 levels only: a deeper binding returned by another server over `SERVICE` fails the call,
-  and under `SERVICE SILENT` its bindings are dropped.
-- The N3 writer writes a triple term as `<<( s p o )>>`, and the N3 reader refuses that form.
-  So a graph that holds a triple term, written as N3, doesn't load back as N3. N-Triples,
-  N-Quads, Turtle and TriG write and read the same terms.
+  lower it. A write that would store a deeper term is refused whole. A query or update that
+  would build one, by `TRIPLE()` or a template's triple term, is refused whole with the error
+  that names the limit, also where the term would only be tested: no answer, and nothing of an
+  update applied. A triple term pattern only matches stored terms, so it matches none deeper
+  and refuses nothing. Another server's refusal over `SERVICE` follows SERVICE's own rules,
+  `SILENT` included. A query or update is refused even where the deeper term is only built for
+  a row a later step drops. RDF 1.2 sets no such limit: the refusal is this server's. The SPARQL
+  results readers (XML, TSV, JSON) read a triple term to about 64 levels only: a deeper
+  binding returned by another server over `SERVICE` fails the call, and under `SERVICE SILENT`
+  its bindings are dropped.
+- N3 has no form for a triple term, so the library's two N3 writers (`n3::N3Serializer`,
+  and `RdfSerializer` for `RdfFormat::N3`) refuse a graph that holds one, and the error names
+  the term. N-Triples, N-Quads, Turtle and TriG write and read triple terms.
 
 ## Reasoning
 
 What each mode computes and what its answers promise is in
 [the reasoning contract](spec/reasoning-semantics.md#modes). These are the parts of it that
-leave something out.
+leave something out. Where an entry says what a read is told under `owl2-dl`, that is the
+status of a reasoned read that carries one: an asserted-only read carries none, a reader of
+only some graphs is told `not-certified`, and under `dl.answers = "exact"` an answer that
+isn't `complete` is refused. A consistency named there is the DL check's (`dl.consistency` in
+`/dataset/info`); the rules' own `consistency` beside it can still read `consistent`.
 
 - A statement both asserted and derivable counts as asserted
   ([storage](spec/02-storage-and-transactions.md#data-model)).
@@ -177,12 +184,16 @@ leave something out.
   ranged datatypes. A clean closure says `not-assessed` because the store has not
   checked whether the full ontology has an OWL 2 QL model. As in v1.5.0, these
   checks do not detect an empty `owl:Thing` implied by
-  `owl:Thing rdfs:subClassOf owl:Nothing`. Enable the assessment before opening a
-  primary repository that needs OWL 2 QL consistency verdicts and `complete` answers
-  where the query qualifies.
+  `owl:Thing rdfs:subClassOf owl:Nothing`. The assessment
+  (`reasoner.ql_consistency = "on"`) is experimental in v1.5.1. It gives OWL 2 QL
+  consistency verdicts, and `complete` answers where the query qualifies, but it has
+  known faults (see [v1.5.1's known limits](releases/v1.5.1.md#known-limits)). Don't
+  rely on its `complete` where a missing row would cost you.
 - Without the OWL 2 QL rewriting, every answer over a
   ruleset's closure is `sound-only`. The rewriting runs by default under `owl2-ql` only;
   under `owl2-rl`, `reasoner.ql_rewriting = "on"` checks each query as under `owl2-ql`.
+  This is experimental in v1.5.1: a read's `complete` there assumes the data is
+  consistent, which the `owl2-rl` rules don't fully check.
   Under `owl2-dl`, budgets and undecided candidates give `sound-only` (raise the `dl.*`
   budgets, or ask `dl-answers=exact` to get an error instead); candidates are decided only
   in a query that is one basic graph pattern with filters, so under a `UNION`, for one, they
@@ -213,12 +224,12 @@ leave something out.
   reader's graphs hold a triple term, is never `complete`: OWL 2 doesn't define them. For
   triple terms, none known
   ([what may be complete](spec/reasoning-semantics.md#what-may-be-complete)).
-- Under `owl2-ql`, and under `owl2-rl` with the QL rewriting on, a read that asks only about a
-  predicate or class that appears nowhere in the store can be told `false` and `complete` on
-  data that are inconsistent under OWL 2 DL in a way the rules don't read (a cardinality
-  written in another spelling than the mapping's `"0"` or `"1"^^xsd:nonNegativeInteger`,
-  say). On consistent data such a read is right: nothing entails a statement of a name that
-  appears nowhere.
+- Under `owl2-rl` with the QL rewriting on, a read that asks only about a predicate that
+  appears nowhere in the store can be told `false` and `complete` on data that are inconsistent
+  under OWL 2 DL in a way the rules don't read (a cardinality written in another spelling than
+  the mapping's `"0"` or `"1"^^xsd:nonNegativeInteger`, say). A class that appears nowhere isn't
+  exempt: such a read isn't told `complete`. On consistent data such a read is right: nothing
+  entails a statement of a predicate that appears nowhere.
 - Under `owl2-ql`, a store that asserts an individual into a class expression
   (`:x a [ owl:intersectionOf ( :A :B ) ]`, or a cardinality restriction) gets no `complete`
   answer, since what follows from that assertion may be missing (`:x a :A` answers `false`):
@@ -226,8 +237,10 @@ leave something out.
   holds for every expression but those OWL 2 RL allows on the right of a subclass axiom (an
   intersection of such, `allValuesFrom`, `hasValue`, a complement, an at-most of one), which
   the rules apply. An inclusion into an intersection
-  (`:C rdfs:subClassOf [ owl:intersectionOf ( :A :B ) ]`), which OWL 2 QL allows, is answered
-  and `complete`.
+  (`:C rdfs:subClassOf [ owl:intersectionOf ( :A :B ) ]`), which OWL 2 QL allows, is answered.
+  It is told `complete` under `owl2-rl` with the rewriting on, and under `owl2-ql` with
+  `reasoner.ql_consistency = "on"` where the check finds the data consistent. At the default
+  an `owl2-ql` read is `sound-only`.
 - Under `owl2-ql`, an ontology with an axiom the OWL reader leaves out or alters (a reserved
   name used as a class, property or individual, a structure it can't read, a property declared
   as two kinds, SWRL rules) gets no `complete` answer from the rewriting: the reads it answers
@@ -235,7 +248,9 @@ leave something out.
   be missing. For one: with `:A rdfs:subClassOf [ owl:intersectionOf ( rdf:List :C ) ] .
   :a a :A`, `SELECT ?x { ?x a :C }` returns no row, told `sound-only`, the reason naming
   `rdf:List` as reserved vocabulary used as an entity; under the Direct Semantics `:a` is a
-  `:C`. With `:D` in place of `rdf:List`, the same read returns `:a`, `complete`.
+  `:C`. With `:D` in place of `rdf:List`, the same read returns `:a`: told `complete` with
+  `reasoner.ql_consistency = "on"` where the check finds the data consistent, and
+  `sound-only` at the default.
 - Under `owl2-rl` with `reasoner.ql_rewriting = "on"`, a universal restriction on
   `owl:topObjectProperty` puts every individual into its filler, which the rules don't derive:
   the read answers `false` and is told `complete`. For one:
@@ -249,16 +264,20 @@ leave something out.
   Asking whether such a pair exists is answered for a property equivalent to, above, or
   inverse to a top property, and whether an individual is such a member is answered; asked
   of the top property itself, it isn't told `complete`.
-- Under `owl2-ql`, and under `owl2-rl` with the rewriting on, a store inconsistent only through
-  an existential the rewriting gives isn't found inconsistent: a read every inconsistent store
-  entails answers `false` and is told `complete`. For one: `:A ⊑ ∃:p.:B`, `:N ⊑ ¬∃:p.:B`,
-  `:x a :A, :N`, asked `:x a :D`.
-- Under `owl2-ql`, a contradiction over data values by axioms outside OWL 2 QL is accepted, and
-  the store reports itself consistent, with reads of unrelated terms told `complete`:
+- Under `owl2-rl` with the rewriting on, a store inconsistent only through an existential the
+  rewriting gives isn't found inconsistent: a read every inconsistent store entails answers
+  `false` and is told `complete`. For one: `:A ⊑ ∃:p.:B`, `:N ⊑ ¬∃:p.:B`, `:x a :A, :N`, asked
+  `:x a :D`. Under `owl2-ql` the same read answers `false` but isn't told `complete`. At the
+  default it is `sound-only`. With `reasoner.ql_consistency = "on"` the check doesn't find the
+  data consistent, because `:N ⊑ ¬∃:p.:B` lies outside OWL 2 QL.
+- Under `owl2-ql`, a contradiction over data values by axioms outside OWL 2 QL is accepted:
   `:C rdfs:subClassOf [ owl:onProperty :p ; owl:allValuesFrom xsd:integer ]` and `:a :p "x"`,
-  then `:a a :C`; or a `hasValue` of a literal outside the property's datatype range. `owl2-rl`
-  and `owl2-dl` refuse both. A plain datatype range with a literal outside it is refused in
-  every mode.
+  then `:a a :C`; or a `hasValue` of a literal outside the property's datatype range. At the
+  default the store reports `not-assessed`, and reasoned reads are at best `sound-only`. With
+  `reasoner.ql_consistency = "on"` the check doesn't find the data consistent: under the default
+  `gates.undecided = "mark"` the write is accepted and marked `undecided`, under `"refuse"` it is
+  refused, and no read is told `complete`. `owl2-rl` and `owl2-dl` refuse both. A
+  plain datatype range with a literal outside it is refused in every mode.
 - A rebuild of the inferences (`POST …/reasoning/rematerialise`) that fails while it replaces
   them leaves them uncertified: answers are `not-certified` until a rebuild succeeds. A change of
   a repository's QL rewriting made in between takes effect with that rebuild, not at once. Run
@@ -268,7 +287,7 @@ leave something out.
   premises or conclusion (split a longer rule); with user rules no answer is claimed
   complete ([user rules](spec/reasoning-semantics.md#user-rules-notation3)).
 - Under `owl2-dl`, a commit whose consistency check isn't decided
-  (a budget or the timeout) goes through, and the status says `unknown`. No answer is then
+  (a budget or the timeout) goes through, and `dl.consistency` reads `unknown`. No answer is then
   complete ([consistency](spec/reasoning-semantics.md#consistency)). Raise `dl.timeout`
   and the `dl.*` budgets ([configuration](ops/config-reference.md#reasoner)).
 - Under `owl2-dl`, the datatypes of the standard vocabularies outside the OWL 2 datatype map
@@ -305,8 +324,13 @@ leave something out.
   them. Such input is outside OWL 2 DL.
 - A literal value under an inverse, symmetric or functional object property gives a fact no
   store holds, with the literal as its subject. A read after a later commit may miss what
-  follows from it, and `owl2-dl` still tells it `complete`. Both `owl2-ql` with the default
-  `reasoner.ql_consistency = "off"` and `owl2-rl` withhold that label. For example,
+  follows from it. `owl2-dl` doesn't tell it `complete`: the OWL reader either leaves the
+  statement out, as a literal where an individual belongs, or reads it as a data property's
+  and the property as a name of two kinds that an axiom names (an inverse or a characteristic
+  makes it an object property too); which one follows from how the property is declared and
+  used. Either way `dl.consistency` is never `consistent` and every answer is `unsound`. Both
+  `owl2-ql` with the default `reasoner.ql_consistency = "off"` and `owl2-rl` withhold
+  `complete` too. For example,
   `:p owl:inverseOf :q . :a :p "v"`, then `:q rdfs:range :D`, asked `:a a :D`. That input
   is outside OWL 2 DL. A literal typed by a range is such a fact too, in valid OWL 2 DL: read
   back by `someValuesFrom` that datatype in a later commit (`:p rdfs:range xsd:integer .
@@ -326,8 +350,9 @@ leave something out.
   at-most-one restriction) that holds one value written two ways (`"1"^^xsd:int`,
   `"01"^^xsd:int`) equates the two literals within a commit, but not across commits: after a
   later commit, a read of another property's values may return one spelling where the same data
-  in one commit return both, and it is still told `complete`. The data are valid, consistent
-  OWL 2 DL, so here a `complete` answer can be wrong. The missing row is the same value in its
+  in one commit return both. While the rules hold such an equality, a read of a property that
+  holds literals is `sound-only` at best, with a reason naming the `owl:sameAs` between
+  literals. The missing row is the same value in its
   other spelling: a count is off by such duplicates, and a `FILTER` on the spelling (`STR`) can
   differ, while a `FILTER` on the value (`?v = 1`) finds it either way. A rebuild of the
   inferences (`POST …/reasoning/rematerialise`) restores it.
@@ -350,10 +375,11 @@ leave something out.
   `:x a :A`) gives no row for `?x :d ?v`, where `(:x, "1")` follows. With
   `reasoner.ql_consistency = "on"` the read is told `complete`; by default it is `sound-only`,
   for the consistency check being off. A fix is planned for 1.5.2.
-- Some texts follow the order the data was loaded in. With `reasoner.ql_consistency = "on"`, the
-  reason for an unresolved `owl:imports` names one import, and with two, load order decides
-  which; a blank-node import is named, there and in the undecided report (`/readyz`, `/info`,
-  the operator API), by a label that differs from load to load.
+- Some texts follow the order the data was loaded in. The reason for an unresolved `owl:imports`
+  names one import, and with two, load order decides which; a blank-node import is named by a
+  label that differs from load to load. This holds under `owl2-rl`, `owl2-dl` and `owl2-ql`, with
+  the OWL 2 QL consistency check on or off. With the check on, the undecided report (`/dataset/info`,
+  a repository's `…/info` and `…/summary`) writes a blank-node import by the same label.
 - <a id="unnamed-data-values"></a>Under `owl2-dl`, where the ontology says an individual has
   some value of a data property without naming it, and the value isn't one of a listed set,
   every query is answered `sound-only`, not `complete`, and a query with negation, such as
@@ -379,31 +405,41 @@ leave something out.
   such a value, later commits are decided without that proof, by the slower checks, until
   the store is restarted or its inferences are rebuilt (`POST …/reasoning/rematerialise`).
 - Under `owl2-dl`, a literal OWL 2 DL gives no meaning is told as the rules tell it where
-  they can. An ill-typed literal of the map (`"abc"^^xsd:integer`) alone leaves the store
-  consistent and its reads `complete`; under a range its commit is refused; where the full
-  check must read its value (beside a `hasValue`), the consistency is `unknown`. A literal of
+  they can. An ill-typed literal of the map (`"abc"^^xsd:integer`) alone is accepted, but
+  while the store holds one, with no other clash, the store's consistency is `unknown` and no
+  DL read is `complete`, the reason naming the literal once the store has found it. Under a
+  range the rules check (a datatype of OWL 2's map, such as `xsd:integer`; not `xsd:date`) its
+  commit is refused. Where the literal is only an annotation's value (such as an
+  `rdfs:label`), an entailment check, classification and realisation read the ontology
+  without it, as the OWL 2 Direct Semantics does, where annotations carry no meaning; they
+  may then answer consistent and complete. A literal of
   a datatype the ontology names itself (`"x"^^:T`) is kept as written and never compared
-  by value; where the full check must read it, the consistency is `unknown`. A literal typed
-  `rdfs:Literal` is ill-typed: under any range, `rdfs:Literal` included, its commit is
-  refused.
+  by value. A literal typed `rdfs:Literal` is ill-typed: under any range, `rdfs:Literal`
+  included, its commit is refused.
 - Under `owl2-dl`, an ontology with annotation-property axioms (a domain, range or
   super-property of an annotation property, or another kind of property made its
   sub-property; `rdfs:label`, `rdfs:comment` and the other built-in ones count without a
   declaration), a punned name (one IRI as a class or
   property and as an individual), or an empty intersection or union (`owl:intersectionOf
   rdf:nil`, used or not) leaves the rules-only route: reads that were `complete` by the rules
-  alone lose that or take a slower way. The SHACL shapes graph is a
-  graph of the store and is read too: a shape's `sh:targetClass ex:Animal` makes `ex:Animal`
-  an individual as well as a class, a punned name. With annotation-property
+  alone lose that or take a slower way. Where none of the SHACL properties used as predicates also
+  has an OWL use, their statements are read as SHACL content, with no OWL meaning: a shape's
+  `sh:targetClass ex:Animal` gives `ex:Animal` no kind and makes no punned name
+  ([`owl2-dl`](spec/reasoning-semantics.md)). With annotation-property
   axioms every answer is `unsound`; with punning, every answer is `unsound` where an
   `owl:sameAs` reaches a punned name. Each is the whole ontology's, not the query's
   ([`owl2-dl`](spec/reasoning-semantics.md#owl2-dl-owl-2-dl-answers-with-their-completeness)).
   Remove such axioms, give the individual its own IRI, or use `owl2-rl`, whose promise
   is the rules' reading.
+- Under `owl2-dl`, a status is a promise for data that is an OWL 2 DL ontology, and it
+  doesn't certify that the data are one. A literal of a datatype the ontology names but
+  doesn't define (`:born a owl:DatatypeProperty . :a :born "x"^^:T`) isn't OWL 2 DL, and on the
+  rules' route the store still finds such data consistent and a read `complete`, the literal
+  kept as written.
 - Under `owl2-dl`, a name used as two kinds OWL 2 DL keeps apart (an object and a data
   property, either and an annotation property, a class and a datatype) leaves the rules-only
-  route where an axiom other than an assertion names it: every answer is `unsound` and the
-  consistency `unknown`. So does a structure no axiom uses that the rules may read more of
+  route where an axiom other than an assertion names it: every answer is `unsound` and
+  `dl.consistency` `unknown`. So does a structure no axiom uses that the rules may read more of
   (a blank node with two forms, a negative assertion's statements without its type, or one
   that is also an individual): every answer is `unsound`, the consistency decided. A name
   only assertions use as two kinds (`dc:creator "N"` beside `dc:creator :n`) keeps the route.
@@ -450,36 +486,19 @@ leave something out.
 - A store opened as a library, without the server, keeps the consistency verdict an earlier
   version recorded for its reads until its first reasoned write; the server checks it again at
   its start.
-- A disjointness that names an operand twice (`ex:C owl:disjointUnionOf ( ex:A ex:A )`, or a
-  class twice in `owl:AllDisjointClasses`) is read by position, as OWL 2's RDF-Based Semantics
-  reads it, and as the OWL 2 RL rules read the other disjointness axioms: the repeated operand is
-  empty. Under the Direct Semantics the
+- Under `owl2-rl`, a disjointness that names an operand twice
+  (`ex:C owl:disjointUnionOf ( ex:A ex:A ex:B )`, or a class twice in `owl:AllDisjointClasses`)
+  is read by position, as OWL 2's RDF-Based Semantics reads it, and as the OWL 2 RL rules read
+  the other disjointness axioms: the repeated operand is empty. Under the Direct Semantics the
   operands are a set, so an ontology consistent under that reading can be refused here; the
-  reader's report names the repeat. Under `owl2-dl` such a disjoint union takes the ontology off
-  the rules' route, and the DL check decides it.
+  reader's report names the repeat. Under `owl2-dl` the operands are read as a set, and a repeat
+  counts once. A list with only one distinct operand is still refused once it has a member
+  (`owl:AllDisjointClasses ( :A :A )` with `:x a :A`, or `owl:AllDifferent ( :a :a )`), and
+  `owl:disjointUnionOf ( :A :A )` makes its class empty.
 - A negative property assertion through an inverse property, committed after the statement it
   contradicts, isn't caught by the OWL 2 RL rules' incremental check.
 - Under `owl2-dl`, an OWL 2 RL clash in an ontology with an empty intersection or union is
   stated as undecided, not as an inconsistency.
-- Under `owl2-dl`, the status an answer is told (`complete`, `sound-only`) is a promise for data
-  that is an OWL 2 DL ontology, and this release doesn't yet check all of OWL 2 DL's conditions
-  on the data. Data that breaks one it doesn't check isn't refused for it, and the OWL 2 RL
-  rules still read it, so an answer can be told `complete` or `sound-only` where OWL 2 DL
-  doesn't entail it. Remove structures the OWL reader leaves unused and use each name as one
-  kind only, declared as that kind, or use `owl2-rl`, whose promise is the rules' reading. Two
-  kinds are known, and other structures and names of these kinds can do the same:
-  - A structure the OWL reader can't read as OWL 2 DL and leaves unused, such as a blank node
-    that no axiom uses but that carries two class structures at once. With its classes and its
-    property declared, and with
-    `_:x owl:intersectionOf ( :A :B ) ; owl:onProperty :p ; owl:allValuesFrom :D` and
-    `:x a :A , :B . :x :p :y`, `ASK { :y a :D }` is `true`, told `complete`; the earlier `main`
-    gives the same answer, with no status. An `owl:hasValue` beside an `owl:allValuesFrom` does
-    the same.
-  - A name used as two kinds of entity, such as a property never declared and used both with a
-    literal and with a resource. With `:C a owl:Class . :p rdfs:domain :C . :a :p "x" .
-    :b :p :c`, `ASK { :a a :C }` is `true`, told `complete`; the earlier `main` gives the same
-    answer, with no status. An annotation property also declared functional can make two
-    names equal, told `sound-only`.
 - Labels and notes on a store with `owl:sameAs` read as `unsound`. Under `owl2-dl`, and under `owl2-ql`
   and `owl2-rl` where the QL rewriting answers, a query that reads an annotation property
   (`rdfs:label`, `rdfs:comment`, or one the data declares) or any predicate (a variable
@@ -490,24 +509,16 @@ leave something out.
   among the rows. Read the annotations as stated with `infer=false`; under a ruleset's own
   closure without the rewriting the same reads stay `sound-only`, since there the copies are right
   ([the rule](spec/reasoning-semantics.md#annotation-copies)).
-- Under `owl2-dl`, an ontology with a part the reader leaves out is never told consistent:
-  every verdict but an inconsistency is `unknown`. Where that part is one the OWL 2 RL rules
-  may still read (a reserved name used as a class or individual, OWL's vocabulary outside the
-  mapping's forms, a malformed structure or list such as `owl:hasKey ()`, a key without a
-  property, syntax not read yet), every answer is
+- Under `owl2-dl`, an ontology with a part the reader leaves out never has `dl.consistency`
+  `consistent`: every verdict but an inconsistency is `unknown`. Where that part is one the
+  OWL 2 RL rules may still read (a reserved name used as a class or individual, OWL's
+  vocabulary outside the mapping's forms, a malformed structure or list such as
+  `owl:hasKey ()`, a key without a property, syntax not read yet), every answer is
   `unsound` too. The reason gives how many parts were left out and names the first in words,
   with its terms as the data writes them (a blank node by a statement next to it, a triple
   term as `_`; a read that finds the part itself names no term). Only the first is named, and
-  no log or endpoint lists the others. A read inside a transaction is told what
-  was left out of the revision it began on, so an addition still pending that would be left
-  out may be told `sound-only` until it is committed
-  ([`owl2-dl`](spec/reasoning-semantics.md#owl2-dl-owl-2-dl-answers-with-their-completeness)).
-  Remove such statements, or use `owl2-rl`, whose promise is the rules' reading.
-- Under `owl2-dl`, `owl:Thing`, `owl:Nothing` and the four top and bottom properties where an
-  individual goes (`:a :p owl:Thing`) aren't noticed. OWL 2 DL allows no reserved name as an
-  individual, and any other one stated so is a part the reader leaves out, as above; these six
-  are not, so a read that returns one (with `:p rdfs:range :C`, `SELECT ?x { ?x a :C }`
-  returns `owl:Thing`) can be told `complete`. Don't state them as individuals.
+  no log or endpoint lists the others. Remove such statements, or use `owl2-rl`, whose promise
+  is the rules' reading.
 - Under `owl2-dl`, a variable the query doesn't return is read existentially: it may stand
   for an element that has no name. The SPARQL entailment regime binds every variable of the
   pattern to a name of the ontology, so the store may return a row the regime doesn't
@@ -628,8 +639,8 @@ leave something out.
   ([configuration](ops/config-reference.md)). To check data already stored, validate it
   with `GET /dataset/shacl`.
 - The gate counts the affected nodes it holds across nested shapes against the memory the
-  write may use. A write has no limit of its own: it draws on the memory all running requests
-  share. A commit whose check needs more than is left there is refused without applying the
+  write may use. The gate's check has no limit of its own: it draws on the memory all running
+  requests share. A commit whose check needs more than is left there is refused without applying the
   write, even in `report` mode. Commits that used to be accepted while holding more than that
   can now be refused. To give them more room, raise
   [`budgets.total_query_memory`](ops/config-reference.md#budgets.total_query_memory)
@@ -701,8 +712,9 @@ leave something out.
 - A query's computed triple terms can take more memory than is counted for them. In one measurement, taken before
   triple-term nesting was bounded, a process held about 1.4 times what its query was charged. The cause isn't
   confirmed.
-- The result cache weighs a finished part before it copies it. A part it then can't place, because it can't displace
-  what the cache holds, is still copied once: at most a quarter of the cache's size, counted against no query.
+- The result cache weighs a finished part before it copies it, unless the part is pinned or another query waits for
+  it. A part it weighed and then can't place, because it can't displace what the cache holds, is still copied once:
+  at most a quarter of the cache's size, counted against no query.
 - Near the memory limit, a cached decoding can cause a refusal while memory the cache could give back is still
   held. The output is never wrong.
 - Under a per-query memory limit, parallel scheduling never causes a refusal: a query is refused only where it would
@@ -762,9 +774,11 @@ leave something out.
   (`DELETE WHERE`) removes it, and `CLEAR` or `DROP` removes it with its graph.
   Making such a store safe to read, and the statement removable, follows in the 1.5 series.
 - A point-in-time restore doesn't cross a bulk load or a rematerialisation: they write a
-  checkpoint, not a log record, so it needs an image taken after them. A restore by time can't
-  tell a complete log from one missing its end, and replays log records without a commit time
-  whatever the time; compare the revision it reports with the one you expect
+  checkpoint, not a log record, so it needs an image taken after them. A restore by time alone
+  can't tell a complete log from one missing its end; compare the revision it reports with the
+  one you expect. A restore by time needs a commit time for the image's last commit, if it has
+  one, and for each log record it considers for replay; given a revision too, it checks no time
+  beyond that revision. Where a time it needs is missing, it refuses: restore by revision
   ([point-in-time restore](ops/backups.md#point-in-time-restore)).
 
 ## Access control
@@ -794,12 +808,6 @@ leave something out.
 - **Unnamed classes.** With `reasoner.unnamed_classes = "skip"`, an unnamed class expression in a graph a user can't
   read can change the types the user's own queries find for one of its individuals. Under the default, `derive`, our
   tests showed no such change.
-- **Annotation properties under `owl2-ql`.** Under `owl2-ql`, an answer that uses inferences can differ for a user
-  who reads only some graphs, depending on whether a graph it can't read declares one of the user's properties an
-  annotation property, when no graph the user can read declares it. Such answers are never labelled `complete`, but
-  the answer itself can differ. A user who can write a suitable witness into its own graph can therefore test, one
-  property at a time, whether some graph it can't read holds such a declaration, though not which graph. A later
-  release computes these users' answers from their own graphs.
 - **Repository availability.** A repository whose startup rebuild stops under its resource limit is unavailable to
   every user, and the statements that cause it can be in any graph.
 - A reader of some graphs who sees inferred statements by support (`inferred = "supported"`) is

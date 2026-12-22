@@ -1912,10 +1912,38 @@ fn a_stopped_ql_assessment_leaves_the_publication_intact() {
     assert_eq!(status, crate::ConsistencyStatus::Consistent);
 }
 
+thread_local! {
+    /// Whether the commit's shared memory watch reports unreadable memory on its next poll.
+    static WITNESS_MEMORY_UNREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn switchable_witness_memory() -> nrese_exec::memory::Reading {
+    if WITNESS_MEMORY_UNREAD.get() {
+        Err(nrese_exec::memory::Unread::Failed)
+    } else {
+        Ok(1 << 20)
+    }
+}
+
+/// Runs `run` under a shared commit watch that starts readable and turns unreadable right
+/// before the commit's ill-typed witness search polls again.
+fn with_stopped_witness_search(run: impl FnOnce()) {
+    WITNESS_MEMORY_UNREAD.set(false);
+    hooks::BEFORE_ILL_TYPED_SEARCH.set(Some(Box::new(|| {
+        std::thread::sleep(std::time::Duration::from_micros(
+            nrese_exec::memory::MemoryWatch::INTERVAL_MICROS + 2_000,
+        ));
+        WITNESS_MEMORY_UNREAD.set(true);
+    })));
+    crate::service::test_memory_watch::with(1 << 30, switchable_witness_memory, run);
+    hooks::BEFORE_ILL_TYPED_SEARCH.set(None);
+    WITNESS_MEMORY_UNREAD.set(false);
+}
+
 /// A stopped ill-typed search proves nothing even when the rules have found no clash.
 #[test]
 fn an_ill_typed_search_stopped_at_a_dl_commit_records_no_verdict_and_the_next_read_searches() {
-    check_stopped_dl_commit(DATA, 1, "rules");
+    check_stopped_dl_commit(DATA, "rules");
 }
 
 /// A stopped ill-typed search proves nothing even when U1 has found no clash.
@@ -1923,23 +1951,18 @@ fn an_ill_typed_search_stopped_at_a_dl_commit_records_no_verdict_and_the_next_re
 fn an_ill_typed_search_stopped_at_an_upper_bound_commit_leaves_the_verdict_for_the_next_read() {
     check_stopped_dl_commit(
         &format!("{DATA} :A rdfs:subClassOf [ owl:unionOf ( :B :C ) ] . :rex a :A ."),
-        2,
         "delta",
     );
 }
 
 /// Let the reasoning and bounds finish, then stop the commit's witness search. The revision
 /// has no verdict. Once memory is readable, its next read searches and is complete and consistent.
-fn check_stopped_dl_commit(data: &str, readings: u32, route: &str) {
-    let store = StoreService::new(StoreConfig::in_memory())
-        .expect("store")
-        .with_capacity(counted);
+fn check_stopped_dl_commit(data: &str, route: &str) {
+    let store = StoreService::new(StoreConfig::in_memory()).expect("store");
     let store = Arc::new(store);
     let dl = pipeline(&store, ReasoningMode::Owl2Dl);
     commit(&dl, data);
-    hooks::AFTER_PREFLIGHT.set(Some(Box::new(move || READINGS.set(Some(readings)))));
-    commit(&dl, ":fido a :Dog .");
-    READINGS.set(None);
+    with_stopped_witness_search(|| commit(&dl, ":fido a :Dog ."));
     assert_eq!(store.dl_bounds().last, route);
     let at = store.current_revision();
     let recorded = (store.dl().status()).filter(|s| s.revision == at);
@@ -1959,11 +1982,7 @@ fn check_stopped_dl_commit(data: &str, readings: u32, route: &str) {
 /// can model the logical axioms and the commit left no verdict.
 #[test]
 fn a_dl_read_does_not_record_consistency_for_an_ill_typed_literal() {
-    let store = Arc::new(
-        StoreService::new(StoreConfig::in_memory())
-            .expect("store")
-            .with_capacity(counted),
-    );
+    let store = Arc::new(StoreService::new(StoreConfig::in_memory()).expect("store"));
     let dl = pipeline(&store, ReasoningMode::Owl2Dl);
     commit(&dl, DATA);
 
@@ -1975,12 +1994,12 @@ fn a_dl_read_does_not_record_consistency_for_an_ill_typed_literal() {
          :Right rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:allValuesFrom :D ] .
          :C owl:disjointWith :D . :left a :A, :Left . :right a :A, :Right .";
     // Let the rules and U1 use memory. The commit's DL witness search then stops.
-    hooks::AFTER_PREFLIGHT.set(Some(Box::new(|| READINGS.set(Some(2)))));
-    commit(
-        &dl,
-        &format!("{schema} :d a owl:AnnotationProperty . {ILL_TYPED}"),
-    );
-    READINGS.set(None);
+    with_stopped_witness_search(|| {
+        commit(
+            &dl,
+            &format!("{schema} :d a owl:AnnotationProperty . {ILL_TYPED}"),
+        );
+    });
     let at = store.current_revision();
     let committed = store.dl().status().filter(|report| report.revision == at);
     assert!(committed.is_none(), "the commit left {committed:?}");

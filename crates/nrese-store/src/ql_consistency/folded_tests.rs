@@ -32,6 +32,7 @@ fn the_fresh_assessment_refuses_when_the_folded_read_outgrows_its_budget() {
             None,
             kept,
             crate::config::DEFAULT_QL_HUB_DEGREE,
+            None,
         )
     };
     // The initial estimate fits, but the completed folded read must fit before

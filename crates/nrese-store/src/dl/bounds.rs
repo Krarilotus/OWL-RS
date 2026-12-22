@@ -22,11 +22,11 @@ use nrese_exec::ChargedVec;
 use nrese_exec::cell::{BuildCell, Claim, End, Ended, Joined, Kind};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use nrese_engine::{
-    CompactionPolicy, EncodedQuad, EncodedTriple, PendingView, ReadModel, Snapshot, TermId,
-    Transaction, TripleVersion,
+    CompactionPolicy, EncodedQuad, EncodedTriple, GraphSelector, PendingView, QuadPattern,
+    ReadModel, Snapshot, TermId, Transaction, TripleVersion,
 };
 use nrese_owl::{Ontology, ReadView};
 use nrese_reasoner::eval::Stop;
@@ -79,8 +79,14 @@ pub(crate) mod seam {
         Build,
         /// Make the next read's U1 build start past its deadline.
         BuildDeadline,
+        /// Make the next read's taxonomy of the TBox start past its deadline.
+        TaxonomyDeadline,
         /// The TBox's taxonomy for a read, not begun.
         Taxonomy,
+        /// The TBox's taxonomy for a read built, its charge not begun.
+        TaxonomyCharge,
+        /// The TBox's taxonomy for a read charged, or its charge refused ([`charged`]).
+        TaxonomyCharged,
         /// A read has pinned the publication's upper bound.
         Eligible,
         /// A commit built the next eligible set and is about to build the stack.
@@ -89,6 +95,12 @@ pub(crate) mod seam {
         StackAttempted,
         /// A revision's read view, not begun.
         View,
+        /// A view's lazy upper snapshot (L ∪ U1), not begun.
+        UpperSnapshot,
+        /// A view's gap read from U1's summary ([`super::parts`]).
+        GapSummary,
+        /// A view's gap found by scanning U1's stack and eligible facts ([`super::parts`]).
+        GapScan,
         /// A commit's ontology read again, not begun.
         Read,
         /// A read's check whether its pending operations keep their base's record, not begun.
@@ -98,6 +110,43 @@ pub(crate) mod seam {
     type Hook = Box<dyn FnOnce() + Send>;
     /// One hook a store and point: tests running at once, each on its own store, keep theirs.
     static HOOKS: Mutex<Vec<(usize, Point, Hook)>> = Mutex::new(Vec::new());
+
+    /// A taxonomy's charge as a watching test sees it: held weakly, with its bytes.
+    pub(crate) type Charge = (
+        std::sync::Weak<nrese_exec::cell::Kept<super::Taxonomy>>,
+        usize,
+    );
+    /// The taxonomy charges of the stores tests watch ([`watch_charges`]), by store.
+    static CHARGES: Mutex<Vec<(usize, Vec<Charge>)>> = Mutex::new(Vec::new());
+
+    /// Records the taxonomy charges of `bounds`' reads from now on, until [`charges`].
+    pub(crate) fn watch_charges(bounds: &super::Bounds) {
+        let mut watched = CHARGES.lock().unwrap_or_else(|p| p.into_inner());
+        watched.retain(|(k, _)| *k != key(bounds));
+        watched.push((key(bounds), Vec::new()));
+    }
+
+    /// The taxonomy charges recorded for `bounds` since [`watch_charges`], whose watch ends.
+    pub(crate) fn charges(bounds: &super::Bounds) -> Vec<Charge> {
+        let mut watched = CHARGES.lock().unwrap_or_else(|p| p.into_inner());
+        let at = watched.iter().position(|(k, _)| *k == key(bounds));
+        at.map(|at| watched.swap_remove(at).1).unwrap_or_default()
+    }
+
+    /// A read's taxonomy charged (`Some`) or its charge refused (`None`): recorded where
+    /// `bounds` is watched, then [`Point::TaxonomyCharged`]'s hook run.
+    pub(crate) fn charged(
+        bounds: &super::Bounds,
+        charge: Option<&Arc<nrese_exec::cell::Kept<super::Taxonomy>>>,
+    ) {
+        if let Some(charge) = charge {
+            let mut watched = CHARGES.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some((_, charges)) = watched.iter_mut().find(|(k, _)| *k == key(bounds)) {
+                charges.push((Arc::downgrade(charge), charge.bytes()));
+            }
+        }
+        at(bounds, Point::TaxonomyCharged);
+    }
 
     struct Probes {
         store: Arc<super::StoreService>,
@@ -135,7 +184,7 @@ pub(crate) mod seam {
         });
     }
 
-    fn key(bounds: &super::Bounds) -> usize {
+    pub(super) fn key(bounds: &super::Bounds) -> usize {
         std::ptr::from_ref(bounds) as usize
     }
 
@@ -146,11 +195,16 @@ pub(crate) mod seam {
     }
 
     pub(crate) fn at(bounds: &super::Bounds, point: Point) -> bool {
+        at_key(key(bounds), point)
+    }
+
+    /// [`at`] for work that holds only its store's [`key`] (a view's lazy upper snapshot).
+    pub(super) fn at_key(bounds: usize, point: Point) -> bool {
         let hook = {
             let mut hooks = HOOKS.lock().unwrap_or_else(|p| p.into_inner());
             let at = hooks
                 .iter()
-                .position(|(k, p, _)| *k == key(bounds) && *p == point);
+                .position(|(k, p, _)| *k == bounds && *p == point);
             at.map(|at| hooks.swap_remove(at))
         };
         if let Some((_, _, hook)) = hook {
@@ -186,7 +240,7 @@ struct State {
 /// The published half of U1. Taxonomy work is shared by publications of one compilation.
 #[derive(Clone)]
 pub(crate) struct Published {
-    upper: Result<UpperVersion, GaveUp>,
+    pub(super) upper: Result<UpperVersion, GaveUp>,
     compiled: u64,
     taxonomy: Arc<Mutex<Option<KeptTaxonomy>>>,
     last: &'static str,
@@ -252,6 +306,13 @@ impl Slot {
     fn clear(&mut self, revision: u64) -> Option<State> {
         self.floor = self.floor.max(revision);
         self.current.take()
+    }
+
+    /// Lets U1 of `revision` go where it is another compilation than `compiled`, without
+    /// raising the floor: the latest publication's read that built `compiled` takes its place.
+    fn displace(&mut self, revision: u64, compiled: u64) -> Option<State> {
+        self.current
+            .take_if(|s| s.revision == revision && s.compiled != compiled)
     }
 
     /// Lets U1 go if `revision` supersedes it.
@@ -555,14 +616,17 @@ fn not_compiled() -> GaveUp {
 /// The store's bounds: U1 for the revision it describes, and the read view of the latest
 /// revision a query asked for.
 ///
-/// **No lock here is held across Rayon work, a wait, or a call into the engine**: under
-/// `state` and `view` runs only serial
-/// work over what is in memory. U1's change, its builds, its taxonomy and a view's runs
-/// all run with none held, so whoever waits for one of these locks waits for a holder
-/// that waits for nothing. A build several readers want is built once through a
-/// [`BuildCell`]: a reader off the pool waits for it; one on a Rayon worker builds its
-/// own (the bounded rule, `research-designs.md` §8). Lock order: the engine's writer slot,
-/// the pipeline's ground cache, then `state` (a leaf); a cell's own lock, then `view` or
+/// **No lock here is held across Rayon work, a wait, or a call into the engine**, but for a
+/// read's check of its publication (`published_for_read`, contracts.md), which under `state`
+/// takes the engine snapshot's two read locks one after the other: the current version's,
+/// released before the canonical-view budget's. Otherwise under `state` and `view` runs only
+/// serial work over what is in memory. U1's change, its builds, its taxonomy, a view's runs and its
+/// lazy upper snapshot all run with none held, so whoever waits for one of these locks waits
+/// for a holder that waits for nothing but those two locks: a `state` waiter can wait behind
+/// a writer of either. A build several readers want is built once through a
+/// [`BuildCell`]: a reader off the pool waits for it with its own deadline and stop; one on a
+/// Rayon worker builds its own (the bounded rule, `research-designs.md` §8). Lock order: the
+/// engine's writer slot, the pipeline's ground cache, then `state` (a leaf but for that check); a cell's own lock, then `view` or
 /// `state`; every dictionary lock after them. Inside a build cell, the end of a build nests
 /// the cell's `building` mutex → the build's `state` mutex → its terminal's lock; nothing
 /// takes an outer one of these while holding an inner one.
@@ -573,8 +637,9 @@ pub(crate) struct Bounds {
     /// Read views being built, by publication (U1 built afresh among them).
     views: BuildCell<ReadKey, View>,
     /// Taxonomies being built, by U1's compilation ([`State::compiled`]).
-    /// What a build hands its waiters is the taxonomy with its charge (SYN-61).
-    taxonomies: BuildCell<u64, nrese_exec::cell::Kept<Taxonomy>>,
+    /// What a build hands its waiters is the taxonomy with its charge (SYN-61), or that it
+    /// stopped with none ([`Built`]).
+    taxonomies: BuildCell<u64, Built>,
     compilations: AtomicU64,
     compaction: Compaction,
     /// What the bounds keep is charged here while they keep it (SYN-61): the store's, within
@@ -592,7 +657,8 @@ struct Compaction(Arc<Mutex<Compacting>>);
 
 #[derive(Default)]
 struct Compacting {
-    latest: Option<(u64, TripleVersion, TripleVersion)>,
+    /// The lists a merge is for, with U1's revision and compilation ([`State::compiled`]).
+    latest: Option<(u64, u64, TripleVersion, TripleVersion)>,
     active: bool,
     #[cfg(test)]
     panic_before_merge: bool,
@@ -617,13 +683,15 @@ impl Drop for CompactionOwner<'_> {
 }
 
 impl Compaction {
-    fn take(&self, revision: u64) -> Option<(TripleVersion, TripleVersion)> {
+    /// The merged lists of U1 at `revision`, only for its compilation `compiled`.
+    fn take(&self, revision: u64, compiled: u64) -> Option<(TripleVersion, TripleVersion)> {
         let slot = lock(&self.0);
-        let (_, stack, eligible) = slot.latest.as_ref().filter(|(at, ..)| *at == revision)?;
+        let (.., stack, eligible) =
+            (slot.latest.as_ref()).filter(|(at, of, ..)| (*at, *of) == (revision, compiled))?;
         Some((stack.clone(), eligible.clone()))
     }
 
-    fn publish(&self, revision: u64, upper: Option<&UpperVersion>) {
+    fn publish(&self, revision: u64, compiled: u64, upper: Option<&UpperVersion>) {
         let policy = CompactionPolicy::default();
         let mut slot = lock(&self.0);
         slot.latest = upper
@@ -632,7 +700,7 @@ impl Compaction {
                     || u.stack.needs_compaction(policy)
                     || u.eligible.needs_compaction(policy)
             })
-            .map(|u| (revision, u.stack.clone(), u.eligible.clone()));
+            .map(|u| (revision, compiled, u.stack.clone(), u.eligible.clone()));
         if slot.latest.is_none() || slot.active {
             return;
         }
@@ -643,11 +711,11 @@ impl Compaction {
             let mut owner = CompactionOwner(Some(&shared));
             loop {
                 let mut slot = lock(&shared);
-                let Some((revision, stack, eligible)) = slot.latest.as_ref() else {
+                let Some((revision, compiled, stack, eligible)) = slot.latest.as_ref() else {
                     owner.finish(&mut slot);
                     return;
                 };
-                let revision = *revision;
+                let (revision, compiled) = (*revision, *compiled);
                 let stack = stack.plan_compaction(policy);
                 let eligible = eligible.plan_compaction(policy);
                 #[cfg(test)]
@@ -658,11 +726,14 @@ impl Compaction {
                 let stack = stack.map(|plan| plan.build());
                 let eligible = eligible.map(|plan| plan.build());
                 let mut slot = lock(&shared);
-                let Some((latest, current_stack, current_eligible)) = &mut slot.latest else {
+                let Some((latest, of, current_stack, current_eligible)) = &mut slot.latest else {
                     owner.finish(&mut slot);
                     return;
                 };
-                let mut again = *latest != revision;
+                // Spliced only into its own compilation's lists: a displaced one's merge is let go.
+                let own = *of == compiled;
+                let (stack, eligible) = (stack.filter(|_| own), eligible.filter(|_| own));
+                let mut again = *latest != revision || !own;
                 if let Some(Ok(splice)) = stack
                     && let Ok(Some(merged)) = splice(current_stack)
                 {
@@ -980,6 +1051,187 @@ impl std::fmt::Debug for Bounds {
     }
 }
 
+/// Reason reported whenever the upper bound's derived snapshot cannot fit the queries' pool.
+pub(crate) const UPPER_VIEW_REFUSED: &str =
+    "the upper bound isn't available: its view doesn't fit the queries' memory";
+
+/// Why a caller could not obtain a [`View`]'s lazily materialised upper snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UpperError {
+    /// The upper snapshot did not fit the bounds' kept memory budget.
+    Refused,
+    /// This caller's deadline expired or its stop fired before the upper snapshot was available
+    /// (any in-flight build continues for other readers; no new build was started).
+    Left,
+    /// The in-flight upper snapshot build ended without producing a snapshot (e.g. panicked).
+    Failed,
+}
+
+/// Lazy materialisation of L ∪ U1 as a derived [`Snapshot`]. Closed queries and lower-only
+/// paths never build the derived snapshot; point existence checks answer directly from
+/// `view.lower` plus `upper.stack` and `upper.eligible` when U1 has no equality classes.
+///
+/// Materialisation runs through an opaque [`BuildCell`] with no lock held across
+/// `with_inferred_derived_within` or Rayon work: waiters off the pool join with their own
+/// deadline and stop, Rayon workers build their own without waiting, and a memory-refused or
+/// abandoned build leaves `built` unset so a later request retries once room is free.
+struct LazyUpper {
+    snapshot: Snapshot,
+    upper: UpperVersion,
+    /// L's taxonomy memberships beyond the RL closure, kept charged to `kept` until dropped.
+    lower: ChargedVec<Triple>,
+    kept: Arc<nrese_exec::Budget>,
+    builds: BuildCell<(), Snapshot>,
+    built: OnceLock<Arc<Snapshot>>,
+    /// The store's bounds, for the lock tests' seam ([`seam::Point::UpperSnapshot`]).
+    #[cfg(test)]
+    bounds: usize,
+}
+
+impl LazyUpper {
+    fn build(&self) -> Result<Arc<Snapshot>, UpperError> {
+        #[cfg(test)]
+        seam::at_key(self.bounds, seam::Point::UpperSnapshot);
+        let classes = self.upper.classes();
+        let clash = self.upper.program.names.clash;
+        let encode = |[s, p, o]: Triple| {
+            EncodedTriple::new(
+                TermId::from_raw(s),
+                TermId::from_raw(p),
+                TermId::from_raw(o),
+            )
+        };
+        let capacity = self
+            .lower
+            .len()
+            .checked_add(self.upper.stack.len())
+            .and_then(|n| n.checked_add(self.upper.eligible.len()))
+            .ok_or(UpperError::Refused)?;
+        let mut triples = ChargedVec::with_capacity(Arc::clone(&self.kept), capacity)
+            .map_err(|_| UpperError::Refused)?;
+        if classes.is_empty() {
+            for &t in self.lower.iter() {
+                triples.push(encode(t)).map_err(|_| UpperError::Refused)?;
+            }
+        } else {
+            for &[s, p, o] in self.lower.iter() {
+                triples
+                    .push(encode([
+                        classes.representative(s),
+                        p,
+                        classes.representative(o),
+                    ]))
+                    .map_err(|_| UpperError::Refused)?;
+            }
+        }
+        for t @ [_, p, _] in self
+            .upper
+            .stack
+            .scan([None; 3])
+            .chain(self.upper.eligible.scan([None; 3]))
+        {
+            if held_by_lower(&self.lower, classes, t) || p == clash {
+                continue;
+            }
+            triples.push(encode(t)).map_err(|_| UpperError::Refused)?;
+        }
+        // Derived from `snapshot` alone, so the view keeps its publication (dictionary 3.0b):
+        // one of the method's two allowed callers (the workspace's clippy.toml).
+        #[allow(clippy::disallowed_methods)]
+        let upper_view = self
+            .snapshot
+            .with_inferred_derived_within(&triples, &self.kept)
+            .map_err(|_| UpperError::Refused)?;
+        drop(triples);
+        // Read expanded to every identity of U1's classes (the stack keeps representatives).
+        let upper_view = match classes.is_empty() {
+            true => upper_view,
+            false => upper_view.with_equality(Some(TermId::from_raw(self.upper.same_as()))),
+        };
+        Ok(Arc::new(upper_view))
+    }
+
+    fn snapshot_until(
+        &self,
+        deadline: Option<std::time::Instant>,
+        stop: Option<&dyn Fn() -> bool>,
+    ) -> Result<Arc<Snapshot>, UpperError> {
+        if let Some(snapshot) = self.built.get() {
+            return Ok(Arc::clone(snapshot));
+        }
+        // A stopped caller claims no build. One past its deadline still builds one nobody is
+        // building: the view it holds stood for L ∪ U1 before the snapshot was made lazy.
+        let stopped = || stop.is_some_and(|stop| stop());
+        if stopped() {
+            return Err(UpperError::Left);
+        }
+        match self.builds.claim((), Kind::Opaque, || {
+            self.built.get().map(|s| Some(Arc::clone(s)))
+        }) {
+            Claim::Build(builder) => match self.build() {
+                Ok(snapshot) => {
+                    let _ = self.built.set(Arc::clone(&snapshot));
+                    let kept = self.built.get().map_or(snapshot, Arc::clone);
+                    builder.end(End::Kept(Arc::clone(&kept)));
+                    Ok(kept)
+                }
+                Err(err) => {
+                    builder.end(End::Unkept(None));
+                    Err(err)
+                }
+            },
+            Claim::Wait(flight) => match flight.join(deadline, &stopped) {
+                Joined::Told(Ended::End(End::Kept(snapshot) | End::Unkept(Some(snapshot)))) => {
+                    Ok(snapshot)
+                }
+                Joined::Told(Ended::End(End::Unkept(None))) => Err(UpperError::Refused),
+                Joined::Told(Ended::End(End::Empty | End::Later) | Ended::Abandoned) => {
+                    Err(UpperError::Failed)
+                }
+                Joined::Busy => self.build(),
+                Joined::Left => Err(UpperError::Left),
+            },
+        }
+    }
+
+    fn exists_until(
+        &self,
+        lower_view: &Snapshot,
+        subject: Option<TermId>,
+        predicate: TermId,
+        object: Option<TermId>,
+        deadline: Option<std::time::Instant>,
+        stop: Option<&dyn Fn() -> bool>,
+    ) -> Result<bool, UpperError> {
+        let pattern = QuadPattern {
+            subject,
+            predicate: Some(predicate),
+            object,
+            graph: GraphSelector::Any,
+        };
+        if let Some(snapshot) = self.built.get() {
+            return Ok(snapshot.exists_in(ReadModel::Materialised, &pattern));
+        }
+        if self.upper.classes().is_empty() {
+            if lower_view.exists_in(ReadModel::Materialised, &pattern) {
+                return Ok(true);
+            }
+            if predicate.raw() == self.upper.program.names.clash {
+                return Ok(false);
+            }
+            let key = [
+                subject.map(TermId::raw),
+                Some(predicate.raw()),
+                object.map(TermId::raw),
+            ];
+            return Ok(self.upper.stack.scan(key).next().is_some()
+                || self.upper.eligible.scan(key).next().is_some());
+        }
+        let snapshot = self.snapshot_until(deadline, stop)?;
+        Ok(snapshot.exists_in(ReadModel::Materialised, &pattern))
+    }
+}
+
 /// What a query reads of the bounds at a revision.
 pub(crate) struct View {
     pub revision: u64,
@@ -988,8 +1240,8 @@ pub(crate) struct View {
     pub lower: Snapshot,
     /// Those memberships.
     pub lower_facts: usize,
-    /// L ∪ U1 as a snapshot (`None`: U1 isn't available).
-    pub upper: Option<Snapshot>,
+    /// L ∪ U1 materialised lazily on first open-query use (`None`: U1 isn't available).
+    upper: Option<LazyUpper>,
     /// Why U1 can't bound the answers (not built, gave up, or axioms it doesn't cover).
     pub unavailable: Option<String>,
     /// Classes U1 has memberships in beyond L, and the other predicates it has facts on
@@ -1002,8 +1254,6 @@ pub(crate) struct View {
     /// all have a Skolem constant, which is never an answer.
     pub named_gap_classes: HashSet<u64>,
     pub named_gap_predicates: HashSet<u64>,
-    /// U1's own terms among its facts: never answers.
-    pub internal: HashSet<u64>,
     /// U1's facts beyond L.
     pub facts: usize,
     /// U1 has no clash and checks every `⊥`: the data is consistent.
@@ -1012,6 +1262,72 @@ pub(crate) struct View {
     /// decide its consistency, per snapshot ([`rules_prove`]): never kept in the view, which
     /// a rebuild at its revision may outlive.
     pub rules: bool,
+}
+
+impl View {
+    /// Whether this view holds an upper bound (even if its derived snapshot has not yet been
+    /// materialised).
+    pub(crate) fn has_upper(&self) -> bool {
+        self.upper.is_some()
+    }
+
+    /// Whether a fact matching `(subject, predicate, object)` exists in L ∪ U1, answering
+    /// directly without materialising the derived upper snapshot when U1 has no equality classes,
+    /// and respecting the caller's deadline and stop whenever materialisation is required.
+    pub(crate) fn upper_exists_until(
+        &self,
+        subject: Option<TermId>,
+        predicate: TermId,
+        object: Option<TermId>,
+        deadline: Option<std::time::Instant>,
+        stop: Option<&dyn Fn() -> bool>,
+    ) -> Option<Result<bool, UpperError>> {
+        self.upper.as_ref().map(|upper| {
+            upper.exists_until(&self.lower, subject, predicate, object, deadline, stop)
+        })
+    }
+
+    /// L ∪ U1 as a derived [`Snapshot`], built on first use through an opaque [`BuildCell`]
+    /// and charged to the bounds' budget, respecting the caller's deadline and stop.
+    pub(crate) fn upper_snapshot_until(
+        &self,
+        deadline: Option<std::time::Instant>,
+        stop: Option<&dyn Fn() -> bool>,
+    ) -> Option<Result<Arc<Snapshot>, UpperError>> {
+        self.upper
+            .as_ref()
+            .map(|upper| upper.snapshot_until(deadline, stop))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn upper_snapshot(&self) -> Option<Result<Arc<Snapshot>, UpperError>> {
+        self.upper_snapshot_until(None, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_upper_materialised(&self) -> bool {
+        self.upper
+            .as_ref()
+            .is_some_and(|upper| upper.built.get().is_some())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unproved_for_test(snapshot: &Snapshot) -> Self {
+        Self {
+            revision: snapshot.revision(),
+            lower: snapshot.clone(),
+            lower_facts: 0,
+            upper: None,
+            unavailable: None,
+            gap_classes: HashSet::new(),
+            gap_predicates: HashSet::new(),
+            named_gap_classes: HashSet::new(),
+            named_gap_predicates: HashSet::new(),
+            facts: 0,
+            proves_consistency: false,
+            rules: false,
+        }
+    }
 }
 
 fn triple(q: EncodedTriple) -> Triple {
@@ -1092,16 +1408,31 @@ impl Preparation {
 /// change by the delta executor where only assertions over U1's signature changed, else
 /// U1 afresh. Cost: the change's, or the closure's on a rebuild. `lists_left_out`: whether
 /// the closure the commit leaves leaves out a list axiom (then never the RL route).
+#[cfg(test)]
 pub(crate) fn prepare(
     store: &StoreService,
     tx: &Transaction<'_>,
     stop: Stop<'_>,
     lists_left_out: bool,
 ) -> Preparation {
+    let memory = store.memory_stop();
+    prepare_with_memory(store, tx, stop, &memory, lists_left_out)
+}
+
+/// Prepares U1 for the commit `tx` sharing the commit's existing process-memory watch
+/// (`memory`) instead of taking a second reading mid-commit. `stop` reports only caller
+/// cancellation or retirement so a memory trip still latches `memory_hit` and refuses U1
+/// without keeping it.
+pub(crate) fn prepare_with_memory(
+    store: &StoreService,
+    tx: &Transaction<'_>,
+    stop: Stop<'_>,
+    memory: &crate::service::MemoryStop,
+    lists_left_out: bool,
+) -> Preparation {
     let base = tx.base().revision();
     let pending = tx.pending_snapshot();
     let deadline = Deadline::after(store.config().dl.timeout);
-    let memory = store.memory_stop();
     // Whether the memory watch stopped U1: then it is refused, never kept (REAS-3, C17).
     let memory_hit = std::sync::atomic::AtomicBool::new(false);
     let hit = &memory_hit;
@@ -1177,7 +1508,8 @@ pub(crate) fn prepare(
                             if change.merges() {
                                 return Ok(None);
                             }
-                            let compacted = store.dl().bounds.compaction.take(base);
+                            let compacted = (compiled)
+                                .and_then(|id| store.dl().bounds.compaction.take(base, id));
                             upper
                                 .stage(
                                     change,
@@ -1185,6 +1517,7 @@ pub(crate) fn prepare(
                                     &pending,
                                     store.dl().bounds.kept(),
                                     compacted,
+                                    &stop,
                                     #[cfg(test)]
                                     &store.dl().bounds,
                                 )
@@ -1467,7 +1800,7 @@ pub(crate) fn install(
             let superseded = state.evict_below(revision);
             drop(state);
             drop(superseded);
-            bounds.compaction.publish(revision, None);
+            bounds.compaction.publish(revision, compiled, None);
             return;
         }
         Prepared::Rebuilt(upper) => publish(
@@ -1493,7 +1826,8 @@ pub(crate) fn install(
             },
         ),
         Prepared::Delta(change) => match state.get_mut() {
-            Some(s) if s.revision == preparation.base => {
+            // Only to the compilation the change was computed from.
+            Some(s) if s.revision == preparation.base && s.compiled == change.1.compiled => {
                 if let Ok(upper) = &mut s.upper {
                     let Some(upper) = Arc::get_mut(upper) else {
                         debug_assert!(false, "U1 shared at its commit's install");
@@ -1522,9 +1856,8 @@ pub(crate) fn install(
         }
     }
     if let Some(s) = state.as_ref().filter(|s| s.revision == revision) {
-        bounds
-            .compaction
-            .publish(revision, s.upper.as_deref().ok().map(|u| &u.version));
+        let upper = s.upper.as_deref().ok().map(|u| &u.version);
+        bounds.compaction.publish(revision, s.compiled, upper);
     }
 }
 
@@ -1619,10 +1952,13 @@ fn published_for_read(store: &StoreService, snapshot: &Snapshot) -> Published {
         if recorded.compiled != published.compiled {
             return recorded;
         }
-        // Retained and superseded readers can finish without replacing the writer's root.
+        // Retained and superseded readers can finish without replacing the writer's root. The
+        // latest publication's read replaces a root of another compilation of its revision,
+        // which the next commit's change could not follow.
+        let mut slot = lock(&bounds.state);
         if current() {
-            let mut slot = lock(&bounds.state);
             slot.record_anonymous(revision, anonymous);
+            let displaced = slot.displace(revision, published.compiled);
             publish(
                 &mut slot,
                 State {
@@ -1634,6 +1970,8 @@ fn published_for_read(store: &StoreService, snapshot: &Snapshot) -> Published {
                     off,
                 },
             );
+            drop(slot);
+            drop(displaced);
         }
     }
     published
@@ -1665,8 +2003,9 @@ fn read(store: &StoreService, snapshot: &Snapshot, key: ReadKey) -> (Arc<View>, 
         Ok(upper) => {
             let taxonomy = taxonomy(store, snapshot, &published);
             keep &= taxonomy.is_ok();
-            super::lower::memberships(snapshot, of(&taxonomy), upper.program.names.rdf_type, kept)
-                .ok()
+            let rdf_type = upper.program.names.rdf_type;
+            of(&taxonomy)
+                .and_then(|read| super::lower::memberships(snapshot, read, rdf_type, kept).ok())
         }
         _ => Some(ChargedVec::new(Arc::clone(kept))),
     };
@@ -1676,8 +2015,10 @@ fn read(store: &StoreService, snapshot: &Snapshot, key: ReadKey) -> (Arc<View>, 
             revision,
             published.upper.as_ref(),
             rules,
-            &lower,
+            lower,
             kept,
+            #[cfg(test)]
+            seam::key(bounds),
         )
     }) else {
         return (Arc::new(refused(snapshot, revision)), false);
@@ -1722,11 +2063,12 @@ pub(crate) fn holds_ill_typed(
 
 /// The literal `tx` leaves, starting from its base's witness. The gate's stop can leave it undecided.
 pub(crate) fn find_ill_typed_after(
-    store: &StoreService,
     tx: &Transaction<'_>,
     stopped: &dyn Fn() -> bool,
+    memory: &crate::service::MemoryStop,
 ) -> crate::service::IllTyped {
-    let memory = store.memory_stop();
+    #[cfg(test)]
+    crate::service::hooks::run(&crate::service::hooks::BEFORE_ILL_TYPED_SEARCH);
     let stop = || stopped() || memory.exceeded();
     let base = crate::service::Certificate::of(tx.base())?.ill_typed(tx.base(), &stop)?;
     super::query::ill_typed_after(tx, base, &stop)
@@ -1830,16 +2172,67 @@ fn afresh(store: &StoreService, snapshot: &Snapshot) -> Rebuilt {
     (upper, None, anonymous, Some(Arc::new(off)))
 }
 
-/// A taxonomy for a read: kept, with its charge, or (`Err`) one only this read uses, never
-/// kept.
-type ForRead = Result<KeptTaxonomy, Arc<Taxonomy>>;
+/// A taxonomy for a read: kept, with its charge, or (`Err`) one never kept.
+type ForRead = Result<KeptTaxonomy, Unkept>;
 
-/// The taxonomy a read reads, kept or not.
-fn of(taxonomy: &ForRead) -> &Taxonomy {
+/// A taxonomy only the reads at hand use, never kept.
+enum Unkept {
+    /// One its run stopped short ([`Taxonomy::stopped`]): charged once, for its builder and
+    /// every read that waited on its build.
+    Shared(KeptTaxonomy),
+    /// One its run stopped short whose charge the budget couldn't take, or one whose builder
+    /// ended without naming an end: nothing to read, and the read's view is refused (SYN-61).
+    Stopped,
+    /// This read's own, uncharged, its run not stopped: its ontology couldn't be read, or the
+    /// budget couldn't take its charge.
+    Own(Arc<Taxonomy>),
+}
+
+/// The taxonomy a read reads, kept or not (`None`: none to read).
+fn of(taxonomy: &ForRead) -> Option<&Taxonomy> {
     match taxonomy {
-        Ok(kept) => kept.value(),
-        Err(unkept) => unkept,
+        Ok(kept) | Err(Unkept::Shared(kept)) => Some(kept.value()),
+        Err(Unkept::Own(unkept)) => Some(unkept),
+        Err(Unkept::Stopped) => None,
     }
+}
+
+/// What a build of the TBox's taxonomy hands the reads waiting on it (`Bounds::taxonomies`).
+/// Every build that stopped hands them one, so they never claim a build again.
+enum Built {
+    /// The taxonomy with its charge: complete ([`End::Kept`]), or stopped short
+    /// ([`End::Unkept`]).
+    Charged(KeptTaxonomy),
+    /// Stopped short, its charge refused: nothing to read.
+    Stopped,
+}
+
+/// The end a builder names for `built`. Only a build that didn't stop ends with nothing for
+/// its waiters (`End::Unkept(None)`): they claim it again.
+fn ended(built: &ForRead) -> End<Built> {
+    let charged = |charge: &KeptTaxonomy| Arc::new(Built::Charged(Arc::clone(charge)));
+    match built {
+        Ok(charge) => End::Kept(charged(charge)),
+        Err(Unkept::Shared(charge)) => End::Unkept(Some(charged(charge))),
+        Err(Unkept::Stopped) => End::Unkept(Some(Arc::new(Built::Stopped))),
+        Err(Unkept::Own(_)) => End::Unkept(None),
+    }
+}
+
+/// What a read that waited on a build reads of its end; `None`, only where the build didn't
+/// stop and gave nothing, to claim it again. A builder that ended without naming an end is
+/// taken as stopped: nothing to read.
+fn waited(end: Ended<Built>) -> Option<ForRead> {
+    let built = match end {
+        Ended::End(End::Kept(built) | End::Unkept(Some(built))) => built,
+        Ended::End(End::Empty | End::Later | End::Unkept(None)) => return None,
+        Ended::Abandoned => return Some(Err(Unkept::Stopped)),
+    };
+    Some(match &*built {
+        Built::Charged(charge) if charge.value().stopped => Err(Unkept::Shared(Arc::clone(charge))),
+        Built::Charged(charge) => Ok(Arc::clone(charge)),
+        Built::Stopped => Err(Unkept::Stopped),
+    })
 }
 
 /// A taxonomy kept for its compilation, charged to the bounds' budget (SYN-61).
@@ -1847,9 +2240,12 @@ type KeptTaxonomy = Arc<nrese_exec::cell::Kept<Taxonomy>>;
 
 /// The TBox's taxonomy for U1's compilation `compiled` (`kept`: the bounds' own), built
 /// once per compilation: a read off the pool waits for the build under way, one on a
-/// Rayon worker builds its own (U1-B). Kept only charged to the bounds' budget: one whose
-/// ontology couldn't be read, or whose charge that budget can't take, serves this read and is
-/// never kept (SYN-61).
+/// Rayon worker builds its own (U1-B). Kept only charged to the bounds' budget (SYN-61): one
+/// whose ontology couldn't be read, or whose charge that budget can't take, serves this read
+/// alone; one whose run stopped short ([`Taxonomy::stopped`]) serves, with its one charge,
+/// this read and every read waiting on it, or, where that budget can't take it, none of
+/// them (their views refused). Neither is kept, and no read that waited on a build that
+/// stopped builds it again.
 fn taxonomy(store: &StoreService, snapshot: &Snapshot, published: &Published) -> ForRead {
     if let Some(kept) = lock(&published.taxonomy).clone() {
         return Ok(kept);
@@ -1860,44 +2256,56 @@ fn taxonomy(store: &StoreService, snapshot: &Snapshot, published: &Published) ->
         seam::at(bounds, seam::Point::Taxonomy);
         let task = store.dl_stop(None);
         let stop = || task.reached();
-        let Ok(ontology) = super::query::ontology_at(store, snapshot, &stop) else {
-            return Err(refused_taxonomy(store));
+        // The ontology let go before the taxonomy is charged: where a later revision's read
+        // replaced it in the cache, this handle is its last, and its charge goes first.
+        let (taxonomy, read) = match super::query::ontology_at(store, snapshot, &stop) {
+            Ok(ontology) => (super::lower::tbox_taxonomy(store, ontology.value()), true),
+            Err(_) => (refused_taxonomy(store), false),
         };
-        let taxonomy = super::lower::tbox_taxonomy(store, ontology.value());
-        let bytes = nrese_dl::memory::taxonomy_bytes(&taxonomy);
+        let stopped = taxonomy.stopped;
         let taxonomy = Arc::new(taxonomy);
+        // One whose TBox couldn't be read, its run not stopped, is this read's alone.
+        if !read && !stopped {
+            return Err(Unkept::Own(taxonomy));
+        }
+        let bytes = nrese_dl::memory::taxonomy_bytes(&taxonomy);
+        #[cfg(test)]
+        seam::at(bounds, seam::Point::TaxonomyCharge);
         let budget = Arc::clone(bounds.kept());
-        nrese_exec::cell::Kept::charge(Arc::clone(&taxonomy), bytes, budget)
-            .map(Arc::new)
-            .map_err(|_| taxonomy)
+        let charge = nrese_exec::cell::Kept::charge(Arc::clone(&taxonomy), bytes, budget);
+        let charge = charge.map(Arc::new);
+        #[cfg(test)]
+        seam::charged(bounds, charge.as_ref().ok());
+        match (charge, stopped) {
+            // One its run stopped short is never kept: a read after its waiters builds again.
+            (Ok(charge), true) => Err(Unkept::Shared(charge)),
+            (Ok(charge), false) => Ok(charge),
+            (Err(_), true) => Err(Unkept::Stopped),
+            (Err(_), false) => Err(Unkept::Own(taxonomy)),
+        }
     };
     loop {
         match bounds
             .taxonomies
             .claim(published.compiled, Kind::Opaque, || {
-                lock(&published.taxonomy).clone().map(Some)
+                let kept = lock(&published.taxonomy).clone();
+                kept.map(|charge| Some(Arc::new(Built::Charged(charge))))
             }) {
             Claim::Build(builder) => {
                 let built = build();
-                let Ok(charge) = built else {
-                    // Given to nobody waiting: they read again.
-                    builder.end(End::Unkept(None));
-                    return built;
-                };
-                lock(&published.taxonomy).get_or_insert_with(|| Arc::clone(&charge));
-                builder.end(End::Kept(Arc::clone(&charge)));
-                return Ok(charge);
+                if let Ok(charge) = &built {
+                    lock(&published.taxonomy).get_or_insert_with(|| Arc::clone(charge));
+                }
+                builder.end(ended(&built));
+                return built;
             }
             // The view build it runs in goes to its end: no deadline, no stop.
             Claim::Wait(flight) => match flight.join(None, &|| false) {
-                // The taxonomy with its charge: kept while this read holds it.
-                Joined::Told(Ended::End(End::Kept(charge) | End::Unkept(Some(charge)))) => {
-                    return Ok(charge);
+                Joined::Told(end) => {
+                    if let Some(read) = waited(end) {
+                        return read;
+                    }
                 }
-                // The build failed, or kept nothing: again.
-                Joined::Told(
-                    Ended::End(End::Empty | End::Later | End::Unkept(None)) | Ended::Abandoned,
-                ) => {}
                 Joined::Busy | Joined::Left => return build(),
             },
         }
@@ -1906,32 +2314,21 @@ fn taxonomy(store: &StoreService, snapshot: &Snapshot, published: &Published) ->
 
 /// The taxonomy of a read whose TBox couldn't be read: no subsumption (L adds nothing, which
 /// is sound), its consistency unknown, incomplete.
-fn refused_taxonomy(store: &StoreService) -> Arc<Taxonomy> {
+fn refused_taxonomy(store: &StoreService) -> Taxonomy {
     let mut empty = super::lower::tbox_taxonomy(store, &nrese_owl::Ontology::default());
     let why = source::refused("the TBox");
     empty.classification.consistency = nrese_dl::verdict::Verdict::Unknown(why.clone());
     empty.incomplete.push(why);
-    Arc::new(empty)
+    empty
 }
 
-/// What a view takes of U1 ([`parts`]), before its runs are built ([`assemble`]). Its lists
-/// are scratch charged to the bounds' budget (SYN-61), freed once the runs are built.
+/// What a view takes of U1 ([`parts`]), before its lower runs are built ([`assemble`]).
+/// Scratch lists are charged to the bounds' budget (SYN-61) and freed once built.
 struct Parts {
-    /// The view, its snapshots still `snapshot` itself.
+    /// The view, its lower snapshot still `snapshot` itself and its upper snapshot lazy.
     view: View,
-    /// L's memberships from the taxonomy.
+    /// L's memberships from the taxonomy to merge into `view.lower` (`empty` when none).
     lower: ChargedVec<EncodedTriple>,
-    upper: Option<UpperParts>,
-}
-
-/// What the upper view takes of U1.
-struct UpperParts {
-    /// L's memberships over representatives (`None`: `Parts::lower` as they are).
-    over_representatives: Option<ChargedVec<EncodedTriple>>,
-    /// U1's facts beyond them.
-    facts: ChargedVec<EncodedTriple>,
-    /// `owl:sameAs`, where U1 has classes.
-    same_as: Option<u64>,
 }
 
 /// The view of `revision` where what it reads or keeps doesn't fit the queries' memory: U1
@@ -1942,29 +2339,21 @@ fn refused(snapshot: &Snapshot, revision: u64) -> View {
         lower: snapshot.clone(),
         lower_facts: 0,
         upper: None,
-        unavailable: Some(
-            "the upper bound isn't available: its view doesn't fit the queries' memory".to_owned(),
-        ),
+        unavailable: Some(UPPER_VIEW_REFUSED.to_owned()),
         gap_classes: HashSet::new(),
         gap_predicates: HashSet::new(),
         named_gap_classes: HashSet::new(),
         named_gap_predicates: HashSet::new(),
-        internal: HashSet::new(),
         facts: 0,
         proves_consistency: false,
         rules: false,
     }
 }
 
-/// The view's runs, from what it took of U1: Rayon work, with no lock held. What the view
-/// keeps is charged to `kept` before it is made (SYN-61), and `true`; where `kept` can't take
-/// it, the view of an unavailable U1 instead (sound only), and `false`: not to be kept.
+/// Builds `view.lower`'s derived runs when the taxonomy added memberships beyond the RL closure;
+/// the upper snapshot stays lazy inside [`LazyUpper`] until an open query needs it.
 fn assemble(snapshot: &Snapshot, parts: Parts, kept: &Arc<nrese_exec::Budget>) -> (View, bool) {
-    let Parts {
-        mut view,
-        lower,
-        upper,
-    } = parts;
+    let Parts { mut view, lower } = parts;
     let revision = view.revision;
     if !lower.is_empty() {
         // Derived from `snapshot` alone, so the view keeps its publication (dictionary 3.0b):
@@ -1976,57 +2365,23 @@ fn assemble(snapshot: &Snapshot, parts: Parts, kept: &Arc<nrese_exec::Budget>) -
             Err(_) => return (refused(snapshot, revision), false),
         }
     }
-    if let Some(UpperParts {
-        over_representatives,
-        facts,
-        same_as,
-    }) = upper
-    {
-        let mut triples = over_representatives.unwrap_or(lower);
-        if triples.extend_from_slice(&facts).is_err() {
-            return (refused(snapshot, revision), false);
-        }
-        drop(facts);
-        // The other allowed caller.
-        #[allow(clippy::disallowed_methods)]
-        let Ok(upper_view) = snapshot.with_inferred_derived_within(&triples, kept) else {
-            return (refused(snapshot, revision), false);
-        };
-        // Read expanded to every identity of U1's classes (the stack keeps representatives).
-        view.upper = Some(match same_as {
-            None => upper_view,
-            Some(same_as) => upper_view.with_equality(Some(TermId::from_raw(same_as))),
-        });
-    }
     (view, true)
 }
 
 /// What a view of `revision` takes of U1 and of L's memberships `lower` (sorted, each once).
-/// One serial pass over the published stack and eligible facts checks [`held_by_lower`],
-/// then a pass over the gap signature's class members expands it (U1-I). Copies are charged
-/// to `kept` as they grow (SYN-61). Returns `None` where they don't fit.
-///
-/// Each structure's form in subject, predicate and class object:
-/// - `lower`, L's memberships beyond the RL closure: as derived, by member.
-/// - U1's stack: by representative in all three, each other member stored as
-///   `member owl:sameAs representative`. The upper view reads it expanded to every member
-///   and looks a query's constants up by their representative (`with_equality`).
-/// - The gap, U1's facts L doesn't hold for every member they stand for
-///   ([`held_by_lower`]): by representative, as the stack.
-/// - `gap_classes`, `gap_predicates` and their named halves: **by member**. The query
-///   analysis looks them up with the query's own class and property (`analysis::closed`,
-///   `closed_for_answers`), which may be any member, a class or property IRI an
-///   individual too (punning). So each representative is closed over its class's members
-///   here, once, U1's own terms left out ([`by_member`]).
-/// - `named`: a representative is named where one of its members is.
-/// - `internal`: by representative, as the stack; nothing looks it up.
+/// When `lower` and `upper.classes()` are empty, the gap signature is read directly from
+/// `upper.gap` in O(|gap signature|) with zero stack scans; otherwise one serial pass over the
+/// published stack and eligible facts computes the gap signature and expands it by member.
+/// The derived upper [`Snapshot`] is never built here; [`LazyUpper`] materialises it on first
+/// open-query use.
 fn parts(
     snapshot: &Snapshot,
     revision: u64,
     upper: Result<&UpperVersion, &GaveUp>,
     rules: bool,
-    lower: &[Triple],
+    lower: ChargedVec<Triple>,
     kept: &Arc<nrese_exec::Budget>,
+    #[cfg(test)] bounds: usize,
 ) -> Option<Parts> {
     let empty = || ChargedVec::new(Arc::clone(kept));
     if rules {
@@ -2040,7 +2395,6 @@ fn parts(
             gap_predicates: HashSet::new(),
             named_gap_classes: HashSet::new(),
             named_gap_predicates: HashSet::new(),
-            internal: HashSet::new(),
             facts: 0,
             proves_consistency: false,
             rules: true,
@@ -2048,7 +2402,6 @@ fn parts(
         return Some(Parts {
             view,
             lower: empty(),
-            upper: None,
         });
     }
     let upper = match upper {
@@ -2064,7 +2417,6 @@ fn parts(
                 gap_predicates: HashSet::new(),
                 named_gap_classes: HashSet::new(),
                 named_gap_predicates: HashSet::new(),
-                internal: HashSet::new(),
                 facts: 0,
                 proves_consistency: false,
                 rules: false,
@@ -2072,13 +2424,9 @@ fn parts(
             return Some(Parts {
                 view,
                 lower: empty(),
-                upper: None,
             });
         }
     };
-    let eligible = &upper.eligible;
-    let rdf_type = upper.program.names.rdf_type;
-    let clash = upper.program.names.clash;
     let encode = |[s, p, o]: Triple| {
         EncodedTriple::new(
             TermId::from_raw(s),
@@ -2087,7 +2435,7 @@ fn parts(
         )
     };
     let mut lower_triples = empty();
-    for &t in lower {
+    for &t in lower.iter() {
         lower_triples.push(encode(t)).ok()?;
     }
     let mut view = View {
@@ -2110,85 +2458,86 @@ fn parts(
         gap_predicates: HashSet::new(),
         named_gap_classes: HashSet::new(),
         named_gap_predicates: HashSet::new(),
-        internal: HashSet::new(),
         facts: upper.stack.len(),
         proves_consistency: upper.proves_consistency(),
         rules: false,
     };
-    // A fact over a representative stands for its members: named where one of them is.
-    let named_classes: HashSet<u64> = upper
-        .classes()
-        .classes()
-        .filter(|(_, members)| members.iter().any(|&m| !upper.is_internal(m)))
-        .map(|(representative, _)| representative)
-        .collect();
-    let named = |t: u64| !upper.is_internal(t) || named_classes.contains(&t);
-    // L's memberships beside it, over representatives as the expanded reads want them.
     let classes = upper.classes();
-    let over_representatives = match classes.is_empty() {
-        true => None,
-        false => {
-            let mut over = empty();
-            for &[s, p, o] in lower {
-                over.push(encode([
-                    classes.representative(s),
-                    p,
-                    classes.representative(o),
-                ]))
-                .ok()?;
-            }
-            Some(over)
-        }
-    };
-    let capacity = upper.stack.len().checked_add(eligible.len())?;
-    let mut triples = ChargedVec::with_capacity(Arc::clone(kept), capacity).ok()?;
-    let mut take = |[s, p, o]: Triple| {
-        // L's memberships from the taxonomy are certain: no gap.
-        if held_by_lower(lower, classes, [s, p, o]) {
-            return Some(());
-        }
-        for t in [s, p, o] {
-            if upper.is_internal(t) {
-                view.internal.insert(t);
+    if lower.is_empty()
+        && classes.is_empty()
+        && let Some(gap) = &upper.gap
+    {
+        #[cfg(test)]
+        seam::at_key(bounds, seam::Point::GapSummary);
+        for (&class, &(total, named_count)) in gap.classes.iter() {
+            if total > 0 {
+                view.gap_classes.insert(class);
+                if named_count > 0 {
+                    view.named_gap_classes.insert(class);
+                }
             }
         }
-        if p == clash {
-            return Some(());
-        }
-        // By representative here; by member once every fact is seen ([`by_member`]).
-        if p == rdf_type {
-            view.gap_classes.insert(o);
-            if named(s) {
-                view.named_gap_classes.insert(o);
-            }
-        } else {
-            view.gap_predicates.insert(p);
-            if named(s) && named(o) {
-                view.named_gap_predicates.insert(p);
+        for (&predicate, &(total, named_count)) in gap.predicates.iter() {
+            if total > 0 {
+                view.gap_predicates.insert(predicate);
+                if named_count > 0 {
+                    view.named_gap_predicates.insert(predicate);
+                }
             }
         }
-        triples.push(encode([s, p, o])).ok()
-    };
-    for t in upper.stack.scan([None; 3]).chain(eligible.scan([None; 3])) {
-        take(t)?;
+    } else {
+        #[cfg(test)]
+        seam::at_key(bounds, seam::Point::GapScan);
+        let eligible = &upper.eligible;
+        let rdf_type = upper.program.names.rdf_type;
+        let clash = upper.program.names.clash;
+        // A fact over a representative stands for its members: named where one of them is.
+        let named_classes: HashSet<u64> = classes
+            .classes()
+            .filter(|(_, members)| members.iter().any(|&m| !upper.is_internal(m)))
+            .map(|(representative, _)| representative)
+            .collect();
+        let named = |t: u64| !upper.is_internal(t) || named_classes.contains(&t);
+        for [s, p, o] in upper.stack.scan([None; 3]).chain(eligible.scan([None; 3])) {
+            // L's memberships from the taxonomy are certain: no gap.
+            if held_by_lower(&lower, classes, [s, p, o]) || p == clash {
+                continue;
+            }
+            // By representative here; by member once every fact is seen ([`by_member`]).
+            if p == rdf_type {
+                view.gap_classes.insert(o);
+                if named(s) {
+                    view.named_gap_classes.insert(o);
+                }
+            } else {
+                view.gap_predicates.insert(p);
+                if named(s) && named(o) {
+                    view.named_gap_predicates.insert(p);
+                }
+            }
+        }
+        for signature in [
+            &mut view.gap_classes,
+            &mut view.gap_predicates,
+            &mut view.named_gap_classes,
+            &mut view.named_gap_predicates,
+        ] {
+            *signature = by_member(std::mem::take(signature), classes, |t| upper.is_internal(t));
+        }
     }
-    for signature in [
-        &mut view.gap_classes,
-        &mut view.gap_predicates,
-        &mut view.named_gap_classes,
-        &mut view.named_gap_predicates,
-    ] {
-        *signature = by_member(std::mem::take(signature), classes, |t| upper.is_internal(t));
-    }
-    let same_as = (!classes.is_empty()).then(|| upper.same_as());
+    view.upper = Some(LazyUpper {
+        snapshot: snapshot.clone(),
+        upper: upper.clone(),
+        lower,
+        kept: Arc::clone(kept),
+        builds: BuildCell::default(),
+        built: OnceLock::new(),
+        #[cfg(test)]
+        bounds,
+    });
     Some(Parts {
         view,
         lower: lower_triples,
-        upper: Some(UpperParts {
-            over_representatives,
-            facts: triples,
-            same_as,
-        }),
     })
 }
 

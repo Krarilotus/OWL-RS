@@ -7,7 +7,14 @@ use nrese_store::CancellationToken;
 use crate::error::ApiError;
 
 /// Cancels its token when dropped.
-struct CancelOnDrop(CancellationToken);
+pub(crate) struct CancelOnDrop(CancellationToken);
+
+impl CancelOnDrop {
+    /// A guard that cancels `token` when it is dropped.
+    pub(crate) fn new(token: CancellationToken) -> Self {
+        Self(token)
+    }
+}
 
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
@@ -27,7 +34,7 @@ pub(crate) async fn within<T: Send + 'static>(
     timeout_message: &'static str,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, ApiError> {
-    let _cancel = CancelOnDrop(cancellation);
+    let _cancel = CancelOnDrop::new(cancellation);
     tokio::time::timeout(deadline, tokio::task::spawn_blocking(work))
         .await
         .map_err(|_| ApiError::timeout(timeout_message))?

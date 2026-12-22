@@ -20,8 +20,8 @@ use crate::blank::BlankNodes;
 use crate::error::RdfParseError;
 use crate::turtle::{TurtleParser, TurtleSettings};
 
-/// A term of N3: what RDF has (triple terms too, written as RDF 1.2 writes them), and
-/// variables.
+/// A term of N3: what RDF has, and variables. A triple term is held so an RDF statement
+/// converts, but N3 has no form for one: the N3 writers refuse it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum N3Term {
     NamedNode(NamedNode),
@@ -227,8 +227,20 @@ impl N3Serializer {
         self.quads.push(quad.into());
     }
 
-    /// Writes the document.
+    /// Writes the document. A triple term, which N3 has no form for, is refused before
+    /// anything is written.
     pub fn finish<W: Write>(self, mut writer: W) -> io::Result<W> {
+        let triple_term = self
+            .quads
+            .iter()
+            .flat_map(|q| [&q.subject, &q.predicate, &q.object])
+            .find(|t| matches!(t, N3Term::Triple(_)));
+        if let Some(term) = triple_term {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("N3 can't express the triple term {term}"),
+            ));
+        }
         let mut graphs: BTreeMap<&GraphName, Vec<&N3Quad>> = BTreeMap::new();
         for quad in &self.quads {
             graphs.entry(&quad.graph_name).or_default().push(quad);
@@ -350,30 +362,12 @@ impl Writer<'_> {
                     out.push_str(&l.to_string());
                 }
             }
-            N3Term::Triple(triple) => self.triple_term(triple, out),
+            N3Term::Triple(_) => unreachable!("finish refuses a triple term"),
             N3Term::Variable(v) => {
                 out.push('?');
                 out.push_str(v.as_str());
             }
         }
-    }
-
-    /// `<<( s p o )>>`: its blank nodes are nodes, never formulas.
-    fn triple_term(&self, triple: &Triple, out: &mut String) {
-        out.push_str("<<( ");
-        match &triple.subject {
-            NamedOrBlankNode::NamedNode(n) => self.iri(n.as_str(), out),
-            NamedOrBlankNode::BlankNode(b) => out.push_str(&b.to_string()),
-        }
-        out.push(' ');
-        self.iri(triple.predicate.as_str(), out);
-        out.push(' ');
-        match &triple.object {
-            Term::NamedNode(n) => self.iri(n.as_str(), out),
-            Term::Triple(inner) => self.triple_term(inner, out),
-            other => out.push_str(&other.to_string()),
-        }
-        out.push_str(" )>>");
     }
 
     fn iri(&self, iri: &str, out: &mut String) {

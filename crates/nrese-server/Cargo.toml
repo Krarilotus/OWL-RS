@@ -15,7 +15,7 @@ fault-points = ["nrese-store/fault-points"]
 tempfile = { workspace = true }
 anyhow.workspace = true
 async-trait.workspace = true
-axum = { version = "0.8.8", features = ["json", "query"] }
+axum = { version = "0.8.8", features = ["json", "multipart", "query"] }
 dotenvy = "0.15.7"
 futures-util = { version = "0.3", default-features = false }
 # Streamed bodies with trailer frames (src/http/result_stream.rs); axum's own versions.
@@ -45,8 +45,10 @@ rayon = { workspace = true }
 # roots and the machine's CA store (an identity provider with an internal certificate).
 reqwest = { version = "0.12.24", default-features = false, features = ["charset", "http2", "json", "rustls-tls", "rustls-tls-native-roots"] }
 serde = { workspace = true, features = ["derive"] }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 serde_urlencoded = "0.7.1"
+# Bearer tokens compared in constant time (src/auth/bearer_static.rs).
+subtle = "2.6.1"
 base64 = "0.22.1"
 utoipa = { workspace = true, features = ["preserve_order"] }
 nrese-sparql-results = { path = "../rdf/nrese-sparql-results" }

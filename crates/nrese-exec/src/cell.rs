@@ -747,18 +747,13 @@ pub struct Kept<V> {
     held: Reservation,
 }
 
-/// The block an `Arc<V>` allocates: std's `ArcInner` (two counts, then the value; `repr(C)`
-/// there too), so that what [`Kept::new`] charges is its layout.
-#[repr(C)]
-struct ArcBlock<V>(AtomicUsize, AtomicUsize, V);
-
 impl<V> Kept<V> {
     /// `value` kept, the block its `Arc` takes charged to `budget` before it is allocated:
     /// for a value whose own memory its containers charge as they grow (none charged twice).
     /// Nothing is charged where `budget` has no room.
     pub fn new(value: V, budget: Arc<Budget>) -> Result<Self, BudgetExceeded> {
         let mut held = Reservation::new(budget);
-        held.charge(std::mem::size_of::<ArcBlock<V>>())?;
+        held.charge(crate::budget::arc_bytes::<V>())?;
         Ok(Self {
             value: Arc::new(value),
             held,

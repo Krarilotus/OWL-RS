@@ -155,6 +155,150 @@ fn a_read_by_a_variable_graph_names_no_rl_closure() {
     );
 }
 
+/// A read of one named graph alone, its dataset the store's own: every pattern is under
+/// `GRAPH :g2`, so it never reads the store's default graph, where the inferred statements
+/// are.
+const NAMED_GRAPH_ONLY: &str = "SELECT ?x WHERE { GRAPH :g2 { ?x a :Animal } }";
+
+/// Spec: a read whose patterns all read a named graph other than the store's default graph
+/// doesn't read the RL closure, so it isn't told it answers over it: without the bounds' view
+/// it is told why (the request's time was up) and that its answers aren't checked against
+/// the bounds.
+#[test]
+fn a_read_of_a_named_graph_alone_names_no_rl_closure() {
+    let dl = store();
+    let header = told(dl.store(), &ReadScope::All, NAMED_GRAPH_ONLY, true);
+    println!("DATASET named graph alone, no view: {header}");
+    assert!(
+        header.starts_with("sound-only; regime=owl2-dl;") && header.contains(TIME_UP),
+        "setup: the read had no bounds' view: {header}"
+    );
+    assert!(
+        header.contains(NOT_CHECKED) && !header.contains(OVER_THE_CLOSURE),
+        "{header}"
+    );
+}
+
+/// A read whose dataset leaves out the store's default graph (its `FROM` names one named
+/// graph), with a default-graph pattern beside a variable graph its dataset binds only to
+/// that same named graph: `GRAPH ?g` ranges over named graphs, never the store's default graph.
+const MIXED: &str = "SELECT ?x FROM :g2 FROM NAMED :g2 \
+                     WHERE { ?x a :Cat . GRAPH ?g { ?x a :Animal } }";
+
+/// Spec: a read whose dataset leaves out the store's default graph is told so, though it
+/// also reads by a variable graph: no named graph a request may name is the store's default
+/// graph, so `GRAPH ?g` never brings it back.
+#[test]
+fn a_mixed_read_by_a_variable_graph_keeps_the_omission_reason() {
+    let dl = store();
+    let header = told(dl.store(), &ReadScope::All, MIXED, true);
+    println!("DATASET mixed, no view: {header}");
+    assert!(
+        header.starts_with("sound-only; regime=owl2-dl;") && header.contains(TIME_UP),
+        "setup: the read had no bounds' view: {header}"
+    );
+    assert!(header.contains(OMITTED), "{header}");
+}
+
+/// A pun the rules read otherwise than the DL semantics does: the store's ontology is marked.
+const PUN: &str = ":Dog a owl:Class , :Species ; owl:sameAs :Canis . :rex a :Dog , :Animal .";
+
+/// The mark's reason for [`PUN`]'s name.
+const PUNNED: &str = "is a class or property name and an individual equal to another";
+
+/// [`store`] with [`PUN`].
+fn marked() -> MutationPipeline {
+    let dl = store();
+    insert(&dl, PUN).expect("a pun the rules read otherwise");
+    dl
+}
+
+/// Spec (the store's mark: what the RL rules found may not be entailed under the DL semantics,
+/// and the answers are read from their closure; no reading of the query decides which reads
+/// can't reach that closure, only a proof against the evaluator would): on a store whose
+/// ontology the rules read otherwise, a read of a named graph alone is told the mark, as a
+/// read of the default graph is, beside the wording its fallback is told. Each read is the
+/// first on a store of its own with its time up, so it is told the fallback's status, never
+/// the bounds' view's.
+#[test]
+fn a_read_of_a_named_graph_alone_is_told_the_mark() {
+    let default = told(marked().store(), &ReadScope::All, EVERY, true);
+    println!("DATASET marked store, the default graph, no view: {default}");
+    assert!(
+        default.starts_with("unsound; regime=owl2-dl;") && default.contains(TIME_UP),
+        "setup: the store's ontology is marked without the view: {default}"
+    );
+    let named = told(marked().store(), &ReadScope::All, NAMED_GRAPH_ONLY, true);
+    println!("DATASET marked store, a named graph alone, no view: {named}");
+    assert!(
+        named.starts_with("unsound; regime=owl2-dl;")
+            && named.contains(PUNNED)
+            && named.contains(NOT_CHECKED),
+        "{named}"
+    );
+}
+
+/// Spec (the store's evaluation of `GRAPH ?g`: it ranges over the dataset's named graphs, and
+/// no named graph a request may name is the store's default graph, even by another store's
+/// name for it): a variable graph bound to that name by the dataset, by `VALUES` before or
+/// after the pattern, or by `BIND`, reads nothing of the store's default graph, and the read
+/// isn't told it answers over the RL closure; a dataset that leaves the default graph out
+/// keeps its reason. It guards the premise the walk in `dl::query::analysis` rests on, a
+/// variable graph never being a read of the default graph, and holds before the walk too.
+#[test]
+fn a_variable_graph_bound_to_the_default_graphs_alias_reads_none_of_it() {
+    let alias = "<urn:x-arq:DefaultGraph>";
+    let reads = "GRAPH ?g { ?x a :Animal }";
+    let cases = [
+        (
+            "the dataset's named graphs",
+            format!("SELECT ?x FROM NAMED {alias} WHERE {{ {reads} }}"),
+            true,
+        ),
+        (
+            "VALUES before",
+            format!("SELECT ?x WHERE {{ VALUES ?g {{ {alias} }} {reads} }}"),
+            false,
+        ),
+        (
+            "VALUES after",
+            format!("SELECT ?x WHERE {{ {reads} }} VALUES ?g {{ {alias} }}"),
+            false,
+        ),
+        (
+            "BIND",
+            format!("SELECT ?x WHERE {{ BIND({alias} AS ?g) {reads} }}"),
+            false,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (what, query, omits) in &cases {
+        // Each on a store of its own, told before any read builds the bounds' view: a read
+        // with its time up is then told the fallback's status, never the view's.
+        let dl = store();
+        insert(&dl, ":rex a :Animal .").expect("a fact in the default graph alone");
+        let header = told(dl.store(), &ReadScope::All, query, true);
+        println!("DATASET alias by {what}, no view: {header}");
+        let request = SparqlQueryRequest::all(format!("{PREFIXES}{query}"));
+        let result = dl.store().execute_query(&request).expect("query");
+        let rows = String::from_utf8(result.payload).expect("utf8");
+        println!("DATASET alias by {what}: {rows}");
+        assert!(
+            !rows.contains(&format!("{EX}tom")) && !rows.contains(&format!("{EX}rex")),
+            "premise: {what} read the store's default graph: {rows}"
+        );
+        let agrees = header.starts_with("sound-only; regime=owl2-dl;")
+            && header.contains(TIME_UP)
+            && header.contains(NOT_CHECKED)
+            && !header.contains(OVER_THE_CLOSURE)
+            && (!omits || header.contains(OMITTED));
+        if !agrees {
+            wrong.push(format!("{what}: {header}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// The `NRESE-Completeness` header of `query` (over [`PREFIXES`]) read inside a transaction
 /// with one operation pending, an unrelated addition.
 fn pending(store: &StoreService, query: &str) -> String {
@@ -226,5 +370,317 @@ fn a_pending_read_by_a_variable_graph_names_no_committed_closure() {
     assert!(
         header.contains(PENDING_NO_BOUNDS) && !header.contains("committed closure"),
         "{header}"
+    );
+}
+
+/// Another store's name for the store's default graph (`nrese_sparql::compat`).
+const ALIAS: &str = "<urn:x-arq:DefaultGraph>";
+
+/// The header and the rows of `query` (over [`PREFIXES`]) for a reader of every graph, its
+/// request's time up from the start where `time_up`: the rows the status was told for.
+fn told_with_rows(store: &StoreService, query: &str, time_up: bool) -> (String, String) {
+    let mut request = SparqlQueryRequest::all(format!("{PREFIXES}{query}"));
+    if time_up {
+        request.deadline = Some(Instant::now());
+    }
+    let result = store.execute_query(&request).expect("query");
+    let header = result
+        .completeness
+        .map_or_else(|| "none".to_owned(), |status| status.header());
+    (header, String::from_utf8(result.payload).expect("utf8"))
+}
+
+/// Reads by a variable graph whose value an outer solution puts in, naming the store's default
+/// graph by [`ALIAS`], each with what its rows hold where it reads that graph: on `LATERAL`'s
+/// right, which mentions `?g`; and in an `EXISTS` whose pattern also reads an outer value it
+/// doesn't bind (`?o`), which the store evaluates by putting each row's values in, not as a
+/// join with the pattern's rows.
+fn outer_values(dataset: &str) -> [(&'static str, String, String); 2] {
+    [
+        (
+            "LATERAL",
+            format!(
+                "SELECT ?x {dataset}WHERE {{ VALUES ?g {{ {ALIAS} }} \
+                 LATERAL {{ GRAPH ?g {{ ?x a :Animal }} }} }}"
+            ),
+            format!("{EX}rex"),
+        ),
+        (
+            "EXISTS",
+            format!(
+                "SELECT ?g {dataset}WHERE {{ VALUES (?g ?o) {{ ({ALIAS} :o) }} \
+                 FILTER EXISTS {{ GRAPH ?g {{ :rex a :Animal }} BIND(?o AS ?h) }} }}"
+            ),
+            "urn:x-arq:DefaultGraph".to_owned(),
+        ),
+    ]
+}
+
+/// Spec (SPARQL's `LATERAL` and `EXISTS`: the outer solution's values are put
+/// in place of its variables, `GRAPH ?g` among them, and the store reads a graph named by
+/// another store's name for its default graph as that graph): such a read may read the store's
+/// default graph, where the closure is, though its dataset leaves that graph out. So it isn't
+/// told its dataset leaves the closure out; without the bounds' view it is told why (the
+/// request's time was up) and that its answers aren't checked against the bounds. Each read is
+/// the first on a store of its own, its time up; its rows show it read the default graph.
+#[test]
+fn a_variable_graph_an_outer_value_names_the_default_graph_by_may_read_it() {
+    let mut wrong = Vec::new();
+    for (what, query, read) in outer_values("FROM :g2 ") {
+        let dl = store();
+        insert(&dl, ":rex a :Animal .").expect("a fact in the default graph alone");
+        let (header, rows) = told_with_rows(dl.store(), &query, true);
+        println!("DATASET outer value by {what}, no view: {header}");
+        println!("DATASET outer value by {what}: {rows}");
+        assert!(
+            rows.contains(&read),
+            "premise: {what} reads the store's default graph: {rows}"
+        );
+        // `LATERAL` and `EXISTS` over answers that may be missing are unsound by themselves.
+        let agrees =
+            header.contains(TIME_UP) && header.contains(NOT_CHECKED) && !header.contains(OMITTED);
+        if !agrees {
+            wrong.push(format!("{what}: {header}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A search by the store's own vector endpoint (`nrv:search`) under another store's name for
+/// the default graph, its dataset (`FROM` a named graph) leaving that graph out: its hits are
+/// the vectors the store's default graph uses.
+const VECTOR_SEARCH_BY_GRAPH: &str = "SELECT ?v FROM :g2 WHERE { \
+     GRAPH <urn:x-arq:DefaultGraph> { SERVICE <urn:nrese:vector:search> { \
+     ?v <urn:nrese:vector:near> \"[1, 0]\"^^<urn:nrese:vector:vector> ; \
+     <urn:nrese:vector:exact> true } } }";
+
+/// Spec (the store's vector search, `SERVICE nrv:search`, a local endpoint whose hits are the
+/// vectors used in the graph active where it stands; the store reads a graph named by another
+/// store's name for its default graph as that graph): such a search under that name reads the
+/// store's default graph though its dataset leaves that graph out, so it isn't told its
+/// dataset leaves the closure out; without the bounds' view it is told why (the request's time
+/// was up) and that its answers aren't checked against the bounds, never that it answers over
+/// the RL closure: a `SERVICE` may be another endpoint, which reads none of it. The read is
+/// the first on its store, its time up; its rows show it found the default graph's vector.
+#[test]
+fn a_vector_search_of_the_default_graph_by_graph_drops_the_omission_reason() {
+    let dl = store();
+    insert(
+        &dl,
+        ":doc :embedding \"[1, 0]\"^^<urn:nrese:vector:vector> .",
+    )
+    .expect("a vector in the default graph alone");
+    let (header, rows) = told_with_rows(dl.store(), VECTOR_SEARCH_BY_GRAPH, true);
+    println!("DATASET a vector search by the default graph's other name, no view: {header}");
+    println!("DATASET a vector search by the default graph's other name: {rows}");
+    assert!(
+        rows.contains("urn:nrese:vector:vector"),
+        "premise: the search found the default graph's vector: {rows}"
+    );
+    assert!(
+        header.starts_with("sound-only; regime=owl2-dl;")
+            && header.contains(TIME_UP)
+            && header.contains(NOT_CHECKED)
+            && !header.contains(OVER_THE_CLOSURE)
+            && !header.contains(OMITTED),
+        "{header}"
+    );
+}
+
+/// Spec (SPARQL's datasets: `GRAPH <g>` reads a named graph of the dataset, and a named graph
+/// the store doesn't hold contributes nothing to it): a `GRAPH` naming the store's default
+/// graph inside a named graph the dataset lists (`FROM NAMED :g`) but the store doesn't hold
+/// reads none of it, so the read isn't told it answers over the RL closure; without the bounds'
+/// view it is told why (the request's time was up) and that its answers aren't checked against
+/// the bounds. The read is the first on its store, its time up; its rows show it read none of
+/// the default graph.
+#[test]
+fn a_graph_the_store_doesnt_hold_reads_nothing_inside_it() {
+    let dl = store();
+    insert(&dl, ":rex a :Animal .").expect("a fact in the default graph alone");
+    let query = format!(
+        "SELECT ?x FROM :g2 FROM NAMED :g WHERE {{ GRAPH :g {{ GRAPH {ALIAS} {{ ?x a :Animal }} }} }}"
+    );
+    let (header, rows) = told_with_rows(dl.store(), &query, true);
+    println!("DATASET an absent graph around the default graph, no view: {header}");
+    println!("DATASET an absent graph around the default graph: {rows}");
+    assert!(
+        !rows.contains(&format!("{EX}rex")) && !rows.contains(&format!("{EX}tom")),
+        "premise: the read reads none of the store's default graph: {rows}"
+    );
+    assert!(
+        header.starts_with("sound-only; regime=owl2-dl;")
+            && header.contains(TIME_UP)
+            && header.contains(NOT_CHECKED)
+            && !header.contains(OVER_THE_CLOSURE),
+        "{header}"
+    );
+}
+
+/// A store answering over canonical equality whose named graph `:g` (`:cat a :Animal`), named
+/// first, represents the class it shares with the default graph's other name; `:rex a :Animal`
+/// in the default graph.
+fn canonical_named_first() -> MutationPipeline {
+    let dl = super::pipeline_of(nrese_store::StoreConfig {
+        equality_compact: true,
+        equality_canonical_answers: true,
+        ..crate::support::in_memory_store_config()
+    });
+    insert(&dl, "GRAPH :g { :cat a :Animal }").expect("the named graph, first");
+    insert(&dl, &format!(":g owl:sameAs {ALIAS} . :rex a :Animal ."))
+        .expect("its class and a fact in the default graph");
+    dl
+}
+
+/// Spec (canonical equality answers: a graph's name stands for its class and is read by its
+/// representative, another store's name for the default graph too): where a named graph
+/// represents that name's class, a `GRAPH` by that name reads the named graph, none of the
+/// store's default graph, so the read isn't told it answers over the RL closure; without the
+/// bounds' view it is told why and that its answers aren't checked against the bounds. The
+/// read is the first on its store, its time up; its rows show which graph it read.
+#[test]
+fn the_default_graphs_other_name_canonical_equality_reads_as_a_named_graph_names_no_closure() {
+    let query = format!("SELECT ?x WHERE {{ GRAPH {ALIAS} {{ ?x a :Animal }} }}");
+    let (header, rows) = told_with_rows(canonical_named_first().store(), &query, true);
+    println!("DATASET canonical, the alias as a named graph, no view: {header}");
+    println!("DATASET canonical, the alias as a named graph: {rows}");
+    assert!(
+        rows.contains(&format!("{EX}cat")) && !rows.contains(&format!("{EX}rex")),
+        "premise: the read reads the named graph, not the default graph: {rows}"
+    );
+    assert!(
+        header.starts_with("sound-only; regime=owl2-dl;")
+            && header.contains(TIME_UP)
+            && header.contains(NOT_CHECKED)
+            && !header.contains(OVER_THE_CLOSURE),
+        "{header}"
+    );
+}
+
+/// Spec (SPARQL's datasets: a `FROM` without `FROM NAMED` gives the dataset no named graph,
+/// and `GRAPH ?g` ranges over the dataset's named graphs): a variable graph over none enters
+/// nothing, so a `GRAPH` naming the store's default graph inside it reads none of it; the
+/// read isn't told it answers over the RL closure, and its dataset that leaves the default
+/// graph out keeps its reason. The read is the first on its store, its time up; its rows show
+/// it read none of the default graph.
+#[test]
+fn a_variable_graph_over_no_named_graph_reads_nothing_inside_it() {
+    let dl = store();
+    insert(&dl, ":rex a :Animal .").expect("a fact in the default graph alone");
+    let query =
+        format!("SELECT ?x FROM :g2 WHERE {{ GRAPH ?g {{ GRAPH {ALIAS} {{ ?x a :Animal }} }} }}");
+    let (header, rows) = told_with_rows(dl.store(), &query, true);
+    println!("DATASET a variable graph over none around the default graph, no view: {header}");
+    println!("DATASET a variable graph over none around the default graph: {rows}");
+    assert!(
+        !rows.contains(&format!("{EX}rex")) && !rows.contains(&format!("{EX}tom")),
+        "premise: the read reads none of the store's default graph: {rows}"
+    );
+    assert!(
+        header.starts_with("sound-only; regime=owl2-dl;")
+            && header.contains(TIME_UP)
+            && header.contains(NOT_CHECKED)
+            && header.contains(OMITTED)
+            && !header.contains(OVER_THE_CLOSURE),
+        "{header}"
+    );
+}
+
+/// Spec (SPARQL's datasets: `GRAPH <g>` reads a named graph of the dataset; the store reads
+/// nothing under one its dataset doesn't list, whatever is inside): a `GRAPH` naming the
+/// store's default graph inside a named graph the dataset (`FROM NAMED :g2`) leaves out reads
+/// none of it, so the read isn't told it answers over the RL closure, and a dataset that
+/// leaves the default graph out keeps its reason. The read is the first on its store, its time
+/// up; its rows show it read none of the default graph.
+#[test]
+fn a_graph_the_dataset_leaves_out_reads_nothing_inside_it() {
+    let dl = store();
+    insert(&dl, ":rex a :Animal .").expect("a fact in the default graph alone");
+    let query = format!(
+        "SELECT ?x FROM :g2 FROM NAMED :g2 WHERE {{ GRAPH :g1 {{ GRAPH {ALIAS} {{ ?x a :Animal }} }} }}"
+    );
+    let (header, rows) = told_with_rows(dl.store(), &query, true);
+    println!("DATASET a left-out graph around the default graph, no view: {header}");
+    println!("DATASET a left-out graph around the default graph: {rows}");
+    assert!(
+        !rows.contains(&format!("{EX}rex")) && !rows.contains(&format!("{EX}tom")),
+        "premise: the read reads none of the store's default graph: {rows}"
+    );
+    assert!(
+        header.starts_with("sound-only; regime=owl2-dl;")
+            && header.contains(TIME_UP)
+            && header.contains(NOT_CHECKED)
+            && header.contains(OMITTED)
+            && !header.contains(OVER_THE_CLOSURE),
+        "{header}"
+    );
+}
+
+/// Spec (SPARQL's `DESCRIBE`: the description of a resource is read from the dataset; the
+/// store describes a resource by its statements in the dataset's default graph): a `DESCRIBE`
+/// with no pattern reads the store's default graph, where the closure is, so without the
+/// bounds' view it is told why (the request's time was up) and that it answers over the RL
+/// closure. The read is the first on its store, its time up; its description shows it read
+/// the closure.
+#[test]
+fn a_describe_without_a_pattern_reads_the_closure() {
+    let dl = store();
+    let (header, described) = told_with_rows(dl.store(), "DESCRIBE :tom", true);
+    println!("DATASET describe, no view: {header}");
+    println!("DATASET describe: {described}");
+    assert!(
+        described.contains(&format!("{EX}Animal")),
+        "premise: the description holds the inferred type: {described}"
+    );
+    assert!(
+        header.starts_with("sound-only; regime=owl2-dl;")
+            && header.contains(TIME_UP)
+            && header.contains(OVER_THE_CLOSURE)
+            && !header.contains(NOT_CHECKED),
+        "{header}"
+    );
+}
+
+/// The reason a read of the inferred statements alone is told where it reads the closure, and
+/// where it may not.
+const CLOSURE_ALONE: &str = "a read of the rules' closure alone, without the DL bounds; \
+                             certain answers under OWL 2 DL may be missing";
+const NO_BOUNDS: &str = "a read without the DL bounds; certain answers under OWL 2 DL may be \
+                         missing";
+
+/// Spec (a read of the inferred statements alone, `FROM <http://www.ontotext.com/implicit>`,
+/// never has the DL bounds, and its status names the rules' closure as what it reads): the
+/// closure is in the store's default graph alone, so such a read of a named graph alone isn't
+/// told it reads the closure alone; it is told `sound-only` and that it has no DL bounds, as a
+/// read of the default graph is told it reads the closure.
+#[test]
+fn an_inferred_only_read_of_a_named_graph_alone_names_no_closure() {
+    let dl = store();
+    let implicit = |body: &str| {
+        format!("SELECT ?x FROM <http://www.ontotext.com/implicit> WHERE {{ {body} }}")
+    };
+    let every = told(
+        dl.store(),
+        &ReadScope::All,
+        &implicit("?x a :Animal"),
+        false,
+    );
+    println!("DATASET inferred alone, the default graph: {every}");
+    assert!(
+        every.starts_with("sound-only; regime=owl2-dl;") && every.contains(CLOSURE_ALONE),
+        "guard: a read of the default graph reads the closure: {every}"
+    );
+    let named = told(
+        dl.store(),
+        &ReadScope::All,
+        &implicit("GRAPH :g2 { ?x a :Animal }"),
+        false,
+    );
+    println!("DATASET inferred alone, a named graph alone: {named}");
+    assert!(
+        named.starts_with("sound-only; regime=owl2-dl;")
+            && named.contains(NO_BOUNDS)
+            && !named.contains("closure alone"),
+        "{named}"
     );
 }

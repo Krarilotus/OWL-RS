@@ -64,6 +64,10 @@ fn distinct_data_values_bound_disjointness_work() {
         },
         &|| false,
         &OwlValues,
+        admission::Admit {
+            scratch: &Budget::unlimited(),
+            room: None,
+        },
     )
     .unwrap();
     assert_eq!(selected.data.len(), VALUES);
@@ -612,6 +616,7 @@ fn fresh_assessment_distinguishes_memory_refusal_and_cancellation() {
             None,
             Arc::new(Budget::unlimited()),
             crate::config::DEFAULT_QL_HUB_DEGREE,
+            None,
         )
     };
     assert!(matches!(
@@ -656,13 +661,14 @@ fn a_schema_write_reports_assessment_memory() {
     assert!(matches!(
         store.ql_candidate(ruleset, &tx, &budget, || AssessmentStop::new(
             &|| true,
-            &|| false
+            &|| false,
+            None
         )),
         Err(StoreError::MaterialisationCancelled)
     ));
     let assessment = store
         .ql_candidate(ruleset, &tx, &budget, || {
-            AssessmentStop::new(&|| false, &|| false)
+            AssessmentStop::new(&|| false, &|| false, None)
         })
         .expect("memory refusal in the fresh candidate produces a verdict")
         .expect("QL candidate");
@@ -691,6 +697,7 @@ fn a_guarded_write_reports_assessment_memory() {
         None,
         Arc::clone(&kept),
         crate::config::DEFAULT_QL_HUB_DEGREE,
+        None,
     )
     .unwrap();
     assert_eq!(assessment.verdict(), Verdict::Consistent);
@@ -884,6 +891,7 @@ fn kept_budget_estimate_covers_a_mix_of_atoms() {
         None,
         Arc::clone(&kept),
         crate::config::DEFAULT_QL_HUB_DEGREE,
+        None,
     )
     .unwrap();
     assert_eq!(assessment.verdict(), Verdict::Consistent);
@@ -1641,7 +1649,11 @@ fn a_stray_typing_diagnostic_leaves_unrelated_class_assertions_eligible() {
         };
         iri.into_string()
     };
-    let (reading, _) = admission::read(&ontology, &name, &|| false, &OwlValues).unwrap();
+    let admit = admission::Admit {
+        scratch: &Budget::unlimited(),
+        room: None,
+    };
+    let (reading, _) = admission::read(&ontology, &name, &|| false, &OwlValues, admit).unwrap();
     assert!(reading.omissions.causes.contains(&Cause::Residue));
     let clauses = reading
         .premises

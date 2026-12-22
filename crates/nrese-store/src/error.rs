@@ -243,6 +243,21 @@ impl StoreError {
         replica.map_or(self, |replica| Self::NotRematerialised { replica })
     }
 
+    /// The process's memory stop ([`Self::ProcessMemoryLimit`], [`Self::MemoryUnreadable`])
+    /// this error is, or the one an update's `WHERE` met, which its evaluation carries as
+    /// its dataset's failure (`crate::support::as_evaluation`); `None` for any other error.
+    pub fn process_memory_stop(&self) -> Option<&Self> {
+        let stop = match self.evaluation() {
+            Some(QueryEvaluationError::Dataset(error)) => error.downcast_ref::<Self>()?,
+            _ => self,
+        };
+        matches!(
+            stop,
+            Self::ProcessMemoryLimit { .. } | Self::MemoryUnreadable { .. }
+        )
+        .then_some(stop)
+    }
+
     /// The evaluation error, of a query or of an update's pattern: both are classified
     /// alike (the review of 3 October 2026, A6).
     fn evaluation(&self) -> Option<&QueryEvaluationError> {

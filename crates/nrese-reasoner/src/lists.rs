@@ -667,13 +667,14 @@ pub fn instantiate_with_premises(
     vocabulary: &ListVocabulary,
     facts: &impl Facts,
 ) -> (Vec<Rule>, Vec<Vec<[u64; 3]>>, Vec<ListDiagnostic>) {
-    compile(
+    let (rules, premises, diagnostics, _) = compile(
         vocabulary,
         facts,
         &mut Predicates::default(),
         RuleKind::All,
         None,
-    )
+    );
+    (rules, premises, diagnostics)
 }
 
 #[derive(Clone, Copy)]
@@ -683,7 +684,15 @@ pub(crate) enum RuleKind {
     Consistency,
 }
 
-pub(crate) type ListRules = (Vec<Rule>, Vec<Vec<[u64; 3]>>, Vec<ListDiagnostic>);
+/// The rules, their premises, the lists left out, and the member lists of the
+/// `owl:AllDisjointProperties` axioms read (one per axiom, for the check by data value,
+/// `engine::datatypes::disjoint_values`).
+pub(crate) type ListRules = (
+    Vec<Rule>,
+    Vec<Vec<[u64; 3]>>,
+    Vec<ListDiagnostic>,
+    Vec<Vec<u64>>,
+);
 
 pub(crate) struct WrittenLists<'a> {
     pub vocabulary: &'a ListVocabulary,
@@ -703,6 +712,7 @@ pub(crate) fn compile(
     let mut rules = Vec::new();
     let mut premises: Vec<Vec<[u64; 3]>> = Vec::new();
     let mut diagnostics: Vec<ListDiagnostic> = Vec::new();
+    let mut disjoint_properties: Vec<Vec<u64>> = Vec::new();
     let nil_is_cell = std::cell::OnceCell::new();
     let long = std::cell::RefCell::new(Long::default());
     let projection = written.as_ref().and_then(|written| written.projection);
@@ -1117,6 +1127,9 @@ pub(crate) fn compile(
         ListKind::Pairwise,
         &mut rules,
         &mut |node, members, rules| {
+            if typed(node, voc.all_disjoint_properties) {
+                disjoint_properties.push(members.to_vec());
+            }
             if members.len() > PAIRWISE_MEMBERS {
                 let mut long = long.borrow_mut();
                 for (index, kind) in [
@@ -1257,7 +1270,7 @@ pub(crate) fn compile(
             p_properties,
         );
     }
-    (rules, premises, diagnostics)
+    (rules, premises, diagnostics, disjoint_properties)
 }
 
 /// The long lists of the pairwise axioms ([`PAIRWISE_MEMBERS`]): disjoint classes,

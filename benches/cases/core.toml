@@ -1591,7 +1591,7 @@ setup = ["--store", "{scratch}/store", "--load", "{data}"]
 args = ["--store", "{scratch}/store", "--warmup", "0", "--runs", "1"]
 queries = "lookups"
 repeat = 20
-page_cache = ["warm", "cold"]
+page_cache = ["warm", "cold", "store-cold"]
 metric = "cold_ms"
 check = { "q.name.rows" = 1 }
 route = {}
@@ -1742,6 +1742,24 @@ cap_gb = 6
 systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]
 args = ["--runs", "300"]
 pinned = "NRESE 5 Oct 2026; cross-checked in fast.py compete"
+[[case]]
+name = "op-group-concat"
+area = "operator"
+what = "GROUP_CONCAT of 300 k names into 1,000 groups, aggregated in parallel, each query within the server's default limits: the workers' grants refill at the request's envelope"
+semantics = "none"
+data = "social people=300000"
+queries = "op-group-concat"
+metric = "sum_p50_ms"
+check = { "q.names-by-city.rows" = 1000 }
+pinned = "the generator: person i lives in city c(i mod 1000)"
+route = {}
+# The server's defaults inside this case's cap: 4 GiB per query (nrese-server policy.rs,
+# DEFAULT_QUERY_MEMORY_BYTES), all queries half the memory (store_env.rs, "50%" of 6 GB). Without
+# them perf_lab's queries have neither a request limit nor a queries' pool, only the process's budget.
+env = { NRESE_MAX_QUERY_MEMORY_BYTES = "4294967296", NRESE_MAX_TOTAL_QUERY_MEMORY_BYTES = "3221225472" }
+cap_gb = 6
+systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]
+args = ["--runs", "300"]
 [[case]]
 name = "op-optional"
 area = "operator"
@@ -2230,7 +2248,7 @@ guards = ["DL-F: phases (parse, preprocess, reason) timed apart"]
 [[case]]
 name = "parse-large"
 area = "parse"
-what = "parsing and planning without running: 5,000 VALUES, a 1,000-pattern BGP, 500 UNIONs, 120 nested OPTIONALs, 50 nested subqueries, 2,000 ORs, 300 path alternatives, an expression 120 deep (the parser stops at 128 levels)"
+what = "parsing and planning without running: 5,000 VALUES, a 1,000-pattern BGP, 500 UNIONs, 120 nested OPTIONALs, 50 nested subqueries, 2,000 ORs, 300 path alternatives, an expression 120 deep (the parser stops at 128 levels); and one text per parser check: 40 nested groups each with a BIND and a LATERAL, VALUES over 500 names, a projection and GROUP BY over 300 names, one aggregate used 300 times, 300 variables with leading underscores, 60 nested OPTIONALs with three BINDs after each"
 semantics = "none"
 data = "social people=40000"
 queries = "@parse"
@@ -2459,7 +2477,7 @@ setup = ["--store", "{scratch}/store", "--load", "{data}"]
 args = ["--store", "{scratch}/store", "--warmup", "0", "--runs", "3"]
 queries = "@dbpedia-core"
 repeat = 3
-page_cache = ["warm", "cold"]
+page_cache = ["warm", "cold", "store-cold"]
 metric = "cold_ms"
 check = {}
 route = {}

@@ -460,3 +460,38 @@ fn a_refused_copy_reports_its_own_size() {
         (refused.0.downcast_ref::<nrese_exec::BudgetExceeded>()).expect("a memory refusal");
     assert_eq!(exceeded.requested, 300 << 10);
 }
+
+/// Spec: a query whose SELECT aliases, written out where its HAVING reads them, nest deeper
+/// than a parse allows is refused for that, with the message saying so, also where its text
+/// uses a prefix only the repository's namespaces declare: read with them, it is refused for
+/// its aliases, not for the prefix.
+#[test]
+fn a_having_on_aliases_past_the_limit_is_refused_for_them_beside_a_repository_prefix() {
+    let store = crate::StoreService::new(crate::StoreConfig::in_memory()).unwrap();
+    store
+        .namespaces()
+        .set("ex", "http://example.com/")
+        .expect("setup: a repository namespace");
+    let aliases: String = (1..200)
+        .map(|i| format!(" (?a{} + 1 AS ?a{i})", i - 1))
+        .collect();
+    let text = format!(
+        "SELECT ?g (?g + 0 AS ?a0){aliases} WHERE {{ ?x ex:in ?g }} GROUP BY ?g HAVING (?a199 > 0)"
+    );
+    let declared = format!("PREFIX ex: <http://example.com/> {text}");
+    for (name, text) in [("the repository's prefix", &text), ("its own", &declared)] {
+        let refused = store
+            .prepare_query(&SparqlQueryRequest::all(text.as_str()))
+            .err()
+            .unwrap_or_else(|| panic!("{name}: read"));
+        let crate::StoreError::SparqlSyntax(refused) = refused else {
+            panic!("{name}: {refused}");
+        };
+        assert!(
+            refused
+                .message()
+                .contains("SELECT aliases this HAVING names"),
+            "{name}: {refused}"
+        );
+    }
+}

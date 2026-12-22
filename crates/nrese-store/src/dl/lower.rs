@@ -19,11 +19,14 @@
 use std::collections::HashMap;
 
 use nrese_dl::classify::{self, Taxonomy};
-use nrese_engine::{GraphSelector, QuadPattern, ReadModel, Snapshot, TermId};
+use nrese_engine::{GraphSelector, QuadPattern, ReadModel, Snapshot, TermId, TermKind};
 use nrese_owl::Ontology;
+use nrese_rdf::NamedNodeRef;
 use nrese_reasoner::ir::Triple;
 
 use crate::StoreService;
+
+const RDFS_SUB_CLASS_OF: &str = "http://www.w3.org/2000/01/rdf-schema#subClassOf";
 
 #[cfg(test)]
 #[path = "lower_tests.rs"]
@@ -42,7 +45,16 @@ pub(crate) fn tbox_taxonomy(store: &StoreService, ontology: &Ontology) -> Taxono
             tbox.sources.push(sources.clone());
         }
     }
-    classify::classify(&tbox, &super::classification::options(store))
+    #[cfg_attr(not(test), allow(unused_mut))]
+    let mut options = super::classification::options(store);
+    #[cfg(test)]
+    if super::bounds::seam::at(
+        &store.dl().bounds,
+        super::bounds::seam::Point::TaxonomyDeadline,
+    ) {
+        options.timeout = Some(std::time::Duration::ZERO);
+    }
+    classify::classify(&tbox, &options)
 }
 
 /// The memberships `taxonomy` adds to `snapshot`'s: `(a rdf:type D)` for each member `a`
@@ -57,9 +69,46 @@ pub(crate) fn memberships(
     rdf_type: u64,
     budget: &std::sync::Arc<nrese_exec::Budget>,
 ) -> Result<nrese_exec::ChargedVec<Triple>, nrese_exec::BudgetExceeded> {
+    let rdfs_sub_class_of = crate::service::Certificate::closes_subclass_memberships(snapshot)
+        .then(|| snapshot.lookup(NamedNodeRef::new_unchecked(RDFS_SUB_CLASS_OF).into()))
+        .flatten();
     let mut supers: HashMap<u64, Vec<u64>> = HashMap::new();
     for &(sub, sup) in &taxonomy.classification.subsumptions {
+        // Under an exact, unheld closure containing `cax-sco` / `rdfs9`, every member of a
+        // named subclass whose `rdfs:subClassOf` edge is already in the materialised closure
+        // already carries the superclass membership in `snapshot`.
+        if let Some(sco) = rdfs_sub_class_of
+            && TermId::from_raw(sub).kind() == TermKind::Iri
+            && TermId::from_raw(sup).kind() == TermKind::Iri
+            && snapshot.exists_in(
+                ReadModel::Materialised,
+                &QuadPattern {
+                    subject: Some(TermId::from_raw(sub)),
+                    predicate: Some(sco),
+                    object: Some(TermId::from_raw(sup)),
+                    graph: GraphSelector::Any,
+                },
+            )
+        {
+            continue;
+        }
         supers.entry(sub).or_default().push(sup);
+    }
+    // A subclass with no members in `snapshot` contributes no missing memberships, so neither
+    // it nor superclasses reached only from it need their member lists scanned.
+    supers.retain(|&sub, _| {
+        snapshot.exists_in(
+            ReadModel::Materialised,
+            &QuadPattern {
+                subject: None,
+                predicate: Some(TermId::from_raw(rdf_type)),
+                object: Some(TermId::from_raw(sub)),
+                graph: GraphSelector::Any,
+            },
+        )
+    });
+    if supers.is_empty() {
+        return Ok(nrese_exec::ChargedVec::new(std::sync::Arc::clone(budget)));
     }
     let classes = supers
         .iter()

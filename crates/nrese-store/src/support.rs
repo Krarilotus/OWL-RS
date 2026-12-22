@@ -52,7 +52,9 @@ use nrese_engine::{
 use nrese_exec::cell::{BuildCell, Claim, End, Ended, Joined, Kind};
 use nrese_exec::{Budget, BudgetExceeded, ChargedVec, Envelope, Reservation};
 use nrese_reasoner::RuleProgram;
-use nrese_reasoner::eval::{Poller, Probe, Seg, Stopped as ReadStopped, Visit, Visits};
+use nrese_reasoner::eval::{
+    GroundProgram, OperationStop, Poller, Probe, Seg, Stopped as ReadStopped, Visit, Visits,
+};
 use nrese_reasoner::graph_sets::{
     Annotation, Change, GraphSet, Graphs, InGraphs, Limits, Previous, Sets, Stopped,
     closure_within, rederived, rederived_candidates, support_sets, update_support_sets,
@@ -206,6 +208,31 @@ impl Work {
         self.cancellation
             .as_ref()
             .is_some_and(CancellationToken::is_cancelled)
+    }
+}
+
+/// `program`'s ground program of `snapshot`, its grounding stopped by the reading query's
+/// cancellation or the process's memory limit, asked as it grounds: where either stops it,
+/// unavailable as the evaluations after it are, and what it had grounded is dropped.
+fn grounded(
+    program: &Program,
+    snapshot: &Snapshot,
+    working: &Work,
+) -> Result<GroundProgram, Unavailable> {
+    let cancelled = || working.cancelled();
+    let operation = OperationStop::new(&cancelled);
+    program
+        .ground_program_until(snapshot, &|| operation.fired())
+        .map_err(|_| stopped_by(operation.interrupted().memory))
+}
+
+/// What the rules' work stopped by the process's memory (`memory`: its cause, if the memory
+/// stopped it) or else by the reading query is unavailable as.
+fn stopped_by(memory: Option<nrese_exec::memory::MemoryStopCause>) -> Unavailable {
+    match memory {
+        Some(nrese_exec::memory::MemoryStopCause::OverLimit) => Unavailable::ProcessMemory,
+        Some(nrese_exec::memory::MemoryStopCause::Unread) => Unavailable::MemoryUnreadable,
+        None => Unavailable::Cancelled,
     }
 }
 
@@ -530,7 +557,9 @@ impl SupportSets {
         // each lookup counted before it is made, then its entries, on the reading task's
         // poller ([`InGraphs`]'s `Graphs`).
         let graphs_of = InGraphs(&closure.asserted);
-        let ground = program.ground_program(snapshot);
+        let ground = grounded(program, snapshot, working)?;
+        #[cfg(test)]
+        crate::witness::add(crate::witness::Site::SupportGrounding, 1);
         let following = Following::new(working);
         let by_fact = support_sets(
             &closure.facts,
@@ -681,7 +710,9 @@ impl SupportSets {
         kept: &Arc<Budget>,
         working: &Work,
     ) -> Result<Option<Self>, Unavailable> {
-        let ground = program.ground_program(snapshot);
+        let ground = grounded(program, snapshot, working)?;
+        #[cfg(test)]
+        crate::witness::add(crate::witness::Site::SupportGrounding, 1);
         let schema = ground.schema_premises();
         if schema.len() != self.schema.len()
             || !self.schema.iter().all(|fact| schema.contains(fact))
@@ -1975,10 +2006,15 @@ impl Generation {
         }
     }
 
+    /// Whether this generation vouches for a stack recorded by `state`: with rules
+    /// registered, only where those rules made it; with none registered, only on a store
+    /// where no rules were ever registered (`!self.ever`, a library store). Once rules have
+    /// been registered, clearing them (`None`) vouches for nothing.
     pub(crate) fn vouches_for(&self, state: &crate::ReasoningState, hide: bool) -> bool {
-        self.rules
-            .as_ref()
-            .is_none_or(|rules| state.made_by(rules, hide))
+        match &self.rules {
+            Some(rules) => state.made_by(rules, hide),
+            None => !self.ever,
+        }
     }
 }
 
@@ -1987,7 +2023,8 @@ impl Generation {
 /// kept, its certificate gone: nothing vouches for it); `hide`: unnamed classes' memberships
 /// left out ([`Compilation::hide_unnamed_classes`]). No rules registered count as other rules
 /// here: a view of the inferences a reader's graphs support needs rules to be made at all, so
-/// that reader is refused while the store's label goes by its marker ([`Generation::vouches_for`]).
+/// that reader is refused, and after any registration clearing the rules also stops vouching
+/// for an existing reasoned stack ([`Generation::vouches_for`]).
 fn made_with_other_rules(generation: &Generation, snapshot: &Snapshot, hide: bool) -> bool {
     let rules = generation.rules.as_ref();
     match crate::service::Certificate::of(snapshot) {
@@ -2255,8 +2292,9 @@ impl Reading {
             return Ok(tx.pending_snapshot_within(budget)?);
         }
         // A view made before isn't made again: the read's cancellation still stops it here.
+        // What the view adds to the pending snapshot is kept with it, on `budget`.
         let working = Work {
-            budget: Arc::new(self.memory.part()),
+            budget: Arc::clone(budget),
             cancellation: self.cancellation.clone(),
         };
         working.go_on()?;
@@ -2667,7 +2705,9 @@ impl Supports {
             return Ok(Shared::new(Rederived::empty(&self.kept), &self.kept)?);
         }
         let program = self.program(rules, snapshot, compilation)?;
-        let ground = program.ground_program(snapshot);
+        let ground = grounded(&program, snapshot, working)?;
+        #[cfg(test)]
+        crate::witness::add(crate::witness::Site::SupportGrounding, 1);
         let schema = ground.schema_premises();
         let mut axioms: Kept<Triple> =
             ChargedVec::with_capacity(Arc::clone(&self.kept), program.axioms().len())?;
@@ -3011,11 +3051,7 @@ impl Supports {
             })
         })
         .hiding_unnamed_classes(compilation.hide_unnamed_classes)
-        .map_err(|interrupted| match interrupted.memory {
-            Some(nrese_exec::memory::MemoryStopCause::OverLimit) => Unavailable::ProcessMemory,
-            Some(nrese_exec::memory::MemoryStopCause::Unread) => Unavailable::MemoryUnreadable,
-            None => Unavailable::Cancelled,
-        })
+        .map_err(|interrupted| stopped_by(interrupted.memory))
         .map(|program| program.by_representatives(compilation.by_representatives))
     }
 
@@ -3058,7 +3094,9 @@ impl Supports {
             }
             Ok(found)
         };
-        let ground = program.ground_program(snapshot);
+        let ground = grounded(&program, snapshot, working)?;
+        #[cfg(test)]
+        crate::witness::add(crate::witness::Site::SupportGrounding, 1);
         let following = Following::new(working);
         let limits = Limits {
             watch: &|bytes| following.watch(bytes),

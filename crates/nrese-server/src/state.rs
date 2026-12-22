@@ -240,6 +240,13 @@ impl AppState {
         &self.shared.repositories
     }
 
+    /// Arms a one-shot hold after a rebuild chooses its program and before it takes the
+    /// writer slot.
+    #[cfg(feature = "fault-points")]
+    pub fn hold_before_rebuild(&self) -> nrese_store::catalog::RebuildHold {
+        self.shared.repositories.hold_before_rebuild()
+    }
+
     /// Why the default repository can't serve until a restart, if it can't.
     pub fn default_unavailable(&self) -> Option<&str> {
         self.shared.default_unavailable.get().map(String::as_str)
@@ -256,7 +263,7 @@ impl AppState {
                     .repositories
                     .unavailable_list()
                     .into_iter()
-                    .map(|(id, _)| id),
+                    .map(|(id, _, _)| id),
             )
             .map(|id| format!("{id}: unavailable"))
             .chain(

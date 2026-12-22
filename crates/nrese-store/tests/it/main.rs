@@ -13,6 +13,7 @@ mod certificate_read_tests;
 mod closure_status_tests;
 mod convert_tests;
 mod datatype_clash_tests;
+mod disjoint_values_tests;
 mod dl;
 mod dl_oracle_tests;
 mod document_end_tests;

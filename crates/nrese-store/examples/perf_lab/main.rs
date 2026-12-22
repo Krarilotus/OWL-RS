@@ -51,6 +51,10 @@
 //!   `--read-graphs IRI,...` runs every query as a reader restricted to those named graphs
 //!   (graph-level access control: not the default graph, not the inferred statements), the
 //!   values and routes the report records included.
+//!   `NRESE_MAX_QUERY_MEMORY_BYTES` and `NRESE_MAX_TOTAL_QUERY_MEMORY_BYTES` (bytes; unset or
+//!   0: none, the lab's default) give each query of the query set a memory limit within a
+//!   limit for all queries, as the server's request limit and pool do: the envelope a request
+//!   has there. The support reader's tally builds its own request, without the limit.
 //!   `--qerror` measures the planner's estimates: every operator with an estimate, over
 //!   every query, gets its q-error, `max(estimate, rows) / min(estimate, rows)` (both at
 //!   least 1; Moerkotte et al., VLDB 2009), summarised per operator (median, p90, max, the
@@ -1261,12 +1265,29 @@ impl Report {
 /// Whose reads the queries are (`--read-graphs`); every graph when unset.
 static SCOPE: std::sync::OnceLock<nrese_store::ReadScope> = std::sync::OnceLock::new();
 
-/// A query request in the run's read scope.
+/// Each query's memory limit in bytes (`NRESE_MAX_QUERY_MEMORY_BYTES`, as the server's request
+/// limit); none when unset or 0, the lab's default.
+static QUERY_MEMORY: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+/// A byte count from the environment: `None` when unset or empty, an error when not a number.
+fn bytes_setting(name: &str) -> Result<Option<usize>, String> {
+    match std::env::var(name) {
+        Ok(text) if !text.is_empty() => text
+            .parse()
+            .map(Some)
+            .map_err(|e| format!("{name}={text}: a number of bytes ({e})")),
+        _ => Ok(None),
+    }
+}
+
+/// A query request in the run's read scope, within the run's per-query memory limit.
 pub(crate) fn request(text: &str) -> SparqlQueryRequest {
-    SparqlQueryRequest::new(
+    let mut request = SparqlQueryRequest::new(
         text,
         SCOPE.get().cloned().unwrap_or(nrese_store::ReadScope::All),
-    )
+    );
+    request.memory_limit = QUERY_MEMORY.get().copied().filter(|&bytes| bytes > 0);
+    request
 }
 
 /// [`request`] answering SELECT in TSV, as the query set's runs do by default: what the modes
@@ -1287,6 +1308,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     nrese_engine::memory::set_release(|force| unsafe { libmimalloc_sys::mi_collect(force) });
     let args =
         parse_args().map_err(|e| format!("{e}\nsee the usage at the top of perf_lab/main.rs"))?;
+    if let Some(bytes) = bytes_setting("NRESE_MAX_QUERY_MEMORY_BYTES")? {
+        let _ = QUERY_MEMORY.set(bytes);
+    }
     if !args.read_graphs.is_empty() {
         let access = nrese_sparql::GraphAccess {
             graphs: args.read_graphs.clone(),
@@ -1393,6 +1417,10 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
             .checkpoint_after_wal_bytes
             .unwrap_or(config.checkpoint_after_wal_bytes),
         wal_archive: setting("NRESE_WAL_ARCHIVE") == "true",
+        // All queries' memory together, in bytes, as the server takes it
+        // (`NRESE_MAX_TOTAL_QUERY_MEMORY_BYTES`; the server's percentage form is not read here).
+        total_query_memory_bytes: bytes_setting("NRESE_MAX_TOTAL_QUERY_MEMORY_BYTES")?
+            .unwrap_or(config.total_query_memory_bytes),
         ..config
     };
     COUNT_ALLOCATIONS.store(args.count_allocations, Ordering::Relaxed);

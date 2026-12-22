@@ -190,15 +190,29 @@ pub fn apply_update<T: UpdateTarget>(
     update: &Update,
     options: &UpdateOptions,
 ) -> Result<(), UpdateError> {
+    apply_update_with_writes(tx, update, options, &options.resources.memory)
+}
+
+/// [`apply_update`], what the update copies and what its templates make charged to `writes`
+/// in place of what each `WHERE` evaluation may use: an `ADD`, `COPY` or `MOVE`'s source,
+/// the changes a `DELETE`/`INSERT` stages, and the snapshot of the pending state a `WHERE`
+/// reads. For a caller whose `WHERE` clauses are held to a limit its writes are not.
+pub fn apply_update_with_writes<T: UpdateTarget>(
+    tx: &mut T,
+    update: &Update,
+    options: &UpdateOptions,
+    writes: &nrese_exec::Envelope,
+) -> Result<(), UpdateError> {
     // What a `WHERE` clause's snapshot of the pending state is charged to: one budget for the
-    // request, drawn from its envelope, so an unchanged state's snapshot is the one kept, not
-    // made again (the pending-snapshot memo is per budget).
-    let budget = Arc::new(options.resources.memory.part());
+    // request, drawn from `writes`, the envelope it is kept on with the changes it shows, so an
+    // unchanged state's snapshot is the one kept, not made again (the pending-snapshot memo is
+    // per budget); the `WHERE` itself is evaluated within `options`.
+    let budget = Arc::new(writes.part());
     for operation in &update.operations {
         if options.resources.check().is_err() {
             return Err(UpdateError::Cancelled);
         }
-        apply_operation(tx, operation, update, options, &budget)?;
+        apply_operation(tx, operation, update, options, &budget, writes)?;
     }
     Ok(())
 }
@@ -209,6 +223,7 @@ fn apply_operation<T: UpdateTarget>(
     update: &Update,
     options: &UpdateOptions,
     budget: &Arc<Budget>,
+    writes: &nrese_exec::Envelope,
 ) -> Result<(), UpdateError> {
     match operation {
         GraphUpdateOperation::InsertData { data } => {
@@ -268,6 +283,7 @@ fn apply_operation<T: UpdateTarget>(
                 using.as_ref(),
                 update.base_iri.as_ref(),
                 &query_options,
+                writes,
             )?;
             for quad in changes.deletes.iter().chain(changes.inserts.iter()) {
                 options.check_writable(&quad.graph_name)?;
@@ -320,7 +336,7 @@ fn apply_operation<T: UpdateTarget>(
             if *op != TransferOp::Add {
                 clear(tx, &target(to), options, budget)?;
             }
-            add(tx, from, to, options, budget)?;
+            add(tx, from, to, options, budget, writes)?;
             if *op == TransferOp::Move {
                 clear(tx, &target(from), options, budget)?;
             }
@@ -335,11 +351,11 @@ fn apply_operation<T: UpdateTarget>(
 /// statement or protocol dataset. A graph the user may not read is absent, so nothing is
 /// copied from it; inserting into a graph the user may not write fails the request.
 ///
-/// Memory: the source's statements are read into a buffer charged to
-/// the request's envelope, and their room in the pending changes is reserved from the
-/// transaction's budget before it grows ([`PendingWrite::try_reserve_inserts`], where the
-/// transaction has one, [`PendingWrite::charges_pending`]: the mutation pipeline's, a pending
-/// read's and every private one do).
+/// Memory: the source's statements are read into a buffer charged to `writes`, the request's
+/// envelope, and their room in the pending changes is reserved from the transaction's budget
+/// before it grows ([`PendingWrite::try_reserve_inserts`], where the transaction has one,
+/// [`PendingWrite::charges_pending`]: the mutation pipeline's, a pending read's and every
+/// private one do).
 /// A copy past either is refused with the typed memory error, and the destination's name is
 /// interned only once nothing but that interning can be refused.
 fn add<T: UpdateTarget>(
@@ -348,6 +364,7 @@ fn add<T: UpdateTarget>(
     to: &GraphName,
     options: &UpdateOptions,
     budget: &Arc<Budget>,
+    writes: &nrese_exec::Envelope,
 ) -> Result<(), UpdateError> {
     let memory = |error| UpdateError::Evaluation(QueryEvaluationError::MemoryLimit(error));
     let cancelled = |_: nrese_exec::Stop| UpdateError::Cancelled;
@@ -362,7 +379,7 @@ fn add<T: UpdateTarget>(
     };
     let ticker = nrese_exec::Ticker::new(options.resources.stop()).map_err(cancelled)?;
     // The state before this operation, the request's earlier operations included.
-    let mut quads = nrese_exec::ChargedVec::new(Arc::new(options.resources.memory.part()));
+    let mut quads = nrese_exec::ChargedVec::new(Arc::new(writes.part()));
     for quad in tx.quads_for_pattern_in(ReadModel::Asserted, &QuadPattern::in_graph(source)) {
         ticker.tick(1).map_err(cancelled)?;
         quads.push(quad).map_err(memory)?;

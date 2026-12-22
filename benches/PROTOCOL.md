@@ -283,12 +283,15 @@ the timed host and the big host); a declared hypothesis a round doesn't test cou
 - *One build, timed once.* A baseline whose build is an earlier baseline's (a confirmation job's
   main that is its base) is timed once, as that one; the report takes it as that side and leaves
   its hypotheses out of the family rather than declaring them twice. The candidate always runs.
-- *A disturbed block is repeated once.* The quiet watcher (`scripts/lib/quiet-watch.py`) suspends
-  only the job's own work and records what else ran; a block in which work not the job's own
-  used more than a core in more than a tenth of the samples is disturbed. It is left out of the
-  statistics, both sides (the disturbance is the host's, not a side's: leaving it out is
-  unbiased), its reports kept aside, and run once more; a repeat disturbed again is kept, and
-  the report lists it (since 20 Oct 2026).
+- *A disturbed block is repeated once.* The quiet watcher (`scripts/lib/quiet-watch.py`, started
+  by `fast.py block` for the whole block) suspends only the job's own work and records what else
+  ran; a block in which work not the job's own used more than a core in more than a tenth of the
+  samples is disturbed. It is left out of the statistics, all sides (the disturbance is the
+  host's, not a side's: leaving it out is unbiased), its reports kept aside, and run once more.
+  *A disturbed block is never part of a verdict (since 8 Dec 2026):* a repeat disturbed again is
+  left out too, and a round left with fewer blocks than it ran reads "disturbed: rerun". A pass
+  without a watch that took samples reads "unwatched" (a gate pass from before 8 Dec 2026 has its
+  block's `quiet-block-<n>.json` as its watch); either reading blocks the round.
 - *The test* is one-sided for a loss (a better head is never a loss), a t-test on the units'
   mean log contrast (Student's t computed in the kit; it matches SciPy). Its calibration on
   identical binaries is checked below; an exact sign-flip p is reported beside it where the
@@ -425,6 +428,35 @@ arises, the same for every side:
   `.trackerignore` (the timed host's desktop indexer reads all of `$HOME`). Settings that need root
   (the governor, boost, THP) are recorded, never changed: the timed host's is performance with boost,
   the checks host's powersave with energy preference balance_performance (a shared host).
+- *A timed block runs only on a host in its declared state.* The host's configuration declares its
+  `governor` (the first word of the value) and the `background` processes it keeps; any other
+  desktop indexer running, another governor, a governor unreadable on any policy, an indexer that
+  couldn't be checked, or a host whose configuration can't be resolved, and the block exits 75
+  before any case. A native pass is checked at both ends: one that met the host out of that state
+  at its start or end, or whose reading there failed, is missing or wasn't checked against the
+  declaration, is an error in the round's verdict (`release_gate.py` host_states): a host that is
+  wrong throughout passes the between-passes check. `release-gate.sh block` refuses a harness from
+  before this check (its fast.py has no `HOST_DECLARATION`). The declaration decides: a host
+  declared powersave is in its state on powersave, with no code change. A timed job of its own
+  records the same as its first step, `python3 benches/fast/fast.py host-check --out
+  "$FLEET_OUT/host-state.json" || exit 75`, with the overlay's environment (`hosts.py`
+  overlay_env) that gives it the declaration; the state is private host evidence, written only
+  outside the checkout.
+- *A row's place in its case's sequence.* The case order in a block is drawn from the seed, so a
+  row's neighbouring case varies; the order of a case's own processes (its sweep entries, each
+  with its cache modes) never does. A gate may name cases (`release_gate.py jobs --reversed`,
+  GATE_REVERSED, carried into the confirmation) that each block runs once more per side after
+  every row's run, their sweep entries reversed (each entry's cache order kept, so the first
+  process stays warm). That run is kept beside the pass's records: it is no row, no hypothesis,
+  enters no comparison, family or floor, and fails no block (its time is planned with the part).
+  The report shows each named series's ratio in sequence and reversed, each the median over the
+  blocks where both sides read of the block's ratio, with the number of blocks the reversed one
+  rests on: one that holds reversed is the case's, one that follows the place is the sequence's.
+  Every named case keeps a row per series its runs carry against each timed baseline, also where
+  no block read on both sides (zero blocks, no ratio), with its reversed runs that read nothing
+  counted by status (failed, absent, not run); a row is missing only for a case the gate did not
+  name, and a case whose runs carry no series has one row. A case of one sweep
+  entry has nothing to reverse, and naming one is refused.
 
 **Trade-offs and exceptions.** [release-tradeoffs.toml](release-tradeoffs.toml) is the only thing
 that accepts what the bar forbids, and only its `approver` adds to it. Each entry carries the approval:

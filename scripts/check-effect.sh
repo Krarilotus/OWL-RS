@@ -20,9 +20,10 @@ BEGIN {
     allow["http/admin_dataset.rs|let written = tokio::task::spawn_blocking(move || {"] = "v1.6 image backup"
     allow["http/api_v1.rs|tokio::task::spawn_blocking(move || repositories.repositories().create(&created, settings))"] = "v1.6 repository creation"
     allow["http/rdf4j.rs|tokio::task::spawn_blocking(move || repositories.repositories().create(&id, settings))"] = "v1.6 RDF4J repository creation"
+    allow["http/rest_repositories.rs|let created = tokio::task::spawn_blocking(move || catalog.repositories().create(&id, settings))"] = "v1.6 GraphDB repository creation"
     allow["http/api_v1.rs|let file = tokio::task::spawn_blocking(move || {"] = "v1.6 import upload staging"
     allow["http/api_v1.rs|tokio::task::spawn_blocking(move || {"] = "v1.6 async import"
-    allow["http/cache_api.rs|let pinning = tokio::task::spawn_blocking(move || store.pin_query(&name, &request, &token));"] = "v1.6 cache pin"
+    allow["http/cache_api.rs|let pinned = super::blocking::within("] = "v1.6 cache pin"
     allow["replication.rs|let applied = tokio::task::spawn_blocking(move || {"] = "v1.6 replication apply"
     allow["replication.rs|let (dir, manifest) = tokio::task::spawn_blocking(move || {"] = "v1.6 replication image staging"
     allow["state.rs|let principal = tokio::task::spawn_blocking(login)"] = "v1.6 login"
@@ -47,10 +48,11 @@ BEGIN {
     allow["replication.rs|std::thread::spawn(move || {"] = "replication image stream"
     allow["main.rs|std::thread::Builder::new()"] = "shutdown deadline"
     # The thread the commands run on: main calls it once, before the async runtime is built,
-    # and the runtime runs inside it. Each caller of threads::on_thread is listed, so one from
-    # async code is not.
+    # for every command but serve (the start of serve runs on the first thread of the process),
+    # and the runtime runs inside it. Each caller of threads::on_thread is listed, so one from async
+    # code is not.
     allow["threads.rs|let thread = std::thread::Builder::new()"] = "the commands thread, at process start"
-    allow["main.rs|nrese_server::threads::on_thread(stack, || {"] = "the commands thread, at process start"
+    allow["main.rs|nrese_server::threads::on_thread(stack, start)"] = "the commands thread, at process start, every command but serve"
     allow["main.rs|let _ = std::thread::Builder::new().spawn(move || {"] = "shutdown deadline log"
     allow["replication.rs|let task = tokio::spawn(async move {"] = "replication client"
     allow["replication.rs|tokio::spawn(async move {"] = "replication tests"
@@ -89,7 +91,7 @@ BEGIN {
 END { exit failed }
 '
 
-methods='bulk_load(_with)?|rematerialise(_until|_recording)?|execute_update(_str)?|execute_graph_(write|delete)|execute_statements|apply_replication_log|patch_repository_settings|pin_query|unpin_query|clear_query_cache|clear_inferred|use_dl(_recording)?|use_reasoning_rules'
+methods='bulk_load(_with)?|rematerialise(_until|_recording)?|rebuild_registered|execute_update(_str)?|execute_graph_(write|delete)|execute_statements|apply_replication_log|patch_repository_settings|pin_query|unpin_query|clear_query_cache|clear_inferred|use_dl(_recording)?|use_reasoning_rules'
 sites "(\.|\bStoreService${separator})[[:space:]]*(r#)?($methods)[[:space:]]*\(" -- "$server" "$effect" |
 awk '
 BEGIN {
@@ -100,12 +102,12 @@ BEGIN {
     allow["main.rs|let report = store.bulk_load_with(&request, progress).map_err(|error| match error {"] = "CLI import"
     allow["replication.rs|let applied = store.apply_replication_log(&frames, &expected, &stop);"] = "v1.6 replication apply"
     allow["http/api_v1.rs|.bulk_load_with(request, progress)"] = "import worker"
-    allow["http/api_v1.rs|.rematerialise_recording(program, nrese_reasoner::eval::NEVER, publication)"] = "explicit rebuild"
-    allow["http/api_v1.rs|.map(|program| store.rematerialise(program))"] = "import settle"
+    allow["http/api_v1.rs|.rebuild_registered(state.repository_id(), Some(publication))"] = "explicit rebuild"
+    allow["http/api_v1.rs|.rebuild_registered(state.repository_id(), None)"] = "import settle"
     allow["http/api_v1.rs|let (settings, reasoning) = changing.patch_repository_settings(publication, edit)?;"] = "settings patch through effect::untracked"
     allow["http/api_v1.rs|changing.patch_repository_settings(publication, |current| {"] = "rules removal through effect::untracked"
     allow["http/cache_api.rs|state.store().clear_query_cache();"] = "v1.6 cache clear"
-    allow["http/cache_api.rs|let pinning = tokio::task::spawn_blocking(move || store.pin_query(&name, &request, &token));"] = "v1.6 cache pin"
+    allow["http/cache_api.rs|move || store.pin_query(&name, &request, &token),"] = "v1.6 cache pin"
     allow["http/cache_api.rs|match state.store().unpin_query(&name) {"] = "v1.6 cache unpin"
 }
 {
@@ -126,7 +128,7 @@ awk '
     if ($0 ~ /^crates\/nrese-store\/src\/mutation\/pipeline\.rs:/) {
         # v1.6 rematerialise preflight and quarantine revalidation.
         if ($0 ~ /match self\.store\.rematerialise_until\(rules, &stop\) \{$/ && ++preflight == 1) next
-        if ($0 ~ /if quarantined && let Err\(error\) = self\.store\.rematerialise\(&rules\) \{$/ && ++revalidation == 1) next
+        if ($0 ~ /\.rematerialise_until\(&rules, &\|\| self\.is_retired\(\)\)$/ && ++revalidation == 1) next
         if ($0 ~ /\(self\.store\.lists\)\.commit\(before, summary\.revision, lists_left_out\);$/ && ++lists == 1) next
     }
     line = $0

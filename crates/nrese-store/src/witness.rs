@@ -14,10 +14,13 @@ pub(crate) enum Site {
     /// Touched facts the cached rederived fallback asks the closure about
     /// (`compute_rederived`'s `in_closure`).
     FallbackProbe,
+    /// Groundings of the rule program the support sets' builds ran to their end (the sets
+    /// computed or updated, the re-derived facts, a reader's closure).
+    SupportGrounding,
 }
 
 thread_local! {
-    static COUNTS: [Cell<u64>; 2] = const { [Cell::new(0), Cell::new(0)] };
+    static COUNTS: [Cell<u64>; 3] = const { [Cell::new(0), Cell::new(0), Cell::new(0)] };
 }
 
 /// What [`on_first`] left to run: the site's index and the action.

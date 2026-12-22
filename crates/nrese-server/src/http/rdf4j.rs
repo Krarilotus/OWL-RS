@@ -53,7 +53,6 @@ use crate::http::requests::{
 };
 use crate::http::sparql;
 use crate::policy::PolicyConfig;
-use crate::repositories::DEFAULT_REPOSITORY;
 use crate::state::AppState;
 
 /// The RDF4J protocol version answered at `/protocol`.
@@ -166,9 +165,11 @@ pub(crate) fn update(
     Ok(request)
 }
 
-/// A store error of a namespace change: the store's fault.
+/// A store error of a namespace change: the store's fault, or a memory stop as it is
+/// answered on every route ([`crate::http::sparql::memory_stopped`]).
 fn store_error(error: nrese_store::StoreError) -> ApiError {
-    ApiError::internal(error.to_string())
+    crate::http::sparql::memory_stopped(&error)
+        .unwrap_or_else(|| ApiError::internal(error.to_string()))
 }
 
 /// A store error of a read: 403 for a forbidden one, 503 for one refused until the store is
@@ -321,35 +322,15 @@ pub async fn repositories(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     guard::enforce_query_read(&state, &authenticated).await?;
-    let writable = state.runtime_posture().sparql_update_enabled;
-    // Those that didn't open at start are listed neither readable nor writable.
-    let ids = std::iter::once((
-        DEFAULT_REPOSITORY.to_owned(),
-        Some("NRESE".to_owned()),
-        state.default_unavailable().is_none(),
-    ))
-    .chain(
-        state
-            .repositories()
-            .list()
-            .into_iter()
-            .map(|(id, title)| (id, title, true)),
-    )
-    .chain(
-        state
-            .repositories()
-            .unavailable_list()
-            .into_iter()
-            .map(|(id, _)| (id, None, false)),
-    );
-    let rows = ids
-        .map(|(id, title, open)| {
+    let rows = super::repository_list::entries(&state)
+        .into_iter()
+        .map(|entry| {
             vec![
-                literal(format!("/repositories/{id}")),
-                literal(id.as_str()),
-                literal(title.unwrap_or_else(|| format!("NRESE: {id}"))),
-                Some(Literal::from(open).into()),
-                Some(Literal::from(open && writable).into()),
+                literal(format!("/repositories/{}", entry.id)),
+                literal(entry.id),
+                literal(entry.title),
+                Some(Literal::from(entry.readable).into()),
+                Some(Literal::from(entry.writable).into()),
             ]
         })
         .collect();
@@ -382,7 +363,12 @@ pub async fn repository_put(
                 .repositories()
                 .parse_configuration(format, &body)
                 .map_err(|error| configuration_error(&state.policy(), error))?;
-            crate::repository_config::from_config(&id, &quads).map_err(ApiError::bad_request)?
+            crate::repository_config::from_config(
+                &id,
+                &quads,
+                crate::repository_config::RulesetFile::Read,
+            )
+            .map_err(ApiError::bad_request)?
         }
     };
     let repositories = state.clone();
@@ -767,7 +753,7 @@ pub async fn graph_store_delete(
 /// or a proxy's `X-Forwarded-Host` and `X-Forwarded-Proto`): RDF4J's client follows a new
 /// transaction's `Location` as given and fails on a relative one ("Target host is not
 /// specified"). Without a host, the path alone.
-fn absolute(state: &AppState, headers: &HeaderMap, path: &str) -> String {
+pub(crate) fn absolute(state: &AppState, headers: &HeaderMap, path: &str) -> String {
     if let Some(url) = state.public_url() {
         return format!("{}{path}", url.strip_suffix('/').unwrap_or(url));
     }
@@ -987,7 +973,7 @@ pub async fn transaction_rollback(
 
 /// A repository configuration's parse error: malformed RDF is the request's (400); anything
 /// else as a query's is (memory refused: 503 or 413; the process's limit unread: 500).
-fn configuration_error(
+pub(crate) fn configuration_error(
     policy: &crate::policy::PolicyConfig,
     error: nrese_store::StoreError,
 ) -> ApiError {
@@ -1110,5 +1096,23 @@ mod tests {
         let graphs = contexts(&pairs).unwrap();
         assert_eq!(graphs.len(), 2);
         assert_eq!(graphs[0], GraphName::DefaultGraph);
+    }
+
+    /// Spec: a namespace change stopped at the process's memory limit is the server being
+    /// busy (503 with `Retry-After`), an unreadable memory its fault (500). The mapper alone:
+    /// by reading, a namespace change runs no long operation that meets the limit.
+    #[test]
+    fn a_namespace_change_stopped_by_memory_is_busy_or_the_servers_fault() {
+        use axum::http::{StatusCode, header};
+        use axum::response::IntoResponse;
+        let limit =
+            super::store_error(nrese_store::StoreError::ProcessMemoryLimit { limit: 1 << 30 })
+                .into_response();
+        assert_eq!(limit.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(limit.headers().contains_key(header::RETRY_AFTER));
+        let unread =
+            super::store_error(nrese_store::StoreError::MemoryUnreadable { limit: 1 << 30 })
+                .into_response();
+        assert_eq!(unread.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 }

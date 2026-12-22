@@ -416,6 +416,78 @@ fn service_blocks_resolve_against_the_query_base() {
     );
 }
 
+/// The query sent to a `SERVICE` endpoint under `BASE` reads back to the same IRIs the
+/// local reader parsed, including IRIs with dot segments from `PREFIX` before `BASE` or
+/// escaped local names.
+#[test]
+fn service_sends_the_same_iris_under_base() {
+    let remote = engine(&[
+        Quad::new(
+            NamedNode::new_unchecked("http://p.example/./a/x"),
+            NamedNode::new_unchecked("http://e.example/p"),
+            Literal::new_simple_literal("prefixed"),
+            GraphName::DefaultGraph,
+        ),
+        Quad::new(
+            NamedNode::new_unchecked("http://p.example/a/b/."),
+            NamedNode::new_unchecked("http://e.example/p"),
+            Literal::new_simple_literal("escaped"),
+            GraphName::DefaultGraph,
+        ),
+    ]);
+    let endpoint = Arc::new(Endpoint {
+        engine: remote,
+        queries: Mutex::default(),
+        fail: false,
+    });
+    let options = QueryOptions {
+        services: Some(Services(endpoint.clone())),
+        ..QueryOptions::default()
+    };
+    let cases = [
+        (
+            format!(
+                "PREFIX : <http://p.example/./a/> BASE <http://b.example/x/y/> \
+                 SELECT ?o WHERE {{ SERVICE <{REMOTE}> {{ :x <http://e.example/p> ?o }} }}"
+            ),
+            "\"prefixed\"",
+            "<http://p.example/./a/x>",
+        ),
+        (
+            format!(
+                "BASE <http://b.example/x/y/> PREFIX : <http://p.example/a/b/> \
+                 SELECT ?o WHERE {{ SERVICE <{REMOTE}> {{ :\\. <http://e.example/p> ?o }} }}"
+            ),
+            "\"escaped\"",
+            "<http://p.example/a/b/.>",
+        ),
+    ];
+    let local = engine(&[]);
+    for (query, want_row, want_iri) in &cases {
+        assert_eq!(
+            rows(&local, query, &options).unwrap(),
+            vec![(*want_row).to_owned()],
+            "{query}"
+        );
+        let sent = endpoint
+            .queries
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("endpoint called");
+        let reparsed = SparqlParser::new().parse_query(&sent).unwrap();
+        let reparsed_again = SparqlParser::new()
+            .parse_query(&reparsed.to_string())
+            .unwrap();
+        assert_eq!(reparsed_again, reparsed, "{query}");
+        assert!(
+            reparsed.to_string().contains(want_iri),
+            "sent query lost {want_iri}: {sent}"
+        );
+    }
+}
+
 /// `SERVICE ?e` joined to no solutions: no solution names an endpoint, so nothing is
 /// called and the join has no solutions, SILENT or not (SPARQL 1.1 Federated Query §4: the
 /// endpoint is each solution's value of ?e).
@@ -431,5 +503,35 @@ fn service_variables_joined_to_no_solutions_have_none() {
             let query = format!("SELECT * WHERE {{ {body} }}");
             assert_eq!(rows(&local, &query, &options), Ok(Vec::new()), "{query}");
         }
+    }
+}
+
+/// Spec: SPARQL 1.1 Federated Query §4 (a SERVICE without SILENT whose call fails makes the
+/// query fail) and §18.5. The rows before the last SERVICE are none (the two VALUES give ?x
+/// different values; the group's SILENT call fails into one empty solution and BIND adds ?k)
+/// and share no variable with it, so it is called on its own, and the endpoint is down: the
+/// query fails. With that SERVICE SILENT as well: no rows.
+#[test]
+fn a_service_after_values_that_share_no_row_is_called() {
+    let options = QueryOptions {
+        services: Some(Services(Arc::new(Endpoint {
+            engine: engine(&[]),
+            queries: Mutex::default(),
+            fail: true,
+        }))),
+        ..QueryOptions::default()
+    };
+    let query = |silent: &str| {
+        format!(
+            "SELECT * WHERE {{ VALUES ?x {{ 1 }} \
+             {{ SERVICE SILENT <{REMOTE}> {{ ?y <urn:p> <urn:o> }} BIND(1 AS ?k) }} \
+             VALUES ?x {{ 2 }} SERVICE {silent} <{REMOTE}> {{ ?y <urn:q> ?z }} }}"
+        )
+    };
+    let local = engine(&[]);
+    assert_eq!(rows(&local, &query("SILENT"), &options), Ok(Vec::new()));
+    match rows(&local, &query(""), &options) {
+        Err(error) => assert!(error.contains("down"), "{error}"),
+        Ok(answers) => panic!("answered {answers:?} without the endpoint"),
     }
 }

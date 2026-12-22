@@ -235,14 +235,23 @@ impl RuleProgram {
 
     /// The rules: the built-in ruleset's, then the user's.
     pub fn rules(&self, vocabulary: &mut impl Vocabulary) -> Result<Vec<Rule>, ParseError> {
+        self.rules_by_origin(vocabulary).map(|(rules, _)| rules)
+    }
+
+    /// [`Self::rules`], with how many of them, first, are the built-in ruleset's.
+    pub(crate) fn rules_by_origin(
+        &self,
+        vocabulary: &mut impl Vocabulary,
+    ) -> Result<(Vec<Rule>, usize), ParseError> {
         let mut rules = match self.base {
             Some(base) => base.rules_with_denials(vocabulary, self.closure_denials)?,
             None => Vec::new(),
         };
+        let built_in = rules.len();
         if let Some(user) = &self.user {
             rules.extend(user.compile(vocabulary)?.rules);
         }
-        Ok(rules)
+        Ok((rules, built_in))
     }
 
     /// The statements that hold whatever the data: the built-in ruleset's axioms and the

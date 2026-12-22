@@ -261,8 +261,9 @@ const IRREGULAR: &str = ":r1 a owl:ObjectProperty . :r2 a owl:ObjectProperty . \
      [ a owl:Restriction ; owl:onProperty :r1 ; owl:someValuesFrom :C ] rdfs:subClassOf :E . \
      [ a owl:Restriction ; owl:onProperty :r3 ; owl:someValuesFrom :F ] rdfs:subClassOf :G .";
 
-/// The reason the DL engines give for leaving the irregular chain out.
-const LEFT_OUT: &str = "axioms left out: an irregular role hierarchy";
+/// The reason the DL engines give for leaving the irregular chain out: the automaton they
+/// could not build for it (the reader's finding is counted beside it).
+const LEFT_OUT: &str = "axioms left out: a role automaton the engine could not build";
 
 fn irregular(extra: &str) -> nrese_store::ClassificationReport {
     let dl = pipeline_proven();

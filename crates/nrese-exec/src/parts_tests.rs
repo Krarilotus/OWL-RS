@@ -653,3 +653,63 @@ fn a_stop_of_the_operators_own_beside_a_refusal_by_the_querys_limit_runs_again()
         );
     }
 }
+
+/// Spec (`Parts::sharing`): the shared budget for the parallel phase is charged for the real
+/// `Arc<Budget>` allocation (counts, alignment padding, and payload) before it is allocated:
+/// refused one byte short of that allocation, admitted at the boundary with zero uncharged bytes,
+/// and released when the `Parts` drops.
+#[test]
+fn sharing_charges_the_real_arc_allocation_at_the_boundary() {
+    if !crate::measure::alone() {
+        return;
+    }
+    // Independent measurement of what `Arc::new(Budget)` asks of the global allocator.
+    let (probe, arc_bytes) =
+        crate::measure::measure(|| std::hint::black_box(Arc::new(Budget::unlimited())));
+    drop(probe);
+    assert!(
+        arc_bytes >= size_of::<Budget>() + 2 * size_of::<usize>(),
+        "measured Arc<Budget> size {arc_bytes} is smaller than payload + counts"
+    );
+
+    // One byte short: refused before allocating, nothing stays charged.
+    let short_envelope = Envelope::new(Some(arc_bytes - 1), None);
+    let short_operator = Arc::new(short_envelope.part());
+    let refused = Parts::sharing(2, &short_operator, NEVER);
+    assert!(
+        refused.is_err(),
+        "Parts::sharing admitted with {} bytes for an {arc_bytes}-byte Arc<Budget>",
+        arc_bytes - 1
+    );
+    assert_eq!(
+        (short_operator.used(), short_envelope.used()),
+        (0, 0),
+        "refused sharing leaves nothing charged"
+    );
+
+    // Exact boundary: admitted, holds zero uncharged bytes, releases on drop.
+    let envelope = Envelope::new(Some(arc_bytes), None);
+    let operator = Arc::new(envelope.part());
+    let ((used_while_live, envelope_while_live), excess) =
+        crate::measure::measure_within(&envelope, || {
+            let parts = Parts::sharing(2, &operator, NEVER)
+                .expect("Parts::sharing admitted at the exact Arc<Budget> boundary");
+            let live = (operator.used(), envelope.used());
+            drop(parts);
+            live
+        });
+    assert_eq!(
+        (used_while_live, envelope_while_live),
+        (arc_bytes, arc_bytes),
+        "charged exact Arc<Budget> bytes while live"
+    );
+    assert_eq!(
+        excess, 0,
+        "Parts::sharing held {excess} uncharged bytes above its reservation"
+    );
+    assert_eq!(
+        (operator.used(), envelope.used()),
+        (0, 0),
+        "released when Parts drops"
+    );
+}

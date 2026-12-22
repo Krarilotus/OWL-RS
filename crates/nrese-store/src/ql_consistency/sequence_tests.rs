@@ -174,7 +174,11 @@ pub(super) fn assert_oracle(assessment: &QlAssessment, at: &Snapshot, binding: B
         RdfTerm::NamedNode(iri) => iri.into_string(),
         term => term.to_string(),
     };
-    let (reading, _) = admission::read(&ontology, &name, &|| false, &OwlValues).unwrap();
+    let admit = admission::Admit {
+        scratch: binding.budget,
+        room: None,
+    };
+    let (reading, _) = admission::read(&ontology, &name, &|| false, &OwlValues, admit).unwrap();
     let guard =
         maintenance::Guard::new(&ontology, &statements, reading.unstable, &decode, |name| {
             at.lookup(name.into())
@@ -188,7 +192,8 @@ pub(super) fn assert_oracle(assessment: &QlAssessment, at: &Snapshot, binding: B
         oracle.add(clause);
     }
     let mut expected = KeySupports::new();
-    compiled.schema_keys(&mut expected);
+    let mut countdown = kernel::Countdown::new(&|| false).unwrap();
+    compiled.schema_keys(&mut expected, &mut countdown).unwrap();
     oracle
         .all_keys(&compiled, &mut expected, &|| false, |_, _| {})
         .unwrap();

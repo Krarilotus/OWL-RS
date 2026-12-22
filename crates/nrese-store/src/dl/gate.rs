@@ -41,6 +41,10 @@ pub(crate) struct Gate {
     pub record_verdict: bool,
     /// The certificate's witness if the gate searched, including an unfinished search.
     pub ill_typed: Option<crate::service::IllTyped>,
+    /// Set when the consistency check itself (not an engine budget, deadline, `dl.consistency
+    /// = off`, or the ill-typed search) was cut short by the process-memory watch, leaving
+    /// the commit unjudged.
+    pub memory_stop: Option<crate::StoreError>,
 }
 
 /// Runs `check` with a [`Cancel`] that fires when `cancelled` does (a cancelled commit).
@@ -122,6 +126,7 @@ pub(crate) const ILL_TYPED: &str =
 /// Checks the state `tx` would commit. Where U1 after the commit proves it consistent
 /// ([`super::bounds::Preparation`]), the cost is U1's change and the ill-typed witness search.
 /// Otherwise O(asserted statements) for reading the stored ontology, plus the engine's work.
+#[cfg(test)]
 pub(crate) fn check_commit(
     store: &StoreService,
     tx: &Transaction<'_>,
@@ -131,8 +136,38 @@ pub(crate) fn check_commit(
     then: &Then<'_>,
     memory: &nrese_exec::Envelope,
 ) -> Gate {
+    let commit_memory = store.memory_stop();
+    check_commit_with_memory(
+        store,
+        tx,
+        cancelled,
+        &commit_memory,
+        preparation,
+        view,
+        then,
+        memory,
+    )
+}
+
+/// Checks the state `tx` would commit while sharing the commit's existing process-memory
+/// watch (`commit_memory`).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "shares the commit's memory watch across the gate's checks"
+)]
+pub(crate) fn check_commit_with_memory(
+    store: &StoreService,
+    tx: &Transaction<'_>,
+    cancelled: &(dyn Fn() -> bool + Sync),
+    commit_memory: &crate::service::MemoryStop,
+    preparation: &mut super::bounds::Preparation,
+    view: &crate::mutation::evidence::EvidenceView<'_, '_>,
+    then: &Then<'_>,
+    memory: &nrese_exec::Envelope,
+) -> Gate {
     let deadline = Deadline::after(store.config().dl.timeout);
     let stop = || cancelled() || deadline.passed();
+    let gate_stop = || stop() || commit_memory.exceeded();
     let rules = matches!(preparation.prepared, super::bounds::Prepared::Rules(_));
     if store.config().dl.consistency == DlConsistency::Off {
         return Gate {
@@ -144,6 +179,7 @@ pub(crate) fn check_commit(
             reject: None,
             record_verdict: !rules || preparation.proves_consistency,
             ill_typed: None,
+            memory_stop: None,
         };
     }
     // On the RL route in quarantine, or on a base nobody vouched for, the rules prove nothing,
@@ -162,15 +198,29 @@ pub(crate) fn check_commit(
             reject: None,
             record_verdict: preparation.proves_consistency,
             ill_typed: None,
+            memory_stop: None,
         }
     } else {
-        cancellable(&stop, |cancel| {
+        let mut gate = cancellable(&gate_stop, |cancel| {
             let budget = budget(store, Some(cancel), memory);
-            check_with_budget(store, tx, preparation, view, then, &budget, deadline)
-        })
+            check_with_budget(
+                store,
+                tx,
+                commit_memory,
+                preparation,
+                view,
+                then,
+                &budget,
+                deadline,
+            )
+        });
+        if matches!(gate.checked.verdict, Verdict::Unknown(_)) {
+            gate.memory_stop = commit_memory.error(Default::default());
+        }
+        gate
     };
     if gate.checked.verdict == Verdict::Consistent {
-        let found = super::bounds::find_ill_typed_after(store, tx, &stop);
+        let found = super::bounds::find_ill_typed_after(tx, &stop, commit_memory);
         gate.ill_typed = Some(found);
         gate.checked.verdict = match found {
             Some(None) => Verdict::Consistent,
@@ -211,9 +261,14 @@ fn assertion_change(tx: &Transaction<'_>) -> Option<HashSet<u64>> {
     Some(touched)
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "shares the commit's memory watch across the gate's checks"
+)]
 fn check_with_budget(
     store: &StoreService,
     tx: &Transaction<'_>,
+    commit_memory: &crate::service::MemoryStop,
     preparation: &mut super::bounds::Preparation,
     view: &crate::mutation::evidence::EvidenceView<'_, '_>,
     then: &Then<'_>,
@@ -235,11 +290,12 @@ fn check_with_budget(
             reject: None,
             record_verdict: true,
             ill_typed: None,
+            memory_stop: None,
         };
     }
-    let task = store.dl_stop(Some(deadline));
     let stop = || {
-        task.reached()
+        deadline.passed()
+            || commit_memory.exceeded()
             || operation
                 .cancel
                 .as_ref()
@@ -259,7 +315,11 @@ fn check_with_budget(
     let Ok((ontology, left_out)) = read else {
         return Gate {
             checked: Checked {
-                verdict: Verdict::Unknown(source::stopped("the commit", &task)),
+                verdict: Verdict::Unknown(source::stopped_on(
+                    "the commit",
+                    deadline,
+                    commit_memory,
+                )),
                 engine: "none",
                 elapsed: started.elapsed(),
             },
@@ -267,6 +327,7 @@ fn check_with_budget(
             // A cancelled or memory-stopped reading can be retried on this revision.
             record_verdict: deadline.passed(),
             ill_typed: None,
+            memory_stop: None,
         };
     };
     preparation.record_gate_read(&ontology, left_out);
@@ -293,6 +354,7 @@ fn check_with_budget(
             reject: None,
             record_verdict: true,
             ill_typed: None,
+            memory_stop: None,
         };
     }
     // Inconsistent after the commit: rejected unless it was so before (quarantine).
@@ -311,6 +373,7 @@ fn check_with_budget(
             reject: None,
             record_verdict: true,
             ill_typed: None,
+            memory_stop: None,
         };
     }
     rejection(
@@ -397,6 +460,7 @@ fn rejection(
         reject: Some(reject),
         record_verdict: true,
         ill_typed: None,
+        memory_stop: None,
     }
 }
 
@@ -682,9 +746,11 @@ mod tests {
             let view = EvidenceView::new(&reader, &tx);
             let then: &Then<'_> = &|_, _| crate::mutation::evidence::nothing_shown();
             let operation = budget(&store, None, &nrese_exec::Envelope::unlimited());
+            let commit_memory = store.memory_stop();
             check_with_budget(
                 &store,
                 &tx,
+                &commit_memory,
                 &mut prepared,
                 &view,
                 then,

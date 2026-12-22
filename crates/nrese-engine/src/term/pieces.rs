@@ -258,7 +258,10 @@ impl Segment {
     }
 }
 
+/// Aligned to a cache-line pair so the enclosing `RwLock` word sits in a different 128-byte block
+/// from the read-mostly arena pointers and from sibling `Dictionary` fields.
 #[derive(Default)]
+#[repr(align(128))]
 pub(super) struct Inner {
     /// Entries `0..base.len` from a mapped checkpoint.
     pub(super) base: Option<Arc<Base>>,

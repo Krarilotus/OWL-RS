@@ -86,7 +86,11 @@ impl super::Context<'_> {
             None => None,
         };
         let child = self.canonical_child();
-        let result = child.eval(pattern);
+        // Its own evaluator's refusal of a triple term past the ceiling is this request's.
+        let result = child.eval(pattern).and_then(|solutions| {
+            child.built_within()?;
+            Ok(solutions)
+        });
         if let Some(bytes) = child.table_charges.get() {
             self.returned_table_charge(bytes);
         }
@@ -152,6 +156,7 @@ impl super::Context<'_> {
             graph: RefCell::new(self.graph.borrow().clone()),
             as_written: self.as_written,
             draws: self.draws,
+            calls_required: self.calls_required,
             spatial_rewrite: self.spatial_rewrite,
             cross_chunk_rows: self.cross_chunk_rows,
             stream_rows: self.stream_rows,

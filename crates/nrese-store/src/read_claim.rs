@@ -58,6 +58,21 @@ impl std::ops::Deref for Claim {
 }
 
 impl Claim {
+    /// The unreported claim of a bare, unreasoned published query (no certificate, no QL
+    /// assessment, no reasoner ever registered, empty inferred stack, and no QL rewriting).
+    pub(crate) fn bare_unreported() -> Self {
+        Self {
+            status: Completeness::default(),
+            reported: false,
+            consistency: ConsistencyStatus::Unknown,
+            ql: None,
+            dl_verdict: None,
+            entailment: None,
+            entailment_certificates: Vec::new(),
+            dl_answer: None,
+        }
+    }
+
     fn lower(&mut self, source: &'static str, reason: &str) {
         self.status.complete = false;
         self.note(source, reason);

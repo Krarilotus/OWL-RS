@@ -196,6 +196,83 @@ fn pinned_results_stay_and_are_pinned_again_after_a_commit() {
     assert_eq!(store.query_cache_stats().pinned_bytes, 0);
 }
 
+/// A pin is weighed as the copy the cache keeps, whatever room the evaluation's buffers
+/// kept: a result of one row fits a cache of 16 KiB.
+///
+/// - Input: a 16 KiB cache; one subject with 4,000 objects; `SELECT DISTINCT ?s` over them
+///   pinned (DISTINCT keeps the room of 4,000 ids, 32,000 bytes, behind its one row).
+/// - Expected: the pin is made with one row, held, and the query is then answered from it:
+///   one hit, the subject once.
+#[test]
+fn a_pin_of_few_rows_from_large_buffers_is_made() {
+    let store = store(16 << 10, 0);
+    let objects: String = (0..4_000)
+        .map(|i| format!("<urn:s> <urn:p> <urn:o{i}> .\n"))
+        .collect();
+    store
+        .execute_update_str(&format!("INSERT DATA {{ {objects} }}"))
+        .unwrap();
+    let query = "SELECT DISTINCT ?s WHERE { ?s <urn:p> ?o }";
+    let pinned = store
+        .pin_query(
+            "one-subject",
+            &SparqlQueryRequest::all(query),
+            &CancellationToken::new(),
+        )
+        .expect("the pin is made");
+    assert_eq!(pinned.rows, 1);
+    assert!(pinned.revision.is_some(), "held");
+    let hits = store.query_cache_stats().hits;
+    let rows = answer(&store, query);
+    assert_eq!(
+        store.query_cache_stats().hits,
+        hits + 1,
+        "answered from the pin"
+    );
+    assert_eq!(rows.matches("urn:s").count(), 1, "{rows}");
+}
+
+/// A pinned query run again after a commit, without a pin request, refreshes its pin with
+/// the result the cache keeps, whatever room the evaluation's buffers kept.
+///
+/// - Input: the pin of `a_pin_of_few_rows_from_large_buffers_is_made`; an unrelated triple
+///   committed; the query run with no pin request.
+/// - Expected: the answer is the subject once; the pin stays, held at the new revision
+///   with its one row.
+#[test]
+fn a_pin_of_few_rows_is_refreshed_after_a_commit() {
+    let store = store(16 << 10, 0);
+    let objects: String = (0..4_000)
+        .map(|i| format!("<urn:s> <urn:p> <urn:o{i}> .\n"))
+        .collect();
+    store
+        .execute_update_str(&format!("INSERT DATA {{ {objects} }}"))
+        .unwrap();
+    let query = "SELECT DISTINCT ?s WHERE { ?s <urn:p> ?o }";
+    let pinned = store
+        .pin_query(
+            "one-subject",
+            &SparqlQueryRequest::all(query),
+            &CancellationToken::new(),
+        )
+        .expect("the pin is made");
+    store
+        .execute_update_str("INSERT DATA { <urn:x> <urn:q> <urn:y> }")
+        .unwrap();
+    let result = store
+        .execute_query(&SparqlQueryRequest::all(query))
+        .expect("the query is answered");
+    let rows = String::from_utf8(result.payload).unwrap();
+    assert_eq!(rows.matches("urn:s").count(), 1, "{rows}");
+    let pins = store.pinned_queries();
+    assert_eq!(pins.len(), 1, "the pin stays");
+    assert!(
+        pins[0].revision > pinned.revision,
+        "held at the new revision"
+    );
+    assert_eq!(pins[0].rows, 1);
+}
+
 #[test]
 fn configured_queries_are_pinned_at_startup() {
     let dir = tempfile::tempdir().unwrap();

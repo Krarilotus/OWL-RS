@@ -1,13 +1,18 @@
 //! Draft checks over HTTP (`store-check/1`, and its earlier name): the capabilities, an
 //! answered check that echoes the request's identity, and the requests the server refuses.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
+use nrese_server::policy::{PolicyConfig, RequestTimeouts};
 use nrese_store::DRAFT_CHECK_PROTOCOL_EARLIER;
 use serde_json::{Value, json};
 use tower::util::ServiceExt;
 
-use crate::support::{body_text, test_app};
+use crate::support::{body_text, test_app, test_app_with_policy};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -152,6 +157,115 @@ async fn an_answered_check_echoes_the_request_identity() -> TestResult {
     Ok(())
 }
 
+/// The status and text of the answer to a request whose scope is `scope`, written as given.
+async fn check_with_scope(
+    app: &axum::Router,
+    scope: &str,
+) -> Result<(StatusCode, String), Box<dyn std::error::Error>> {
+    let mut asked = request(&capabilities(app).await?);
+    asked["scope"] = json!("SCOPE");
+    let body = asked.to_string().replacen("\"SCOPE\"", scope, 1);
+    let request = Request::builder()
+        .uri("/api/v1/draft-check")
+        .method(Method::POST)
+        .header("content-type", "application/json")
+        .body(Body::from(body))?;
+    let response = app.clone().oneshot(request).await?;
+    let status = response.status();
+    Ok((status, body_text(response).await?))
+}
+
+/// The scope an answered request's reply gives, in the bytes the reply writes it in.
+async fn echoed_scope(
+    app: &axum::Router,
+    scope: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    #[derive(serde::Deserialize)]
+    struct Reply<'a> {
+        #[serde(borrow)]
+        scope: &'a serde_json::value::RawValue,
+    }
+    let (status, text) = check_with_scope(app, scope).await?;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let reply: Reply = serde_json::from_str(&text)?;
+    Ok(reply.scope.get().to_owned())
+}
+
+/// A scope written compactly with sorted keys comes back in the same bytes.
+#[tokio::test]
+async fn a_compact_sorted_scope_comes_back_in_the_same_bytes() -> TestResult {
+    let app = test_app()?;
+    let scope = r#"{"n":[1,2.5,"x",null,true],"owner_id":"owner","project_id":"project"}"#;
+    assert_eq!(echoed_scope(&app, scope).await?, scope);
+    Ok(())
+}
+
+/// The scope is echoed unchanged: its whitespace, key order and number spelling come back
+/// as the caller wrote them.
+#[tokio::test]
+async fn a_scope_comes_back_as_written() -> TestResult {
+    let app = test_app()?;
+    let scope = "{ \"project_id\" : \"project\",\n  \"owner_id\":\"owner\", \"weight\": 1e2 }";
+    assert_eq!(echoed_scope(&app, scope).await?, scope);
+    Ok(())
+}
+
+/// A scope is JSON a strict reader takes: a lone surrogate escape, a number beyond a
+/// double's range, and nesting past serde_json's limit are refused as not a draft-check
+/// request. The limit counts the request's own object: a scope may nest 126 deep.
+#[tokio::test]
+async fn a_scope_a_strict_reader_refuses_is_a_bad_request() -> TestResult {
+    let app = test_app()?;
+    let nested = |depth: usize| format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+    for taken in [nested(126), r#"{"😀":0}"#.to_owned()] {
+        assert_eq!(echoed_scope(&app, &taken).await?, taken);
+    }
+    for (scope, why) in [
+        (r#"["\uD800"]"#.to_owned(), "unexpected end of hex escape"),
+        (
+            r#"{"\uDC00":0}"#.to_owned(),
+            "lone leading surrogate in hex escape",
+        ),
+        ("[1e400]".to_owned(), "number out of range"),
+        (r#"{"x":-1e400}"#.to_owned(), "number out of range"),
+        (nested(127), "recursion limit exceeded"),
+    ] {
+        let (status, text) = check_with_scope(&app, &scope).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{why}: {text}");
+        assert!(text.contains("not a draft-check request"), "{text}");
+        assert!(text.contains(why), "{text}");
+    }
+    Ok(())
+}
+
+/// A request may give its fields as an array, in the order the protocol lists them: it
+/// gets the answer the same request as an object gets.
+#[tokio::test]
+async fn a_request_as_an_array_gets_the_same_answer() -> TestResult {
+    let app = test_app()?;
+    let asked = request(&capabilities(&app).await?);
+    let fields = [
+        "protocol",
+        "operation",
+        "request_sha256",
+        "scope",
+        "build_id",
+        "semantics_id",
+        "profile",
+        "input_hashes",
+        "limits",
+        "inputs",
+    ];
+    let positional = Value::Array(fields.iter().map(|field| asked[field].clone()).collect());
+    let uri = "/api/v1/draft-check";
+    let (status, as_object) = call(&app, Method::POST, uri, Some(asked)).await?;
+    assert_eq!(status, StatusCode::OK, "{as_object}");
+    let (status, as_array) = call(&app, Method::POST, uri, Some(positional)).await?;
+    assert_eq!(status, StatusCode::OK, "{as_array}");
+    assert_eq!(as_array, as_object);
+    Ok(())
+}
+
 #[tokio::test]
 async fn requests_the_server_cannot_answer_as_asked_are_refused_in_the_reply() -> TestResult {
     let app = test_app()?;
@@ -238,6 +352,88 @@ async fn a_request_of_another_protocol_or_shape_is_a_bad_request() -> TestResult
     extra["unexpected"] = json!(true);
     let (status, _) = call(&app, Method::POST, "/api/v1/draft-check", Some(extra)).await?;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+    Ok(())
+}
+
+/// A check whose client is gone stops: the server drops the handler, and the check's
+/// blocking work ends at its next cancellation check instead of running on unobserved
+/// (the contract of `http::blocking`, which the server's other blocking handlers follow).
+///
+/// The check is a query over a three-way cross product of 1,000 rows (10⁹ rows through a
+/// filter): it runs for tens of seconds on its own and checks its token while it runs. The
+/// server and the check allow it an hour, so no time limit ends it. The runtime has one
+/// blocking thread, which the check takes; a probe given to the pool after the client has
+/// gone runs only once the check has ended. The bound, [`STOPS_WITHIN`], is far above how
+/// long a cancelled query takes to see its token and far below the check's own length.
+#[test]
+fn a_check_whose_client_is_gone_stops() -> TestResult {
+    const STOPS_WITHIN: Duration = Duration::from_secs(5);
+    const AN_HOUR: Duration = Duration::from_secs(3600);
+    let blocking_threads = Arc::new(AtomicUsize::new(0));
+    let check_started = Arc::new(tokio::sync::Notify::new());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .on_thread_start({
+            let (blocking_threads, check_started) =
+                (Arc::clone(&blocking_threads), Arc::clone(&check_started));
+            move || {
+                blocking_threads.fetch_add(1, Ordering::SeqCst);
+                check_started.notify_one();
+            }
+        })
+        .build()?;
+    let stopped = runtime.block_on(async {
+        let app = test_app_with_policy(PolicyConfig {
+            timeouts: RequestTimeouts {
+                query: AN_HOUR,
+                ..RequestTimeouts::default()
+            },
+            ..PolicyConfig::default()
+        })?;
+        let mut asked = request(&capabilities(&app).await?);
+        let rows: String = (0..1_000)
+            .map(|i| format!("<{EX}s{i}> <{EX}p> \"v{i}\" .\n"))
+            .collect();
+        let query =
+            "SELECT (COUNT(*) AS ?n) WHERE { ?a ?p ?b . ?c ?q ?d . ?e ?r ?f FILTER(?b != ?f) }";
+        asked["operation"] = json!("query");
+        asked["limits"] =
+            json!({"max_seconds": AN_HOUR.as_secs_f64(), "max_results": 10, "max_triples": 1_000});
+        asked["inputs"] = json!({"data": rows, "schema": "", "shapes": "", "query": query});
+        // Nothing before the check has used the pool, so the first blocking thread the
+        // runtime starts is the check's.
+        assert_eq!(blocking_threads.load(Ordering::SeqCst), 0);
+        let mut client = tokio::spawn({
+            let app = app.clone();
+            async move {
+                call(&app, Method::POST, "/api/v1/draft-check", Some(asked))
+                    .await
+                    .map_err(|error| error.to_string())
+            }
+        });
+        // A request that ends without starting its check fails here instead of waiting on.
+        tokio::select! {
+            () = check_started.notified() => {}
+            ended = &mut client => {
+                return Err(format!("the request ended before its check started: {ended:?}").into());
+            }
+        }
+        client.abort();
+        let gone = client.await;
+        assert!(
+            gone.as_ref().is_err_and(|error| error.is_cancelled()),
+            "the check ended before its client left: {gone:?}"
+        );
+        let probe = tokio::task::spawn_blocking(|| ());
+        Ok::<_, Box<dyn std::error::Error>>(tokio::time::timeout(STOPS_WITHIN, probe).await.is_ok())
+    })?;
+    // Not `drop`: a check that runs on would hold the runtime's shutdown until it ends.
+    runtime.shutdown_background();
+    assert!(
+        stopped,
+        "the check ran on for {STOPS_WITHIN:?} after its client was gone"
+    );
     Ok(())
 }
 

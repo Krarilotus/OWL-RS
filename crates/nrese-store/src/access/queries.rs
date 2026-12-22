@@ -147,18 +147,14 @@ fn readings(text: &str, namespaces: &NamespaceMap, memory: &Envelope) -> Result<
     if let Some(refused) = refused(&error) {
         return Err(refused);
     }
-    let mut parser = nrese_sparql_syntax::SparqlParser::charged(charge());
-    for (prefix, namespace) in namespaces {
-        parser = match parser
-            .clone()
-            .with_prefix(prefix.clone(), namespace.clone())
-        {
-            Ok(with) => with,
-            Err(_) => parser,
-        };
-    }
-    match parser.parse_update(text) {
+    // Read as its run reads it (`nrese_sparql::compat`), its charge declared before the
+    // update, so released after it is freed.
+    let held = charge();
+    let update = nrese_sparql::compat::parse_update_charged(text, namespaces, held.clone());
+    match update {
         Ok(_) => Ok(()),
+        // A refusal of its HAVING's aliases is the update's own, as its run's is.
+        Err(again) if again.is_aliases_nested() => Err(AccessError::Invalid(again.to_string())),
         Err(again) => Err(refused(&again).unwrap_or_else(|| {
             // The query's error: what a saved query mostly is.
             AccessError::Invalid(format!("neither a SPARQL query nor an update: {error}"))

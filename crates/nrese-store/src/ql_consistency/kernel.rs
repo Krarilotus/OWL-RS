@@ -158,18 +158,126 @@ fn note_object_role(b: &Concept, out: &mut BTreeSet<Role>) {
     }
 }
 
-fn reach<X: Ord + Clone>(start: &X, edges: &BTreeMap<X, BTreeSet<X>>) -> BTreeSet<X> {
+/// A walk's stop, read at a unit boundary rather than per element: each element a walk
+/// copies spends `1 + its name's KiB` units, and the stop is read once the spent units
+/// reach [`nrese_exec::POLL_UNITS`] ([`nrese_owl::Poll`]). The bytes copied between two
+/// reads are so bounded whatever the names' lengths, at a length read and an add per element.
+pub(super) struct Countdown<'s>(nrese_owl::Poll<'s>);
+
+impl<'s> Countdown<'s> {
+    /// A countdown on `stop`, read at once.
+    pub(super) fn new(stop: &'s dyn Fn() -> bool) -> crate::StoreResult<Self> {
+        nrese_owl::Poll::new(stop)
+            .map(Self)
+            .map_err(|_| crate::StoreError::MaterialisationCancelled)
+    }
+
+    /// One element whose names hold `bytes`: `1 + bytes / 1024` units.
+    #[inline]
+    pub(super) fn spend(&mut self, bytes: usize) -> crate::StoreResult<()> {
+        self.0
+            .tick(1 + bytes / 1024)
+            .map_err(|_| crate::StoreError::MaterialisationCancelled)
+    }
+}
+
+/// The bytes of the names an element holds, which a copy of it duplicates.
+pub(super) trait NameBytes {
+    fn name_bytes(&self) -> usize;
+}
+
+impl NameBytes for String {
+    fn name_bytes(&self) -> usize {
+        self.len()
+    }
+}
+
+impl NameBytes for Role {
+    fn name_bytes(&self) -> usize {
+        self.name.len()
+    }
+}
+
+impl NameBytes for Concept {
+    fn name_bytes(&self) -> usize {
+        match self {
+            Concept::Top | Concept::Bottom => 0,
+            Concept::Named(name) | Concept::DataExists(name, _) => name.len(),
+            Concept::Exists(role) => role.name.len(),
+        }
+    }
+}
+
+impl NameBytes for Clause {
+    fn name_bytes(&self) -> usize {
+        match self {
+            Clause::IncludeClass(a, b) | Clause::DisjointClass(a, b) => {
+                a.name_bytes() + b.name_bytes()
+            }
+            Clause::IncludeObjectProperty(a, b) | Clause::DisjointObjectProperty(a, b) => {
+                a.name_bytes() + b.name_bytes()
+            }
+            Clause::Asymmetric(r) | Clause::Irreflexive(r) | Clause::Reflexive(r) => r.name_bytes(),
+            Clause::IncludeDataProperty(a, b)
+            | Clause::DisjointDataProperty(a, b)
+            | Clause::Different(a, b)
+            | Clause::DataAssertion(a, b, _) => a.len() + b.len(),
+            Clause::DataRange(d, _) => d.len(),
+            Clause::ClassAssertion(c, a) => c.name_bytes() + a.len(),
+            Clause::ObjectAssertion(p, a, b) => p.len() + a.len() + b.len(),
+        }
+    }
+}
+
+/// What `start` reaches over `edges`, spending each element it copies on `countdown`.
+fn reach<X: Ord + Clone + NameBytes>(
+    start: &X,
+    edges: &BTreeMap<X, BTreeSet<X>>,
+    countdown: &mut Countdown<'_>,
+) -> crate::StoreResult<BTreeSet<X>> {
     let mut seen = BTreeSet::new();
     let mut work = vec![start.clone()];
     while let Some(x) = work.pop() {
-        if !seen.insert(x.clone()) {
+        if seen.contains(&x) {
             continue;
         }
-        if let Some(next) = edges.get(&x) {
-            work.extend(next.iter().cloned());
+        for next in edges.get(&x).into_iter().flatten() {
+            countdown.spend(next.name_bytes())?;
+            work.push(next.clone());
+        }
+        // Moved, not copied: taking an element copies nothing.
+        seen.insert(x);
+    }
+    Ok(seen)
+}
+
+/// Add a copy of each element of `from` that `into` lacks, spending each on `countdown`.
+fn copy_each<X: Ord + Clone + NameBytes>(
+    into: &mut BTreeSet<X>,
+    from: &BTreeSet<X>,
+    countdown: &mut Countdown<'_>,
+) -> crate::StoreResult<()> {
+    for x in from {
+        if !into.contains(x) {
+            countdown.spend(x.name_bytes())?;
+            into.insert(x.clone());
         }
     }
-    seen
+    Ok(())
+}
+
+/// Copy each item onto a closure's work list, spending each on `countdown`.
+fn push_each<'a, T: Clone + NameBytes + 'a>(
+    work: &mut Vec<Concept>,
+    items: impl IntoIterator<Item = &'a T>,
+    concept: impl Fn(T) -> Concept,
+    countdown: &mut Countdown<'_>,
+) -> crate::StoreResult<()> {
+    for item in items {
+        countdown.spend(item.name_bytes())?;
+        work.push(concept(item.clone()));
+    }
+    Ok(())
 }
 
 fn ordered<T: Ord>(left: T, right: T) -> (T, T) {
@@ -295,31 +403,42 @@ impl Compiled {
         }
         roles.insert(Role::new(TOP_OBJECT, false));
         roles.insert(Role::new(BOTTOM_OBJECT, false));
-        let all: Vec<Role> = roles.iter().cloned().collect();
-        for r in all {
-            roles.insert(r.inverse());
+        let mut countdown = Countdown::new(stop)?;
+        let mut inverses = Vec::new();
+        for r in &roles {
+            countdown.spend(r.name_bytes())?;
+            inverses.push(r.inverse());
         }
+        roles.extend(inverses);
         dprops.insert(BOTTOM_DATA.to_owned());
         // ⊑*: the role inclusions closed under inverses, top greatest, bot least.
         let topr = Role::new(TOP_OBJECT, false);
         let botr = Role::new(BOTTOM_OBJECT, false);
         let mut edges: BTreeMap<Role, BTreeSet<Role>> = BTreeMap::new();
         for (a, b) in &ri {
+            countdown.spend(a.name_bytes() + b.name_bytes())?;
             edges.entry(a.clone()).or_default().insert(b.clone());
         }
         for r in &roles {
+            // Two copies of `r`: its own entry, and bottom's edge to it.
+            countdown.spend(2 * r.name_bytes())?;
             edges.entry(r.clone()).or_default().insert(topr.clone());
             edges.entry(botr.clone()).or_default().insert(r.clone());
         }
         let up: BTreeMap<Role, BTreeSet<Role>> = roles
             .iter()
-            .map(|r| (r.clone(), reach(r, &edges)))
-            .collect();
-        let u = up[&topr].clone();
-        let mut diag = u.clone();
+            .map(|r| {
+                countdown.spend(r.name_bytes())?;
+                Ok((r.clone(), reach(r, &edges, &mut countdown)?))
+            })
+            .collect::<crate::StoreResult<_>>()?;
+        let mut u = BTreeSet::new();
+        copy_each(&mut u, &up[&topr], &mut countdown)?;
+        let mut diag = BTreeSet::new();
+        copy_each(&mut diag, &u, &mut countdown)?;
         for r in &refl {
-            diag.extend(up[r].iter().cloned());
-            diag.extend(up[&r.inverse()].iter().cloned());
+            copy_each(&mut diag, &up[r], &mut countdown)?;
+            copy_each(&mut diag, &up[&r.inverse()], &mut countdown)?;
         }
         let mut dedges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for (a, b) in &di {
@@ -333,8 +452,8 @@ impl Compiled {
         }
         let upd: BTreeMap<String, BTreeSet<String>> = dprops
             .iter()
-            .map(|d| (d.clone(), reach(d, &dedges)))
-            .collect();
+            .map(|d| Ok((d.clone(), reach(d, &dedges, &mut countdown)?)))
+            .collect::<crate::StoreResult<_>>()?;
         let mut bc_data = BTreeSet::new();
         for d in &dprops {
             for g in &ranges {
@@ -363,30 +482,36 @@ impl Compiled {
         let mut succ = BTreeMap::new();
         for r in &c.roles {
             super::check_stop(stop)?;
-            succ.insert(r.clone(), c.cl([Concept::Exists(r.inverse())]));
+            succ.insert(
+                r.clone(),
+                c.cl_read([Concept::Exists(r.inverse())], &mut countdown)?,
+            );
         }
         let mut causes: BTreeMap<Role, BTreeSet<String>> = c
             .roles
             .iter()
             .map(|r| {
-                let mut denials = c.pair_clash(&c.up[r], false);
-                denials.extend(c.local_clashes(&succ[r]).into_keys());
-                (r.clone(), denials)
+                countdown.spend(r.name_bytes())?;
+                let mut denials = c.pair_clash(&c.up[r], false, &mut countdown)?;
+                denials.extend(c.local_clashes(&succ[r], &mut countdown)?.into_keys());
+                Ok((r.clone(), denials))
             })
-            .collect();
+            .collect::<crate::StoreResult<_>>()?;
         loop {
-            super::check_stop(stop)?;
             let mut changed = false;
             for (r, successor) in &succ {
-                let inherited: Vec<_> = successor
+                let inherited = successor
                     .iter()
                     .filter_map(|b| match b {
                         Concept::Exists(role) => causes.get(role),
                         _ => None,
                     })
                     .flatten()
-                    .cloned()
-                    .collect();
+                    .map(|denial| {
+                        countdown.spend(denial.len())?;
+                        Ok(denial.clone())
+                    })
+                    .collect::<crate::StoreResult<Vec<_>>>()?;
                 let into = causes.get_mut(r).expect("every role has a successor type");
                 let before = into.len();
                 into.extend(inherited);
@@ -397,7 +522,7 @@ impl Compiled {
             }
         }
         c.bad = causes;
-        c.t0 = c.cl([]);
+        c.t0 = c.cl_read([], &mut countdown)?;
         Ok(c)
     }
 
@@ -426,20 +551,39 @@ impl Compiled {
 
     /// Close the seed under positive inclusions and existential obligations.
     pub fn cl<I: IntoIterator<Item = Concept>>(&self, seed: I) -> BTreeSet<Concept> {
+        let mut unstopped = Countdown(nrese_owl::Poll::unstopped());
+        self.cl_read(seed, &mut unstopped)
+            .expect("a stop that never reads true never stops the closure")
+    }
+
+    /// `cl`, spending each element it copies onto its work list on `countdown`.
+    fn cl_read<I: IntoIterator<Item = Concept>>(
+        &self,
+        seed: I,
+        countdown: &mut Countdown<'_>,
+    ) -> crate::StoreResult<BTreeSet<Concept>> {
         let mut t = BTreeSet::new();
         let mut work: Vec<Concept> = vec![Concept::Top];
-        work.extend(self.diag.iter().map(|r| Concept::Exists(r.clone())));
+        push_each(&mut work, &self.diag, Concept::Exists, countdown)?;
         work.extend(seed);
         while let Some(b) = work.pop() {
             if t.contains(&b) {
                 continue;
             }
-            t.insert(b.clone());
             if let Some(heads) = self.pi.get(&b) {
-                work.extend(heads.iter().cloned());
+                push_each(&mut work, heads, std::convert::identity, countdown)?;
             }
             match &b {
-                Concept::Exists(r) => work.extend(self.up_of(r).into_iter().map(Concept::Exists)),
+                // `up_of` without its copy: a role's up-set can hold every role.
+                Concept::Exists(r) => match self.up.get(r) {
+                    Some(ups) => push_each(&mut work, ups, Concept::Exists, countdown)?,
+                    None => push_each(
+                        &mut work,
+                        self.u.iter().chain([r]),
+                        Concept::Exists,
+                        countdown,
+                    )?,
+                },
                 Concept::DataExists(d, f) => {
                     // An empty requirement is a conflict in local_clashes. The
                     // obligation still entails the generalisations of its filler.
@@ -456,14 +600,17 @@ impl Compiled {
                                     || support.is_some_and(|known| datatype::within(known, range))
                             })
                         {
+                            countdown.spend(e.len())?;
                             work.push(Concept::DataExists(e.clone(), g.clone()));
                         }
                     }
                 }
                 _ => {}
             }
+            // Moved, not copied: taking an element copies nothing.
+            t.insert(b);
         }
-        t
+        Ok(t)
     }
 
     /// The seeds of an asserted `d(a, v)`: `∃d'.G` for every `d ⊑* d'` and `G ∋ val(v)`.
@@ -479,17 +626,23 @@ impl Compiled {
             .collect()
     }
 
-    fn local_clashes(&self, t: &BTreeSet<Concept>) -> Denials {
+    fn local_clashes(
+        &self,
+        t: &BTreeSet<Concept>,
+        countdown: &mut Countdown<'_>,
+    ) -> crate::StoreResult<Denials> {
         let mut out = Denials::new();
         if t.contains(&Concept::Bottom) {
-            record(&mut out, "bottom class".to_owned(), Support::Local);
+            let denial = "bottom class".to_owned();
+            record(&mut out, denial, Support::Local, countdown)?;
         }
         for left in self.empty.intersection(t) {
             record(
                 &mut out,
                 format!("empty class {}", left.id()),
                 Support::Local,
-            );
+                countdown,
+            )?;
         }
         for (a, b) in &self.ni {
             if t.contains(a) && t.contains(b) {
@@ -498,7 +651,8 @@ impl Compiled {
                     &mut out,
                     format!("disjoint classes {a} and {b}"),
                     Support::Local,
-                );
+                    countdown,
+                )?;
             }
         }
         for b in t {
@@ -509,7 +663,8 @@ impl Compiled {
                         &mut out,
                         "bottom data property".to_owned(),
                         Support::Requirement(b.id()),
-                    );
+                        countdown,
+                    )?;
                 }
                 for (left, right) in self.disd.iter().filter(|(a, b)| a <= b) {
                     if labels.is_some_and(|labels| labels.contains(left) && labels.contains(right))
@@ -518,7 +673,8 @@ impl Compiled {
                             &mut out,
                             disjoint_data(left, right),
                             Support::Requirement(b.id()),
-                        );
+                            countdown,
+                        )?;
                     }
                 }
                 if self.req(d, f).is_none() {
@@ -527,6 +683,8 @@ impl Compiled {
                     for property in labels.into_iter().flatten() {
                         for range in self.rng.get(property).into_iter().flatten() {
                             let origin = range_denial(property, range);
+                            // One copy of the range's denial per datatype in it.
+                            countdown.spend(range.len() * origin.len())?;
                             ranges.extend(range.iter().map(|&t| (t, Some(origin.clone()))));
                         }
                     }
@@ -541,84 +699,112 @@ impl Compiled {
                                     (Some(range), _) | (_, Some(range)) => range.clone(),
                                     (None, None) => format!("empty range {}", range_id(f)),
                                 };
-                                record(&mut out, denial, Support::Requirement(b.id()));
+                                let support = Support::Requirement(b.id());
+                                record(&mut out, denial, support, countdown)?;
                             }
                         }
                     }
                 }
             }
         }
-        out
+        Ok(out)
     }
 
     /// All violated denials over one closed type, including the denials on generated types.
-    fn clash(&self, t: &BTreeSet<Concept>) -> Denials {
-        let mut out = self.local_clashes(t);
+    fn clash(
+        &self,
+        t: &BTreeSet<Concept>,
+        countdown: &mut Countdown<'_>,
+    ) -> crate::StoreResult<Denials> {
+        let mut out = self.local_clashes(t, countdown)?;
         for b in t {
             if let Concept::Exists(role) = b {
                 for denial in self.bad.get(role).into_iter().flatten() {
-                    record(&mut out, denial.clone(), Support::Successor(role.id()));
+                    let support = Support::Successor(role.id());
+                    record(&mut out, denial.clone(), support, countdown)?;
                 }
             }
         }
-        out
+        Ok(out)
     }
 
-    fn pair_clash(&self, e: &BTreeSet<Role>, as_loop: bool) -> BTreeSet<String> {
+    /// The role denials over one edge's labels, each spent on `countdown`.
+    fn pair_clash(
+        &self,
+        e: &BTreeSet<Role>,
+        as_loop: bool,
+        countdown: &mut Countdown<'_>,
+    ) -> crate::StoreResult<BTreeSet<String>> {
         let mut out = BTreeSet::new();
+        let mut add = |denial: String| {
+            countdown.spend(denial.len())?;
+            out.insert(denial);
+            Ok::<(), crate::StoreError>(())
+        };
         if e.contains(&Role::new(BOTTOM_OBJECT, false)) {
-            out.insert("bottom object property".to_owned());
+            add("bottom object property".to_owned())?;
         }
         for (a, b) in &self.dis {
             if (e.contains(a) && e.contains(b))
                 || (e.contains(&a.inverse()) && e.contains(&b.inverse()))
             {
                 let (a, b) = ordered(a.id(), b.id());
-                out.insert(format!("disjoint object properties {a} and {b}"));
+                add(format!("disjoint object properties {a} and {b}"))?;
             }
         }
         for s in &self.asym {
             if e.contains(s) && e.contains(&s.inverse()) {
-                out.insert(format!("asymmetric property {}", s.id()));
+                add(format!("asymmetric property {}", s.id()))?;
             }
         }
         if as_loop {
             for s in &self.irr {
                 if e.contains(s) || e.contains(&s.inverse()) {
-                    out.insert(format!("irreflexive property {}", s.id()));
+                    add(format!("irreflexive property {}", s.id()))?;
                 }
             }
         }
-        out
+        Ok(out)
     }
 
     /// Denials each model must witness before named assertions are considered.
-    pub(super) fn schema_keys(&self, keys: &mut KeySupports) {
-        bind(keys, self.clash(&self.t0), &[]);
+    pub(super) fn schema_keys(
+        &self,
+        keys: &mut KeySupports,
+        countdown: &mut Countdown<'_>,
+    ) -> crate::StoreResult<()> {
+        bind(keys, self.clash(&self.t0, countdown)?, &[], countdown)?;
         // Every diagonal edge carries these labels.
-        for denial in self.pair_clash(&self.diag, true) {
+        for denial in self.pair_clash(&self.diag, true, countdown)? {
+            countdown.spend(denial.len())?;
             keys.entry(ClashKey::new(denial, vec![]))
                 .or_default()
                 .insert(Support::Edge);
         }
+        Ok(())
     }
 
     /// Whether a property assertion can participate in a role denial, even
     /// when its current endpoints and labels do not yet violate one.
-    pub(super) fn constrained_edge(&self, role: &Role) -> bool {
+    pub(super) fn constrained_edge(
+        &self,
+        role: &Role,
+        countdown: &mut Countdown<'_>,
+    ) -> crate::StoreResult<bool> {
         let labels = self.up_of(role);
         let mut loop_labels = self.diag.clone();
         loop_labels.extend(labels.iter().cloned());
         loop_labels.extend(labels.iter().map(Role::inverse));
-        let schema_loops = self.pair_clash(&self.diag, true);
-        self.pair_clash(&loop_labels, true)
+        let schema_loops = self.pair_clash(&self.diag, true, countdown)?;
+        Ok(self
+            .pair_clash(&loop_labels, true, countdown)?
             .iter()
             .any(|denial| !schema_loops.contains(denial))
             || labels.difference(&self.u).any(|r| {
                 self.dis.iter().any(|(left, right)| {
                     r == left || r == right || &r.inverse() == left || &r.inverse() == right
                 })
-            })
+            }))
     }
 }
 
@@ -653,16 +839,37 @@ pub(crate) enum Support {
 type Denials = BTreeMap<String, BTreeSet<Support>>;
 pub(crate) type KeySupports = BTreeMap<ClashKey, BTreeSet<Support>>;
 
-fn record(out: &mut Denials, denial: String, support: Support) {
+/// Record one denial, spending its text and its support on `countdown` first.
+fn record(
+    out: &mut Denials,
+    denial: String,
+    support: Support,
+    countdown: &mut Countdown<'_>,
+) -> crate::StoreResult<()> {
+    countdown.spend(denial.len() + support.heap())?;
+    #[cfg(test)]
+    CLASH_BUILT.with(|count| count.set(count.get() + 1));
     out.entry(denial).or_default().insert(support);
+    Ok(())
 }
 
-fn bind(keys: &mut KeySupports, denials: Denials, individuals: &[String]) {
+/// Bind each denial to `individuals`, spending each key on `countdown` first.
+fn bind(
+    keys: &mut KeySupports,
+    denials: Denials,
+    individuals: &[String],
+    countdown: &mut Countdown<'_>,
+) -> crate::StoreResult<()> {
+    let names = individuals.iter().map(String::len).sum::<usize>();
     for (denial, supports) in denials {
+        countdown.spend(denial.len() + names)?;
+        #[cfg(test)]
+        CLASH_BUILT.with(|count| count.set(count.get() + 1));
         keys.entry(ClashKey::new(denial, individuals.to_vec()))
             .or_default()
             .extend(supports);
     }
+    Ok(())
 }
 
 fn disjoint_data(left: &str, right: &str) -> String {
@@ -822,11 +1029,12 @@ impl ABox {
         x: &str,
         closure: &BTreeSet<Concept>,
         keys: &mut KeySupports,
-    ) {
+        countdown: &mut Countdown<'_>,
+    ) -> crate::StoreResult<()> {
         let Some(atoms) = self.atoms.get(x) else {
-            return;
+            return Ok(());
         };
-        Self::keys_at(c, x, closure, atoms.iter(), keys);
+        Self::keys_at(c, x, closure, atoms.iter(), keys, countdown)
     }
 
     pub(super) fn keys_at<'a>(
@@ -835,9 +1043,11 @@ impl ABox {
         closure: &BTreeSet<Concept>,
         atoms: impl Iterator<Item = &'a Atom>,
         keys: &mut KeySupports,
-    ) {
-        bind(keys, c.clash(closure), &[x.to_owned()]);
-        Self::data_keys_at(c, x, atoms, keys);
+        countdown: &mut Countdown<'_>,
+    ) -> crate::StoreResult<()> {
+        let denials = c.clash(closure, countdown)?;
+        bind(keys, denials, &[x.to_owned()], countdown)?;
+        Self::data_keys_at(c, x, atoms, keys, countdown)
     }
 
     pub(super) fn data_keys_at<'a>(
@@ -845,7 +1055,8 @@ impl ABox {
         x: &str,
         atoms: impl Iterator<Item = &'a Atom>,
         keys: &mut KeySupports,
-    ) {
+        countdown: &mut Countdown<'_>,
+    ) -> crate::StoreResult<()> {
         // Range membership and disjoint properties on asserted values.
         let disjoint_properties = std::cell::OnceCell::new();
         let mut values = BTreeMap::<&Value, Vec<&String>>::new();
@@ -857,6 +1068,7 @@ impl ABox {
             for e in supers {
                 for g in c.rng.get(e).into_iter().flatten() {
                     if !datatype::meet(g).is_some_and(|t| datatype::member(v, t)) {
+                        countdown.spend(e.len() + x.len() + d.len() + v.heap())?;
                         keys.entry(ClashKey::new(range_denial(e, g), vec![x.to_owned()]))
                             .or_default()
                             .insert(Support::RangeValue(d.clone(), v.clone()));
@@ -885,22 +1097,24 @@ impl ABox {
                     #[cfg(test)]
                     super::tests::DATA_DISJOINTNESS_PAIRS.with(|count| count.set(count.get() + 1));
                     let (left, right) = (left.min(right), left.max(right));
-                    let denials = property_pairs.entry((left, right)).or_insert_with(|| {
-                        c.upd
-                            .get(left)
-                            .into_iter()
-                            .flatten()
-                            .flat_map(|a| {
-                                c.upd
-                                    .get(right)
-                                    .into_iter()
-                                    .flatten()
-                                    .filter(move |&b| c.disd.contains(&(a.clone(), b.clone())))
-                                    .map(move |b| disjoint_data(a, b))
-                            })
-                            .collect::<Vec<_>>()
-                    });
+                    let denials = match property_pairs.entry((left, right)) {
+                        std::collections::btree_map::Entry::Occupied(known) => known.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            let mut denials = Vec::new();
+                            for a in c.upd.get(left).into_iter().flatten() {
+                                for b in c.upd.get(right).into_iter().flatten() {
+                                    if c.disd.contains(&(a.clone(), b.clone())) {
+                                        countdown.spend(a.len() + b.len())?;
+                                        denials.push(disjoint_data(a, b));
+                                    }
+                                }
+                            }
+                            entry.insert(denials)
+                        }
+                    };
+                    let names = x.len() + left.len() + right.len() + value.heap();
                     for denial in denials {
+                        countdown.spend(denial.len() + names)?;
                         keys.entry(ClashKey::new(denial.clone(), vec![x.to_owned()]))
                             .or_default()
                             .insert(Support::EqualValue(
@@ -912,11 +1126,18 @@ impl ABox {
                 }
             }
         }
+        Ok(())
     }
 
-    pub(super) fn pair_keys(&self, c: &Compiled, pair: &(String, String), keys: &mut KeySupports) {
+    pub(super) fn pair_keys(
+        &self,
+        c: &Compiled,
+        pair: &(String, String),
+        keys: &mut KeySupports,
+        countdown: &mut Countdown<'_>,
+    ) -> crate::StoreResult<()> {
         let Some(rs) = self.edges.get(pair) else {
-            return;
+            return Ok(());
         };
         let (x, y) = pair;
         let looped = x == y;
@@ -924,7 +1145,9 @@ impl ABox {
         for role in rs {
             labels.extend(c.up_of(role));
         }
-        for denial in c.pair_clash(&labels, looped) {
+        let names = if looped { x.len() } else { x.len() + y.len() };
+        for denial in c.pair_clash(&labels, looped, countdown)? {
+            countdown.spend(denial.len() + names)?;
             let individuals = if looped {
                 vec![x.clone()]
             } else {
@@ -934,6 +1157,7 @@ impl ABox {
                 .or_default()
                 .insert(Support::Edge);
         }
+        Ok(())
     }
 
     pub(super) fn edge_keys(
@@ -941,11 +1165,12 @@ impl ABox {
         c: &Compiled,
         keys: &mut KeySupports,
         stop: &dyn Fn() -> bool,
+        countdown: &mut Countdown<'_>,
     ) -> crate::StoreResult<()> {
         merge_keys(keys, &self.differences);
         for pair in self.edges.keys() {
             super::check_stop(stop)?;
-            self.pair_keys(c, pair, keys);
+            self.pair_keys(c, pair, keys, countdown)?;
         }
         Ok(())
     }
@@ -954,6 +1179,8 @@ impl ABox {
 #[cfg(test)]
 thread_local! {
     pub(super) static DATA_KEY_ATOMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The clash denials recorded and the keys bound from them.
+    pub(super) static CLASH_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(super) fn merge_keys(into: &mut KeySupports, from: &KeySupports) {
@@ -980,7 +1207,7 @@ pub(super) fn all_keys(
         oracle.add(item);
     }
     let mut keys = KeySupports::new();
-    compiled.schema_keys(&mut keys);
+    compiled.schema_keys(&mut keys, &mut Countdown::new(stop)?)?;
     oracle.all_keys(&compiled, &mut keys, stop, |_, _| {})?;
     Ok(keys)
 }

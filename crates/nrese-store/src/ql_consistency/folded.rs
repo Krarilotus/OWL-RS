@@ -6,7 +6,7 @@ use nrese_owl::mapping::ReadingContext;
 use nrese_owl::{Axiom, EntityKind, Folded, Ontology, OntologyData, Statement, Vocabulary};
 use nrese_rdf::NamedNodeRef;
 
-use super::admission::Prepared;
+use super::admission::{Admit, Prepared};
 use super::kept::{tree_bytes, tree_entry};
 use super::kernel::{Clause, Concept};
 use super::maintenance::Guard;
@@ -52,7 +52,12 @@ pub(super) fn decide_with_witness(
     invalid: Option<TermId>,
     mut charge: BuildCharge,
     hub_degree: usize,
+    room: Option<&nrese_exec::memory::MemoryWatch>,
 ) -> StoreResult<QlAssessment> {
+    let admit = Admit {
+        scratch: binding.budget,
+        room,
+    };
     let evidence: Arc<dyn Evidence> = Arc::new(OwlValues);
     let mut folded_charge = Reservation::new(binding.budget);
     if binding.budget.is_bounded() {
@@ -105,7 +110,7 @@ pub(super) fn decide_with_witness(
     folded_charge.release(summary_bytes);
     #[cfg(test)]
     let ontology = faults::ontology(ontology);
-    let mut admission = admission::prepare(&ontology, &|term| label(snapshot, term), stop)?;
+    let mut admission = admission::prepare(&ontology, &|term| label(snapshot, term), stop, admit)?;
     guard.add_unstable(std::mem::take(&mut admission.reading.unstable));
     let vocabulary = Vocabulary::new(&|iri| {
         snapshot
@@ -160,6 +165,7 @@ pub(super) fn decide_with_witness(
         binding.budget.is_bounded().then_some(binding.budget),
         stop,
         hub_degree,
+        admit,
     )?;
     drop(charge);
     state.assessment(

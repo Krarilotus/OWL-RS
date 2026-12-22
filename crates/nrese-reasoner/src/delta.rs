@@ -57,6 +57,10 @@ use super::ir::{Head, Rule};
 use super::lists::{ListRules, ListVocabulary, Predicates, RuleKind, WrittenLists, internal};
 use super::violations::{Violations, unlimited};
 
+/// Minimum candidates in a DRed backward-check or rederivation pass before fanning out onto
+/// Rayon. Smaller deltas stay on the caller's thread without cross-thread barriers.
+const PARALLEL_CANDIDATES: usize = 64;
+
 /// The materialised state: asserted facts after the change, and inferred facts before it.
 ///
 /// Every read takes the reading task's poller and counts on it as a [`Source`] read does
@@ -211,26 +215,28 @@ pub struct Rules<'a> {
 }
 
 impl Rules<'_> {
-    /// The ground program over `source`; its bodiless facts count as handed out. List
-    /// rules carry the list facts they come from as premises.
+    /// The ground program over `source`, grounded under `poll`; its bodiless facts count as
+    /// handed out. List rules carry the list facts they come from as premises. [`Stopped`]
+    /// once the stop has fired: the part-grounded program is dropped here.
     fn program<B: Base + ?Sized>(
         &self,
         source: &Overlay<'_, B>,
         predicates: Predicates,
         poll: &Poller<'_>,
         restored: &[Triple],
-    ) -> GroundProgram {
+    ) -> Result<GroundProgram, Stopped> {
         let mut program = GroundProgram::default();
         program.list_predicates = predicates;
-        program.ground(source, self.schema, self.rules);
-        if let Some((rules, premises, diagnostics)) =
+        program.ground_until(source, self.schema, self.rules, poll)?;
+        if let Some((rules, premises, diagnostics, disjoint_lists)) =
             self.read_lists(source, &mut program.list_predicates, poll, restored)
         {
-            program.ground_lists(source, self.schema, rules, premises);
+            program.ground_lists(source, self.schema, rules, premises, poll)?;
             program.list_diagnostics = diagnostics;
+            program.disjoint_lists = disjoint_lists;
         }
         program.take_facts();
-        program
+        Ok(program)
     }
 
     /// The inference list rules instantiated over `source` for overdeletion.
@@ -314,12 +320,13 @@ impl Rules<'_> {
         let list_changed = self.lists.is_some() && delta.iter().any(|&f| self.is_list_fact(f));
         if list_changed {
             let program = program.to_mut();
-            let (rules, premises, diagnostics) = self
+            let (rules, premises, diagnostics, disjoint_lists) = self
                 .read_lists(state, &mut program.list_predicates, poll, &[])
                 .expect("list vocabulary");
             poll.ended()?;
-            program.ground_lists(state, self.schema, rules, premises);
+            program.ground_lists(state, self.schema, rules, premises, poll)?;
             program.list_diagnostics = diagnostics;
+            program.disjoint_lists = disjoint_lists;
         } else if schema_changed && let Some(operands) = program.list_operands.clone() {
             // The schema delta already made the program owned.
             operands.ground_delta(
@@ -501,7 +508,7 @@ pub(crate) fn program_until<B: Base + ?Sized>(
         table: None,
     };
     let stage = Poller::new(stop).ok_or(Stopped)?;
-    let mut program = rules.program(&source, Predicates::default(), &stage, &[]);
+    let mut program = rules.program(&source, Predicates::default(), &stage, &[])?;
     stage.ended()?;
     program.table = rebuild_table(&program, &source, stop)?;
     if stop() {
@@ -808,7 +815,7 @@ fn update_body<B: Base + ?Sized>(
                 extra: &extra,
                 table: None,
             };
-            let mut program = rules.program(&before, Predicates::default(), &stage, deleted);
+            let mut program = rules.program(&before, Predicates::default(), &stage, deleted)?;
             stage.ended()?;
             program.table = rebuild_table(&program, &before, stop)?;
             Ok(program)
@@ -894,7 +901,9 @@ fn update_body<B: Base + ?Sized>(
             };
             // Instances through a deleted schema fact, known or not, in full.
             let mut scratch = GroundProgram::default();
-            scratch.ground_delta(&old, schema, &fact_schema_rules);
+            scratch
+                .ground_delta_until(&old, schema, &fact_schema_rules, &stage)
+                .map_err(stopped)?;
             if !backward && let Some(operands) = old_program.list_operands.as_deref() {
                 operands
                     .ground_delta(
@@ -912,11 +921,8 @@ fn update_body<B: Base + ?Sized>(
             // support.
             let mut component: Vec<Triple> = Vec::new();
             for &p in &scratch.transitive {
-                let filter = scratch.transitive_filter(p);
                 old.scan([None, Some(p), None], Seg::All, &stage, &mut |t| {
-                    if filter.is_none_or(|f| f.keeps(t[0], t[2], &stage)) {
-                        component.push(t);
-                    }
+                    component.push(t)
                 })
                 .map_err(stopped)?;
             }
@@ -1008,13 +1014,11 @@ fn update_body<B: Base + ?Sized>(
             // per endpoint and each probe per fact it visits counts on the stage's poller
             // (sweep M06, M07).
             for &p in &old_program.transitive {
-                let filter = old_program.transitive_filter(p);
-                let eligible = |[s, _, o]: Triple| filter.is_none_or(|f| f.keeps(s, o, &stage));
                 let (mut sources, mut targets) = (Vec::new(), Vec::new());
                 extra
                     .scan([None, Some(p), None], Seg::Delta, &stage, &mut |t| {
                         // The region's equalities are all overdeleted already.
-                        if (Some(p) != same_as || !mentions(&region, t)) && eligible(t) {
+                        if Some(p) != same_as || !mentions(&region, t) {
                             sources.push(t[0]);
                             targets.push(t[2]);
                         }
@@ -1027,18 +1031,14 @@ fn update_body<B: Base + ?Sized>(
                 let mut before: HashSet<u64> = sources.iter().copied().collect();
                 for &a in &sources {
                     old.scan([None, Some(p), Some(a)], Seg::All, &stage, &mut |t| {
-                        if eligible(t) {
-                            before.insert(t[0]);
-                        }
+                        before.insert(t[0]);
                     })
                     .map_err(stopped)?;
                 }
                 let mut after: HashSet<u64> = targets.iter().copied().collect();
                 for &b in &targets {
                     old.scan([Some(b), Some(p), None], Seg::All, &stage, &mut |t| {
-                        if eligible(t) {
-                            after.insert(t[2]);
-                        }
+                        after.insert(t[2]);
                     })
                     .map_err(stopped)?;
                 }
@@ -1057,14 +1057,14 @@ fn update_body<B: Base + ?Sized>(
                             {
                                 return;
                             }
-                            if t[1] == p && eligible(t) {
+                            if t[1] == p {
                                 edges.push((t[0], t[2]));
                             }
                             // A fact's images grow with the grounded rules that match it: a
                             // stopped probe ends them, and the scan at its next
                             // position.
                             for image in old_program.one_step_images(t) {
-                                if image[1] != p || !eligible(image) {
+                                if image[1] != p {
                                     continue;
                                 }
                                 match extra.contains(image, &stage) {
@@ -1179,17 +1179,26 @@ fn update_body<B: Base + ?Sized>(
                 };
                 candidates.sort_unstable();
                 candidates.dedup();
-                // Independent per candidate: in parallel. The first answer its stop ended ends
-                // them all (rayon's `Result` collect), never a "not derivable" kept.
-                let kept: Vec<Option<Triple>> = candidates
-                    .into_par_iter()
-                    .map(|f| {
-                        old_program
-                            .derivable_by(&left, f, non_recursive, false, stop)
-                            .map(|derivable| (!derivable).then_some(f))
-                    })
-                    .collect::<Result<_, Stopped>>()
-                    .map_err(stopped)?;
+                // Independent per candidate: in parallel once the batch justifies pool dispatch.
+                // The first answer its stop ended ends them all, never a "not derivable" kept.
+                let check = |f| {
+                    old_program
+                        .derivable_by(&left, f, non_recursive, false, stop)
+                        .map(|derivable| (!derivable).then_some(f))
+                };
+                let kept: Vec<Option<Triple>> = if candidates.len() >= PARALLEL_CANDIDATES {
+                    candidates
+                        .into_par_iter()
+                        .map(check)
+                        .collect::<Result<_, Stopped>>()
+                        .map_err(stopped)?
+                } else {
+                    candidates
+                        .into_iter()
+                        .map(check)
+                        .collect::<Result<_, Stopped>>()
+                        .map_err(stopped)?
+                };
                 candidates = kept.into_iter().flatten().collect();
                 check_stop()?;
             }
@@ -1214,17 +1223,31 @@ fn update_body<B: Base + ?Sized>(
                 };
                 // The first proof a stop ended ends them all (a stopped
                 // candidate was kept unproved, and every one after it asked the stop again).
-                let kept: Vec<Option<Triple>> = candidates
-                    .into_par_iter()
-                    .map_init(
-                        fresh_prover,
-                        |prover, f| -> Result<Option<Triple>, Stopped> {
+                let kept: Vec<Option<Triple>> = if candidates.len() >= PARALLEL_CANDIDATES {
+                    candidates
+                        .into_par_iter()
+                        .map_init(
+                            fresh_prover,
+                            |prover, f| -> Result<Option<Triple>, Stopped> {
+                                let (proved, _) = prover.prove(&old, &extra, f, 0)?;
+                                Ok((!proved).then_some(f))
+                            },
+                        )
+                        .collect::<Result<_, Stopped>>()
+                        .map_err(stopped)?
+                } else if candidates.is_empty() {
+                    Vec::new()
+                } else {
+                    let mut prover = fresh_prover();
+                    candidates
+                        .into_iter()
+                        .map(|f| -> Result<Option<Triple>, Stopped> {
                             let (proved, _) = prover.prove(&old, &extra, f, 0)?;
                             Ok((!proved).then_some(f))
-                        },
-                    )
-                    .collect::<Result<_, Stopped>>()
-                    .map_err(stopped)?;
+                        })
+                        .collect::<Result<_, Stopped>>()
+                        .map_err(stopped)?
+                };
                 candidates = kept.into_iter().flatten().collect();
                 check_stop()?;
             }
@@ -1261,24 +1284,28 @@ fn update_body<B: Base + ?Sized>(
         .iter()
         .chain(&overdeleted)
         .any(|&f| rules.is_list_fact(f));
-    let settle = |unsettled: &HashSet<Triple>| -> Cow<'_, GroundProgram> {
-        if program_changed {
-            Cow::Owned(rules.program(
-                &Overlay {
-                    base,
-                    hidden: unsettled,
-                    extra: &empty,
-                    table,
-                },
-                predicates(),
-                &stage,
-                &[],
-            ))
+    let settle = |unsettled: &HashSet<Triple>| -> Result<Cow<'_, GroundProgram>, Interrupted> {
+        Ok(if program_changed {
+            Cow::Owned(
+                rules
+                    .program(
+                        &Overlay {
+                            base,
+                            hidden: unsettled,
+                            extra: &empty,
+                            table,
+                        },
+                        predicates(),
+                        &stage,
+                        &[],
+                    )
+                    .map_err(stopped)?,
+            )
         } else {
             Cow::Borrowed(old_program)
-        }
+        })
     };
-    let mut program: Cow<'_, GroundProgram> = settle(&unsettled);
+    let mut program: Cow<'_, GroundProgram> = settle(&unsettled)?;
     // A recomputed region first, in bulk ([`policy::Plan::Recompute`]): its facts that
     // the other rules derive in one step from what remains, and every copy of a remaining
     // fact within the classes the remaining equalities make (what the equality rules
@@ -1311,16 +1338,24 @@ fn update_body<B: Base + ?Sized>(
             // Bodiless instances too: their schema facts are what remains, every open fact
             // hidden.
             // The first answer its stop ended ends them all, never a "not derivable" kept.
-            let by_rules: Vec<Option<Triple>> = open
-                .par_iter()
-                .copied()
-                .map(|f| {
-                    program
-                        .derivable_by(&remaining, f, &not_equality, true, stop)
-                        .map(|derivable| derivable.then_some(f))
-                })
-                .collect::<Result<_, Stopped>>()
-                .map_err(stopped)?;
+            let check_open = |f| {
+                program
+                    .derivable_by(&remaining, f, &not_equality, true, stop)
+                    .map(|derivable| derivable.then_some(f))
+            };
+            let by_rules: Vec<Option<Triple>> = if open.len() >= PARALLEL_CANDIDATES {
+                open.par_iter()
+                    .copied()
+                    .map(check_open)
+                    .collect::<Result<_, Stopped>>()
+                    .map_err(stopped)?
+            } else {
+                open.iter()
+                    .copied()
+                    .map(check_open)
+                    .collect::<Result<_, Stopped>>()
+                    .map_err(stopped)?
+            };
             let by_rules: HashSet<Triple> = by_rules.into_iter().flatten().collect();
             check_stop()?;
             // The classes of the remaining equalities: the region's, and those of the
@@ -1366,7 +1401,7 @@ fn update_body<B: Base + ?Sized>(
                 hidden.remove(f);
             }
             if program_changed && back.iter().any(|&f| rules.is_program_fact(f)) {
-                program = settle(&unsettled);
+                program = settle(&unsettled)?;
             }
             rederived.extend(by_rules);
             put_back.extend(back.iter().copied());
@@ -1390,21 +1425,35 @@ fn update_body<B: Base + ?Sized>(
     let settled: &GroundProgram = &program;
     // Each task's probe of a candidate counts on its own poller, before the search makes
     // one of its own. The first answer a stop ended ends them all.
-    let others: Vec<Option<Triple>> = candidates
-        .par_iter()
-        .copied()
-        .map_init(
-            || Poller::new(stop),
-            |poll, fact| -> Result<Option<Triple>, Stopped> {
-                let poll = poll.as_ref().ok_or(Stopped)?;
-                let recloses = recloses.contains(&fact[1]);
-                Ok(((internal(fact[1]) || !base.is_asserted(fact, poll)?)
-                    && settled.derivable_with(&remaining, fact, !recloses, stop)?)
-                .then_some(fact))
-            },
-        )
-        .collect::<Result<_, Stopped>>()
-        .map_err(stopped)?;
+    let check_candidate =
+        |poll: &Option<Poller<'_>>, fact: Triple| -> Result<Option<Triple>, Stopped> {
+            let poll = poll.as_ref().ok_or(Stopped)?;
+            let recloses = recloses.contains(&fact[1]);
+            Ok(((internal(fact[1]) || !base.is_asserted(fact, poll)?)
+                && settled.derivable_with(&remaining, fact, !recloses, stop)?)
+            .then_some(fact))
+        };
+    let others: Vec<Option<Triple>> = if candidates.len() >= PARALLEL_CANDIDATES {
+        candidates
+            .par_iter()
+            .copied()
+            .map_init(
+                || Poller::new(stop),
+                |poll, fact| check_candidate(poll, fact),
+            )
+            .collect::<Result<_, Stopped>>()
+            .map_err(stopped)?
+    } else if candidates.is_empty() {
+        Vec::new()
+    } else {
+        let poll = Poller::new(stop);
+        candidates
+            .iter()
+            .copied()
+            .map(|fact| check_candidate(&poll, fact))
+            .collect::<Result<_, Stopped>>()
+            .map_err(stopped)?
+    };
     rederived.extend(others.into_iter().flatten());
     check_stop()?;
 
@@ -1444,7 +1493,10 @@ fn update_body<B: Base + ?Sized>(
         check_stop()?;
         let schema_changed = delta_facts.iter().any(|&f| schema.is_schema_fact(f));
         if schema_changed {
-            program.to_mut().ground_delta(&state, schema, &schema_rules);
+            program
+                .to_mut()
+                .ground_delta_until(&state, schema, &schema_rules, &stage)
+                .map_err(stopped)?;
         }
         lists_changed |= rules
             .extend_lists(&state, &mut program, &delta_facts, schema_changed, &stage)
@@ -1479,15 +1531,11 @@ fn update_body<B: Base + ?Sized>(
         // next round skips them; edges from other rules are closed then.
         let mut produced: Vec<Triple> = Vec::new();
         for &p in &program.transitive {
-            let filter = program.transitive_filter(p);
-            let eligible = |[s, _, o]: Triple| filter.is_none_or(|f| f.keeps(s, o, &stage));
             if !transitive_before.contains(&p) || reclose.remove(&p) {
                 let mut all = Vec::new();
                 state
                     .scan([None, Some(p), None], Seg::All, &stage, &mut |t| {
-                        if eligible(t) {
-                            all.push((t[0], t[2]));
-                        }
+                        all.push((t[0], t[2]))
                     })
                     .map_err(stopped)?;
                 let closure: Vec<Triple> = nrese_exec::graph::transitive_closure_until(&all, stop)
@@ -1501,12 +1549,12 @@ fn update_body<B: Base + ?Sized>(
             let mut edges = Vec::new();
             state
                 .scan([None, Some(p), None], Seg::Delta, &stage, &mut |t| {
-                    if !module_output.contains(&t) && eligible(t) {
+                    if !module_output.contains(&t) {
                         edges.push((t[0], t[2]));
                     }
                 })
                 .map_err(stopped)?;
-            produced.extend(close_edges(&state, p, &edges, eligible, &stage).map_err(stopped)?);
+            produced.extend(close_edges(&state, p, &edges, &stage).map_err(stopped)?);
         }
         // The closures' reads count on the stage's poller: a round's candidates are only
         // added from reads that weren't stopped.
@@ -1667,7 +1715,9 @@ fn update_body<B: Base + ?Sized>(
             extra: &extra,
             table: None,
         };
-        let mut current = rules.program(&state, program.list_predicates.clone(), &stage, &[]);
+        let mut current = rules
+            .program(&state, program.list_predicates.clone(), &stage, &[])
+            .map_err(stopped)?;
         stage.ended().map_err(stopped)?;
         current.table = rebuild_table(&current, &state, stop).map_err(stopped)?;
         program = Cow::Owned(current);
@@ -1753,7 +1803,9 @@ fn introduced_violations_body<B: Base + ?Sized>(
         table: None,
     };
     let computed = if cache.is_none() {
-        let mut program = rules.program(&before, Predicates::default(), &stage, &[]);
+        let mut program = rules
+            .program(&before, Predicates::default(), &stage, &[])
+            .map_err(|Stopped| Interrupted::default())?;
         stage.ended().map_err(|Stopped| Interrupted::default())?;
         program.table =
             rebuild_table(&program, &before, stop).map_err(|Stopped| Interrupted::default())?;
@@ -1789,7 +1841,8 @@ fn introduced_violations_body<B: Base + ?Sized>(
     if schema_changed {
         program
             .to_mut()
-            .ground_delta(&state, rules.schema, &rules.schema_rules());
+            .ground_delta_until(&state, rules.schema, &rules.schema_rules(), &stage)
+            .map_err(|Stopped| Interrupted::default())?;
     }
     rules
         .extend_lists(&state, &mut program, &delta_facts, schema_changed, &stage)
@@ -2059,7 +2112,6 @@ fn close_edges<S: Source + ?Sized>(
     state: &S,
     p: u64,
     edges: &[(u64, u64)],
-    eligible: impl Fn(Triple) -> bool,
     poll: &Poller<'_>,
 ) -> Result<Vec<Triple>, Stopped> {
     use hashbrown::HashMap;
@@ -2070,16 +2122,12 @@ fn close_edges<S: Source + ?Sized>(
     for &(a, b) in edges {
         let mut before = vec![a];
         state.scan([None, Some(p), Some(a)], Seg::All, poll, &mut |t| {
-            if eligible(t) {
-                before.push(t[0]);
-            }
+            before.push(t[0])
         })?;
         before.extend(predecessors.get(&a).into_iter().flatten().copied());
         let mut after = vec![b];
         state.scan([Some(b), Some(p), None], Seg::All, poll, &mut |t| {
-            if eligible(t) {
-                after.push(t[2]);
-            }
+            after.push(t[2])
         })?;
         after.extend(successors.get(&b).into_iter().flatten().copied());
         before.sort_unstable();
@@ -2759,5 +2807,161 @@ mod budget_tests {
             }
         }
         mismatches
+    }
+
+    /// Wraps a [`VisitsBase`] to record whenever any read runs on a Rayon worker thread.
+    struct PoolCheckingBase<B> {
+        inner: B,
+        pool_reads: AtomicUsize,
+    }
+
+    impl<B: VisitsBase> PoolCheckingBase<B> {
+        fn record(&self) {
+            if rayon::current_thread_index().is_some() {
+                self.pool_reads.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    impl<B: VisitsBase> VisitsBase for PoolCheckingBase<B> {
+        fn visit(&self, pattern: [Option<u64>; 3], visit: &mut Visit<'_, '_>) {
+            self.record();
+            self.inner.visit(pattern, visit);
+        }
+
+        fn size(&self, pattern: [Option<u64>; 3], probe: Probe<'_, '_>) -> Result<usize, Stopped> {
+            self.record();
+            self.inner.size(pattern, probe)
+        }
+
+        fn size_up_to(
+            &self,
+            pattern: [Option<u64>; 3],
+            limit: usize,
+            probe: Probe<'_, '_>,
+        ) -> Result<usize, Stopped> {
+            self.record();
+            self.inner.size_up_to(pattern, limit, probe)
+        }
+
+        fn holds(&self, fact: Triple, probe: Probe<'_, '_>) -> Result<bool, Stopped> {
+            self.record();
+            self.inner.holds(fact, probe)
+        }
+
+        fn asserts(&self, fact: Triple, probe: Probe<'_, '_>) -> Result<bool, Stopped> {
+            self.record();
+            self.inner.asserts(fact, probe)
+        }
+    }
+
+    /// Small incremental insert and delete updates (including overdeletion, backward proof
+    /// filtering, rederivation, and equality checks) stay on the caller's thread without
+    /// entering the Rayon pool and match full materialisation.
+    #[test]
+    fn small_delta_updates_stay_on_caller_thread_and_match_materialise() {
+        std::thread::spawn(|| {
+            let mut vocab = LocalVocabulary::default();
+            let schema = Schema::owl(&mut vocab);
+            let rdf_type = schema.rdf_type();
+            let sub_class = vocab.iri("http://www.w3.org/2000/01/rdf-schema#subClassOf");
+            let same_as = vocab.iri("http://www.w3.org/2002/07/owl#sameAs");
+            let c1 = vocab.iri("http://example.org/C1");
+            let c2 = vocab.iri("http://example.org/C2");
+            let c3 = vocab.iri("http://example.org/C3");
+            let a = vocab.iri("http://example.org/a");
+            let b = vocab.iri("http://example.org/b");
+            let d = vocab.iri("http://example.org/d");
+
+            let rules = crate::rulesets::Ruleset::Owl2Rl
+                .rules(&mut vocab)
+                .expect("owl2-rl rules");
+            let compiled = Rules {
+                rules: &rules,
+                lists: None,
+                schema: &schema,
+                equality: Some(same_as),
+            };
+            let mut asserted_before = vec![
+                [c1, sub_class, c2],
+                [c2, sub_class, c3],
+                [a, rdf_type, c1],
+                [a, same_as, b],
+            ];
+            asserted_before.sort_unstable();
+            let before = batch::materialise(&asserted_before, &rules, None, &schema);
+
+            // 1. Small insert on a caller outside Rayon.
+            let inserted = [[d, rdf_type, c1]];
+            let mut asserted_after_ins = asserted_before.clone();
+            asserted_after_ins.extend(inserted);
+            asserted_after_ins.sort_unstable();
+            let expected_ins = batch::materialise(&asserted_after_ins, &rules, None, &schema);
+            let stack_ins: Vec<Triple> = before
+                .derived
+                .iter()
+                .copied()
+                .filter(|f| asserted_after_ins.binary_search(f).is_err())
+                .collect();
+            let base_ins = PoolCheckingBase {
+                inner: MemoryBase::new(&asserted_after_ins, &stack_ins),
+                pool_reads: AtomicUsize::new(0),
+            };
+            let upd_ins = update(&base_ins, &inserted, &[], compiled, None);
+            assert_eq!(
+                maintained(&stack_ins, &upd_ins),
+                expected_ins.derived,
+                "small insert closure mismatch"
+            );
+            assert_eq!(
+                base_ins.pool_reads.load(Ordering::Relaxed),
+                0,
+                "small insert update entered the Rayon pool"
+            );
+
+            // 2. Small delete exercising overdelete + backward proofs + rederive + equality.
+            let deleted = [[a, rdf_type, c1]];
+            let asserted_after_del: Vec<Triple> = asserted_before
+                .iter()
+                .copied()
+                .filter(|f| !deleted.contains(f))
+                .collect();
+            let expected_del = batch::materialise(&asserted_after_del, &rules, None, &schema);
+            let stack_del: Vec<Triple> = before
+                .derived
+                .iter()
+                .copied()
+                .filter(|f| asserted_after_del.binary_search(f).is_err())
+                .collect();
+            let base_del = PoolCheckingBase {
+                inner: MemoryBase::new(&asserted_after_del, &stack_del),
+                pool_reads: AtomicUsize::new(0),
+            };
+            let upd_del = update_with(
+                &base_del,
+                &[],
+                &deleted,
+                compiled,
+                None,
+                NEVER,
+                Policy {
+                    force: Some(Plan::Dred),
+                    ..Policy::default()
+                },
+            )
+            .expect("never stopped");
+            assert_eq!(
+                maintained(&stack_del, &upd_del),
+                expected_del.derived,
+                "small delete closure mismatch"
+            );
+            assert_eq!(
+                base_del.pool_reads.load(Ordering::Relaxed),
+                0,
+                "small delete update entered the Rayon pool"
+            );
+        })
+        .join()
+        .expect("caller thread");
     }
 }

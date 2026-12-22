@@ -45,7 +45,8 @@ fn resolves_to_default(path: &str) -> bool {
         "/api/v1/openapi.json",
         "/protocol",
     ];
-    const SERVER_TREES: [&str; 3] = ["/api/v1/access", "/console", "/ui"];
+    // `/rest`: GraphDB's repository calls read the catalogue, never the default repository.
+    const SERVER_TREES: [&str; 4] = ["/api/v1/access", "/console", "/ui", "/rest"];
     if SERVER.contains(&path)
         || SERVER_TREES
             .iter()
@@ -73,14 +74,16 @@ fn resolves_to_default(path: &str) -> bool {
 /// in no known state, [`nrese_store::StoreService::unavailable`]), requests that resolve to
 /// it get 503; those for other repositories, the server's health, readiness, metrics and
 /// version, the repository lists, the access API and the console go on. One atomic load a
-/// request otherwise.
+/// request otherwise. Every answer to a requester the server can tell apart is private to
+/// it ([`private`]).
 async fn screen(
     axum::extract::State(state): axum::extract::State<AppState>,
     mut request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    if let crate::auth::AuthConfig::Mtls(config) = &state.policy().auth {
+    let policy = state.policy();
+    if let crate::auth::AuthConfig::Mtls(config) = &policy.auth {
         let peer = request
             .extensions()
             .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
@@ -98,19 +101,39 @@ async fn screen(
             );
         }
     }
+    // Without authentication every requester is the same anonymous one, unless it names
+    // itself (a local login): its answers stay as they were, shareable.
+    let named = !matches!(policy.auth, crate::auth::AuthConfig::None)
+        || request
+            .headers()
+            .contains_key(axum::http::header::AUTHORIZATION);
     if state.default_unavailable().is_some() && resolves_to_default(request.uri().path()) {
-        return crate::error::ApiError::unavailable(format!(
+        let refused = crate::error::ApiError::unavailable(format!(
             "repository '{}' {}; the server's other repositories serve",
             crate::repositories::DEFAULT_REPOSITORY,
             crate::state::UNAVAILABLE_UNTIL_RESTART
-        ))
-        .into_response();
+        ));
+        return private(refused.into_response(), named);
     }
     let version = request.version();
     let head = request.method() == axum::http::Method::HEAD;
     let mut response = crate::http::answering(version, next.run(request)).await;
     if head {
         response.headers_mut().remove(crate::http::COMPLETENESS);
+    }
+    private(response, named)
+}
+
+/// `response`, for a `named` requester, marked so that no shared cache stores it and hands
+/// it to another (`Cache-Control: private`, RFC 9111 §5.2.2.7): what is read, and what is
+/// refused, depends on who asks. A directive its handler set (the console's files) is kept.
+fn private(mut response: axum::response::Response, named: bool) -> axum::response::Response {
+    let headers = response.headers_mut();
+    if named && !headers.contains_key(axum::http::header::CACHE_CONTROL) {
+        headers.insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("private"),
+        );
     }
     response
 }
@@ -238,6 +261,52 @@ mod tests {
         assert_eq!((other, document), (without, plain));
     }
 
+    /// A directive the handler set (the console's files set one) is kept as it is; an answer
+    /// without one is `private` for a requester the server can tell apart, and gets none
+    /// otherwise.
+    #[test]
+    fn a_handlers_own_cache_directive_is_kept() {
+        use axum::http::{HeaderValue, header::CACHE_CONTROL};
+        let answer = |directive: Option<&'static str>| {
+            let mut response = axum::response::Response::new(Body::empty());
+            if let Some(directive) = directive {
+                let value = HeaderValue::from_static(directive);
+                response.headers_mut().insert(CACHE_CONTROL, value);
+            }
+            response
+        };
+        let told = |response: axum::response::Response| {
+            let directive = response.headers().get(CACHE_CONTROL);
+            directive.map(|value| value.to_str().unwrap().to_owned())
+        };
+        let asset = "public, max-age=31536000, immutable";
+        assert_eq!(
+            told(super::private(answer(Some(asset)), true)).as_deref(),
+            Some(asset)
+        );
+        assert_eq!(
+            told(super::private(answer(None), true)).as_deref(),
+            Some("private")
+        );
+        assert_eq!(told(super::private(answer(None), false)), None);
+    }
+
+    /// The 503 for a default repository in no known state, answered before the router, is
+    /// private to the requester like any answer to one the server can tell apart.
+    #[tokio::test]
+    async fn a_refusal_before_the_router_is_private_to_its_requester() {
+        let mut request = query(true);
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(std::net::SocketAddr::from((TRUSTED, 4000))));
+        let response = server(true, mtls()).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response.headers().get(axum::http::header::CACHE_CONTROL),
+            Some(&axum::http::HeaderValue::from_static("private"))
+        );
+    }
+
     /// What the framework answers on its own is a problem document with the request's id
     /// (a route that doesn't exist, a method the route doesn't take, a body its extractor
     /// rejects), and a plain answer carries the id in its header.
@@ -280,6 +349,54 @@ mod tests {
         assert_eq!((status, id.as_deref()), (StatusCode::OK, Some("req-1")));
     }
 
+    /// An error's problem document carries the id its response carries in `x-request-id`,
+    /// whatever id the client sent: one of ASCII text, which is kept as sent, or one holding a
+    /// byte from 0x80 up, which the answer replaces with the server's own.
+    #[tokio::test]
+    async fn an_error_document_carries_the_id_its_response_carries() {
+        // (guard, sent id): an id of visible text was carried already.
+        for (guard, sent) in [(true, &b"req-1"[..]), (false, &b"caf\xe9-1"[..])] {
+            let mut request = Request::builder()
+                .uri("/no-such-route")
+                .body(Body::empty())
+                .unwrap();
+            request.headers_mut().insert(
+                "x-request-id",
+                axum::http::HeaderValue::from_bytes(sent).unwrap(),
+            );
+            request
+                .extensions_mut()
+                .insert(ConnectInfo(std::net::SocketAddr::from((TRUSTED, 4000))));
+            let response = server(false, AuthConfig::None)
+                .oneshot(request)
+                .await
+                .unwrap();
+            let header = response
+                .headers()
+                .get("x-request-id")
+                .map(|id| id.to_str().map(str::to_owned));
+            // The response's request id, as an in-process caller reads it.
+            let extension = response
+                .extensions()
+                .get::<tower_http::request_id::RequestId>()
+                .map(|id| id.header_value().as_bytes().to_vec());
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let document: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let case = format!("guard {guard}, sent {}", sent.escape_ascii());
+            let Some(Ok(header)) = header else {
+                panic!("{case}: the response's id isn't text: {header:?}");
+            };
+            assert_eq!(document["request_id"], header.as_str(), "{case}");
+            assert_eq!(extension.as_deref(), Some(header.as_bytes()), "{case}");
+            // A client's id of text is the one carried, as sent.
+            if let Ok(sent) = std::str::from_utf8(sent).map(str::to_owned) {
+                assert_eq!(header, sent, "{case}");
+            }
+        }
+    }
+
     /// Which requests are the default repository's while it can't serve.
     #[test]
     fn requests_resolve_to_their_repository() {
@@ -304,6 +421,9 @@ mod tests {
             "/repositories/r2/statements",
             "/api/v1/access/me",
             "/console/index.html",
+            // GraphDB's repository calls read the catalogue, never the default repository.
+            "/rest/repositories",
+            "/rest/repositories/nrese",
         ] {
             assert!(!super::resolves_to_default(path), "{path}");
         }

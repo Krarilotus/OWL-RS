@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # The NRESE server as one image: the server binary with the user console built in.
 #
-#   docker build -t nrese .
+#   docker build --build-arg NRESE_BUILD_REVISION=$(git rev-parse HEAD) -t nrese .
 #   docker run -p 8080:8080 -v nrese-data:/var/lib/nrese/data nrese
 #
 # For x86-64 and arm64 at once (the Rust build runs on the building machine's own
@@ -60,6 +60,10 @@ ARG CARGO_BUILD_JOBS=default
 # refuses, with a message, to start on a CPU that lacks what it was built for. The flags
 # apply to the target only (`--target`), never to build scripts run here.
 ARG NRESE_TARGET_CPU=default
+# The source revision the server names on `/version` and in `nrese-server --version`:
+# `--build-arg NRESE_BUILD_REVISION=$(git rev-parse HEAD)`. The build's environment carries
+# it to cargo; without it (or empty) the server names none (`null`), never a guessed one.
+ARG NRESE_BUILD_REVISION=
 RUN target="$(cat /rust-target)" \
     && cpu="$NRESE_TARGET_CPU" \
     && if [ "$cpu" = default ]; then \

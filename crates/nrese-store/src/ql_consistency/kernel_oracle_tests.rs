@@ -82,12 +82,13 @@ impl Oracle {
         x: &str,
         closure: &BTreeSet<Concept>,
         keys: &mut KeySupports,
-    ) {
+        countdown: &mut Countdown<'_>,
+    ) -> crate::StoreResult<()> {
         let Some(atoms) = self.atoms.get(x) else {
-            return;
+            return Ok(());
         };
         let list = atoms.iter().collect::<Vec<_>>();
-        bind(keys, c.clash(closure), &[x.to_owned()]);
+        bind(keys, c.clash(closure, countdown)?, &[x.to_owned()], countdown)?;
         // Range membership and disjoint properties on asserted values.
         for a in &list {
             let Atom::Data(d, v) = a else { continue };
@@ -124,11 +125,18 @@ impl Oracle {
                 }
             }
         }
+        Ok(())
     }
 
-    pub(super) fn pair_keys(&self, c: &Compiled, pair: &(String, String), keys: &mut KeySupports) {
+    pub(super) fn pair_keys(
+        &self,
+        c: &Compiled,
+        pair: &(String, String),
+        keys: &mut KeySupports,
+        countdown: &mut Countdown<'_>,
+    ) -> crate::StoreResult<()> {
         let Some(rs) = self.edges.get(pair) else {
-            return;
+            return Ok(());
         };
         let (x, y) = pair;
         let looped = x == y;
@@ -136,7 +144,7 @@ impl Oracle {
         for role in rs {
             labels.extend(c.up_of(role));
         }
-        for denial in c.pair_clash(&labels, looped) {
+        for denial in c.pair_clash(&labels, looped, countdown)? {
             let individuals = if looped {
                 vec![x.clone()]
             } else {
@@ -146,6 +154,7 @@ impl Oracle {
                 .or_default()
                 .insert(Support::Edge);
         }
+        Ok(())
     }
 
     pub(super) fn all_keys(
@@ -156,15 +165,16 @@ impl Oracle {
         mut keep: impl FnMut(&str, BTreeSet<Concept>),
     ) -> crate::StoreResult<()> {
         merge_keys(keys, &self.differences);
+        let mut countdown = Countdown::new(stop)?;
         for x in self.atoms.keys() {
             super::check_stop(stop)?;
             let closure = self.source_closure(c, x);
-            self.source_keys(c, x, &closure, keys);
+            self.source_keys(c, x, &closure, keys, &mut countdown)?;
             keep(x, closure);
         }
         for pair in self.edges.keys() {
             super::check_stop(stop)?;
-            self.pair_keys(c, pair, keys);
+            self.pair_keys(c, pair, keys, &mut countdown)?;
         }
         Ok(())
     }

@@ -40,6 +40,9 @@ pub(crate) enum Site {
     FullMaterialisation,
     /// Identities of a class looked through for a blank one (`has_inverse_expression`).
     ClassIdentity,
+    /// Instance rules a grounding finds through schema facts (`eval::ground`,
+    /// `eval::ground_delta`).
+    Grounding,
     /// Length of the counter array.
     Count,
 }
@@ -175,6 +178,13 @@ impl FirstWork {
                 .compare_exchange(u64::MAX, seen, Relaxed, Relaxed);
         }
         self.fired_at.load(Relaxed) != u64::MAX
+    }
+
+    /// The units `site` had counted on the asking thread when the stop fired (the work done
+    /// before the stop could be seen), or `None` if it never fired.
+    pub(crate) fn at(&self) -> Option<u64> {
+        let fired = self.fired_at.load(std::sync::atomic::Ordering::Relaxed);
+        (fired != u64::MAX).then_some(fired)
     }
 
     /// The units counted at `site` on this thread after the stop fired.

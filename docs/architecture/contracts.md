@@ -62,6 +62,10 @@ the server holds charged at most this much more than is in use:
 
 That sum is how early a request can be refused near a limit. A recorded peak is a high-water mark of reservations:
 beyond that sum, it may hold a charge the envelope took and a level above then refused.
+A shared level (the queries' budget within the process's) shows a charge only once every level admitted it: under a
+lock of its own it checks that the charge fits, has the level above charge it, and only then adds it, and its peak with
+it; a refill likewise. A charge refused at any level is seen at none: it refuses no other request, shows in no reading
+of the room, and stays in no peak. Releases take no lock.
 A grant lives while its operator runs, or while its request's text is parsed: one grant a parse, given back when the
 parse ends. The number of parses at once is bounded only by the threads that parse. A query and a saved query's check
 parse on the async runtime's workers, one a core unless `TOKIO_WORKER_THREADS` sets their number; an update and a
@@ -162,9 +166,6 @@ value up or store one (:102), never while a value is made or dropped, and nothin
 the snapshot and its other slots. The engine takes it under none of its own locks: an installed version is a value no snapshot held
 (`Versions::install`), so nothing drains it.
 
-The reasoner's `Program::annotation_binding` has a leaf lock held only to compare or replace the last annotation binding.
-It takes no other lock and does no engine work while held.
-
 The store's QL rewriting (`QlRewriting`, `crates/nrese-sparql/src/ql/mod.rs`; per closure, the rewritings a store makes share one `cached` and
 one `notes` for the store's life): a read takes its `cached` mutex, then `notes` inside it, then reads the snapshot and its dictionary under
 `cached`; a commit takes `notes` alone, under the writer slot and the access state's read lock, after it has read its changes. `notes` is a leaf,
@@ -177,11 +178,19 @@ the mutation pipeline's ground cache (`crates/nrese-store/src/mutation/pipeline.
 takes after the commit returns (:363). A build cell's `building` mutex (`crates/nrese-exec/src/cell.rs:382`) comes before the `state`/`view`
 check its `kept` closure makes. Inside a build cell, the end of a build nests the cell's `building` mutex → the build's `state` mutex → its
 terminal's lock; nothing takes an outer one of these while holding an inner one.
-No path that holds a bounds guard enters the Rayon pool, the engine or the dictionary: U1's change, its
+No path that holds a bounds guard enters the Rayon pool or the dictionary, nor the engine but for the one check below: U1's change, its
 builds, the taxonomy and a view's runs hold none, and a revision's builds go through the `BuildCell` under the bounded rule (a Rayon worker
 builds its own instead of waiting). "Before the dictionary" is the guards' place in the hierarchy, not permission to call the dictionary or a
 dictionary callback under one. Until it was changed, `state` was held across that parallel work. At pool widths 1 and 2 the cycle with pool readers
 was reproduced on `2f0d2c9e`.
+One engine call is made under `state`, and only this one: a read that built U1 afresh checks that its publication is the engine's current one
+(`Engine::snapshot`, compared by `Snapshot::same_version`) before it replaces the root (`published_for_read`). Under `state` it takes two
+successive read locks, never both at once: the engine's current-version lock, released before its canonical-view budget lock. A `state`
+waiter can so wait behind a writer of either, a version's publication or the budget setter. Nothing takes `state` under either: publication
+callbacks and listeners run after `current` is released, the budget setter only replaces its `Arc`, and building the snapshot enters no
+dictionary, writer slot or Rayon work. The check stays under `state` so that no commit installs between it and the
+replacement; outside it, a read of a superseded publication could replace the writer's root. The engine has no lock-free read of its current
+version that would keep `state` a leaf here.
 
 Known bypasses and gaps:
 

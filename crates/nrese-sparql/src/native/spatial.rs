@@ -439,7 +439,7 @@ pub(super) fn is_spatial(triple: &TriplePattern) -> bool {
     relation_of(triple).is_some()
 }
 
-fn constant(term: &TermPattern) -> bool {
+pub(super) fn constant(term: &TermPattern) -> bool {
     matches!(term, TermPattern::NamedNode(_))
 }
 
@@ -1657,15 +1657,16 @@ impl Context<'_> {
     /// allocation and the index's are charged to the part before they are made (the first
     /// through the request, until the part exists to hold it).
     fn build_spatial_index(&self) -> Result<Arc<SpatialIndex>, BudgetExceeded> {
-        let shared = |size: usize| 2 * size_of::<usize>() + size;
-        let part = shared(size_of::<Budget>());
+        let part = nrese_exec::budget::arc_bytes::<Budget>();
         self.memory.charge(part)?;
         let budget = Arc::new(self.memory.part());
         let charged = budget.charge(part);
         self.memory.release(part);
         charged?;
         let mut index = SpatialIndex::build(&self.snapshot, self.model, &budget)?;
-        index._held.charge(shared(size_of::<SpatialIndex>()))?;
+        index
+            ._held
+            .charge(nrese_exec::budget::arc_bytes::<SpatialIndex>())?;
         Ok(Arc::new(index))
     }
 
@@ -1743,7 +1744,10 @@ impl Context<'_> {
         let mut vars = Vec::with_capacity(joined);
         vars.extend(solutions.vars.iter().cloned());
         vars.extend(added.iter().flatten().map(|&v| v.clone()));
-        let same = matches!((&s, &o), (Side::Free(a), Side::Free(b)) if a == b);
+        // One variable on both sides relates a feature to itself only: a new one, or a column
+        // of the rows (unbound in a row an OPTIONAL left, where both sides read any value).
+        let same = matches!((&s, &o), (Side::Free(a), Side::Free(b)) if a == b)
+            || matches!((&s, &o), (Side::Bound(a), Side::Bound(b)) if a == b);
         let mut columns: Vec<Scratch<'_, u64>> = Vec::with_capacity(joined);
         columns.extend((0..joined).map(|_| ChargedVec::new(budget)));
         let mut rows = 0;

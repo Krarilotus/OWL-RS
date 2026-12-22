@@ -464,6 +464,105 @@ fn a_failed_key_waits_for_an_explicit_retry() {
     assert_eq!(pipeline.write_program_metrics(), (2, 2, 0));
 }
 
+/// Spec: a write that waited on a preparation which stopped because the process's memory
+/// couldn't be read is refused as that, the server's fault, not as a stop at the limit,
+/// which would tell its client the same write may succeed later.
+#[test]
+fn a_write_whose_preparation_found_memory_unreadable_is_told_so() {
+    static UNREAD: AtomicBool = AtomicBool::new(false);
+    fn capacity() -> nrese_exec::memory::Reading {
+        if UNREAD.load(Ordering::Acquire) {
+            Err(nrese_exec::memory::Unread::Failed)
+        } else {
+            Ok(1 << 40)
+        }
+    }
+    let store = StoreService::new(StoreConfig::in_memory())
+        .unwrap()
+        .with_capacity(capacity);
+    let store = loaded(store, SCHEMA);
+    UNREAD.store(true, Ordering::Release);
+    let pipeline = MutationPipeline::new(store, rl());
+    let error = apply(&pipeline, &MutationTicket::new()).unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            MutationError::Store {
+                source: StoreError::MemoryUnreadable { .. },
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+}
+
+/// Spec: a waiting write is refused with the cause of the build it waited on, even when a
+/// later build stopped for another cause before it answers.
+#[test]
+fn a_waiting_write_is_told_its_own_builds_stop() {
+    // 0: room; 1: the memory unread; 2: past a limit of a few bytes.
+    static MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    fn capacity() -> nrese_exec::memory::Reading {
+        match MODE.load(Ordering::Acquire) {
+            1 => Err(nrese_exec::memory::Unread::Failed),
+            2 => Ok(4),
+            _ => Ok(1 << 40),
+        }
+    }
+    let store = StoreService::new(StoreConfig::in_memory())
+        .unwrap()
+        .with_capacity(capacity);
+    let store = loaded(store, SCHEMA);
+    MODE.store(1, Ordering::Release);
+    let pipeline = Arc::new(MutationPipeline::new(store, rl()));
+    let (entered, heard) = mpsc::channel();
+    let (release, wait) = mpsc::channel::<()>();
+    let first = {
+        let pipeline = Arc::clone(&pipeline);
+        thread::spawn(move || {
+            set(Stage::Told, move || {
+                entered.send(()).unwrap();
+                wait.recv_timeout(WAIT)
+                    .expect("released once the second build stopped");
+            });
+            apply(&pipeline, &MutationTicket::new())
+        })
+    };
+    heard
+        .recv_timeout(WAIT)
+        .expect("the first write is told its build's end");
+    MODE.store(2, Ordering::Release);
+    let second = apply(&pipeline, &MutationTicket::new()).unwrap_err();
+    release.send(()).unwrap();
+    let first = first.join().unwrap().unwrap_err();
+    let cause = |error: &MutationError| match error {
+        MutationError::Store { source, .. } => source.to_string(),
+        other => other.to_string(),
+    };
+    assert!(
+        matches!(
+            &second,
+            MutationError::Store {
+                source: StoreError::ProcessMemoryLimit { .. },
+                ..
+            }
+        ),
+        "the second build stops at the limit: {}",
+        cause(&second)
+    );
+    assert!(
+        matches!(
+            &first,
+            MutationError::Store {
+                source: StoreError::MemoryUnreadable { .. },
+                ..
+            }
+        ),
+        "the first write keeps its own build's cause: {}",
+        cause(&first)
+    );
+}
+
 /// Spec: the blocked preparation of one repository leaves another repository's write
 /// free to finish. A write may start its own repository's preparation ahead of startup.
 #[test]

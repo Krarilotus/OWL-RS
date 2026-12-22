@@ -17,6 +17,7 @@ use super::{Table, load};
 const OBJECT_DATA: [EntityKind; 2] = [EntityKind::ObjectProperty, EntityKind::DataProperty];
 const OBJECT_ANNOTATION: [EntityKind; 2] =
     [EntityKind::ObjectProperty, EntityKind::AnnotationProperty];
+const DATA_ANNOTATION: [EntityKind; 2] = [EntityKind::DataProperty, EntityKind::AnnotationProperty];
 const CLASS_DATATYPE: [EntityKind; 2] = [EntityKind::Class, EntityKind::Datatype];
 
 /// A name used as two kinds: its local name in `ex:`, the kinds, whether an axiom names it.
@@ -564,4 +565,135 @@ fn each_kind_takes_its_treatment() {
         ],
         "as set"
     );
+}
+
+/// `n` object assertions of `:p`, each between fresh individuals, in the functional syntax.
+fn object_assertions(n: usize) -> String {
+    (0..n)
+        .map(|i| format!("ObjectPropertyAssertion(:p :a{i} :b{i})\n"))
+        .collect()
+}
+
+/// Spec (§5.8.1; [`TwoKinds::by_axiom`]: a name is named by an axiom where anything other
+/// than an assertion gives it one of its two kinds): a property in 200 object assertions and
+/// one data assertion is of two kinds; an object property domain makes the pair named by an
+/// axiom, whether it comes before the assertions or after them, and without it the pair is
+/// named by assertions alone. However often a kind repeats, the report is the same.
+#[test]
+fn repeated_assertions_keep_whether_an_axiom_names_a_name_of_two_kinds() {
+    let objects = object_assertions(200);
+    let data = "DataPropertyAssertion(:p :a0 \"v\")";
+    let domain = "ObjectPropertyDomain(:p :C)";
+    for (what, axioms, by_axiom) in [
+        (
+            "the domain after",
+            format!("{objects}{data}\n{domain}"),
+            true,
+        ),
+        (
+            "the domain before",
+            format!("{domain}\n{objects}{data}"),
+            true,
+        ),
+        ("no domain", format!("{objects}{data}"), false),
+    ] {
+        assert_eq!(
+            functional("", "Class", &axioms),
+            [("p".to_owned(), OBJECT_DATA, by_axiom)],
+            "{what}"
+        );
+    }
+}
+
+/// Spec (§5.8.1; a restriction or a set operator in an assertion's class is read as an axiom
+/// reads it): a class in 200 class assertions, alone and inside an intersection, that is also
+/// a data property's range is one report of a class used as a datatype, and without the range
+/// there is none. A property in 200 assertions' restrictions and in one data assertion is of
+/// two kinds named by an axiom: the restriction is read as an axiom's.
+#[test]
+fn repeated_class_assertions_keep_each_kind_of_their_names() {
+    let classes: String = (0..200)
+        .map(|i| {
+            format!("ClassAssertion(:C :a{i}) ClassAssertion(ObjectIntersectionOf(:C :E) :b{i})\n")
+        })
+        .collect();
+    assert_eq!(
+        functional("", "Class", &format!("{classes}DataPropertyRange(:d :C)")),
+        [("C".to_owned(), CLASS_DATATYPE, true)],
+        "with the range"
+    );
+    assert_eq!(
+        functional("", "Class", &classes),
+        Vec::<Report>::new(),
+        "without the range"
+    );
+    let restrictions: String = (0..200)
+        .map(|i| format!("ClassAssertion(ObjectSomeValuesFrom(:p :D) :a{i})\n"))
+        .collect();
+    assert_eq!(
+        functional(
+            "",
+            "Class",
+            &format!("{restrictions}DataPropertyAssertion(:p :a0 \"v\")")
+        ),
+        [("p".to_owned(), OBJECT_DATA, true)],
+        "a restriction's property"
+    );
+}
+
+/// Spec (§5.8.1): a name used as two kinds by assertions alone is one report, named by no
+/// axiom, however many assertions use it: 1,000 literal values and 1,000 IRI values of
+/// `ex:creator`, interleaved.
+#[test]
+fn a_name_of_two_kinds_in_many_assertions_is_one_report() {
+    let statements: String = (0..1000)
+        .map(|i| format!("ex:a{i} ex:creator \"n{i}\" . ex:b{i} ex:creator ex:n{i} .\n"))
+        .collect();
+    assert_eq!(
+        turtle(&statements),
+        [("creator".to_owned(), OBJECT_DATA, false)]
+    );
+}
+
+/// Spec ([`two_kinds`]: the report is by term, then pair, the pairs in the order of
+/// [`nrese_owl::typing::PAIRS`]): 50 names each declared an object and a data property, and
+/// one declared an object, a data and an annotation property, give one report each, in
+/// ascending term order, and the third name its three pairs in the order of `PAIRS`
+/// (object/data, object/annotation, data/annotation).
+#[test]
+fn the_report_is_by_term_then_by_pair() {
+    let mut text = String::from("Prefix(:=<http://example.com/>)\nOntology(\n");
+    for i in 0..50 {
+        text.push_str(&format!(
+            "Declaration(ObjectProperty(:p{i})) Declaration(DataProperty(:p{i}))\n"
+        ));
+    }
+    text.push_str(
+        "Declaration(ObjectProperty(:q)) Declaration(DataProperty(:q)) \
+         Declaration(AnnotationProperty(:q))\n)",
+    );
+    let mut table = Table::default();
+    let (ontology, _) = read_functional(&text, &mut table);
+    let term = |name: &str| {
+        table
+            .iri(&format!("http://example.com/{name}"))
+            .expect(name)
+    };
+    let q = term("q");
+    let mut expected: Vec<(Term, [EntityKind; 2])> = (0..50)
+        .map(|i| (term(&format!("p{i}")), OBJECT_DATA))
+        .collect();
+    expected.sort_by_key(|&(t, _)| t);
+    let at = expected.partition_point(|&(t, _)| t < q);
+    for (k, kinds) in [OBJECT_DATA, OBJECT_ANNOTATION, DATA_ANNOTATION]
+        .into_iter()
+        .enumerate()
+    {
+        expected.insert(at + k, (q, kinds));
+    }
+    let found: Vec<(Term, [EntityKind; 2])> = two_kinds(&ontology)
+        .into_iter()
+        .map(|t| (t.term, t.kinds))
+        .collect();
+    assert_eq!(found, expected);
 }

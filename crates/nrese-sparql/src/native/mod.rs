@@ -63,6 +63,8 @@ mod join_order_tests;
 #[cfg(test)]
 mod lone_pattern_tests;
 #[cfg(test)]
+mod mask_components_tests;
+#[cfg(test)]
 mod optimise_tests;
 #[cfg(test)]
 mod overlap_tests;
@@ -86,6 +88,8 @@ mod substitute;
 mod triple_joins;
 mod triple_terms;
 pub(crate) mod typed_results;
+#[cfg(test)]
+mod update_parity_tests;
 pub(crate) mod value;
 #[cfg(test)]
 mod vector_budget_tests;
@@ -295,6 +299,7 @@ fn run(
             let made = construct(
                 snapshot,
                 &ctx.budget,
+                &ctx.evaluator,
                 computed,
                 solutions,
                 &template,
@@ -350,7 +355,7 @@ impl<I: Iterator> Iterator for Holding<I> {
 }
 
 /// Runs `query`, recording each operator ([`PlanStep`]); returns the rewrites that changed
-/// the query ([`optimise`]), the steps and the number of solutions (triples for CONSTRUCT
+/// the query ([`optimised`]), the steps and the number of solutions (triples for CONSTRUCT
 /// and DESCRIBE).
 pub(crate) fn explain(
     snapshot: &Snapshot,
@@ -382,6 +387,7 @@ pub(crate) fn explain(
             construct(
                 snapshot,
                 &ctx.budget,
+                &ctx.evaluator,
                 computed,
                 solutions,
                 &template,
@@ -483,7 +489,11 @@ pub(crate) fn write_results(
             Err(error) => return Some(Err(error.into())),
         },
     };
-    let (solutions, form) = match evaluated {
+    // A triple term past the ceiling the query would build: refused before the first byte.
+    let (solutions, form) = match evaluated.and_then(|evaluated| {
+        ctx.built_within()?;
+        Ok(evaluated)
+    }) {
         Ok(evaluated) => evaluated,
         Err(error) => return Some(Err(QueryEvaluationError::from(error).into())),
     };
@@ -572,7 +582,8 @@ impl QuadChanges {
 /// replaces it. Templates
 /// are filled as SPARQL 1.1 Update §3.1.3 says: a quad with an unbound or ill-placed term (a literal
 /// subject or graph, a non-IRI predicate) is skipped, and inserted blank nodes are fresh per
-/// solution.
+/// solution. The changes are charged to `writes`, the `WHERE` to `options`' memory.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn delete_insert(
     snapshot: &Snapshot,
     pattern: &GraphPattern,
@@ -581,28 +592,30 @@ pub(crate) fn delete_insert(
     using: Option<&nrese_sparql_syntax::algebra::QueryDataset>,
     base: Option<&nrese_rdf::Iri<String>>,
     options: &QueryOptions,
+    writes: &nrese_exec::Envelope,
 ) -> Result<QuadChanges, QueryEvaluationError> {
     use nrese_sparql_syntax::term::{GraphNamePattern, GroundTermPattern};
-    let rewritten;
-    let pattern = if triple_terms::has_open(pattern) {
-        rewritten = triple_terms::rewrite(pattern);
-        &rewritten
-    } else {
-        pattern
+    // The WHERE is read where it stands, as a query's pattern is: copied only where a pass
+    // changes it ([`optimised`]), a rewrite handed on as its own, so the tree it supersedes
+    // is dropped.
+    let pattern = match triple_terms::has_open(pattern) {
+        true => Cow::Owned(triple_terms::rewrite(pattern)),
+        false => Cow::Borrowed(pattern),
     };
-    if let Some(what) = unsupported_part(pattern) {
+    if let Some(what) = unsupported_part(&pattern) {
         return Err(QueryEvaluationError::Unsupported(what));
     }
-    let as_written = search::as_written(pattern, options);
+    let as_written = search::as_written(&pattern, options);
     let mut ctx = Context::in_mode(snapshot, options, using, base, as_written);
     ctx.draws = pattern.find(&mut pushdown::draw);
+    ctx.calls_required = sideways::calls_required_service(&pattern, true);
     let pattern = match as_written {
-        true => pattern.clone(),
-        false => optimise(pattern.clone(), &mut Vec::new(), &ctx)?,
+        true => pattern,
+        false => optimised(pattern, &mut Vec::new(), &ctx)?,
     };
     ctx.check_scoped_operators(&pattern)?;
     let solutions = ctx.eval(&pattern)?;
-    let mut changes = QuadChanges::new(&ctx.budget);
+    let mut changes = QuadChanges::new(&Arc::new(writes.part()));
     let memory = QueryEvaluationError::MemoryLimit;
     let computed = std::mem::take(&mut *ctx.computed.borrow_mut());
     let table = &solutions.table;
@@ -771,7 +784,7 @@ fn index_answer(
     answer().transpose()
 }
 
-/// The pattern of a query the native executor runs, as it runs it ([`optimise`]), the
+/// The pattern of a query the native executor runs, as it runs it ([`optimised`]), the
 /// query form, and the rewrites that changed it: the one preparation every delivery of the
 /// answer reads (results, typed results, the direct writer, EXPLAIN and its plan), so a
 /// request option holds in all of them. Pre-bound variables are put in last
@@ -860,6 +873,16 @@ fn native_pattern<'q>(
     Ok((pattern, form, rewrites, ql_report))
 }
 
+/// [`optimised`] of an owned pattern: the passes' tests.
+#[cfg(test)]
+fn optimise(
+    pattern: GraphPattern,
+    fired: &mut Vec<&'static str>,
+    ctx: &Context<'_>,
+) -> Result<GraphPattern, BudgetExceeded> {
+    optimised(Cow::Owned(pattern), fired, ctx).map(Cow::into_owned)
+}
+
 /// The rewrites the executor applies to a query's (or an update's) pattern, in order;
 /// `fired` gets the name of each that changed it, for EXPLAIN.
 ///
@@ -875,16 +898,9 @@ fn native_pattern<'q>(
 /// and building, lowering and comparing its plan was most of a microsecond query's
 /// preparation (entities COUNT: 1 µs on main, 3–4 µs with the passes, 10 Nov 2026). One
 /// search answers all three, again only after a pass changed the pattern.
-fn optimise(
-    pattern: GraphPattern,
-    fired: &mut Vec<&'static str>,
-    ctx: &Context<'_>,
-) -> Result<GraphPattern, BudgetExceeded> {
-    optimised(Cow::Owned(pattern), fired, ctx).map(Cow::into_owned)
-}
-
-/// [`optimise`], copying a borrowed pattern only where a pass changes it. The copies of a
-/// filter pushed down are the query's to hold, charged to its budget before they are made.
+///
+/// A borrowed pattern is copied only where a pass changes it. The copies of a filter pushed
+/// down are the query's to hold, charged to its budget before they are made.
 fn optimised<'q>(
     mut pattern: Cow<'q, GraphPattern>,
     fired: &mut Vec<&'static str>,
@@ -1054,10 +1070,13 @@ enum TemplateTerm {
 /// The triples of `template` instantiated with every solution (SPARQL 1.1 §16.2): template
 /// blank nodes are fresh per solution, triples with an unbound or ill-placed term (a
 /// literal subject, a non-IRI predicate) are skipped, and repeated triples without blank
-/// nodes are emitted once (the memory of emitted triples is bounded).
+/// nodes are emitted once (the memory of emitted triples is bounded). A template triple term
+/// is built by `evaluator` ([`Evaluator::triple`]): past the ceiling, its refusal is
+/// recorded there, and `check` gives it.
 fn construct<'a>(
     snapshot: &'a Snapshot,
     budget: &'a Budget,
+    evaluator: &'a Evaluator,
     computed: Vec<Term>,
     solutions: Solutions,
     template: &[TriplePattern],
@@ -1089,17 +1108,23 @@ fn construct<'a>(
     // `index`-th triple of row `row`, with the row's fresh blank nodes.
     let (mut row, mut index) = (0, 0);
     let mut fresh: Vec<nrese_rdf::BlankNode> = Vec::new();
+    // One check more at the end, of the refusal alone: a term past the ceiling in the last
+    // rows, after the last periodic check. Cancellation is the periodic checks' alone.
+    let mut last_check = true;
     std::iter::from_fn(move || {
         loop {
             if row >= table.len() {
-                return None;
+                let refused = std::mem::take(&mut last_check).then(|| evaluator.refusal());
+                return refused
+                    .flatten()
+                    .map(|refused| Err(QueryEvaluationError::TermTooDeep(refused).into()));
             }
             // One check per row, and one per 256 entries of a wide template; an error
             // ends the iteration.
             if index % 256 == 0
                 && let Err(error) = check()
             {
-                row = table.len();
+                (row, last_check) = (table.len(), false);
                 return Some(Err(error));
             }
             if index == 0 {
@@ -1116,31 +1141,31 @@ fn construct<'a>(
                 term: &TemplateTerm,
                 column: &dyn Fn(usize) -> Option<Term>,
                 fresh: &[nrese_rdf::BlankNode],
+                evaluator: &Evaluator,
             ) -> Option<Term> {
+                let value = |term| template_value(term, column, fresh, evaluator);
                 match term {
                     TemplateTerm::Constant(term) => Some(term.clone()),
                     TemplateTerm::Column(c) => column(*c),
                     TemplateTerm::Unbound => None,
                     TemplateTerm::Fresh(i) => Some(fresh[*i].clone().into()),
                     TemplateTerm::Triple(parts) => {
-                        let subject = match template_value(&parts[0], column, fresh)? {
+                        let subject = match value(&parts[0])? {
                             Term::NamedNode(n) => nrese_rdf::NamedOrBlankNode::from(n),
                             Term::BlankNode(b) => b.into(),
                             Term::Literal(_) | Term::Triple(_) => return None,
                         };
-                        let Term::NamedNode(predicate) = template_value(&parts[1], column, fresh)?
-                        else {
+                        let Term::NamedNode(predicate) = value(&parts[1])? else {
                             return None;
                         };
-                        let object = template_value(&parts[2], column, fresh)?;
-                        // Past the ceiling, no triple: an illegal RDF construct, never built.
-                        expr::triple_within(subject, predicate, object).ok()
+                        // Past the ceiling, never built: the request's refusal.
+                        evaluator.triple(subject, predicate, value(&parts[2])?)
                     }
                 }
             }
             let current = row;
             let column = |c: usize| decode(snapshot, &computed, table.get(current, c));
-            let value = |term: &TemplateTerm| template_value(term, &column, &fresh);
+            let value = |term: &TemplateTerm| template_value(term, &column, &fresh, evaluator);
             let subject = match value(s) {
                 Some(Term::NamedNode(n)) => nrese_rdf::NamedOrBlankNode::from(n),
                 Some(Term::BlankNode(b)) => nrese_rdf::NamedOrBlankNode::from(b),
@@ -1159,7 +1184,7 @@ fn construct<'a>(
                 let copy = triple_heap(&triple)
                     .saturating_add(2 * std::mem::size_of::<nrese_rdf::Triple>());
                 if let Err(refused) = held.take(copy) {
-                    row = table.len();
+                    (row, last_check) = (table.len(), false);
                     return Some(Err(QueryEvaluationError::MemoryLimit(refused).into()));
                 }
                 if !emitted.insert(triple.clone()) {
@@ -1619,6 +1644,10 @@ struct Context<'a> {
     /// walk where its mode is decided; `true` for a context made without a query, whose
     /// places then walk their part ([`Self::draws_in`]).
     draws: bool,
+    /// Whether the query's pattern calls an endpoint without `SILENT` anywhere, found once
+    /// where its mode is decided: every fold of a join's inputs then keeps their written order
+    /// ([`Context::fold_inputs`]), so that no reordered rows leave such a call unmade.
+    calls_required: bool,
     /// [`QueryOptions::cross_chunk_rows`].
     cross_chunk_rows: usize,
     /// [`QueryOptions::stream_rows`].
@@ -1754,6 +1783,7 @@ impl<'a> Context<'a> {
         let (dataset, base) = (query_dataset(query), query_base(query));
         let mut ctx = Self::in_mode(snapshot, options, dataset, base, as_written);
         ctx.draws = pattern.find(&mut pushdown::draw);
+        ctx.calls_required = sideways::calls_required_service(pattern, true);
         ctx
     }
 
@@ -1839,6 +1869,7 @@ impl<'a> Context<'a> {
             store_default,
             as_written,
             draws: true,
+            calls_required: false,
             spatial_rewrite: !options.geosparql_stated_only,
             cross_chunk_rows: options.cross_chunk_rows.unwrap_or(CROSS_CHUNK_ROWS).max(1),
             stream_rows: options.stream_rows,
@@ -1985,9 +2016,11 @@ impl<'a> Context<'a> {
         }
     }
 
-    /// Fails a cancelled query, and one a read refused memory to: what it read since may
-    /// be incomplete ([`Snapshot::reading_within`]).
+    /// Fails a cancelled query, one a read refused memory to: what it read since may be
+    /// incomplete ([`Snapshot::reading_within`]), and one that would build a triple term past
+    /// the ceiling ([`Self::built_within`]).
     fn check(&self) -> NativeResult<()> {
+        self.built_within()?;
         if self.tables_unbalanced.get() {
             return Err(QueryEvaluationError::Unexpected(
                 "a table's charge was released by a save point it was not made in".to_owned(),
@@ -2006,6 +2039,16 @@ impl<'a> Context<'a> {
             .cancellation
             .as_ref()
             .map_or(Ok(()), CancellationToken::check)?)
+    }
+
+    /// Fails a request that would build a triple term past the ceiling
+    /// ([`Evaluator::triple`]): refused whole, before any part of its evaluation is kept or
+    /// written.
+    fn built_within(&self) -> NativeResult<()> {
+        match self.evaluator.refusal() {
+            Some(refused) => Err(QueryEvaluationError::TermTooDeep(refused).into()),
+            None => Ok(()),
+        }
     }
 
     /// One solution without bindings (an empty group's), made as every table is
@@ -2511,8 +2554,8 @@ impl<'a> Context<'a> {
         };
         // A triple term's part or `TRIPLE(…)` on ids ([`fast::IdTerm`]); other rows and
         // expressions by the generic evaluator.
-        let on_ids = fast::compile_term(&plain, &self.snapshot)
-            .filter(|term| matches!(term, fast::IdTerm::Part(..) | fast::IdTerm::Triple(_)));
+        let on_ids = fast::compile_term(&plain, &self.snapshot, false)
+            .filter(|term| matches!(term, fast::IdTerm::Part(..) | fast::IdTerm::Triple(..)));
         let value = |row: usize| -> NativeResult<u64> {
             if let Some(term) = &on_ids {
                 let value = |v: &Variable| {
@@ -2520,7 +2563,7 @@ impl<'a> Context<'a> {
                         .column(v)
                         .map_or(UNDEF, |c| solutions.table.get(row, c))
                 };
-                match term.value(&value, &self.snapshot) {
+                match term.value(&value, &self.snapshot, &self.evaluator) {
                     fast::Id::Stored(id) => return Ok(id.raw()),
                     fast::Id::Error => return Ok(UNDEF),
                     fast::Id::Absent | fast::Id::Unknown => {}
@@ -3282,6 +3325,34 @@ impl<'a> Context<'a> {
             result = self.filter_bound(result, filters)?;
             return self.bgp_from(result, &rest, filters);
         }
+        // Fast path for a single-triple BGP with no hints, filters, limit, trace, or cache:
+        // scans directly without allocating join-planning vectors (`scans`, `ranged`, `counts`,
+        // `planned`, `links`, `plan`, `given`).
+        if triples.len() == 1
+            && hints.is_empty()
+            && filters.is_empty()
+            && limit.is_none()
+            && self.trace.is_none()
+            && self.cache.is_none()
+        {
+            return match self.scan_pattern(&triples[0]) {
+                Some(scan) => self.scan(&scan, None),
+                None => {
+                    let mut vars = Vec::new();
+                    for v in triple_variables(&triples[0]) {
+                        if !vars.contains(&v) {
+                            vars.push(v);
+                        }
+                    }
+                    let width = vars.len();
+                    Ok(Solutions {
+                        vars,
+                        table: IdTable::new(width),
+                        ordered: false,
+                    })
+                }
+            };
+        }
         let mut scans = Vec::with_capacity(triples.len());
         for triple in triples {
             match self.scan_pattern(triple) {
@@ -3803,14 +3874,23 @@ impl<'a> Context<'a> {
         triples: &[TriplePattern],
         filters: &mut Vec<(&Expression, Vec<Variable>)>,
     ) -> NativeResult<Solutions> {
-        // GeoSPARQL relations (`spatial`) join after the other patterns.
+        // GeoSPARQL relations (`spatial`) join after the other patterns, unless none of those
+        // shares a column with the rows: then a relation that does joins first.
         if let Some((first, later, rest)) = self.spatial_split(triples) {
+            let shares =
+                |t: &TriplePattern| triple_variables(t).iter().any(|v| result.vars.contains(v));
+            let mut spatial: Vec<&TriplePattern> = first.iter().chain(&later).collect();
+            let lead =
+                (spatial.iter().position(|t| shares(t))).filter(|_| !rest.iter().any(shares));
+            if let Some(i) = lead {
+                result = self.spatial_join(result, spatial.remove(i))?;
+            }
             let mut result = if rest.is_empty() {
                 result
             } else {
                 self.bgp_from(result, &rest, filters)?
             };
-            for triple in first.iter().chain(&later) {
+            for triple in spatial {
                 result = self.spatial_join(result, triple)?;
             }
             let bound: Vec<Variable> = result
@@ -4958,19 +5038,28 @@ impl<'a> Context<'a> {
         let pattern = scan.quad_pattern();
         let permutation = scan.permutation_for(sort_var);
         let vars = scan.vars();
-        let columns_of: Vec<Vec<usize>> = vars
-            .iter()
-            .map(|v| (0..4).filter(|&i| scan.slots[i].is_var(v)).collect())
-            .collect();
         let merged = scan.merged();
         // One run, no deletions, nothing to merge: whole columns, decoded a block at a time.
         if !merged && !scan.repeats_variable() {
-            let components: Vec<usize> = columns_of.iter().map(|positions| positions[0]).collect();
+            let mut components = [0usize; 4];
+            let mut n_components = 0usize;
+            for i in 0..4 {
+                if matches!(scan.slots[i], Slot::Var(_)) {
+                    components[n_components] = i;
+                    n_components += 1;
+                }
+            }
             // Charged before they are decoded ([`Snapshot::scan_columns_in`]): the table
             // takes over their charge.
             if let Some(columns) = self
                 .snapshot
-                .scan_columns_in(self.model, &pattern, permutation, &components, &self.budget)
+                .scan_columns_in(
+                    self.model,
+                    &pattern,
+                    permutation,
+                    &components[..n_components],
+                    &self.budget,
+                )
                 .map_err(QueryEvaluationError::MemoryLimit)?
             {
                 #[cfg(test)]
@@ -4980,7 +5069,7 @@ impl<'a> Context<'a> {
                     let rows = exact_count(self.snapshot.count_in(self.model, &pattern))? as usize;
                     let table = IdTable::from_rows(0, std::iter::repeat_n(&[][..], rows));
                     return self.produced(Solutions {
-                        vars: vars.clone(),
+                        vars,
                         table: table.assume_sorted_by(sorted),
                         ordered: false,
                     });
@@ -4989,7 +5078,7 @@ impl<'a> Context<'a> {
                 return self.holding(
                     held,
                     Solutions {
-                        vars: vars.clone(),
+                        vars,
                         table: IdTable::from_columns(columns).assume_sorted_by(sorted),
                         ordered: false,
                     },
@@ -4999,6 +5088,10 @@ impl<'a> Context<'a> {
         if vars.is_empty() {
             return self.scan_without_columns(scan, permutation);
         }
+        let columns_of: Vec<Vec<usize>> = vars
+            .iter()
+            .map(|v| (0..4).filter(|&i| scan.slots[i].is_var(v)).collect())
+            .collect();
         // Rows known only as they are read: each column charged before it grows.
         let mut columns = scan_columns::Columns::new(&self.budget, vars.len());
         let mut row = vec![0u64; vars.len()];
@@ -5801,6 +5894,10 @@ impl<'a> Context<'a> {
     /// charged before it is made, however many the query names. The result keeps the
     /// charge, of exactly its bytes.
     fn project(&self, solutions: Solutions, variables: &[Variable]) -> NativeResult<Solutions> {
+        if solutions.vars == variables {
+            self.check()?;
+            return Ok(solutions);
+        }
         // The input's columns that move: the first named by each variable, each once.
         let mut moved: Vec<usize> = variables
             .iter()
@@ -7333,10 +7430,10 @@ struct FilterMask<'a> {
 
 impl FilterMask<'_> {
     /// Whether each row of `rows` passes. Compiled filters read the dictionary under one
-    /// read lock for all the rows ([`Snapshot::with_views`]), not one per row.
+    /// read lock for all the rows ([`Snapshot::with_views_and_components`]), not one per row.
     fn rows(&self, rows: Range<usize>, term: &dyn Fn(u64) -> Option<Term>) -> Vec<bool> {
         let table = &self.solutions.table;
-        self.snapshot.with_views(|view| {
+        self.snapshot.with_views_and_components(|view, components| {
             rows.map(|row| {
                 let decided = self.compiled.map(|fast| {
                     let value = |v: &Variable| {
@@ -7344,7 +7441,7 @@ impl FilterMask<'_> {
                             .column(v)
                             .map_or(UNDEF, |c| table.get(row, c))
                     };
-                    fast.eval(&value, view, self.snapshot)
+                    fast.eval(&value, view, components, self.snapshot, self.evaluator)
                 });
                 match decided {
                     Some(fast::Tri::True) => true,
@@ -8053,18 +8150,19 @@ impl ScanPattern {
     }
 
     fn repeats_variable(&self) -> bool {
-        let mut names: Vec<&Variable> = self
-            .slots
-            .iter()
-            .filter_map(|s| match s {
-                Slot::Var(v) => Some(v),
-                Slot::Const(_) | Slot::Merged => None,
-            })
-            .collect();
-        let before = names.len();
-        names.sort_by_key(|v| v.as_str());
-        names.dedup();
-        names.len() != before
+        for i in 0..self.slots.len() {
+            let Slot::Var(a) = &self.slots[i] else {
+                continue;
+            };
+            for slot in &self.slots[i + 1..] {
+                if let Slot::Var(b) = slot
+                    && a == b
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// A permutation whose free part starts with `sort_var`, if one exists; any usable one

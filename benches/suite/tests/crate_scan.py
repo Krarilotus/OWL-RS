@@ -33,7 +33,7 @@ class CrateScan(unittest.TestCase):
             names |= set(re.findall(r'(?:option_env|env)!\(\s*"([A-Za-z0-9_]+)"', path.read_text(encoding="utf-8")))
         for path in ROOT.glob("crates/**/build.rs"):
             names |= set(re.findall(r'env::var(?:_os)?\(\s*"([A-Za-z0-9_]+)"', path.read_text(encoding="utf-8")))
-        self.assertIn("NRESE_BUILD_REVISION", names)  # the scan finds today's one (draft_check.rs)
+        self.assertIn("NRESE_BUILD_REVISION", names)  # the scan finds today's one (nrese-server's lib.rs)
         for name in sorted(names):
             if not CARGO_SETS.match(name):
                 with self.subTest(name):

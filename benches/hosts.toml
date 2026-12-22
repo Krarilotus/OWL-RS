@@ -17,8 +17,10 @@
 # The overlay's [host.NAME]: `hostname`/`ssh` (how a driver knows where it runs), `assets`, `has`
 # (docker, java: a case's needs the driver checks), `cpus`, and `config`, the host's
 # configurations, newest first, each from `since` (local time): what changes timings (toolchain,
-# CPU governor, profiling, page-cache control). compare refuses to set runs of two configurations
-# side by side (suitekit/compare.py), or of two overlays (a run records the overlay content digest).
+# CPU governor, profiling, page-cache control, `background`: the desktop indexers it keeps). compare
+# refuses to set runs of two configurations side by side (suitekit/compare.py), or of two overlays (a
+# run records the overlay content digest). A timed block runs only where the host is in its declared
+# `governor` and `background` (fast.py undeclared_host(), benches/PROTOCOL.md §5).
 # The overlay's [fleet]: lists of host keys OWL-RS's own scripts choose among the fleet's hosts,
 # each read by the script its comment names (hosts.py fleet NAME). An explicit [] permits an empty
 # policy; admission stops when the source or requested list is absent.

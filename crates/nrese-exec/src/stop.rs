@@ -30,6 +30,13 @@ use crate::narrow::RepresentationLimit;
 /// ontology, the ABox or a product of sizes.
 pub const POLL_UNITS: u32 = 4096;
 
+/// The size from which an allocation known before it is made is admitted against the
+/// process's room read then ([`crate::memory::MemoryWatch::room`]); a smaller one goes on the
+/// latest memory sample. So each admitted step goes less than this past that sample: a step
+/// bounded by one input structure, the rule [`POLL_UNITS`] keeps between two polls. Steps
+/// within one sampling interval add up, as any polled walk's work does.
+pub const ROOM_GRAIN: usize = 1 << 20;
+
 /// Why work stopped: a refused charge, a row limit, cancellation (a passed deadline too), or
 /// a value past what its representation can hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

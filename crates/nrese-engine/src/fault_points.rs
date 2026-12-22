@@ -10,6 +10,66 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 
+/// What `f` returns, and the warning events it wrote on this thread for merges during a
+/// reopen or restore that found `budgets.compaction_memory` below its floor: each event's
+/// message, in order. The events are read as a log subscriber sees them, so an event left
+/// out or written twice shows.
+pub fn below_floor_warnings<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
+    let events = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let subscriber = Warnings(std::sync::Arc::clone(&events));
+    let result = tracing::subscriber::with_default(subscriber, f);
+    let events = events.lock().clone();
+    (result, events)
+}
+
+/// The warning events' messages that start with the below-floor warning's first words.
+struct Warnings(std::sync::Arc<Mutex<Vec<String>>>);
+
+const BELOW_FLOOR_WARNING: &str =
+    "a compaction while the store was reopened or restored was below the floor";
+
+struct Message(String);
+
+impl tracing::field::Visit for Message {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "message" {
+            self.0 = value.to_owned();
+        }
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.0 = format!("{value:?}");
+        }
+    }
+}
+
+impl tracing::Subscriber for Warnings {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() == tracing::Level::WARN
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut message = Message(String::new());
+        event.record(&mut message);
+        if message.0.starts_with(BELOW_FLOOR_WARNING) {
+            self.0.lock().push(message.0);
+        }
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
 static BULK_INSTALL_FAILURES: Mutex<std::collections::BTreeSet<PathBuf>> =
     Mutex::new(std::collections::BTreeSet::new());
 

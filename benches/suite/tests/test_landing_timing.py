@@ -321,6 +321,23 @@ class LandingReport(unittest.TestCase):
                     self.assertIn("does not match", error)
                     self.assertFalse((root / ("other-" + field) / "release-gate.json").exists())
 
+    def test_a_round_one_whose_summary_isnt_watched_and_quiet_never_pairs(self):
+        """Spec (timing-guard review r1, S5): a round one saved before the watch could bring the
+        timings of a block disturbed twice into the pair. Its summary must read quiet; one without a
+        reading is refused, and the same round with its quiet reading pairs as before."""
+        loss = [0.05 + i * 0.001 for i in range(UNITS)]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, first = self.report(root / "first", loss)
+            path = root / "first" / "release-gate.json"
+            self.assertEqual(first["watch"], "quiet")
+            path.write_text(json.dumps({k: v for k, v in first.items() if k != "watch"}), encoding="utf-8")
+            _, error = self.report(root / "unwatched", loss, round_number=1, first=path)
+            self.assertIn("round 1 report: unwatched: regenerate it from its passes", error)
+            path.write_text(json.dumps(first), encoding="utf-8")
+            _, paired = self.report(root / "quiet", loss, round_number=1, first=path)
+        self.assertEqual(paired["confirmed"], [MEASURED])
+
     def pair_report(self, round_number, change=None, **plan):
         timed = measured_passes([0.05 + i * 0.001 for i in range(UNITS)], round_number=round_number)
         if change:

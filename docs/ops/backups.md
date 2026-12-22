@@ -125,6 +125,11 @@ From an image (`backups/<seconds>/` of the data directory, or a copy elsewhere):
    the restored directory, check `/readyz` again and switch the traffic. The image brings the
    default repository's statements only: users, other repositories, stored settings and
    namespaces come back from a copy of the data directory, or are set up again.
+6. From here on, the restored directory's log is a history of its own. Take an
+   [image](#image-backups) of it once it serves. If you copy its log archive elsewhere
+   ([`store.wal_archive`](config-reference.md#store.wal_archive)), copy it to a new place, and
+   keep the old directory's copy apart. A later restore of this server takes one of its images and
+   its own log: its `wal-archive/` and `wal/`, or their copy, without the old directory's.
 
 ## A complete drill
 

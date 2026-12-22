@@ -64,6 +64,7 @@ impl State {
         proof: bool,
         keys: &mut KeySupports,
         stop: &dyn Fn() -> bool,
+        countdown: &mut Countdown<'_>,
     ) -> StoreResult<()> {
         let compiled = self.kernel(proof);
         let fixed = self.fixed_atoms(key, proof, stop)?;
@@ -84,8 +85,7 @@ impl State {
         } else {
             source.closure.as_ref()
         };
-        ABox::keys_at(compiled, key, closure, atoms(), keys);
-        Ok(())
+        ABox::keys_at(compiled, key, closure, atoms(), keys, countdown)
     }
 
     pub(super) fn kernel(&self, proof: bool) -> &Compiled {
@@ -398,7 +398,8 @@ impl State {
         stop: &dyn Fn() -> bool,
     ) -> StoreResult<KeySupports> {
         let mut keys = KeySupports::new();
-        self.kernel(proof).schema_keys(&mut keys);
+        let mut countdown = Countdown::new(stop)?;
+        self.kernel(proof).schema_keys(&mut keys, &mut countdown)?;
         let mut fixed = BTreeMap::new();
         let mut virtual_sources = Vec::new();
         for key in self.schema.fixed.sources.keys() {
@@ -471,6 +472,7 @@ impl State {
                     charge,
                     &mut binding,
                     stop,
+                    &mut countdown,
                 )?;
             }
         }
@@ -487,6 +489,7 @@ impl State {
                 charge,
                 &mut scratch.map(Reservation::new),
                 stop,
+                &mut countdown,
             )?;
         }
         Ok(keys)
@@ -505,6 +508,7 @@ impl State {
         charge: &mut BuildCharge,
         binding: &mut Option<Reservation<&Budget>>,
         stop: &dyn Fn() -> bool,
+        countdown: &mut Countdown<'_>,
     ) -> StoreResult<()> {
         let name = source_name(key);
         for clause in self.fixed_clauses(key, proof) {
@@ -521,12 +525,12 @@ impl State {
                 _ => {}
             }
         }
-        pairs.edge_keys(self.kernel(proof), keys, stop)?;
+        pairs.edge_keys(self.kernel(proof), keys, stop, countdown)?;
         if !source.atoms.is_empty() || self.schema.fixed.sources.contains_key(key) {
             if !proof {
                 self.close(&mut source, key, stop)?;
             }
-            self.source_keys(&source, key, proof, keys, stop)?;
+            self.source_keys(&source, key, proof, keys, stop, countdown)?;
         }
         if !proof {
             source.degree += self.fixed_degree(key);

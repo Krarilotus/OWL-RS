@@ -22,6 +22,7 @@
 //! is the least of them by its text, the same in every load order.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::Rc;
 
 use nrese_engine::{GraphSelector, QuadPattern, ReadModel, Snapshot, TermId};
 use nrese_owl::ql::{Basic, Closure, Limits, Role, Tbox};
@@ -270,6 +271,8 @@ struct Rules {
     transitive: HashSet<u64>,
     /// `links ⊑ sup`, two or more links.
     chains: Vec<(Vec<ObjProp>, ObjProp)>,
+    /// Per property, the chains whose `sup` is it or its inverse, in their order.
+    chains_of: HashMap<u64, Vec<usize>>,
 }
 
 impl Rules {
@@ -315,6 +318,8 @@ impl Rules {
                     r.conclude(o, None, *c, name);
                 }
                 Axiom::SubObjectPropertyOf(chain, sup) if chain.len() > 1 => {
+                    let of = r.chains_of.entry(sup.named()).or_default();
+                    of.push(r.chains.len());
                     r.chains.push((chain.clone(), *sup));
                 }
                 Axiom::ObjectCharacteristic(Characteristic::Transitive, p) => {
@@ -364,6 +369,8 @@ impl Rules {
         self.right(o, body, right, name);
     }
 
+    /// `body ⊑ e`: the parts of intersections are read in a loop, in order, however deep
+    /// they nest.
     fn right(
         &mut self,
         o: &Ontology,
@@ -371,17 +378,28 @@ impl Rules {
         e: ExprId,
         name: &dyn Fn(u64) -> String,
     ) {
+        let mut pending = vec![e];
+        while let Some(e) = pending.pop() {
+            self.right_part(o, body, e, name, &mut pending);
+        }
+    }
+
+    /// One part of [`Self::right`]; an intersection's parts go on `pending`, the first last.
+    fn right_part(
+        &mut self,
+        o: &Ontology,
+        body: Option<ExprId>,
+        e: ExprId,
+        name: &dyn Fn(u64) -> String,
+        pending: &mut Vec<ExprId>,
+    ) {
         match o.class(e) {
             ClassExpr::Class(d) => {
                 if let Some(b) = body {
                     self.bodies.entry(*d).or_default().push(b);
                 }
             }
-            ClassExpr::And(parts) => {
-                for &p in parts {
-                    self.right(o, body, p, name);
-                }
-            }
+            ClassExpr::And(parts) => pending.extend(parts.iter().rev().copied()),
             ClassExpr::Exact(_, p, _) | ClassExpr::Max(_, p, _) => {
                 let what = format!("a maximum cardinality on {}", name(p.named()));
                 keep_least(
@@ -600,7 +618,8 @@ const LIMIT: usize = nrese_sparql_syntax::DEFAULT_MAX_NESTING;
 /// an IRI the grammar can't spell (`IRIREF` holds no space) and no query names it as a term
 /// (a string may still spell its text). The writer leaves out what nothing reads (an
 /// aggregate, say): the printed query is refused for its nesting where the writer writes the
-/// mark as a term ([`writes_a_mark`]), and only there.
+/// mark as a term ([`writes_a_mark`]), and only there. In a property path it stands where the
+/// path is past the limit inside brackets the parser stops at ([`Printer::role_alternatives`]).
 fn past_the_limit() -> NamedNode {
     NamedNode::new_unchecked(" ql-print past-the-limit")
 }
@@ -967,6 +986,59 @@ enum Step {
     Existential { edge: Built },
 }
 
+/// A walk of a role's paths ([`Printer::role_alternatives`]) waiting for the paths of its
+/// parts, as a recursion through closures and chain links would wait for them.
+struct RoleWalk {
+    /// The transitive roles whose closure is written around it (each is written once).
+    plain: Rc<HashSet<u64>>,
+    /// How many of the path's brackets are written around its paths, at the least.
+    depth: usize,
+    /// Whether it has a sub-role's own name among its paths: with a part's path beside it,
+    /// they are alternatives, written in brackets.
+    named: bool,
+    /// Its paths so far.
+    out: Vec<PathExpr>,
+    /// Its transitive sub-roles' closures and its chains still to walk, the next last.
+    parts: Vec<RolePart>,
+    /// The chain being walked: its index in [`Rules::chains`], whether it is walked
+    /// reversed (for an inverse), and its steps so far.
+    chain: Option<(usize, bool, Vec<PathExpr>)>,
+}
+
+/// A part of a [`RoleWalk`]: a transitive sub-role's closure, or a chain (its index in
+/// [`Rules::chains`], and whether it is walked reversed).
+enum RolePart {
+    Closure(Role),
+    Chain(usize, bool),
+}
+
+impl RoleWalk {
+    /// Whether it builds its paths: not past [`LIMIT`], where no text holding them is read.
+    fn built(&self) -> bool {
+        self.depth <= LIMIT
+    }
+
+    /// `path` among its paths, once.
+    fn add(&mut self, path: PathExpr) {
+        if self.built() && !self.out.contains(&path) {
+            self.out.push(path);
+        }
+    }
+
+    /// The depth of a walk of one of its parts: inside its alternatives' brackets, where it
+    /// has a name of its own, and inside a closure's `(…)+`, or a chain's sequence. That is in
+    /// brackets of its own where it is one of the alternatives; without them, it may be the
+    /// walk's only path, spliced into the sequence around it. Every built walk but the first
+    /// has a name of its own: each property the ontology's reader gives is an IRI or the
+    /// inverse of one, and a walk's sub-roles include its own role, so the count grows with
+    /// each link up to the limit. A walk past the limit builds no paths and so has no name;
+    /// its parts are no less deep, and past the limit too.
+    fn below(&self, closure: bool) -> usize {
+        let named = usize::from(self.named);
+        self.depth + named + if closure { 1 } else { named }
+    }
+}
+
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 
 impl Printer<'_> {
@@ -1240,69 +1312,135 @@ impl Printer<'_> {
 
     /// The paths whose edges are `role`'s in the closure: its sub-roles (inverses
     /// reversed), `(…)+` of transitive ones, chains as sequences.
+    ///
+    /// The walk through closures and chain links is a loop over walks waiting for their
+    /// parts ([`RoleWalk`]), not a recursion, so however deep chains nest it takes the same
+    /// stack, and it meets what it refuses for (a blocked role, a chain through itself) in
+    /// the order a recursion would. Each walk counts the path's brackets written around it,
+    /// at the least ([`RoleWalk::depth`]): past [`LIMIT`], no query that writes the path is
+    /// read back, as the parser stops at a bracket written before the walk's own text. Such a
+    /// walk builds nothing and [`past_the_limit`] stands in its place: the text the parser
+    /// reads up to where it stops is the whole path's, and no text holding the mark is read
+    /// back (the grammar can't spell it). Below that depth the walk goes on, for what it
+    /// refuses for.
     fn role_alternatives(&self, role: Role) -> Result<Vec<PathExpr>, String> {
-        self.role_paths(role, &HashSet::new(), &mut Vec::new())
+        // The chains being walked: a chain met again is defined through itself.
+        let mut through: HashSet<u64> = HashSet::new();
+        let mut root = self.role_walk(role, Rc::default(), 0)?;
+        // Its paths are written apart in the values form: no bracket around them is sure.
+        root.named = false;
+        let mut walks = vec![root];
+        // What the walk that just ended made, for the one waiting below it.
+        let mut done: Option<PathExpr> = None;
+        loop {
+            let walk = walks.last_mut().expect("a walk waits");
+            if let Some(path) = done.take() {
+                match &mut walk.chain {
+                    Some((_, _, steps)) => steps.push(path),
+                    None => walk.add(PathExpr::OneOrMore(Box::new(path))),
+                }
+            }
+            if let Some((index, reversed, steps)) = &mut walk.chain {
+                let (links, sup) = &self.rules.chains[*index];
+                if let Some(&link) = links.get(steps.len()) {
+                    let link = if *reversed { link.inverse() } else { link };
+                    let below = self.role_walk(link, walk.plain.clone(), walk.below(false))?;
+                    walks.push(below);
+                    continue;
+                }
+                through.remove(&sup.named());
+                let Some((_, reversed, mut steps)) = walk.chain.take() else {
+                    unreachable!("the chain being walked")
+                };
+                if reversed {
+                    steps.reverse();
+                }
+                walk.add(PathExpr::sequence(steps));
+                continue;
+            }
+            match walk.parts.pop() {
+                Some(RolePart::Closure(sigma)) => {
+                    let mut plain = (*walk.plain).clone();
+                    plain.insert(sigma.named());
+                    let below = self.role_walk(sigma, Rc::new(plain), walk.below(true))?;
+                    walks.push(below);
+                }
+                Some(RolePart::Chain(index, reversed)) => {
+                    let sup = self.rules.chains[index].1;
+                    if !through.insert(sup.named()) {
+                        return Err(format!(
+                            "{} is defined through itself (a recursive property chain)",
+                            self.name(sup.named())
+                        ));
+                    }
+                    walk.chain = Some((index, reversed, Vec::new()));
+                }
+                None => {
+                    let Some(walk) = walks.pop() else {
+                        unreachable!("the walk on top")
+                    };
+                    if walks.is_empty() {
+                        return Ok(walk.out);
+                    }
+                    done = Some(match walk.built() {
+                        true => alternation(walk.out),
+                        false => PathExpr::NamedNode(past_the_limit()),
+                    });
+                }
+            }
+        }
     }
 
-    fn role_paths(
+    /// The walk of `role`'s paths inside `depth` of the path's brackets, with the closures
+    /// already written around it (`plain`): its sub-roles' own names (none past [`LIMIT`]),
+    /// and the parts still to walk. A blocked sub-role refuses it.
+    fn role_walk(
         &self,
         role: Role,
-        plain: &HashSet<u64>,
-        chains: &mut Vec<u64>,
-    ) -> Result<Vec<PathExpr>, String> {
-        let mut out: Vec<PathExpr> = Vec::new();
-        let push = |p: PathExpr, out: &mut Vec<PathExpr>| {
-            if !out.contains(&p) {
-                out.push(p);
-            }
+        plain: Rc<HashSet<u64>>,
+        depth: usize,
+    ) -> Result<RoleWalk, String> {
+        let mut walk = RoleWalk {
+            plain,
+            depth,
+            named: false,
+            out: Vec::new(),
+            parts: Vec::new(),
+            chain: None,
         };
         let subs = self.tbox.sub_roles(role);
         for &sigma in &subs {
             if let Some(reason) = self.rules.blocked_roles.get(&sigma.named()) {
                 return Err(reason.clone());
             }
+            if !walk.built() {
+                continue;
+            }
             let Some(node) = self.node(sigma.named()) else {
                 continue;
             };
-            push(atomic(sigma, node), &mut out);
+            walk.add(atomic(sigma, node));
         }
+        walk.named = !walk.out.is_empty();
         for &sigma in &subs {
             let t = sigma.named();
-            if self.rules.transitive.contains(&t) && !plain.contains(&t) {
-                let mut inner_plain = plain.clone();
-                inner_plain.insert(t);
-                let inner = self.role_paths(sigma, &inner_plain, chains)?;
-                push(PathExpr::OneOrMore(Box::new(alternation(inner))), &mut out);
+            if self.rules.transitive.contains(&t) && !walk.plain.contains(&t) {
+                walk.parts.push(RolePart::Closure(sigma));
             }
-            for (links, sup) in &self.rules.chains {
-                let reversed = if *sup == sigma {
+            for &index in self.rules.chains_of.get(&t).into_iter().flatten() {
+                let sup = self.rules.chains[index].1;
+                let reversed = if sup == sigma {
                     false
                 } else if sup.inverse() == sigma {
                     true
                 } else {
                     continue;
                 };
-                if chains.contains(&sup.named()) {
-                    return Err(format!(
-                        "{} is defined through itself (a recursive property chain)",
-                        self.name(sup.named())
-                    ));
-                }
-                chains.push(sup.named());
-                let mut steps = Vec::new();
-                for &link in links {
-                    let link = if reversed { link.inverse() } else { link };
-                    steps.push(alternation(self.role_paths(link, plain, chains)?));
-                }
-                chains.pop();
-                if reversed {
-                    steps.reverse();
-                }
-                let sequence = PathExpr::sequence(steps);
-                push(sequence, &mut out);
+                walk.parts.push(RolePart::Chain(index, reversed));
             }
         }
-        Ok(out)
+        walk.parts.reverse();
+        Ok(walk)
     }
 
     /// `subject` related to `object` by one of the paths.

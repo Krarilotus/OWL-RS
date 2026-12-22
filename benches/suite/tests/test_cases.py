@@ -69,6 +69,13 @@ class Mistakes(unittest.TestCase):
         self.assertEqual(self.problems(tool="classify-horn", phases=["read", "owl", "write"]), [])
         self.assertEqual(self.problems(fresh_scratch=True), [])
 
+    def test_an_emptied_page_cache_needs_a_warm_first_process(self):
+        """A case's first process runs its setup, so it meets the cache warm: a page_cache with
+        cold or store-cold starts with warm, or a warm process would carry an emptied mode's name."""
+        self.assertEqual(self.problems(page_cache=["warm", "cold", "store-cold"]), [])
+        for modes in (["store-cold"], ["cold", "warm"], ["store-cold", "warm"]):
+            self.assertTrue(any("starts with warm" in p for p in self.problems(page_cache=modes)), modes)
+
     def test_each_mistake_is_named(self):
         for changes, words in [
             ({"cap_gb": None}, "missing cap_gb"),

@@ -29,9 +29,9 @@ fn the_bounds_views_of_a_published_snapshot_are_published() {
         "the engine's snapshot is published"
     );
     let upper = view
-        .upper
-        .as_ref()
-        .expect("the existential gives an upper bound");
+        .upper_snapshot()
+        .expect("the existential gives an upper bound")
+        .expect("the upper snapshot fits");
     assert!(
         upper.shared_state().is_some(),
         "the upper view of a published snapshot has a token"

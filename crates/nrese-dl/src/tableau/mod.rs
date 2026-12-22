@@ -52,7 +52,7 @@ pub use model::Model;
 pub use probe::{At, Base, From, Label, Labels, Prepared, Probe, ProbeOutcome, Want};
 pub(crate) use program::leaves_out;
 pub(crate) use program::non_simple;
-pub use program::{MAX_VARS as MAX_CLAUSE_VARIABLES, Omissions, left_out};
+pub use program::{MAX_VARS as MAX_CLAUSE_VARIABLES, Omissions, left_out, left_out_label};
 pub use telemetry::Telemetry;
 
 use engine::Engine;

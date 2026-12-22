@@ -66,9 +66,7 @@ impl<'a> Parser<'a> {
     fn prologue(&mut self) -> ParseResult<()> {
         loop {
             if self.keyword("BASE") {
-                let at = self.peek_offset();
-                let text = self.iriref_text()?;
-                let iri = self.resolve(&text, at)?;
+                let iri = self.iriref()?;
                 self.base = Some(absolute(Iri::parse_unchecked(iri.into_string())));
             } else if self.keyword("PREFIX") {
                 let prefix = self.pname_ns()?.to_owned();
@@ -363,6 +361,7 @@ impl<'a> Parser<'a> {
                 return Err(self.expected("a HAVING condition"));
             }
             modifiers.having = having;
+            self.having = true;
         }
         if self.keyword("ORDER") {
             self.expect_keyword("BY")?;

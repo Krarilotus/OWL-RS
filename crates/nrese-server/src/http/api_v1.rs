@@ -55,9 +55,10 @@ pub async fn repositories(
         true => why.to_owned(),
         false => crate::state::UNAVAILABLE_UNTIL_RESTART.to_owned(),
     });
+    // The title its settings hold, also while it is unavailable (its own read answers 503).
     let mut entries: Vec<RepositoryEntry> = vec![entry(
         DEFAULT_REPOSITORY.to_owned(),
-        None,
+        catalog.title(DEFAULT_REPOSITORY),
         default_unavailable,
     )];
     entries.extend(
@@ -66,13 +67,18 @@ pub async fn repositories(
             .into_iter()
             .map(|(id, title)| entry(id, title, None)),
     );
-    entries.extend(catalog.unavailable_list().into_iter().map(|(id, why)| {
-        let why = match operator {
-            true => why,
-            false => crate::state::UNAVAILABLE.to_owned(),
-        };
-        entry(id, None, Some(why))
-    }));
+    entries.extend(
+        catalog
+            .unavailable_list()
+            .into_iter()
+            .map(|(id, why, title)| {
+                let why = match operator {
+                    true => why,
+                    false => crate::state::UNAVAILABLE.to_owned(),
+                };
+                entry(id, title, Some(why))
+            }),
+    );
     Ok(Json(entries).into_response())
 }
 
@@ -747,18 +753,17 @@ pub async fn rematerialise(
     Repository(state): Repository,
 ) -> Result<Response, ApiError> {
     guard::enforce_admin_write(&state, &authenticated).await?;
-    let program = state
-        .pipeline()
-        .reasoner()
-        .config()
-        .materialised_program()
-        .ok_or_else(|| ApiError::not_found("reasoning is off: nothing to materialise"))?;
     Ok(admin_publication(state, move |state, publication| {
-        state
-            .store()
-            .rematerialise_recording(program, nrese_reasoner::eval::NEVER, publication)
-            .map(|report| Json(ReasoningRun::from(&report)))
-            .map_err(|error| ApiError::internal(error.to_string()))
+        match state
+            .repositories()
+            .rebuild_registered(state.repository_id(), Some(publication))
+        {
+            Ok(Some(report)) => Ok(Json(ReasoningRun::from(&report))),
+            Ok(None) => Err(ApiError::not_found(
+                "reasoning is off: nothing to materialise",
+            )),
+            Err(error) => Err(error.into()),
+        }
     })
     .await)
 }
@@ -976,9 +981,28 @@ pub async fn import(
                 }
                 ImportIssue::Load(_) => after_load(load, "send", None)
                     .map_or_else(super::effect::unknown, ApiError::internal),
-                ImportIssue::Settle { revision, error } => ApiError::internal(format!(
-                    "the load completed at published revision {revision}. Reasoning failed: {error}. Don't send it again."
-                )),
+                ImportIssue::Settle {
+                    revision,
+                    quarantined,
+                    error,
+                } => {
+                    match (
+                        load.revision(),
+                        quarantined,
+                        error
+                            .stop()
+                            .as_ref()
+                            .and_then(super::sparql::memory_stopped),
+                    ) {
+                        // A load that published and quarantined nothing, whose reasoning the
+                        // process's memory stopped: answered as the stop; the import may be
+                        // sent again.
+                        (None, None, Some(stopped)) => stopped,
+                        _ => ApiError::internal(format!(
+                            "the load completed at published revision {revision}. Reasoning failed: {error}. Don't send it again."
+                        )),
+                    }
+                }
             };
             error.render(Some(PublicationEffect::Import(load)))
         }
@@ -1005,7 +1029,9 @@ enum ImportIssue {
     Load(nrese_store::StoreError),
     Settle {
         revision: u64,
-        error: nrese_store::StoreError,
+        /// The load's quarantine, if it kept one.
+        quarantined: Option<String>,
+        error: crate::repositories::CatalogError,
     },
 }
 
@@ -1031,14 +1057,11 @@ fn import_worker(
     drop(remove);
     settling();
     let reasoning = state
-        .pipeline()
-        .reasoner()
-        .config()
-        .materialised_program()
-        .map(|program| store.rematerialise(program))
-        .transpose()
+        .repositories()
+        .rebuild_registered(state.repository_id(), None)
         .map_err(|error| ImportIssue::Settle {
             revision: loaded.revision,
+            quarantined: loaded.load.clone(),
             error,
         })?;
     Ok((loaded, reasoning))
@@ -1126,7 +1149,18 @@ fn start_import(
                 Some(detail) => JobFailure::Failed(detail),
                 None => JobFailure::of_load(error, retry, Some(state.repositories().data_dir())),
             }),
-            Err(ImportIssue::Settle { error, .. }) => Err(JobFailure::Failed(error.to_string())),
+            // A load that published and quarantined nothing is told by its reasoning's error
+            // alone: there is nothing it must not be sent again for.
+            Err(ImportIssue::Settle {
+                revision,
+                quarantined,
+                error,
+            }) => Err(JobFailure::Failed(match (load.revision(), quarantined) {
+                (None, None) => error.to_string(),
+                _ => format!(
+                    "the load completed at published revision {revision}. Reasoning failed: {error}. Don't {retry} it again."
+                ),
+            })),
         };
         job.finish(outcome);
     });
@@ -1426,8 +1460,13 @@ pub async fn repository_patch(
 ) -> Result<Response, ApiError> {
     guard::enforce_admin_write(&state, &authenticated).await?;
     let repository = state.for_repository(&id)?;
-    let changes: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&body)
-        .map_err(|error| ApiError::bad_request(format!("repository settings: {error}")))?;
+    let refused =
+        |error: serde_json::Error| ApiError::bad_request(format!("repository settings: {error}"));
+    // Read through first, so that only a patch of settings of the right kind is read into
+    // a tree.
+    crate::http::settings_patch::check(&body).map_err(refused)?;
+    let changes: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(&body).map_err(refused)?;
     // Merged into the settings current when the change applies, not into a copy read
     // here: a change made meanwhile stays (C-1001).
     let merge = move |current: &crate::repository_config::RepositorySettings| {

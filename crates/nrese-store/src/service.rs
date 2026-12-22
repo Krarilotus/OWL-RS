@@ -222,11 +222,17 @@ pub(crate) struct PublicationBasis {
     ql_identity: Option<nrese_engine::AssertedIdentity>,
     pub(crate) ql_held: bool,
     pub(crate) generation: crate::support::Generation,
+    /// True when this publication carries no reasoning certificate, no QL assessment, and no
+    /// reasoner was ever registered on the store (`!generation.ever`).
+    pub(crate) bare_unreasoned: bool,
     dl_route: (bool, bool),
     dl_status: std::sync::Mutex<Option<crate::dl::DlStatus>>,
     upper: std::sync::Mutex<Option<crate::dl::bounds::Published>>,
     left_out: std::sync::Mutex<Option<Option<String>>>,
     pub(crate) omission: std::sync::Mutex<Option<Option<String>>>,
+    /// The read status's annotation-property decision ([`Self::annotations`]), with the
+    /// asserted statements it was decided on.
+    annotations: std::sync::OnceLock<(nrese_engine::AssertedIdentity, Option<String>)>,
     shacl_receipt: receipt::PublicationReceipt,
 }
 
@@ -265,6 +271,28 @@ impl PublicationBasis {
                     .unwrap_or_else(|p| p.into_inner())
                     .clone()
             })
+    }
+
+    /// `decide(snapshot)`, a function of its asserted statements alone, decided once per
+    /// publication: kept from the first snapshot that shares the publication's state, and
+    /// taken by a snapshot only where its asserted statements are those it was decided on
+    /// (a pending or private one has its own). Decided outside the slot: no read waits for
+    /// another's decision, only for a concurrent `set` to store its value.
+    pub(crate) fn annotations(
+        snapshot: &Snapshot,
+        decide: fn(&Snapshot) -> Option<String>,
+    ) -> Option<String> {
+        let (basis, identity) = (Self::of(snapshot), snapshot.asserted_identity());
+        if let Some((at, kept)) = basis.and_then(|basis| basis.annotations.get())
+            && *at == identity
+        {
+            return kept.clone();
+        }
+        let decided = decide(snapshot);
+        if let Some(basis) = basis.filter(|_| snapshot.shared_state().is_some()) {
+            let _ = basis.annotations.set((identity, decided.clone()));
+        }
+        decided
     }
 
     /// The ontology's actual diagnostic, which can be known before the consistency verdict.
@@ -460,6 +488,27 @@ impl Certificate {
         self.state.ruleset.split('+').next() == Some("owl2-ql")
     }
 
+    /// Whether `snapshot` carries an exact, unheld, non-compact closure under a ruleset that
+    /// closes named-class `rdfs:subClassOf` memberships (`cax-sco` / `rdfs9`).
+    pub(crate) fn closes_subclass_memberships(snapshot: &Snapshot) -> bool {
+        snapshot.identity().equality.is_none()
+            && Self::of(snapshot).is_some_and(|c| {
+                c.exact
+                    && !c.held
+                    && matches!(
+                        c.state.ruleset.split('+').next(),
+                        Some(
+                            "owl2-rl"
+                                | "owl2-dl"
+                                | "owl-horst"
+                                | "rdfs-plus"
+                                | "rdfs"
+                                | "rdfs-full"
+                        )
+                    )
+            })
+    }
+
     /// The version's reasoning record. A pending snapshot carries its base's record.
     /// A withheld view has only the certificate for producing rows ([`Self::for_rows`]).
     pub(crate) fn record(snapshot: &Snapshot) -> Option<&Self> {
@@ -583,6 +632,11 @@ impl MemoryStop {
             .is_some_and(nrese_exec::memory::MemoryWatch::exceeded)
     }
 
+    /// The watch, if the operation has one: for an assessment's room ([`AssessmentStop`]).
+    pub(crate) fn watch(&self) -> Option<&nrese_exec::memory::MemoryWatch> {
+        self.0.as_ref()
+    }
+
     /// What the operation may still take under this watch now
     /// ([`nrese_exec::memory::MemoryWatch::room`]): its room for the reasoner
     /// ([`nrese_reasoner::eval::OperationStop::within`]), which admits by the least of it
@@ -669,6 +723,7 @@ impl StoreService {
             max_triple_term_depth: config.max_triple_term_depth,
             // A replica's content comes only from its primary's log, from the open on.
             replica: config.replica,
+            compaction_memory: config.compaction_memory(),
             ..EngineConfig::default()
         };
         let engine = match config.mode {
@@ -817,7 +872,7 @@ impl StoreService {
                         tx.base(),
                         &state.ruleset,
                         &service.operation_memory(),
-                        AssessmentStop::new(&|| false, &|| memory.exceeded()),
+                        AssessmentStop::new(&|| false, &|| memory.exceeded(), memory.watch()),
                         None,
                         std::sync::Arc::clone(&service.ql_kept),
                     )?
@@ -839,8 +894,25 @@ impl StoreService {
             ),
         }
         drop(tx);
-        service.refresh_kept_shapes(&service.engine.snapshot(), &StopSource::none());
-        service.pin_configured_queries()?;
+        // The kept shapes' constraints and the pinned queries parse as deep as the parser
+        // accepts: on a thread of the query stack, not the caller's (ADR-0012). With neither
+        // there is nothing to parse, and no thread is built for it.
+        let view = service.engine.snapshot();
+        if service.config().pinned_queries.is_empty() && !service.has_shapes_to_compile(&view) {
+            service.refresh_kept_shapes(&view, &StopSource::none());
+        } else {
+            drop(view);
+            // Shapes compile on one thread; a pinned query runs its parallel parts (a sort)
+            // across as many threads as the caller's pool has.
+            let width = match service.config().pinned_queries.is_empty() {
+                true => 1,
+                false => rayon::current_num_threads(),
+            };
+            on_stack(width, || {
+                service.refresh_kept_shapes(&service.engine.snapshot(), &StopSource::none());
+                service.pin_configured_queries()
+            })??;
+        }
         Ok(service)
     }
 
@@ -1062,6 +1134,7 @@ impl StoreService {
         left_out: Option<Option<String>>,
         ql: Option<std::sync::Arc<crate::ql_consistency::QlAssessment>>,
         receipt: Receipt,
+        commit_memory: &MemoryStop,
     ) -> Option<nrese_engine::Certificate> {
         let basis = PublicationBasis::of(tx.base())?;
         let finish = |next: std::sync::Arc<PublicationBasis>| -> nrese_engine::Certificate {
@@ -1083,10 +1156,9 @@ impl StoreService {
         };
         let ill_typed = base.ill_typed.as_ref().map(|cell| {
             let next = witness.unwrap_or_else(|| {
-                let memory = self.memory_stop();
                 let cell = *cell.lock().unwrap_or_else(|p| p.into_inner());
                 cell.and_then(|cell| {
-                    crate::dl::query::ill_typed_after(tx, cell, &|| memory.exceeded())
+                    crate::dl::query::ill_typed_after(tx, cell, &|| commit_memory.exceeded())
                 })
             });
             std::sync::Mutex::new(next)
@@ -1155,9 +1227,11 @@ impl StoreService {
 
     /// Whether the store vouches for the stack `state` records: never on a replica (its reads
     /// are told `not-certified`, [`crate::StoreConfig::replica`]), and only where the rules
-    /// registered made it ([`Self::use_reasoning_rules`]); with none registered, as its marker
-    /// says, its label naming the marker's rules. Any other stack is read as stored and told
-    /// `not-certified` until it is rebuilt. A reader of some graphs who sees inferences is
+    /// registered made it ([`Self::use_reasoning_rules`]); with none ever registered (a
+    /// library store), as its marker says, its label naming the marker's rules. Once rules
+    /// have been registered, clearing them (`None`) vouches for nothing: any remaining stack
+    /// is read as stored and told `not-certified` until the rules that made it are registered
+    /// again, or it is rebuilt or cleared. A reader of some graphs who sees inferences is
     /// refused with no rules registered all the same: the view of what its graphs support
     /// needs rules to be made at all.
     fn read_basis(
@@ -1190,6 +1264,7 @@ impl StoreService {
                 .and_then(|basis| basis.ql.as_ref())
                 .is_some_and(|previous| !next.keys.is_disjoint(&previous.keys)),
         });
+        let bare_unreasoned = certificate.is_none() && ql.is_none() && !generation.ever;
         std::sync::Arc::new(PublicationBasis {
             id: BASIS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             certificate,
@@ -1197,11 +1272,13 @@ impl StoreService {
             ql_identity,
             ql_held,
             generation,
+            bare_unreasoned,
             dl_route: (self.dl.active(), self.dl.user_rules()),
             dl_status: Default::default(),
             upper: Default::default(),
             left_out: Default::default(),
             omission: Default::default(),
+            annotations: Default::default(),
             shacl_receipt: receipt::PublicationReceipt::new(receipt),
         })
     }
@@ -1222,6 +1299,7 @@ impl StoreService {
         #[cfg(feature = "fault-points")]
         crate::ql_consistency::witness_skipped("fresh assessment", false);
         let started = std::time::Instant::now();
+        let room = stop.room();
         let assessment = stop
             .run(|stop| {
                 let unresolved = crate::dl::query::unread_imports(snapshot, None, stop).collect();
@@ -1237,6 +1315,7 @@ impl StoreService {
                     invalid,
                     kept,
                     self.config.ql_hub_degree,
+                    room,
                 )
             })
             .map(|result| {
@@ -2110,7 +2189,8 @@ impl StoreService {
     /// the support graph sets of [`Self::read_snapshot`]. The mutation pipeline registers
     /// its own. What the store vouches for follows them: a stack other
     /// rules made is read as stored and told `not-certified` until it is rebuilt; with `None`
-    /// after a registration it is told what its marker says again. Taken under the writer
+    /// after a registration the store vouches for no reasoned stack, so any remaining stack is
+    /// told `not-certified`. Taken under the writer
     /// slot, as every change of the certificate: it waits for a write, a bulk load or a
     /// rematerialisation running meanwhile, and must not be called by a holder of the slot.
     pub fn use_reasoning_rules(&self, rules: Option<nrese_reasoner::RuleProgram>) {
@@ -2125,6 +2205,13 @@ impl StoreService {
         hooks::run(&hooks::AFTER_RULES_REGISTERED);
         self.recertify(&tx, generation.clone(), |_| {}, None);
         self.supports.set_generation(generation);
+    }
+
+    /// Whether rules are registered now ([`Self::use_reasoning_rules`]). For tests: a write
+    /// path without a reasoner over such a store registers none.
+    #[doc(hidden)]
+    pub fn rules_registered(&self) -> bool {
+        self.supports.generation().rules.is_some()
     }
 
     /// Switches the `owl2-dl` mode's work on or off ([`crate::dl`]): the mutation
@@ -2409,6 +2496,7 @@ impl StoreService {
             snapshot: &snapshot,
         };
         prepared.announce_on(&snapshot);
+        let cache_enabled = self.settings.result_cache.is_some();
         if let Some(mode) = self.dl_mode(prepared, &base) {
             use crate::dl::query::{Outcome, Read};
             let mut context = Vec::new();
@@ -2419,7 +2507,7 @@ impl StoreService {
                 cancellation,
                 &memory,
                 mode,
-                Some(&mut context),
+                cache_enabled.then_some(&mut context),
             )? {
                 Outcome::Answers(answers, status, detail) => {
                     report(status, None);
@@ -2466,7 +2554,8 @@ impl StoreService {
                 self.certify_ql(ql.as_deref_mut(), prepared, &snapshot);
                 let ql = ql.as_deref();
                 let mut context = Vec::new();
-                let claim = self.status_outside_dl(prepared, ql, at, Some(&mut context));
+                let claim =
+                    self.status_outside_dl(prepared, ql, at, cache_enabled.then_some(&mut context));
                 withheld = withholds_report(prepared, &claim);
                 (context, move |kept| report(claim, kept))
             },
@@ -2479,6 +2568,51 @@ impl StoreService {
     /// mark among it, composed onto it); else [`Self::status_without_dl`], marked for the
     /// data `at` the answers were read from.
     fn status_outside_dl(
+        &self,
+        prepared: &PreparedQuery,
+        ql: Option<&nrese_sparql::ql::QlReport>,
+        at: Revision<'_>,
+        mut cache: Option<&mut Vec<u8>>,
+    ) -> Claim {
+        if ql.is_none()
+            && let Some(claim) = self.bare_query_claim(at, &mut cache)
+        {
+            return claim;
+        }
+        self.status_outside_dl_full(prepared, ql, at, cache)
+    }
+
+    /// Fast path of [`Self::status_outside_dl`] for a bare, unreasoned published snapshot with
+    /// no QL rewriting: verified against [`Self::status_outside_dl_full`] across real
+    /// publications, derived/withheld views, scopes, rules changes, and QL transitions in
+    /// `context_tests`.
+    fn bare_query_claim(
+        &self,
+        at: Revision<'_>,
+        cache: &mut Option<&mut Vec<u8>>,
+    ) -> Option<Claim> {
+        let snapshot = at.snapshot();
+        let basis = at.base();
+        let base_basis = PublicationBasis::of(basis)?;
+        if !base_basis.bare_unreasoned
+            || snapshot.shared_state().is_none()
+            || snapshot.len_in(ReadModel::Inferred) != 0
+        {
+            return None;
+        }
+        if !snapshot.same_version(basis)
+            && !PublicationBasis::of(snapshot).is_some_and(|b| b.bare_unreasoned)
+        {
+            return None;
+        }
+        if let Some(cache) = cache.as_deref_mut() {
+            cache.clear();
+            cache.extend_from_slice(&[0u8, b'N', 0u8]);
+        }
+        Some(Claim::bare_unreported())
+    }
+
+    fn status_outside_dl_full(
         &self,
         prepared: &PreparedQuery,
         ql: Option<&nrese_sparql::ql::QlReport>,
@@ -2536,13 +2670,12 @@ impl StoreService {
         if let Revision::Pending { deletes, .. } = at {
             // Under `owl2-dl` a pending read has no DL bounds whatever its dataset; it reads the
             // committed closure where it surely reads the default graph.
-            let closure = match (
-                certificate.dl,
-                crate::dl::query::reads_store_closure(prepared),
-            ) {
-                (false, _) => "",
-                (true, true) => CLOSURE,
-                (true, false) => NO_BOUNDS,
+            let closure = if !certificate.dl {
+                ""
+            } else if crate::dl::query::closure_reach(self, prepared).surely {
+                CLOSURE
+            } else {
+                NO_BOUNDS
             };
             status.incomplete(source, format!("{PENDING}{closure}"));
             if deletes {
@@ -2617,12 +2750,14 @@ impl StoreService {
             if let Some(reason) = omission_reason {
                 status.incomplete("dl", reason.to_owned());
             } else if prepared.read_model() != ReadModel::Materialised || !pending {
-                status.incomplete(
-                    "dl",
+                // The closure named only where the read surely reads it.
+                let reason = if crate::dl::query::closure_reach(self, prepared).surely {
                     "a read of the rules' closure alone, without the DL \
                      bounds; certain answers under OWL 2 DL may be missing"
-                        .to_owned(),
-                );
+                } else {
+                    "a read without the DL bounds; certain answers under OWL 2 DL may be missing"
+                };
+                status.incomplete("dl", reason.to_owned());
             }
             certify_closure(
                 &mut status,
@@ -2676,7 +2811,7 @@ impl StoreService {
         status: impl FnOnce() -> Claim,
     ) -> StoreResult<()> {
         let mode = prepared.dl_answers().unwrap_or(self.config.dl.answers);
-        if !Certificate::route(at, &self.dl).0 || mode != crate::DlAnswers::Exact {
+        if mode != crate::DlAnswers::Exact || !Certificate::route(at, &self.dl).0 {
             return Ok(());
         }
         crate::dl::query::refuse_unless_complete(mode, &status(), Vec::new)
@@ -3042,8 +3177,6 @@ impl StoreService {
         let mut tx = self
             .engine
             .speculative_over(&base, std::sync::Arc::clone(&budget))?;
-        #[cfg(test)]
-        hooks::run(&hooks::AFTER_PENDING_BASE);
         let context = self.update_context(memory.clone(), cancellation);
         let requester = crate::Requester::new(scope.clone(), crate::WriteScope::All);
         crate::statements::apply_statements(
@@ -3056,8 +3189,6 @@ impl StoreService {
             },
         )
         .map_err(crate::StoreError::refusal_within)?;
-        let rules = generation.and_then(|generation| generation.rules.clone());
-        self.rebuild_pending_declarations(&mut tx, rules, &budget, cancellation)?;
         let cancelled = || cancellation.is_cancelled();
         let keeps_record = self.dl().bounds.keeps_record(&tx, &cancelled);
         // A stop inside the check answers "don't keep" for this request alone: it ends
@@ -3088,48 +3219,6 @@ impl StoreService {
         read(&view, keeps_record)
     }
 
-    /// A pending change that changes the set of annotation properties rebuilds `tx`'s
-    /// inferred stack over its pending state using the rules published with its base.
-    /// Other pending changes read the committed inferred stack until commit.
-    fn rebuild_pending_declarations(
-        &self,
-        tx: &mut nrese_engine::PrivateTransaction<'_>,
-        rules: Option<nrese_reasoner::RuleProgram>,
-        budget: &std::sync::Arc<nrese_exec::Budget>,
-        cancellation: &CancellationToken,
-    ) -> StoreResult<()> {
-        use crate::reasoning::Program;
-        let Some(rules) = rules else {
-            return Ok(());
-        };
-        let changes = tx.inserted().chain(tx.deleted());
-        if !Program::touches_a_declaration(&|term| tx.lookup(term), changes) {
-            return Ok(());
-        }
-        let pending = tx.pending_snapshot_within(budget)?;
-        let program = self.bound_program(&pending, rules)?;
-        if !program.annotation_set_changed(tx.base(), &pending) {
-            return Ok(());
-        }
-        let program = (program.by_representatives(self.config.equality_by_representatives))
-            .storing_representatives(self.config.equality_compact);
-        let memory = self.memory_stop();
-        let stop = || cancellation.is_cancelled() || memory.exceeded();
-        let room = || memory.room();
-        let operation = nrese_reasoner::eval::OperationStop::new(&stop).within(&room);
-        let cancelled = || nrese_sparql::QueryEvaluationError::Cancelled.into();
-        let mut closure =
-            crate::reasoning::materialise_with(&program, &pending, &operation, budget)
-                .map_err(|interrupted| memory.error(interrupted).unwrap_or_else(cancelled))?;
-        nrese_reasoner::engine::install_closure(&pending, &mut closure.inferred, |fact, add| {
-            match add {
-                true => tx.insert_inferred(fact),
-                false => tx.remove_inferred(fact),
-            }
-        });
-        Ok(())
-    }
-
     /// [`run_query`](Self::run_query) on the data as `pending` would leave it.
     pub fn run_query_pending(
         &self,
@@ -3144,9 +3233,8 @@ impl StoreService {
     /// [`Self::run_query_pending`], handing `report` the answers' status as
     /// [`Self::run_query_reporting`] does. A transaction reads the latest revision: with
     /// no operations pending, exactly as a query outside it (under `owl2-dl`, through that
-    /// revision's bounds). Pending operations aren't reasoned over until the commit (but for
-    /// a change of the declarations the rules read, `Self::rebuild_pending_declarations`):
-    /// the status says so, sound only, and not sound where they may delete statements whose
+    /// revision's bounds). Pending operations aren't reasoned over until the commit: the
+    /// status says so, sound only, and not sound where they may delete statements whose
     /// inferences remain.
     pub fn run_query_pending_reporting(
         &self,
@@ -3193,7 +3281,7 @@ impl StoreService {
             .register(prepared.text(), prepared.origin(), cancellation);
         let scope = crate::ReadScope::of(prepared.access().cloned());
         let shared = || self.settings.runtime.query_memory();
-        let adds = |all: bool, op| StoreResult::Ok(all && adds_only(op, shared())?);
+        let adds = |all: bool, op| StoreResult::Ok(all && adds_only(op, shared(), memory)?);
         let deletes = !pending.ops.iter().try_fold(true, adds)?;
         let memory = memory.clone();
         // Announced on the committed view, as outside a transaction: what the transaction
@@ -3947,6 +4035,12 @@ impl StoreService {
         if let Some(watch) = ql_process_memory_tests::watch() {
             return watch;
         }
+        #[cfg(test)]
+        if let Some((limit, read)) = test_memory_watch::current() {
+            return MemoryStop(Some(nrese_exec::memory::MemoryWatch::with_reader(
+                limit, read,
+            )));
+        }
         MemoryStop::of(self.process_memory_bytes())
     }
 
@@ -4129,7 +4223,7 @@ impl StoreService {
                     base,
                     &ruleset,
                     &self.operation_memory(),
-                    AssessmentStop::new(caller, &|| memory.exceeded()),
+                    AssessmentStop::new(caller, &|| memory.exceeded(), memory.watch()),
                     None,
                     std::sync::Arc::clone(&self.ql_kept),
                 )?
@@ -4285,6 +4379,31 @@ impl StoreService {
     }
 }
 
+/// `work` in a Rayon pool of its own, `width` threads wide, whose threads have
+/// [`nrese_sparql_syntax::QUERY_STACK`]; it ends before this returns, and its panic is
+/// resumed here. `work`'s parallel work (a parallel sort) runs in that pool, never in the
+/// caller's. The pool is entered from a plain thread: entered from a worker of another
+/// pool, Rayon would wait by running that pool's queued jobs, which may need what the
+/// caller holds.
+fn on_stack<T: Send>(width: usize, work: impl FnOnce() -> T + Send) -> std::io::Result<T> {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(width)
+        .stack_size(nrese_sparql_syntax::QUERY_STACK)
+        .thread_name(|_| "nrese-open".to_owned())
+        .build()
+        .map_err(std::io::Error::other)?;
+    #[cfg(test)]
+    hooks::OPEN_POOL_WIDTH.set(Some(pool.current_num_threads()));
+    std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new()
+            .name("nrese-open-wait".to_owned())
+            .spawn_scoped(scope, move || pool.install(work))?;
+        Ok(thread
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+    })
+}
+
 /// Gives `engine`'s corpora of reader-scoped searches ([`crate::SearchScope::Reader`]) a
 /// budget of `bytes` within the memory the queries draw on, and `tuning`.
 fn start_reader_corpora(
@@ -4364,21 +4483,33 @@ fn withholds_certification(prepared: &PreparedQuery) -> bool {
 
 /// Whether `op` only adds statements: an Add, or an update of `INSERT DATA` alone as it
 /// parses without the store's prefixes (one that needs them counts as one that may delete).
-/// Parsed charged within `shared`, the budget the requests share, to an envelope of its own
-/// dropped when it returns: never the reading query's.
+/// Parsed charged in the room its replay parses it in (`apply_sparql_update`), so that it is
+/// refused as the replay would refuse it: an envelope of its own limit within `shared`, the
+/// budget the requests share, or without one a part of `memory`, the reading query's
+/// envelope; released when it returns.
 fn adds_only(
     op: &crate::StatementOp,
     shared: Option<std::sync::Arc<nrese_exec::SharedBudget>>,
+    memory: &nrese_exec::Envelope,
 ) -> StoreResult<bool> {
     use nrese_sparql_syntax::GraphUpdateOperation as Op;
-    let update = match op {
+    let request = match op {
         crate::StatementOp::Add { .. } => return Ok(true),
-        crate::StatementOp::Update(update) => &update.update,
+        crate::StatementOp::Update(request) => request,
         _ => return Ok(false),
     };
     let insert = |op: &Op| matches!(op, Op::InsertData { .. });
-    let charge = crate::query_executor::ParseCharge::on(&nrese_exec::Envelope::exact(None, shared));
-    match nrese_sparql_syntax::SparqlParser::charged(charge).parse_update(update) {
+    let own = request.memory_limit;
+    let own = own.map(|limit| nrese_exec::Envelope::exact(Some(limit), shared));
+    let charge = crate::query_executor::ParseCharge::on(own.as_ref().unwrap_or(memory));
+    // Read as its run reads it (`nrese_sparql::compat`), the charge held until the update
+    // is freed.
+    let parsed = nrese_sparql::compat::parse_update_charged(
+        &request.update,
+        std::iter::empty(),
+        charge.clone(),
+    );
+    match parsed {
         Ok(parsed) => Ok(parsed.operations.iter().all(insert)),
         Err(error) if error.memory_refusal().is_some() => Err(parse_error(error)),
         Err(_) => Ok(false),
@@ -4404,9 +4535,12 @@ fn dl_context(mode: crate::DlAnswers, status: &nrese_sparql::Completeness) -> Ve
 /// a reader is told depends on it: [`status_for_its_reader`]).
 fn context_outside_dl(status: Option<&nrese_sparql::Completeness>, rewritten: bool) -> Vec<u8> {
     let Some(status) = status else {
-        return vec![u8::from(rewritten), b'N'];
+        let mut context = Vec::with_capacity(3);
+        context.extend_from_slice(&[u8::from(rewritten), b'N']);
+        return context;
     };
-    let mut context = vec![u8::from(rewritten), b'S'];
+    let mut context = Vec::with_capacity(3);
+    context.extend_from_slice(&[u8::from(rewritten), b'S']);
     status.write_cache_context(&mut context);
     context
 }
@@ -4434,6 +4568,73 @@ fn for_its_reader<T>(
 }
 
 #[cfg(test)]
+pub(crate) mod test_memory_watch {
+    use std::cell::Cell;
+
+    use nrese_exec::memory::Reading;
+
+    type Override = (u64, fn() -> Reading);
+
+    thread_local! {
+        static OVERRIDE: Cell<Option<Override>> = const { Cell::new(None) };
+        static ONCE: Cell<bool> = const { Cell::new(false) };
+        static MADE: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// The override for a watch being made now; it counts the watch ([`made`]).
+    pub(super) fn current() -> Option<Override> {
+        let current = if ONCE.get() {
+            ONCE.set(false);
+            OVERRIDE.take()
+        } else {
+            OVERRIDE.get()
+        };
+        if current.is_some() {
+            MADE.set(MADE.get() + 1);
+        }
+        current
+    }
+
+    /// The watches made on this thread under the override since [`with`] last installed it.
+    pub(crate) fn made() -> usize {
+        MADE.get()
+    }
+
+    /// Installs `read` under `limit` for watches created on this thread while `run` executes.
+    pub(crate) fn with<T>(limit: u64, read: fn() -> Reading, run: impl FnOnce() -> T) -> T {
+        struct Guard(Option<Override>, bool);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                OVERRIDE.set(self.0);
+                ONCE.set(self.1);
+            }
+        }
+        let previous = OVERRIDE.replace(Some((limit, read)));
+        let previous_once = ONCE.replace(false);
+        MADE.set(0);
+        let _guard = Guard(previous, previous_once);
+        run()
+    }
+
+    /// Installs `read` under `limit` for the next watch created on this thread while `run`
+    /// executes; later watches use the store's own memory setting.
+    pub(crate) fn with_once<T>(limit: u64, read: fn() -> Reading, run: impl FnOnce() -> T) -> T {
+        struct Guard(Option<Override>, bool);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                OVERRIDE.set(self.0);
+                ONCE.set(self.1);
+            }
+        }
+        let previous = OVERRIDE.replace(Some((limit, read)));
+        let previous_once = ONCE.replace(true);
+        MADE.set(0);
+        let _guard = Guard(previous, previous_once);
+        run()
+    }
+}
+
+#[cfg(test)]
 #[path = "ql_consistency/process_memory_tests.rs"]
 pub(crate) mod ql_process_memory_tests;
 
@@ -4457,6 +4658,9 @@ pub(crate) mod hooks {
 
     thread_local! {
         pub(crate) static PROGRAM_COMPILED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+        /// The width of the query-stack pool an open built for its kept shapes and pinned
+        /// queries, as the built pool reports it.
+        pub(crate) static OPEN_POOL_WIDTH: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
         /// Supply a withheld view for a test after the committed base has been pinned.
         pub(crate) static QUERY_VIEW: RefCell<Option<QueryView>> = const { RefCell::new(None) };
         /// A bulk load holds the writer slot and is about to read its files.
@@ -4478,6 +4682,9 @@ pub(crate) mod hooks {
         /// A pipeline write has passed its preflight certificate check and is about to take
         /// its transaction.
         pub(crate) static AFTER_PREFLIGHT: Hook = const { RefCell::new(None) };
+        /// A DL commit gate has proved consistency and is about to search for an ill-typed
+        /// literal witness.
+        pub(crate) static BEFORE_ILL_TYPED_SEARCH: Hook = const { RefCell::new(None) };
         /// A pipeline write's commit has failed, its writer slot released, and the write is
         /// about to return its error.
         pub(crate) static AFTER_FAILED_COMMIT: Hook = const { RefCell::new(None) };
@@ -4513,8 +4720,6 @@ pub(crate) mod hooks {
         pub(crate) static BEFORE_REVALIDATION: Hook = const { RefCell::new(None) };
         /// A registration has prepared a new rule generation and is about to publish it.
         pub(crate) static AFTER_RULES_REGISTERED: Hook = const { RefCell::new(None) };
-        /// A pending read has pinned its base and will rebuild declarations under that program.
-        pub(crate) static AFTER_PENDING_BASE: Hook = const { RefCell::new(None) };
         pub(crate) static AFTER_SHACL_PENDING: Hook = const { RefCell::new(None) };
     }
 
@@ -5170,7 +5375,7 @@ mod marker_tests {
             "vouches rejects a certificate for a different fingerprint"
         );
         store.use_reasoning_rules(None);
-        assert_eq!(literal(), Some(super::Literal::Unknown));
+        assert_eq!(literal(), None);
         assert_eq!(store.consistency(), crate::ConsistencyStatus::Unknown);
     }
 
@@ -5381,11 +5586,604 @@ mod context_tests {
             }
         }
     }
+
+    /// Running with the result cache off skips building the cache context without changing
+    /// either the reported claim or the bytes written; with the cache on, the context fits
+    /// the trailing consistency tag without reallocating.
+    #[test]
+    fn skipping_cache_context_when_cache_is_off_preserves_claim_and_answers() {
+        use super::{StoreConfig, StoreService};
+        use crate::{BulkLoadRequest, CancellationToken, GraphTarget, SparqlQueryRequest};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("data.nt");
+        std::fs::write(
+            &file,
+            "<http://example.org/s> <http://example.org/p> <http://example.org/o> .\n",
+        )
+        .expect("write");
+        let load = || BulkLoadRequest {
+            files: vec![file.clone()],
+            replace: false,
+            graph: GraphTarget::DefaultGraph,
+            invalid: None,
+        };
+        let request = SparqlQueryRequest::all(
+            "SELECT ?o WHERE { <http://example.org/s> <http://example.org/p> ?o }",
+        );
+
+        let uncached = StoreService::new(StoreConfig {
+            query_cache_bytes: 0,
+            ..StoreConfig::in_memory()
+        })
+        .expect("store");
+        uncached.bulk_load(&load()).expect("load");
+        let prepared_off = uncached.prepare_query(&request).expect("valid query");
+
+        let cached = StoreService::new(StoreConfig {
+            query_cache_bytes: 1024 * 1024,
+            ..StoreConfig::in_memory()
+        })
+        .expect("store");
+        cached.bulk_load(&load()).expect("load");
+        let prepared_on = cached.prepare_query(&request).expect("valid query");
+
+        let mut out_off = Vec::new();
+        let mut claim_off = None;
+        uncached
+            .run_query_reporting(
+                &prepared_off,
+                &CancellationToken::new(),
+                &mut out_off,
+                |c, _| {
+                    claim_off = c;
+                    None
+                },
+            )
+            .expect("run uncached");
+
+        let mut out_on = Vec::new();
+        let mut claim_on = None;
+        cached
+            .run_query_reporting(
+                &prepared_on,
+                &CancellationToken::new(),
+                &mut out_on,
+                |c, _| {
+                    claim_on = c;
+                    None
+                },
+            )
+            .expect("run cached");
+
+        let mut out_hit = Vec::new();
+        let mut claim_hit = None;
+        cached
+            .run_query_reporting(
+                &prepared_on,
+                &CancellationToken::new(),
+                &mut out_hit,
+                |c, _| {
+                    claim_hit = c;
+                    None
+                },
+            )
+            .expect("run cached hit");
+
+        assert_eq!(out_off, out_on);
+        assert_eq!(out_on, out_hit);
+        assert_eq!(claim_off, claim_on);
+        assert_eq!(claim_on, claim_hit);
+        assert!(context_outside_dl(None, false).capacity() >= 3);
+    }
+
+    #[test]
+    fn bare_query_claim_matches_full_assess_across_real_publications() {
+        use super::StoreService;
+        use crate::dl::query::Revision;
+        use crate::{
+            CancellationToken, QlRewritingMode, ReadModel, SparqlQueryRequest, StoreConfig,
+            StoreError,
+        };
+        use nrese_engine::{EncodedTriple, InferredMask};
+        use nrese_reasoner::rulesets::Ruleset;
+        use nrese_sparql::{GraphAccess, QueryEvaluationError};
+        use std::sync::Arc;
+
+        let prefixes = "PREFIX : <http://example.org/> \
+            PREFIX owl: <http://www.w3.org/2002/07/owl#> \
+            PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> ";
+        let seed_data = format!(
+            "{prefixes} INSERT DATA {{ \
+                :Dog rdfs:subClassOf :Animal . \
+                :rex a :Dog . \
+                GRAPH <urn:g1> {{ :cat a :Dog . :ann :worksFor :acme . }} \
+                GRAPH <urn:g2> {{ :bird a :Dog . }} \
+            }}"
+        );
+        let ql_data = format!(
+            "{prefixes} INSERT DATA {{ \
+                :Employee rdfs:subClassOf [ a owl:Restriction ; \
+                    owl:onProperty :worksFor ; owl:someValuesFrom :Organisation ] . \
+                :ann a :Employee . \
+                GRAPH <urn:g1> {{ :bob a :Employee . }} \
+            }}"
+        );
+
+        let budget = Arc::new(nrese_exec::Budget::unlimited());
+        let envelope = nrese_exec::Envelope::unlimited();
+        let cancel = CancellationToken::new();
+
+        let make_bare = |populate: bool| {
+            let store = StoreService::new(StoreConfig::in_memory()).expect("bare store");
+            if populate {
+                store.update_str_ungated(&seed_data).expect("seed");
+            }
+            store
+        };
+
+        // Real store across a full rules-change lifecycle: bare -> OWL 2 RL -> rules cleared.
+        let rules_lifecycle = make_bare(true);
+
+        // Real quarantined store (disjointness clash under OWL 2 RL).
+        let (quarantined_store, _pipeline) =
+            super::certificate_lifecycle_tests::certificate_record_tests::quarantined(
+                StoreConfig::in_memory(),
+            );
+        assert!(quarantined_store.is_quarantined());
+
+        // Real OWL 2 QL rewriting store producing real QlReport transitions.
+        let ql_store = StoreService::new(StoreConfig {
+            ql_rewriting: QlRewritingMode::On,
+            ..StoreConfig::in_memory()
+        })
+        .expect("ql store");
+        ql_store.update_str_ungated(&ql_data).expect("ql seed");
+        ql_store
+            .rematerialise(Ruleset::Owl2Rl)
+            .expect("ql rematerialise");
+        ql_store.use_reasoning_rules(Some(Ruleset::Owl2Rl.into()));
+        let ql_snap = ql_store.engine.snapshot();
+        let ql_opts = nrese_sparql::QueryOptions {
+            ql: super::Certificate::for_rows(&ql_snap).and_then(|c| c.ql.clone()),
+            ..Default::default()
+        };
+        let ql_rewrite_prepared = ql_store
+            .prepare_query(&SparqlQueryRequest::all(format!(
+                "{prefixes} SELECT ?x WHERE {{ ?x :worksFor ?y }}"
+            )))
+            .expect("ql rewrite query parses");
+        let (ql_rewritten_query, ql_rewrite_report) =
+            nrese_sparql::prepare_ql_query(&ql_snap, ql_rewrite_prepared.query(), &ql_opts)
+                .expect("ql rewrite prepare");
+        let ql_rewrite_report = ql_rewrite_report.expect("real QL report");
+        assert!(
+            matches!(ql_rewritten_query, std::borrow::Cow::Owned(_))
+                && ql_rewrite_report.patterns > 0,
+            "setup: QL query must trigger a real rewrite transition"
+        );
+        let ql_plain_prepared = ql_store
+            .prepare_query(&SparqlQueryRequest::all(format!(
+                "{prefixes} SELECT ?x WHERE {{ ?x a :Employee }}"
+            )))
+            .expect("ql plain query parses");
+        let (_, ql_plain_report) =
+            nrese_sparql::prepare_ql_query(&ql_snap, ql_plain_prepared.query(), &ql_opts)
+                .expect("ql plain prepare");
+        let ql_plain_report = ql_plain_report.expect("real QL plain report");
+        assert_eq!(ql_plain_report.patterns, 0);
+
+        // Real DL-mode store.
+        let dl_store = make_bare(true);
+        dl_store.use_dl(true, false);
+
+        let bare_empty = make_bare(false);
+        let bare_populated = make_bare(true);
+
+        let accesses: Vec<(&str, Option<GraphAccess>)> = vec![
+            ("unrestricted", None),
+            (
+                "g1-no-inf",
+                Some(GraphAccess {
+                    graphs: vec!["urn:g1".to_owned()],
+                    prefixes: Vec::new(),
+                    default_graph: false,
+                    inferred: false,
+                    inferred_by_support: false,
+                    excluded: Vec::new(),
+                    excluded_prefixes: Vec::new(),
+                    service: false,
+                }),
+            ),
+            (
+                "g1-with-inf",
+                Some(GraphAccess {
+                    graphs: vec!["urn:g1".to_owned()],
+                    prefixes: Vec::new(),
+                    default_graph: true,
+                    inferred: true,
+                    inferred_by_support: false,
+                    excluded: Vec::new(),
+                    excluded_prefixes: Vec::new(),
+                    service: false,
+                }),
+            ),
+            (
+                "g1-by-support",
+                Some(GraphAccess {
+                    graphs: vec!["urn:g1".to_owned()],
+                    prefixes: Vec::new(),
+                    default_graph: false,
+                    inferred: true,
+                    inferred_by_support: true,
+                    excluded: Vec::new(),
+                    excluded_prefixes: Vec::new(),
+                    service: false,
+                }),
+            ),
+        ];
+
+        let models: [Option<ReadModel>; 4] = [
+            None,
+            Some(ReadModel::Materialised),
+            Some(ReadModel::Asserted),
+            Some(ReadModel::Inferred),
+        ];
+
+        let queries: [(&str, &str, bool); 4] = [
+            (
+                "monotone",
+                "SELECT ?x WHERE { ?x a <http://example.org/Animal> }",
+                false,
+            ),
+            (
+                "negated",
+                "SELECT ?x WHERE { ?x a <http://example.org/Dog> FILTER NOT EXISTS { ?x a <http://example.org/Pet> } }",
+                false,
+            ),
+            (
+                "scoped-from-g1",
+                "SELECT ?x FROM <urn:g1> WHERE { ?x a <http://example.org/Dog> }",
+                true,
+            ),
+            (
+                "ql-existential",
+                "SELECT ?x WHERE { ?x <http://example.org/worksFor> ?y }",
+                false,
+            ),
+        ];
+
+        let mut total_checked = 0usize;
+        let mut fast_hits = 0usize;
+        let mut fast_bypasses = 0usize;
+        let mut scoped_refusals = 0usize;
+        let mut not_rematerialised_refusals = 0usize;
+        let mut support_restricted_views = 0usize;
+
+        let mut check_publication =
+            |pub_name: &str,
+             store: &StoreService,
+             base: &nrese_engine::Snapshot,
+             bare_committed: bool,
+             ql_reports: &[Option<&nrese_sparql::ql::QlReport>]| {
+                // Build real derived/withheld/masked/addition/pending snapshots for this publication.
+                let withheld = base
+                    .with_inferred_only(&[], false, &budget)
+                    .expect("withheld view");
+                let restricted_vouched = base
+                    .with_inferred_only(&[], true, &budget)
+                    .expect("restricted vouched view");
+                let mask = InferredMask::hiding(base, &[], &budget).expect("mask");
+                let masked_withheld = base
+                    .with_inferred_mask(&mask, false, &budget)
+                    .expect("masked view")
+                    .expect("matching layout");
+                let (pending, added) = {
+                    let mut tx = store.engine.transaction();
+                    let s_node =
+                        nrese_rdf::NamedNodeRef::new_unchecked("http://example.org/added_s");
+                    let p_node =
+                        nrese_rdf::NamedNodeRef::new_unchecked("http://example.org/added_p");
+                    let o_node =
+                        nrese_rdf::NamedNodeRef::new_unchecked("http://example.org/added_o");
+                    let s = tx.intern(s_node.into());
+                    let p = tx.intern(p_node.into());
+                    let o = tx.intern(o_node.into());
+                    tx.insert(nrese_rdf::QuadRef::new(
+                        s_node,
+                        p_node,
+                        o_node,
+                        nrese_rdf::GraphNameRef::DefaultGraph,
+                    ));
+                    let extra = EncodedTriple {
+                        subject: s,
+                        predicate: p,
+                        object: o,
+                    }
+                    .in_default_graph();
+                    let pending = tx.pending_snapshot();
+                    drop(tx);
+                    (pending, base.with_inferred_added(&[extra]))
+                };
+
+                for (q_name, q_text, scoped) in queries {
+                    let valid_models: &[Option<ReadModel>] = if scoped {
+                        &[None, Some(ReadModel::Materialised)]
+                    } else {
+                        &models
+                    };
+                    for &model in valid_models {
+                        for (acc_name, access) in &accesses {
+                            let mut req = SparqlQueryRequest::all(q_text);
+                            req.read_model = model;
+                            req.scope = crate::ReadScope::of(access.clone().map(Arc::new));
+                            req.inference_scope_dataset = scoped;
+                            let prepared = store
+                                .prepare_query(&req)
+                                .expect("every matrix query parses");
+
+                            // Real view through `StoreService::query_view` (support-restricted / scoped).
+                            let real_view = match store
+                                .query_view(base, &prepared, &envelope, &cancel)
+                            {
+                                Ok(v) => {
+                                    if !v.same_version(base) {
+                                        support_restricted_views += 1;
+                                    }
+                                    Some(v)
+                                }
+                                Err(StoreError::SparqlEvaluation(
+                                    QueryEvaluationError::ScopedInferenceUnavailable(_),
+                                )) => {
+                                    scoped_refusals += 1;
+                                    None
+                                }
+                                Err(StoreError::NotRematerialised { .. }) => {
+                                    not_rematerialised_refusals += 1;
+                                    None
+                                }
+                                Err(other) => {
+                                    panic!(
+                                        "{pub_name}/{q_name}/{model:?}/{acc_name}: unexpected query_view error: {other:?}"
+                                    );
+                                }
+                            };
+
+                            let mut revisions: Vec<(&str, Revision<'_>, bool)> = vec![
+                                ("committed", Revision::Committed(base), bare_committed),
+                                (
+                                    "withheld",
+                                    Revision::View {
+                                        base,
+                                        snapshot: &withheld,
+                                    },
+                                    false,
+                                ),
+                                (
+                                    "restricted-vouched",
+                                    Revision::View {
+                                        base,
+                                        snapshot: &restricted_vouched,
+                                    },
+                                    bare_committed,
+                                ),
+                                (
+                                    "masked-withheld",
+                                    Revision::View {
+                                        base,
+                                        snapshot: &masked_withheld,
+                                    },
+                                    false,
+                                ),
+                                (
+                                    "addition",
+                                    Revision::View {
+                                        base,
+                                        snapshot: &added,
+                                    },
+                                    false,
+                                ),
+                                (
+                                    "pending-no-del",
+                                    Revision::Pending {
+                                        base,
+                                        snapshot: &pending,
+                                        deletes: false,
+                                        keeps_record: true,
+                                    },
+                                    false,
+                                ),
+                                (
+                                    "pending-del",
+                                    Revision::Pending {
+                                        base,
+                                        snapshot: &pending,
+                                        deletes: true,
+                                        keeps_record: false,
+                                    },
+                                    false,
+                                ),
+                            ];
+                            if let Some(ref view) = real_view {
+                                revisions.push((
+                                    "query-view",
+                                    Revision::View {
+                                        base,
+                                        snapshot: view,
+                                    },
+                                    bare_committed && view.same_version(base),
+                                ));
+                            }
+
+                            for (rev_name, rev, expect_fast_when_no_ql) in revisions {
+                                for &ql in ql_reports {
+                                    let label = format!(
+                                        "{pub_name}/{q_name}/{model:?}/{acc_name}/{rev_name}/ql={}",
+                                        ql.is_some()
+                                    );
+
+                                    // Cache ON: compare Claim, into_report(), and cache context bytes.
+                                    let mut ctx_fast = Vec::new();
+                                    let mut ctx_full = Vec::new();
+                                    let claim_fast = store.status_outside_dl(
+                                        &prepared,
+                                        ql,
+                                        rev,
+                                        Some(&mut ctx_fast),
+                                    );
+                                    let claim_full = store.status_outside_dl_full(
+                                        &prepared,
+                                        ql,
+                                        rev,
+                                        Some(&mut ctx_full),
+                                    );
+                                    assert_eq!(claim_fast, claim_full, "claim mismatch: {label}");
+                                    assert_eq!(
+                                        claim_fast.clone().into_report(),
+                                        claim_full.clone().into_report(),
+                                        "report mismatch: {label}"
+                                    );
+                                    assert_eq!(
+                                        ctx_fast, ctx_full,
+                                        "cache context mismatch: {label}"
+                                    );
+
+                                    // Cache OFF: compare Claim and into_report().
+                                    let off_fast =
+                                        store.status_outside_dl(&prepared, ql, rev, None);
+                                    let off_full =
+                                        store.status_outside_dl_full(&prepared, ql, rev, None);
+                                    assert_eq!(
+                                        off_fast, off_full,
+                                        "cache-off claim mismatch: {label}"
+                                    );
+                                    assert_eq!(
+                                        off_fast.into_report(),
+                                        off_full.into_report(),
+                                        "cache-off report mismatch: {label}"
+                                    );
+
+                                    // Verify fast path actually fires on bare publications and bypasses otherwise.
+                                    let mut probe_ctx = None;
+                                    let hit = ql.is_none()
+                                        && store.bare_query_claim(rev, &mut probe_ctx).is_some();
+                                    let expect_hit = ql.is_none() && expect_fast_when_no_ql;
+                                    assert_eq!(
+                                        hit, expect_hit,
+                                        "fast-path dispatch mismatch: {label}"
+                                    );
+                                    if hit {
+                                        fast_hits += 1;
+                                    } else {
+                                        fast_bypasses += 1;
+                                    }
+                                    total_checked += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+
+        check_publication(
+            "bare-empty",
+            &bare_empty,
+            &bare_empty.engine.snapshot(),
+            true,
+            &[None],
+        );
+        check_publication(
+            "bare-populated",
+            &bare_populated,
+            &bare_populated.engine.snapshot(),
+            true,
+            &[None],
+        );
+
+        // Live rules-change transitions on one store: bare -> active OWL 2 RL -> rules cleared.
+        check_publication(
+            "rules-before",
+            &rules_lifecycle,
+            &rules_lifecycle.engine.snapshot(),
+            true,
+            &[None],
+        );
+        rules_lifecycle.use_reasoning_rules(Some(Ruleset::Owl2Rl.into()));
+        rules_lifecycle
+            .rematerialise(Ruleset::Owl2Rl)
+            .expect("rematerialise RL");
+        check_publication(
+            "rules-active",
+            &rules_lifecycle,
+            &rules_lifecycle.engine.snapshot(),
+            false,
+            &[None],
+        );
+        rules_lifecycle.use_reasoning_rules(None);
+        check_publication(
+            "rules-cleared",
+            &rules_lifecycle,
+            &rules_lifecycle.engine.snapshot(),
+            false,
+            &[None],
+        );
+
+        check_publication(
+            "quarantined",
+            &quarantined_store,
+            &quarantined_store.engine.snapshot(),
+            false,
+            &[None],
+        );
+        check_publication(
+            "ql-rewriting",
+            &ql_store,
+            &ql_store.engine.snapshot(),
+            false,
+            &[None, Some(&ql_plain_report), Some(&ql_rewrite_report)],
+        );
+        check_publication(
+            "dl-mode",
+            &dl_store,
+            &dl_store.engine.snapshot(),
+            true,
+            &[None],
+        );
+
+        assert!(
+            total_checked > 1500,
+            "expected >1500 generated cases, got {total_checked}"
+        );
+        assert!(
+            fast_hits > 100,
+            "expected bare fast-path hits, got {fast_hits}"
+        );
+        assert!(
+            fast_bypasses > 1000,
+            "expected bare fast-path bypasses, got {fast_bypasses}"
+        );
+        assert!(
+            support_restricted_views > 0,
+            "expected real support-restricted views from query_view"
+        );
+        assert!(
+            scoped_refusals > 0 || not_rematerialised_refusals > 0,
+            "expected scoped/unrematerialised refusals after clearing rules"
+        );
+    }
 }
 
 #[cfg(test)]
 #[path = "certificate_lifecycle_tests.rs"]
 mod certificate_lifecycle_tests;
+
+#[cfg(test)]
+#[path = "retired_rules_tests.rs"]
+mod retired_rules_tests;
+
+#[cfg(test)]
+#[path = "open_stack_tests.rs"]
+mod open_stack_tests;
 
 #[cfg(test)]
 #[path = "read_basis_tests.rs"]

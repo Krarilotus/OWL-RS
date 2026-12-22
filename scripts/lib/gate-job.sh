@@ -157,6 +157,18 @@ fi
 runner=$(cargo nextest --version 2> /dev/null) || runner=
 got=$(printf '%s\n' "$runner" | awk 'NR == 1 { print $2 }')
 [ "$got" = "$want" ] || infra "cargo nextest is cargo-nextest ${got:-none}, not the pinned $want (\$CARGO_HOME/bin first)"
+# cargo-deny, the pinned release, for the dependency checks (check.sh deny_steps): built once per host
+# (cargo install --locked) into an entry of its own, made aside and moved into place whole; first on PATH.
+# check.sh's deny_version checks the one cargo runs.
+deny_want=$(pin cargo-deny)
+[ -n "$deny_want" ] || infra "no cargo-deny pinned (scripts/lib/gate-tools.txt)"
+deny=$cache/tools/cargo-deny-$deny_want
+if [ ! -x "$deny/bin/cargo-deny" ]; then
+  rm -rf -- "$deny" "$deny.part"
+  quiet cargo install --locked --quiet cargo-deny --version "$deny_want" --root "$deny.part" \
+    && mv -- "$deny.part" "$deny" || infra "no cargo-deny $deny_want"
+fi
+export PATH="$deny/bin:$PATH"
 exec 7>&-
 # The suite contracts' Python packages, in an environment of their own (scripts/lib/suite-python.sh).
 # shellcheck source=suite-python.sh

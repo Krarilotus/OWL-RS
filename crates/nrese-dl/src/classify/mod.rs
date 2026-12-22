@@ -164,6 +164,10 @@ pub struct Taxonomy {
     /// Why it isn't complete (empty: it is): budgets that ran out, parts of the ontology
     /// left out. What it does contain is entailed.
     pub incomplete: Vec<String>,
+    /// Whether its run's deadline ([`Options::timeout`]) or cancellation stopped a phase it
+    /// lacks: what it lacks, a run with time may find, so a caller that keeps
+    /// classifications keeps none that is.
+    pub stopped: bool,
     pub profile: Profile,
     /// What the engines left out of the ontology, by cause, where that made this the
     /// driver's lower bound (empty on every other path).
@@ -184,10 +188,27 @@ impl Taxonomy {
                 crate::verdict::Verdict::Unknown(why.clone()),
             ),
             incomplete: vec![why],
+            stopped: false,
             profile: Profile::default(),
             left_out: Omissions::default(),
         }
     }
+
+    /// A classification a preparation gave up before any engine ran ([`Taxonomy::refused`]),
+    /// stopped where its run was.
+    pub(crate) fn gave_up(gave_up: GaveUp) -> Self {
+        Self {
+            stopped: gave_up.stopped,
+            ..Self::refused(gave_up.why)
+        }
+    }
+}
+
+/// Why a preparation gave up, and whether its run's deadline or cancellation stopped it
+/// (its poll's stop), not a limit a run with time meets again.
+pub(crate) struct GaveUp {
+    pub(crate) why: String,
+    pub(crate) stopped: bool,
 }
 
 /// The deadline of a run.
@@ -250,16 +271,20 @@ fn prepare_program(
     classes: &[Term],
     individuals: &[Term],
     config: &tableau::Config,
-) -> Result<tableau::Prepared, String> {
+) -> Result<tableau::Prepared, GaveUp> {
+    let run = config;
     let config = config.started();
     let stop = || config.stopped().is_some();
     let program = nrese_owl::Poll::new(&stop).and_then(|mut poll| {
         tableau::Prepared::new_within(ontology, normalised, classes, individuals, &mut poll)
     });
-    program.map_err(|failure| {
-        config
+    program.map_err(|failure| GaveUp {
+        // The poll's stop is also the test's own timeout: the run's deadline or
+        // cancellation only where it holds.
+        stopped: matches!(failure, nrese_exec::Stop::Cancelled) && run.stopped().is_some(),
+        why: config
             .stopped()
-            .map_or_else(|| failure.to_string(), str::to_owned)
+            .map_or_else(|| failure.to_string(), str::to_owned),
     })
 }
 
@@ -285,7 +310,7 @@ pub fn classify(ontology: &Ontology, options: &Options) -> Taxonomy {
     trace("normalise");
     let (ontology, normalised, inlined) = match clauses(ontology, options, deadline) {
         Ok(prepared) => prepared,
-        Err(why) => return Taxonomy::refused(why),
+        Err(gave_up) => return Taxonomy::gave_up(gave_up),
     };
     let normalise = t.elapsed();
     trace("context core");
@@ -317,6 +342,7 @@ pub fn classify(ontology: &Ontology, options: &Options) -> Taxonomy {
             return Taxonomy {
                 classification,
                 incomplete: Vec::new(),
+                stopped: false,
                 profile,
                 left_out: Omissions::default(),
             };
@@ -335,13 +361,15 @@ fn clauses<'a>(
     ontology: &'a Ontology,
     options: &Options,
     deadline: Deadline,
-) -> Result<(std::borrow::Cow<'a, Ontology>, Normalised, inline::Inlined), String> {
+) -> Result<(std::borrow::Cow<'a, Ontology>, Normalised, inline::Inlined), GaveUp> {
     let config = deadline.config(&options.tableau);
     let stop = || config.stopped().is_some();
-    let stopped = |failure: nrese_exec::Stop| {
-        config
+    // The run's own configuration: its poll stops only at the run's deadline or cancellation.
+    let stopped = |failure: nrese_exec::Stop| GaveUp {
+        stopped: matches!(failure, nrese_exec::Stop::Cancelled),
+        why: config
             .stopped()
-            .map_or_else(|| failure.to_string(), str::to_owned)
+            .map_or_else(|| failure.to_string(), str::to_owned),
     };
     let mut poll = Poll::new(&stop).map_err(stopped)?;
     let ontology = tableau::prepared_charged(ontology, &mut nrese_exec::Unmetered, &mut poll)

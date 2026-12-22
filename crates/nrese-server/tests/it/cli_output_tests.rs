@@ -35,6 +35,57 @@ fn shacl_receipt_cli_refuses_an_unchecked_import_before_opening_rdf()
     Ok(())
 }
 
+/// `nrese-server --version` prints the server's name and version, and the source revision
+/// the build was given (`NRESE_BUILD_REVISION`, trimmed) when it was given one, and exits.
+#[test]
+fn version_prints_the_version_and_the_revision_the_build_was_given()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let output = run(nrese(dir.path(), &dir.path().join("data")).arg("--version"))?;
+    let expected = match option_env!("NRESE_BUILD_REVISION").map(str::trim) {
+        Some(revision) if !revision.is_empty() => {
+            format!("nrese-server {} {revision}", env!("CARGO_PKG_VERSION"))
+        }
+        _ => format!("nrese-server {}", env!("CARGO_PKG_VERSION")),
+    };
+    println!("--version: {:?}", output.stdout);
+    assert_eq!(output.stdout.trim_end(), expected, "{}", output.stderr);
+    assert!(output.status.success(), "{}", output.stderr);
+    Ok(())
+}
+
+/// `--version` takes no other argument: one after it is refused (status 1, its name on
+/// standard error) and nothing is printed on standard output.
+#[test]
+fn version_with_a_further_argument_is_refused() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let output = run(nrese(dir.path(), &dir.path().join("data")).args(["--version", "--bogus"]))?;
+    assert_eq!(output.status.code(), Some(1), "{}", output.stderr);
+    assert_eq!(output.stdout, "");
+    assert!(output.stderr.contains("--bogus"), "{}", output.stderr);
+    Ok(())
+}
+
+/// `--version` whose standard output can't be written (a full device) fails with status 1
+/// and an error on standard error, not a panic.
+#[cfg(target_os = "linux")]
+#[test]
+fn version_on_an_unwritable_output_fails_with_an_error() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let full = std::fs::OpenOptions::new().write(true).open("/dev/full")?;
+    let output = nrese(dir.path(), &dir.path().join("data"))
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(full)
+        .stderr(Stdio::piped())
+        .output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.starts_with("Error: "), "{stderr}");
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    Ok(())
+}
+
 /// The longest one command on an empty store may take.
 const LIMIT: Duration = Duration::from_secs(120);
 
@@ -573,5 +624,20 @@ fn load_of_a_clash_owl2_dl_reads_differently_fails_as_undecided()
         output.stdout,
         output.stderr
     );
+    Ok(())
+}
+
+/// Pins the current `--help` output and exit status byte-for-byte before config refactors.
+#[test]
+fn help_output_is_pinned() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let output = run(Command::new(env!("CARGO_BIN_EXE_nrese-server"))
+        .current_dir(dir.path())
+        .env_remove("RUST_LOG")
+        .env("NO_COLOR", "1")
+        .arg("--help"))?;
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.stdout, "");
+    assert_eq!(output.stderr, "Error: unsupported argument: \"--help\"\n");
     Ok(())
 }

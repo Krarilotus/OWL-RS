@@ -1,8 +1,9 @@
 //! Classification and realisation of the store's asserted statements (all graphs), on
 //! request, by the OWL 2 DL engines ([`crate::dl::classification`]): complete for OWL 2
 //! DL within `dl.timeout`, and saying so when a budget or an unsupported construct leaves
-//! a result incomplete (what it contains is entailed either way). Where an irregular role
-//! hierarchy is all they leave out, the EL classifier answers if it is complete for the
+//! a result incomplete (what it contains is entailed either way). Where role automata (an
+//! irregular role hierarchy, or one their construction can't take) are all they leave out,
+//! the EL classifier answers if it is complete for the
 //! ontology ([`crate::dl::classification::el_answer`]); stopped, it says so, and the DL
 //! engines' answer stands.
 
@@ -27,13 +28,13 @@ pub struct ClassificationReport {
     /// Whether the ontology has a model; `Unknown`: what is listed holds either way.
     pub consistency: Verdict,
     /// The engine that classified: `context-core` (the Horn stage took the ontology),
-    /// `tableau` (the hypertableau driver) or `el` (the EL classifier, where an irregular
-    /// role hierarchy is all the DL engines left out: `dl::classification::el_answer`).
+    /// `tableau` (the hypertableau driver) or `el` (the EL classifier, where role automata
+    /// are all the DL engines left out: `dl::classification::el_answer`).
     pub engine: &'static str,
     /// Why the hierarchy may lack subsumptions (empty: it is complete).
     pub incomplete: Vec<String>,
-    /// Set where a procedure outside OWL 2 DL answered (`el`): what is outside, and what
-    /// its answer guarantees and what not.
+    /// Set where a procedure answered past what the DL engines left out (`el`): what they
+    /// left out, and what its answer guarantees and what not.
     pub outside: Option<nrese_sparql::Outside>,
     pub claim: crate::Claim,
     pub micros: u64,
@@ -102,8 +103,10 @@ impl StoreService {
 
     /// [`Self::classify`], given up when `stop` fires while it waits for another request's
     /// computation of this revision: then
-    /// [`ClassificationCancelled`](crate::StoreError::ClassificationCancelled). That
-    /// computation, and one it runs itself, run to their end.
+    /// [`ClassificationCancelled`](crate::StoreError::ClassificationCancelled); that
+    /// computation runs to its end. One it runs itself stops at `stop` and answers
+    /// incomplete, saying why. The EL route stops at `stop`, `dl.timeout` or the memory
+    /// watch.
     pub fn classify_until(
         &self,
         scope: &crate::ReadScope,
@@ -119,9 +122,13 @@ impl StoreService {
             None => {
                 let taxonomy = dl::taxonomy(self, &snapshot, stop)
                     .ok_or(crate::StoreError::ClassificationCancelled)?;
-                match dl::el_answer(self, &snapshot, &taxonomy, started) {
+                match dl::el_answer(self, &snapshot, &taxonomy, started, stop) {
                     Some(ElRoute::Answered(el)) => Ok(el),
                     None => Err((taxonomy, None)),
+                    Some(ElRoute::Cancelled) => {
+                        let why = "the EL classifier was stopped".to_owned();
+                        Err((taxonomy, Some(why)))
+                    }
                     Some(ElRoute::Stopped(memory)) => {
                         let why = memory
                             .map_or_else(|| "`dl.timeout` passed".to_owned(), |e| e.to_string());
@@ -161,7 +168,7 @@ impl StoreService {
             false => Vec::new(),
         };
         let incomplete = reasons(consistency, incomplete);
-        let outside = answer.is_ok().then(dl::el_outside);
+        let outside = answer.as_ref().ok().map(|el| el.outside.clone());
         let claim = self.assess(
             crate::dl::query::Revision::Committed(&snapshot),
             crate::service::Evidence::Classification {

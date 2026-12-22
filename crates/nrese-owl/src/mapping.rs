@@ -865,7 +865,7 @@ pub(crate) fn complete(
         .filter(|&t| terms.kind(t) == TermKind::Blank)
         .collect();
     let mut found = Vec::new();
-    crate::diagnostics::check_global_restrictions(ontology, membership, &mut found);
+    crate::diagnostics::check_global_restrictions(ontology, membership, &mut found, poll)?;
     ontology.diagnostics.extend(found);
     // An unused structure that is also an individual: an equality the rules derive may give
     // it a second structure's statements (`Reader::reads_more`).
@@ -1432,16 +1432,6 @@ impl AnnotationProperties {
 
     pub fn contains(&self, term: Term) -> bool {
         self.1.contains(&term)
-    }
-
-    /// The `(predicate, object)` of a declaration, in either spelling, where both are known.
-    pub fn declaring(&self) -> impl Iterator<Item = [Term; 2]> + '_ {
-        self.0.iter().filter_map(|&[p, o]| Some([p?, o?]))
-    }
-
-    /// The annotation properties read so far, the built-in ones included.
-    pub fn properties(&self) -> impl Iterator<Item = Term> + '_ {
-        self.1.iter().copied()
     }
 }
 

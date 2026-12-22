@@ -179,7 +179,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         facts.len(),
         started.elapsed().as_secs_f64()
     );
-    let rules = ruleset.rules_for(&mut vocabulary, &facts)?;
+    let rules = ruleset.rules(&mut vocabulary)?;
     if equality {
         for run in 0..runs {
             let started = Instant::now();

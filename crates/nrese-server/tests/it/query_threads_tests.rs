@@ -3,14 +3,16 @@
 //! the server's query, EXPLAIN and update, and its SHACL validation of a commit, with
 //! `RUST_MIN_STACK` set below the default. What each shape takes through those routes stays
 //! within the figures the threads are sized by (`nrese_server::threads`), measured to the
-//! stack's step in processes of their own. Release builds only: the frames are the release
-//! build's.
+//! stack's step in processes of their own. And the server starts on a first thread of the
+//! stack Windows gives one, from the deepest of what its start reads. Release builds only:
+//! the frames are the release build's.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+use nrese_reasoner::UserRules;
 use nrese_sparql_syntax::SparqlParser;
 
 use super::upgrade_tests::{Process, Server, configure};
@@ -393,6 +395,178 @@ async fn the_server_validates_a_commit_whatever_stack_its_environment_sets() -> 
     server
         .query("nrese", "SELECT * WHERE { ?s ?q ?o } LIMIT 1")
         .await?;
+    Ok(())
+}
+
+/// The stack Windows gives a process's first thread, in KiB; the case below gives Linux's
+/// the same.
+const FIRST_THREAD_KIB: usize = 1024;
+
+/// A rule whose body nests `n` property lists: `?x :q [ :q [ ... :q :end ] ]`. It derives
+/// `?x a :Deep` for the start of a `:q` chain of `n + 1` edges ending at `:end`.
+fn rule(n: usize) -> String {
+    format!(
+        "{{ ?x <http://e/q> {}<http://e/end>{} }} => {{ ?x a <http://e/Deep> }} .\n",
+        "[ <http://e/q> ".repeat(n),
+        " ]".repeat(n)
+    )
+}
+
+/// `subject`'s `:q` chain of `n + 1` edges, through IRIs of its own, ending at `:end`.
+fn chain(subject: &str, n: usize) -> String {
+    let node = |i: usize| match i {
+        0 => format!("<http://e/{subject}>"),
+        i if i > n => "<http://e/end>".to_owned(),
+        i => format!("<http://e/{subject}{i}>"),
+    };
+    (0..=n)
+        .map(|i| format!("{} <http://e/q> {} .\n", node(i), node(i + 1)))
+        .collect()
+}
+
+/// `subject` `:t` a triple term nested as deep as a store allows.
+fn deep_term(subject: &str) -> String {
+    let depth = nrese_rdf::MAX_TRIPLE_TERM_DEPTH;
+    format!(
+        "<http://e/{subject}> <http://e/t> {}<http://e/o>{} .\n",
+        "<<( <http://e/s> <http://e/p> ".repeat(depth),
+        " )>>".repeat(depth)
+    )
+}
+
+/// The server for `config`, its first thread's stack [`FIRST_THREAD_KIB`] and `env` set.
+async fn start_on_a_small_first_thread(
+    config: &Path,
+    env: &[(&str, String)],
+) -> Result<Server, Box<dyn std::error::Error>> {
+    let server = env!("CARGO_BIN_EXE_nrese-server");
+    let mut command = if cfg!(windows) {
+        Command::new(server)
+    } else {
+        let mut shell = Command::new("sh");
+        shell
+            .arg("-c")
+            .arg(format!(
+                "ulimit -s {FIRST_THREAD_KIB} && exec \"$0\" \"$@\""
+            ))
+            .arg(server);
+        shell
+    };
+    command.arg("--config").arg(config);
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    Server::start_command(&mut command).await
+}
+
+/// The server starts on a first thread of 1 MiB from the deepest of what its start reads:
+/// the rules the N3 reader accepts both named by its configuration and stored for the
+/// default repository, a log to replay and an ontology to preload each holding a triple term
+/// at the store's deepest, the inferences to bring up to date over the preload, a stored
+/// shape whose SPARQL constraint is the deepest of its shape the parser accepts, pinned
+/// queries, the deepest of each nested shape, and a second repository whose inferences it
+/// settles again under OWL 2 DL over a chain and a deep term of its own. Then it answers what
+/// each put there.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(debug_assertions, ignore = "the release build's frames")]
+async fn the_server_starts_on_a_small_first_thread_from_its_deepest_inputs() -> Outcome {
+    let dir = tempfile::tempdir()?;
+    let config = configure(dir.path(), &dir.path().join("data"))?;
+    let n = deepest(|n| UserRules::n3("deep.n3", rule(n)).is_ok());
+    let rules = dir.path().join("deep.n3");
+    std::fs::write(&rules, rule(n))?;
+    let ontology = dir.path().join("deep.ttl");
+    std::fs::write(&ontology, chain("y", n) + &deep_term("y"))?;
+    let mut pins = Vec::new();
+    for shape in NESTED {
+        let file = dir.path().join(format!("{shape}.rq"));
+        std::fs::write(&file, deepest_of(shape).0)?;
+        pins.push(file.display().to_string());
+    }
+    {
+        let server = Server::start(&config).await?;
+        server.update("nrese", &shape_of(CONSTRAINED).0).await?;
+        let stored = "/api/v1/repositories/nrese/rules?name=deep.n3";
+        server
+            .send_as(reqwest::Method::PUT, stored, "text/n3", &rule(n))
+            .await?;
+        let data = chain("x", n) + &deep_term("z");
+        let statements = "/repositories/nrese/statements";
+        server
+            .send_as(reqwest::Method::POST, statements, "text/turtle", &data)
+            .await?;
+        // A repository without reasoning of its own: the restart's OWL 2 DL reasoning is
+        // a program it wasn't settled under, so its open settles it again.
+        server
+            .send(
+                reqwest::Method::PUT,
+                "/api/v1/repositories/deepdl",
+                r#"{"title": "deepdl"}"#,
+            )
+            .await?;
+        let data = chain("w", n) + &deep_term("w");
+        server
+            .send_as(
+                reqwest::Method::POST,
+                "/repositories/deepdl/statements",
+                "text/turtle",
+                &data,
+            )
+            .await?;
+        // Dropped: killed, so its commits are in the log the next start replays.
+    }
+    let server = start_on_a_small_first_thread(
+        &config,
+        &[
+            ("NRESE_REASONING_MODE", "owl2-dl".to_owned()),
+            ("NRESE_REASONING_RULES", rules.display().to_string()),
+            ("NRESE_ONTOLOGY_PATH", ontology.display().to_string()),
+            ("NRESE_PINNED_QUERIES", pins.join(";")),
+        ],
+    )
+    .await?;
+    let view: serde_json::Value =
+        serde_json::from_str(&server.get("/api/v1/repositories/deepdl").await?)?;
+    assert_eq!(
+        view["reasoning"], "owl2-dl",
+        "the DL repository's reasoning"
+    );
+    for (query, answer) in [
+        (
+            "SELECT ?s WHERE { ?s a <http://e/Deep> }",
+            "the DL rule's answer",
+        ),
+        ("SELECT ?s WHERE { ?s <http://e/t> ?o }", "the DL deep term"),
+    ] {
+        let rows = server.query("deepdl", query).await?;
+        assert_eq!(rows, ["?s", "<http://e/w>"], "{answer}");
+    }
+    let cache: serde_json::Value =
+        serde_json::from_str(&server.get("/api/v1/repositories/nrese/cache").await?)?;
+    let pinned: BTreeSet<&str> = cache["pins"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|pin| pin["name"].as_str())
+        .collect();
+    assert_eq!(pinned, BTreeSet::from(NESTED), "the pins");
+    let deep = server
+        .query("nrese", "SELECT ?s WHERE { ?s a <http://e/Deep> }")
+        .await?;
+    assert_eq!(
+        deep,
+        ["?s", "<http://e/x>", "<http://e/y>"],
+        "the rule's answers"
+    );
+    let terms = server
+        .query("nrese", "SELECT ?s WHERE { ?s <http://e/t> ?o }")
+        .await?;
+    assert_eq!(
+        terms,
+        ["?s", "<http://e/y>", "<http://e/z>"],
+        "the deep terms"
+    );
     Ok(())
 }
 

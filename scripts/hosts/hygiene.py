@@ -8,9 +8,13 @@ anything (benches/PROTOCOL.md §5, "Host hygiene").
     hygiene.py                 the state now
     hygiene.py --cpus 0-7      ... and whether that CPU list lies on one L3 and NUMA node
     hygiene.py --check         exit 1 when the state isn't what timings need (`problems`)
+    hygiene.py --declared JSON ... and `undeclared`: how it differs from the host's declared
+                               configuration JSON (hosts.toml `config`; undeclared())
 
 fast.py records it beside every pass (`host_state`), so a pass that met a different host
-(a governor changed, boost toggled, another user busy) is visible in its own report.
+(a governor changed, boost toggled, another user busy) is visible in its own report; a timed
+block runs only when `undeclared` is empty, and a round's verdict holds every difference a pass
+met as an error (release_gate.py host_states).
 """
 from __future__ import annotations
 
@@ -47,15 +51,21 @@ def cpu_list(text: str) -> list[int]:
 
 def frequency() -> dict:
     policies = sorted(glob.glob(str(SYS / "cpu/cpufreq/policy*")))
+    # Each policy's governor is read once: the governors and the count of those unreadable are one
+    # reading, so a policy is never dropped from both (undeclared()).
+    governors = [read(f"{p}/scaling_governor") for p in policies]
     values = {key: sorted({read(f"{p}/{key}") for p in policies} - {None}) for key in
-              ("scaling_driver", "scaling_governor", "energy_performance_preference",
+              ("scaling_driver", "energy_performance_preference",
                "scaling_min_freq", "scaling_max_freq", "cpuinfo_max_freq")}
     current = [int(v) for p in policies if (v := read(f"{p}/scaling_cur_freq")) and v.isdigit()]
     boost = read(SYS / "cpu/cpufreq/boost")
     if boost is None:  # amd-pstate exposes it per policy
         per = sorted({read(f"{p}/boost") for p in policies} - {None})
         boost = per[0] if len(per) == 1 else (",".join(per) or None)
-    return {"driver": values["scaling_driver"], "governor": values["scaling_governor"],
+    # A policy whose governor can't be read is counted, never dropped: one readable policy beside an
+    # unreadable one isn't a whole reading (undeclared()).
+    return {"driver": values["scaling_driver"], "governor": sorted(set(governors) - {None}),
+            "governor_unread": governors.count(None),
             "epp": values["energy_performance_preference"], "boost": boost,
             "amd_pstate": read(SYS / "cpu/amd_pstate/status"),
             "min_khz": values["scaling_min_freq"], "max_khz": values["scaling_max_freq"],
@@ -170,14 +180,53 @@ def allowed() -> dict:
             "numactl": bool(subprocess.run(["sh", "-c", "command -v numactl"], capture_output=True).stdout)}
 
 
+# Desktop file indexers: they read and index files while a timing runs.
+INDEXERS = ("localsearch-3", "tracker-miner-f", "tracker-miner-fs-3", "baloo_file")
+
+
 def presence() -> dict:
     try:
         who = subprocess.run(["who"], capture_output=True, text=True, timeout=5).stdout.splitlines()
     except (OSError, subprocess.TimeoutExpired):
         who = []
-    indexers = [p for p in ("localsearch-3", "tracker-miner-f", "tracker-miner-fs-3", "baloo_file")
-                if subprocess.run(["pgrep", "-x", p], capture_output=True).returncode == 0]
-    return {"sessions": len(who), "indexers_running": indexers}
+    # pgrep(1): 0 found, 1 none found, anything else (or no pgrep) an error: not looked for, never absent.
+    running, unknown = [], []
+    for p in INDEXERS:
+        try:
+            code = subprocess.run(["pgrep", "-x", p], capture_output=True, timeout=5).returncode
+        except (OSError, subprocess.TimeoutExpired):
+            code = None
+        (running if code == 0 else [] if code == 1 else unknown).append(p)
+    return {"sessions": len(who), "indexers_running": running, "indexers_unknown": unknown}
+
+
+def undeclared(state: dict, declared: dict) -> list[str]:
+    """How `state` differs from the host's declared configuration (hosts.toml `config`): its
+    `governor` (the value's first word; free text may follow it), and the background processes it
+    keeps (`background`; any other desktop indexer running differs). The declaration decides: a host
+    declared powersave is in its state on powersave. A host that declares no governor is not checked
+    for one. Fail closed: a declared governor with no reading differs, and so does a declaration
+    that names no governor."""
+    out = []
+    if "governor" in declared:
+        named = str(declared["governor"] or "").strip()
+        match = re.match(r"[\w-]+", named)
+        if not match:
+            out.append(f"the declared governor {named!r} names no governor (hosts.toml config governor)")
+        else:
+            want, read_ = match.group(), state["frequency"]["governor"]
+            if not read_:
+                out.append(f"no governor reading, declared {want}")
+            elif read_ != [want]:
+                out.append(f"governor {','.join(read_)}, declared {want}")
+            if unread := state["frequency"].get("governor_unread"):
+                out.append(f"the governor unreadable on {unread} CPU policies, declared {want}")
+    kept = set(declared.get("background", []))
+    out += [f"{p} runs, not declared (hosts.toml config background)"
+            for p in state["presence"]["indexers_running"] if p not in kept]
+    out += [f"could not tell whether {p} runs (pgrep failed)"
+            for p in state["presence"].get("indexers_unknown", []) if p not in kept]
+    return out
 
 
 def problems(state: dict) -> list[str]:
@@ -202,11 +251,14 @@ def problems(state: dict) -> list[str]:
     return out
 
 
-def state(cpus: list[int] | None = None, sample_s: float = 1.0) -> dict:
+def state(cpus: list[int] | None = None, sample_s: float = 1.0, declared: dict | None = None) -> dict:
     s = {"host": os.uname().nodename, "kernel": os.uname().release, "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
          "frequency": frequency(), "topology": topology(cpus), "load": busy(sample_s), "memory": memory(),
          "temperature_c": temperatures(), "presence": presence(), "allowed": allowed()}
     s["problems"] = problems(s)
+    if declared is not None:
+        s["declared"] = declared
+        s["undeclared"] = undeclared(s, declared)
     return s
 
 
@@ -215,11 +267,13 @@ def main() -> int:
     p.add_argument("--cpus", help="a CPU list (taskset notation) the timings are pinned to")
     p.add_argument("--sample-s", type=float, default=1.0)
     p.add_argument("--check", action="store_true")
+    p.add_argument("--declared", help="the host's declared configuration, as JSON (hosts.toml `config`)")
     args = p.parse_args()
     if not Path("/proc/self").exists():
         print(json.dumps({"host": os.environ.get("COMPUTERNAME"), "problems": ["not Linux: no host state"]}))
         return 1 if args.check else 0
-    s = state(cpu_list(args.cpus) if args.cpus else None, args.sample_s)
+    declared = json.loads(args.declared) if args.declared is not None else None
+    s = state(cpu_list(args.cpus) if args.cpus else None, args.sample_s, declared)
     print(json.dumps(s, indent=1))
     return 1 if args.check and s["problems"] else 0
 

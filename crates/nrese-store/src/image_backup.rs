@@ -153,13 +153,27 @@ pub fn read_manifest(dir: &Path) -> StoreResult<ImageManifest> {
 /// still there) into `data_dir`, which must be empty apart from `LOCK` and an empty `wal/`,
 /// up to revision `until` and the commits made up to `until_micros` (microseconds since
 /// 1970; else as far as the log goes). Returns the manifest, the revision restored, and
-/// why recovery stopped with the time of the last commit kept.
+/// why recovery stopped with the time of the last commit kept. The replay's merges are not
+/// limited ([`restore_until_within`] limits them).
 pub fn restore_until(
     backup: &Path,
     data_dir: &Path,
     logs: &[PathBuf],
     until: Option<u64>,
     until_micros: Option<u64>,
+) -> StoreResult<(ImageManifest, u64, RestoreReport)> {
+    restore_until_within(backup, data_dir, logs, until, until_micros, None)
+}
+
+/// [`restore_until`], the replay's merges within `compaction_memory`
+/// (`budgets.compaction_memory`; see [`crate::StoreConfig::compaction_memory`]).
+pub fn restore_until_within(
+    backup: &Path,
+    data_dir: &Path,
+    logs: &[PathBuf],
+    until: Option<u64>,
+    until_micros: Option<u64>,
+    compaction_memory: Option<u64>,
 ) -> StoreResult<(ImageManifest, u64, RestoreReport)> {
     let manifest = read_manifest(backup)?;
     let name = manifest.image_name()?;
@@ -232,11 +246,14 @@ pub fn restore_until(
             place::copy(path, &target).map_err(|e| io(e, path))?;
         }
     }
-    let (_lock, revision, report) = lock.recover_restore(nrese_engine::DurabilityConfig {
-        recover_until: until,
-        recover_until_micros: until_micros,
-        ..nrese_engine::DurabilityConfig::default()
-    })?;
+    let (_lock, revision, report) = lock.recover_restore(
+        nrese_engine::DurabilityConfig {
+            recover_until: until,
+            recover_until_micros: until_micros,
+            ..nrese_engine::DurabilityConfig::default()
+        },
+        compaction_memory,
+    )?;
     let marker = data_dir.join(RESTORE_PENDING);
     fs::remove_file(&marker).map_err(|e| io(e, &marker))?;
     place::sync_dir(data_dir).map_err(|e| io(e, data_dir))?;

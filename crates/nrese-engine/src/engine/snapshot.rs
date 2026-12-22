@@ -2788,12 +2788,27 @@ impl Snapshot {
     }
 
     /// Calls `f` with a lookup of the views of this snapshot's dictionary terms, under one
-    /// read lock ([`Self::with_view`] for many terms).
+    /// read lock ([`Self::with_view`] for many terms). `f` runs under that lock: it may decode,
+    /// but not intern, search or take any other lock (the dictionary's lock order).
     pub fn with_views<R>(
         &self,
         f: impl for<'v> FnOnce(&'v dyn Fn(TermId) -> Option<crate::TermView<'v>>) -> R,
     ) -> R {
         self.vocabulary.with_views(self.version.dictionary_len, f)
+    }
+
+    /// Calls `f` with lookups of this snapshot's dictionary views and triple-term component ids,
+    /// under one read lock ([`Self::with_views`] and [`Self::components`] for many terms
+    /// without re-locking per term). `f` runs under that lock, as [`Self::with_views`]' does.
+    pub fn with_views_and_components<R>(
+        &self,
+        f: impl for<'v> FnOnce(
+            &'v dyn Fn(TermId) -> Option<crate::TermView<'v>>,
+            &'v dyn Fn(TermId) -> Option<[TermId; 3]>,
+        ) -> R,
+    ) -> R {
+        self.vocabulary
+            .with_views_and_components(self.version.dictionary_len, f)
     }
 
     pub fn decode_quad(&self, quad: EncodedQuad) -> Option<Quad> {

@@ -1649,3 +1649,5 @@ mod count_tests;
 mod model_tests;
 #[cfg(test)]
 mod range_tests;
+#[cfg(test)]
+mod stream_tests;

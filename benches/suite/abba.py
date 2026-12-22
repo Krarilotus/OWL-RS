@@ -503,6 +503,9 @@ def judge(family: dict, results: Path) -> tuple[list[str], dict | None, dict | N
     manifest = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
     passes = rg.load_passes(results / "passes") if (results / "passes").is_dir() else []
     problems = completeness(family, manifest, passes)
+    # Only watched, quiet blocks are judged; a disturbed or unwatched one leaves the round without a verdict.
+    passes, watch = rg.watched(passes)
+    problems += watch["problems"]
     host = (manifest or {}).get("host", "")
     if not problems and not host:
         problems = ["the manifest names no host"]

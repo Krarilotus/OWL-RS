@@ -2229,9 +2229,9 @@ fn an_axiom_the_reader_leaves_out_is_never_told_complete_under_owl2_ql() {
 /// and are never told `complete`: on a fresh read `sound-only`, with the reason of a
 /// member of an expression outside the profile; on a read after the membership is added
 /// to a store whose schema was read with the expression memberless (`complete` then,
-/// nothing being in it), not `complete` and not without a status (the store tells such a
-/// commit `not-certified`; nrese-sparql's QL tests drive the kept schema's own path, a
-/// fresh read's equal at each commit).
+/// nothing being in it), not `complete` and not without a status (the store, written
+/// through an owl2-ql pipeline, tells it `sound-only` with that reason; nrese-sparql's QL
+/// tests drive the kept schema's own path, a fresh read's equal at each commit).
 #[test]
 fn a_reserved_names_membership_is_never_told_complete_under_owl2_ql() {
     use nrese_store::SparqlUpdateRequest;
@@ -2293,8 +2293,14 @@ fn a_reserved_names_membership_is_never_told_complete_under_owl2_ql() {
         Ruleset::Owl2Ql,
         true,
     );
-    // Its commits keep the owl2-ql closure, and so the rewriting, after the update.
-    cached.use_reasoning_rules(Some(Ruleset::Owl2Ql.into()));
+    // Its commits keep the owl2-ql closure, and so the rewriting, after the update: they go
+    // through an owl2-ql pipeline, which registers the closure's rules with the store.
+    let writer = nrese_store::MutationPipeline::new(
+        std::sync::Arc::new(cached.clone()),
+        std::sync::Arc::new(nrese_reasoner::ReasonerService::new(
+            nrese_reasoner::ReasonerConfig::for_mode(nrese_reasoner::ReasoningMode::Owl2Ql),
+        )),
+    );
     let before = told(&cached);
     assert_eq!(
         (&before.0, before.1.as_str()),
@@ -2302,7 +2308,7 @@ fn a_reserved_names_membership_is_never_told_complete_under_owl2_ql() {
         "before the membership: {:?}",
         before.2
     );
-    cached
+    writer
         .execute_update(&SparqlUpdateRequest::new(
             "PREFIX owl: <http://www.w3.org/2002/07/owl#>
              PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
@@ -3236,19 +3242,27 @@ fn rows_of(store: &StoreService, query: &str, scope: nrese_store::ReadScope) -> 
 /// `owl2-rl` with the QL rewriting, `complete` is the OWL 2 Direct Semantics'; Direct
 /// Semantics §2, annotations have no meaning; decided on 17 Nov): a read the
 /// rewriting answers that may return the rules' copy of an annotation statement is `unsound`,
-/// in its run, its EXPLAIN and its plan: `eq-rep-s`'s under `owl2-rl`. (Under `owl2-ql` no
-/// rule reads an annotation, so `prp-spo1` makes no such copy:
-/// `ql_consistency_tests::no_owl2_ql_rule_reads_an_annotation_as_an_axiom`.)
+/// in its run, its EXPLAIN and its plan: `eq-rep-s`'s under `owl2-rl`, `prp-spo1`'s under
+/// `owl2-ql`.
 #[test]
 fn a_rewritten_read_that_may_return_a_copied_annotation_is_unsound() {
     let mut wrong = Vec::new();
-    for (ruleset, ql, data, query, copy) in [(
-        Ruleset::Owl2Rl,
-        QlRewritingMode::On,
-        EQUAL,
-        "SELECT ?s ?o { ?s :note ?o }",
-        "y",
-    )] {
+    for (ruleset, ql, data, query, copy) in [
+        (
+            Ruleset::Owl2Rl,
+            QlRewritingMode::On,
+            EQUAL,
+            "SELECT ?s ?o { ?s :note ?o }",
+            "y",
+        ),
+        (
+            Ruleset::Owl2Ql,
+            QlRewritingMode::Auto,
+            SUB,
+            "SELECT ?s ?o { ?s :super ?o }",
+            "x",
+        ),
+    ] {
         let store = annotation_store(ruleset, ql, data);
         let rows = rows_of(&store, query, nrese_store::ReadScope::All);
         let copied = rows.iter().any(|r| r.contains(&format!("<{E}{copy}>")));
@@ -3402,9 +3416,11 @@ fn the_same_readers_class_read_stays_complete() {
     assert_eq!(status_class(&status), "complete", "status: {status}");
 }
 
-/// Spec (graph scope and completeness): an OWL 2 QL read by support with a restricted
-/// grant can miss a membership. Every published status withholds completeness for that
-/// grant, independent of the hidden declaration. A grant to read every graph keeps it.
+/// Spec (graph scope and completeness; the `owl2-ql` rules read an annotation property's
+/// domain as any property's, so `:alice a :Doc` is an answer to every reader, whether or not a
+/// hidden graph declares `:note` an annotation property): an OWL 2 QL read by support with a
+/// restricted grant can miss a membership. Every published status withholds completeness for
+/// that grant, independent of the hidden declaration. A grant to read every graph keeps it.
 #[test]
 fn ql_completeness_for_a_reader_by_support_depends_on_the_grant() {
     use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
@@ -3462,7 +3478,10 @@ fn ql_completeness_for_a_reader_by_support_depends_on_the_grant() {
             assert!(store.query_cache_stats().hits > hits, "{reader}: cache hit");
             for result in [&cold, &warm] {
                 let json: serde_json::Value = serde_json::from_slice(&result.payload).unwrap();
-                assert_eq!(json["boolean"], !hidden, "{reader}: ASK answer");
+                assert_eq!(
+                    json["boolean"], true,
+                    "{reader}, hidden={hidden}: ASK answer"
+                );
             }
             let prepared = store.prepare_query(&request).unwrap();
             let plan = store.plan_query(&prepared, &token).unwrap();

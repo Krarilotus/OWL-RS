@@ -156,6 +156,10 @@ pub fn normalise_within<A: AssertionEvidence + Default>(
         }
         n.axiom(index, axiom);
     }
+    // Stopped in an axiom (a key's reach names, say): nothing after it is made.
+    if let Some(stop) = n.stopped {
+        return Err(stop);
+    }
     if let Some(r) = &rewritten {
         // ⊤ ⊑ ∃u.{h}, from every axiom whose encoding goes through the hub.
         let hub = n.e(ClassExpr::OneOf(vec![r.hub]));
@@ -346,7 +350,12 @@ struct Normaliser<'a, 's, A> {
     down: HashMap<ObjProp, Vec<(ObjProp, usize)>>,
     /// The roles equivalent to a role, as [`Normaliser::equivalents`] computes them.
     equivalent: std::cell::RefCell<HashMap<ObjProp, Members>>,
-    irregular_roles: std::cell::OnceCell<HashSet<Term>>,
+    /// The classes of roles equivalent by the single-role inclusions ([`role_classes`]),
+    /// made at the first automaton: `None` before it, and after a stop in it.
+    role_classes: Option<RoleClasses>,
+    /// The named roles whose automata are outside the regular class ([`irregular_roles`]),
+    /// made with the role classes.
+    irregular_roles: Option<HashSet<Term>>,
     clause_index: HashMap<(Vec<BodyAtom>, Vec<HeadAtom>), usize, foldhash::fast::RandomState>,
     expand_up_to: u32,
     /// [`Options::max_clause_variables`].
@@ -405,7 +414,8 @@ impl<'a, 's, A: AssertionEvidence + Default> Normaliser<'a, 's, A> {
             up: HashMap::new(),
             down: HashMap::new(),
             equivalent: std::cell::RefCell::new(HashMap::new()),
-            irregular_roles: Default::default(),
+            role_classes: None,
+            irregular_roles: None,
             clause_index: HashMap::default(),
             expand_up_to: Options::default().expand_at_most_up_to,
             max_clause_variables: Options::default().max_clause_variables,
@@ -838,8 +848,12 @@ impl<'a, 's, A: AssertionEvidence + Default> Normaliser<'a, 's, A> {
     /// left out. An axiom is unsupported; a shared name's definition fails, and so does
     /// everything that took the name, then or later (`take`): each is weaker without it.
     /// Each cause of a name's goes to its takers once, so every taker has every cause,
-    /// whatever order the names were taken and failed in.
+    /// whatever order the names were taken and failed in. Once the task is stopped nothing
+    /// is recorded: the normalisation ends with that stop.
     fn fail(&mut self, taker: Taker, why: Unsupported) {
+        if self.stopped.is_some() {
+            return;
+        }
         let mut todo = vec![taker];
         while let Some(taker) = todo.pop() {
             match taker {
@@ -886,9 +900,12 @@ impl<'a, 's, A: AssertionEvidence + Default> Normaliser<'a, 's, A> {
 
     /// The bottom properties relate nothing: `⊤ ⊑ ∀R.⊥` for the object property (a GCI,
     /// so that a chain reaching it passes R's automaton), `R(x, v) → ⊥` for the data
-    /// property; from each axiom that mentions them, a unit each.
+    /// property; from each axiom that mentions them, a unit each. Without either, no pass.
     fn bottom_properties(&mut self) {
         let builtin = self.ontology.builtin;
+        if builtin.bottom_object.is_none() && builtin.bottom_data.is_none() {
+            return;
+        }
         let ontology = self.ontology;
         for (index, axiom) in ontology.axioms.iter().enumerate() {
             if !self.work(1) {
@@ -1133,8 +1150,13 @@ impl<'a, 's, A: AssertionEvidence + Default> Normaliser<'a, 's, A> {
                 self.key(index, *c, objects, data);
             }
             Axiom::ClassAssertion(c, a) => {
-                let Some(c) = self.nnf(*c) else {
-                    return self.uncounted(index);
+                // A positive atomic class is its own normal form: no walk, no memo entry.
+                let c = match *self.get(*c) {
+                    ClassExpr::Class(_) | ClassExpr::Thing | ClassExpr::Nothing => *c,
+                    _ => match self.nnf(*c) {
+                        Some(c) => c,
+                        None => return self.uncounted(index),
+                    },
                 };
                 let concept = match *self.get(c) {
                     ClassExpr::Class(name) => Concept::Named(name),
@@ -1311,6 +1333,8 @@ impl<'a, 's, A: AssertionEvidence + Default> Normaliser<'a, 's, A> {
             let outer = std::mem::replace(&mut self.taker, Taker::Name(q));
             let start = self.automaton(r.inverse(), Item::Fresh(q), source);
             self.taker = outer;
+            // Stopped: the normalisation ends with that stop, so nothing more is made.
+            let start = start?;
             self.define(
                 q,
                 Vec::new(),
@@ -1570,8 +1594,11 @@ impl<'a, 's, A: AssertionEvidence + Default> Normaliser<'a, 's, A> {
                             body.push(BodyAtom::Concept(Concept::Fresh(p), Var::X));
                             continue;
                         }
-                        // Along the automaton of r: its start state at x.
-                        let start = self.automaton(r, Item::Expr(c), gci.source);
+                        // Along the automaton of r: its start state at x. Stopped, the
+                        // normalisation ends with that stop: the clause is dropped.
+                        let Some(start) = self.automaton(r, Item::Expr(c), gci.source) else {
+                            return Ok(());
+                        };
                         head.push(HeadAtom::Concept(Concept::Fresh(start), Var::X));
                         continue;
                     }
@@ -1900,11 +1927,15 @@ impl<'a, 's, A: AssertionEvidence + Default> Normaliser<'a, 's, A> {
     /// The role expressions equivalent to `r` (`r` included), each with the role
     /// inclusions that make it a subrole of `r`: those `r` reaches by the single-role
     /// inclusions and that reach `r` back. `R ⊑ S⁻` with `S ⊑ R⁻` (an inverse pair)
-    /// makes `S⁻` one of `R`'s.
+    /// makes `S⁻` one of `R`'s. With the role classes made, both searches stay in `r`'s
+    /// class: a role on a path from `r` to a member reaches `r` too, so the members and
+    /// their first paths are the same.
     fn equivalents(&self, r: ObjProp) -> Vec<(ObjProp, Vec<usize>)> {
         if let Some(known) = self.equivalent.borrow().get(&r) {
             return known.clone();
         }
+        let classes = self.role_classes.as_ref();
+        let inside = |y: ObjProp| classes.is_none_or(|c| c.of(y) == c.of(r));
         // The role expressions reachable from `from` along `edges`, each with the
         // inclusions on the way (breadth first: one path each).
         let reach = |edges: &HashMap<ObjProp, Vec<(ObjProp, usize)>>| {
@@ -1916,7 +1947,7 @@ impl<'a, 's, A: AssertionEvidence + Default> Normaliser<'a, 's, A> {
                 let x = queue[at];
                 at += 1;
                 for &(y, axiom) in edges.get(&x).into_iter().flatten() {
-                    if !seen.contains_key(&y) {
+                    if !seen.contains_key(&y) && inside(y) {
                         let mut via = seen[&x].clone();
                         via.push(axiom);
                         seen.insert(y, via);
@@ -1941,54 +1972,6 @@ impl<'a, 's, A: AssertionEvidence + Default> Normaliser<'a, 's, A> {
         out.sort();
         self.equivalent.borrow_mut().insert(r, out.clone());
         out
-    }
-
-    /// Named roles whose automata depend on an impossible HKS Definition 2 order.
-    fn irregular_roles(&self) -> HashSet<Term> {
-        let inclusions = || {
-            self.rias
-                .iter()
-                .filter(|(_, upper, _)| Some(*upper) != self.ontology.builtin.top_object)
-        };
-        let mut classes = HashMap::new();
-        for (chain, upper, _) in inclusions() {
-            let roles = chain.iter().copied().chain([ObjProp::Named(*upper)]);
-            for role in roles.flat_map(|p| [p, p.inverse()]) {
-                if !classes.contains_key(&role) {
-                    let members = self.equivalents(role);
-                    let representative = members[0].0;
-                    for (member, _) in members {
-                        classes.insert(member, representative);
-                    }
-                }
-            }
-        }
-        let node = |p: ObjProp| classes[&p].min(classes[&p.inverse()]);
-        let mut edges: HashMap<ObjProp, Vec<ObjProp>> = HashMap::new();
-        for (chain, upper, _) in inclusions() {
-            let upper = ObjProp::Named(*upper);
-            let root = node(upper);
-            let same = |p| classes[&p] == classes[&upper];
-            match chain.as_slice() {
-                [p] if node(*p) == root => continue,
-                [p, q] if same(*p) && same(*q) => continue,
-                _ => {}
-            }
-            let start = usize::from(chain.first().copied().is_some_and(same));
-            let end = usize::from(chain.last().copied().is_some_and(same));
-            let down = edges.entry(root).or_default();
-            if start + end == 2 {
-                down.push(root);
-            } else {
-                down.extend(chain[start..chain.len() - end].iter().copied().map(node));
-            }
-        }
-        let irregular = irregular_role_nodes(&edges);
-        classes
-            .keys()
-            .filter(|&&p| irregular.contains(&node(p)))
-            .map(|p| p.named())
-            .collect()
     }
 
     /// The automaton of the non-simple role `role` (named), with the automata of the
@@ -2151,11 +2134,34 @@ impl<'a, 's, A: AssertionEvidence + Default> Normaliser<'a, 's, A> {
         Some(nfa)
     }
 
-    /// The start state's fresh name of `∀ role. filler` along `role`'s automaton.
-    fn automaton(&mut self, role: ObjProp, filler: Item, source: usize) -> u32 {
+    /// The start state's fresh name of `∀ role. filler` along `role`'s automaton; `None` once
+    /// the task is stopped, with nothing built or kept.
+    fn automaton(&mut self, role: ObjProp, filler: Item, source: usize) -> Option<u32> {
+        if self.stopped.is_some() {
+            return None;
+        }
         if let Some(&start) = self.automata.get(&(role, filler)) {
             self.take(start);
-            return start;
+            return Some(start);
+        }
+        // The role classes and the irregular roles, each a pass over the whole role hierarchy
+        // on the task's poll, made at the first automaton: a stop in either ends it here.
+        if self.role_classes.is_none() {
+            let made = role_classes(&self.up, self.poll).and_then(|known| {
+                let top = self.ontology.builtin.top_object;
+                let irregular = irregular_roles(&self.rias, top, &known, self.poll)?;
+                Ok((known, irregular))
+            });
+            match made {
+                Ok((known, irregular)) => {
+                    self.role_classes = Some(known);
+                    self.irregular_roles = Some(irregular);
+                }
+                Err(stop) => {
+                    self.stopped = Some(stop);
+                    return None;
+                }
+            }
         }
         let nfa = match self.nfas.get(&role) {
             Some(known) => known.clone(),
@@ -2182,7 +2188,7 @@ impl<'a, 's, A: AssertionEvidence + Default> Normaliser<'a, 's, A> {
             self.automata.insert((role, filler), q);
             self.take(q);
             self.fail(Taker::Name(q), Unsupported::IrregularRoleHierarchy);
-            return q;
+            return Some(q);
         };
         let names: Vec<u32> = (0..nfa.states)
             .map(|state| self.new_fresh(FreshOf::State { role, state }))
@@ -2192,8 +2198,8 @@ impl<'a, 's, A: AssertionEvidence + Default> Normaliser<'a, 's, A> {
         self.take(start);
         if self
             .irregular_roles
-            .get_or_init(|| self.irregular_roles())
-            .contains(&role.named())
+            .as_ref()
+            .is_some_and(|irregular| irregular.contains(&role.named()))
         {
             self.fail(
                 Taker::Name(start),
@@ -2233,7 +2239,7 @@ impl<'a, 's, A: AssertionEvidence + Default> Normaliser<'a, 's, A> {
             vec![Item::NotFresh(names[nfa.end as usize]), filler],
             source,
         );
-        start
+        Some(start)
     }
 
     /// The automaton less the transitions another transition between the same states
@@ -2290,6 +2296,140 @@ impl<'a, 's, A: AssertionEvidence + Default> Normaliser<'a, 's, A> {
         out.ranges = self.ranges;
         out
     }
+}
+
+/// Roles equivalent by the single-role inclusions: the classes of more than one role.
+#[derive(Default)]
+struct RoleClasses {
+    /// Each role of such a class: its least member under `ObjProp`'s order.
+    least: HashMap<ObjProp, ObjProp>,
+    /// Each such class's members (in no order), by its least.
+    members: HashMap<ObjProp, Vec<ObjProp>>,
+}
+
+impl RoleClasses {
+    /// The least member of `r`'s class: `r` itself where it is alone.
+    fn of(&self, r: ObjProp) -> ObjProp {
+        self.least.get(&r).copied().unwrap_or(r)
+    }
+}
+
+/// The strongly connected components of `up`, the single-role inclusions: a role's class
+/// is what it reaches and what reaches it back, as [`Normaliser::equivalents`] finds it.
+/// Iterative Tarjan as [`irregular_role_nodes`]; each root tried, node, edge, frame
+/// returned from, member popped and member named a unit of `poll`'s.
+fn role_classes(
+    up: &HashMap<ObjProp, Vec<(ObjProp, usize)>>,
+    poll: &mut Poll<'_>,
+) -> Result<RoleClasses, Stop> {
+    let next = |role| up.get(&role).map_or(&[][..], Vec::as_slice);
+    let mut active = HashMap::new();
+    let mut closed = HashSet::new();
+    let mut members = Vec::new();
+    let mut classes = RoleClasses::default();
+    for &root in up.keys() {
+        poll.tick(1)?;
+        if closed.contains(&root) {
+            continue;
+        }
+        active.insert(root, closed.len());
+        members.push(root);
+        let mut calls = vec![(root, next(root).iter(), closed.len())];
+        while let Some((role, edges, low)) = calls.last_mut() {
+            if let Some(&(child, _)) = edges.next() {
+                poll.tick(1)?;
+                if let Some(&index) = active.get(&child) {
+                    *low = (*low).min(index);
+                } else if !closed.contains(&child) {
+                    poll.tick(1)?;
+                    let index = closed.len() + active.len();
+                    active.insert(child, index);
+                    members.push(child);
+                    calls.push((child, next(child).iter(), index));
+                }
+                continue;
+            }
+            let (role, low) = (*role, *low);
+            calls.pop();
+            poll.tick(1)?;
+            if low == active[&role] {
+                let (mut class, mut least) = (Vec::new(), role);
+                while let Some(p) = members.pop() {
+                    poll.tick(1)?;
+                    active.remove(&p);
+                    closed.insert(p);
+                    least = least.min(p);
+                    class.push(p);
+                    if p == role {
+                        break;
+                    }
+                }
+                if class.len() > 1 {
+                    for &p in &class {
+                        poll.tick(1)?;
+                        classes.least.insert(p, least);
+                    }
+                    classes.members.insert(least, class);
+                }
+            }
+            if let Some((_, _, parent_low)) = calls.last_mut() {
+                *parent_low = (*parent_low).min(low);
+            }
+        }
+    }
+    Ok(classes)
+}
+
+/// Named roles whose automata depend on an impossible HKS Definition 2 order, from the role
+/// inclusions `rias` (but those into `top`, the top object property) over the role classes
+/// `known`: each inclusion's roles, and each member of their classes, a unit of `poll`'s.
+fn irregular_roles(
+    rias: &[(Vec<ObjProp>, Term, usize)],
+    top: Option<Term>,
+    known: &RoleClasses,
+    poll: &mut Poll<'_>,
+) -> Result<HashSet<Term>, Stop> {
+    let node = |p: ObjProp| known.of(p).min(known.of(p.inverse()));
+    // Each role of an inclusion, either way round, by its class: the least member.
+    let mut mentioned = HashSet::new();
+    let mut edges: HashMap<ObjProp, Vec<ObjProp>> = HashMap::new();
+    for (chain, upper, _) in rias.iter().filter(|(_, upper, _)| Some(*upper) != top) {
+        poll.tick(1 + chain.len())?;
+        let upper = ObjProp::Named(*upper);
+        for role in chain.iter().copied().chain([upper]) {
+            mentioned.extend([known.of(role), known.of(role.inverse())]);
+        }
+        let root = node(upper);
+        let same = |p: ObjProp| known.of(p) == known.of(upper);
+        match chain.as_slice() {
+            [p] if node(*p) == root => continue,
+            [p, q] if same(*p) && same(*q) => continue,
+            _ => {}
+        }
+        let start = usize::from(chain.first().copied().is_some_and(same));
+        let end = usize::from(chain.last().copied().is_some_and(same));
+        let down = edges.entry(root).or_default();
+        if start + end == 2 {
+            down.push(root);
+        } else {
+            down.extend(chain[start..chain.len() - end].iter().copied().map(node));
+        }
+    }
+    let irregular = irregular_role_nodes(&edges);
+    let mut out = HashSet::new();
+    for least in mentioned {
+        let members = known
+            .members
+            .get(&least)
+            .map_or(std::slice::from_ref(&least), Vec::as_slice);
+        // A chunk at a time, so a large class is polled within it, not once for all of it.
+        for part in members.chunks(nrese_exec::POLL_UNITS as usize) {
+            poll.tick(part.len())?;
+            let named = part.iter().filter(|&&p| irregular.contains(&node(p)));
+            out.extend(named.map(|p| p.named()));
+        }
+    }
+    Ok(out)
 }
 
 /// Iterative Tarjan: a component is irregular if cyclic or if it reaches one already closed.
@@ -2421,5 +2561,170 @@ mod tests {
             .and_then(|mut poll| super::taking_axioms(&takers, 0, &HashMap::new(), &mut poll));
         assert_eq!(answer, Err(nrese_exec::Stop::Cancelled));
         assert_eq!(polls.get(), 12, "no poll after the stop");
+    }
+
+    /// Spec (`role_classes`: a role's class is what it reaches along the single-role
+    /// inclusions and what reaches it back, named by its least member): R ⊑ S⁻ and S⁻ ⊑ R
+    /// make one class, as do T ⊑ U and U ⊑ T; S⁻ ⊑ T joins nothing, and V ⊑ R leaves V alone.
+    /// A class's members are a set: their order is the pass's own.
+    #[test]
+    fn role_classes_are_the_cycles_of_the_inclusions_named_by_their_least() {
+        let [r, t, u, v] = [1, 3, 4, 5].map(ObjProp::Named);
+        let s = ObjProp::Inverse(2);
+        let up = HashMap::from([
+            (r, vec![(s, 0)]),
+            (s, vec![(r, 1), (t, 2)]),
+            (t, vec![(u, 3)]),
+            (u, vec![(t, 4)]),
+            (v, vec![(r, 5)]),
+        ]);
+        let classes = super::role_classes(&up, &mut crate::Poll::unstopped()).expect("unstopped");
+        let (rs, tu) = (r.min(s), t.min(u));
+        assert_eq!([r, s, t, u, v].map(|p| classes.of(p)), [rs, rs, tu, tu, v]);
+        let members = |least| {
+            classes.members[&least]
+                .iter()
+                .copied()
+                .collect::<HashSet<_>>()
+        };
+        assert_eq!(members(rs), HashSet::from([r, s]));
+        assert_eq!(members(tu), HashSet::from([t, u]));
+    }
+
+    /// Spec (`role_classes`: each root tried, node, edge, frame returned from, member popped
+    /// and member named a unit of the poll's): one cycle of 100,000 roles is six units a
+    /// role, some 146 polls. A stop at the 130th, past the some 122 that any five of the six
+    /// reach, ends the pass there, with no poll after it.
+    #[test]
+    fn a_stop_inside_a_long_role_cycle_ends_the_role_classes_there() {
+        const ROLES: u64 = 100_000;
+        let up: HashMap<ObjProp, Vec<(ObjProp, usize)>> = (0..ROLES)
+            .map(|p| {
+                (
+                    ObjProp::Named(p),
+                    vec![(ObjProp::Named((p + 1) % ROLES), 0)],
+                )
+            })
+            .collect();
+        let polls = std::cell::Cell::new(0);
+        let stop = || {
+            polls.set(polls.get() + 1);
+            polls.get() >= 130
+        };
+        let answer =
+            crate::Poll::new(&stop).and_then(|mut poll| super::role_classes(&up, &mut poll));
+        assert!(matches!(answer, Err(nrese_exec::Stop::Cancelled)));
+        assert_eq!(polls.get(), 130, "no poll after the stop");
+    }
+
+    /// Spec (`automaton`: a stop in the passes made at the first automaton ends it at once,
+    /// with nothing built or kept): on a transitive R with S ⊑ R and T ⊑ S, a stop at the
+    /// role classes' first poll gives no start state and keeps the stop, which the
+    /// normalisation returns; no automaton, role class or irregular role set is made.
+    #[test]
+    fn a_stop_in_the_role_classes_ends_the_first_automaton_with_nothing_kept() {
+        use crate::model::{Axiom, Characteristic, ClassExpr};
+        let [r, s, t] = [1, 2, 3].map(ObjProp::Named);
+        let ontology = crate::mapping::OntologyData::<()> {
+            axioms: vec![
+                Axiom::SubObjectPropertyOf(vec![s], r),
+                Axiom::SubObjectPropertyOf(vec![t], s),
+                Axiom::ObjectCharacteristic(Characteristic::Transitive, r),
+            ],
+            sources: vec![Vec::new(); 3],
+            ..Default::default()
+        };
+        let mut setup = crate::Poll::unstopped();
+        let mentions = crate::properties::Mentions::of(&ontology, &mut setup).expect("unstopped");
+        let copies = (
+            ontology
+                .classes
+                .cloned_within(&mut setup)
+                .expect("unstopped"),
+            ontology
+                .ranges
+                .cloned_within(&mut setup)
+                .expect("unstopped"),
+        );
+        let armed = std::cell::Cell::new(false);
+        let stop = || armed.get();
+        let mut poll = crate::Poll::new(&stop).expect("not armed yet");
+        let mut n = super::Normaliser::new(&ontology, &[], &mut poll, mentions, copies);
+        let filler = super::Item::Expr(n.e(ClassExpr::Class(9)));
+        // The next unit polls: a tick past the allowance polls (unarmed) and starts a new
+        // one, all of which but a unit is then spent.
+        n.poll.tick(usize::MAX).expect("not armed yet");
+        n.poll
+            .tick(nrese_exec::POLL_UNITS as usize - 1)
+            .expect("within the allowance");
+        armed.set(true);
+        assert_eq!(n.automaton(r, filler, 0), None);
+        assert_eq!(n.stopped, Some(nrese_exec::Stop::Cancelled));
+        assert!(n.automata.is_empty(), "no automaton kept");
+        assert!(n.nfas.is_empty(), "no automaton built");
+        assert!(n.role_classes.is_none() && n.irregular_roles.is_none());
+    }
+
+    /// Spec (`irregular_roles`: each inclusion's roles and each class member read a unit of
+    /// the poll's, a class's members a chunk at a time): a ring of 100,000 single-role
+    /// inclusions, both ways round, is some 49 polls over its inclusions, then two classes of
+    /// 100,000 members, some 49 more. A stop at the 70th lands inside the members and ends
+    /// the pass there, with no poll after it; counted a class at a time, the pass would end
+    /// after some 51 polls.
+    #[test]
+    fn a_stop_inside_a_large_role_class_ends_the_irregular_roles_there() {
+        const ROLES: u64 = 100_000;
+        let next = |p: u64| (p + 1) % ROLES;
+        let rias: Vec<(Vec<ObjProp>, u64, usize)> = (0..ROLES)
+            .map(|p| (vec![ObjProp::Named(p)], next(p), p as usize))
+            .collect();
+        let up: HashMap<ObjProp, Vec<(ObjProp, usize)>> = (0..ROLES)
+            .flat_map(|p| {
+                [
+                    (ObjProp::Named(p), vec![(ObjProp::Named(next(p)), 0)]),
+                    (ObjProp::Inverse(p), vec![(ObjProp::Inverse(next(p)), 0)]),
+                ]
+            })
+            .collect();
+        let known = super::role_classes(&up, &mut crate::Poll::unstopped()).expect("unstopped");
+        let polls = std::cell::Cell::new(0);
+        let stop = || {
+            polls.set(polls.get() + 1);
+            polls.get() >= 70
+        };
+        let answer = crate::Poll::new(&stop)
+            .and_then(|mut poll| super::irregular_roles(&rias, None, &known, &mut poll));
+        assert!(matches!(answer, Err(nrese_exec::Stop::Cancelled)));
+        assert_eq!(polls.get(), 70, "no poll after the stop");
+    }
+
+    /// Spec (`fail`: once the task is stopped nothing is recorded): a failure given to a
+    /// shared name and to an axiom after the stop leaves no cause on the name and no axiom
+    /// left out.
+    #[test]
+    fn a_failure_after_the_stop_records_nothing() {
+        let ontology = crate::mapping::OntologyData::<()>::default();
+        let mut setup = crate::Poll::unstopped();
+        let mentions = crate::properties::Mentions::of(&ontology, &mut setup).expect("unstopped");
+        let copies = (
+            ontology
+                .classes
+                .cloned_within(&mut setup)
+                .expect("unstopped"),
+            ontology
+                .ranges
+                .cloned_within(&mut setup)
+                .expect("unstopped"),
+        );
+        let mut poll = crate::Poll::unstopped();
+        let mut n = super::Normaliser::new(&ontology, &[], &mut poll, mentions, copies);
+        n.stopped = Some(nrese_exec::Stop::Cancelled);
+        n.fail(super::Taker::Name(3), super::Unsupported::UncountedNegation);
+        n.fail(
+            super::Taker::Axiom(0),
+            super::Unsupported::UncountedNegation,
+        );
+        assert!(n.failed.is_empty(), "no cause kept for the name");
+        assert!(n.out.unsupported.is_empty(), "no axiom left out");
     }
 }

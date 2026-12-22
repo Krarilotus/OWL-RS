@@ -52,9 +52,10 @@ pub enum QueryEvaluationError {
     TooLarge(#[from] nrese_exec::RepresentationLimit),
     #[error("{0}")]
     Unexpected(String),
-    /// A write would store a triple term nested deeper than the store's limit: an update's
-    /// template filled past the ceiling, `INSERT DATA`, or the store's own check of a new
-    /// term. The update is refused whole, nothing applied. A query never gives it.
+    /// A triple term nested deeper than the limit: one a query or an update would build
+    /// (`TRIPLE()`, a template's triple term), or a write would store (`INSERT DATA`, the
+    /// store's own check of a new term). The request is refused whole: no answer, nothing
+    /// of an update applied.
     #[error(transparent)]
     TermTooDeep(#[from] nrese_rdf::TermTooDeep),
 }

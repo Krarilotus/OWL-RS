@@ -1016,6 +1016,53 @@ async fn repository_settings_change_at_runtime() {
     assert!(stored.contains("rdfs"), "{stored}");
 }
 
+/// The repository list gives the default repository the title its settings hold, as its own
+/// read does: after a change of its title, and after a restart on the same data directory.
+#[tokio::test]
+async fn the_repository_list_gives_the_default_repository_its_changed_title() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = || {
+        test_app_with_store_config(
+            StoreConfig::on_disk(dir.path()),
+            PolicyConfig::default(),
+            ReasonerConfig::default(),
+        )
+        .unwrap()
+    };
+    // The default repository's title in the list and in its own read.
+    async fn titles(app: &Router) -> (serde_json::Value, serde_json::Value) {
+        let (status, text) = send(app, Method::GET, "/api/v1/repositories", None, "").await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let list: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let listed = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == "nrese")
+            .unwrap_or_else(|| panic!("no default repository in {text}"))["title"]
+            .clone();
+        let (status, text) = send(app, Method::GET, "/api/v1/repositories/nrese", None, "").await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let own: serde_json::Value = serde_json::from_str(&text).unwrap();
+        (listed, own["title"].clone())
+    }
+    {
+        let app = app();
+        let (status, text) = send(
+            &app,
+            Method::PATCH,
+            "/api/v1/repositories/nrese",
+            Some("application/json"),
+            r#"{"title": "Renamed"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(titles(&app).await, ("Renamed".into(), "Renamed".into()));
+    }
+    let app = app();
+    assert_eq!(titles(&app).await, ("Renamed".into(), "Renamed".into()));
+}
+
 /// Waits for job `path` to end; its last state.
 async fn finished(app: &Router, path: &str) -> serde_json::Value {
     for _ in 0..500 {
@@ -1731,6 +1778,159 @@ async fn query_results_are_pinned_listed_and_unpinned() {
     assert_eq!(status, StatusCode::NO_CONTENT);
 }
 
+/// A pin request runs its query within the route's query memory (`budgets.query_memory`), as
+/// every query route does: a query that needs more is refused as a query is, 413, though the
+/// result cache has room for its result.
+///
+/// - Input: a 16 MiB result cache; 10,000 triples `<urn:sN> <urn:p> <urn:oN>`; a query memory
+///   limit of 64 KiB; `SELECT ?s ?o WHERE { ?s <urn:p> ?o }` (160,000 bytes of rows) put as a
+///   pin.
+/// - Expected: 413, a problem naming the setting.
+#[tokio::test]
+async fn a_pin_request_keeps_to_the_routes_query_memory() {
+    let store = StoreService::new(StoreConfig {
+        query_cache_bytes: 16 << 20,
+        ..StoreConfig::in_memory()
+    })
+    .unwrap();
+    let data: String = (0..10_000)
+        .map(|i| format!("<urn:s{i}> <urn:p> <urn:o{i}> . "))
+        .collect();
+    // Written within the default limits: an update keeps to the query memory too.
+    let writer = test_app_with_store(
+        store.clone(),
+        PolicyConfig::default(),
+        ReasonerConfig::default(),
+    )
+    .unwrap();
+    let (status, text) = send(
+        &writer,
+        Method::POST,
+        "/api/v1/repositories/nrese/update",
+        Some("application/sparql-update"),
+        &format!("INSERT DATA {{ {data} }}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{text}");
+    let mut policy = PolicyConfig::default();
+    policy.limits.max_query_memory_bytes = 64 << 10;
+    let app = test_app_with_store(store, policy, ReasonerConfig::default()).unwrap();
+    let (status, text) = send(
+        &app,
+        Method::PUT,
+        "/api/v1/repositories/nrese/cache/pins/everything",
+        Some("application/sparql-query"),
+        "SELECT ?s ?o WHERE { ?s <urn:p> ?o }",
+    )
+    .await;
+    eprintln!("{status}: {text}");
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{text}");
+    let problem: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        problem["type"], "https://nrese.dev/problems/payload-too-large",
+        "{problem}"
+    );
+    let detail = problem["detail"].as_str().unwrap_or_default();
+    assert!(
+        detail.ends_with("(budgets.query_memory, NRESE_MAX_QUERY_MEMORY_BYTES)"),
+        "{problem}"
+    );
+}
+
+/// Pinning a query whose client is gone stops: the server drops the handler, and the
+/// pin's query ends at its next cancellation check instead of running on unobserved (the
+/// contract of `http::blocking`, which the server's other blocking handlers follow).
+///
+/// The pinned query counts a three-way cross product of 1,000 rows (10⁹ rows through a
+/// filter): it runs for tens of seconds on its own and checks its token while it runs. The
+/// policy allows it an hour, so no time limit ends it. The runtime has one blocking thread,
+/// which the pin takes; a probe given to the pool after the client has gone runs only once
+/// the pin's query has ended. The bound, `STOPS_WITHIN`, is far above how long a cancelled
+/// query takes to see its token and far below the query's own length.
+#[test]
+fn pinning_a_query_whose_client_is_gone_stops() {
+    const STOPS_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+    let blocking_threads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pin_started = std::sync::Arc::new(tokio::sync::Notify::new());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .on_thread_start({
+            let (blocking_threads, pin_started) = (
+                std::sync::Arc::clone(&blocking_threads),
+                std::sync::Arc::clone(&pin_started),
+            );
+            move || {
+                blocking_threads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                pin_started.notify_one();
+            }
+        })
+        .build()
+        .unwrap();
+    // The rows are loaded when the store opens, so no write uses the runtime's pool.
+    let dir = tempfile::tempdir().unwrap();
+    let rows = dir.path().join("rows.nt");
+    let triples: String = (0..1_000)
+        .map(|i| format!("<urn:s{i}> <urn:p> \"v{i}\" .\n"))
+        .collect();
+    std::fs::write(&rows, triples).unwrap();
+    let policy = PolicyConfig {
+        timeouts: RequestTimeouts {
+            query: std::time::Duration::from_secs(3_600),
+            ..RequestTimeouts::default()
+        },
+        ..PolicyConfig::default()
+    };
+    let stopped = runtime.block_on(async {
+        let app = test_app_with_store_config(
+            StoreConfig::in_memory().with_ontology(rows),
+            policy,
+            ReasonerConfig::default(),
+        )
+        .unwrap();
+        let query = "SELECT (COUNT(*) AS ?n) \
+                     WHERE { ?a <urn:p> ?b . ?c <urn:p> ?d . ?e <urn:p> ?f FILTER(?b != ?f) }";
+        // Nothing before the pin has used the pool, so the first blocking thread the
+        // runtime starts is the pin's.
+        assert_eq!(
+            blocking_threads.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        let mut client = tokio::spawn({
+            let app = app.clone();
+            async move {
+                send(
+                    &app,
+                    Method::PUT,
+                    "/api/v1/repositories/nrese/cache/pins/runaway",
+                    Some("application/sparql-query"),
+                    query,
+                )
+                .await
+            }
+        });
+        // A request that ends without starting its pin fails here instead of waiting on.
+        tokio::select! {
+            () = pin_started.notified() => {}
+            ended = &mut client => panic!("the request ended before its pin started: {ended:?}"),
+        }
+        client.abort();
+        let gone = client.await;
+        assert!(
+            gone.as_ref().is_err_and(|error| error.is_cancelled()),
+            "the pin ended before its client left: {gone:?}"
+        );
+        let probe = tokio::task::spawn_blocking(|| ());
+        tokio::time::timeout(STOPS_WITHIN, probe).await.is_ok()
+    });
+    // Not `drop`: a query that runs on would hold the runtime's shutdown until it ends.
+    runtime.shutdown_background();
+    assert!(
+        stopped,
+        "the pin's query ran on for {STOPS_WITHIN:?} after its client was gone"
+    );
+}
+
 /// A change of the default repository's reasoning that fails after publishing its
 /// inferences, and can't restore the old ones either (neither reasoning's state file can be
 /// written: its staging name `reasoning.state.tmp` taken), leaves the default repository
@@ -1827,6 +2027,90 @@ async fn a_default_repository_left_in_no_known_state_is_unavailable_alone() {
     );
 }
 
+/// A repository left unavailable by a change of its reasoning that failed (as in
+/// [`a_default_repository_left_in_no_known_state_is_unavailable_alone`]) keeps, in the
+/// repository list, the title of its last accepted settings, not the one the failed change
+/// sent: the default one and another alike, while each answers 503 to its own read.
+#[tokio::test]
+async fn an_unavailable_repository_keeps_its_title_in_the_repository_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = test_app_with_store_config(
+        StoreConfig::on_disk(dir.path()),
+        PolicyConfig::default(),
+        ReasonerConfig::default(),
+    )
+    .unwrap();
+    let json = Some("application/json");
+    let renamed = r#"{"title": "Renamed", "reasoning": "rdfs"}"#;
+    let (status, text) = send(
+        &app,
+        Method::PATCH,
+        "/api/v1/repositories/nrese",
+        json,
+        renamed,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let (status, text) = send(&app, Method::PUT, "/api/v1/repositories/r2", json, renamed).await;
+    assert_eq!(status, StatusCode::CREATED, "{text}");
+    for (id, store) in [
+        ("nrese", dir.path().to_owned()),
+        ("r2", dir.path().join("repositories").join("r2")),
+    ] {
+        std::fs::create_dir(store.join("reasoning.state.tmp")).unwrap();
+        let (status, text) = send(
+            &app,
+            Method::PATCH,
+            &format!("/api/v1/repositories/{id}"),
+            json,
+            r#"{"reasoning": "owl2-rl", "title": "Attempted"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{id}: {text}");
+        let (status, text) = send(
+            &app,
+            Method::GET,
+            &format!("/api/v1/repositories/{id}"),
+            None,
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{id}: {text}");
+    }
+    let (status, text) = send(&app, Method::GET, "/api/v1/repositories", None, "").await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let list: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let rows: Vec<(&str, &str, bool)> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| {
+            (
+                entry["id"].as_str().unwrap(),
+                entry["title"].as_str().unwrap(),
+                entry["unavailable"].is_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [("nrese", "Renamed", true), ("r2", "Renamed", true)],
+        "{text}"
+    );
+    // RDF4J's list gives the other repository the same title.
+    let (status, text) = send(&app, Method::GET, "/repositories", None, "").await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let results: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let r2 = results["results"]["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"]["value"] == "r2")
+        .unwrap_or_else(|| panic!("no r2 in {text}"))
+        .clone();
+    assert_eq!(r2["title"]["value"], "Renamed", "{text}");
+}
+
 /// Rounds of [`repository_patches_at_once_keep_each_other`]: without its fix, whether a
 /// round loses a change depends on how its two requests interleave.
 const PATCH_ROUNDS: usize = 20;
@@ -1886,6 +2170,130 @@ async fn repository_patches_at_once_keep_each_other() {
         "{} of {PATCH_ROUNDS} rounds lost a change: {lost:#?}",
         lost.len()
     );
+}
+
+/// Repository `base`'s settings, as its view gives them.
+async fn settings_of(app: &Router, base: &str) -> serde_json::Value {
+    let (status, text) = send(app, Method::GET, base, None, "").await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let view: serde_json::Value = serde_json::from_str(&text).unwrap();
+    view["settings"].clone()
+}
+
+/// A `PATCH` changes only the settings it names: `null` removes one, an absent one stays.
+/// An unknown setting, or a value of the wrong type, is refused with 400 and changes
+/// nothing; the unknown setting is named with the settings there are.
+#[tokio::test]
+async fn a_repository_patch_changes_only_the_settings_it_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = test_app_with_store_config(
+        StoreConfig::on_disk(dir.path()),
+        PolicyConfig::default(),
+        ReasonerConfig::default(),
+    )
+    .unwrap();
+    let base = "/api/v1/repositories/r2";
+    let json = Some("application/json");
+    let created = r#"{"reasoning": "disabled", "title": "Two", "query_timeout_ms": 5000}"#;
+    let (status, text) = send(&app, Method::PUT, base, json, created).await;
+    assert_eq!(status, StatusCode::CREATED, "{text}");
+    let before = settings_of(&app, base).await;
+    assert_eq!(before["title"], "Two", "{before}");
+    assert_eq!(before["query_timeout_ms"], 5000, "{before}");
+
+    let (status, text) = send(&app, Method::PATCH, base, json, r#"{"title": null}"#).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let mut expected = before.clone();
+    expected.as_object_mut().unwrap().remove("title");
+    assert_eq!(settings_of(&app, base).await, expected);
+
+    let (status, text) = send(&app, Method::PATCH, base, json, r#"{"colour": "blue"}"#).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+    assert!(
+        text.contains("repository settings: unknown field `colour`, expected one of `title`"),
+        "{text}"
+    );
+    assert!(!text.contains(" at line "), "{text}");
+    assert_eq!(settings_of(&app, base).await, expected);
+
+    for wrong in [
+        r#"{"query_timeout_ms": "soon"}"#,
+        r#"{"title": ["Two"]}"#,
+        r#"{"title": "Three", "reasoning": 5}"#,
+        r#"{"query_timeout_ms": 6000, "title": []}"#,
+    ] {
+        let (status, text) = send(&app, Method::PATCH, base, json, wrong).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{wrong}: {text}");
+        assert!(text.contains("repository settings: invalid type"), "{text}");
+        assert_eq!(settings_of(&app, base).await, expected, "{wrong}");
+    }
+    // Every occurrence of a setting is read, a later one doesn't hide an earlier one's
+    // fault; a key that is no setting is refused whatever its value.
+    for (refused, why) in [
+        (
+            r#"{"title": "\uD800", "title": "ok"}"#,
+            "unexpected end of hex escape",
+        ),
+        (r#"{"title": 1e400, "title": "ok"}"#, "number out of range"),
+        (
+            r#"{"title": ["Two"], "title": "Four"}"#,
+            "invalid type: sequence, expected a string",
+        ),
+        (r#"{"colour": null}"#, "unknown field `colour`"),
+        (
+            r#"{"rules": {"colour": "blue"}}"#,
+            "unknown field `colour`, expected one of `name`",
+        ),
+        (
+            r#"{"title": {"text": "Two"}}"#,
+            "invalid type: map, expected a string",
+        ),
+        (r#"{"title": []}x"#, "trailing characters"),
+        (
+            r#"{"rules": ["", "", "", ""], "rules": null}"#,
+            "invalid length 4, expected fewer elements in array",
+        ),
+        (
+            r#"{"rules": [null, "n3", "", 0]}"#,
+            "invalid length 4, expected fewer elements in array",
+        ),
+    ] {
+        let (status, text) = send(&app, Method::PATCH, base, json, refused).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}: {text}");
+        assert!(text.contains(why), "{text}");
+        assert_eq!(settings_of(&app, base).await, expected, "{refused}");
+    }
+}
+
+/// A setting given twice takes its last value, at the top and inside `rules`.
+#[tokio::test]
+async fn a_repository_patch_takes_a_repeated_setting_s_last_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = test_app_with_store_config(
+        StoreConfig::on_disk(dir.path()),
+        PolicyConfig::default(),
+        ReasonerConfig::default(),
+    )
+    .unwrap();
+    let base = "/api/v1/repositories/r2";
+    let json = Some("application/json");
+    let (status, text) = send(
+        &app,
+        Method::PUT,
+        base,
+        json,
+        r#"{"reasoning": "disabled"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{text}");
+    let patch = r#"{"title": "Three", "title": "Four", "reasoning": "owl2-rl",
+        "rules": {"name": "first.n3", "name": "last.n3", "format": "n3",
+                  "text": "{ ?x <urn:p> ?y } => { ?x <urn:q> ?y } ."}}"#;
+    let (status, text) = send(&app, Method::PATCH, base, json, patch).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let settings = settings_of(&app, base).await;
+    assert_eq!(settings["title"], "Four", "{settings}");
+    assert_eq!(settings["rules"]["name"], "last.n3", "{settings}");
 }
 
 /// An import that stops changes no answer: under `owl2-ql`, an answer through the rewriting

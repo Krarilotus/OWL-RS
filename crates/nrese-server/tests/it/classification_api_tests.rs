@@ -333,9 +333,10 @@ ex:A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty ex:p ;
 async fn the_classification_names_every_cause_an_axiom_is_left_out_for()
 -> Result<(), Box<dyn std::error::Error>> {
     // Each cause once, ordered by its text, then the reader's diagnostic (the fixture's
-    // property hierarchy is outside OWL 2 DL).
+    // property hierarchy is outside OWL 2 DL). The engines name the hierarchy's automaton
+    // they could not build; the reader's finding is the diagnostic counted apart.
     const LEFT_OUT: &str = "axioms left out: a cardinality whose negation is past 4294967295; \
-        axioms left out: an irregular role hierarchy; \
+        axioms left out: a role automaton the engine could not build; \
         1 reader diagnostics (not OWL 2 DL, left out)";
     let consistency = format!("consistency not decided (unsupported): {LEFT_OUT}");
     let mut wrong = Vec::new();
@@ -385,16 +386,179 @@ ex:B rdfs:subClassOf [ a owl:Restriction ; owl:onProperty ex:r2 ; owl:someValues
 [ a owl:Restriction ; owl:onProperty ex:r3 ; owl:someValuesFrom ex:C ] rdfs:subClassOf ex:D .
 "#;
 
+/// An EL ontology whose role hierarchy §11.2 as printed admits but SROIQ's order doesn't:
+/// `m ∘ k ⊑ u`, `n ⊑ m`, `v ∘ j ⊑ n`, `w ⊑ v`, `u ∘ i ⊑ w`. The chains need `m, k < u`,
+/// `v, j < n` and `u, i < w`, a strict order, and no property is below one it must precede.
+/// Horrocks, Kutz and Sattler's Definition 2 (KR 2006) also orders each plain inclusion
+/// between different roles (`n < m`, `w < v`), which closes the cycle `u < w < v < n < m <
+/// u`: the reader reports the hierarchy, and the engines leave out what needs `u`'s automaton.
+const SROIQ_IRREGULAR: &str = r#"
+@prefix ex: <http://example.com/> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+ex:u a owl:ObjectProperty . ex:m a owl:ObjectProperty . ex:n a owl:ObjectProperty .
+ex:v a owl:ObjectProperty . ex:w a owl:ObjectProperty .
+ex:i a owl:ObjectProperty . ex:j a owl:ObjectProperty . ex:k a owl:ObjectProperty .
+ex:u owl:propertyChainAxiom ( ex:m ex:k ) .
+ex:n rdfs:subPropertyOf ex:m ; owl:propertyChainAxiom ( ex:v ex:j ) .
+ex:w rdfs:subPropertyOf ex:v ; owl:propertyChainAxiom ( ex:u ex:i ) .
+ex:A a owl:Class . ex:B a owl:Class . ex:D a owl:Class .
+ex:A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty ex:u ; owl:someValuesFrom ex:B ] .
+[ a owl:Restriction ; owl:onProperty ex:u ; owl:someValuesFrom ex:B ] rdfs:subClassOf ex:D .
+"#;
+
+/// Spec: an input whose role hierarchy has no regular order by SROIQ (Horrocks, Kutz and
+/// Sattler, KR 2006, Def. 2), though §11.2 as printed admits it, is reported as an
+/// irregular role hierarchy outside the guarantee. The EL classifier still answers. The
+/// header, the JSON record and the N-Triples form's comment line name the irregular
+/// hierarchy. The record and the comment say the input breaks OWL 2 DL's global
+/// restrictions. Under `dl-part` the DL engines name both things they left out: their role
+/// automaton and the reader's diagnostic.
+///
+/// The reader checks SROIQ's order, which is also the engines' order: their automata are
+/// refused where Def. 2 has no order, and nowhere else. So no role hierarchy is within OWL 2
+/// DL yet refused by the engines alone, and an input like this one is reported as irregular.
+#[tokio::test]
+async fn an_input_irregular_by_sroiqs_order_is_reported_as_an_irregular_hierarchy()
+-> Result<(), Box<dyn std::error::Error>> {
+    const LABEL: &str = "an irregular role hierarchy";
+    const BREAKS: &str =
+        "breaks OWL 2 DL's global restrictions; reasoners that check them refuse it";
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("sroiq-irregular.ttl");
+    std::fs::write(&path, SROIQ_IRREGULAR)?;
+    let mut dl_part = StoreConfig::in_memory().with_ontology(&path);
+    dl_part.dl.outside_profile = nrese_store::OutsideProfile::DlPart;
+    let engines =
+        test_app_with_store_config(dl_part, PolicyConfig::default(), ReasonerConfig::default())?;
+    let response = engines.oneshot(get("application/json")?).await?;
+    let json: serde_json::Value = serde_json::from_str(&body_text(response).await?)?;
+    let left_out = json["incomplete"].to_string();
+    assert!(
+        left_out.contains("axioms left out: a role automaton the engine could not build")
+            && left_out.contains("reader diagnostics (not OWL 2 DL, left out)"),
+        "setup: {json}"
+    );
+    let (header, json, comment) = classified(SROIQ_IRREGULAR).await?;
+    let record = &json["outside_profile"];
+    let named = labels(&json).iter().any(|label| label == LABEL)
+        && header.contains(LABEL)
+        && comment.contains(LABEL);
+    let warned = record["not_guaranteed"]
+        .as_str()
+        .is_some_and(|t| t.contains(BREAKS))
+        && comment.contains(BREAKS);
+    assert!(
+        named && warned && comment.starts_with('#'),
+        "named {named}; warned {warned}; header {header:?}; record {record}; \
+         comment {comment:?}"
+    );
+    Ok(())
+}
+
+/// The classification of `ontology` by a store with the defaults (`dl.outside_profile =
+/// proven`): the `NRESE-Completeness` header, the JSON, and the N-Triples form's first line.
+/// Checked first: the EL classifier answered, listing `A ⊑ D`.
+async fn classified(
+    ontology: &str,
+) -> Result<(String, serde_json::Value, String), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("ontology.ttl");
+    std::fs::write(&path, ontology)?;
+    let app = test_app_with_store_config(
+        StoreConfig::in_memory().with_ontology(path),
+        PolicyConfig::default(),
+        ReasonerConfig::default(),
+    )?;
+    let response = app.clone().oneshot(get("application/json")?).await?;
+    let header = response
+        .headers()
+        .get("nrese-completeness")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let json: serde_json::Value = serde_json::from_str(&body_text(response).await?)?;
+    let triples = body_text(app.oneshot(get("application/n-triples")?).await?).await?;
+    let comment = triples.lines().next().unwrap_or_default().to_owned();
+    let pairs: Vec<(String, String)> = serde_json::from_value(json["subsumptions"].clone())?;
+    let a_under_d = (
+        "http://example.com/A".to_owned(),
+        "http://example.com/D".to_owned(),
+    );
+    assert!(
+        json["engine"] == "el" && pairs.contains(&a_under_d),
+        "{json}"
+    );
+    Ok((header, json, comment))
+}
+
+/// The record's `what`, as texts.
+fn labels(json: &serde_json::Value) -> Vec<String> {
+    json["outside_profile"]["what"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|label| label.as_str().map(str::to_owned))
+        .collect()
+}
+
+/// [`SROIQ_IRREGULAR`] beside a disconnected hierarchy that breaks §11.2
+/// (`r1 ∘ r2 ⊑ r3` needs `r1` before `r3`, and `r3 ⊑ r1` puts `r1` above it), on fresh
+/// properties no class axiom uses.
+const BESIDE_AN_IRREGULAR_HIERARCHY: &str = "
+ex:r1 a owl:ObjectProperty . ex:r2 a owl:ObjectProperty . ex:r3 a owl:ObjectProperty .
+ex:r3 owl:propertyChainAxiom ( ex:r1 ex:r2 ) ; rdfs:subPropertyOf ex:r1 .
+";
+
+/// Spec: the reader's finding (an irregular role hierarchy, §11.2) and the DL engines' own
+/// omission (`u`'s automaton, which they could not build) are two causes, and the record
+/// names both, in the header, the JSON and the N-Triples comment; it says the input breaks
+/// OWL 2 DL's global restrictions, which reasoners that check them refuse. The EL
+/// classifier still answers `A ⊑ D`.
+#[tokio::test]
+async fn an_answer_past_an_irregular_hierarchy_and_an_engine_omission_names_both()
+-> Result<(), Box<dyn std::error::Error>> {
+    let ontology = format!("{SROIQ_IRREGULAR}{BESIDE_AN_IRREGULAR_HIERARCHY}");
+    let (header, json, comment) = classified(&ontology).await?;
+    let what = labels(&json);
+    let missing: Vec<&str> = [
+        "an irregular role hierarchy",
+        "a role automaton the engine could not build",
+    ]
+    .into_iter()
+    .filter(|label| {
+        !what.iter().any(|w| w == label) || !header.contains(label) || !comment.contains(label)
+    })
+    .collect();
+    let warned = json["outside_profile"]["not_guaranteed"]
+        .as_str()
+        .is_some_and(|t| {
+            t.contains("breaks OWL 2 DL's global restrictions; reasoners that check them refuse it")
+        });
+    assert!(
+        missing.is_empty() && warned,
+        "missing {missing:?}; header {header:?}; record {}; comment {comment:?}",
+        json["outside_profile"]
+    );
+    Ok(())
+}
+
 /// The EL classifier's answer on an input outside OWL 2 DL says so in every form: the
-/// header names what is outside and the procedure, the JSON carries the record with its
-/// two texts, and the N-Triples form starts with a comment line saying both. Without a
-/// range, the answer is complete. Every form is checked; the failures are reported together.
+/// header names what the DL engines left out (the hierarchy the reader found irregular,
+/// §11.2, and the automaton the engines could not build for it) and the procedure, the JSON
+/// carries the record with its two texts, the second saying the input breaks OWL 2 DL's
+/// global restrictions, and the N-Triples form starts with a comment line saying both.
+/// Without a range, the answer is complete. Every form is checked; the failures are reported
+/// together.
 #[tokio::test]
 async fn an_answer_outside_owl2_dl_is_marked_in_every_form()
 -> Result<(), Box<dyn std::error::Error>> {
-    const HEADER: &str = "complete; regime=owl2-dl; outside=\"an irregular role hierarchy\"; by=el";
+    const WHAT: &str = "an irregular role hierarchy, a role automaton the engine could not build";
+    const HEADER: &str = "complete; regime=owl2-dl; outside=\"an irregular role hierarchy, a role \
+        automaton the engine could not build\"; by=el";
     const GUARANTEED: &str = "Every subsumption listed holds under the OWL 2 Direct Semantics.";
-    const NOT_GUARANTEED: &str = "That other OWL 2 DL reasoners give this answer:";
+    const NOT_GUARANTEED: &str = "That other OWL 2 DL reasoners give this answer: the input \
+        breaks OWL 2 DL's global restrictions; reasoners that check them refuse it.";
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("irregular.ttl");
     std::fs::write(&path, IRREGULAR)?;
@@ -428,7 +592,11 @@ async fn an_answer_outside_owl2_dl_is_marked_in_every_form()
                 .as_str()
                 .is_some_and(|t| t.starts_with(NOT_GUARANTEED));
         if (&json["engine"], &json["complete"]) != (&"el".into(), &true.into())
-            || outside["what"] != serde_json::json!(["an irregular role hierarchy"])
+            || outside["what"]
+                != serde_json::json!([
+                    "an irregular role hierarchy",
+                    "a role automaton the engine could not build"
+                ])
             || outside["by"] != "el"
             || !texts
         {
@@ -443,9 +611,9 @@ async fn an_answer_outside_owl2_dl_is_marked_in_every_form()
         }
         let triples = body_text(response).await?;
         let first = triples.lines().next().unwrap_or_default();
-        let marked = first
-            .starts_with("# Outside OWL 2 DL (an irregular role hierarchy); answered by el.")
-            && first.contains(&format!("Guaranteed: {GUARANTEED}"))
+        let marked = first.starts_with(&format!(
+            "# The DL engines leave out {WHAT}; answered by el."
+        )) && first.contains(&format!("Guaranteed: {GUARANTEED}"))
             && first.contains(&format!("Not guaranteed: {NOT_GUARANTEED}"));
         let answered = triples.contains(
             "<http://example.com/A> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <http://example.com/D> .",

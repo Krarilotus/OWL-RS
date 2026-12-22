@@ -10,7 +10,9 @@
 //! change or removal holds the repository's lifecycle lock throughout. A change prepares
 //! (checks, compiles, recomputes the inferences) with the old write path retired, writes
 //! the settings whole (`crate::metadata`), then publishes; on failure the old reasoning
-//! is published again, so the settings on disk are always the acknowledged ones. A removal
+//! is published again, so the settings on disk are the acknowledged ones, except after a
+//! write renamed in place but not made durable: the repository is then unavailable until a
+//! restart. A removal
 //! writes a tombstone beside the repositories (outside the directory it reclaims) before
 //! reclaiming the files, and removes it only once the directory is gone: a repository
 //! whose files can't be removed yet is never opened again. A repository whose stored settings or files can't be read is
@@ -27,7 +29,9 @@ use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode, UserRules};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
-use crate::{MutationPipeline, RecordPublication, StoreConfig, StoreMode, StoreService};
+use crate::{
+    MutationPipeline, RecordPublication, StoreConfig, StoreError, StoreMode, StoreService,
+};
 
 /// Why the catalogue refused or failed a change.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -40,9 +44,61 @@ pub enum CatalogError {
     NotFound(String),
     #[error("{0}")]
     Conflict(String),
+    /// A creation of an id that an open repository has, exactly; any other refusal of an id
+    /// taken is a [`Self::Conflict`].
+    #[error("{0}")]
+    Exists(String),
     /// The store or its files failed.
     #[error("{0}")]
     Store(String),
+    /// The repository can't serve (a failed change left it in no known state, or it
+    /// didn't open at start).
+    #[error("{0}")]
+    Unavailable(String),
+    /// Stopped for the process's memory before anything was published: past its limit, or
+    /// its memory unread ([`StoreError::ProcessMemoryLimit`],
+    /// [`StoreError::MemoryUnreadable`], whose words it keeps).
+    #[error("{}", stop_of(.cause, .limit))]
+    MemoryStopped {
+        cause: nrese_exec::memory::MemoryStopCause,
+        limit: u64,
+    },
+}
+
+/// The store's error for a stop for the process's memory, of `cause` under `limit`.
+fn stop_of(cause: &nrese_exec::memory::MemoryStopCause, limit: &u64) -> StoreError {
+    let limit = *limit;
+    match cause {
+        nrese_exec::memory::MemoryStopCause::OverLimit => StoreError::ProcessMemoryLimit { limit },
+        nrese_exec::memory::MemoryStopCause::Unread => StoreError::MemoryUnreadable { limit },
+    }
+}
+
+impl CatalogError {
+    /// The store's `error` as the catalogue's: a stop for the process's memory kept as one,
+    /// any other error as its text.
+    fn of_store(error: &StoreError) -> Self {
+        use nrese_exec::memory::MemoryStopCause::{OverLimit, Unread};
+        match error.process_memory_stop() {
+            Some(&StoreError::ProcessMemoryLimit { limit }) => Self::MemoryStopped {
+                cause: OverLimit,
+                limit,
+            },
+            Some(&StoreError::MemoryUnreadable { limit }) => Self::MemoryStopped {
+                cause: Unread,
+                limit,
+            },
+            _ => Self::Store(error.to_string()),
+        }
+    }
+
+    /// The store's stop this is ([`Self::MemoryStopped`]); `None` for any other error.
+    pub fn stop(&self) -> Option<StoreError> {
+        match self {
+            Self::MemoryStopped { cause, limit } => Some(stop_of(cause, limit)),
+            _ => None,
+        }
+    }
 }
 
 /// A repository's user rules: their text, kept with the settings so that a restart needs
@@ -361,14 +417,25 @@ fn settle(
     store: &StoreService,
     reasoner: &ReasonerService,
     publication: Option<&RecordPublication>,
-) -> Result<(), CatalogError> {
+) -> Result<(), StoreError> {
     match reasoner.config().materialised_program() {
         Some(program) => store
             .rematerialise_noted(&program, nrese_reasoner::eval::NEVER, publication)
             .map(drop),
         None => store.clear_inferred_recording(publication).map(drop),
     }
-    .map_err(|error| CatalogError::Store(error.to_string()))
+}
+
+/// A failed creation's `error`, `removed` saying whether what it made is durably gone: as it
+/// is when it is; else the server's fault naming the cleanup too, never a stop to send again
+/// while the id may stay taken.
+fn after_cleanup(error: CatalogError, removed: Result<(), String>) -> CatalogError {
+    match removed {
+        Ok(()) => error,
+        Err(why) => CatalogError::Store(format!(
+            "{error}; what it made couldn't be removed durably ({why})"
+        )),
+    }
 }
 
 /// How a removal ended ([`Catalog::delete`]): the repository is gone either way.
@@ -393,10 +460,16 @@ pub struct Catalog {
     /// Where on-disk repositories live; `None` for an in-memory server.
     root: Option<PathBuf>,
     others: RwLock<BTreeMap<String, Repository>>,
-    /// Repositories on disk that didn't open, with why and how to repair them.
-    unavailable: RwLock<BTreeMap<String, String>>,
+    /// Repositories on disk that didn't open or can't serve since, with why and how to repair
+    /// them, and the title of their last accepted settings (`None` where their stored
+    /// settings couldn't be read). In memory only.
+    unavailable: RwLock<BTreeMap<String, (String, Option<String>)>>,
     /// Ids (ASCII lowercase) being created or removed.
     reserved: Mutex<BTreeSet<String>>,
+    /// One-shot test hold placed after a rebuild chooses its program and before it takes
+    /// the writer slot.
+    #[cfg(feature = "fault-points")]
+    rebuild_hold: Arc<Mutex<Option<RebuildHoldSite>>>,
 }
 
 /// An id reserved by a creation or removal, until it is dropped.
@@ -455,8 +528,8 @@ impl Catalog {
     /// `reasoner` (the server's, as configured) where a repository's settings name none: the
     /// default with its stored settings (those changed through the engine API) in effect
     /// ([`Effective`]: its own reasoning, and its store's modes), and on disk the others found
-    /// under `repositories/` of its data directory (one that fails to open is logged and left
-    /// out). The default's own reasoning is the default's alone: the others keep the
+    /// under `repositories/` of its data directory (one that fails to open is logged and listed
+    /// unavailable, with why: [`Self::unavailable`]). The default's own reasoning is the default's alone: the others keep the
     /// server's.
     pub fn open(store: StoreService, reasoner: ReasonerService) -> Result<Self, CatalogError> {
         let template = store.config().clone();
@@ -487,6 +560,8 @@ impl Catalog {
             others: RwLock::default(),
             unavailable: RwLock::default(),
             reserved: Mutex::default(),
+            #[cfg(feature = "fault-points")]
+            rebuild_hold: Arc::default(),
         };
         if let Some(root) = &repositories.root
             && let Ok(entries) = std::fs::read_dir(root)
@@ -539,10 +614,12 @@ impl Catalog {
                     }
                     Err(error) => Err(repair(&file, &error.to_string())),
                 };
+                // Known where its settings were read, though its store may not open.
+                let title = settings.as_ref().ok().and_then(|s| s.title.clone());
                 let started = |settings| {
                     repositories
                         .start(&id, settings)
-                        .map_err(|error| repair_files(&entry.path(), &error))
+                        .map_err(|error| repair_files(&entry.path(), &error.to_string()))
                 };
                 match settings.and_then(started) {
                     Ok(repository) => {
@@ -550,7 +627,7 @@ impl Catalog {
                     }
                     Err(error) => {
                         tracing::error!(repository = %id, %error, "repository unavailable");
-                        repositories.unavailable.write().insert(id, error);
+                        repositories.unavailable.write().insert(id, (error, title));
                     }
                 }
             }
@@ -571,9 +648,9 @@ impl Catalog {
 
     /// Opens (or creates) repository `id`'s store and brings its inferences in line with
     /// its reasoning, as the server does for the default store at start.
-    fn start(&self, id: &str, settings: RepositorySettings) -> Result<Repository, String> {
-        let effective =
-            Effective::of(&settings, &self.template).map_err(|error| error.to_string())?;
+    fn start(&self, id: &str, settings: RepositorySettings) -> Result<Repository, CatalogError> {
+        let effective = Effective::of(&settings, &self.template)
+            .map_err(|error| CatalogError::Store(error.to_string()))?;
         let reasoner = effective.reasoner(&self.reasoner);
         let config = StoreConfig {
             data_dir: self
@@ -591,7 +668,7 @@ impl Catalog {
             ..self.template.clone()
         };
         let store = StoreService::with_runtime(config, Arc::clone(&self.runtime))
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| CatalogError::Store(error.to_string()))?;
         // Its SERVICE calls go where the default repository's may: the server's client.
         let services = self.default.pipeline.read().store().services();
         if let Some(services) = services {
@@ -602,11 +679,13 @@ impl Catalog {
                 Some(program) if !store.reasoning_is_current(&program) => {
                     store
                         .rematerialise(&program)
-                        .map_err(|error| error.to_string())?;
+                        .map_err(|error| CatalogError::of_store(&error))?;
                 }
                 Some(_) => {}
                 None => {
-                    store.clear_inferred().map_err(|error| error.to_string())?;
+                    store
+                        .clear_inferred()
+                        .map_err(|error| CatalogError::of_store(&error))?;
                 }
             }
         }
@@ -640,16 +719,26 @@ impl Catalog {
         );
         store.make_unavailable(why.clone());
         if id != DEFAULT_REPOSITORY {
-            self.others.write().remove(id);
-            self.unavailable.write().insert(id.to_owned(), why);
+            self.move_unavailable(id, why);
         }
+    }
+
+    /// Moves repository `id` (not the default) from those that serve to those that can't,
+    /// with why and the title of its last published settings.
+    fn move_unavailable(&self, id: &str, why: String) {
+        let title = self
+            .others
+            .write()
+            .remove(id)
+            .and_then(|repository| repository.settings.read().title.clone());
+        self.unavailable.write().insert(id.to_owned(), (why, title));
     }
 
     /// Why repository `id` (not the default) can't serve, if it can't: it didn't open at
     /// start, or its store became unavailable since ([`StoreService::unavailable`]); with
     /// how to repair it.
     pub fn unavailable(&self, id: &str) -> Option<String> {
-        if let Some(why) = self.unavailable.read().get(id) {
+        if let Some((why, _)) = self.unavailable.read().get(id) {
             return Some(why.clone());
         }
         let others = self.others.read();
@@ -657,15 +746,20 @@ impl Catalog {
         store.unavailable().map(str::to_owned)
     }
 
-    /// The repositories besides the default that can't serve, sorted, each with why.
-    pub fn unavailable_list(&self) -> Vec<(String, String)> {
-        let mut list: BTreeMap<String, String> = self.unavailable.read().clone();
+    /// The repositories besides the default that can't serve, sorted, each with why and the
+    /// title of its last accepted settings (`None` where none is set, or where its stored
+    /// settings couldn't be read).
+    pub fn unavailable_list(&self) -> Vec<(String, String, Option<String>)> {
+        let mut list = self.unavailable.read().clone();
         for (id, repository) in self.others.read().iter() {
             if let Some(why) = repository.pipeline.read().store().unavailable() {
-                list.insert(id.clone(), why.to_owned());
+                let title = repository.settings.read().title.clone();
+                list.insert(id.clone(), (why.to_owned(), title));
             }
         }
-        list.into_iter().collect()
+        list.into_iter()
+            .map(|(id, (why, title))| (id, why, title))
+            .collect()
     }
 
     /// Maintenance workers that ended, including the default repository's worker.
@@ -775,6 +869,12 @@ impl Catalog {
         self.get(id).map(|r| r.settings.read().clone())
     }
 
+    /// Repository `id`'s title as its settings hold it (`None`: none set, or no such
+    /// repository), read alone.
+    pub fn title(&self, id: &str) -> Option<String> {
+        self.get(id).and_then(|r| r.settings.read().title.clone())
+    }
+
     /// Changes repository `id`'s settings: its title, and its reasoning, which takes effect
     /// at once. Kept in its directory on disk, and in effect again after a restart
     /// ([`Effective`]); the default repository's are its own: the configured reasoning stays
@@ -864,8 +964,7 @@ impl Catalog {
                     ));
                     if id != DEFAULT_REPOSITORY {
                         let why = store.unavailable().unwrap_or_default().to_owned();
-                        self.others.write().remove(id);
-                        self.unavailable.write().insert(id.to_owned(), why);
+                        self.move_unavailable(id, why);
                     }
                 }
                 (failed, error.renamed)
@@ -914,12 +1013,29 @@ impl Catalog {
             };
             match settle(&store, &reasoner, Some(recording)) {
                 Ok(()) => {}
-                // One commit that didn't happen: the inferences are the old ones.
+                // One commit that didn't happen: the inferences are the old ones. A stop for
+                // the process's memory is told as one: nothing was published. If the store
+                // holds a quarantine hold, revalidate under the previous reasoner before
+                // restoring its write path so a revalidation cancelled by retirement is redone.
                 Err(error) if !recording.installed() => {
+                    if crate::service::Certificate::assessment(
+                        &store.engine().snapshot(),
+                        store.config().replica,
+                    )
+                    .held
+                        && let Err(back) = settle(&store, previous.reasoner(), None)
+                    {
+                        tracing::error!(
+                            repository = %id,
+                            error = %back,
+                            "revalidation after a failed rules change failed; the store stays in quarantine"
+                        );
+                    }
                     restore();
-                    return Err(error);
+                    return Err(CatalogError::of_store(&error));
                 }
-                Err(error) => return Err(roll_back(error)),
+                // After publication: told as it is, with what was published.
+                Err(error) => return Err(roll_back(CatalogError::Store(error.to_string()))),
             };
             match persist() {
                 Ok(()) => {}
@@ -949,9 +1065,191 @@ impl Catalog {
         self.get(id).map(|repository| repository.observe())
     }
 
+    fn missing_or_unavailable(&self, id: &str) -> CatalogError {
+        match self.unavailable(id) {
+            Some(why) => CatalogError::Unavailable(why),
+            None => CatalogError::NotFound(format!("no repository '{id}'")),
+        }
+    }
+
+    /// Recomputes repository `id`'s inferences under its currently registered rules, never
+    /// publishing a closure computed under rules retired meanwhile.
+    ///
+    /// Holds the repository's lifecycle lock only to observe the current write path and
+    /// check whether the repository was removed or became unavailable, drops it before
+    /// rebuilding so a removal never waits for a rebuild, and stops the rebuild if that
+    /// write path is retired. When retirement cancels the rebuild, another round observes
+    /// after the lifecycle operation that retired it finishes; a removed or unavailable
+    /// repository is terminal.
+    ///
+    /// Returns `Ok(None)` when reasoning is off. Refused on a read replica as the catalogue's
+    /// other writes are.
+    pub fn rebuild_registered(
+        &self,
+        id: &str,
+        publication: Option<RecordPublication>,
+    ) -> Result<Option<crate::MaterialisationReport>, CatalogError> {
+        self.refuse_on_replica()?;
+        let repository = self
+            .get(id)
+            .ok_or_else(|| self.missing_or_unavailable(id))?;
+        loop {
+            let (store, pipeline, program) = {
+                let _lifecycle = repository.lifecycle.lock();
+                let pipeline = Arc::clone(&*repository.pipeline.read());
+                let store = Arc::clone(pipeline.store());
+                if let Some(gone) = self.gone(id, &repository, &store) {
+                    return Err(gone);
+                }
+                if let Some(why) = store.unavailable() {
+                    return Err(CatalogError::Unavailable(why.to_owned()));
+                }
+                if pipeline.is_retired() {
+                    return Err(CatalogError::Unavailable(format!(
+                        "repository '{id}' is unavailable"
+                    )));
+                }
+                let Some(program) = pipeline.reasoner().config().materialised_program() else {
+                    return Ok(None);
+                };
+                (store, pipeline, program)
+            };
+            #[cfg(feature = "fault-points")]
+            self.wait_rebuild_hold();
+            match store.rematerialise_noted(
+                &program,
+                &|| pipeline.is_retired(),
+                publication.as_ref(),
+            ) {
+                // A removal doesn't wait for the writer slot: one that came after the
+                // rebuild's last stop check leaves its publication on the removed store, which
+                // the catalog no longer serves. The rebuild is told as the removal it met.
+                Ok(report) => match self.gone(id, &repository, &store) {
+                    Some(gone) => return Err(gone),
+                    None => return Ok(Some(report)),
+                },
+                Err(StoreError::MaterialisationCancelled) if pipeline.is_retired() => continue,
+                Err(error) => return Err(CatalogError::of_store(&error)),
+            }
+        }
+    }
+
+    /// Whether repository `id`, observed as `repository`, is no longer the catalog's: removed
+    /// (not found) or moved to the unavailable ones. Never for the default repository.
+    fn gone(
+        &self,
+        id: &str,
+        repository: &Repository,
+        store: &StoreService,
+    ) -> Option<CatalogError> {
+        if id == DEFAULT_REPOSITORY
+            || self
+                .others
+                .read()
+                .get(id)
+                .is_some_and(|r| Arc::ptr_eq(&r.lifecycle, &repository.lifecycle))
+        {
+            return None;
+        }
+        Some(match store.unavailable() {
+            Some(why) if self.unavailable.read().contains_key(id) => {
+                CatalogError::Unavailable(why.to_owned())
+            }
+            _ => CatalogError::NotFound(format!("no repository '{id}'")),
+        })
+    }
+
     /// The server's reasoning, for repositories whose settings name none.
     pub fn server_reasoner(&self) -> &ReasonerService {
         &self.reasoner
+    }
+
+    /// Arms a one-shot hold after a rebuild chooses its program and before it takes the
+    /// writer slot.
+    #[cfg(feature = "fault-points")]
+    pub fn hold_before_rebuild(&self) -> RebuildHold {
+        let (reached, wait) = std::sync::mpsc::sync_channel(1);
+        let (release, released) = std::sync::mpsc::sync_channel(1);
+        let (ended_tx, ended) = std::sync::mpsc::sync_channel(1);
+        let site = RebuildHoldSite {
+            reached,
+            released,
+            ended: ended_tx,
+        };
+        assert!(
+            self.rebuild_hold.lock().replace(site).is_none(),
+            "rebuild hold already armed"
+        );
+        RebuildHold {
+            slot: Arc::clone(&self.rebuild_hold),
+            reached: wait,
+            release: Some(release),
+            ended,
+        }
+    }
+
+    /// Waits on the armed rebuild hold, if any.
+    #[cfg(feature = "fault-points")]
+    fn wait_rebuild_hold(&self) {
+        let held = self.rebuild_hold.lock().take();
+        if let Some(held) = held {
+            held.wait();
+        }
+    }
+}
+
+#[cfg(feature = "fault-points")]
+const REBUILD_HOLD_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[cfg(feature = "fault-points")]
+#[derive(Debug)]
+struct RebuildHoldSite {
+    reached: std::sync::mpsc::SyncSender<()>,
+    released: std::sync::mpsc::Receiver<()>,
+    ended: std::sync::mpsc::SyncSender<bool>,
+}
+
+#[cfg(feature = "fault-points")]
+impl RebuildHoldSite {
+    fn wait(self) {
+        let _ = self.reached.try_send(());
+        let by_release = self.released.recv_timeout(REBUILD_HOLD_LIMIT)
+            != Err(std::sync::mpsc::RecvTimeoutError::Timeout);
+        let _ = self.ended.try_send(by_release);
+    }
+}
+
+/// A one-shot hold after a rebuild chooses its program and before it takes the writer slot:
+/// waits until released or dropped (at most 60 seconds).
+#[cfg(feature = "fault-points")]
+pub struct RebuildHold {
+    slot: Arc<Mutex<Option<RebuildHoldSite>>>,
+    reached: std::sync::mpsc::Receiver<()>,
+    release: Option<std::sync::mpsc::SyncSender<()>>,
+    ended: std::sync::mpsc::Receiver<bool>,
+}
+
+#[cfg(feature = "fault-points")]
+impl RebuildHold {
+    /// Waits until the rebuild has chosen its program and reached the hold.
+    pub fn wait(&self, deadline: std::time::Duration) {
+        self.reached
+            .recv_timeout(deadline)
+            .expect("the rebuild did not reach the hold");
+    }
+
+    /// Releases the held rebuild and waits until it has resumed; `false` if it went on by
+    /// itself at the hold limit first or did not resume in time.
+    pub fn release(mut self, deadline: std::time::Duration) -> bool {
+        self.release.take();
+        self.ended.recv_timeout(deadline) == Ok(true)
+    }
+}
+
+#[cfg(feature = "fault-points")]
+impl Drop for RebuildHold {
+    fn drop(&mut self) {
+        *self.slot.lock() = None;
     }
 }
 
@@ -1061,7 +1359,10 @@ impl Catalog {
 
     /// Creates repository `id`, empty, with `settings`: its id reserved, `repositories/` synced
     /// (so that no earlier removal's tombstone can come back over it), its settings written,
-    /// then its store opened. A failed start removes what was made. On a read replica refused
+    /// then its store opened. A failed start removes what was made. An id an open repository
+    /// has is refused as [`CatalogError::Exists`]; one taken otherwise (another case of it, a
+    /// repository of it that can't serve, its creation or removal under way, a directory of
+    /// its name) as [`CatalogError::Conflict`]. On a read replica refused
     /// ([`CatalogError::Conflict`]) before anything is made: its repositories are its
     /// primary's.
     pub fn create(&self, id: &str, settings: RepositorySettings) -> Result<(), CatalogError> {
@@ -1080,9 +1381,7 @@ impl Catalog {
             .chain(self.unavailable.read().keys().cloned())
             .find(|other| taken(other));
         if let Some(other) = existing {
-            return Err(CatalogError::Conflict(format!(
-                "repository '{other}' exists already"
-            )));
+            return Err(self.taken_refusal(id, &other));
         }
         if let Some(root) = &self.root {
             let dir = root.join(id);
@@ -1118,14 +1417,34 @@ impl Catalog {
         let repository = match self.start(id, settings) {
             Ok(repository) => repository,
             Err(error) => {
-                if let Some(root) = &self.root {
-                    self.remove_files(root, id);
-                }
-                return Err(CatalogError::Store(error));
+                let removed = match &self.root {
+                    Some(root) => self.remove_files(root, id),
+                    None => Ok(()),
+                };
+                return Err(after_cleanup(error, removed));
             }
         };
         self.others.write().insert(id.to_owned(), repository);
         Ok(())
+    }
+
+    /// The refusal of a creation of `id`, whose name repository `other` takes (`id` itself,
+    /// or `id` in another case): [`CatalogError::Exists`] where `other` is `id` and open,
+    /// else [`CatalogError::Conflict`], a state of the server. Open only as seen: the
+    /// repository found among those that serve, its store serving. An id found nowhere (a
+    /// failed change moving it to those that can't serve) is no evidence that it serves.
+    fn taken_refusal(&self, id: &str, other: &str) -> CatalogError {
+        let message = format!("repository '{other}' exists already");
+        let open = match id {
+            DEFAULT_REPOSITORY => self.default.pipeline.read().store().unavailable().is_none(),
+            id => self.others.read().get(id).is_some_and(|repository| {
+                repository.pipeline.read().store().unavailable().is_none()
+            }),
+        };
+        match other == id && open {
+            true => CatalogError::Exists(message),
+            false => CatalogError::Conflict(message),
+        }
     }
 
     /// Removes repository `id` and its data (one that didn't open too); the default
@@ -1175,13 +1494,22 @@ impl Catalog {
     }
 
     /// Removes the files of repository `id`, which isn't in the catalogue: tombstoned,
-    /// then reclaimed.
-    fn remove_files(&self, root: &std::path::Path, id: &str) {
+    /// then reclaimed. `Ok` only once its absence is durable: its files reclaimed, whose
+    /// removal is synced, tombstone or not; else why not.
+    fn remove_files(&self, root: &std::path::Path, id: &str) -> Result<(), String> {
         let tombstone = tombstone(root, id);
-        if let Err(error) = crate::metadata::write(&tombstone, b"") {
+        let written = crate::metadata::write(&tombstone, b"").map_err(|error| {
             tracing::warn!(file = %tombstone.display(), %error, "tombstone not written");
+            format!("{}: {error}", tombstone.display())
+        });
+        let dir = root.join(id);
+        match (self.reclaim(root, id), written) {
+            (Removal::Reclaimed, _) => Ok(()),
+            (Removal::Pending, Ok(())) => {
+                Err(format!("{} is removed at the next start", dir.display()))
+            }
+            (Removal::Pending, Err(why)) => Err(format!("{why}; its files weren't all removed")),
         }
-        self.reclaim(root, id);
     }
 }
 
@@ -1202,6 +1530,42 @@ mod tests {
         if let Some(hook) = PUBLISHING.with(|hook| hook.borrow_mut().take()) {
             hook();
         }
+    }
+
+    /// Spec (`docs/ops/http-api.md`, GraphDB's repository calls: 409 only where an open
+    /// repository has exactly the id): a creation refused for an id is `Exists` only where the
+    /// repository of that id is seen serving; a repository that can't serve is a `Conflict`,
+    /// also in the moment a failed change moves it from those that serve to those that don't
+    /// (its store flagged, its id in neither list), and once it is moved.
+    #[test]
+    fn an_id_of_a_repository_that_cant_serve_is_a_conflict_not_existing() {
+        use super::{CatalogError, RepositorySettings};
+        let store = crate::StoreService::new(crate::StoreConfig::in_memory()).unwrap();
+        let catalog = super::Catalog::open(
+            store,
+            nrese_reasoner::ReasonerService::new(nrese_reasoner::ReasonerConfig::default()),
+        )
+        .unwrap();
+        for id in ["made-by-rest", "made-by-rest-rules"] {
+            catalog.create(id, RepositorySettings::default()).unwrap();
+        }
+        let exists = |id| matches!(catalog.taken_refusal(id, id), CatalogError::Exists(_));
+        // A guard: a repository that serves exists.
+        assert!(exists("made-by-rest-rules"));
+        // A failed change flags its store, then moves it: between the two, in neither list.
+        let failed = catalog.get("made-by-rest").unwrap();
+        failed
+            .pipeline
+            .read()
+            .store()
+            .make_unavailable("a change failed".to_owned());
+        assert!(catalog.others.write().remove("made-by-rest").is_some());
+        assert!(!exists("made-by-rest"), "in the move");
+        catalog.unavailable.write().insert(
+            "made-by-rest".to_owned(),
+            ("a change failed".to_owned(), None),
+        );
+        assert!(!exists("made-by-rest"), "moved");
     }
 
     /// A change of reasoning publishes its settings and its write path together:
@@ -1310,6 +1674,86 @@ mod tests {
             .execute_query_str("ASK { <urn:a> <urn:p> <urn:b> }")
             .unwrap();
         assert!(String::from_utf8(answer.payload).unwrap().contains("true"));
+    }
+
+    /// A creation the process's memory limit stops is told as that stop, to send again, only
+    /// once what it made is durably gone. Here its tombstone can't be removed (held or
+    /// protected): the id stays taken until a start, so the creation sent again would be
+    /// refused, and the answer is the server's fault, naming the stop and the cleanup.
+    #[test]
+    fn a_stopped_creation_whose_files_stay_is_not_told_to_send_again() {
+        use super::CatalogError;
+        if !nrese_exec::memory::READS_MEMORY {
+            // No process limit can be enforced on this target: nothing to stop.
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (catalog, settings) = stopping(dir.path());
+        crate::metadata::tests::FAIL_REMOVE.set(true);
+        let created = catalog.create("made", settings);
+        crate::metadata::tests::FAIL_REMOVE.set(false);
+        // The premise: stopped at the limit, and its tombstone kept.
+        let told = created.as_ref().map_err(ToString::to_string).unwrap_err();
+        assert!(told.contains("memory limit"), "{told}");
+        let root = dir.path().join("repositories");
+        assert!(root.join("~removed-made").exists(), "the tombstone went");
+        assert!(
+            matches!(&created, Err(CatalogError::Store(why)) if why.contains("removed")),
+            "a stopped creation whose files stay told as a stop to send again: {created:?}"
+        );
+    }
+
+    /// A stopped creation whose tombstone couldn't be written, but whose files were reclaimed,
+    /// left nothing a start could open (the directory's removal is synced): its id is free,
+    /// and the stop is told as it is, to send again. Here a directory holds the tombstone's
+    /// staging name, so its write fails alone.
+    #[test]
+    fn a_stopped_creation_reclaimed_without_its_tombstone_is_told_as_the_stop() {
+        use super::CatalogError;
+        if !nrese_exec::memory::READS_MEMORY {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (catalog, settings) = stopping(dir.path());
+        let root = dir.path().join("repositories");
+        let tombstone = root.join("~removed-made");
+        let staged = format!("~removed-made{}", crate::metadata::STAGING);
+        std::fs::create_dir_all(root.join(staged)).unwrap();
+        // The premise: the tombstone can't be written.
+        assert!(
+            crate::metadata::write(&tombstone, b"").is_err(),
+            "the tombstone can be written"
+        );
+        let created = catalog.create("made", settings);
+        // The premise: stopped at the limit, its directory gone, and no tombstone.
+        let told = created.as_ref().map_err(ToString::to_string).unwrap_err();
+        assert!(told.contains("memory limit"), "{told}");
+        assert!(!root.join("made").exists(), "its directory stayed");
+        assert!(!tombstone.exists(), "a tombstone was written");
+        assert!(
+            matches!(&created, Err(CatalogError::MemoryStopped { .. })),
+            "a stopped creation whose files were reclaimed told as a fault: {created:?}"
+        );
+    }
+
+    /// A catalogue on disk in `dir` whose creations the process's memory limit stops (a limit
+    /// of one byte on its stores), and settings whose start recomputes the inferences.
+    fn stopping(dir: &std::path::Path) -> (super::Catalog, super::RepositorySettings) {
+        let store = crate::StoreService::new(crate::StoreConfig {
+            process_memory_bytes: crate::ProcessMemory::Bytes(1),
+            ..crate::StoreConfig::on_disk(dir)
+        })
+        .unwrap();
+        let catalog = super::Catalog::open(
+            store,
+            nrese_reasoner::ReasonerService::new(nrese_reasoner::ReasonerConfig::default()),
+        )
+        .unwrap();
+        let settings = super::RepositorySettings {
+            reasoning: Some("owl2-rl".to_owned()),
+            ..super::RepositorySettings::default()
+        };
+        (catalog, settings)
     }
 
     /// A tombstone unlinked without the directory sync:
@@ -1432,6 +1876,38 @@ mod tests {
             why.contains("repository.json") && why.contains("restart"),
             "{why}"
         );
+    }
+
+    /// A title change whose settings file is in place but not made durable lists the
+    /// repository as unavailable with the title it had (the change wasn't accepted); the
+    /// next start applies the written file, so the listing then gives the written title.
+    #[test]
+    fn an_undurable_title_change_lists_the_accepted_title_until_a_start_applies_the_written_one() {
+        use super::RepositorySettings;
+        let dir = tempfile::tempdir().unwrap();
+        let titled = |title: &str| RepositorySettings {
+            title: Some(title.to_owned()),
+            ..RepositorySettings::default()
+        };
+        let catalog = on_disk(dir.path());
+        catalog.create("probe", titled("Accepted")).unwrap();
+        crate::metadata::tests::FAIL_DIR_SYNC.set(true);
+        let result = catalog.change("probe", titled("Written"));
+        crate::metadata::tests::FAIL_DIR_SYNC.set(false);
+        assert!(result.is_err());
+        let listed: Vec<(String, Option<String>)> = catalog
+            .unavailable_list()
+            .into_iter()
+            .map(|(id, _, title)| (id, title))
+            .collect();
+        assert_eq!(listed, [("probe".to_owned(), Some("Accepted".to_owned()))]);
+        drop(catalog);
+        let catalog = on_disk(dir.path());
+        assert_eq!(
+            catalog.list(),
+            [("probe".to_owned(), Some("Written".to_owned()))]
+        );
+        assert!(catalog.unavailable_list().is_empty());
     }
 
     /// `a sameAs b . a a Dog . Dog subClassOf Animal`.

@@ -22,7 +22,12 @@ pub(super) fn decide_with_witness(
         Some(term) => term.to_string(),
         None => unreachable!("the ontology is read in this snapshot's vocabulary"),
     };
-    let (mut reading, selected) = admission::read(&ontology, &name, stop, evidence.as_ref())?;
+    let admit = admission::Admit {
+        scratch: binding.budget,
+        room: None,
+    };
+    let (mut reading, selected) =
+        admission::read(&ontology, &name, stop, evidence.as_ref(), admit)?;
     if let Some(term) = invalid {
         reading
             .omissions
@@ -51,6 +56,7 @@ pub(super) fn decide_with_witness(
         None,
         stop,
         hub_degree,
+        admit,
     );
     drop(charge);
     QlAssessment::with_kept_fallback(result.and_then(|(state, keys, certificate)| {

@@ -117,6 +117,73 @@ fn an_image_and_the_log_restore_a_later_revision() {
     assert_eq!(report.stop, nrese_store::RestoreStop::EndOfLog);
 }
 
+/// Spec: a point-in-time restore replays the log within `budgets.compaction_memory`. Below
+/// its floor (1 byte) the restore reaches the revision and statements of a restore without
+/// the setting, and each of its replay's merges writes one warning line, naming the setting;
+/// without the setting it writes none.
+#[test]
+fn a_restore_below_the_compaction_floor_restores_as_without_the_setting() {
+    use nrese_engine::fault_points::below_floor_warnings;
+
+    let data = tempdir().unwrap();
+    let backups = tempdir().unwrap();
+    let config = StoreConfig {
+        wal_archive: true,
+        ..StoreConfig::on_disk(data.path())
+    };
+    let store = StoreService::new(config).unwrap();
+    let base: String = (0..100)
+        .map(|n| format!("<http://example.com/base{n}> <http://example.com/p> {n} . "))
+        .collect();
+    store
+        .execute_update_str(&format!("INSERT DATA {{ {base} }}"))
+        .unwrap();
+    let dir = backups.path().join("image");
+    store.backup_image(&dir).unwrap();
+    // After the image, five commits of one statement each. Replayed on the image's run of
+    // 100 entries, by the size tiers (a window takes the next older run while that run holds
+    // at most 4 times the window): the first leaves runs of 100 and 1; each of the other four
+    // makes a window of the newer runs (2, 3, 4 and then 5 entries), whose next older run, of
+    // 100, it doesn't take. Four merges, so four warning lines.
+    for n in 0..5u32 {
+        store
+            .execute_update_str(&format!(
+                "INSERT DATA {{ <http://example.com/s{n}> <http://example.com/p> {n} }}"
+            ))
+            .unwrap();
+    }
+    let revision = store.current_revision();
+    drop(store);
+    let logs = [data.path().join("wal-archive"), data.path().join("wal")];
+    let restore = |name: &str, memory: Option<u64>| {
+        let target = backups.path().join(name);
+        let (_, at, _) =
+            nrese_store::restore_until_within(&dir, &target, &logs, None, None, memory).unwrap();
+        let store = StoreService::new(StoreConfig::on_disk(&target)).unwrap();
+        let answers = store
+            .execute_query_str("SELECT ?s ?o { ?s ?p ?o } ORDER BY ?s ?o")
+            .unwrap()
+            .payload;
+        (at, answers)
+    };
+    let (below, warnings) = below_floor_warnings(|| restore("below", Some(1)));
+    let (unset, unset_warnings) = below_floor_warnings(|| restore("unset", None));
+    assert_eq!(below.0, revision);
+    assert_eq!(below, unset);
+    assert_eq!(
+        warnings.len(),
+        4,
+        "one warning line per merge of the restore's replay: {warnings:#?}"
+    );
+    for warning in &warnings {
+        assert!(
+            warning.contains("budgets.compaction_memory is 1 bytes"),
+            "{warning}"
+        );
+    }
+    assert_eq!(unset_warnings, Vec::<String>::new(), "without the setting");
+}
+
 /// Pruning the archive keeps what a restore after a revision needs.
 #[test]
 fn pruning_the_archive_keeps_the_segments_after_a_revision() {

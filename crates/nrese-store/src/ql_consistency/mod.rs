@@ -18,6 +18,8 @@ use stored::decide_with_evidence;
 mod witness;
 
 #[cfg(test)]
+pub(crate) mod expansion_tests;
+#[cfg(test)]
 mod folded_tests;
 #[cfg(test)]
 mod retention_tests;
@@ -584,6 +586,7 @@ pub(crate) fn decide(
         None,
         Arc::new(Budget::unlimited()),
         crate::config::DEFAULT_QL_HUB_DEGREE,
+        None,
     )
 }
 
@@ -601,6 +604,7 @@ pub(crate) fn decide_from_witness(
         Some(invalid),
         Arc::new(Budget::unlimited()),
         crate::config::DEFAULT_QL_HUB_DEGREE,
+        None,
     )
 }
 
@@ -618,9 +622,11 @@ fn decide_with_config(
         invalid,
         Arc::new(Budget::unlimited()),
         config.ql_hub_degree,
+        None,
     )
 }
 
+/// `room`: the process watch the reader admits a large allocation by (none: no watch).
 pub(crate) fn decide_kept(
     snapshot: &Snapshot,
     binding: Binding<'_>,
@@ -628,6 +634,7 @@ pub(crate) fn decide_kept(
     invalid: Option<Option<TermId>>,
     budget: Arc<Budget>,
     hub_degree: usize,
+    room: Option<&nrese_exec::memory::MemoryWatch>,
 ) -> StoreResult<QlAssessment> {
     #[cfg(test)]
     tests::note_attempt();
@@ -640,7 +647,7 @@ pub(crate) fn decide_kept(
         None => query::ill_typed(snapshot, stop).ok_or(StoreError::MaterialisationCancelled)?,
     };
     QlAssessment::with_kept_fallback(folded::decide_with_witness(
-        snapshot, binding, stop, invalid, charge, hub_degree,
+        snapshot, binding, stop, invalid, charge, hub_degree, room,
     ))
 }
 

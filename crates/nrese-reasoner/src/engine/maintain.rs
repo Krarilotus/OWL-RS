@@ -360,7 +360,7 @@ pub fn maintain_within(
 /// and once it fires, every part of the maintenance stops.
 ///
 /// `uses_rebuilt_report`: the caller judges a rebuilt change by the rebuild's own report
-/// ([`Maintenance::rebuilt_violations`]), so a first load or a redeclaration makes no other.
+/// ([`Maintenance::rebuilt_violations`]), so a first load makes no other.
 pub fn maintain_with(
     program: &Program,
     ground: Option<&GroundProgram>,
@@ -380,8 +380,8 @@ pub fn maintain_with(
     )
 }
 
-/// [`maintain_with`] with a separate budget for the working witnesses of a redeclaration
-/// judged by its introduced clashes. Only the resulting report is charged to `memory`.
+/// [`maintain_with`] with a separate budget for the working witnesses of a change to the
+/// hidden classes judged by its introduced clashes. Only the resulting report is charged to `memory`.
 pub fn maintain_with_report_budget(
     program: &Program,
     ground: Option<&GroundProgram>,
@@ -432,24 +432,7 @@ pub fn maintain_with_report_budget(
         && tx.deleted().next().is_none()
         && tx.inserted().next().is_some()
         && program.axioms_conclude_only_storable(tx.base(), operation, memory)?;
-    // A change that changes the asserted annotation-property set changes what the rules
-    // read throughout the closure, so it is rebuilt. A first load already has a rebuild;
-    // its introduced-only check uses the pending rules and grounds that agree with them.
-    let read_before = program.annotation_ids(tx.base());
-    let may_change_annotations = program.annotations.as_ref().is_some_and(|a| {
-        first_load
-            || tx
-                .inserted()
-                .chain(tx.deleted())
-                .any(|q| a.declares(triple(q)))
-    });
-    let changed_annotations = if may_change_annotations {
-        program.changed_annotation_ids(read_before.as_ref(), &tx.pending_snapshot())
-    } else {
-        None
-    };
-    let redeclared = !first_load && changed_annotations.is_some();
-    let settled = !first_load && (redeclared || rehidden);
+    let settled = !first_load && rehidden;
     let comparison_memory = (settled && !uses_rebuilt_report).then(working_memory);
     let rebuild_memory = comparison_memory.as_ref().unwrap_or(memory);
     // Revived memberships participate in the delta executor's introduced-only checks.
@@ -473,14 +456,7 @@ pub fn maintain_with_report_budget(
     } else {
         None
     };
-    let delta_annotations = if redeclared {
-        None
-    } else {
-        changed_annotations.as_ref().or(read_before.as_ref())
-    };
-    let annotated = program.rules_with(delta_annotations);
     let rules = delta::Rules {
-        rules: &annotated,
         schema: &schema,
         ..program.rules()
     };
@@ -578,7 +554,7 @@ pub fn maintain_with_report_budget(
                 .then(|| tx.base().len_in(ReadModel::Materialised)),
             split_rebuilds: program.stores_representatives(),
         };
-        if settled {
+        let mut update = if settled {
             // Rebuilt, then judged by the rebuild's report or by what it introduces (below).
             delta::Update {
                 policy: delta::policy::Counts {
@@ -618,13 +594,7 @@ pub fn maintain_with_report_budget(
                 violations: match uses_rebuilt_report {
                     true => Violations::default(),
                     false => delta::introduced_violations(
-                        &base,
-                        &inserted,
-                        &derived,
-                        rules,
-                        ground.filter(|_| changed_annotations.is_none()),
-                        operation,
-                        memory,
+                        &base, &inserted, &derived, rules, ground, operation, memory,
                     )?,
                 },
                 insert: derived,
@@ -638,7 +608,53 @@ pub fn maintain_with_report_budget(
             delta::update_in(
                 &base, &inserted, &deleted, rules, ground, operation, policy, memory,
             )?
+        };
+        // As the datatype checks below: not where the rebuild's report judges the change.
+        if !settled && update.violations.complete() && !(first_load && uses_rebuilt_report) {
+            // The member lists of the state after the change: a first load's closure read
+            // them, else the delta's program, else the one before, which the change left.
+            let lists = match (rebuilt.as_ref().filter(|_| first_load), &update.program) {
+                (Some(closure), _) => closure.disjoint_lists.clone(),
+                (None, Some(after)) => after.disjoint_lists.clone(),
+                (None, None) => ground.map(|g| g.disjoint_lists.clone()).unwrap_or_default(),
+            };
+            // The disjointness the change declares: its `owl:propertyDisjointWith` facts, and
+            // the member lists that weren't read before it (with no program before, all of
+            // them where the change writes a list fact, else none).
+            let declared_pairs = (inserted.iter().chain(&update.insert))
+                .filter(|&&[_, p, _]| Some(p) == program.property_disjoint_with)
+                .map(|&[p, _, q]| (p, q));
+            let list_fact = |&fact: &Triple| rules.lists.is_some_and(|l| l.is_list_fact(fact));
+            let new_lists: Vec<Vec<u64>> = match ground {
+                Some(before) => (lists.iter())
+                    .filter(|&list| !before.disjoint_lists.contains(list))
+                    .cloned()
+                    .collect(),
+                None if inserted.iter().any(list_fact) => lists.clone(),
+                None => Vec::new(),
+            };
+            use super::datatypes::DisjointProperties;
+            let declared = DisjointProperties::new(declared_pairs, new_lists);
+            let pairs = disjoint_pairs(&base, program.property_disjoint_with, &update, &prep)
+                .map_err(interrupted)?;
+            let disjoint = DisjointProperties::new(pairs, lists);
+            if !disjoint.is_empty() {
+                let found =
+                    added_disjoint_values(&base, &inserted, &update, &disjoint, &declared, &prep)
+                        .map_err(interrupted)?;
+                let clashes = super::datatypes::disjoint_values_within(
+                    found,
+                    &disjoint,
+                    &|p, q| declared.clash(p, q).is_some(),
+                    &|s| s,
+                    &|id| tx.decode(TermId::from_raw(id)),
+                    memory,
+                    &prep,
+                );
+                update.violations.append(clashes.map_err(interrupted)?);
+            }
         }
+        update
     };
     let mut update = update;
     // A first load's facts no store holds are among them (above).
@@ -809,12 +825,88 @@ pub fn maintain_with_report_budget(
     })
 }
 
+/// The `owl:propertyDisjointWith` pairs of the state after a commit, read as its facts are
+/// ([`added_disjoint_values`]): by predicate from `base` (the state before with the change's
+/// assertions), less what the change takes from the inferred stack, and what it infers. One
+/// index read, counted on `prep`, where the store holds none; none where the rules hold no
+/// prp-pdw (`pdw`).
+fn disjoint_pairs(
+    base: &EngineBase<'_>,
+    pdw: Option<u64>,
+    update: &delta::Update,
+    prep: &Poller<'_>,
+) -> Result<Vec<(u64, u64)>, Stopped> {
+    let Some(pdw) = pdw else {
+        return Ok(Vec::new());
+    };
+    let of_pdw = |&&[_, p, _]: &&Triple| p == pdw;
+    let removed: HashSet<Triple> = update.remove.iter().filter(of_pdw).copied().collect();
+    let mut facts: Vec<Triple> = update.insert.iter().filter(of_pdw).copied().collect();
+    let mut found = |fact: Triple| {
+        if !removed.contains(&fact) {
+            facts.push(fact);
+        }
+    };
+    base.visit([None, Some(pdw), None], &mut Visit::new(prep, &mut found));
+    prep.ended()?;
+    Ok(facts.into_iter().map(|[p, _, q]| (p, q)).collect())
+}
+
+/// The facts prp-pdw and prp-adp by data value read on a commit
+/// ([`super::datatypes::disjoint_values_within`]), each with whether the change added it: the
+/// literal facts of disjoint properties it added, asserted (`inserted`) and inferred (`update.insert`),
+/// and for each, the facts of the properties disjoint with its own about the same subject
+/// after the change: one read by subject and property of `base` (the state before with the
+/// change's assertions), less what the change takes from the inferred stack. A property the
+/// change declares disjoint (`declared`) has its literal facts read once, by predicate: its
+/// old facts may clash with a partner's through the new declaration. Each read counts on
+/// `prep`; [`Stopped`] where it stopped, never a list that missed what it didn't read.
+fn added_disjoint_values(
+    base: &EngineBase<'_>,
+    inserted: &[Triple],
+    update: &delta::Update,
+    disjoint: &super::datatypes::DisjointProperties,
+    declared: &super::datatypes::DisjointProperties,
+    prep: &Poller<'_>,
+) -> Result<Vec<(Triple, bool)>, Stopped> {
+    let valued = |&&[_, p, o]: &&Triple| disjoint.has(p) && TermId::from_raw(o).kind().is_literal();
+    let added: Vec<Triple> = (inserted.iter().chain(&update.insert))
+        .filter(valued)
+        .copied()
+        .collect();
+    let removed: HashSet<Triple> = update.remove.iter().filter(valued).copied().collect();
+    let mut facts: Vec<(Triple, bool)> = added.iter().map(|&fact| (fact, true)).collect();
+    let read = |bound: [Option<u64>; 3], facts: &mut Vec<(Triple, bool)>| {
+        let mut found = |fact: Triple| {
+            if valued(&&fact) && !removed.contains(&fact) {
+                facts.push((fact, false));
+            }
+        };
+        base.visit(bound, &mut Visit::new(prep, &mut found));
+        prep.ended()
+    };
+    let whole = declared.properties();
+    for &p in &whole {
+        read([None, Some(p), None], &mut facts)?;
+    }
+    let mut seen = HashSet::new();
+    for &[x, p, _] in &added {
+        for q in disjoint.partners(p) {
+            if whole.contains(&q) || !seen.insert((x, q)) {
+                continue;
+            }
+            read([Some(x), Some(q), None], &mut facts)?;
+        }
+    }
+    Ok(facts)
+}
+
 /// Makes the inferred stack of `pending` hold `closure` instead, applying only the
 /// difference: `change(fact, add)` adds or removes one fact and says whether that changed
 /// the stack. O(stored + closure) to sort and walk, and an update per fact that changed; a
 /// stored snapshot shares the old runs and avoids expanding compact equality. The facts
 /// added and removed.
-pub fn install_closure(
+fn install_closure(
     pending: &Snapshot,
     closure: &mut Vec<EncodedTriple>,
     mut change: impl FnMut(EncodedTriple, bool) -> bool,
@@ -1062,84 +1154,6 @@ mod tests {
     use nrese_rdf::{BlankNodeRef, NamedNodeRef};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// Spec: a redeclaration spends a second rebuild only for introduced-only judgement
-    /// when a user rule reports a clash. A caller using the full report gets it from the
-    /// pending rebuild alone. An ordinary insertion takes the delta.
-    #[test]
-    fn a_ql_commit_rebuilds_the_base_only_to_compare_clashes_after_redeclaration() {
-        use crate::witness::{self, Site::FullMaterialisation};
-        use nrese_rdf_io::{RdfFormat, RdfParser};
-
-        let engine = Engine::new(EngineConfig {
-            background_maintenance: false,
-            ..EngineConfig::default()
-        })
-        .unwrap();
-        let prefix =
-            "@prefix : <http://example.com/> . @prefix owl: <http://www.w3.org/2002/07/owl#> .";
-        let insert = |tx: &mut Transaction<'_>, data: &str| {
-            let text = format!("{prefix}\n{data}");
-            for quad in RdfParser::from_format(RdfFormat::Turtle).for_reader(text.as_bytes()) {
-                tx.insert(quad.unwrap().as_ref());
-            }
-        };
-        let policy = format!("{prefix}\n{{ ?x a :A . ?x a :B . }} => false .");
-        let program = crate::RuleProgram::new(
-            Some(crate::rulesets::Ruleset::Owl2Ql),
-            Some(Arc::new(crate::UserRules::n3("policy", policy).unwrap())),
-        )
-        .unwrap();
-        let mut tx = engine.transaction();
-        let program = Program::compile(&program, &|t| tx.intern(t));
-        insert(&mut tx, ":old a :A, :B .");
-        tx.commit().unwrap();
-        let remat = engine.rematerialisation();
-        let closure = super::super::materialise(&program, remat.base());
-        assert!(
-            !closure.violations.consistent(),
-            "the base must have a clash"
-        );
-        remat.finish(closure.inferred).unwrap();
-
-        let operation = OperationStop::new(crate::eval::NEVER);
-        let memory = crate::violations::unlimited();
-        let declaration = ":note a owl:AnnotationProperty .";
-        let ground = program.ground_program(&engine.snapshot());
-        for (case, data, uses_rebuilt_report, rebuilds) in [
-            ("ordinary insertion", ":new :p :value .", false, 0),
-            ("full report", declaration, true, 1),
-            ("introduced-only report", declaration, false, 2),
-        ] {
-            let mut tx = engine.transaction();
-            insert(&mut tx, data);
-            let before = witness::get(FullMaterialisation);
-            let done = maintain_with(
-                &program,
-                Some(&ground),
-                &mut tx,
-                &operation,
-                &memory,
-                uses_rebuilt_report,
-            )
-            .unwrap();
-            assert!(done.violations.consistent(), "{case}: tolerated base clash");
-            assert_eq!(
-                done.rebuilt_violations.is_some_and(|r| !r.consistent()),
-                uses_rebuilt_report,
-                "{case}: full report"
-            );
-            assert_eq!(
-                witness::get(FullMaterialisation) - before,
-                rebuilds,
-                "{case}: full materialisation count"
-            );
-        }
-    }
-
-    /// REAS-2 (a counted test per leaf that filters): an engine base's
-    /// scan counts the quads it passes over (deleted by the change), not only those it
-    /// delivers. Over three poll intervals of deleted quads, a poller whose stop has fired
-    /// polls within the scan and is stopped by it; uncounted, it would never poll.
     #[test]
     fn an_engine_base_scan_counts_the_deleted_quads_it_passes_over() {
         let n = 3 * nrese_exec::POLL_UNITS as usize;
@@ -2144,17 +2158,14 @@ mod tests {
         }
     }
 
-    /// Spec: annotations "have no semantic meaning in OWL 2" (Direct Semantics §1), so under
-    /// `owl2-ql` an annotation property's domain and range entail no membership; a commit
-    /// that changes no declaration stays incremental (a run reads the declarations of its own
-    /// state; only a change to them rebuilds the closure). Over a committed state declaring
-    /// `:note` an annotation property, a commit giving it a domain and a range and using it
-    /// derives neither `:alice a :Doc` nor `:bob a :Doc`, and isn't rebuilt; with `:note`
-    /// undeclared, the same commit derives both.
+    /// Spec (reasoning-semantics.md, the `owl2-ql` row: as in v1.5.0, the rules read an
+    /// annotation property's domain and range as any property's): over a committed state with
+    /// `:note` declared an annotation property or not, a commit giving `:note` a domain and a
+    /// range and using it derives `:alice a :Doc` and `:bob a :Doc`, and is maintained the same
+    /// way either way: the declaration changes nothing the commit does.
     #[test]
-    fn a_commit_through_an_annotation_propertys_domain_derives_nothing_under_owl2_ql() {
-        use crate::delta::policy::Plan;
-        let mut wrong = Vec::new();
+    fn a_commit_through_an_annotation_propertys_domain_derives_its_memberships_under_owl2_ql() {
+        let mut seen = Vec::new();
         for declared in [true, false] {
             let engine = Engine::new(EngineConfig {
                 background_maintenance: false,
@@ -2197,14 +2208,10 @@ mod tests {
                     .is_some()
             };
             let typed = [alice, bob].map(|x| inferred([x, rdf_type, doc]));
-            if typed != [!declared; 2] || (declared && done.work.plan == Plan::Rebuild) {
-                wrong.push(format!(
-                    "declared {declared}: typed {typed:?}, {:?}",
-                    done.work.plan
-                ));
-            }
+            seen.push(format!("typed {typed:?}, {:?}", done.work.plan));
+            assert_eq!(typed, [true; 2], "declared {declared}");
         }
-        assert!(wrong.is_empty(), "{wrong:#?}");
+        assert_eq!(seen[0], seen[1], "the declaration changed the commit");
     }
 
     /// One class of `n` identities in the default graph, `c0 owl:sameAs ci` with its

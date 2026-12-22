@@ -84,11 +84,19 @@ timeout) to run once more past it, so that its record says what it needs.
   data goes to `NRESE_FAST_DATA` (default `~/nrese-bench/fast-data`), seeded from the
   verified fast inputs. The peak is the scope's `memory.peak`, the same kind (`cgroup`)
   as a container's. It builds nothing and converts no ontology.
-- Page cache warm and cold: a cold-start case (`page_cache = ["warm", "cold"]`:
-  `open-first-query`, `reopen-dbpedia`) alternates fresh processes that meet the page cache
-  warm and emptied (the host's `cold_cache` command in [hosts.toml](../hosts.toml), run
-  before each cold one); each mode is a series of its own and the metric is the sum of
-  their medians. A host without the command runs warm only and notes it.
+- Page cache warm, cold and store-cold: a cold-start case (`page_cache = ["warm", "cold",
+  "store-cold"]`: `open-first-query`, `reopen-dbpedia`) alternates fresh processes that meet
+  the page cache warm, emptied (the host's `cold_cache` command in [hosts.toml](../hosts.toml),
+  run before each cold one), and emptied with the binary and its libraries read back in
+  (store-cold: the store cold, the code warm; native runtime only). Each mode is a series of
+  its own; the metric is the sum of the warm and cold medians (store-cold stays out of it, so
+  it compares with earlier reports). A host without the command runs warm only and notes it.
+  A list with an emptied mode starts with warm: the first process runs the setup. Each mode
+  costs the case's fresh processes once more per pass and side (`open-first-query` 20,
+  `reopen-dbpedia` 3), and its series join the release gate's comparison family (9 and 27 per
+  baseline), which tightens the family's thresholds a little. A fast compare of a report from
+  before store-cold against one after it says "not comparable" for these two cases: their
+  series differ, which is expected and not a fault.
 - A quiet slot per case: each case's timed repetitions, and each comparison's runs, hold
   the machine's quiet slot (`scripts/quiet-slot.sh`: one timing at a time, no build running,
   new builds waiting), taken per case so other builds wait minutes, not the whole run.
@@ -97,6 +105,12 @@ timeout) to run once more past it, so that its record says what it needs.
   does not start the measurement; the driver fails that slot acquisition. Zero checks
   without waiting. Process-inspection failures also abort (exit 2). `NRESE_QUIET_SLOT=0`
   skips the slot for counts; it is not a way to accept timings under compiler contention.
+- `watch`, in every `pass-*.json` of `fast.py block` (one watch per block) and in each record
+  of a run (`scope` case: the slot's watcher, or with `NRESE_QUIET_SLOT=0` the case's own):
+  `{"verdict": "quiet" | "disturbed" | "unwatched", "watcher": 2, "scope", "samples",
+  "unowned_share", "why"}` (`why` only when unwatched: not Linux, the Docker runtime,
+  `GATE_QUIET=0`, no samples, the watcher failed). Only a quiet watch counts in a verdict
+  (`release_gate.watched()`, benches/PROTOCOL.md, the disturbed block).
 - Memory: the case's peak is the process's since it started (`peak_mib`, kind
   `lifetime`), each phase's its own (`VmHWM` from the phase's start, `phases`). The cgroup's
   peak (the container's or, natively, the scope's `memory.peak`, `cgroup_peak_mib`) is
