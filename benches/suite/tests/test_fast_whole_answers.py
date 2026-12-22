@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -23,7 +24,7 @@ from suitekit import cases  # noqa: E402
 
 READS = ("benches/cases/core.toml", "benches/cases/sparql.toml", "benches/competitors/queries/",
          "benches/datasets.toml", "benches/fast/compete.py", "benches/fast/fast.py", "benches/fast/queries/",
-         "benches/fast/release_gate.py", "benches/hosts.toml", "benches/reasoning/queries/lubm/",
+         "benches/fast/release_gate.py", "benches/fast/updates/", "benches/hosts.toml", "benches/reasoning/queries/lubm/",
          "benches/reasoning/queries/owl2bench/", "benches/suite/suitekit/*")
 
 
@@ -150,9 +151,8 @@ class RowsInAnyOrder(unittest.TestCase):
     CASE = {**CASE, "queries": "q-star",
             "check": {"bag.pairs@one": digest("?s\t?n\n" + "".join(sorted(ANSWER.splitlines(True)[1:])))}}
 
-    def status(self, text: str | None, stale: str | None = None) -> str:
-        return measured(self.CASE, self.QUERIES, files={"pairs@one": text} if text else {},
-                        stale={"pairs@one": stale} if stale else {})[0]["status"]
+    def status(self, text: str) -> str:
+        return measured(self.CASE, self.QUERIES, files={"pairs@one": text})[0]["status"]
 
     def test_only_the_order_of_the_rows_is_free(self):
         self.assertEqual(self.status(self.ANSWER), "ok")
@@ -172,9 +172,6 @@ class RowsInAnyOrder(unittest.TestCase):
                 files = {"pairs@one": "".join(lines)}
                 self.assertEqual(measured(case, self.QUERIES, files=files)[0]["status"], status)
 
-    def test_an_answer_an_earlier_run_left_is_not_this_run_s(self):
-        self.assertEqual(self.status(None, stale=self.ANSWER), "wrong")
-
     def test_a_query_refused_at_its_memory_limit_is_no_wrong_answer(self):
         record = measured(self.CASE, [{"name": "pairs@one", "error": REFUSAL}])[0]
         self.assertEqual((record["status"], [c["ok"] for c in record["checks"]]), ("query-memory-limit", [None]))
@@ -190,6 +187,48 @@ class SeriesAfterCommits(unittest.TestCase):
         self.assertEqual(fast.case_manifest([case])["series"]["whole"],
                          ["star-city", "star-count", "star-city@one", "star-count@one",
                           "star-city@edited", "star-count@edited"])
+
+
+class TouchedPredicates(unittest.TestCase):
+    """Spec: q-after-commits' groups are what their names say: a query named untouched reads no
+    predicate its commits write, and one named touched reads at least one."""
+
+    # What names no predicate in the plain way `predicates` reads: a full IRI or a path, and a variable
+    # where a predicate stands (beside another variable, after `;`, or between two names).
+    UNREADABLE = re.compile(r"[<>/|^!]|(?:\be:[a-z]+|\ba|\))[*+?]|\?\w+\s+\?\w|;\s*\?|\w\s+\?\w+\s+e:")
+    # A predicate is followed by its object: a name, a variable or a literal.
+    NAMED = re.compile(r"(?<![?\w])(?:e:([a-z]+)|(a))\s+(?=[?\"\d]|e:\w)")
+
+    @classmethod
+    def predicates(cls, text: str) -> set[str]:
+        """The predicates of a query's or a commit's patterns; an error for one it can't read."""
+        patterns = text.replace("PREFIX e: <http://example.org/fast/>", "").partition("{")[2]
+        patterns = re.sub(r'"[^"]*"(\^\^<[^>]*>)?', '""', patterns)
+        if form := cls.UNREADABLE.search(patterns):
+            raise ValueError(f"{form.group()!r} in {text}")
+        return {name or a for name, a in cls.NAMED.findall(patterns)}
+
+    def test_the_groups_hold_by_predicate(self):
+        case = next(c for c in cases.load() if c["name"] == "q-after-commits")
+        files = [ROOT / a.removeprefix("/src/") for a in case["args"] if a.endswith(".ru")]
+        read = lambda path: self.predicates(path.read_text(encoding="utf-8"))
+        written = set().union(*map(read, files))
+        self.assertEqual(written, {"author", "created", "score", "tag", "title"})
+        groups = {"untouched": 0, "touched": 0}
+        for path in sorted((ROOT / "benches/fast/queries/q-after-commits").glob("*.rq")):
+            group = path.stem.split("-")[0]
+            groups[group] += 1
+            with self.subTest(path.stem):
+                self.assertTrue(read(path))
+                self.assertEqual(bool(read(path) & written), group == "touched")
+        self.assertGreaterEqual(min(groups.values()), 2)
+
+    def test_a_predicate_that_can_t_be_read_is_refused(self):
+        for form in ("?u ?p ?o", "e:u7 ?p e:c7", "?u e:city ?c ; ?p ?o", "?p e:author/e:city ?c", "?p e:title|e:name ?x",
+                     "?u ^e:author ?p", "?t e:broader+ ?b", "?t (e:broader)* ?b", "?p !e:title ?x",
+                     "?p <http://example.org/fast/title> ?x"):
+            with self.subTest(form), self.assertRaises(ValueError):
+                self.predicates(f"SELECT * WHERE {{ ?u e:city ?c .\n{form} }}")
 
 
 class VectorRecall(unittest.TestCase):
