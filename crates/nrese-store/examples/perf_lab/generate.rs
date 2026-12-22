@@ -1843,6 +1843,8 @@ mod churn_tests {
         };
         let mut members: BTreeSet<String> = data.lines().filter_map(member).collect();
         assert!(!members.is_empty(), "the club is never empty");
+        // Club 50 is asked for as a term no statement has, which an empty but known club is not.
+        assert!(!data.contains("club50") && !commits.contains("club50"));
         let (mut adding, mut removing) = (0, 0);
         for commit in commits.lines() {
             let adds = commit.starts_with("INSERT DATA");
