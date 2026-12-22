@@ -12,6 +12,8 @@ Growth is allowed, with its reason in a file of the package's own, scripts/ratch
 A step's cover is the sum of n over all reason files at its end minus the sum at its start, so an old reason
 covers nothing, edited or renamed. Delete old reason files in a change of their own.
 
+One list may only shrink, and no reason helps: GROUNDS_NOT_ASKED, once the code has it.
+
 It reads commits, never the work tree, and TIP's own copy of this file judges. Product code is every .rs file
 under crates/ outside tests, benches and examples, without its column-0 `#[cfg(test)] mod x { }` blocks.
 
@@ -37,7 +39,9 @@ GUARDED = {
     "unsafe-sites": "uses of unsafe",
     "crates-without-forbid": "crate roots without forbid(unsafe_code)",
     "charged": 'functions with "charged" in the name',
+    "opt-outs": "work that opts out of a stop or a charge",
 }
+LIST, LISTED_IN = "GROUNDS_NOT_ASKED", "crates/nrese-store/src/read_claim.rs"
 WORD = re.compile(r"\b[A-Za-z_]\w*\b")
 ITEM = re.compile(r"^[ \t]*pub(?:\([^)]*\))? (?:const |async |unsafe |extern \"C\" )*"
                   r"(?:fn|struct|enum|trait|type|const|static|union) (\w+)", re.M)
@@ -46,6 +50,13 @@ TEXT = re.compile(r"^[ \t]*(?:pub(?:\([^)]*\))? )?const \w+: [^=;]+? =\s*((?:\"(
 LINT = re.compile(r"#!?\[\s*(?:cfg_attr\([^\]]*?\b)?(?:allow|expect)\s*\(")
 FORBID = re.compile(r"#!\[forbid\([^)]*\bunsafe_code\b")
 CHARGED = re.compile(r"\bfn (\w*charged\w*)\s*[<(]")
+OPT_OUT = re.compile(r"\b(?:Poll::unstopped|Poller::never|StopSource::none|StopSignal::never)\("
+                     r"|\b(?:NEVER(?:_CANCELLED)?|Unmetered)\b|\|\| ?false\b")
+# What names an opt-out and is none: a string, an import, the opt-out's own definition.
+NO_OPT_OUT = re.compile(r'"(?:[^"\\\n]|\\.)*"|^[ \t]*(?:pub(?:\([^)]*\))? )?use [^;]*;'
+                        r"|\b(?:const|static|struct|for) (?:NEVER(?:_CANCELLED)?|Unmetered)\b[^;{]*"
+                        r"|\bfn (?:never|unstopped)\([^)]*\)[^;{]*\{[^{}]*\}", re.M)
+ENTRIES = re.compile(rf'\bconst {LIST}: [^=]*=\s*&?\[((?:\s*"[^"\\]*",?)*)\s*\];')
 REASON = re.compile(r"(\S+)\t\+(\d+)\t\s*[^\s<].*")
 
 
@@ -117,7 +128,8 @@ def read(text: str, product: bool) -> SimpleNamespace:
         lines=lines, words=tested | counted.keys(), again=tested | {w for w, n in counted.items() if n > 1},
         items=set(ITEM.findall(code)) - set(USED.findall(code)), charged=CHARGED.findall(code),
         texts=[value.strip() for value in TEXT.findall(text) if '"' in value],
-        lints=len(LINT.findall(code)), unsafe=counted["unsafe"], forbids=bool(FORBID.search(code)))
+        lints=len(LINT.findall(code)), unsafe=counted["unsafe"], forbids=bool(FORBID.search(code)),
+        opt_outs=len(OPT_OUT.findall(NO_OPT_OUT.sub("", code))))
 
 
 def count(files: dict[str, SimpleNamespace]) -> dict[str, Counter]:
@@ -133,6 +145,7 @@ def count(files: dict[str, SimpleNamespace]) -> dict[str, Counter]:
         found["file-steps"][path] = max(len(file.lines) - 1, 0) // STEP
         found["lint-exceptions"][path] = file.lints
         found["unsafe-sites"][path] = file.unsafe
+        found["opt-outs"][path] = file.opt_outs
         found["crates-without-forbid"][path] = path.endswith(("/src/lib.rs", "/src/main.rs")) and not file.forbids
         found["charged"].update(f"{name} in {path}" for name in file.charged)
         found["unused-public"].update(f"{name} in {path}" for name in file.items - again)
@@ -154,6 +167,16 @@ def reasons(files: dict[str, str]) -> tuple[Counter, set[str]]:
             else:
                 bad.add(f"{path}: {line}")
     return cover, bad
+
+
+def entries(text: str) -> set[str] | None:
+    """The list's entries in TEXT, or None where its code doesn't name the list."""
+    code = re.sub(r"//.*", "", text)
+    if not re.search(rf"\b{LIST}\b", code):
+        return None
+    if len(lists := ENTRIES.findall(code)) != 1:
+        raise ValueError(f"{LIST} in {LISTED_IN} isn't one array of plain texts")
+    return set(re.findall(r'"[^"]*"', lists[0]))
 
 
 def landing_steps(base: str, tip: str) -> list[tuple[str, str]] | None:
@@ -232,6 +255,17 @@ def judge(tip: str, base: str, landing: bool) -> int:
                 print(f"    {meaning}: {growth} more, and no reason for {growth - cover}")
                 print("".join(f"      {n:+} {key}\n" for n, key in moved[:10])
                       + (f"      and {len(moved) - 10} more\n" if len(moved) > 10 else ""), end="")
+        old, new = (entries(texts.get(trees[c].get(LISTED_IN), "")) for c in (start, end))
+        if new is None and old is not None:
+            raise ValueError(f"{LIST} is gone from {LISTED_IN}; an empty one stays")
+        if old is None and new is not None:
+            print(f"  {LIST} is new, starts with {len(new)} entries")
+        elif new is not None:
+            print(f"  {LIST} {len(old)} -> {len(new)}")
+            if new - old:
+                code = 1
+                print(f"    it may only shrink, no reason helps; new in {LISTED_IN}:")
+                print("\n".join(f"      + {entry}" for entry in sorted(new - old)))
         if asked:
             code = 1
             print(f"  Undo the growth, or give its reason in a file of the package's own, {REASONS}<package>.tsv"

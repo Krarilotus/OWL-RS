@@ -109,8 +109,9 @@ class Ratchet(unittest.TestCase):
                  **{f"crates/c{n}/src/lib.rs": "// no forbid\n" for n in range(6)},
                  SRC + "charges.rs": "".join(f"fn read_charged_{n}() {{}}\n" for n in range(7)),
                  SRC + "optouts.rs": "".join(f"fn f() {{ g({form}) }}\n" for form in (
-                     "&mut Poll::unstopped()", "NEVER, 1", "crate::eval::NEVER", "&Poller::never()", "StopSource::none()",
-                     "Unmetered", "NEVER_CANCELLED", "&|| false", 'StopSignal::never("one row")'))}
+                     "&mut Poll::unstopped()", "NEVER, 1", "crate::eval::NEVER", "&Poller::never()",
+                     "&StopSource::none()", 'StopSignal::never("one row")', "Unmetered", "NEVER_CANCELLED",
+                     "&|| false"))}
         wanted = ["file-steps\t+8", "repeated-texts\t+2", "unused-public\t+3", "lint-exceptions\t+4",
                   "unsafe-sites\t+5", "crates-without-forbid\t+6", "charged\t+7", "opt-outs\t+9"]
         out = self.asks("asks", self.commit(files, self.base), *wanted)
@@ -157,7 +158,7 @@ class Ratchet(unittest.TestCase):
             with self.subTest(name):
                 reason = {reasons("x"): "GROUNDS_NOT_ASKED\t+1\tthe route needs it\n"}
                 code, out = self.ratchet(self.commit({LIST: listed(*entries), **reason}, held))
-                self.assertEqual((code, f'+ "{refused}"' in out), (1, True), f"SPEC list {name}, no reason helps\n{out}")
+                self.assertEqual((code, f'+ "{refused}"' in out), (1, True), f"SPEC list {name}: a reason helps\n{out}")
                 self.assertNotIn('+ "raw: consistency"', out, "SPEC list: only the new entry is named")
         self.passes("list: an entry leaves", self.commit({LIST: listed("raw: input")}, held))
         self.passes("list: the last entry leaves", self.commit({LIST: listed()}, held))
