@@ -1,11 +1,12 @@
 //! What a replica checks in its primary's log answers (`replication.mode = "replica"`): it
 //! stops following, says why in its status (`diverged`), and answers not ready at
 //! `/readyz` and `/api/v1/health`, where the counts of the primary's latest version differ
-//! from its own at that revision, where the primary's latest revision is before its own, and
-//! where its primary's records don't continue its dictionary. An answer that contradicts
-//! itself, or sends some of the counts, is an error of the round, retried. A primary that
-//! sends no counts is followed as before. A restarted replica is ready, not yet checked,
-//! until its first round.
+//! from its own at that revision, where the primary's latest revision is before its own,
+//! where its primary's records don't continue its dictionary, and where the primary's log no
+//! longer holds its next revision. An answer that contradicts itself, or sends some of the
+//! counts, is an error of the round, retried, as any other error of the primary's is. A
+//! primary that sends no counts is followed as before. A restarted replica is ready, not yet
+//! checked, until its first round.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -55,7 +56,12 @@ fn state(store: StoreService, replication: ReplicationConfig) -> AppState {
 
 /// A primary on a real port, its data directory `dir`: its state and URL.
 async fn primary(dir: &std::path::Path) -> (AppState, String) {
-    let store = StoreService::new(StoreConfig::on_disk(dir)).expect("primary");
+    primary_with(StoreConfig::on_disk(dir)).await
+}
+
+/// [`primary`], its store configured by `config`.
+async fn primary_with(config: StoreConfig) -> (AppState, String) {
+    let store = StoreService::new(config).expect("primary");
     let primary = state(
         store,
         ReplicationConfig {
@@ -391,6 +397,73 @@ async fn a_replica_whose_primarys_records_do_not_continue_its_dictionary_stops_f
     );
     assert_stopped(&replica, "after the refusal").await;
     follower.stop().await;
+}
+
+/// Spec (docs/ops/replication.md, falling behind): a replica whose primary checkpointed
+/// without an archive (`store.wal_archive` off) past the replica's next revision, so that its
+/// log answers 410, stops following: `/readyz` answers 503, `diverged`, and its status says
+/// which revision the log no longer holds and to start again from an empty data directory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replica_whose_primarys_log_no_longer_holds_its_next_revision_stops_following() {
+    let dirs = [(); 2].map(|()| tempfile::tempdir().expect("dir"));
+    let (_primary, base) = primary_with(StoreConfig {
+        checkpoint_after_wal_bytes: 1,
+        ..StoreConfig::on_disk(dirs[0].path())
+    })
+    .await;
+    update(&base, "INSERT DATA { ex:a ex:p ex:b }").await;
+    let replica = replica(&base, &base, dirs[1].path()).await;
+    let next = replica.store().current_revision() + 1;
+    update(&base, "INSERT DATA { ex:c ex:p ex:d }").await;
+    // The checkpoint comes after the commit, on the store's maintenance thread.
+    let log = format!("{base}/api/v1/replication/log?after={}", next - 1);
+    let client = reqwest::Client::new();
+    let waited = tokio::time::timeout(HANG, async {
+        while client.get(&log).send().await.expect("the log").status() != StatusCode::GONE {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(waited.is_ok(), "setup: the log still holds revision {next}");
+    let round = replication::pull_once(&client, &base, &replica).await;
+    assert!(round.is_err(), "the log is gone: {round:?}");
+    let (code, text) = get(&replica, "/readyz").await;
+    assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE, "/readyz {text}");
+    assert_stopped(&replica, "after the round").await;
+    let seen = status(&replica).await;
+    let why = seen["diverged"].as_str().unwrap_or_default();
+    assert!(
+        why.contains(&format!("no longer holds revision {next}:"))
+            && why.contains("from an empty data directory"),
+        "{seen}"
+    );
+}
+
+/// Spec (docs/ops/replication.md): an error of the primary's other than a log that is gone
+/// (here 500) is retried, the replica following on and ready.
+/// Guard (passes before the check too).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replica_retries_a_primary_that_answers_an_error_of_its_own() {
+    let dirs = [(); 2].map(|()| tempfile::tempdir().expect("dir"));
+    let (_primary, base) = primary(dirs[0].path()).await;
+    update(&base, "INSERT DATA { ex:a ex:p ex:b }").await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let failing = format!("http://{}", listener.local_addr().expect("address"));
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&asked);
+    tokio::spawn(async move {
+        let app = axum::Router::new().fallback(move || {
+            counted.fetch_add(1, Ordering::AcqRel);
+            async { StatusCode::INTERNAL_SERVER_ERROR }
+        });
+        axum::serve(listener, app)
+            .await
+            .expect("the failing primary");
+    });
+    let replica = replica(&base, &failing, dirs[1].path()).await;
+    assert_retried(&replica, &asked, "a 500").await;
 }
 
 /// Spec: a primary that sends no counts with its log answers (as v1.5.0 does) is followed as
