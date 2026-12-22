@@ -393,20 +393,15 @@ pub fn maintain_with_report_budget(
 ) -> Result<Maintenance, delta::Interrupted> {
     // Axioms that need an inferred copy published by this commit.
     let mut missing_axioms: Vec<Triple> = Vec::new();
-    // The new hidden map may restore memberships or withdraw ones the old closure held.
-    let (schema, revived, rehidden) = if program.hide_unnamed_classes {
+    // Unnamed classes left out: as the commit leaves them; one it makes consumable
+    // needs a rematerialisation for the memberships left out so far.
+    let (schema, revived) = if program.hide_unnamed_classes {
         let before = program.hidden_classes(tx.base());
         let after = program.hidden_classes(&tx.pending_snapshot());
         let revived = before.keys().any(|class| !after.contains_key(class));
-        let rehidden = after.iter().any(|(&class, hidden)| {
-            before.get(&class).map_or_else(
-                || super::mentions(tx.base(), class),
-                |previous| previous != hidden,
-            )
-        });
-        (program.schema.clone().hiding(after), revived, rehidden)
+        (program.schema.clone().hiding(after), revived)
     } else {
-        (program.schema.clone(), false, false)
+        (program.schema.clone(), false)
     };
     // A first load (no asserted fact before, nothing deleted): its closure is the whole
     // closure, so it is materialised once, by the batch executor, and its violations are
@@ -432,9 +427,6 @@ pub fn maintain_with_report_budget(
         && tx.deleted().next().is_none()
         && tx.inserted().next().is_some()
         && program.axioms_conclude_only_storable(tx.base(), operation, memory)?;
-    let settled = !first_load && rehidden;
-    let comparison_memory = (settled && !uses_rebuilt_report).then(working_memory);
-    let rebuild_memory = comparison_memory.as_ref().unwrap_or(memory);
     // Revived memberships participate in the delta executor's introduced-only checks.
     // Keep the full result for installation below, so it is computed once.
     let mut unstorable = Vec::new();
@@ -443,7 +435,7 @@ pub fn maintain_with_report_budget(
             program,
             &tx.pending_snapshot(),
             operation,
-            rebuild_memory,
+            memory,
             &mut unstorable,
         )?)
     } else if revived {
@@ -451,7 +443,7 @@ pub fn maintain_with_report_budget(
             program,
             &tx.pending_snapshot(),
             operation,
-            rebuild_memory,
+            memory,
         )?)
     } else {
         None
@@ -541,7 +533,7 @@ pub fn maintain_with_report_budget(
         // Facts with an inverse expression as their predicate: the stored closure lacks the
         // base's, so a delta can't read them. Such a change runs its delta, whose consistency
         // check stands, and is then rebuilt: the closure after it is the one a rebuild gives.
-        delta_ran = !(first_load || settled || inserted.is_empty() && deleted.is_empty());
+        delta_ran = !(first_load || inserted.is_empty() && deleted.is_empty());
         deletes = !deleted.is_empty();
         unkept = delta_ran && has_inverse_expression(tx.base(), &prep).map_err(interrupted)?;
         // A rebuild reads the asserted facts and writes the closure, both about the size
@@ -554,16 +546,7 @@ pub fn maintain_with_report_budget(
                 .then(|| tx.base().len_in(ReadModel::Materialised)),
             split_rebuilds: program.stores_representatives(),
         };
-        let mut update = if settled {
-            // Rebuilt, then judged by the rebuild's report or by what it introduces (below).
-            delta::Update {
-                policy: delta::policy::Counts {
-                    plan: delta::policy::Plan::Rebuild,
-                    ..Default::default()
-                },
-                ..Default::default()
-            }
-        } else if inserted.is_empty() && deleted.is_empty() {
+        let mut update = if inserted.is_empty() && deleted.is_empty() {
             delta::Update::default()
         } else if let Some(closure) = rebuilt.as_mut().filter(|_| first_load) {
             // One report is held: the batch's, where the caller uses it (the rebuild below
@@ -610,7 +593,7 @@ pub fn maintain_with_report_budget(
             )?
         };
         // As the datatype checks below: not where the rebuild's report judges the change.
-        if !settled && update.violations.complete() && !(first_load && uses_rebuilt_report) {
+        if update.violations.complete() && !(first_load && uses_rebuilt_report) {
             // The member lists of the state after the change: a first load's closure read
             // them, else the delta's program, else the one before, which the change left.
             let lists = match (rebuilt.as_ref().filter(|_| first_load), &update.program) {
@@ -671,7 +654,7 @@ pub fn maintain_with_report_budget(
     // A list that already stopped at its budget makes the change inconsistent: the
     // datatype checks would add nothing to that. A first load judged by its rebuild has
     // them in the batch's report already.
-    if !settled && update.violations.complete() && !(first_load && uses_rebuilt_report) {
+    if update.violations.complete() && !(first_load && uses_rebuilt_report) {
         let datatypes = super::datatypes::violations(
             &update.insert,
             program.rdf_type,
@@ -726,9 +709,7 @@ pub fn maintain_with_report_budget(
     if rebuild {
         let mut closure = match rebuilt.take() {
             Some(closure) => closure,
-            None => {
-                super::materialise_with(program, &tx.pending_snapshot(), operation, rebuild_memory)?
-            }
+            None => super::materialise_with(program, &tx.pending_snapshot(), operation, memory)?,
         };
         // An interruption drops the transaction, these changes with it.
         if operation.fired() {
@@ -757,27 +738,6 @@ pub fn maintain_with_report_budget(
         };
         (inserted, removed) = (inserted + added, removed + dropped);
         drop(closure.inferred);
-
-        if let Some(working) = comparison_memory
-            .as_ref()
-            .filter(|_| !closure.violations.consistent())
-        {
-            // Both runs check the entire closure, including facts the inferred stack cannot
-            // store. The old run needs its report only and shares the process workspace.
-            let before =
-                super::materialise::violations_with(program, tx.base(), operation, working)?;
-            let stop = || operation.fired();
-            let poll = Poller::new(&stop).ok_or_else(|| operation.interrupted())?;
-            closure
-                .violations
-                .remove_previous(&before, &poll)
-                .map_err(|Stopped| operation.interrupted())?;
-            drop(before);
-            update.violations = closure
-                .violations
-                .charged_to(memory, &poll)
-                .map_err(|Stopped| operation.interrupted())?;
-        }
         update.rounds += closure.rounds;
         // The delta cache may still contain heads rewritten for a formerly hidden
         // class. Ground the final prospective state, and publish this cache only if
