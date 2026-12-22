@@ -497,7 +497,7 @@ struct Args {
     support_updates: Option<PathBuf>,
 }
 
-fn parse_args() -> Result<Args, String> {
+fn parse_args(raw: Vec<String>) -> Result<Args, String> {
     let mut args = Args {
         store: None,
         load: Vec::new(),
@@ -555,7 +555,7 @@ fn parse_args() -> Result<Args, String> {
         support_commits: None,
         support_updates: None,
     };
-    let mut it = std::env::args().skip(1);
+    let mut it = raw.into_iter();
     while let Some(flag) = it.next() {
         let mut value = || it.next().ok_or(format!("{flag} needs a value"));
         match flag.as_str() {
@@ -1313,8 +1313,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(not(system_alloc))]
     // SAFETY: mimalloc's `mi_collect` may be called at any time, from any thread.
     nrese_engine::memory::set_release(|force| unsafe { libmimalloc_sys::mi_collect(force) });
-    let args =
-        parse_args().map_err(|e| format!("{e}\nsee the usage at the top of perf_lab/main.rs"))?;
+    let args = parse_args(raw)
+        .map_err(|e| format!("{e}\nsee the usage at the top of perf_lab/main.rs"))?;
     if let Some(bytes) = bytes_setting("NRESE_MAX_QUERY_MEMORY_BYTES")? {
         let _ = QUERY_MEMORY.set(bytes);
     }
@@ -2029,6 +2029,34 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
         Err(unread) => println!("memory {unread}"),
     }
     Ok(())
+}
+
+/// A query set's run where one query has no answer (refused at its memory limit, or failed).
+#[cfg(test)]
+mod results_tests {
+    use super::{Report, parse_args, run};
+
+    #[test]
+    fn a_query_without_an_answer_ends_neither_the_run_nor_another_query_s_answer() {
+        let dir = std::env::temp_dir().join(format!("nrese-results-{}", std::process::id()));
+        let (queries, answers) = (dir.join("queries"), dir.join("answers"));
+        std::fs::create_dir_all(&queries).expect("a directory");
+        std::fs::write(queries.join("a-fails.rq"), "SELECT nothing").expect("written");
+        std::fs::write(queries.join("b-answers.rq"), "SELECT (7 AS ?n) {}").expect("written");
+        let path = |p: &std::path::Path| p.display().to_string();
+        let raw = ["--queries", &path(&queries), "--results", &path(&answers)];
+        let args = parse_args(raw.map(str::to_owned).to_vec()).expect("arguments");
+        let mut report = Report::default();
+        let ended = run(&args, &mut report).map_err(|e| e.to_string());
+        let written = |name: &str| std::fs::read_to_string(answers.join(name)).ok();
+        let (failed, answered) = (written("a-fails.out"), written("b-answers.out"));
+        std::fs::remove_dir_all(&dir).expect("removed");
+        assert_eq!(ended, Ok(()));
+        assert_eq!(report.queries.len(), 2, "both queries reported");
+        assert!(report.queries[0].contains("\"error\""));
+        assert_eq!(failed, None, "no answer, no file");
+        assert_eq!(answered.as_deref(), Some("?n\n7\n"));
+    }
 }
 
 /// The timeout of every timed run, by one thread for the whole process (benches/PROTOCOL.md §5;

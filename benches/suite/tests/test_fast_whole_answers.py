@@ -56,6 +56,7 @@ def measured(case: dict, queries: list[dict], files: dict[str, str] | None = Non
             return fast.measure(case, case["name"], 1, {}, {}, "none"), commands
 
 
+REFUSAL = "SPARQL evaluation error: query memory budget exceeded: 2990 MiB in use, 128 MiB more requested, limit 3072 MiB"
 CASE = {"name": "whole", "data": "none", "args": [], "metric": "sum_p50_ms", "cap_gb": 4, "semantics": "none"}
 
 
@@ -83,6 +84,12 @@ class ReplayedLog(unittest.TestCase):
         self.assertEqual(self.status([self.LOG[0], {"name": "00001", "error": "timeout after 120 s"}])[0]["status"],
                          "wrong")
 
+    def test_an_entry_refused_at_its_memory_limit_is_no_wrong_answer(self):
+        # As for any query (fast.py QUERY_MEMORY_LIMIT): no answer to judge, and the run still fails.
+        record = self.status([self.LOG[0], {"name": "00001", "error": REFUSAL}])[0]
+        self.assertEqual(record["status"], "query-memory-limit")
+        self.assertEqual([c["ok"] for c in record["checks"]], [None])
+
     def test_it_asks_the_perf_lab_for_nothing_more(self):
         self.assertNotIn("--results", self.status(self.LOG)[1][0])
 
@@ -108,6 +115,13 @@ class WholeAnswer(unittest.TestCase):
             with self.subTest(what):
                 self.assertEqual(self.status(files={"top": text}), "wrong")
 
+    def test_a_query_refused_at_its_memory_limit_is_no_wrong_answer_and_hides_none(self):
+        case = {**CASE, "queries": "q-topk", "check": {"answers.first": "0" * 16, "answers.top": digest(self.ANSWER)}}
+        queries = [{"name": "first", "error": REFUSAL}, *self.QUERIES]
+        for text, status in ((self.ANSWER, "query-memory-limit"), ("?s\n1\n", "wrong")):
+            with self.subTest(status):
+                self.assertEqual(measured(case, queries, files={"top": text})[0]["status"], status)
+
     def test_an_answer_an_earlier_run_left_is_not_this_run_s(self):
         self.assertEqual(self.status(files={}, stale={"top": self.ANSWER}), "wrong")
 
@@ -124,6 +138,40 @@ class WholeAnswer(unittest.TestCase):
         for folder, name in checked:
             text = (ROOT / "benches/fast/queries" / folder / f"{name}.rq").read_text(encoding="utf-8")
             self.assertRegex(text, r"\bORDER BY\b", f"{folder}/{name}")
+
+
+class FirstReads(unittest.TestCase):
+    """Spec: the first read after a commit answers from that commit. The commits add new people one by
+    one and then remove them in the same order, so reads that lag by a commit throughout find fewer
+    rows in the first half and as many more in the second: the case's check must see that."""
+
+    @staticmethod
+    def rows(lag: int, changes: int = 1000) -> tuple[int, int]:
+        """The rows of all reads after the adding and after the removing commits, each answered from
+        the state `lag` commits before its own (the generator's club 7: a founder, and new person i
+        where i mod 50 is 7)."""
+        joined = [i % 50 == 7 for i in range(changes)]
+        held = [1]
+        for change in [*(int(j) for j in joined), *(-int(j) for j in joined)]:
+            held.append(held[-1] + change)
+        seen = [held[max(0, n - lag)] for n in range(1, 2 * changes + 1)]
+        return sum(seen[:changes]), sum(seen[changes:])
+
+    def test_reads_that_lag_behind_their_commit_fail_the_case(self):
+        catalog = {c["name"]: c for c in cases.load()}
+        right = self.rows(0)
+        expect = {"club7_read_after_adding": right[0], "club7_read_after_removing": right[1],
+                  "club7_members_read": sum(right)}
+        for name in ("commits-first-read-rdfs", "commits-first-read-rl", "dlmode-commits-first-read"):
+            checks = {p: w for p, w in catalog[name]["check"].items() if p.startswith("first_reads.")}
+            for lag in (0, 1, 2, 43, 100):
+                adding, removing = self.rows(lag)
+                result = {"first_reads": {"rows": adding + removing, "rows_after_adding": adding,
+                                          "rows_after_removing": removing}}
+                ok = [fast.check(p, w, result, expect, {})["ok"] for p, w in checks.items()]
+                with self.subTest(case=name, lag=lag):
+                    self.assertTrue(ok)
+                    self.assertEqual(all(ok), lag == 0)
 
 
 if __name__ == "__main__":

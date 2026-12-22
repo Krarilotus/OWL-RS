@@ -891,10 +891,14 @@ mod commit_tests {
         );
         let reads = &sections["first_reads"];
         assert_eq!(reads["reads"], 3, "one read after each commit");
-        // One member, two, then one again: an answer from before its commit would miss one.
-        assert_eq!(reads["rows"], 1 + 2 + 1);
+        // One member, two, then one again. The halves apart: a read from before its commit finds
+        // fewer rows after an adding commit and more after a removing one, so a sum can hide it.
+        assert_eq!(reads["rows_after_adding"], 1 + 2);
+        assert_eq!(reads["rows_after_removing"], 1);
         assert_eq!(reads["samples_ms"].as_array().map(Vec::len), Some(3));
-        // The same query once more on the same revision: what a first read waits is the difference.
+        // The same query once more after each, on the same revision: the same rows.
+        assert_eq!(reads["again_reads"], 3);
+        assert_eq!(reads["again_rows"], 1 + 2 + 1);
         assert!(reads["again_p50_ms"].is_number(), "{reads}");
         assert_eq!(sections["commits"]["commits"], 3);
     }

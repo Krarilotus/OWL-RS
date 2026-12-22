@@ -1785,3 +1785,70 @@ fn support_stress(p: &Params, nt: &mut Nt, out: &str, commits: &str) -> std::io:
     e.insert("seen".into(), json!(count_after));
     Ok(e)
 }
+
+/// `churn links=1`'s counts, against its own files read as a store would apply them.
+#[cfg(test)]
+mod churn_tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fs::File;
+    use std::io::BufWriter;
+
+    use super::{Expect, Nt, Params, churn};
+
+    fn made(name: &str, params: &[(&str, &str)]) -> (std::io::Result<Expect>, String, String) {
+        let path = std::env::temp_dir().join(format!("nrese-{name}-{}.nt", std::process::id()));
+        let commits = format!("{}.commits.ru", path.display());
+        let owned = |(k, v): &(&str, &str)| ((*k).to_owned(), (*v).to_owned());
+        let params = Params(params.iter().map(owned).collect::<BTreeMap<_, _>>());
+        let mut nt = Nt {
+            out: BufWriter::new(File::create(&path).expect("a file")),
+            count: 0,
+            spread: false,
+        };
+        let expect = churn(&params, &mut nt, &commits);
+        drop(nt);
+        let read = |p: &str| {
+            let text = std::fs::read_to_string(p).unwrap_or_default();
+            let _ = std::fs::remove_file(p);
+            text
+        };
+        (expect, read(&path.display().to_string()), read(&commits))
+    }
+
+    #[test]
+    fn the_members_read_after_adding_and_after_removing_are_what_the_files_leave() {
+        let params = [("people", "60"), ("changes", "120"), ("links", "1")];
+        let (expect, data, commits) = made("links", &params);
+        let expect = expect.expect("generated");
+        let member = |line: &str| {
+            let (who, club) = line.split_once("memberOf> <http://example.org/fast/")?;
+            let who = who.rsplit('<').nth(1)?.to_owned();
+            club.starts_with("club7>").then_some(who)
+        };
+        let mut members: BTreeSet<String> = data.lines().filter_map(member).collect();
+        assert!(!members.is_empty(), "the club is never empty");
+        let (mut adding, mut removing) = (0, 0);
+        for commit in commits.lines() {
+            let adds = commit.starts_with("INSERT DATA");
+            match (member(commit), adds) {
+                (Some(who), true) => assert!(members.insert(who)),
+                (Some(who), false) => assert!(members.remove(&who)),
+                (None, _) => {}
+            }
+            *(if adds { &mut adding } else { &mut removing }) += members.len();
+        }
+        assert_eq!(commits.lines().count(), 240);
+        assert_eq!(expect.get("club7_read_after_adding"), Some(&adding.into()));
+        assert_eq!(
+            expect.get("club7_read_after_removing"),
+            Some(&removing.into())
+        );
+    }
+
+    #[test]
+    fn links_with_a_deletion_tail_is_refused_not_miscounted() {
+        let params = [("people", "60"), ("changes", "5"), ("links", "1")];
+        let tail = [&params[..], &[("existing", "3")]].concat();
+        assert!(made("tail", &tail).0.is_err());
+    }
+}
