@@ -95,8 +95,7 @@ fn processing(error: JsonLdError) -> RdfSyntaxError {
 /// Where the value ending at `after` starts, with only whitespace and the `separator`
 /// before it since `before`.
 fn value_start(text: &str, before: usize, after: usize, separator: char) -> usize {
-    let value = text[before..after]
-        .trim_start_matches(|c: char| matches!(c, ' ' | '\t' | '\r' | '\n') || c == separator);
+    let value = text[before..after].trim_start_matches([' ', '\t', '\r', '\n', separator]);
     after - value.len()
 }
 
