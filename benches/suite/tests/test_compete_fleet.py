@@ -74,8 +74,24 @@ class CompeteJobs(unittest.TestCase):
     def test_what_these_jobs_cannot_run_is_listed_not_run(self):
         # A licensed store needs its licence; a rewritten query set's printer asks its own memory.
         jobs, skipped = made()
-        self.assertEqual(sorted(skipped), ["mixed graphdb:plain", "mixed qlever:rewritten"])
+        self.assertEqual([entry.split(" (")[0] for entry in sorted(skipped)], ["mixed graphdb:plain", "mixed qlever:rewritten"])
         self.assertNotIn("graphdb", " ".join(" ".join(step(job)) for job in jobs))
+
+    def test_a_case_with_no_runner_writes_no_job_and_is_listed_with_its_reason(self):
+        # Spec: PROTOCOL.md section 3, a pairing that can't run is reported as such. A job for it would only take a
+        # host and end without a statement, as one did for a series of commits.
+        for change, reasons in (
+                ({"args": ["--commits", "x.ru"], "systems": ["rdf4j:plain", "jena:plain"]},
+                 ["mixed rdf4j:plain (a commit series has no suite runner yet)",
+                  "mixed jena:plain (a commit series has no suite runner yet)"]),
+                ({"systems": ["qlever:text"]}, ["mixed qlever:text (no runner for these semantics)"]),
+                ({"systems": ["jena:plain"], "hangs": {"jena:plain": "no answer in 2 h"}},
+                 ["mixed jena:plain (hangs: no answer in 2 h)"]),
+                ({"systems": []}, ["mixed (declares no comparator)"])):
+            with self.subTest(change=change):
+                jobs, not_run = made({**CASE, **change})
+                self.assertEqual(jobs, [])
+                self.assertEqual(not_run, reasons)
 
     def test_a_job_waits_on_free_capacity_and_never_starts_after_its_deadline(self):
         for job in made(start_within_min=90)[0]:
