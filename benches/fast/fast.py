@@ -1614,19 +1614,20 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
 
 
 def invocation_plan(case: dict, modes: list[str] | None = None) -> list[dict]:
-    """Process identities, distinct from repeats performed inside a single process."""
+    """Process identities, distinct from repeats performed inside a single process. A sweep's entries take
+    turns, each once per repeat: its result is their difference, and a slow spell on the host is no entry's."""
     if case.get("tool", "perf_lab") != "perf_lab":
         return [{"sweep": 0, "repeat": 0, "cache": "warm"}]
     return [{"sweep": s, "repeat": r, "cache": m}
-            for s in range(len(case.get("sweep", [[]]))) for r in range(int(case.get("repeat", 1)))
+            for r in range(int(case.get("repeat", 1))) for s in range(len(case.get("sweep", [[]])))
             for m in (modes if modes is not None else case.get("page_cache", ["warm"]))]
 
 
 def reversed_plan(runs: list[dict]) -> list[dict]:
-    """A case's processes with its sweep entries in reverse order, each entry's own processes in their order (the
+    """A case's processes with its sweep entries in reverse order in every repeat, each entry's own in their order (the
     first process stays warm: it runs the setup), each marked `order = reversed`: a gate's named case, run once
     more per side beside its rows (block(), GATE_REVERSED)."""
-    return [{**i, "order": "reversed"} for i in sorted(runs, key=lambda i: -i["sweep"])]
+    return [{**i, "order": "reversed"} for i in sorted(runs, key=lambda i: (i["repeat"], -i["sweep"]))]
 
 
 def invocation_observation(case: dict, result: dict, stderr: str, identity: dict) -> dict:
