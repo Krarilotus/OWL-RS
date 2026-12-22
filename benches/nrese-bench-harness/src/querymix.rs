@@ -52,9 +52,18 @@ pub struct ThroughputReport {
     pub duration_s: f64,
     pub completed: u64,
     pub errors: u64,
+    /// How requests failed: each kind of error, how often, and its first text.
+    pub first_errors: Vec<FailedRequests>,
     pub queries_per_s: f64,
     pub per_query: Vec<LoadedQuery>,
     pub writes: Option<WriteReport>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FailedRequests {
+    pub kind: String,
+    pub count: u64,
+    pub first: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -161,7 +170,7 @@ async fn run_throughput(
             config.endpoint.clone(),
         );
         tasks.spawn(async move {
-            let mut samples: Vec<(usize, Option<f64>)> = Vec::new();
+            let mut samples: Vec<(usize, Result<f64, (String, String)>)> = Vec::new();
             let mut next = client_index;
             while !queries.is_empty() && Instant::now() < deadline {
                 let index = next % queries.len();
@@ -169,8 +178,8 @@ async fn run_throughput(
                 let started = Instant::now();
                 let latency = execute(&client, &endpoint, &queries[index].1)
                     .await
-                    .ok()
-                    .map(|_| started.elapsed().as_secs_f64() * 1000.0);
+                    .map(|_| started.elapsed().as_secs_f64() * 1000.0)
+                    .map_err(|error| failure(&error));
                 samples.push((index, latency));
             }
             samples
@@ -188,11 +197,22 @@ async fn run_throughput(
     });
     let mut per_query: Vec<Vec<u128>> = vec![Vec::new(); queries.len()];
     let mut errors = 0;
+    let mut first_errors: Vec<FailedRequests> = Vec::new();
     while let Some(Ok(samples)) = tasks.join_next().await {
         for (index, latency) in samples {
             match latency {
-                Some(ms) => per_query[index].push((ms * 1000.0) as u128),
-                None => errors += 1,
+                Ok(ms) => per_query[index].push((ms * 1000.0) as u128),
+                Err((kind, first)) => {
+                    errors += 1;
+                    match first_errors.iter_mut().find(|seen| seen.kind == kind) {
+                        Some(seen) => seen.count += 1,
+                        None => first_errors.push(FailedRequests {
+                            kind,
+                            count: 1,
+                            first,
+                        }),
+                    }
+                }
             }
         }
     }
@@ -221,6 +241,7 @@ async fn run_throughput(
         duration_s,
         completed,
         errors,
+        first_errors,
         queries_per_s: completed as f64 / duration_s,
         per_query,
         writes: writes.map(|(micros, errors, first_error)| {
@@ -246,6 +267,24 @@ async fn run_throughput(
         );
     }
     report
+}
+
+/// A failed request's kind and its text: its HTTP status and the answer's body, or how the
+/// request itself failed.
+fn failure(error: &anyhow::Error) -> (String, String) {
+    let text = format!("{error:#}");
+    let kind = match error.downcast_ref::<reqwest::Error>() {
+        Some(error) if error.is_timeout() => "timeout",
+        Some(error) if error.is_connect() => "connection",
+        Some(_) => "transport",
+        None => match text.split_once(": ") {
+            Some((status, body)) if status.starts_with("HTTP ") => {
+                return (status.to_owned(), body.to_owned());
+            }
+            _ => "answer",
+        },
+    };
+    (kind.to_owned(), text)
 }
 
 /// Inserts one fresh triple per interval until the deadline. Returns the sorted latencies
