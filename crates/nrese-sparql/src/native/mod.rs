@@ -2837,23 +2837,23 @@ impl<'a> Context<'a> {
                 start,
                 length,
             } => {
+                // The rows up to the slice's end; all, where the sum is past 64 bits.
+                let wanted = length.map(|length| start.saturating_add(length));
                 // LIMIT over one (filtered, projected) pattern: stream the scan, stop early.
-                if let Some(length) = length
-                    && let Some(solutions) = self.limited_scan(inner, start + length)?
+                if let Some(wanted) = wanted
+                    && let Some(mut solutions) = self.limited_scan(inner, wanted)?
                 {
-                    let mut solutions = solutions;
-                    solutions.table.slice(*start, Some(*length));
+                    solutions.table.slice(*start, *length);
                     return Ok(solutions);
                 }
-                // ORDER BY + LIMIT: only the first start + length rows need a full order.
+                // ORDER BY + LIMIT: only the first `wanted` rows need a full order.
                 if let GraphPattern::OrderBy {
                     inner: sorted,
                     expression,
                 } = &**inner
                 {
                     let solutions = self.eval(sorted)?;
-                    let mut solutions =
-                        self.order_by(solutions, expression, length.map(|l| start + l))?;
+                    let mut solutions = self.order_by(solutions, expression, wanted)?;
                     solutions.table.slice(*start, *length);
                     return Ok(solutions);
                 }
@@ -2867,14 +2867,13 @@ impl<'a> Context<'a> {
                     } = &**projected
                 {
                     let solutions = self.eval(sorted)?;
-                    let solutions =
-                        self.order_by(solutions, expression, length.map(|l| start + l))?;
+                    let solutions = self.order_by(solutions, expression, wanted)?;
                     let mut solutions = self.project(solutions, variables)?;
                     solutions.table.slice(*start, *length);
                     return Ok(solutions);
                 }
-                let mut solutions = match length {
-                    Some(length) => self.eval_limited(inner, start + length)?,
+                let mut solutions = match wanted {
+                    Some(wanted) => self.eval_limited(inner, wanted)?,
                     None => self.eval(inner)?,
                 };
                 solutions.table.slice(*start, *length);
