@@ -2148,6 +2148,8 @@ pub fn closed_family(schema: &Schema, rule: &Rule) -> Option<u64> {
 
 /// Identity of a ground rule, for deduplication (the name doesn't matter).
 pub type RuleKey = (Vec<Atom>, Vec<Guard>, Head);
+/// A ground consistency rule: its source's name and place, its substitution, and itself.
+type ConsistencyKey = ((String, Option<u32>), Vec<Option<u64>>, RuleKey);
 
 pub fn rule_key(rule: &Rule) -> RuleKey {
     (rule.body.clone(), rule.guards.clone(), rule.head.clone())
@@ -2460,7 +2462,7 @@ pub struct GroundProgram {
     heads: Dispatch,
     /// Ground consistency rules, each with the rule it came from.
     pub consistency: Vec<(Rule, Grounded)>,
-    consistency_known: HashSet<((String, Option<u32>), Vec<Option<u64>>, RuleKey)>,
+    consistency_known: HashSet<ConsistencyKey>,
     consistency_dispatch: Dispatch,
     /// The list axioms of the program's state that weren't instantiated.
     pub list_diagnostics: Vec<super::lists::ListDiagnostic>,
