@@ -435,6 +435,66 @@ fn a_data_change_that_swaps_two_failures_routes_refuses_nothing() {
     }
 }
 
+/// Node shapes ex:A and ex:B that reach ex:T, whose check fails at each focus node, from the
+/// objects of ex:p and of ex:q, and `more`.
+fn routes_to_t(more: &str) -> String {
+    format!(
+        "ex:A sh:targetObjectsOf ex:p ; sh:property ex:T .
+        ex:B sh:targetObjectsOf ex:q ; sh:property ex:T .
+        ex:T sh:path ex:r ; sh:sparql ex:Check .
+        ex:Check sh:select '''SELECT $this ?failure WHERE {{ BIND(true AS ?failure) }}''' .
+        {more}"
+    )
+}
+
+/// Parent failure: a data change that moves ex:s's object ex:x from ex:p to ex:q moves the
+/// route to ex:T's failure at ex:x from ex:A to ex:B and keeps its count, beside ex:C's
+/// route to it (two on each side) and alone (one): admitted and checked under either policy.
+#[test]
+fn a_data_change_that_moves_a_failure_s_route_refuses_nothing() {
+    let update = "DELETE DATA { ex:s ex:p ex:x } ; INSERT DATA { ex:s ex:q ex:x }";
+    for (case, more) in [
+        (
+            "beside a third target",
+            "ex:C sh:targetNode ex:x ; sh:property ex:T .",
+        ),
+        ("alone", ""),
+    ] {
+        for policy in POLICIES {
+            let dir = tempfile::tempdir().expect("dir");
+            let shapes = routes_to_t(more);
+            let (store, pipeline) = store_under(&dir, ENFORCE, policy, &shapes, "ex:s ex:p ex:x .");
+            let revision = store.current_revision();
+            let answer = write(&pipeline, update);
+            assert!(answer.is_ok(), "{case}, {policy:?}: {answer:?}");
+            assert_eq!(store.current_revision(), revision + 1, "{case}, {policy:?}");
+            assert_eq!(
+                store.published_receipt().kind(),
+                ReceiptKind::Checked,
+                "{case}, {policy:?}"
+            );
+        }
+    }
+}
+
+/// Control: a data change that adds a route to ex:T's failure at ex:x, ex:B's beside
+/// ex:A's, brings one more copy of it: refused under either policy, with it.
+#[test]
+fn a_data_change_that_adds_a_failure_s_route_refuses() {
+    for policy in POLICIES {
+        let dir = tempfile::tempdir().expect("dir");
+        let (store, pipeline) =
+            store_under(&dir, ENFORCE, policy, &routes_to_t(""), "ex:s ex:p ex:x .");
+        let revision = store.current_revision();
+        assert_eq!(
+            refused_failures(write(&pipeline, "INSERT DATA { ex:s ex:q ex:x }")),
+            ["a SPARQL constraint at focus node <urn:ex:x>: the query reported ?failure"],
+            "{policy:?}"
+        );
+        assert_eq!(store.current_revision(), revision, "{policy:?}");
+    }
+}
+
 /// Control: a data change that gives ex:n5 its first value for ex:p0, where a check fails
 /// once per value, brings that failure: refused under either policy, with it.
 #[test]

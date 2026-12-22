@@ -715,7 +715,7 @@ fn a_failure_report_that_fits_once_is_returned() {
 /// charged once, and matches the state before's against them by key in a charged index,
 /// making none of its own. 4096 failures in each state at the node the change has the walk
 /// evaluate, the same on both sides, so none is the change's: the later ones (277 bytes
-/// each, 1,134,592) and the index (10 bytes each, 40,960) fit a 1.25 MiB envelope at once;
+/// each, 1,134,592) and the index (17 bytes each, 69,632) fit a 1.25 MiB envelope at once;
 /// the later ones charged a second time would not.
 #[test]
 fn a_change_s_failures_are_charged_once_beside_their_comparison() {

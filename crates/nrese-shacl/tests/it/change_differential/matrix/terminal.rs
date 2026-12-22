@@ -24,6 +24,7 @@ pub(super) fn rows() -> impl Iterator<Item = Row> {
         .chain(failures())
         .chain(parameters())
         .chain(routes())
+        .chain(moved_routes())
 }
 
 /// The failure of a check that fails at every focus node, at ex:`node`.
@@ -129,6 +130,64 @@ fn routes() -> [Row; 2] {
     [
         row("failure-routes-swapped", shapes("ex:p", "ex:q")),
         row("failure-routes-swapped-reversed", shapes("ex:q", "ex:p")),
+    ]
+}
+
+// Spec (design 9a §6.2, §6.3): a failure's count on each side is its count, whichever routes
+// reach it: a change that moves ex:x from ex:p to ex:q moves its route from ex:A to ex:B
+// and keeps the count, beside ex:C's route to it and alone; one that adds ex:B's route
+// beside ex:A's brings one more copy.
+fn moved_routes() -> [Row; 3] {
+    let shapes = |more: &str| {
+        format!(
+            "ex:A sh:targetObjectsOf ex:p ; sh:property ex:T .
+            ex:B sh:targetObjectsOf ex:q ; sh:property ex:T .
+            ex:T sh:path ex:r ; sh:sparql ex:Check .
+            ex:Check sh:select '''SELECT $this ?failure WHERE {{ BIND(true AS ?failure) }}''' .
+            {more}"
+        )
+    };
+    let copies = |n| BTreeMap::from([(failure_at("x"), n)]);
+    let row = |id, description, shapes: String, step: Step, counts: [usize; 3]| {
+        let mut row = Row::new(
+            id,
+            description,
+            Case::new(&shapes, "ex:s ex:p ex:x .", step),
+            [],
+            [],
+        );
+        row.before_failures = copies(counts[0]);
+        row.after_failures = copies(counts[1]);
+        row.actual_failures = Some(match counts[2] {
+            0 => BTreeMap::new(),
+            n => copies(n),
+        });
+        row
+    };
+    let mut moved = Step::insert("ex:s ex:q ex:x .");
+    moved.remove = quads("ex:s ex:p ex:x .");
+    [
+        row(
+            "failure-route-moved-beside-a-target",
+            "A data change moves a failure's route to another target, beside a third route.",
+            shapes("ex:C sh:targetNode ex:x ; sh:property ex:T ."),
+            moved.clone(),
+            [2, 2, 0],
+        ),
+        row(
+            "failure-route-moved",
+            "A data change moves a failure's only route to another target.",
+            shapes(""),
+            moved,
+            [1, 1, 0],
+        ),
+        row(
+            "failure-route-added",
+            "A data change adds a second route to a failure.",
+            shapes(""),
+            Step::insert("ex:s ex:q ex:x ."),
+            [1, 2, 1],
+        ),
     ]
 }
 
