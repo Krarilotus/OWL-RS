@@ -1708,6 +1708,41 @@ cap_gb = 6
 systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]
 guards = ["closures by components: COUNT of a closure from component sizes"]
 args = ["--runs", "10"]
+
+[[case]]
+name = "q-path-ends"
+area = "query"
+what = "is there a path from one person to another, asked among 300 k people who all reach each other: to a direct neighbour, to the one a breadth-first search finds last, and to one that others follow but this person never reaches; beside them the whole search from the same person, counted. The time is the four medians' sum"
+semantics = "none"
+data = "social people=300000 paths=1"
+queries = "path-ends"
+metric = "sum_p50_ms"
+# Yes, yes, no (the digests of the two JSON answers); the whole search finds everyone and the far
+# end, and none of those apart. The one apart has no early end: its search is always a whole one.
+check = { "answers.near" = "4f2d9aecdf335b07", "answers.far" = "4f2d9aecdf335b07", "answers.apart" = "626f8812eeff6e9a", "q.whole-search.value" = "expect.reached" }
+route = {}
+cap_gb = 6
+systems = ["oxigraph:plain", "jena:plain", "virtuoso:plain"]
+args = ["--runs", "10"]
+est_min = 1
+pinned = "the generator's own search (perf_lab generate, path_ends), and Oxigraph's answers on the same file"
+
+[[case]]
+name = "q-path-teams"
+area = "query"
+what = "everyone whom each member of a team reaches, counted: from 100, 4,000 and 4,500 of 5,000 people who all reach each other. Up to 4,096 starting values the product searches from each alone, above that it reads the edges once: 4,000 and 4,500 ask nearly the same in the two ways. The time is the three medians' sum"
+semantics = "none"
+data = "social people=5000 paths=1"
+queries = "path-teams"
+metric = "sum_p50_ms"
+check = { "q.team100.value" = "expect.reached_by_team100", "q.team4000.value" = "expect.reached_by_team4000", "q.team4500.value" = "expect.reached_by_team4500" }
+route = {}
+cap_gb = 6
+systems = ["oxigraph:plain", "jena:plain", "virtuoso:plain"]
+args = ["--runs", "3"]
+est_min = 2
+pinned = "the generator's own search, and Oxigraph's answers on the same file"
+
 [[case]]
 name = "q-sideways"
 area = "query"
