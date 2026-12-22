@@ -7,7 +7,7 @@
 //!     [--explain] [--qerror] [--format tsv|json|xml|csv] [--shapes FILE]
 //!     [--shacl-report FILE] [--reason MODE]
 //!     [--rules FILE.n3] [--reason-runs 1] [--results DIR] [--routes]
-//!     [--commits FILE [--first-read]] [--readers 0] [--clients N --duration-s 10] [--threads N]
+//!     [--commits FILE [--first-read]] [--then-commits FILE]... [--readers 0] [--clients N --duration-s 10] [--threads N]
 //!     [--export FILE]
 //!     [--canonicalize FILE]... [--prepare-vector-graph DIM:METRIC] [--read-graphs IRI,...]
 //!     [--replication COMMITS:QUADS [--store DIR] [--replication-probe swap-one]]
@@ -71,6 +71,10 @@
 //!   (`refused_ms`). With `--first-read` the thread that commits runs one query of the set right
 //!   after each commit, then the same once more, timed apart (`first_reads`): what a reader
 //!   waits for the new revision.
+//!   `--then-commits FILE` (repeatable) measures the query set again on a store that took
+//!   commits: after the measurement above, FILE's updates are applied, one commit per line, and
+//!   every query measured as `NAME@STEM` (FILE's stem); a second file goes on from there. The
+//!   report's `states` tell what each measurement ran on (`modes::State`).
 //!   `--clients N` runs the query set on N threads for `--duration-s`. `--threads N` sizes the thread pool (1: single-threaded). `--export`
 //!   writes the store's statements, inferred ones included, as N-Triples (the closure the
 //!   stores without reasoning load). `--canonicalize` canonicalises blank nodes.
@@ -464,6 +468,7 @@ struct Args {
     routes: bool,
     commits: Option<PathBuf>,
     first_read: bool,
+    then_commits: Vec<PathBuf>,
     readers: usize,
     clients: Vec<usize>,
     cache_bytes: usize,
@@ -524,6 +529,7 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
         routes: false,
         commits: None,
         first_read: false,
+        then_commits: Vec::new(),
         readers: 0,
         clients: Vec::new(),
         cache_bytes: 0,
@@ -598,6 +604,7 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
             "--routes" => args.routes = true,
             "--commits" => args.commits = Some(value()?.into()),
             "--first-read" => args.first_read = true,
+            "--then-commits" => args.then_commits.push(value()?.into()),
             "--readers" => {
                 args.readers = value()?.parse().map_err(|e| format!("--readers: {e}"))?
             }
@@ -1902,8 +1909,34 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
     }
     let mut estimates: BTreeMap<String, Vec<f64>> = BTreeMap::new();
     let queries_phase = Phase::start();
-    for (file, text) in files.iter().zip(&texts) {
-        let name = file.file_stem().unwrap().to_string_lossy().into_owned();
+    // The set on the store as it stands, then again after each file of `--then-commits`.
+    let pipeline = (!args.then_commits.is_empty()).then(|| {
+        MutationPipeline::new(
+            Arc::clone(&store),
+            Arc::new(ReasonerService::new(reasoner.clone())),
+        )
+    });
+    let mut states = vec![modes::State::loaded(&store)];
+    let rounds = (0..=args.then_commits.len()).flat_map(|round| {
+        let set = files.iter().zip(&texts).enumerate();
+        set.map(move |(i, (file, text))| (round, i == 0, file, text))
+    });
+    for (round, first, file, text) in rounds {
+        if let Some(pipeline) = &pipeline
+            && first
+            && round > 0
+        {
+            states.last_mut().expect("the loaded one").measured(&store);
+            states.push(modes::State::after(
+                pipeline,
+                &args.then_commits[round - 1],
+            )?);
+        }
+        let query = file.file_stem().unwrap().to_string_lossy().into_owned();
+        let name = match round {
+            0 => query.clone(),
+            _ => format!("{query}@{}", states[round].name),
+        };
         if args.parse_only {
             let (json, p50) = modes::parse_and_plan(&store, &name, text, args.runs)?;
             report.queries.push(json);
@@ -1912,7 +1945,7 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
         }
         // Batched where asked: every query, or those `--batch-queries` names.
         let batch = match &args.batch_queries {
-            Some(names) if !names.contains(&name) => 1,
+            Some(names) if !names.contains(&query) => 1,
             _ => args.batch,
         };
         let m = measure(&store, text, args, batch);
@@ -1999,6 +2032,14 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
     }
     if !files.is_empty() {
         println!("sum of p50: {:.1} ms", report.sum_p50);
+    }
+    if !args.then_commits.is_empty() {
+        states.last_mut().expect("the loaded one").measured(&store);
+        let states: Vec<String> = states.iter().map(modes::State::json).collect();
+        eprintln!("states: {}", states.join(", "));
+        report
+            .sections
+            .push(("states", format!("{{{}}}", states.join(", "))));
     }
     if args.batch > 1 {
         report.sections.push(("batch", args.batch.to_string()));
