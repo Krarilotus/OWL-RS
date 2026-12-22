@@ -144,8 +144,8 @@ class CountOfEverything(unittest.TestCase):
         self.assertEqual(seen, ["1"])
 
     def test_a_count_left_out_costs_no_verdict(self):
-        base = dict(date="d", host="h", runtime="docker", version="-", publish="free", workload="fast", tier="c~owl-horst",
-                    regime="owl-horst", run=1)
+        base = dict(date="d", host="h", runtime="docker", version="-", publish="free", workload="fast", tier="c~plain",
+                    regime="none", run=1)
         with tempfile.TemporaryDirectory() as tmp:
             writer = Writer(Path(tmp) / "results.csv")
             for system, ms in (("nrese", 10.0), ("jena", 40.0)):
@@ -357,45 +357,25 @@ class LoadSpans(unittest.TestCase):
 
 
 class ReasonsWhenAsked(unittest.TestCase):
-    """Jena's rules run when it is first asked, NRESE's at its load. Comparable is the time until every query is
-    answered once: the load, the server's start, the count of everything where it ran, and each query's first
-    execution, on both sides. Jena's load is its server's start; NRESE's server starts after its load."""
+    """Jena's rules run when it is first asked: its load doesn't hold them, and its queries are timed after they ran.
+    Neither is comparable with a store that reasons at its load."""
 
-    def rows(self, tmp, count="skipped", theirs=100):
-        writer = Writer(Path(tmp) / "results.csv")
-        for system, load, first, warm in (("nrese", 900.0, 20.0, 10.0), ("jena", 100.0, 4000.0, 1.0)):
-            for run in (1, 2, 3):
-                base = dict(date="d", host="h", runtime="docker", system=system, version="-", publish="free",
-                            workload="fast", tier="c~owl-horst", regime="owl-horst", run=run)
-                writer.write(Result(**base, task="load", ms=load, note="load time: all"))
-                if system == "nrese":
-                    writer.write(Result(**base, task="restart", ms=200.0))
-                writer.write(Result(**base, task="count", status=count, ms=50.0 if count == "ok" else "", rows=""))
-                for item in ("q1", "q2"):
-                    answered = theirs if (system, item) == ("jena", "q2") else 100
-                    writer.write(Result(**base, task="query", item=item, repeat=0, ms=first, rows=answered))
-                    writer.write(Result(**base, task="query", item=item, repeat=1, ms=warm, rows=answered))
-        return read(Path(tmp) / "results.csv")
-
-    def test_the_record_keeps_the_time_until_every_query_is_answered_once(self):
-        for count, ours, theirs, where in (("skipped", 1140.0, 8100.0, "first executions"), ("ok", 1190.0, 8150.0, "count")):
-            with self.subTest(count=count), tempfile.TemporaryDirectory() as tmp:
-                found = compete.verdicts(compete.summarise_suite(self.rows(tmp, count)))["jena"]
-                self.assertEqual((found.get("nrese_until_answered_ms"), found.get("until_answered_ms")), (ours, theirs))
-                self.assertIn(where, found["rules_ran"])
-
-    def test_answers_that_differ_leave_no_such_time_and_the_record_says_why(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            found = compete.verdicts(compete.summarise_suite(self.rows(tmp, theirs=99)))["jena"]
-        self.assertEqual((found["nrese_until_answered_ms"], found["until_answered_ms"]), (None, None))
-        self.assertIn("differ: q2", found["until_answered_missing"])
-
-    def test_versus_judges_it_by_that_time_not_by_queries_after_its_rules_ran(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            self.rows(tmp)
-            (entry,) = versus.versus(Path(tmp))
-        self.assertEqual((entry["verdict"], entry["time"]["nrese_ms"], entry["time"]["their_ms"]), ("win", 1140.0, 8100.0))
-        self.assertIn("first execution", entry["time_of"])
+    def test_such_a_store_has_no_verdict_and_both_records_say_why(self):
+        for semantics, regime, judged in (("owl-horst", "owl-horst", False), ("plain", "none", True)):
+            with self.subTest(semantics), tempfile.TemporaryDirectory() as tmp:
+                writer = Writer(Path(tmp) / "results.csv")
+                for system, ms in (("nrese", 10.0), ("jena", 40.0)):
+                    base = dict(date="d", host="h", runtime="docker", system=system, version="-", publish="free",
+                                workload="fast", tier=f"c~{semantics}", regime=regime, run=1)
+                    writer.write(Result(**base, task="load", ms=1000.0))
+                    for repeat in (0, 1):
+                        writer.write(Result(**base, task="query", item="q1", repeat=repeat, ms=ms, rows=100))
+                (entry,) = versus.versus(Path(tmp))
+                found = compete.verdicts(compete.summarise_suite(read(Path(tmp) / "results.csv")))["jena"]
+                self.assertEqual((entry["verdict"], "time" in entry), ("win", True) if judged else ("no-verdict", False))
+                self.assertEqual((found["nrese_query_ms"], found["their_query_ms"]), (10.0, 40.0) if judged else (None, None))
+                for record in (entry, found):
+                    self.assertEqual("reasons when it is first asked" in record.get("why", ""), not judged)
 
 
 class StoppedRuns(unittest.TestCase):
@@ -464,7 +444,7 @@ class LostRepetitions(unittest.TestCase):
     def test_a_repetition_lost_after_its_load_is_missing(self):
         for name, tier, regime, system, lost in (
                 ("its server didn't start", "plain", "none", "oxigraph", lambda steps: [dict(task="serve", status="failed", note="no start")]),
-                ("its count timed out", "owl-horst", "owl-horst", "jena", lambda steps: [dict(task="count", status="timeout"), *steps[1:]])):
+                ("its count timed out", "plain", "none", "jena", lambda steps: [dict(task="count", status="timeout"), *steps[1:]])):
             with self.subTest(name):
                 self.assertIn("time", self.entry(tier, regime, system, lambda steps: steps))
                 entry = self.entry(tier, regime, system, lost)
