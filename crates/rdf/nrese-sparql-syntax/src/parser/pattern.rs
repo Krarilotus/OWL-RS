@@ -542,6 +542,8 @@ impl<'a> Parser<'a> {
                     ];
                     self.add_triple_or_path(s, v, object.focus, out)?;
                     for (term, patterns) in ends.into_iter().flatten() {
+                        // Always found: a triple or path holds both ends, a sequence's first
+                        // step its subject and its last its object, an inverse them swapped.
                         let step = out[at..].iter().position(|step| step.ends_at(&term));
                         let step = at + step.unwrap_or(0);
                         out.splice(step..step, patterns);
