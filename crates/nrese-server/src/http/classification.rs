@@ -14,6 +14,9 @@
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use nrese_rdf::vocab::owl::{NOTHING, THING};
+use nrese_rdf::vocab::rdf::TYPE;
+use nrese_rdf::vocab::rdfs::SUB_CLASS_OF;
 use nrese_reasoner::eval::Stop;
 use nrese_sparql::Outside;
 use nrese_store::Claim;
@@ -22,11 +25,6 @@ use nrese_store::dl::Verdict;
 use crate::error::ApiError;
 use crate::http::sparql::COMPLETENESS;
 use crate::state::AppState;
-
-const SUB_CLASS_OF: &str = "http://www.w3.org/2000/01/rdf-schema#subClassOf";
-const THING: &str = "http://www.w3.org/2002/07/owl#Thing";
-const NOTHING: &str = "http://www.w3.org/2002/07/owl#Nothing";
-const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 
 /// The N-Triples form's first line where a procedure answered past what the DL engines left
 /// out. Whether the input is outside OWL 2 DL is the record's to say (`what`, `not_guaranteed`).
@@ -52,7 +50,7 @@ fn verdict_json(consistency: &Verdict) -> (serde_json::Value, &'static str) {
 /// class is below `owl:Nothing`; the report lists nothing else).
 fn triples_head(claim: &nrese_store::Claim) -> String {
     let mut text = match claim.dl_verdict().expect("DL assessment") {
-        Verdict::Inconsistent => format!("<{THING}> <{SUB_CLASS_OF}> <{NOTHING}> .\n"),
+        Verdict::Inconsistent => format!("{THING} {SUB_CLASS_OF} {NOTHING} .\n"),
         _ => String::new(),
     };
     if let Some(reason) = claim.consistency_reason() {
@@ -156,10 +154,10 @@ pub async fn classify(
             .map_or_else(String::new, outside_comment);
         text.push_str(&triples_head(status));
         for (sub, sup) in &report.subsumptions {
-            text.push_str(&format!("<{sub}> <{SUB_CLASS_OF}> <{sup}> .\n"));
+            text.push_str(&format!("<{sub}> {SUB_CLASS_OF} <{sup}> .\n"));
         }
         for class in &report.unsatisfiable {
-            text.push_str(&format!("<{class}> <{SUB_CLASS_OF}> <{NOTHING}> .\n"));
+            text.push_str(&format!("<{class}> {SUB_CLASS_OF} {NOTHING} .\n"));
         }
         return respond(true, text, serde_json::Value::Null, status);
     }
@@ -208,7 +206,7 @@ pub async fn realise(
         let mut text = triples_head(status);
         for (individual, types) in &report.types {
             for class in types {
-                text.push_str(&format!("<{individual}> <{RDF_TYPE}> <{class}> .\n"));
+                text.push_str(&format!("<{individual}> {TYPE} <{class}> .\n"));
             }
         }
         return respond(true, text, serde_json::Value::Null, status);
