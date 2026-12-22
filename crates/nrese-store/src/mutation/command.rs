@@ -315,6 +315,7 @@ pub(crate) fn apply_sparql_update<T: nrese_sparql::UpdateTarget>(
     // Its WHERE's memory refusal as its reader may be told it (`ReadScope::told`).
     requester.read.told(
         crate::EntryPoint::UpdateWhere,
+        &memory,
         apply_update_with_writes(tx, &update, &options, &context.memory).map_err(
             |error| match error {
                 nrese_sparql::UpdateError::Forbidden(graph) => crate::Refusal::Write(graph).into(),

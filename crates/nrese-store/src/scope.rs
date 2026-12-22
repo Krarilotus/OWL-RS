@@ -79,19 +79,30 @@ impl ReadScope {
     /// table that checks this boundary, [`EntryPoint`]). A reader of every graph is told
     /// everything; a reader of some, a memory refusal's kind and limit but not the bytes held
     /// and asked for, which a scan or a view of graphs it may not read can
-    /// size.
-    pub(crate) fn told<T>(&self, _entry: EntryPoint, result: StoreResult<T>) -> StoreResult<T> {
-        result.map_err(|error| self.told_refusal(error))
+    /// size: the limit `memory`, the request's envelope, is configured with.
+    pub(crate) fn told<T>(
+        &self,
+        _entry: EntryPoint,
+        memory: &nrese_exec::Envelope,
+        result: StoreResult<T>,
+    ) -> StoreResult<T> {
+        result.map_err(|error| self.told_refusal(error, memory))
     }
 
     /// `error` as this requester may be told it, the projection of [`Self::told`]: a write's
-    /// admission refusals (the preflight's rebuild of the closure, the SHACL decision) take
-    /// it too, since a decision over every graph is sized by those it may not read.
-    pub(crate) fn told_refusal(&self, error: crate::StoreError) -> crate::StoreError {
+    /// admission refusals (the preflight's rebuild of the closure, the SHACL decision) and a
+    /// query's preparation take it too, since a decision over every graph is sized by those
+    /// it may not read. A refusal is told the limit `memory` is configured with
+    /// ([`nrese_exec::Budget::configured_limit`]), never which level refused.
+    pub(crate) fn told_refusal(
+        &self,
+        error: crate::StoreError,
+        memory: &nrese_exec::Envelope,
+    ) -> crate::StoreError {
         if self.reads_everything() {
             error
         } else {
-            error.without_amounts()
+            error.without_amounts(memory.configured_limit())
         }
     }
 }

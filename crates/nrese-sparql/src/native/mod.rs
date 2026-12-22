@@ -2138,11 +2138,9 @@ impl<'a> Context<'a> {
             unread: false,
             for_held: false,
             rows: Some(nrese_exec::RowsPast {
-                // Past its room: a row at least.
-                rows: std::num::NonZeroUsize::new(rows).unwrap_or(std::num::NonZeroUsize::MIN),
+                rows,
                 width,
                 room: max_rows,
-                ceiling: self.budget.bounding_limit(),
             }),
         })
         .into()

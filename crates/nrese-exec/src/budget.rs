@@ -223,13 +223,12 @@ impl SharedBudget {
         self.known_limit().unwrap_or(0)
     }
 
-    /// The limit of the level whose room bounds this budget's ([`Self::room`]): its own, or
-    /// the one above that leaves less.
-    pub fn bounding_limit(&self) -> usize {
-        let own = self.limit().saturating_sub(self.used());
-        match &self.parent {
-            Some(parent) if parent.remaining() < own => parent.bounding_limit(),
-            _ => self.limit(),
+    /// The first finite limit of this level and those above, as configured (a lazy one's
+    /// as found), never their balances; `None` if none has one, or one can't be read.
+    pub fn configured_limit(&self) -> Option<usize> {
+        match self.known_limit().ok()? {
+            usize::MAX => self.parent.as_ref()?.configured_limit(),
+            limit => Some(limit),
         }
     }
 
@@ -668,26 +667,11 @@ pub struct BudgetExceeded {
 }
 
 /// A table past the rows its memory has room for (`rows`: `room + 1` where not counted).
-/// A table past its room has a row at least, so `rows` is never 0: an `Option` of this is
-/// no larger, and a refusal ([`BudgetExceeded`]) carries the `ceiling` at the size it had
-/// without it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RowsPast {
-    pub rows: std::num::NonZeroUsize,
+    pub rows: usize,
     pub width: usize,
     pub room: usize,
-    /// The configured limit of the budget whose room bounded the table
-    /// ([`Budget::bounding_limit`]): the refusal's `limit` is its working allowance, what
-    /// its part used and the room left, which other memory in use changes.
-    pub ceiling: usize,
-}
-
-impl BudgetExceeded {
-    /// The configured limit of the budget that refused: `limit`, but a table's
-    /// ([`RowsPast::ceiling`]), whose `limit` is the allowance it had.
-    pub fn ceiling(&self) -> usize {
-        self.rows.map_or(self.limit, |rows| rows.ceiling)
-    }
 }
 
 /// A limit as a refusal writes it: `usize::MAX` is none.
@@ -712,17 +696,13 @@ impl std::fmt::Display for BudgetExceeded {
             "query memory budget exceeded"
         };
         let (used, limit) = (self.used >> 20, limit_text(self.limit));
-        let Some(RowsPast {
-            rows, width, room, ..
-        }) = self.rows
-        else {
+        let Some(RowsPast { rows, width, room }) = self.rows else {
             let requested = match self.requested {
                 usize::MAX => "more requested than memory can address".to_owned(),
                 bytes => format!("{} MiB more requested", bytes >> 20),
             };
             return write!(f, "{what}: {used} MiB in use, {requested}, limit {limit}");
         };
-        let rows = rows.get();
         let rows = match rows > room.saturating_add(1) {
             true => rows.to_string(),
             false => format!("more than {room}"),
@@ -1247,20 +1227,19 @@ impl Budget {
         self.taken.peak.load(Ordering::Relaxed)
     }
 
-    /// The configured limit of the level whose room bounds this budget's ([`Self::room`]):
-    /// its own, or the one above that leaves less.
-    pub fn bounding_limit(&self) -> usize {
-        let own = self.limit.saturating_sub(self.used());
+    /// The one limit a refusal within this budget may be told by, from configuration
+    /// alone, whatever refused it and whatever else is held: the first finite limit of
+    /// this budget and the envelopes it is a part of, else of the shared levels above
+    /// ([`SharedBudget::configured_limit`]); with whether it is a shared one. `None` where
+    /// no level has one that can be told.
+    pub fn configured_limit(&self) -> (Option<usize>, bool) {
+        if self.limit != usize::MAX {
+            return (Some(self.limit), false);
+        }
         match &self.parent {
-            Some(Parent::Server(shared))
-                if shared.remaining().saturating_add(self.credit()) < own =>
-            {
-                shared.bounding_limit()
-            }
-            Some(Parent::Envelope(envelope)) if envelope.remaining() < own => {
-                envelope.bounding_limit()
-            }
-            _ => self.limit,
+            Some(Parent::Envelope(envelope)) => envelope.configured_limit(),
+            Some(Parent::Server(shared)) => (shared.configured_limit(), true),
+            None => (None, false),
         }
     }
 

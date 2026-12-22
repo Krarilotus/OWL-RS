@@ -280,7 +280,10 @@ impl MutationPipeline {
         // Every store refusal of this write as its writer may be told it, the SHACL gate's
         // and the preflight's included (`ReadScope::told_refusal`).
         let store_error = |source| {
-            let source = requester.read.told_refusal(source);
+            // A write's envelope has no limit of its own ([`StoreService::envelope`]).
+            let source = requester
+                .read
+                .told_refusal(source, &self.store.envelope(None));
             known_error(MutationError::Store { kind, source })
         };
         write_stop.check_entry()?;
