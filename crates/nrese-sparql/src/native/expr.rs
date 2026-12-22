@@ -149,7 +149,7 @@ pub(super) enum Refused {
     /// A triple term past the ceiling ([`Evaluator::triple`]).
     TermTooDeep(nrese_rdf::TermTooDeep),
     /// A regular expression past the size limit ([`compile_regex`]).
-    Regex(RegexError),
+    RegexTooLarge,
 }
 
 impl From<nrese_rdf::TermTooDeep> for Refused {
@@ -162,9 +162,7 @@ impl From<Refused> for crate::QueryEvaluationError {
     fn from(refused: Refused) -> Self {
         match refused {
             Refused::TermTooDeep(refused) => Self::TermTooDeep(refused),
-            Refused::Regex(error) => {
-                Self::Unsupported(format!("the pattern of a REGEX or REPLACE {error}"))
-            }
+            Refused::RegexTooLarge => Self::RegexTooLarge,
         }
     }
 }
@@ -291,8 +289,8 @@ impl Evaluator {
             .or_insert_with(|| match compile_regex(pattern, flags) {
                 Ok(regex) => Some(regex),
                 Err(RegexError::Invalid) => None,
-                Err(error @ RegexError::TooLarge) => {
-                    self.refuse(Refused::Regex(error));
+                Err(RegexError::TooLarge) => {
+                    self.refuse(Refused::RegexTooLarge);
                     None
                 }
             })
