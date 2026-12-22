@@ -334,9 +334,11 @@ fn path_ends(followed: &[BTreeSet<u64>], nt: &mut Nt, e: &mut Expect) -> std::io
 /// Groups of 1, 1,000 and 100,000 people, where there are as many, each `at` the first of the
 /// group's stages, which `next` chains, and for each group `OUT.moveN.ru`, one `DELETE/INSERT ...
 /// WHERE` a line: each moves the whole group to the next stage, never back, so that every commit
-/// after the first finds the same work. They end at the last stage only if every update moved them.
+/// after the first finds the same work. One person's commit takes microseconds: so many of them that
+/// a short disturbance is not half the case. They end at the last stage only if every update moved
+/// them.
 fn moves(people: u64, nt: &mut Nt, out: &str, e: &mut Expect) -> std::io::Result<()> {
-    for (size, updates) in [(1, 1000), (1000, 200), (100_000, 20)] {
+    for (size, updates) in [(1, 20_000), (1000, 200), (100_000, 20)] {
         if size > people {
             break;
         }
