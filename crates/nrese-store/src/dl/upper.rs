@@ -1385,7 +1385,7 @@ impl UpperVersion {
             && !self.values_outside
     }
 
-    /// Whether a value U1's rules compare couldn't be read ([`Values`]): it stands for itself,
+    /// Whether a value U1's rules compare couldn't be read (`Values`): it stands for itself,
     /// so U1 may miss an equality of it with another value, and bounds no answer (a key over
     /// it could equate two individuals U1 keeps apart).
     pub fn values_unread(&self) -> bool {
