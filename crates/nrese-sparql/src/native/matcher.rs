@@ -8,7 +8,8 @@ use regex_syntax::hir::{Class, Hir, HirKind};
 #[derive(Debug, Clone)]
 pub struct Matcher {
     regex: Regex,
-    ending: Option<Box<Finder<'static>>>,
+    /// With the ASCII characters, as bits, that directly before it make a match.
+    ending: Option<Box<(Finder<'static>, u128)>>,
 }
 
 impl Matcher {
@@ -19,13 +20,21 @@ impl Matcher {
 
     #[inline]
     pub fn is_match(&self, text: &str) -> bool {
-        let ended = |ending: &Finder<'_>| ending.find(text.as_bytes()).is_some();
-        self.ending.as_deref().is_none_or(ended) && self.regex.is_match(text)
+        if let Some((ending, before)) = self.ending.as_deref() {
+            let Some(at) = ending.find(text.as_bytes()) else {
+                return false;
+            };
+            let last = text.as_bytes()[..at].last();
+            if last.is_some_and(|&b| b < 128 && (before >> b) & 1 == 1) {
+                return true;
+            }
+        }
+        self.regex.is_match(text)
     }
 }
 
 /// [`Matcher::ending`]; none, unread, for a pattern it can't help or too long to read twice.
-fn ending(pattern: &str) -> Option<Finder<'static>> {
+fn ending(pattern: &str) -> Option<(Finder<'static>, u128)> {
     let anchored = pattern.starts_with('^') || pattern.ends_with('$');
     if anchored || pattern.len() > 256 || !pattern.contains(['+', '*', '?', '{']) {
         return None;
@@ -42,7 +51,10 @@ fn ending(pattern: &str) -> Option<Finder<'static>> {
     {
         let holds = |c: char| class.iter().any(|r| r.start() <= c && c <= r.end());
         let covered = std::str::from_utf8(&ending.0).is_ok_and(|e| e.chars().all(holds));
-        return covered.then(|| Finder::new(&ending.0).into_owned());
+        let whole = parts.len() == 2 && run.min <= 1 && hir.properties().look_set().is_empty();
+        let ascii = class.iter().flat_map(|r| r.start()..=r.end().min('\x7f'));
+        let before = ascii.fold(0, |bits, c| bits | (u128::from(whole) << u32::from(c)));
+        return covered.then(|| (Finder::new(&ending.0).into_owned(), before));
     }
     None
 }
