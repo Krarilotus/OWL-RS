@@ -1298,7 +1298,7 @@ pub fn check(settings: &RepositorySettings) -> Result<(), CatalogError> {
 
 /// Refuses a title being set that XML 1.0 can't carry. Not part of [`check`], which stored
 /// settings must pass too: a repository that has such a title still opens.
-fn check_title(settings: &RepositorySettings) -> Result<(), CatalogError> {
+pub fn check_title(settings: &RepositorySettings) -> Result<(), CatalogError> {
     let title = settings.title.as_deref().unwrap_or_default();
     crate::namespaces::carried_by_xml("title", title).map_err(CatalogError::Invalid)
 }

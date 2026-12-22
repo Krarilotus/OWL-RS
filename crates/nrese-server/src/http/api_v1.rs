@@ -1472,6 +1472,7 @@ pub async fn repository_patch(
         let mut merged = serde_json::to_value(current)
             .map_err(|error| crate::repositories::CatalogError::Store(error.to_string()))?;
         let fields = merged.as_object_mut().expect("settings are an object");
+        let titled = changes.contains_key("title");
         for (key, value) in changes {
             match value {
                 serde_json::Value::Null => {
@@ -1482,7 +1483,12 @@ pub async fn repository_patch(
                 }
             }
         }
-        serde_json::from_value(merged).map_err(invalid)
+        let merged = serde_json::from_value(merged).map_err(invalid)?;
+        // Sent, it is set, also where it is the one there: the catalogue sees only a change.
+        if titled {
+            crate::repositories::check_title(&merged)?;
+        }
+        Ok(merged)
     };
     Ok(change_repository(repository, merge).await)
 }
