@@ -287,6 +287,24 @@ query: SELECT ?x ?k WHERE { ?x :p _:m . BIND(IRI(STR(?x)) AS ?k) ?k :p _:m }
 kept: ?x ?k
 hand: :a :a
 
+name: a label on both sides of a BIND, a VALUES and a BIND read after them
+data: :a a :C . :u :q :v .
+query: SELECT ?x ?k WHERE { ?x :p _:m . BIND(1 AS ?n) VALUES ?v { 1 } BIND(:a AS ?k) ?k :p _:m }
+kept: ?x ?k
+hand: :a :a
+
+name: a label on both sides of a BIND that reads one side and must not see the other
+data: :a a :C . :u :q :v .
+query: SELECT ?x ?y ?z WHERE { ?x :p _:m . BIND(IF(BOUND(?y), :wrong, ?x) AS ?z) ?y :p _:m }
+kept: ?x ?y ?z
+hand: :a :a :a
+
+name: a path from a label to one used nowhere else
+data: :a a :C . :u :q :v .
+query: SELECT ?x WHERE { ?x :p _:m . _:m :q* _:n }
+kept: ?x
+hand: :a
+
 name: a label on both sides of a BIND whose variable another triple after it uses
 data: :a a :C ; :name "http://e/u" . :c a :C ; :name "http://e/w" . :u :q :v . :w :q :v .
 query: SELECT ?x ?z WHERE { ?x :p _:m . ?x :name ?n . BIND(IRI(?n) AS ?k) ?k :q ?z . :a :p _:m }

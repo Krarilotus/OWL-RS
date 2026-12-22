@@ -226,8 +226,7 @@ fn drop_loops(inputs: &mut Vec<GraphPattern>) {
     while let Some(p) = stack.pop() {
         match p {
             GraphPattern::Bgp { patterns } => held.extend(
-                (patterns.iter().filter(|t| moves(t, false)))
-                    .flat_map(|t| [t.subject.clone(), t.object.clone()]),
+                (parted(patterns.clone()).1.into_iter()).flat_map(|t| [t.subject, t.object]),
             ),
             GraphPattern::Extend { inner, .. } => stack.push(inner),
             GraphPattern::Join { inputs } => stack.extend(inputs),
@@ -246,7 +245,8 @@ fn drop_loops(inputs: &mut Vec<GraphPattern>) {
 /// Brings the triples connected with a label on both sides of the group's `BIND`s to one side:
 /// those after them before, unless they name a variable the `BIND`s bind or may read unbound;
 /// else those before them after, unless the `BIND`s read a variable of theirs. Not across an
-/// expression that draws, which has a value for each solution before it.
+/// expression that draws, which has a value for each solution before it. What only a triple
+/// that stays binds may be unbound: a search's output.
 fn across_bind(inputs: &mut Vec<GraphPattern>, labels: &HashSet<Variable>) {
     let [GraphPattern::Extend { inner, bindings }, after @ ..] = &mut inputs[..] else {
         return;
@@ -270,33 +270,56 @@ fn across_bind(inputs: &mut Vec<GraphPattern>, labels: &HashSet<Variable>) {
     if both.is_empty() || bindings.iter().any(|(_, e)| draws(e)) {
         return;
     }
-    let read: HashSet<Variable> = bindings.iter().flat_map(|(_, e)| used(e)).collect();
-    let certain = super::pushdown::certain(inner);
+    let mut sure = (**inner).clone();
+    let mut stack = vec![NodeMut::Pattern(&mut sure)];
+    while let Some(node) = stack.pop() {
+        if let NodeMut::Pattern(p) = node {
+            if let GraphPattern::Bgp { patterns } = p {
+                *patterns = parted(std::mem::take(patterns)).1;
+            }
+            stack.extend(p.children_mut());
+        }
+    }
+    let certain = super::pushdown::certain(&sure);
     let mut late: HashSet<Variable> = bindings.iter().map(|(v, _)| v.clone()).collect();
-    late.extend(read.iter().filter(|v| !certain.contains(v)).cloned());
-    if let Some(mut up) = taken(after, &both, &late) {
+    late.extend(bindings.iter().flat_map(|(_, e)| used(e)));
+    late.retain(|v| !certain.contains(v));
+    let after = after.iter_mut().map(|p| (p, late.clone())).collect();
+    if let Some(mut up) = taken(after, &both) {
         up.insert(0, std::mem::take(&mut **inner));
         **inner = GraphPattern::join_all(up);
         return;
     }
-    let inside = match &mut **inner {
-        GraphPattern::Join { inputs } => &mut inputs[..],
-        one => std::slice::from_mut(one),
-    };
-    let down = taken(inside, &both, &read);
+    // The patterns inside, each with what the `BIND`s around it read.
+    let (mut inside, mut stack) = (Vec::new(), vec![(&mut inputs[0], HashSet::new())]);
+    while let Some((p, mut read)) = stack.pop() {
+        match p {
+            GraphPattern::Join { inputs } => {
+                stack.extend(inputs.iter_mut().map(|p| (p, read.clone())));
+            }
+            GraphPattern::Extend { inner, bindings } => {
+                if !bindings.iter().any(|(_, e)| draws(e)) {
+                    read.extend(bindings.iter().flat_map(|(_, e)| used(e)));
+                    stack.push((&mut **inner, read));
+                }
+            }
+            p => inside.push((p, read)),
+        }
+    }
+    let down = taken(inside, &both);
     inputs.extend(down.into_iter().flatten());
 }
 
 /// The triples of each basic graph pattern of `inputs` that are connected with `labels`, taken
-/// out as patterns of their own; `None`, and nothing taken, if one names a variable of `not`.
+/// out as patterns of their own; `None`, and nothing taken, if one names a variable its pattern
+/// comes with.
 fn taken(
-    inputs: &mut [GraphPattern],
+    mut inputs: Vec<(&mut GraphPattern, HashSet<Variable>)>,
     labels: &HashSet<Variable>,
-    not: &HashSet<Variable>,
 ) -> Option<Vec<GraphPattern>> {
     let mut parts = Vec::new();
-    for (i, input) in inputs.iter().enumerate() {
-        let GraphPattern::Bgp { patterns } = input else {
+    for (i, (input, not)) in inputs.iter().enumerate() {
+        let GraphPattern::Bgp { patterns } = &**input else {
             continue;
         };
         let (mut stay, mut left) = parted(patterns.clone());
@@ -318,7 +341,7 @@ fn taken(
         parts.push((i, stay, out));
     }
     let take = |(i, stay, out): (usize, _, _)| {
-        inputs[i] = GraphPattern::Bgp { patterns: stay };
+        *inputs[i].0 = GraphPattern::Bgp { patterns: stay };
         GraphPattern::Bgp { patterns: out }
     };
     Some(parts.into_iter().map(take).collect())
@@ -431,6 +454,9 @@ fn shared_blanks(pattern: &GraphPattern) -> (HashSet<BlankNode>, HashSet<BlankNo
         }
         None
     });
+    if first.is_empty() {
+        return Default::default();
+    }
     let mut variables = HashSet::new();
     pattern.on_used_variable(&mut |v| {
         variables.insert(v.clone());

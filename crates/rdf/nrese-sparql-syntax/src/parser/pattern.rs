@@ -24,12 +24,12 @@ pub(super) enum TripleOrPath {
 }
 
 impl TripleOrPath {
-    fn ends_at(&self, term: &TermPattern) -> bool {
+    fn ends(&self) -> [&TermPattern; 2] {
         match self {
-            Self::Triple(t) => t.subject == *term || t.object == *term,
+            Self::Triple(t) => [&t.subject, &t.object],
             Self::Path {
                 subject, object, ..
-            } => subject == term || object == term,
+            } => [subject, object],
         }
     }
 }
@@ -535,17 +535,25 @@ impl<'a> Parser<'a> {
                     let some = |term: &TermPattern, patterns: Vec<_>| {
                         (!patterns.is_empty()).then(|| (term.clone(), patterns))
                     };
-                    // The object's last, next to the step: a search's argument list stands with
-                    // its call, whatever path the subject's hold.
-                    let ends = [
+                    let mut ends = [
                         some(&s, take(&mut added)),
                         some(&object.focus.term, object.patterns),
                     ];
                     self.add_triple_or_path(s, v, object.focus, out)?;
+                    // The object's last, next to the step: a search's argument list stands with
+                    // its call, whatever path the subject's hold. An inverse makes the subject
+                    // the object.
+                    if let Some((s, _)) = &ends[0]
+                        && out[at..].iter().any(|step| step.ends()[1] == s)
+                    {
+                        ends.reverse();
+                    }
                     for (term, patterns) in ends.into_iter().flatten() {
                         // Always found: a triple or path holds both ends, a sequence's first
                         // step its subject and its last its object, an inverse them swapped.
-                        let step = out[at..].iter().position(|step| step.ends_at(&term));
+                        let step = out[at..]
+                            .iter()
+                            .position(|step| step.ends().contains(&&term));
                         let step = at + step.unwrap_or(0);
                         out.splice(step..step, patterns);
                     }

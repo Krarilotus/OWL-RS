@@ -210,26 +210,30 @@ fn triples(pattern: &GraphPattern) -> Option<&[TriplePattern]> {
 
 impl Context<'_> {
     /// The join of `inputs` with the basic graph patterns it starts with read as one, up to the
-    /// first other input: the plain ones as part of the first that may hold a search, which so
-    /// starts their joins too. One that may hold a search itself, or a relation computed from
-    /// geometries, stays apart. `None` where nothing changes.
+    /// first other input: the plain ones as part of the one that may hold a search, which so
+    /// starts their joins too. A relation computed from geometries stays apart. `None` where
+    /// nothing changes: beside two searches too, whose hits are to meet first, and where the
+    /// request asks for the groups as written.
     fn beside_a_search(&self, inputs: &[GraphPattern]) -> Option<GraphPattern> {
+        if !self.as_written || self.asked_as_written {
+            return None;
+        }
         let run: Vec<&[TriplePattern]> = inputs.iter().map_while(triples).collect();
-        let may = |i: usize| super::search::may_hold(&inputs[i]);
-        let at = (0..run.len()).find(|&i| self.as_written && may(i))?;
-        let plain = |i: usize| {
-            i < run.len() && !may(i) && !run[i].iter().any(|triple| self.is_spatial(triple))
+        let may = |i: &usize| super::search::may_hold(&inputs[*i]);
+        let (searches, plain): (Vec<usize>, Vec<usize>) = (0..run.len()).partition(may);
+        let [at] = searches[..] else {
+            return None;
         };
-        let beside: Vec<usize> = (0..run.len()).filter(|&i| plain(i)).collect();
+        let spatial = |i: &usize| run[*i].iter().any(|triple| self.is_spatial(triple));
+        let (apart, beside): (Vec<usize>, Vec<usize>) = plain.into_iter().partition(spatial);
         if beside.is_empty() {
             return None;
         }
         let parts = std::iter::once(&at).chain(&beside);
         let patterns = parts.flat_map(|&i| run[i]).cloned().collect();
-        let mut out: Vec<GraphPattern> = Vec::with_capacity(inputs.len());
-        out.push(GraphPattern::Bgp { patterns });
-        let apart = |i: &usize| *i != at && !beside.contains(i);
-        out.extend((0..inputs.len()).filter(apart).map(|i| inputs[i].clone()));
+        let mut out = vec![GraphPattern::Bgp { patterns }];
+        out.extend(apart.into_iter().map(|i| inputs[i].clone()));
+        out.extend_from_slice(&inputs[run.len()..]);
         Some(GraphPattern::join_all(out))
     }
 

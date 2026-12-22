@@ -1803,6 +1803,11 @@ fn a_search_keeps_its_argument_list_beside_a_path() {
                 &[&["g"]],
             ),
             (
+                "the same with the call inverted",
+                "SELECT ?v { (ex:l \"alpha\") ^text:query [ ex:r+ ex:b ; ex:tag ?v ] }",
+                &[&["g"]],
+            ),
+            (
                 "in an object's own property list",
                 "SELECT ?s { ?s ex:q [ ex:r+ ex:b ; text:query (ex:l \"alpha\") ] }",
                 &[&["s"]],
@@ -1953,6 +1958,14 @@ fn a_group_beside_a_search_is_reached_from_its_hits() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+    // Asked to evaluate as written, each group is read where it stands: every label.
+    let written = QueryOptions {
+        as_written: true,
+        ..QueryOptions::default()
+    };
+    let query = parsed("SELECT ?s { { ?o bds:search \"needle\" } { ?s rdfs:label ?o } }");
+    let explanation = explain_query(&engine.snapshot(), &query, &written).unwrap();
+    assert!(explanation.steps.iter().any(|step| step.rows == 5000));
     // An output the search leaves unbound (the graph) is compatible with every subject.
     let unbound = "SELECT ?m { { (?s ?score ?l ?g) text:query \"needle\" } { ?g rdfs:label ?m } }";
     assert_eq!(
@@ -2022,4 +2035,39 @@ fn a_values_before_a_search_s_groups_starts_the_join() {
     ));
     let query = format!("SELECT ?s ?n {{ VALUES ?n {{ 1 }} {groups} }}");
     answers_as_written(&one, "an unconnected VALUES", &query, &[&["s0", "1"]]);
+}
+
+/// Spec: SPARQL 1.1 §18.5 Join, within a query's memory: two searches in groups of their own
+/// are joined before the groups after them. 3,000 labels of one hub are hits of the one search,
+/// one of them of the other, and 3,000 subjects link to the hub: 3,000 answers in 64 MiB, where
+/// the subjects of every hit of the first make 9,000,000 rows. So too as the request writes it.
+#[test]
+fn two_searches_meet_before_the_groups_beside_them() {
+    let n = 3000;
+    let data: String = (0..n)
+        .map(|i| {
+            let rare = if i == 0 { "rare " } else { "" };
+            format!("ex:s{i} ex:link ex:hub . ex:hub rdfs:label \"needle {rare}{i}\" .\n")
+        })
+        .collect();
+    let engine = engine_of(&format!(
+        "@prefix ex: <http://example.com/> .
+         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+         {data}"
+    ));
+    let query = parsed(
+        "SELECT ?s ?l { { ?l bds:search \"needle\" } { ?l bds:search \"rare\" } \
+         { ?k rdfs:label ?l } { ?s ex:link ?k } }",
+    );
+    for as_written in [false, true] {
+        let options = QueryOptions {
+            as_written,
+            resources: nrese_sparql::Resources {
+                memory: nrese_exec::Envelope::new(Some(64 << 20), None),
+                ..Default::default()
+            },
+            ..QueryOptions::default()
+        };
+        assert_eq!(count(&engine, &query, &options), n, "{as_written}");
+    }
 }

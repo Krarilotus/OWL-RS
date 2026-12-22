@@ -1008,8 +1008,8 @@ fn witnesses_answer_their_rows_by_hand() {
 /// Spec (docs/design/ql-rewriting.md §7): an answer that may miss rows never says `complete`.
 /// A label on both sides of a path or a `VALUES` is one existential (SPARQL 1.1 Query's erratum
 /// query-17): `:a`, whose `:p` successor is anonymous, answers, and completely, as within one
-/// pattern. So is one on both sides of a `BIND`, unless the `BIND` draws a value, or reads the
-/// triples before it and is read by those after it. There, and where a path leads from the label
+/// pattern. So is one on both sides of a `BIND`, unless the `BIND` draws a value, or neither side
+/// can move across it (design §3). There, and where a path leads from the label
 /// to another node, it matches stored terms only, and the answer says so: `sound-only`, and
 /// `unsound` where it is subtracted. With the rewriting off there is no such status.
 #[test]
@@ -1136,6 +1136,55 @@ fn a_label_brings_a_search_nothing_from_another_pattern() {
                         "{route}, rewriting {on}: {got:?}, right {want}: {pattern}"
                     ));
                 }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec (`nrese-sparql` `search`, Jena's `text:query`): a call leaves its graph output unbound,
+/// and a slot of its lists is no statement. So a `BIND` after it reads the output unbound,
+/// whatever binds it later, and a path from the slot's blank node to itself pairs every node.
+#[test]
+fn an_output_a_search_leaves_unbound_holds_no_label() {
+    const BOOLEAN: &str = "http://www.w3.org/2001/XMLSchema#boolean";
+    let mut wrong = Vec::new();
+    let data = ":a a :C . :n :p :m . :s :label \"alpha\" ; :link :z .";
+    let world = World::new(&format!("{}{data}", restrictions(AXIOMS)), AXIOMS);
+    let search = |g: &str| format!("(?s ?r ?l {g}) <http://jena.apache.org/text#query> \"alpha\"");
+    let bound = format!(
+        "SELECT DISTINCT ?g ?k ?n WHERE {{ {} . ?s :link _:m . BIND(BOUND(?g) AS ?k) \
+         ?g :link _:m {{ ?n :p [] }} }}",
+        search("?g")
+    );
+    let loops = format!(
+        "SELECT ?n WHERE {{ {} . _:m :label* _:m {{ ?n :p [] }} }}",
+        search("_:m")
+    );
+    for on in [false, true] {
+        for (route, got) in world.routes(&bound, on) {
+            let got = got.unwrap().short();
+            let row = |n: &str| format!("(:s \"false\"^^<{BOOLEAN} :{n})");
+            let right = match on {
+                true => format!("[g k n] 2 rows: {} {}", row("a"), row("n")),
+                false => format!("[g k n] 1 rows: {}", row("n")),
+            };
+            if got != right {
+                wrong.push(format!("{route}, rewriting {on}: {got}, right {right}"));
+            }
+        }
+    }
+    let every = parse("SELECT ?n WHERE { ?n :label* ?n }").unwrap();
+    let every = evaluate(&world.data.snapshot(), &every, &QueryOptions::default()).unwrap();
+    assert!(every.rows.len() > 1);
+    for on in [false, true] {
+        for (route, got) in world.routes(&loops, on) {
+            let rows = got.unwrap().rows.len();
+            let right = every.rows.len() * if on { 2 } else { 1 };
+            if rows != right {
+                wrong.push(format!(
+                    "{route}, rewriting {on}: {rows} rows, right {right}"
+                ));
             }
         }
     }

@@ -116,19 +116,29 @@ witness-32 native/on # short: named-form-through-path: a blank node that a path 
 witness-32 print/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
 witness-32 store/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
 witness-32 written/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-witness-44 display/on # short: label-across-bind: a blank node on both sides of a BIND that draws, or that reads one side and is read by the other, matches stored terms only
-witness-44 native/on # short: label-across-bind: a blank node on both sides of a BIND that draws, or that reads one side and is read by the other, matches stored terms only
-witness-44 print/on # short: label-across-bind: a blank node on both sides of a BIND that draws, or that reads one side and is read by the other, matches stored terms only
-witness-44 store/on # short: label-across-bind: a blank node on both sides of a BIND that draws, or that reads one side and is read by the other, matches stored terms only
-witness-44 written/on # short: label-across-bind: a blank node on both sides of a BIND that draws, or that reads one side and is read by the other, matches stored terms only
-witness-45 display/on # short: label-across-bind: a blank node on both sides of a BIND that draws, or that reads one side and is read by the other, matches stored terms only
-witness-45 native/on # short: label-across-bind: a blank node on both sides of a BIND that draws, or that reads one side and is read by the other, matches stored terms only
-witness-45 print/on # short: label-across-bind: a blank node on both sides of a BIND that draws, or that reads one side and is read by the other, matches stored terms only
-witness-45 store/on # short: label-across-bind: a blank node on both sides of a BIND that draws, or that reads one side and is read by the other, matches stored terms only
-witness-45 written/on # short: label-across-bind: a blank node on both sides of a BIND that draws, or that reads one side and is read by the other, matches stored terms only
-record-091 native/on # count: the bag rule counts the data's matches, the oracle each match
-record-091 store/on # count: the bag rule counts the data's matches, the oracle each match
-record-091 written/on # count: the bag rule counts the data's matches, the oracle each match
+witness-44 display/on # short: label-across-bind: a blank node on both sides of a BIND that draws, or across which neither side can move, matches stored terms only
+witness-44 native/on # short: label-across-bind: a blank node on both sides of a BIND that draws, or across which neither side can move, matches stored terms only
+witness-44 print/on # short: label-across-bind: a blank node on both sides of a BIND that draws, or across which neither side can move, matches stored terms only
+witness-44 store/on # short: label-across-bind: a blank node on both sides of a BIND that draws, or across which neither side can move, matches stored terms only
+witness-44 written/on # short: label-across-bind: a blank node on both sides of a BIND that draws, or across which neither side can move, matches stored terms only
+witness-45 display/on # short: label-across-bind: a blank node on both sides of a BIND that draws, or across which neither side can move, matches stored terms only
+witness-45 native/on # short: label-across-bind: a blank node on both sides of a BIND that draws, or across which neither side can move, matches stored terms only
+witness-45 print/on # short: label-across-bind: a blank node on both sides of a BIND that draws, or across which neither side can move, matches stored terms only
+witness-45 store/on # short: label-across-bind: a blank node on both sides of a BIND that draws, or across which neither side can move, matches stored terms only
+witness-45 written/on # short: label-across-bind: a blank node on both sides of a BIND that draws, or across which neither side can move, matches stored terms only
+witness-47 display/on # short: label-across-bind: a blank node on both sides of a BIND that draws, or across which neither side can move, matches stored terms only
+witness-47 native/on # short: label-across-bind: a blank node on both sides of a BIND that draws, or across which neither side can move, matches stored terms only
+witness-47 print/on # short: label-across-bind: a blank node on both sides of a BIND that draws, or across which neither side can move, matches stored terms only
+witness-47 store/on # short: label-across-bind: a blank node on both sides of a BIND that draws, or across which neither side can move, matches stored terms only
+witness-47 written/on # short: label-across-bind: a blank node on both sides of a BIND that draws, or across which neither side can move, matches stored terms only
+witness-48 display/on # short: label-in-a-path: a blank node a path to another node uses matches stored terms only
+witness-48 native/on # short: label-in-a-path: a blank node a path to another node uses matches stored terms only
+witness-48 print/on # short: label-in-a-path: a blank node a path to another node uses matches stored terms only
+witness-48 store/on # short: label-in-a-path: a blank node a path to another node uses matches stored terms only
+witness-48 written/on # short: label-in-a-path: a blank node a path to another node uses matches stored terms only
+record-091 native/on # count: two anonymous chains project to one added empty mapping, the chase keeps both
+record-091 store/on # count: two anonymous chains project to one added empty mapping, the chase keeps both
+record-091 written/on # count: two anonymous chains project to one added empty mapping, the chase keeps both
 record-136 native/on # short: subquery-scope: a subquery's own variable counts as needed outside it
 record-136 store/on # short: subquery-scope: a subquery's own variable counts as needed outside it
 record-136 written/on # short: subquery-scope: a subquery's own variable counts as needed outside it
