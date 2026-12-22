@@ -165,6 +165,12 @@ class Context:
         return f"{cap}m" if cap else None
 
 
+    def within(self, share: float, most: int) -> str:
+        """A system's own memory setting inside its container: `share` of the container's memory in whole GB, at most
+        `most`; `most` itself in an uncapped one."""
+        return f"{most if not self.memory else max(1, min(most, int(docker_mib(self.memory) / 1024 * share)))}G"
+
+
 def docker_mib(setting: str) -> int:
     """A memory size in Docker's notation (bytes, or a number with b, k, m, g), in MiB."""
     match = re.fullmatch(r"(\d+)([bkmg]?)", setting.strip().lower())
@@ -598,7 +604,7 @@ class Qlever(Adapter):
         # concatenated are one Turtle document.
         prefix = 'ulimit -Sn 500000 2>/dev/null || ulimit -Sn "$(ulimit -Hn)"; ' + prefix
         script = (prefix + 'cat "$@" | /qlever/qlever-index -i /index/idx -f /dev/stdin -F ' + fmt +
-                  ' -p true --stxxl-memory ' + ctx.setting("QLEVER_SORT_MEMORY", "8G") + extra)
+                  ' -p true --stxxl-memory ' + ctx.setting("QLEVER_SORT_MEMORY", ctx.within(1 / 2, 8)) + extra)
         spec = Spec(ctx.name("load"), self.images(ctx)[0], ["sh", "-c", script, "sh", *inputs], env,
                     mounts=ctx.mounts(Mount(store, "/index", readonly=False)), workdir="/index",
                     user="root", memory=ctx.memory)
@@ -614,13 +620,14 @@ class Qlever(Adapter):
         # is 1): QLEVER_SIMULTANEOUS_QUERIES, 8 unless set (the concurrency case's defaults
         # track sets 1, its best-configuration track the core count).
         simultaneous = ctx.setting("QLEVER_SIMULTANEOUS_QUERIES", "8")
-        # The cache's size with the cache on (`-c`, CACHE_MAX_SIZE of a Qleverfile):
-        # QLEVER_CACHE_MAX_SIZE, else QLever's default.
-        if ctx.cache != "off" and ctx.setting("QLEVER_CACHE_MAX_SIZE"):
-            cache = ["-c", ctx.setting("QLEVER_CACHE_MAX_SIZE")]
+        # The memory of queries (`-m`, MEMORY_FOR_QUERIES of a Qleverfile) and, with the cache on, of the cache (`-c`,
+        # CACHE_MAX_SIZE): QLEVER_MEMORY and QLEVER_CACHE_MAX_SIZE, else in the proportion of qlever-control's defaults,
+        # 5 GB and 2 GB (src/qlever/qleverfile.py), within the container's.
+        if ctx.cache != "off":
+            cache = ["-c", ctx.setting("QLEVER_CACHE_MAX_SIZE", ctx.within(2 / 8, 30))]
         spec = Spec(ctx.name("serve"), self.images(ctx)[0],
                     ["/qlever/qlever-server", "-i", "/index/idx", "-p", str(port), "-n", "-j", simultaneous,
-                     "-m", ctx.setting("QLEVER_MEMORY", "16G"), *cache, "-s", f"{query_limit(ctx)}s"],
+                     "-m", ctx.setting("QLEVER_MEMORY", ctx.within(5 / 8, 16)), *cache, "-s", f"{query_limit(ctx)}s"],
                     mounts=ctx.mounts(Mount(store, "/index", readonly=False)), port=port,
                     workdir="/index", user="root", memory=ctx.memory)
         base = ctx.runtime.url(spec) + "/"
