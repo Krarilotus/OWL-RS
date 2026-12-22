@@ -48,13 +48,23 @@ class CompeteJobs(unittest.TestCase):
     def test_a_job_competes_only_its_own_comparators_on_the_named_build(self):
         jobs, _ = made()
         argv = {job["env"]["COMPETE_KIND"]: step(job) for job in jobs}
-        self.assertIn("oxigraph,jena", argv["suite"])
-        self.assertIn("hermit,elk", argv["dl"])
+        self.assertIn("oxigraph:plain,jena:plain", argv["suite"])
+        self.assertIn("hermit:dl,elk:el", argv["dl"])
         for job_argv in argv.values():
             self.assertEqual(job_argv[-5:], [REV, "mixed", job_argv[-3], "3", job_argv[-1]])
             self.assertIn("release-gate.sh build", job_argv[2])
             # The suite times through its own client, built before compete runs (compete passes --skip-build).
             self.assertLess(job_argv[2].index("benches/nrese-bench-harness/Cargo.toml"), job_argv[2].index("fast.py compete"))
+
+    def test_a_system_s_pair_no_job_runs_stays_out_of_the_job_of_its_other_pair(self):
+        # A name alone selected both of a store's pairs inside the job: the rewritten one asked for more memory than
+        # the job declares, and the job ended before any store ran.
+        case = {**CASE, "semantics": "owl2-rl", "queries": "lubm", "systems": ["qlever:closure", "qlever:rewritten"]}
+        (job,), skipped = made(case)
+        self.assertEqual(len(skipped), 1)
+        named = set(step(job)[-3].split(","))
+        self.assertEqual(compete_fleet.compete.comparators(case, named), [("qlever", "closure")])
+        self.assertEqual(compete_fleet.compete.comparators(case, {"qlever"}), [("qlever", "closure"), ("qlever", "rewritten")])
 
     def test_a_dl_job_runs_the_kit_s_image_of_its_own_checkout(self):
         # Under its one tag a host may still have an older image, whose runner starts Konclude without its CPUs. The
