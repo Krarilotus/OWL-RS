@@ -194,7 +194,8 @@ The two checks:
 
 1. With reasoning on, the reasoner updates the inferred statements from the change, in the same
    transaction, and checks consistency. Under `owl2-dl` the DL engines check it too, and a check
-   they don't decide lets the commit through, with the status `unknown`.
+   they don't decide lets the commit through, with `dl.consistency` (in `/dataset/info`) reading
+   `unknown`.
 2. With the SHACL gate on, the shapes validate the focus nodes the change can affect, inferred
    statements included (where a target reaches a recursive shape through shapes that aren't
    deactivated, the whole store: [limits](limits.md#shacl)). Only what the commit introduces counts, so data that was invalid before
