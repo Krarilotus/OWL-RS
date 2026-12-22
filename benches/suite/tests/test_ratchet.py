@@ -109,9 +109,9 @@ class Ratchet(unittest.TestCase):
                  **{f"crates/c{n}/src/lib.rs": "// no forbid\n" for n in range(6)},
                  SRC + "charges.rs": "".join(f"fn read_charged_{n}() {{}}\n" for n in range(7)),
                  SRC + "optouts.rs": "".join(f"fn f() {{ g({form}) }}\n" for form in (
-                     "&mut Poll::unstopped()", "NEVER, 1", "crate::eval::NEVER", "&Poller::never()",
-                     "&StopSource::none()", 'StopSignal::never("one row")', "Unmetered", "NEVER_CANCELLED",
-                     "&|| false"))}
+                     "&mut Poll::unstopped()", '"https://example.org", NEVER', "crate::eval::NEVER", "&Poller::never()",
+                     "&StopSource::none()", 'StopSignal::never("one row")', "'\"', Unmetered, '\"'",
+                     "/* once */ NEVER_CANCELLED", "&|| false"))}
         wanted = ["file-steps\t+8", "repeated-texts\t+2", "unused-public\t+3", "lint-exceptions\t+4",
                   "unsafe-sites\t+5", "crates-without-forbid\t+6", "charged\t+7", "opt-outs\t+9"]
         out = self.asks("asks", self.commit(files, self.base), *wanted)
@@ -142,38 +142,52 @@ class Ratchet(unittest.TestCase):
             SRC + "numbers.rs": "const M: u8 = 7;\nconst N: u8 = 7;\nfn g() { shared() }\n",
             SRC + "old.rs": None, SRC + "moved.rs": grown(1),
             # An opt-out's import and its definition, and its name in a comment or a string, are none.
-            SRC + "imports.rs": "use crate::eval::{NEVER, Poller};\npub(crate) use held::{\n    Unmetered,\n};\n",
+            SRC + "imports.rs": "use crate::eval::{NEVER, Poller};\npub(crate) use held::{\n    Unmetered,\n};\n"
+                                "#[cfg(unix)] use x::NEVER;\n",
             SRC + "defines.rs": "struct Unmetered;\nimpl Meter for Unmetered {}\nconst NEVER: Stop = &never;\n"
                                 "const NEVER_CANCELLED: &(dyn Fn() -> bool + Sync) = &|| false;\n"
                                 "fn unstopped() -> Poll {\n    static NEVER: fn() -> bool = || false;\n"
                                 "    Poll::new(&NEVER).expect(\"never stops\")\n}\n",
-            SRC + "names.rs": "// NEVER, || false\nfn f() { unreachable!(\"NEVER doesn't stop\") }\n"}, self.base))
+            SRC + "names.rs": "// NEVER, || false\nfn f() { unreachable!(\"NEVER doesn't stop\") }\n"
+                              'fn g() { h("NEVER https://example.org", "two\nlines, NEVER", r#"a "raw" NEVER"#) }\n'
+                              "/* NEVER /* nested */ and\n   Unmetered */\n"}, self.base))
 
     def test_the_list_of_grounds_not_asked_may_only_shrink(self):
         held = self.commit({LIST: listed("raw: consistency", "raw: input")}, self.base)
-        self.assertIn("starts with 2 entries", self.passes("list: new", held), "SPEC list: new, it says how many")
+        self.assertIn("starts with 2 distinct entries", self.passes("list: new", held), "SPEC list: new, it says how many")
         self.on_line(held)
-        for name, entries, refused in (("added", ("raw: consistency", "raw: input", "count: input"), "count: input"),
-                                       ("swapped", ("raw: consistency", "raw: closure"), "raw: closure")):
+        more, other = ("raw: consistency", "raw: input", "count: input"), ("raw: consistency", "raw: closure")
+        unknown = {reasons("x"): "GROUNDS_NOT_ASKED\t+1\tthe route needs it\n"}
+        for name, entries, refused, reason in (
+                ("added", more, "count: input", {}),
+                ("added, with a reason for it", more, "count: input", unknown),
+                ("swapped, with a reason for a count", other, "raw: closure", {reasons("x"): WHY})):
             with self.subTest(name):
-                reason = {reasons("x"): "GROUNDS_NOT_ASKED\t+1\tthe route needs it\n"}
                 code, out = self.ratchet(self.commit({LIST: listed(*entries), **reason}, held))
                 self.assertEqual((code, f'+ "{refused}"' in out), (1, True), f"SPEC list {name}: a reason helps\n{out}")
                 self.assertNotIn('+ "raw: consistency"', out, "SPEC list: only the new entry is named")
+        beside = listed("raw: consistency", "raw: input").replace(",\n", ", /* the raw store */ // \"x\",\n")
+        self.passes("list: comments beside its entries", self.commit({LIST: beside}, held))
         self.passes("list: an entry leaves", self.commit({LIST: listed("raw: input")}, held))
         self.passes("list: the last entry leaves", self.commit({LIST: listed()}, held))
 
     def test_a_list_gone_or_unreadable_could_not_be_checked(self):
         held = self.commit({LIST: listed("raw: input")}, self.base)
-        built = 'const GROUNDS_NOT_ASKED: [&str; 1] = [concat!("raw", ": input")];\n'
+        plain, built = listed("raw: input"), 'const GROUNDS_NOT_ASKED: [&str; 1] = [concat!("raw", ": input")];\n'
         for name, start, text in (("gone", held, "// GROUNDS_NOT_ASKED was here\n"), ("its file gone", held, None),
-                                  ("unreadable", held, built), ("new and unreadable", self.base, built)):
+                                  ("commented out", held, f"/*\n{plain}*/\n"),
+                                  ("only in a string", held, f"fn f() {{ g(r#\"{plain}\"#) }}\n"),
+                                  ("only in a test module", held, f"#[cfg(test)]\nmod tests {{\n{plain}}}\n"),
+                                  ("unreadable", held, built), ("new and unreadable", self.base, built),
+                                  ("declared twice", held, f"#[cfg(unix)]\n{plain}#[cfg(windows)]\n{built}"),
+                                  ("two plain ones", held, plain + plain)):
             with self.subTest(name):
                 self.on_line(start)
                 code, out = self.ratchet(self.commit({LIST: text}, start))
                 self.assertEqual((code, "GROUNDS_NOT_ASKED" in out), (2, True), f"SPEC list {name}\n{out}")
         self.on_line(self.base)
-        out = self.passes("list in neither", self.commit({LIST: "// GROUNDS_NOT_ASKED comes later\n"}, self.base))
+        named = '// GROUNDS_NOT_ASKED comes later\nfn f() { g("GROUNDS_NOT_ASKED") }\n'
+        out = self.passes("list in neither", self.commit({LIST: named}, self.base))
         self.assertNotIn("GROUNDS_NOT_ASKED", out, "SPEC list in neither: nothing is asked or said")
 
     def test_in_a_train_one_packages_saving_does_not_cover_anothers_growth(self):
