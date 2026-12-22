@@ -302,6 +302,52 @@ fn a_datatype_whose_literals_arent_judged_leaves_no_proof_where_an_axiom_names_i
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Spec (OWL 2 Structural Specification §5.7: a literal's form is in its datatype's lexical
+/// space; XML Schema 1.1 gives `xsd:error` none): a store with a literal that denotes nothing
+/// isn't told consistent, nor a read of it complete, in one commit or in a later one, whether an
+/// axiom names the datatype or not. A valid form keeps its proof at the edges of its space (a
+/// leap day, a negative duration, a timezone at its limit, a year past what a date here holds).
+#[test]
+fn an_ill_typed_literal_of_a_datatype_outside_the_map_leaves_no_proof() {
+    const SOME_DATE: &str = ":A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; \
+         owl:someValuesFrom xsd:date ] . :p a owl:DatatypeProperty . :a a :A .";
+    let mut wrong = Vec::new();
+    for (datatype, form, valid) in [
+        ("xsd:error", "x", false),
+        ("xsd:date", "2001-02-29", false),
+        ("xsd:duration", "1 year", false),
+        ("xsd:date", "2001-01-01", true),
+        ("xsd:date", "2000-02-29", true),
+        ("xsd:date", "2001-01-01+14:00", true),
+        ("xsd:date", "2001-01-01-14:00", true),
+        ("xsd:date", "123456789012345678901-02-28", true),
+        ("xsd:duration", "-P1D", true),
+    ] {
+        let named = format!("{datatype} a rdfs:Datatype .");
+        for axioms in ["", &named, SOME_DATE] {
+            let (before, last) = (
+                format!("{DATA} {axioms}"),
+                format!(":b :born \"{form}\"^^{datatype} ."),
+            );
+            let once = told_after(form, &[&before, &last]);
+            let dl = pipeline();
+            insert(&dl, &before).expect("a store with a model");
+            insert(&dl, &last).expect("a literal");
+            let then = told(&dl, form);
+            for got in [once, then] {
+                let right = match valid {
+                    true => got.contains(" consistent; "),
+                    false => undecided(&got),
+                };
+                if !right {
+                    wrong.push(format!("{axioms} {form}: {got}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Stores whose consistency depends on what `:myType`, which nothing defines, means: under one
 /// reading each has a model, under another none (its values may be any set that holds those its
 /// literals denote, and two of its literals may denote one value or two). Each: its name, a
