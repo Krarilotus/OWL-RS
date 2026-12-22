@@ -725,3 +725,55 @@ fn a_built_in_class_used_as_a_datatype_has_two_kinds() {
         "as classes"
     );
 }
+
+/// Spec (§2.4: of the reserved vocabulary only `owl:Thing` and `owl:Nothing` are classes; §5.2:
+/// `rdfs:Literal` and the names of the datatype map are datatypes): one of these datatypes used
+/// as a class is reported as a reserved name, in every place of a class, and the axiom that
+/// uses it so is left out; no name of two kinds is left to report. Used as a data range, it is
+/// no finding.
+#[test]
+fn a_built_in_datatype_used_as_a_class_is_reported_as_reserved() {
+    let range = "ex:d a owl:DatatypeProperty ; rdfs:range";
+    let mut wrong = Vec::new();
+    for datatype in ["rdfs:Literal", "xsd:string"] {
+        for (statement, reserved) in [
+            (format!("{datatype} a owl:Class ."), true),
+            (format!("ex:C rdfs:subClassOf {datatype} ."), true),
+            (format!("{datatype} rdfs:subClassOf ex:C ."), true),
+            (format!("ex:a a {datatype} ."), true),
+            (
+                format!(
+                    "ex:q a owl:ObjectProperty . ex:C rdfs:subClassOf \
+                     [ a owl:Restriction ; owl:onProperty ex:q ; owl:allValuesFrom {datatype} ] ."
+                ),
+                true,
+            ),
+            (String::new(), false),
+        ] {
+            let mut table = Table::default();
+            let read_from = load(&mut table, &format!("{range} {datatype} . {statement}"));
+            let ontology = read(&read_from, &table);
+            let found: Vec<Option<String>> = (ontology.diagnostics.iter())
+                .map(|d| match d {
+                    Diagnostic::Reserved { term } => table.iri_text(*term),
+                    _ => None,
+                })
+                .collect();
+            let local = &datatype[datatype.find(':').expect("a prefix")..].replace(':', "#");
+            let named = |iri: &Option<String>| iri.as_ref().is_some_and(|iri| iri.ends_with(local));
+            let as_expected = found.len() == usize::from(reserved) && found.iter().all(named);
+            let kinds = reported(&ontology, &table);
+            let kept = (ontology.axioms.iter())
+                .filter(|a| !matches!(a, nrese_owl::Axiom::Declaration(..)))
+                .count();
+            // The property's range alone.
+            if !as_expected || !kinds.is_empty() || kept != 1 {
+                wrong.push(format!(
+                    "{datatype}, {statement:?}: {kept} axioms kept, {:?}, two kinds {kinds:?}",
+                    ontology.diagnostics
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
