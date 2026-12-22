@@ -210,9 +210,10 @@ def export_closure(case: dict) -> str | None:
 
 def suite_run(case: dict, semantics: str, systems: list[str], runs: int, stamp: str,
               queries: Path | None = None, track: str = "", settings: dict | None = None,
-              expect: dict | None = None) -> tuple[list[dict], TimingVerdicts]:
-    """The suite's driver on tier CASE~SEMANTICS for NRESE and `systems`; its rows and its
-    answer verdicts (answers.json, as answers.TimingVerdicts). A track
+              expect: dict | None = None) -> tuple[list[dict], TimingVerdicts, dict]:
+    """The suite's driver on tier CASE~SEMANTICS for NRESE and `systems`; its rows, its
+    answer verdicts (answers.json, as answers.TimingVerdicts) and how it ran: its exit code, the
+    repetitions asked for and done by each system, and the end of its log where they fall short. A track
     (the case's `tracks`) adds its settings, such as how many queries a store answers at
     once."""
     tier = f"{case['name']}~{semantics}"
@@ -244,13 +245,23 @@ def suite_run(case: dict, semantics: str, systems: list[str], runs: int, stamp: 
         # The slot's token exists only now: the suite's driver labels its containers with it (ns.run_args), and
         # the slot's watcher pauses any of the job's containers without it.
         token = {"NRESE_QUIET_TOKEN": fast.ENV["NRESE_QUIET_TOKEN"]} if fast.ENV.get("NRESE_QUIET_TOKEN") else {}
-        fast.hosts.launch(subprocess.run, command, stdout=f, stderr=subprocess.STDOUT, environ={**env, **token},
-                          cwd=fast.ROOT)
+        code = fast.hosts.launch(subprocess.run, command, stdout=f, stderr=subprocess.STDOUT, environ={**env, **token},
+                                 cwd=fast.ROOT).returncode
     path = out / "results.csv"
-    if not path.exists():
-        print(f"  no results; see {log}")
-        return [], TimingVerdicts()
-    return list(csv.DictReader(open(path, encoding="utf-8"))), answer_verdicts(out)
+    rows = list(csv.DictReader(open(path, encoding="utf-8"))) if path.exists() else []
+    # A system the suite skipped (its row says why) was never to repeat anything.
+    skipped = {r["system"] for r in rows if r["task"] == "load" and r["status"] == "skipped"}
+    ran = {"exit": code, "runs_asked": runs, "runs_done": {
+        s: len({r["run"] for r in rows if r["system"] == s}) for s in ["nrese", *systems] if s not in skipped}}
+    if stopped(ran):
+        ran["log_end"] = "\n".join(log.read_text(encoding="utf-8", errors="replace").splitlines()[-20:])
+        print(f"  the suite run ended with exit {code}, repetitions done of {runs}: {ran['runs_done']}; see {log}")
+    return rows, answer_verdicts(out) if rows else TimingVerdicts(), ran
+
+
+def stopped(ran: dict) -> bool:
+    """Whether a suite run is not whole: its own failure (a comparator's leaves its exit code 0) or a repetition missing."""
+    return ran["exit"] != 0 or any(done != ran["runs_asked"] for done in ran["runs_done"].values())
 
 
 def remove_kept_images(batch: Path):
@@ -332,7 +343,7 @@ def load_holds(side: dict) -> str:
     return next((note for note in notes if "FAILED" in note), notes[-1] if notes else "")
 
 
-def verdicts(summary: dict[str, dict]) -> dict[str, dict]:
+def verdicts(summary: dict[str, dict], ran: dict | None = None) -> dict[str, dict]:
     """Per system beside NRESE (in the same cache mode): whether the answers match, what is missing, and the times
     of both. The queries' sums stand only where every answer is there, checked and alike on both sides."""
     out = {}
@@ -361,6 +372,12 @@ def verdicts(summary: dict[str, dict]) -> dict[str, dict]:
         alone = [q for q, ours_ in nrese["queries"].items() if q not in shared and ours_.get("answer") == UNCHECKED]
         if alone:
             answers += f"; NRESE's {UNCHECKED}, no reference answered: {','.join(alone)}"
+        done = (ran or {}).get("runs_done", {})
+        short = {who: done[who] for who in ("nrese", system.removesuffix(" (cache on)"))
+                 if who in done and done[who] != ran["runs_asked"]}
+        if short:
+            eligible = False
+            answers += "; repetitions: " + ", ".join(f"{n} of {ran['runs_asked']} ({who})" for who, n in short.items())
         if not eligible:
             answers += "; incomplete, disputed or incompatible comparison"
         summed = eligible and bool(timed) and len(timed) == len(same)
@@ -702,10 +719,10 @@ def compete(args) -> int:
                     result["no_runner"].append(f"rewritten-{form}: no printed query with NRESE's rows")
                     continue
                 copy_volume_files(case)
-                rows, answered = suite_run(case, "plain", rewritten, args.runs, stamp, directory, f"rewritten-{form}",
-                                           expect=expects.get(case["name"]))
+                rows, answered, ran = suite_run(case, "plain", rewritten, args.runs, stamp, directory, f"rewritten-{form}",
+                                                expect=expects.get(case["name"]))
                 summary = summarise_suite(rows, answered)
-                result["comparisons"][f"rewritten-{form}"] = {"summary": summary, "verdicts": verdicts(summary)}
+                result["comparisons"][f"rewritten-{form}"] = {"run": ran, "summary": summary, "verdicts": verdicts(summary, ran)}
         print_case(case["name"], result)
         save()
     for (data, semantics, clients), group in groups.items():
@@ -722,14 +739,14 @@ def compete(args) -> int:
         # A case's tracks (defaults, best configuration) each run with their own settings.
         tracks = first.get("tracks") or {"": {}}
         for track, settings in tracks.items():
-            rows, answered = suite_run(first, semantics, sorted(group["systems"]), args.runs, stamp, queries,
-                                       track, {k: str(v) for k, v in {**first.get("settings", {}), **settings}.items()},
-                                       expect=expects.get(first["name"]))
+            rows, answered, ran = suite_run(first, semantics, sorted(group["systems"]), args.runs, stamp, queries,
+                                            track, {k: str(v) for k, v in {**first.get("settings", {}), **settings}.items()},
+                                            expect=expects.get(first["name"]))
             summary = summarise_suite(rows, answered)
             label = f"{semantics}@{track}" if track else semantics
             for case in group["cases"]:
                 mine = split(summary, case["name"]) if queries else summary
-                report["cases"][case["name"]]["comparisons"][label] = {"summary": mine, "verdicts": verdicts(mine)}
+                report["cases"][case["name"]]["comparisons"][label] = {"run": ran, "summary": mine, "verdicts": verdicts(mine, ran)}
                 print(f"\n{case['name']} ({label})")
                 print_case(case["name"], {"comparisons": {label: report["cases"][case["name"]]["comparisons"][label]},
                                           "no_runner": []})
@@ -746,7 +763,12 @@ def compete(args) -> int:
     print(f"\nresults: {shown}/compete.json")
     print(f"record: python benches/suite/suite.py ledger {shown}"
           " (then standings --write)")
-    return 0
+    # Every reason is in the record by now; a run of ours that stopped still fails the job.
+    broken = [f"{case} ({label})" for case, r in report["cases"].items() for label, c in r["comparisons"].items()
+              if "run" in c and stopped(c["run"])]
+    if broken:
+        print(f"suite runs not whole: {', '.join(broken)}")
+    return 1 if broken else 0
 
 
 def print_case(name: str, result: dict):

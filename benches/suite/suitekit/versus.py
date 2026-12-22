@@ -103,6 +103,14 @@ def span(rows: list[dict]) -> str:
     return found.pop() if len(found) == 1 else ""
 
 
+def repetitions_asked(run: Path) -> int:
+    """The repetitions a suite run was asked for (its manifest); 0 where it doesn't say."""
+    try:
+        return int(json.loads((run / "manifest.json").read_text(encoding="utf-8"))["invocations"][-1]["protocol"]["runs"])
+    except (OSError, ValueError, KeyError, IndexError, TypeError):
+        return 0
+
+
 def side(rows: list[dict], cache: str) -> dict:
     """One system's rows of one tier: per run its ok query latencies in the cache mode
     `cache` (or without a cache); the statuses per query; load times; serve peaks and their
@@ -167,7 +175,12 @@ def versus(directory: Path, home_turfs: dict[str, str] | None = None) -> list[di
     from .ledger import run_directories
     runs = run_directories(directory) if directory.is_dir() else []
     # Runs of a batch number their repetitions alike: each keeps its own.
-    rows = [r | {"run": f"{run.name}:{r['run']}"} if len(runs) > 1 else r for run in runs for r in read(run / "results.csv")]
+    rows, asked = [], defaultdict(int)
+    for run in runs:
+        own = read(run / "results.csv")
+        rows += [r | {"run": f"{run.name}:{r['run']}"} if len(runs) > 1 else r for r in own]
+        for key in {(r["workload"], r["tier"], r["system"]) for r in own}:
+            asked[key] += repetitions_asked(run)
     verdicts = answer_verdicts(directory)
     by: dict[tuple, list[dict]] = defaultdict(list)
     for r in rows:
@@ -184,6 +197,13 @@ def versus(directory: Path, home_turfs: dict[str, str] | None = None) -> list[di
         name = case if workload == "fast" else f"{workload} {tier}"
         both = sorted(set(nrese["status"]) & set(other["status"]))
         problems, checked, recorded, bad = [], False, bool(verdicts), set()
+        # Every repetition asked for, on both sides, or no ratio: the missing ones may be the slow ones.
+        done = {who: len({r["run"] for r in own if r["task"] == "load" and r["status"] == "ok"})
+                for who, own in (("nrese", ours), (system, mine))}
+        for who, n in done.items():
+            if n < (wanted := max(asked[(workload, tier, who)], *done.values())):
+                problems.append(f"repetitions: {n} of {wanted} ({who})")
+                bad |= set(both)
         for who, s, own in (("nrese", nrese, ours), (system, other, mine)):
             for q in both:
                 if q == REASON:
