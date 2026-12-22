@@ -149,12 +149,12 @@ class Ratchet(unittest.TestCase):
                                 "fn unstopped() -> Poll {\n    static NEVER: fn() -> bool = || false;\n"
                                 "    Poll::new(&NEVER).expect(\"never stops\")\n}\n",
             SRC + "names.rs": "// NEVER, || false\nfn f() { unreachable!(\"NEVER doesn't stop\") }\n"
-                              'fn g() { h("NEVER https://example.org", "two\nlines, NEVER", r#"a "raw" NEVER"#) }\n'
+                              'fn g() { h("NEVER https://x.org", "two\nlines, NEVER", r#"a "NEVER" b"#) }\n'
                               "/* NEVER /* nested */ and\n   Unmetered */\n"}, self.base))
 
     def test_the_list_of_grounds_not_asked_may_only_shrink(self):
         held = self.commit({LIST: listed("raw: consistency", "raw: input")}, self.base)
-        self.assertIn("starts with 2 distinct entries", self.passes("list: new", held), "SPEC list: new, it says how many")
+        self.assertIn("starts with 2 distinct entries", self.passes("list: new", held), "SPEC list: new, says how many")
         self.on_line(held)
         more, other = ("raw: consistency", "raw: input", "count: input"), ("raw: consistency", "raw: closure")
         unknown = {reasons("x"): "GROUNDS_NOT_ASKED\t+1\tthe route needs it\n"}

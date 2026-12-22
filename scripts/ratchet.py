@@ -41,7 +41,7 @@ GUARDED = {
     "charged": 'functions with "charged" in the name',
     "opt-outs": "work that opts out of a stop or a charge",
 }
-LIST, LISTED_IN = "GROUNDS_NOT_ASKED", "crates/nrese-store/src/read_claim.rs"
+LIST, LIST_AT = "GROUNDS_NOT_ASKED", "crates/nrese-store/src/read_claim.rs"
 WORD = re.compile(r"\b[A-Za-z_]\w*\b")
 ITEM = re.compile(r"^[ \t]*pub(?:\([^)]*\))? (?:const |async |unsafe |extern \"C\" )*"
                   r"(?:fn|struct|enum|trait|type|const|static|union) (\w+)", re.M)
@@ -52,11 +52,14 @@ FORBID = re.compile(r"#!\[forbid\([^)]*\bunsafe_code\b")
 CHARGED = re.compile(r"\bfn (\w*charged\w*)\s*[<(]")
 OPT_OUT = re.compile(r"\b(?:Poll::unstopped|Poller::never|StopSource::none|StopSignal::never)\("
                      r"|\b(?:NEVER(?:_CANCELLED)?|Unmetered)\b|\|\| ?false\b")
-# What names an opt-out and is none: a string, an import, the opt-out's own definition.
-NO_OPT_OUT = re.compile(r'"(?:[^"\\\n]|\\.)*"|^[ \t]*(?:pub(?:\([^)]*\))? )?use [^;]*;'
-                        r"|\b(?:const|static|struct|for) (?:NEVER(?:_CANCELLED)?|Unmetered)\b[^;{]*"
-                        r"|\bfn (?:never|unstopped)\([^)]*\)[^;{]*\{[^{}]*\}", re.M)
-ENTRIES = re.compile(rf'\bconst {LIST}: [^=]*=\s*&?\[((?:\s*"[^"\\]*",?)*)\s*\];')
+# What names an opt-out and is none: an import, the opt-out's own definition.
+NO_OPT_OUT = re.compile(r"\buse [^;]*;|\b(?:const|static|struct|for) (?:NEVER(?:_CANCELLED)?|Unmetered)\b[^;{]*"
+                        r"|\bfn (?:never|unstopped)\([^)]*\)[^;{]*\{[^{}]*\}")
+# Comments (a block one may hold others), then raw strings, strings and characters (a lifetime has no closing quote).
+TOKEN = re.compile(r"""//[^\n]*|/\*(?:/\*.*?\*/|.)*?\*/|\bb?r(#*)".*?"\1|"(?:\\.|[^"\\])*\""""
+                   r"""|'(?:\\u\{\w+\}|\\x\w\w|\\.|[^\\'])'""", re.S)
+DECLARED = re.compile(rf"\b(?:const|static) {LIST}\b")
+ENTRIES = re.compile(rf'const {LIST}: [^=]*=\s*&?\[((?:\s*"[^"\\]*",?)*)\s*\];')
 REASON = re.compile(r"(\S+)\t\+(\d+)\t\s*[^\s<].*")
 
 
@@ -115,6 +118,11 @@ def words(text: str) -> list[str]:
     return WORD.findall(re.sub(r"//.*", "", text))
 
 
+def blank(text: str, literals: bool = True) -> str:
+    """TEXT with its comments, and unless told not to its literals, as spaces: everything else keeps its place."""
+    return TOKEN.sub(lambda m: " " * len(m[0]) if literals or m[0][0] == "/" else m[0], text)
+
+
 def read(text: str, product: bool) -> SimpleNamespace:
     """What one file gives the counts. `again`: the words that keep an item of that name from being unused."""
     if not product:
@@ -129,7 +137,7 @@ def read(text: str, product: bool) -> SimpleNamespace:
         items=set(ITEM.findall(code)) - set(USED.findall(code)), charged=CHARGED.findall(code),
         texts=[value.strip() for value in TEXT.findall(text) if '"' in value],
         lints=len(LINT.findall(code)), unsafe=counted["unsafe"], forbids=bool(FORBID.search(code)),
-        opt_outs=len(OPT_OUT.findall(NO_OPT_OUT.sub("", code))))
+        opt_outs=len(OPT_OUT.findall(NO_OPT_OUT.sub("", blank(text)))) if OPT_OUT.search(text) else 0)
 
 
 def count(files: dict[str, SimpleNamespace]) -> dict[str, Counter]:
@@ -170,13 +178,14 @@ def reasons(files: dict[str, str]) -> tuple[Counter, set[str]]:
 
 
 def entries(text: str) -> set[str] | None:
-    """The list's entries in TEXT, or None where its code doesn't name the list."""
-    code = re.sub(r"//.*", "", text)
-    if not re.search(rf"\b{LIST}\b", code):
+    """The list's entries in TEXT, or None where its code doesn't declare the list."""
+    places = [m.start() for m in DECLARED.finditer(blank(text))]
+    if not places:
         return None
-    if len(lists := ENTRIES.findall(code)) != 1:
-        raise ValueError(f"{LIST} in {LISTED_IN} isn't one array of plain texts")
-    return set(re.findall(r'"[^"]*"', lists[0]))
+    found = ENTRIES.match(blank(text, literals=False), places[0])
+    if len(places) > 1 or not found:
+        raise ValueError(f"{LIST} in {LIST_AT} isn't one array of plain texts")
+    return set(re.findall(r'"[^"]*"', found[1]))
 
 
 def landing_steps(base: str, tip: str) -> list[tuple[str, str]] | None:
@@ -255,17 +264,17 @@ def judge(tip: str, base: str, landing: bool) -> int:
                 print(f"    {meaning}: {growth} more, and no reason for {growth - cover}")
                 print("".join(f"      {n:+} {key}\n" for n, key in moved[:10])
                       + (f"      and {len(moved) - 10} more\n" if len(moved) > 10 else ""), end="")
-        old, new = (entries(texts.get(trees[c].get(LISTED_IN), "")) for c in (start, end))
+        old, new = (entries("\n".join(files[c][LIST_AT].lines) if LIST_AT in files[c] else "") for c in (start, end))
         if new is None and old is not None:
-            raise ValueError(f"{LIST} is gone from {LISTED_IN}; an empty one stays")
+            raise ValueError(f"{LIST} is gone from {LIST_AT}; an empty one stays")
         if old is None and new is not None:
-            print(f"  {LIST} is new, starts with {len(new)} entries")
+            print(f"  {LIST} is new, starts with {len(new)} distinct entries")
         elif new is not None:
-            print(f"  {LIST} {len(old)} -> {len(new)}")
-            if new - old:
+            print(f"  {LIST} {len(old)} -> {len(new)} distinct entries")
+            if added := new - old:
                 code = 1
-                print(f"    it may only shrink, no reason helps; new in {LISTED_IN}:")
-                print("\n".join(f"      + {entry}" for entry in sorted(new - old)))
+                print(f"    it may only shrink, no reason helps; new in {LIST_AT}:")
+                print("\n".join(f"      + {entry}" for entry in sorted(added)))
         if asked:
             code = 1
             print(f"  Undo the growth, or give its reason in a file of the package's own, {REASONS}<package>.tsv"
