@@ -1771,7 +1771,7 @@ fn a_search_keeps_its_argument_list_beside_a_path() {
     let engine = engine_of(
         "@prefix ex: <http://example.com/> .
          @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
-         ex:a ex:l \"alpha\" ; ex:r ex:b . ex:u ex:p ex:a . ex:s ex:q ex:a .
+         ex:a ex:l \"alpha\" ; ex:r ex:b ; ex:tag ex:g . ex:u ex:p ex:a . ex:s ex:q ex:a .
          ex:w ex:q ( ex:a ) . ex:u ex:t ex:v . ex:a rdf:reifies <<( ex:u ex:t ex:v )>> .",
     );
     let wrong = wrong_answers(
@@ -1798,6 +1798,11 @@ fn a_search_keeps_its_argument_list_beside_a_path() {
                 &[&["u"]],
             ),
             (
+                "a path in its subject's own properties",
+                "SELECT ?v { [ ex:r+ ex:b ; ex:tag ?v ] text:query (ex:l \"alpha\") }",
+                &[&["g"]],
+            ),
+            (
                 "in an object's own property list",
                 "SELECT ?s { ?s ex:q [ ex:r+ ex:b ; text:query (ex:l \"alpha\") ] }",
                 &[&["s"]],
@@ -1815,6 +1820,19 @@ fn a_search_keeps_its_argument_list_beside_a_path() {
         ],
     );
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec: the same in an update's WHERE (SPARQL 1.1 Update §3.1.3): the tag of the subject the
+/// search finds is inserted.
+#[test]
+fn an_update_s_search_keeps_its_argument_list_beside_a_path() {
+    let left = left_by(
+        "ex:a ex:l \"alpha\" ; ex:r ex:b ; ex:tag ex:g",
+        "INSERT { ex:out ex:found ?v } \
+         WHERE { [ ex:r+ ex:b ; ex:tag ?v ] text:query (ex:l \"alpha\") }",
+    );
+    let found = ["-", "out", "found", "g"].map(str::to_owned).to_vec();
+    assert!(left.contains(&found), "{left:?}");
 }
 
 /// Spec: SPARQL 1.1 §4.1.4 and §18.2.2.5: the triples of an object's `[ … ]` stand with the
@@ -1972,4 +1990,36 @@ fn a_search_beside_two_inputs_makes_no_cross_product() {
         ..QueryOptions::default()
     };
     assert_eq!(count(&engine, &query, &options), n);
+}
+
+/// Spec: SPARQL 1.1 §18.5 Join, within a query's memory: a `VALUES` before the groups beside a
+/// search starts the join, though the search is broader. 3,000 subjects share one hub, which has
+/// 3,000 labels, every one a hit: 3,000 answers for the one subject named, in 64 MiB, where the
+/// subjects of every hit make 9,000,000 rows. A `VALUES` that shares nothing changes no answer.
+#[test]
+fn a_values_before_a_search_s_groups_starts_the_join() {
+    let n = 3000;
+    let data: String = (0..n)
+        .map(|i| format!("ex:s{i} ex:link ex:hub . ex:hub rdfs:label \"needle {i}\" .\n"))
+        .collect();
+    let prefixes = "@prefix ex: <http://example.com/> .
+         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .";
+    let engine = engine_of(&format!("{prefixes}\n{data}"));
+    let groups = "{ ?s ex:link ?k } { ?k rdfs:label ?l } { ?l bds:search \"needle\" }";
+    let query = parsed(&format!(
+        "SELECT ?s ?l {{ VALUES ?s {{ ex:s0 }} {groups} }}"
+    ));
+    let options = QueryOptions {
+        resources: nrese_sparql::Resources {
+            memory: nrese_exec::Envelope::new(Some(64 << 20), None),
+            ..Default::default()
+        },
+        ..QueryOptions::default()
+    };
+    assert_eq!(count(&engine, &query, &options), n);
+    let one = engine_of(&format!(
+        "{prefixes} ex:s0 ex:link ex:hub . ex:hub rdfs:label \"needle\" ."
+    ));
+    let query = format!("SELECT ?s ?n {{ VALUES ?n {{ 1 }} {groups} }}");
+    answers_as_written(&one, "an unconnected VALUES", &query, &[&["s0", "1"]]);
 }

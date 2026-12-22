@@ -535,10 +535,11 @@ impl<'a> Parser<'a> {
                     let some = |term: &TermPattern, patterns: Vec<_>| {
                         (!patterns.is_empty()).then(|| (term.clone(), patterns))
                     };
-                    // The object's first: a subject's node is in none of them.
+                    // The object's last, next to the step: a search's argument list stands with
+                    // its call, whatever path the subject's hold.
                     let ends = [
-                        some(&object.focus.term, object.patterns),
                         some(&s, take(&mut added)),
+                        some(&object.focus.term, object.patterns),
                     ];
                     self.add_triple_or_path(s, v, object.focus, out)?;
                     for (term, patterns) in ends.into_iter().flatten() {
