@@ -492,6 +492,12 @@ class Checked(unittest.TestCase):
                 self.assertEqual(found.get("checked"), checked)
                 self.assertEqual({r: v["ratio"] for r, v in found["results"].items() if "ratio" in v}, ratios)
 
+    def test_a_reference_that_finds_the_ontology_inconsistent_disagrees_with_a_classification(self):
+        case = {**DL, "tool": "classify-horn", "check": {}, "systems": ["hermit:dl"]}
+        sides = Sides([("ok", 2.0, "a hash")], hermit=[("inconsistent", 30)])
+        found = competed(case, 1, sides.run_case, sides.docker)[0]["comparisons"]["dl"]
+        self.assertEqual((found["checked"], found["results"]["hermit"]["answers"]), ("disputed: differs from hermit", "differs"))
+
     def test_a_rule_engine_s_ratio_needs_equal_answers(self):
         for pairs, answers, ratio in ((42, "alike", 0.2), (41, "differs", None)):
             with self.subTest(pairs=pairs):
