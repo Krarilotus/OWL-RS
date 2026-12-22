@@ -47,7 +47,6 @@ pub struct SparqlParser {
     custom_aggregates: HashSet<NamedNode>,
     sparql_12: bool,
     lateral: bool,
-    adjust: bool,
     max_nesting: usize,
     /// A variable that stands for a property path in the predicate position
     /// ([`Self::with_path_variable`]).
@@ -71,7 +70,6 @@ impl SparqlParser {
             custom_aggregates: HashSet::new(),
             sparql_12: true,
             lateral: true,
-            adjust: true,
             max_nesting: DEFAULT_MAX_NESTING,
             path_variable: None,
             charge: None,
@@ -122,12 +120,6 @@ impl SparqlParser {
     /// Whether `LATERAL` (SEP-0006) is accepted (default: yes).
     pub fn with_lateral(mut self, enabled: bool) -> Self {
         self.lateral = enabled;
-        self
-    }
-
-    /// Whether `ADJUST` (SEP-0002) is accepted (default: yes).
-    pub fn with_adjust(mut self, enabled: bool) -> Self {
-        self.adjust = enabled;
         self
     }
 

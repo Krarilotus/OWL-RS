@@ -23,12 +23,12 @@ use crate::model::{
     Axiom, Characteristic, ClassExpr, DataRange, DataTerms, EntityKind, ExprId, Literal, ObjProp,
     RangeId, Term, canonical,
 };
+use crate::vocab::XSD;
 
 pub mod templates;
 
 /// The IRIs of generated entities: `{FUZZ}C0`, `{FUZZ}p0`, `{FUZZ}d0`, `{FUZZ}a0`.
 pub const FUZZ: &str = "http://example.org/fuzz#";
-const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
 
 /// A deterministic random source (SplitMix64).
 #[derive(Debug, Clone)]

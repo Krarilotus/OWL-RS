@@ -23,10 +23,7 @@ use nrese_rdf::{DatatypeRef, NamedNodeRef};
 
 use crate::eval::Poller;
 
-pub const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
-pub const RDFS: &str = "http://www.w3.org/2000/01/rdf-schema#";
-pub const OWL: &str = "http://www.w3.org/2002/07/owl#";
-pub const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
+pub use nrese_owl::vocab::{OWL, RDF, RDFS, XSD};
 
 /// Interns the constants rules mention. The store implementation interns into the
 /// engine's dictionary; tests use a local one.
@@ -638,6 +635,34 @@ fn tokens(text: &str) -> Vec<String> {
     out
 }
 
+/// The datatype `iri` of a rule's constant `lexical`: an IRI, so without the U+0000 that ends
+/// one in a dictionary key, and none that needs a language tag.
+pub(crate) fn constant_datatype<'a>(
+    lexical: &str,
+    iri: &'a str,
+) -> Result<DatatypeRef<'a>, String> {
+    let wrong = |why: &str| format!("\"{}\"^^<{}>: {why}", shown(lexical), shown(iri));
+    let node = NamedNodeRef::new(iri).map_err(|error| wrong(&error.to_string()))?;
+    DatatypeRef::new(node).map_err(|_| wrong("this datatype needs a language tag"))
+}
+
+/// `text` as a message shows it: its first 100 characters, on one line.
+pub(crate) fn shown(text: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in text.chars().enumerate() {
+        match c {
+            _ if i == 100 => {
+                out.push('…');
+                break;
+            }
+            '\u{2028}' | '\u{2029}' => out.extend(c.escape_default()),
+            _ if c.is_control() => out.extend(c.escape_default()),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 fn expand(prefixed: &str) -> Result<String, String> {
     let (prefix, local) = prefixed
         .split_once(':')
@@ -674,9 +699,9 @@ fn term(
             .split_once("\"^^")
             .ok_or_else(|| format!("expected \"…\"^^type: {text}"))?;
         let iri = expand(datatype)?;
-        let datatype =
-            DatatypeRef::new(NamedNodeRef::new_unchecked(&iri)).map_err(|e| e.to_string())?;
-        return Ok(Term::Const(vocabulary.literal(lexical, datatype)));
+        return Ok(Term::Const(
+            vocabulary.literal(lexical, constant_datatype(lexical, &iri)?),
+        ));
     }
     Ok(Term::Const(vocabulary.iri(&expand(text)?)))
 }

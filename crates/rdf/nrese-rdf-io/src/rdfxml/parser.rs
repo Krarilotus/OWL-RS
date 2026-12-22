@@ -37,7 +37,7 @@ use quick_xml::events::{BytesStart, Event};
 use crate::blank::BlankNodes;
 use crate::error::{RdfParseError, RdfSyntaxError, TextPosition};
 
-const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+const RDF: &str = rdf::NAMESPACE;
 const XML: &str = "http://www.w3.org/XML/1998/namespace";
 const ITS: &str = "http://www.w3.org/2005/11/its";
 

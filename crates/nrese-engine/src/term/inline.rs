@@ -557,7 +557,7 @@ mod tests {
             let literal = inline_to_literal(id).unwrap();
             assert_eq!(
                 (literal.value(), literal.datatype()),
-                (lexical, *datatype),
+                (lexical, nrese_rdf::NamedNodeRef::from(datatype)),
                 "roundtrip"
             );
         }
@@ -633,10 +633,6 @@ mod tests {
     fn booleans() {
         assert_roundtrips(xsd::BOOLEAN, &["true", "false"]);
         assert_not_inlined(xsd::BOOLEAN, &["1", "0", "TRUE"]);
-        assert_eq!(
-            inline("true", xsd::BOOLEAN).unwrap().as_inline_boolean(),
-            Some(true)
-        );
     }
 
     #[test]
@@ -898,7 +894,10 @@ mod tests {
             assert_eq!(id.kind(), TermKind::DerivedInteger);
             assert_eq!(id.as_inline_integer(), Some(lexical.parse().unwrap()));
             let literal = inline_to_literal(id).unwrap();
-            assert_eq!((literal.value(), literal.datatype()), (lexical, *datatype));
+            assert_eq!(
+                (literal.value(), literal.datatype()),
+                (lexical, nrese_rdf::NamedNodeRef::from(datatype))
+            );
         }
         // Not canonical, outside the datatype or the inline range: in the dictionary.
         for (lexical, datatype) in [

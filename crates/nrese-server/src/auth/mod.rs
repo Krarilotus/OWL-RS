@@ -17,6 +17,10 @@ pub use bearer_static::StaticBearerConfig;
 pub use mtls::MtlsConfig;
 pub use oidc_introspection::OidcIntrospectionConfig;
 
+/// Default role names of `auth.bearer_jwt.*` and `auth.oidc_introspection.*`.
+pub(crate) const DEFAULT_READ_ROLE: &str = "nrese.read";
+pub(crate) const DEFAULT_ADMIN_ROLE: &str = "nrese.admin";
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum AuthConfig {
     #[default]

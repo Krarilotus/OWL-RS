@@ -14,12 +14,12 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use nrese_owl::Term;
+use nrese_owl::{Term, Vocabulary};
 
 use super::classify::Classification;
 
-const THING: &str = "http://www.w3.org/2002/07/owl#Thing";
-const NOTHING: &str = "http://www.w3.org/2002/07/owl#Nothing";
+const THING: &str = Vocabulary::iri("owl_thing");
+const NOTHING: &str = Vocabulary::iri("owl_nothing");
 
 impl Classification {
     /// The closure lines of the EL classifier's example: `sub<TAB>super` per subsumption,

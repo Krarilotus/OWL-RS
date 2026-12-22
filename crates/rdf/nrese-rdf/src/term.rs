@@ -266,7 +266,8 @@ impl From<BlankNodeRef<'_>> for BlankNode {
 
 /// The datatype of a literal without a language tag: any IRI but `rdf:langString` and
 /// `rdf:dirLangString`, which a literal has if and only if it has a tag (RDF 1.2 Concepts
-/// §3.3). A typed literal is made of one, so none is made of those two.
+/// §3.3). A typed literal is made of one, so [`Self::new`] keeps it from being of those two;
+/// [`Self::stored`] doesn't.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub struct Datatype {
     iri: NamedNode,
@@ -286,10 +287,9 @@ impl Datatype {
         Ok(Self { iri })
     }
 
-    /// Unchecked, for a literal a store already holds: earlier versions stored
-    /// `"x"^^rdf:langString`, and it reads back as it was stored. Its callers are listed by
-    /// `clippy.toml`'s `disallowed-methods`; whatever comes in anew goes through
-    /// [`Self::new`].
+    /// Unchecked, for a literal a store already holds or a stored rule names: earlier versions
+    /// took `"x"^^rdf:langString`, and it reads as it did. Only [`Self::new`] is for what comes
+    /// in anew: `clippy.toml` holds this workspace's callers to that, nothing holds others.
     pub fn stored(iri: NamedNode) -> Self {
         Self { iri }
     }
@@ -325,14 +325,6 @@ impl<'a> DatatypeRef<'a> {
     }
 }
 
-impl<'a> std::ops::Deref for DatatypeRef<'a> {
-    type Target = NamedNodeRef<'a>;
-
-    fn deref(&self) -> &NamedNodeRef<'a> {
-        &self.iri
-    }
-}
-
 impl fmt::Display for DatatypeRef<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.iri.fmt(f)
@@ -353,12 +345,6 @@ impl<'a> From<DatatypeRef<'a>> for NamedNodeRef<'a> {
     }
 }
 
-impl From<DatatypeRef<'_>> for NamedNode {
-    fn from(datatype: DatatypeRef<'_>) -> Self {
-        datatype.iri.into_owned()
-    }
-}
-
 impl PartialEq<DatatypeRef<'_>> for NamedNodeRef<'_> {
     fn eq(&self, other: &DatatypeRef<'_>) -> bool {
         *self == other.iri
@@ -371,9 +357,27 @@ impl PartialEq<NamedNodeRef<'_>> for DatatypeRef<'_> {
     }
 }
 
-impl PartialEq<DatatypeRef<'_>> for NamedNode {
-    fn eq(&self, other: &DatatypeRef<'_>) -> bool {
-        *self == other.iri
+impl TermRef<'_> {
+    /// This term with the plain string `"x"` for `"x"^^rdf:langString` or
+    /// `"x"^^rdf:dirLangString` without its language tag, itself or inside triple terms at any
+    /// depth: no literals, but earlier versions stored and exported them. `None`: it holds
+    /// none, and stays as it is.
+    pub fn untagged_as_plain(self) -> Option<Term> {
+        let (mut innermost, mut around) = (self, Vec::new());
+        while let TermRef::Triple(triple) = innermost {
+            around.push(triple);
+            innermost = triple.object.as_ref();
+        }
+        let TermRef::Literal(literal) = innermost else {
+            return None;
+        };
+        if literal.language().is_some() || DatatypeRef::new(literal.datatype()).is_ok() {
+            return None;
+        }
+        let plain = Term::from(Literal::new_simple_literal(literal.value()));
+        Some(around.into_iter().rev().fold(plain, |object, triple| {
+            Triple::new(triple.subject.clone(), triple.predicate.clone(), object).into()
+        }))
     }
 }
 
@@ -464,7 +468,7 @@ impl Literal {
         let datatype = datatype.into().iri;
         Self {
             value: value.into(),
-            kind: if datatype == xsd::STRING {
+            kind: if datatype.as_ref() == xsd::STRING {
                 Kind::Simple
             } else {
                 Kind::Typed(datatype)
@@ -1547,6 +1551,51 @@ mod tests {
         let other = NamedNode::new_unchecked(format!("{}langstring", rdf::NAMESPACE));
         let literal = Literal::new_typed_literal("a", Datatype::new(other.clone()).unwrap());
         assert_eq!(literal.datatype(), other.as_ref());
+    }
+
+    /// Spec ([`TermRef::untagged_as_plain`]): a literal of either language datatype without its
+    /// tag is the plain string of its text, alone and as the innermost object of triple terms up
+    /// to the deepest; every other term is left as it is, one that only names such a datatype or
+    /// has it in its text too.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // what an earlier version stored
+    fn a_language_string_without_its_tag_is_the_plain_string() {
+        let node = |name: &str| NamedNode::new_unchecked(format!("urn:{name}"));
+        let within = |object: &Term, depth: usize| {
+            (0..depth).fold(object.clone(), |object, level| {
+                Triple::new(node(&format!("s{level}")), node("p"), object).into()
+            })
+        };
+        let depths = [0, 1, 2, crate::MAX_TRIPLE_TERM_DEPTH];
+        for value in ["x", "", "a\0b"] {
+            let plain = Term::from(Literal::new_simple_literal(value));
+            for datatype in [rdf::LANG_STRING, rdf::DIR_LANG_STRING] {
+                let datatype = Datatype::stored(datatype.into_owned());
+                let untagged = Term::from(Literal::new_typed_literal(value, datatype));
+                for depth in depths {
+                    let repaired = within(&untagged, depth).as_ref().untagged_as_plain();
+                    assert_eq!(repaired, Some(within(&plain, depth)), "{value:?}, {depth}");
+                }
+            }
+        }
+        let directed =
+            Literal::new_directional_language_tagged_literal("x", "ar", BaseDirection::Rtl);
+        for other in [
+            Term::from(Literal::new_simple_literal("x")),
+            Literal::new_simple_literal(format!("x\"^^{}", rdf::LANG_STRING)).into(),
+            Literal::new_typed_literal("x", xsd::TOKEN).into(),
+            Literal::new_language_tagged_literal("x", "en")
+                .unwrap()
+                .into(),
+            directed.unwrap().into(),
+            Term::from(rdf::LANG_STRING.into_owned()),
+            BlankNode::new_unchecked("b").into(),
+        ] {
+            for depth in depths {
+                let term = within(&other, depth);
+                assert_eq!(term.as_ref().untagged_as_plain(), None, "{other}, {depth}");
+            }
+        }
     }
 
     /// Spec ([`Literal::with_value`]): only the lexical form changes, for every kind of

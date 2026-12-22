@@ -1205,7 +1205,7 @@ impl Graphs for OneGraph<'_> {
 ///
 /// Necessary for following from the other facts, not sufficient: the premises may hold
 /// only through the fact itself (`C ⊑ D`, `D ⊑ C`, `a : C` gives `a : D`, which gives
-/// `a : C` back). [`independently_derived`] decides.
+/// `a : C` back). `independently_derived_run` decides.
 ///
 /// It counts on `poll` ([`Poller`], one per parallel task) each unit it attempts, found or
 /// not: the fact, each producer, each search and each fact a search scans. [`ReadStopped`]
@@ -1304,22 +1304,8 @@ pub fn derived_otherwise<S: Source + ?Sized>(
 ///
 /// `Ok(None)` where the cone reaches a schema fact or passes `limit` facts: then the
 /// caller decides with the reader-free closure of the asserted facts without `fact`
-/// ([`closure_within`]), exact as well. Work: the cone's derivations; `limits` see its
-/// working set after each round, and stop it.
-pub fn independently_derived<S: Source + Sync + ?Sized>(
-    source: &S,
-    program: &GroundProgram,
-    axioms: &[Triple],
-    asserted: &(dyn Fn(Triple, &Poller<'_>) -> Result<bool, ReadStopped> + Sync),
-    fact: Triple,
-    limit: usize,
-    limits: Limits<'_>,
-) -> Result<Option<bool>, Stopped> {
-    let run = Run::new(limits);
-    independently_derived_run(source, program, axioms, asserted, fact, limit, &run)
-}
-
-/// [`independently_derived`] under one run's limits.
+/// ([`closure_within`]), exact as well. Work: the cone's derivations; `run` sees its
+/// working set after each round, and stops it.
 fn independently_derived_run<S: Source + Sync + ?Sized>(
     source: &S,
     program: &GroundProgram,
@@ -1359,7 +1345,7 @@ fn independently_derived_run<S: Source + Sync + ?Sized>(
 /// The facts of `candidates` (sorted, each asserted in the closure `source`) that follow
 /// from the closure's other facts without their own assertion, sorted, and those this
 /// can't decide, sorted. A one-step derivation from other facts ([`derived_otherwise`],
-/// checked in parallel) is necessary; [`independently_derived`] then decides each in
+/// checked in parallel) is necessary; `independently_derived_run` then decides each in
 /// turn. The undecided ones (their cone reaches a schema fact or passes `limit`) the
 /// caller decides with the closure of the asserted facts without each ([`closure_within`]).
 /// `limits` see the candidates' bytes before the checks, and each check's working set, and

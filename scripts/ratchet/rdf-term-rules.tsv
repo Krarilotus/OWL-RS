@@ -1,0 +1,2 @@
+file-steps	+1	the Binary RDF reader was one line below the step; checking a literal's datatype takes two
+lint-exceptions	+3	the three places that read a literal a store or a ruleset already holds use the unchecked datatype, which clippy.toml forbids everywhere else
