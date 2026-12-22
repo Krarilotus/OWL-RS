@@ -157,11 +157,6 @@ impl Atom {
             Kind::In => Atom::out(pred, CTerm::Y),
         })
     }
-
-    /// Whether the atom mentions the predecessor `y`.
-    pub fn about_y(self) -> bool {
-        !self.is_bottom() && self.term() == CTerm::Y
-    }
 }
 
 impl fmt::Debug for Atom {
@@ -303,7 +298,7 @@ mod tests {
         assert_eq!(order.max(&[pred, named, succ, fresh]), Some(succ));
         assert_eq!(order.max(&[pred, fresh]), Some(fresh));
         assert_eq!(order.max(&[pred, fresh, named]), Some(named));
-        assert_eq!(order.max(&[role, pred]).map(Atom::about_y), Some(true));
+        assert_eq!(order.max(&[role, pred]).map(Atom::term), Some(CTerm::Y));
         assert_eq!(order.max(&[]), None);
     }
 

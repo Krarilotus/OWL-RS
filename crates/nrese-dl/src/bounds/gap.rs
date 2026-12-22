@@ -13,11 +13,29 @@ use std::collections::BTreeMap;
 
 use hashbrown::{HashMap, HashSet};
 use nrese_owl::{Term, TermKind, Terms};
+use nrese_xsd::owl::{Datatype, LiteralError, Value};
 
 use super::program::Program;
 
 /// A fact: subject, predicate and object ids.
 pub type Triple = [Term; 3];
+
+/// Whether the literal `t` has a value of the OWL 2 datatype map: a datatype of the map and
+/// a lexical form of it (a valid value too large to represent here is still the map's).
+fn of_the_map(terms: &dyn Terms, t: Term) -> bool {
+    let datatype = terms.datatype(t);
+    let Some(datatype) = datatype.as_deref().and_then(Datatype::from_iri) else {
+        return false;
+    };
+    let Some(lexical) = terms.lexical(t) else {
+        return false;
+    };
+    let language = terms.language(t);
+    !matches!(
+        Value::parse(&lexical, datatype, language.as_deref()),
+        Err(LiteralError::IllTyped(_))
+    )
+}
 
 /// An atomic query: the instances of a class, the pairs of a property, or one fact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -105,11 +123,41 @@ pub struct Bounds {
 impl Bounds {
     /// The bounds from L's closure and U1's (each the input with what was derived;
     /// `program` is the U1 the upper one was computed with; `terms` tells literals).
+    ///
+    /// U1 compares the values of [`Program::compared_predicates`] by term, and equal data
+    /// values written two ways (`"07"` and `"7"` as `xsd:integer`) are two terms here: a key
+    /// over them makes two individuals one (OWL 2 Direct Semantics §2.3.5), which closures that
+    /// keep them apart miss. So where a compared predicate holds a literal in U1's closure,
+    /// these bounds prove no consistency and answer nothing exactly ([`Answer::Unbounded`]).
+    /// A caller whose closures and program read every literal by value (each value one term)
+    /// uses [`Bounds::new_by_value`].
     pub fn new(
         program: &Program,
         terms: &dyn Terms,
         lower: impl IntoIterator<Item = Triple>,
         upper: impl IntoIterator<Item = Triple>,
+    ) -> Self {
+        Self::build(program, terms, lower, upper, false)
+    }
+
+    /// [`Bounds::new`] for closures and a program whose literals the caller has read by value:
+    /// literals of one data value are one term in both closures and in the program's
+    /// constants, so U1's comparisons by term are comparisons by value.
+    pub fn new_by_value(
+        program: &Program,
+        terms: &dyn Terms,
+        lower: impl IntoIterator<Item = Triple>,
+        upper: impl IntoIterator<Item = Triple>,
+    ) -> Self {
+        Self::build(program, terms, lower, upper, true)
+    }
+
+    fn build(
+        program: &Program,
+        terms: &dyn Terms,
+        lower: impl IntoIterator<Item = Triple>,
+        upper: impl IntoIterator<Item = Triple>,
+        by_value: bool,
     ) -> Self {
         let names = &program.names;
         let mut classes: HashSet<Term> = program.signature.classes.iter().copied().collect();
@@ -151,7 +199,21 @@ impl Bounds {
             list.sort_unstable();
             list.dedup();
         }
+        let compared = program.compared_predicates();
+        let tested = program.range_tested();
+        let mut kept_apart = false;
+        // Read over U1's closure, not a list of the input's literals, so a literal a rule carries
+        // to a range-tested predicate (through a subproperty, say) is read there too.
+        let mut outside = false;
         for t in upper {
+            kept_apart |= !by_value && compared.contains(&t[1]) && literal(t[2]);
+            outside = outside
+                || (tested.contains(&t[1])
+                    && if literal(t[2]) {
+                        !of_the_map(terms, t[2])
+                    } else {
+                        !program.is_internal(t[2])
+                    });
             if t[1] == names.clash && t[2] == names.clash {
                 bounds.clashes.push(t[0]);
             } else if data.contains(&t[1])
@@ -166,6 +228,16 @@ impl Bounds {
         }
         bounds.clashes.sort_unstable();
         bounds.clashes.dedup();
+        if kept_apart {
+            // A comparison by term may miss an equality of values: nothing excluded, nothing proved.
+            bounds.proves = false;
+            bounds.incomplete = true;
+        }
+        if outside {
+            // A range of every value of the map that U1 dropped fails for this value
+            // ([`Program::range_tested`]): the ontology may be inconsistent.
+            bounds.proves = false;
+        }
         bounds
     }
 

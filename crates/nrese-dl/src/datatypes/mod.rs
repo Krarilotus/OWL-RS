@@ -10,10 +10,12 @@
 //!   component of data variables, clashes carrying dependency sets. The tableau merges equal
 //!   values and finds the components.
 
+mod json;
 mod ranges;
 #[cfg(test)]
 mod tests;
 mod theory;
 
+pub use json::json_lexical_space;
 pub use ranges::{Eval, Ranges};
 pub(crate) use theory::{DataVar, DatatypeTheory, Verdict};

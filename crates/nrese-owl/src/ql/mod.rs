@@ -59,10 +59,6 @@ impl Atom {
             .collect()
     }
 
-    pub fn has_var(&self, var: u32) -> bool {
-        self.terms().contains(&QTerm::Var(var))
-    }
-
     /// The atom with each variable replaced as `map` says.
     pub fn map(&self, map: &impl Fn(QTerm) -> QTerm) -> Self {
         match self {

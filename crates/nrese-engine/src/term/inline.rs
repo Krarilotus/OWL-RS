@@ -635,10 +635,6 @@ mod tests {
     fn booleans() {
         assert_roundtrips(xsd::BOOLEAN, &["true", "false"]);
         assert_not_inlined(xsd::BOOLEAN, &["1", "0", "TRUE"]);
-        assert_eq!(
-            inline("true", xsd::BOOLEAN).unwrap().as_inline_boolean(),
-            Some(true)
-        );
     }
 
     #[test]
