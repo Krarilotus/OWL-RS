@@ -768,3 +768,20 @@ async fn a_value_of_an_undefined_datatype_under_its_range_leaves_the_consistency
     assert!(read.starts_with("sound-only; regime=owl2-dl"), "{read}");
     Ok(())
 }
+
+/// The range of a property without a value holds in every model, so data of another property
+/// beside it leave the store consistent and the read complete.
+#[tokio::test]
+async fn a_range_of_an_unused_property_says_nothing_beside_other_data()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut wrong = Vec::new();
+    for range in [":myType", "xsd:date"] {
+        let data = format!(":birth rdfs:range {range} . :age a owl:DatatypeProperty . :p :age 5 .");
+        let told = told_of(&data).await?;
+        if told != ("consistent".into(), "complete; regime=owl2-dl".into()) {
+            wrong.push(format!("{range}: {told:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}

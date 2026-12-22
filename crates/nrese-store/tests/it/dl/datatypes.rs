@@ -353,7 +353,13 @@ fn an_ill_typed_literal_of_a_datatype_outside_the_map_leaves_no_proof() {
 /// literals denote, and two of its literals may denote one value or two). Each: its name, a
 /// store with a model under every reading, and the statements that make it depend. Each first
 /// store is told consistent but [`UNPROVED_FIRST`]'s, whose value the engines can't judge.
-const DEPENDS: [(&str, &str, &str); 12] = [
+const DEPENDS: [(&str, &str, &str); 13] = [
+    (
+        "an integer on an equivalent property",
+        ":born a owl:DatatypeProperty ; rdfs:range :myType . :alt a owl:DatatypeProperty ;
+         owl:equivalentProperty :born .",
+        ":a :alt 5 .",
+    ),
     (
         "an integer",
         ":born a owl:DatatypeProperty ; rdfs:range :myType .",
@@ -425,6 +431,9 @@ const DEPENDS: [(&str, &str, &str); 12] = [
 const UNPROVED_FIRST: &str =
     "a second of its values under a functional property, the datatype declared alone";
 
+/// Data of a property no axiom but its declaration names.
+const AGE: &str = ":age a owl:DatatypeProperty . :z :age 5 .";
+
 /// What a store may be told whose consistency depends on an undefined datatype.
 fn undecided(told: &str) -> bool {
     told.ends_with(" unknown; read not complete")
@@ -433,11 +442,15 @@ fn undecided(told: &str) -> bool {
 /// Spec (OWL 2 Direct Semantics §2.3, a datatype map being any that holds the axioms' datatypes):
 /// a store that has a model under one reading of `:myType` only isn't consistent for sure, nor
 /// inconsistent. So it isn't told either, nor a read of `:born` complete: in one commit, and
-/// where the last statements come in a commit after one that was told consistent.
+/// where the last statements come in a commit after one that was told consistent. Data of
+/// another property beside it change nothing.
 #[test]
 fn a_store_that_depends_on_an_undefined_datatype_is_told_neither() {
     let mut wrong = Vec::new();
-    for (name, before, last) in DEPENDS {
+    let beside = DEPENDS.map(|(name, before, last)| (name, format!("{before} {AGE}"), last));
+    let alone = DEPENDS.map(|(name, before, last)| (name, before.to_owned(), last));
+    for (name, before, last) in alone.iter().chain(&beside) {
+        let (name, before, last) = (*name, before.as_str(), *last);
         let once = told_after(name, &[before, last]);
         let dl = pipeline();
         insert(&dl, before).expect("a store with a model");
@@ -453,6 +466,123 @@ fn a_store_that_depends_on_an_undefined_datatype_is_told_neither() {
         };
         if !undecided(&once) || !undecided(&then) || !first_right {
             wrong.push(format!("{name}: once {once}; first {first}; then {then}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A property's range, or its being functional, says nothing while the property has no value: each
+/// store has a model under every reading of the datatype, whatever data other properties have.
+/// With a value of the datatype it depends on the reading, and without it again it doesn't.
+#[test]
+fn a_range_of_a_property_without_a_value_keeps_the_proof_beside_other_data() {
+    const CONSISTENT: &str = " consistent; read complete";
+    let mut wrong = Vec::new();
+    for (axioms, value) in [
+        (":born rdfs:range :myType .", r#":b :born "x"^^:myType ."#),
+        (
+            ":born rdfs:range xsd:date .",
+            r#":b :born "2001-01-01"^^xsd:date ."#,
+        ),
+        (
+            ":born rdfs:range :myType . :sub a owl:DatatypeProperty ; rdfs:subPropertyOf :born .",
+            r#":b :sub "x"^^:myType ."#,
+        ),
+        (
+            ":born rdfs:range :myType . :alt a owl:DatatypeProperty ;
+             owl:equivalentProperty :born .",
+            ":b :alt 5 .",
+        ),
+        (
+            ":myType a rdfs:Datatype . :born a owl:FunctionalProperty .",
+            r#":b :born "x"^^:myType , "y"^^:myType ."#,
+        ),
+        (
+            ":A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :born ;
+             owl:allValuesFrom :myType ] . :b a :A .",
+            r#":b :born "x"^^:other ."#,
+        ),
+    ] {
+        let dl = pipeline();
+        let mut step = |what: &str, update_text: &str, right: &dyn Fn(&str) -> bool| {
+            update(&dl, update_text).expect("a commit");
+            let got = told(&dl, axioms);
+            if !right(&got) {
+                wrong.push(format!("{axioms} {what}: {got}"));
+            }
+        };
+        let consistent = |told: &str| told.ends_with(CONSISTENT);
+        let value_free = format!("INSERT DATA {{ {DATA} {axioms} {AGE} }}");
+        step("without a value", &value_free, &consistent);
+        step("more data", "INSERT DATA { :c :age 6 }", &consistent);
+        step("a value", &format!("INSERT DATA {{ {value} }}"), &undecided);
+        step(
+            "the value gone",
+            &format!("DELETE DATA {{ {value} }}"),
+            &consistent,
+        );
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A member that needs a value of the property has one in every model, so its range says
+/// something though no value is stored. By the Direct Semantics:
+/// - an integer or any value under `:myType`: it depends on the datatype;
+/// - 5 under `xsd:date`: no date, so no model;
+/// - a value of the range's own datatype, needed or stored: a model, whatever `:myType` means.
+///
+/// The first two are never told consistent. The last is where the engines have the datatype's
+/// values (`xsd:integer`); elsewhere `unknown`, which claims nothing.
+#[test]
+fn a_range_of_a_property_with_a_value_no_statement_gives_is_judged() {
+    let member = |needs: &str| {
+        format!(
+            ":A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :born ; {needs} ] . \
+             :a a :A ."
+        )
+    };
+    let stored = |value: &str| format!(":a :born {value} .");
+    let mut wrong = Vec::new();
+    for (range, last, proved) in [
+        (":myType", member("owl:someValuesFrom xsd:integer"), false),
+        (
+            ":myType",
+            member(r#"owl:minCardinality "1"^^xsd:nonNegativeInteger"#),
+            false,
+        ),
+        (":myType", member("owl:hasValue 5"), false),
+        ("xsd:date", member("owl:hasValue 5"), false),
+        (":myType", member(r#"owl:hasValue "x"^^:myType"#), false),
+        ("xsd:date", member("owl:someValuesFrom xsd:date"), false),
+        (
+            "xsd:date",
+            member(r#"owl:hasValue "2001-01-01"^^xsd:date"#),
+            false,
+        ),
+        (":myType", stored(r#""x"^^:myType"#), false),
+        ("xsd:integer", member("owl:hasValue 5"), true),
+        (
+            "xsd:integer",
+            member("owl:someValuesFrom xsd:integer"),
+            true,
+        ),
+        ("xsd:integer", stored("5"), true),
+    ] {
+        let before = format!("{DATA} :born rdfs:range {range} . {AGE}");
+        let once = told_after(&last, &[&before, &last]);
+        let dl = pipeline();
+        insert(&dl, &before).expect("a store with a model");
+        let first = told(&dl, &last);
+        insert(&dl, &last).expect("the value");
+        let then = told(&dl, &last);
+        let right = |told: &str| match proved {
+            true => told.contains(" consistent; "),
+            false => undecided(told),
+        };
+        if !right(&once) || !right(&then) || !first.contains(" consistent; ") {
+            wrong.push(format!(
+                "{range}, {last}: once {once}; first {first}; then {then}"
+            ));
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
