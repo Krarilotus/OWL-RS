@@ -821,6 +821,57 @@ fn a_stopped_validation_returns_the_stop_not_a_report() {
     );
 }
 
+/// A pattern past the size limit of a compiled regular expression, and one within it. The value
+/// "a" matches neither.
+const PAST_THE_LIMIT: &str = "^([a-z]{1000}){1000}$";
+const WITHIN_THE_LIMIT: &str = "^b$";
+
+/// A SELECT constraint that the values of `ex:p` on `ex:a` violate by matching `pattern`, and an
+/// ASK validator that they violate by not matching it, each with whether the value "a" conforms.
+fn pattern_constraints(pattern: &str) -> [(String, bool); 2] {
+    let select = format!(
+        "ex:Select a sh:NodeShape ; sh:targetNode ex:a ; sh:sparql ex:Q .
+         ex:Q sh:select '''SELECT $this WHERE {{
+             $this <http://example.com/p> ?v FILTER REGEX(?v, \"{pattern}\") }}''' ."
+    );
+    let ask = format!(
+        "ex:C a sh:ConstraintComponent ; sh:parameter [ sh:path ex:checked ] ;
+           sh:validator [ a sh:SPARQLAskValidator ;
+             sh:ask '''ASK {{ FILTER REGEX($value, \"{pattern}\") }}''' ] .
+         ex:Ask a sh:PropertyShape ; sh:targetNode ex:a ; sh:path ex:p ; ex:checked true ."
+    );
+    [(select, true), (ask, false)]
+}
+
+/// Spec: a SHACL-SPARQL constraint whose query needs a regular expression past this engine's
+/// size limit has no verdict, so the validation has no report: it ends with an error that names
+/// the limit. A constraint within the limit gives its verdict.
+#[test]
+fn a_constraint_past_the_pattern_size_limit_ends_the_validation_with_no_report() {
+    let outcome = |shape: &str| {
+        let engine = engine("ex:a ex:p \"a\" .", shape);
+        let snapshot = engine.snapshot();
+        nrese_shacl::validate(
+            &snapshot,
+            &compiled(&snapshot),
+            DEFAULT,
+            &Resources::default(),
+        )
+    };
+    for (shape, _) in pattern_constraints(PAST_THE_LIMIT) {
+        let outcome = outcome(&shape);
+        assert!(
+            matches!(&outcome, Err(error) if error.to_string().contains("1 MiB")),
+            "{shape}: {outcome:?}"
+        );
+    }
+    for (shape, conforms) in pattern_constraints(WITHIN_THE_LIMIT) {
+        let report = outcome(&shape).expect("a report");
+        assert_eq!(report.conforms(), conforms, "{shape}");
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+    }
+}
+
 /// SHACL §1.5: a shapes graph with `sh:entailment E`, where the processor doesn't support E,
 /// makes the processor signal a failure: the report is no verdict (SYN-56, B-1401). The data
 /// conforms to the shape, so only the failure can make the report not conform.
