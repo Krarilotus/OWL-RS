@@ -694,16 +694,16 @@ fn failure_component(values: usize, named: bool) -> String {
 }
 
 /// The failures a validation keeps are charged once, and the report takes
-/// them over with their charge. 8192 failures of 85 bytes are charged 269 bytes each kept
-/// (the text's slot and the key's, each twice, the text and the key's one parameter):
-/// 2,203,648 bytes, which a 3 MiB envelope affords once (not twice). The report is
-/// returned, with every failure.
+/// them over with their charge. 8192 failures of 85 bytes are charged 133 bytes each kept
+/// (the text's slot twice and the text; no key, as nothing compares them): 1,089,536
+/// bytes, which a 1.5 MiB envelope affords once (not twice). The report is returned, with
+/// every failure.
 #[test]
 fn a_failure_report_that_fits_once_is_returned() {
     let store = engine("ex:b ex:q ex:c .", &failure_component(8192, false));
     let snapshot = store.snapshot();
     let resources = Resources {
-        memory: nrese_exec::Envelope::new(Some(3 << 20), None),
+        memory: nrese_exec::Envelope::new(Some(3 << 19), None),
         ..Resources::default()
     };
     let outcome = nrese_shacl::validate(&snapshot, &compiled(&snapshot), DEFAULT, &resources)
@@ -711,12 +711,12 @@ fn a_failure_report_that_fits_once_is_returned() {
     assert!(matches!(outcome, Ok((0, 8192))), "{outcome:?}");
 }
 
-/// Incremental: a change's validation keeps the failures of the state after, charged once,
-/// and matches the state before's against them by key in a charged map, making none of its
-/// own. 4096 failures in each state at the node the change has the walk evaluate, the same on
-/// both sides, so none is the change's: the later ones (1,101,824 bytes) and the map
-/// (696,320 bytes) fit a 2.25 MiB envelope at once; the later ones charged a second time
-/// would not.
+/// Incremental: a change's validation keeps the failures of the state after with their keys,
+/// charged once, and matches the state before's against them by key in a charged index,
+/// making none of its own. 4096 failures in each state at the node the change has the walk
+/// evaluate, the same on both sides, so none is the change's: the later ones (277 bytes
+/// each, 1,134,592) and the index (10 bytes each, 40,960) fit a 1.25 MiB envelope at once;
+/// the later ones charged a second time would not.
 #[test]
 fn a_change_s_failures_are_charged_once_beside_their_comparison() {
     let store = engine("ex:b ex:q ex:c .", &failure_component(4096, true));
@@ -732,7 +732,7 @@ fn a_change_s_failures_are_charged_once_beside_their_comparison() {
     let changed: Vec<_> = tx.inserted().collect();
     let after = tx.pending_snapshot();
     let resources = Resources {
-        memory: nrese_exec::Envelope::new(Some(9 << 18), None),
+        memory: nrese_exec::Envelope::new(Some(5 << 18), None),
         ..Resources::default()
     };
     let outcome = nrese_shacl::validate_changes(

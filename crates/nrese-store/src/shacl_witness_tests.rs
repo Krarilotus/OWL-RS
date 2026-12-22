@@ -319,6 +319,122 @@ fn a_data_change_that_leaves_a_failure_as_it_was_refuses_nothing() {
     }
 }
 
+/// A custom component ex:C whose validator fails once at each focus node, with the parameters
+/// `declarations` declares.
+fn component(declarations: &str) -> String {
+    format!(
+        "ex:C a sh:ConstraintComponent ; {declarations} ;
+            sh:nodeValidator [ a sh:SPARQLSelectValidator ;
+                sh:select '''SELECT $this ?failure WHERE {{ BIND(true AS ?failure) }}''' ] ."
+    )
+}
+
+/// Parent failure: a shapes change that gives ex:S's value for ex:C's optional parameter ex:p
+/// to its optional parameter ex:q instead makes another constraint (SHACL §6.2), with a
+/// failure of its own though its values are the same: refused under either policy, with it.
+#[test]
+fn a_switch_to_another_optional_parameter_refuses() {
+    let shapes = format!(
+        "{} ex:S a sh:NodeShape ; sh:targetNode ex:n5 ; ex:required ex:v ; ex:p ex:v .",
+        component(
+            "sh:parameter [ sh:path ex:required ] ,
+                [ sh:path ex:p ; sh:optional true ] , [ sh:path ex:q ; sh:optional true ]"
+        )
+    );
+    let update = format!(
+        "DELETE DATA {{ {} }} ; INSERT DATA {{ {} }}",
+        in_shapes("ex:S ex:p ex:v ."),
+        in_shapes("ex:S ex:q ex:v .")
+    );
+    for policy in POLICIES {
+        let dir = tempfile::tempdir().expect("dir");
+        let (store, pipeline) = store_under(&dir, ENFORCE, policy, &shapes, "");
+        let revision = store.current_revision();
+        assert_eq!(
+            refused_failures(write(&pipeline, &update)),
+            [AT_N5],
+            "{policy:?}"
+        );
+        assert_eq!(store.current_revision(), revision, "{policy:?}");
+    }
+}
+
+/// Parent failure: a shapes change that swaps the predicates of ex:C's two parameter
+/// declarations keeps the component's parameters and ex:S's values for them, so the same
+/// constraint and its failure: admitted and checked under either policy.
+#[test]
+fn a_redeclaration_of_the_same_parameters_refuses_nothing() {
+    let shapes = format!(
+        "{} ex:D1 sh:path ex:a . ex:D2 sh:path ex:b .
+        ex:S a sh:NodeShape ; sh:targetNode ex:n5 ; ex:a ex:v1 ; ex:b ex:v2 .",
+        component("sh:parameter ex:D1 , ex:D2")
+    );
+    let update = format!(
+        "DELETE DATA {{ {} }} ; INSERT DATA {{ {} }}",
+        in_shapes("ex:D1 sh:path ex:a . ex:D2 sh:path ex:b ."),
+        in_shapes("ex:D1 sh:path ex:b . ex:D2 sh:path ex:a .")
+    );
+    for policy in POLICIES {
+        let dir = tempfile::tempdir().expect("dir");
+        let (store, pipeline) = store_under(&dir, ENFORCE, policy, &shapes, "");
+        let revision = store.current_revision();
+        let answer = write(&pipeline, &update);
+        assert!(answer.is_ok(), "{policy:?}: {answer:?}");
+        assert_eq!(store.current_revision(), revision + 1, "{policy:?}");
+        assert_eq!(
+            store.published_receipt().kind(),
+            ReceiptKind::Checked,
+            "{policy:?}"
+        );
+    }
+}
+
+/// Parent failure: two node shapes reach ex:T, whose check fails at each focus node, from
+/// the objects of ex:p and of ex:q; a data change that swaps ex:s's objects for them leaves
+/// a failure at ex:x and one at ex:y on each side, so it refuses nothing, whichever shape
+/// the walk takes first: admitted and checked under either policy.
+#[test]
+fn a_data_change_that_swaps_two_failures_routes_refuses_nothing() {
+    let shapes = |first: &str, second: &str| {
+        format!(
+            "ex:A sh:targetObjectsOf {first} ; sh:property ex:T .
+            ex:B sh:targetObjectsOf {second} ; sh:property ex:T .
+            ex:T sh:path ex:r ; sh:sparql ex:Check .
+            ex:Check sh:select '''SELECT $this ?failure WHERE {{ BIND(true AS ?failure) }}''' ."
+        )
+    };
+    let update = "DELETE DATA { ex:s ex:p ex:x . ex:s ex:q ex:y } ;
+        INSERT DATA { ex:s ex:p ex:y . ex:s ex:q ex:x }";
+    for (order, shapes) in [
+        ("ex:A first", shapes("ex:p", "ex:q")),
+        ("ex:B first", shapes("ex:q", "ex:p")),
+    ] {
+        for policy in POLICIES {
+            let dir = tempfile::tempdir().expect("dir");
+            let (store, pipeline) = store_under(
+                &dir,
+                ENFORCE,
+                policy,
+                &shapes,
+                "ex:s ex:p ex:x ; ex:q ex:y .",
+            );
+            let revision = store.current_revision();
+            let answer = write(&pipeline, update);
+            assert!(answer.is_ok(), "{order}, {policy:?}: {answer:?}");
+            assert_eq!(
+                store.current_revision(),
+                revision + 1,
+                "{order}, {policy:?}"
+            );
+            assert_eq!(
+                store.published_receipt().kind(),
+                ReceiptKind::Checked,
+                "{order}, {policy:?}"
+            );
+        }
+    }
+}
+
 /// Control: a data change that gives ex:n5 its first value for ex:p0, where a check fails
 /// once per value, brings that failure: refused under either policy, with it.
 #[test]

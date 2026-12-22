@@ -19,7 +19,117 @@ const FAILURE: &str =
     "a SPARQL constraint at focus node <http://example.com/n5>: the query reported ?failure";
 
 pub(super) fn rows() -> impl Iterator<Item = Row> {
-    stops().into_iter().chain(failures())
+    stops()
+        .into_iter()
+        .chain(failures())
+        .chain(parameters())
+        .chain(routes())
+}
+
+/// The failure of a check that fails at every focus node, at ex:`node`.
+fn failure_at(node: &str) -> String {
+    format!(
+        "a SPARQL constraint at focus node <http://example.com/{node}>: the query reported ?failure"
+    )
+}
+
+// Spec (SHACL §6.2; design 9a §6.3): a component's constraint is its parameters with their
+// values, by parameter, whatever order they are declared in: a value that moves to another
+// optional parameter makes another constraint, whose failure is the change's; declarations
+// that swap their predicates keep the constraint, whose failure is not.
+fn parameters() -> [Row; 2] {
+    let component = |declarations: &str| {
+        format!(
+            "ex:C a sh:ConstraintComponent ; {declarations} ;
+                sh:nodeValidator [ a sh:SPARQLSelectValidator ;
+                    sh:select '''SELECT $this ?failure WHERE {{ BIND(true AS ?failure) }}''' ] ."
+        )
+    };
+    let optional = component(
+        "sh:parameter [ sh:path ex:required ] ,
+            [ sh:path ex:p ; sh:optional true ] , [ sh:path ex:q ; sh:optional true ]",
+    );
+    let switched = |value_for: &str| {
+        format!(
+            "{optional} ex:S a sh:NodeShape ; sh:targetNode ex:n5 ; \
+             ex:required ex:v ; {value_for} ex:v ."
+        )
+    };
+    let declared = |a: &str, b: &str| {
+        format!(
+            "{} ex:D1 sh:path {a} . ex:D2 sh:path {b} .
+            ex:S a sh:NodeShape ; sh:targetNode ex:n5 ; ex:a ex:v1 ; ex:b ex:v2 .",
+            component("sh:parameter ex:D1 , ex:D2")
+        )
+    };
+    let shapes_step = |shapes: String| Step {
+        shapes: Some(shapes),
+        ..Step::default()
+    };
+    let once = BTreeMap::from([(FAILURE.to_owned(), 1)]);
+    let row = |id, description, before: String, after: String, actual: BTreeMap<_, _>| {
+        let mut row = Row::new(
+            id,
+            description,
+            Case::new(&before, "", shapes_step(after)),
+            [],
+            [],
+        );
+        row.before_failures = once.clone();
+        row.after_failures = once.clone();
+        row.actual_failures = Some(actual);
+        row.for_shapes()
+    };
+    [
+        row(
+            "failure-optional-parameter-switched",
+            "A shapes change gives an optional parameter's value to another optional parameter.",
+            switched("ex:p"),
+            switched("ex:q"),
+            once.clone(),
+        ),
+        row(
+            "failure-parameters-redeclared",
+            "A shapes change swaps the predicates of two parameter declarations.",
+            declared("ex:a", "ex:b"),
+            declared("ex:b", "ex:a"),
+            BTreeMap::new(),
+        ),
+    ]
+}
+
+// Spec (design 9a §6.3): which earlier failures a change keeps doesn't depend on the order
+// its walk takes the shapes that reach them: two targets that swap their routes to a check
+// failing at each focus node leave a failure at ex:x and one at ex:y on each side.
+fn routes() -> [Row; 2] {
+    let shapes = |first: &str, second: &str| {
+        format!(
+            "ex:A sh:targetObjectsOf {first} ; sh:property ex:T .
+            ex:B sh:targetObjectsOf {second} ; sh:property ex:T .
+            ex:T sh:path ex:r ; sh:sparql ex:Check .
+            ex:Check sh:select '''SELECT $this ?failure WHERE {{ BIND(true AS ?failure) }}''' ."
+        )
+    };
+    let both = BTreeMap::from([(failure_at("x"), 1), (failure_at("y"), 1)]);
+    let row = |id, shapes: String| {
+        let mut swap = Step::insert("ex:s ex:p ex:y . ex:s ex:q ex:x .");
+        swap.remove = quads("ex:s ex:p ex:x . ex:s ex:q ex:y .");
+        let mut row = Row::new(
+            id,
+            "A data change swaps the objects through which two shapes reach a failing check.",
+            Case::new(&shapes, "ex:s ex:p ex:x . ex:s ex:q ex:y .", swap),
+            [],
+            [],
+        );
+        row.before_failures = both.clone();
+        row.after_failures = both.clone();
+        row.actual_failures = Some(BTreeMap::new());
+        row
+    };
+    [
+        row("failure-routes-swapped", shapes("ex:p", "ex:q")),
+        row("failure-routes-swapped-reversed", shapes("ex:q", "ex:p")),
+    ]
 }
 
 // Spec: a stop while evaluating either revision is the whole outcome.
