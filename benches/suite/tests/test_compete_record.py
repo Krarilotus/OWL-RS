@@ -304,6 +304,43 @@ class Repeats(unittest.TestCase):
         self.assertIn("varies", found["status"])
 
 
+class LoadSpans(unittest.TestCase):
+    """A load's time stands beside what it holds: two loads that hold different work have no ratio."""
+
+    def rows(self, tmp, ours, theirs):
+        writer = Writer(Path(tmp) / "results.csv")
+        for system, notes in (("nrese", ours), ("oxigraph", theirs)):
+            for run, note in enumerate(notes, start=1):
+                base = dict(date="d", host="h", runtime="docker", system=system, version="-", publish="free",
+                            workload="fast", tier="c~plain", regime="none", run=run)
+                writer.write(Result(**base, task="load", ms=1000.0 * run, note=note))
+                writer.write(Result(**base, task="query", item="q1", repeat=1, ms=10.0, rows=100))
+        return read(Path(tmp) / "results.csv")
+
+    def test_the_record_carries_each_load_s_note_and_a_failed_step_after_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rows = self.rows(tmp, ["load time: parsing, statistics; docker stats 9 MiB"] * 3,
+                             ["load time: parsing; optimize after it, 5 ms, not in this time",
+                              "load time: parsing; optimize after it, 5 ms, FAILED, not in this time",
+                              "load time: parsing; optimize after it, 6 ms, not in this time"])
+        found = compete.verdicts(compete.summarise_suite(rows))["oxigraph"]
+        self.assertEqual((found["load_ms"], found["nrese_load_ms"]), (2000.0, 2000.0))
+        self.assertIn("statistics", found.get("nrese_load_holds", ""))
+        self.assertIn("FAILED", found.get("load_holds", ""))
+
+    def test_a_ratio_of_loads_needs_the_same_declared_span(self):
+        alike, other = "load time: parsing, all indexes", "load time: parsing, all indexes, the statistics"
+        for ours, theirs, ratio in ((alike + "; docker stats 9 MiB", alike, True), (other, alike, False), ("", "", False)):
+            with self.subTest(ours=ours, theirs=theirs), tempfile.TemporaryDirectory() as tmp:
+                self.rows(tmp, [ours], [theirs])
+                (entry,) = versus.versus(Path(tmp))
+                if ratio:
+                    self.assertEqual(entry["load"], 1.0)
+                else:
+                    self.assertEqual(entry["load"], {"nrese_ms": 1000.0, "their_ms": 1000.0, "nrese_holds": ours.partition(": ")[2],
+                                                     "their_holds": theirs.partition(": ")[2]})
+
+
 class Checked(unittest.TestCase):
     """PROTOCOL.md section 2: a time counts only when its answer has been checked, by a known answer or a reference. The
     record names who checked NRESE's answer, or says "unchecked"; a ratio stands only between two checked answers."""
