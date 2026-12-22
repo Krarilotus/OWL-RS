@@ -15,7 +15,7 @@ An entry, per case (or workload tier) and comparator:
 | `checked` | per case: `answers.json` where its queries have captured verdicts; in a batch that recorded answers, `none: no verdict captured` where the case has none, so nothing of it is timed; `relation counts` for a rule engine's `reason` alone; `counts only` for a run that recorded no answers at all (timed by its counts, as compare and compete do) |
 | `timed` | queries both answered right and completely, of those both ran; for a rule engine, `reason` (its materialisation), timed only where its relation counts (`count:REL`) passed their checks |
 | `time` | NRESE / comparator: the sum of the timed queries' medians, its 95 % bootstrap interval |
-| `time_of` | beside a system that reasons when it is first asked (Jena's rules): what `time` is then, the load and every query's first execution, on both sides (until_answered) |
+| `time_of` | beside a system that reasons when it is first asked (Jena's rules): what `time` is then, everything from the load to every query's first execution, on both sides (until_answered) |
 | `verdict` | `win` (NRESE faster beyond max(10 %, spread) and 2 ms, the interval below 1), `loss` (the other way round), `tie`, or `no-verdict` (nothing timed both answered right) |
 | `load` | NRESE / comparator: the median load time, only where both sides' rows declare that it holds the same (`load time: ...` in their notes, adapters.py); else both times and what each holds, no ratio |
 | `memory` | NRESE / comparator: the median serve peak, with its kind, only where both sides' peaks are `anon-kernel` (memory in use, never cache: the owner's kind across systems, 13 Oct 2026); otherwise `refused`, naming the kinds, and no ratio (11 Nov 2026: `docker stats` counts active page cache, charged to whichever container touched a page first, and ranked engines differently on two hosts) |
@@ -51,14 +51,14 @@ def reasons_when_asked(system: str, regime: str) -> bool:
 
 
 def until_answered(rows: list[dict], cache: str) -> dict[str, float]:
-    """Per repetition of a system's rows, the ms until each query was answered once: the load, the count of every
-    statement where it ran, each query's first execution. That is where a system that reasons when it is first asked
+    """Per repetition of a system's rows, the ms until each query was answered once: the load, the server's start where
+    that is a step of its own, the count of every statement where it ran, each query's first execution. That is where a system that reasons when it is first asked
     has its rules, which neither its load nor its later executions hold. None for a repetition with a part missing."""
     total, seen, failed = defaultdict(float), defaultdict(set), set()
     for r in rows:
         query = r["task"] == "query" and not r["item"].startswith("clients-")
         if (r["status"] == "skipped" or (query and (r.get("cache") or "-") not in (cache, "-"))
-                or not (query or (r["task"] in ("load", "count") and not r["item"]))):
+                or not (query or (r["task"] in ("load", "restart", "count") and not r["item"]))):
             continue
         if r["status"] != "ok":
             failed.add(r["run"])
@@ -257,7 +257,8 @@ def versus(directory: Path, home_turfs: dict[str, str] | None = None) -> list[di
                  "checked": ("counts only" if not recorded else "answers.json" if checked
                              else "relation counts" if both == [REASON] else "none: no verdict captured"),
                  "timed": f"{len(timed)}/{len(both)}", "verdict": verdict, **({"time": time} if time else {}),
-                 **({"time_of": "the load and every query's first execution: it reasons when it is first asked"} if first else {})}
+                 **({"time_of": "the load, the server's start, the count where it ran and every query's first execution: "
+                                "it reasons when it is first asked"} if first else {})}
         load = ratio(nrese["load"], other["load"])
         if load is not None:
             held = span(ours), span(mine)
