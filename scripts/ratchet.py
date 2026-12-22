@@ -42,7 +42,7 @@ WORD = re.compile(r"\b[A-Za-z_]\w*\b")
 ITEM = re.compile(r"^[ \t]*pub(?:\([^)]*\))? (?:const |async |unsafe |extern \"C\" )*"
                   r"(?:fn|struct|enum|trait|type|const|static|union) (\w+)", re.M)
 USED = re.compile(r"#\[used\b[^\]]*\]\s*(?:#\[[^\]]*\]\s*)*pub(?:\([^)]*\))? static (\w+)")
-TEXT = re.compile(r"^[ \t]*(?:pub(?:\([^)]*\))? )?const \w+: [^=;]+? =\s*((?:\"(?:[^\"\\]|\\.)*\"|[^;\"])+);", re.M)
+TEXT = re.compile(r"^[ \t]*(?:pub(?:\([^)]*\))? )?const \w+: [^=;]+? =\s*((?:\"(?:[^\"\\]|\\.)*\"|[^;\"])+);", re.M | re.S)
 LINT = re.compile(r"#!?\[\s*(?:cfg_attr\([^\]]*?\b)?(?:allow|expect)\s*\(")
 FORBID = re.compile(r"#!\[forbid\([^)]*\bunsafe_code\b")
 CHARGED = re.compile(r"\bfn (\w*charged\w*)\s*[<(]")
