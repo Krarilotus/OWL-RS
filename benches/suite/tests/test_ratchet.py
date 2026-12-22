@@ -32,6 +32,10 @@ def grown(n):
     return "#[allow(dead_code)]\nfn f() {}\n" * n
 
 
+def long(lines):
+    return "// x\n" * lines
+
+
 def listed(*entries):
     return f"const GROUNDS_NOT_ASKED: [&str; {len(entries)}] = [\n" + "".join(f'    "{e}",\n' for e in entries) + "];\n"
 
@@ -101,7 +105,7 @@ class Ratchet(unittest.TestCase):
 
     def test_each_guarded_count_asks_for_its_reason_and_takes_it(self):
         # Each count grows by a number of its own, so none can stand for another.
-        files = {SRC + "long.rs": "// x\n" * 4801,  # one file, eight steps
+        files = {SRC + "long.rs": long(4801),
                  SRC + "texts.rs": "".join(f'const T{n}: &str = "one text \\\n over two lines";\n' for n in range(3)),
                  SRC + "items.rs": "pub fn lonely() {}\npub(crate) struct Alone;\npub const SINGLE: u8 = 1;\n",
                  SRC + "lints.rs": grown(2) + "#![expect(\n    dead_code)]\n#[cfg_attr(not(test), allow(x))]\n",
@@ -112,7 +116,7 @@ class Ratchet(unittest.TestCase):
                      "&mut Poll::unstopped()", '"https://example.org", NEVER', "crate::eval::NEVER", "&Poller::never()",
                      "&StopSource::none()", 'StopSignal::never("one row")', "'\"', Unmetered, '\"'",
                      "/* once */ NEVER_CANCELLED", "&|| false"))}
-        wanted = ["file-steps\t+8", "repeated-texts\t+2", "unused-public\t+3", "lint-exceptions\t+4",
+        wanted = ["large-file-lines\t+4201", "repeated-texts\t+2", "unused-public\t+3", "lint-exceptions\t+4",
                   "unsafe-sites\t+5", "crates-without-forbid\t+6", "charged\t+7", "opt-outs\t+9"]
         out = self.asks("asks", self.commit(files, self.base), *wanted)
         for named in (SRC + "long.rs", "one text", "lonely", "Alone", "SINGLE", SRC + "lints.rs", SRC + "unsafes.rs",
@@ -133,7 +137,7 @@ class Ratchet(unittest.TestCase):
     def test_what_does_not_grow_a_count_asks_nothing(self):
         self.passes("a fall", self.commit({SRC + "old.rs": None}, self.base))
         self.passes("none of these grows a count", self.commit({
-            SRC + "full.rs": "// x\n" * 600,  # a step is what passes 600 lines
+            SRC + "full.rs": long(600),
             SRC + "used.rs": "#[used]\npub static LONELY: u8 = 1;\n",  # exists to be found in a binary
             "crates/a/src/x_tests.rs": grown(3), "crates/a/tests/t.rs": grown(3),
             SRC + "inline.rs": "#[cfg(test)]\nmod tests {\n" + grown(3) + "}\n",
@@ -151,6 +155,48 @@ class Ratchet(unittest.TestCase):
             SRC + "names.rs": "// NEVER, || false\nfn f() { unreachable!(\"NEVER doesn't stop\") }\n"
                               'fn g() { h("NEVER https://x.org", "two\nlines, NEVER", r#"a "NEVER" b"#) }\n'
                               "/* NEVER /* nested */ and\n   Unmetered */\n"}, self.base))
+
+    def test_large_files_may_grow_by_25_lines_together_and_no_more_without_a_reason(self):
+        big, other, small, new = (SRC + name for name in ("big.rs", "other.rs", "small.rs", "new.rs"))
+        start = self.commit({big: long(1000), other: long(800), small: long(100)}, self.base)
+        self.on_line(start)
+        for name, files, growth in (
+                ("25 more", {big: long(1025)}, 0), ("26 more", {big: long(1026)}, 26),
+                ("26 more in two files", {big: long(1013), other: long(813)}, 26),
+                ("a file crosses 600 by 25", {small: long(625)}, 0), ("by 26", {small: long(626)}, 26),
+                ("a new file of 700", {new: long(700)}, 100),
+                ("moved from a large file into a small one", {big: long(700), new: long(300)}, 0),
+                ("one shrinks by more than another grows", {big: long(900), other: long(890)}, 0),
+                ("one shrinks by less than another grows", {big: long(990), other: long(850)}, 40)):
+            with self.subTest(name):
+                tip = self.commit(files, start)
+                self.asks(name, tip, f"large-file-lines\t+{growth}") if growth else self.passes(name, tip)
+
+    def test_growth_of_large_files_is_named_and_its_reason_covers_all_of_it(self):
+        start = self.commit({SRC + "big.rs": long(1000), SRC + "other.rs": long(800)}, self.base)
+        self.on_line(start)
+        out = self.asks("large: named", self.commit({SRC + "big.rs": long(1050), SRC + "other.rs": long(790)}, start),
+                        "large-file-lines\t+40")
+        for said in (f"+50 {SRC}big.rs, now 1050 lines\n", f"-10 {SRC}other.rs, now 790 lines\n", "owning place"):
+            self.assertIn(said, out, "SPEC large: what grew, what shrank, their length, and what the reason has to say")
+        for n, left in ((15, 25), (39, 1), (40, 0)):
+            tip = self.commit({reasons("x"): f"large-file-lines\t+{n}\tbig.rs is the owning place\n"})
+            self.asks("large: a part", tip, f"large-file-lines\t+{left}") if left else self.passes("large: all", tip)
+        many = {f"{SRC}x{n}.rs": long(601 + n) for n in range(12)}
+        out = self.asks("large: many", self.commit(many, start), "large-file-lines\t+78")
+        self.assertEqual([path for path in many if f" {path}, now " not in out], [], f"SPEC large: all named\n{out}")
+
+    def test_in_a_train_each_merge_has_its_own_25_lines(self):
+        one, two = (self.commit({SRC + name: long(620)}, self.base) for name in ("x.rs", "y.rs"))
+        train = self.merge(self.base, one, two)
+        self.passes("large: a train", train, landing=self.base)
+        self.asks("large: the same as one step", train, "large-file-lines\t+40")
+        more = self.merge(train, self.commit({SRC + "z.rs": long(626)}, self.base))
+        self.asks("large: a merge of its own", more, "large-file-lines\t+26", landing=self.base)
+
+    def test_a_reason_for_a_count_that_is_gone_covers_nothing_and_fails_nothing(self):
+        out = self.passes("gone count", self.commit({reasons("x"): "file-steps\t+1\tan old reason\n"}, self.base))
+        self.assertRegex(out, r"covers nothing .*file-steps", "SPEC gone count: it is printed as such")
 
     def test_the_list_of_grounds_not_asked_may_only_shrink(self):
         held = self.commit({LIST: listed("raw: consistency", "raw: input")}, self.base)
