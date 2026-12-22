@@ -7,7 +7,7 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use md5::{Digest, Md5};
 use nrese_rdf::Iri;
@@ -122,11 +122,14 @@ pub(crate) fn supported(expr: &Expression) -> bool {
     }
 }
 
+/// A pattern the rows of a query share; `None` if it doesn't compile.
+type SharedRegex = Option<Arc<Regex>>;
+
 /// Evaluates expressions; caches compiled regular expressions per query. Thread-safe, so
 /// parallel filters and aggregates share one.
 #[derive(Default)]
 pub struct Evaluator {
-    regexes: Mutex<HashMap<(String, String), Option<Regex>>>,
+    regexes: Mutex<HashMap<(String, String), SharedRegex>>,
     /// The query's `BASE`, against which `IRI()` resolves a relative IRI.
     base: Option<Iri<String>>,
     /// `NOW()`: one instant for the whole query, taken when first asked for.
@@ -256,13 +259,14 @@ impl Evaluator {
     }
 
     /// The compiled `pattern` with `flags`, cached per query; `None` if it doesn't compile.
-    /// A clone shares the compiled program, so matching runs outside the lock.
-    fn regex(&self, pattern: &str, flags: &str) -> Option<Regex> {
+    /// Shared, so matching runs outside the lock and the rows reuse the search tables: a clone
+    /// of the `Regex` itself would start with none.
+    fn regex(&self, pattern: &str, flags: &str) -> SharedRegex {
         self.regexes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .entry((pattern.to_owned(), flags.to_owned()))
-            .or_insert_with(|| compile_regex(pattern, flags))
+            .or_insert_with(|| compile_regex(pattern, flags).map(Arc::new))
             .clone()
     }
 
