@@ -1,5 +1,6 @@
 """What a case can check beyond a query's row count: a replayed log's answers in one digest
-(`log.answers`), and a query's whole answer (`answers.NAME`), benches/cases/README.md "Paths".
+(`log.answers`), and a query's whole answer (`answers.NAME`), benches/cases/README.md "Paths"; and
+the recall of a vector case, read from the same written answers.
 
     python -m unittest discover benches/suite/tests
 """
@@ -31,7 +32,7 @@ def digest(text: str) -> str:
 
 
 def measured(case: dict, queries: list[dict], files: dict[str, str] | None = None, stale: dict[str, str] | None = None,
-             routes: bool = True) -> tuple[dict, list[str]]:
+             routes: bool = True, expect: dict | None = None) -> tuple[dict, list[str]]:
     """The case measured by a perf lab that reports `queries` and, where it is asked for whole
     answers (`--results`), writes `files`; `stale`: answers an earlier run left there. The record,
     and the commands it was run with."""
@@ -53,7 +54,7 @@ def measured(case: dict, queries: list[dict], files: dict[str, str] | None = Non
 
         with patch.object(fast, "SCRATCH", scratch), patch.object(fast, "container", container), \
                 patch.dict(fast.OPTIONS, routes=routes):
-            return fast.measure(case, case["name"], 1, {}, {}, "none"), commands
+            return fast.measure(case, case["name"], 1, expect or {}, {}, "none"), commands
 
 
 REFUSAL = "SPARQL evaluation error: query memory budget exceeded: 2990 MiB in use, 128 MiB more requested, limit 3072 MiB"
@@ -138,6 +139,42 @@ class WholeAnswer(unittest.TestCase):
         for folder, name in checked:
             text = (ROOT / "benches/fast/queries" / folder / f"{name}.rq").read_text(encoding="utf-8")
             self.assertRegex(text, r"\bORDER BY\b", f"{folder}/{name}")
+
+
+class VectorRecall(unittest.TestCase):
+    """Spec: a vector case's recall is the share of the true nearest its own five queries found. A query
+    without an answer leaves it unjudged: failed, the run is failed; refused at its memory limit, it
+    is refused, never wrong; and an answer another run left is never taken for its own."""
+
+    CASE = {**CASE, "name": "knn", "queries": "@vectors-exact", "check": {"recall": ">= 1.0"}}
+    EXPECT = {f"nearest_{q}": [f"item{10 * q + i}" for i in range(10)] for q in range(5)}
+    FILES = {f"knn-{q}": "?item\n" + "".join(f"<http://example.org/fast/item{10 * q + i}>\n" for i in range(10))
+             for q in range(5)}
+
+    def record(self, error: str | None = None, files: dict | None = None, stale: dict | None = None) -> dict:
+        """The run whose fourth query gives `error` (None: all answer) and so writes nothing."""
+        queries = [{"name": f"knn-{q}", "rows": 10, "p50_ms": 1.0, "samples_ms": [1.0]} for q in range(5)]
+        written = dict(files or self.FILES)
+        if error:
+            queries[3] = {"name": "knn-3", "error": error}
+            del written["knn-3"]
+        return measured(self.CASE, queries, files=written, stale=stale, expect=self.EXPECT)[0]
+
+    def test_the_recall_of_answered_queries_is_judged(self):
+        record = self.record()
+        self.assertEqual((record["status"], record["result"]["recall"]), ("ok", 1.0))
+        missed = {**self.FILES, "knn-3": self.FILES["knn-3"].replace("item30>", "item99>")}
+        record = self.record(files=missed)
+        self.assertEqual((record["status"], record["result"]["recall"]), ("wrong", 0.98))
+
+    def test_a_query_without_an_answer_leaves_the_recall_unjudged(self):
+        for error, status in (("timeout after 120 s", "failed"), (REFUSAL, "query-memory-limit")):
+            for stale in ({}, self.FILES):
+                with self.subTest(status=status, old_answers=bool(stale)):
+                    record = self.record(error=error, stale=stale)
+                    self.assertEqual(record["status"], status)
+                    self.assertEqual([c["ok"] for c in record["checks"]], [None])
+                    self.assertTrue(any("knn-3" in note for note in record["notes"]), record["notes"])
 
 
 class FirstReads(unittest.TestCase):
