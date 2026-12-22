@@ -10,7 +10,8 @@ Growth is allowed, with its reason in a file of the package's own, scripts/ratch
     measure<tab>+n<tab>reason
 
 A step's cover is the sum of n over all reason files at its end minus the sum at its start, so an old reason
-covers nothing, edited or renamed. Delete old reason files in a change of their own.
+covers nothing, edited or renamed. Delete old reason files in a change of their own. Large files may grow by a
+few lines together without one (FREE); above that the reason covers the whole growth.
 
 One list may only shrink, and no reason helps: GROUNDS_NOT_ASKED, once the code has it.
 
@@ -30,9 +31,9 @@ from types import SimpleNamespace
 
 LINE = "refs/remotes/origin/refactor/engine-v2"
 SELF, REASONS = "scripts/ratchet.py", "scripts/ratchet/"
-STEP = 600
+STEP = 600  # a product file with more lines is large
 GUARDED = {
-    "file-steps": f"full {STEP}-line steps of product files",
+    "large-file-lines": f"product lines above the {STEP}th of their file",
     "repeated-texts": "text constants defined again",
     "unused-public": "public items named nowhere else",
     "lint-exceptions": "allow and expect attributes",
@@ -41,6 +42,8 @@ GUARDED = {
     "charged": 'functions with "charged" in the name',
     "opt-outs": "work that opts out of a stop or a charge",
 }
+FREE = {"large-file-lines": 25}
+WHY = {"large-file-lines": "<why this file is the owning place, or what the change does to split it>"}
 LIST, LIST_AT = "GROUNDS_NOT_ASKED", "crates/nrese-store/src/read_claim.rs"
 WORD = re.compile(r"\b[A-Za-z_]\w*\b")
 ITEM = re.compile(r"^[ \t]*pub(?:\([^)]*\))? (?:const |async |unsafe |extern \"C\" )*"
@@ -150,7 +153,7 @@ def count(files: dict[str, SimpleNamespace]) -> dict[str, Counter]:
     for path, file in files.items():
         if not is_product(path):
             continue
-        found["file-steps"][path] = max(len(file.lines) - 1, 0) // STEP
+        found["large-file-lines"][path] = max(len(file.lines) - STEP, 0)
         found["lint-exceptions"][path] = file.lints
         found["unsafe-sites"][path] = file.unsafe
         found["opt-outs"][path] = file.opt_outs
@@ -258,12 +261,15 @@ def judge(tip: str, base: str, landing: bool) -> int:
             old, new = counts[start][measure], counts[end][measure]
             growth, cover = new.total() - old.total(), sides[1][0][measure] - sides[0][0][measure]
             print(f"  {measure} {old.total()} -> {new.total()}" + (f", reasons for {cover}" if cover else ""))
-            if growth > max(cover, 0):
-                asked.append(f"{measure}\t+{growth - cover}\t<why>")
+            if growth > max(cover, FREE.get(measure, 0)):
+                asked.append(f"{measure}\t+{growth - cover}\t{WHY.get(measure, '<why>')}")
                 moved = sorted((new[k] - old[k], k) for k in new.keys() | old.keys() if new[k] != old[k])[::-1]
                 print(f"    {meaning}: {growth} more, and no reason for {growth - cover}")
-                print("".join(f"      {n:+} {key}\n" for n, key in moved[:10])
-                      + (f"      and {len(moved) - 10} more\n" if len(moved) > 10 else ""), end="")
+                large = measure == "large-file-lines"  # every file is named, with its new length
+                now = {p: f", now {len(files[end][p].lines)} lines" for _, p in moved if large and p in files[end]}
+                shown = moved if large else moved[:10]
+                print("".join(f"      {n:+} {key}{now.get(key, '')}\n" for n, key in shown)
+                      + (f"      and {len(moved) - 10} more\n" if len(moved) > len(shown) else ""), end="")
         old, new = (entries("\n".join(files[c][LIST_AT].lines) if LIST_AT in files[c] else "") for c in (start, end))
         if new is None and old is not None:
             raise ValueError(f"{LIST} is gone from {LIST_AT}; an empty one stays")
