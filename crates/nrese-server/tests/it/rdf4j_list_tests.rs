@@ -1,0 +1,225 @@
+//! RDF4J's lists (`GET /repositories`, `GET …/namespaces`) as SPARQL results XML, and the
+//! titles, prefixes and namespaces set for them. Spec: XML 1.0 §2.2 (`Char`: what a document
+//! may hold) and §2.11 (a raw CR reads as LF), and `docs/ops/http-api.md`, RDF4J protocol.
+
+use axum::Router;
+use axum::http::{Method, StatusCode};
+use nrese_rdf::Term;
+use nrese_reasoner::ReasonerConfig;
+use nrese_server::policy::PolicyConfig;
+use nrese_sparql_results::{QueryResultsFormat, QueryResultsParser, SliceQueryResultsParserOutput};
+use nrese_store::StoreConfig;
+use serde_json::json;
+
+use crate::rdf4j_protocol_tests::{REPO, send};
+use crate::support::{store_dir, test_app, test_app_with_store_config};
+
+const JSON: Option<&str> = Some("application/json");
+
+/// A list's rows as `format`, each the text of its `columns`. XML must be well-formed: of
+/// XML's characters only, and read by the results parser.
+async fn list(
+    app: &Router,
+    uri: &str,
+    format: QueryResultsFormat,
+    columns: [&str; 2],
+) -> Vec<[String; 2]> {
+    let accept = Some(format.media_type());
+    let (status, document) = send(app, Method::GET, uri, None, accept, "").await;
+    assert_eq!(status, StatusCode::OK, "{document}");
+    if format == QueryResultsFormat::Xml {
+        let foreign = document.chars().find(|c| {
+            !matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..)
+        });
+        assert_eq!(foreign, None, "{uri} isn't XML 1.0: {document:?}");
+    }
+    let parser = QueryResultsParser::from_format(format);
+    let SliceQueryResultsParserOutput::Solutions(rows) =
+        parser.for_slice(document.as_bytes()).unwrap()
+    else {
+        panic!("{uri} is no list: {document}");
+    };
+    rows.map(|row| {
+        let row = row.unwrap();
+        columns.map(|column| match row.get(column) {
+            Some(Term::Literal(literal)) => literal.value().to_owned(),
+            other => panic!("{uri}: {column} is {other:?}"),
+        })
+    })
+    .collect()
+}
+
+fn pairs(rows: &[(&str, &str)]) -> Vec<[String; 2]> {
+    rows.iter()
+        .map(|&(first, second)| [first.to_owned(), second.to_owned()])
+        .collect()
+}
+
+/// A store that already holds a title, a prefix or a namespace with a character XML 1.0
+/// can't carry still lists every entry: that character is U+FFFD in the XML form, and the
+/// JSON form gives the value as it is stored. Such a repository's other settings can still
+/// be changed.
+#[tokio::test]
+async fn stored_values_xml_cannot_carry_leave_the_lists_readable() {
+    let dir = store_dir().unwrap();
+    let app = || {
+        test_app_with_store_config(
+            StoreConfig::on_disk(dir.path()),
+            PolicyConfig::default(),
+            ReasonerConfig::default(),
+        )
+        .unwrap()
+    };
+    let kept = "/api/v1/repositories/kept";
+    {
+        let app = app();
+        let (status, text) =
+            send(&app, Method::PUT, kept, JSON, None, r#"{"title": "Kept"}"#).await;
+        assert_eq!(status, StatusCode::CREATED, "{text}");
+    }
+    // As an earlier version kept them: written into the files, as no route sets them.
+    std::fs::write(
+        dir.path().join("repositories/kept/repository.json"),
+        json!({"title": "a\u{1}b\u{FFFE}"}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("namespaces.json"),
+        json!({"ex": "http://e/", "p\u{1}": "http://p/", "q": "http://q/\u{1}x\u{FFFF}"})
+            .to_string(),
+    )
+    .unwrap();
+
+    let app = app();
+    let titles = ["id", "title"];
+    let bindings = ["prefix", "namespace"];
+    let namespaces = format!("{REPO}/namespaces");
+    let (xml, json) = (QueryResultsFormat::Xml, QueryResultsFormat::Json);
+    assert_eq!(
+        list(&app, "/repositories", xml, titles).await,
+        pairs(&[("nrese", "NRESE"), ("kept", "a\u{FFFD}b\u{FFFD}")])
+    );
+    assert_eq!(
+        list(&app, &namespaces, xml, bindings).await,
+        pairs(&[
+            ("ex", "http://e/"),
+            ("p\u{FFFD}", "http://p/"),
+            ("q", "http://q/\u{FFFD}x\u{FFFD}"),
+        ])
+    );
+    assert_eq!(
+        list(&app, "/repositories", json, titles).await,
+        pairs(&[("nrese", "NRESE"), ("kept", "a\u{1}b\u{FFFE}")])
+    );
+    assert_eq!(
+        list(&app, &namespaces, json, bindings).await,
+        pairs(&[
+            ("ex", "http://e/"),
+            ("p\u{1}", "http://p/"),
+            ("q", "http://q/\u{1}x\u{FFFF}"),
+        ])
+    );
+    let other = r#"{"query_timeout_ms": 5000}"#;
+    let (status, text) = send(&app, Method::PATCH, kept, JSON, None, other).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+}
+
+/// A title, prefix or namespace with a character XML 1.0 can't carry is refused where it is
+/// set, on every route that sets one: 400, naming the field and the character, nothing kept.
+#[tokio::test]
+async fn values_xml_cannot_carry_are_refused_when_set() {
+    let app = test_app().unwrap();
+    let v1 = "/api/v1/repositories";
+    let turtle = Some("text/turtle");
+    let plain = Some("text/plain");
+    let mut wrong = Vec::new();
+    for character in ['\u{1}', '\u{B}', '\u{1F}', '\u{FFFE}', '\u{FFFF}'] {
+        let code = format!("{:04X}", u32::from(character));
+        let title = json!({"title": format!("a{character}b")}).to_string();
+        let label = format!(
+            "[] a <http://www.openrdf.org/config/repository#Repository> ;\n\
+             <http://www.w3.org/2000/01/rdf-schema#label> \"a\\u{code}b\" .\n"
+        );
+        let iri = format!("http://e/{character}x");
+        // `p` and the character, percent-encoded.
+        let prefix = serde_urlencoded::to_string([("p", character.to_string())])
+            .unwrap()
+            .replace('=', "");
+        let (rdf4j, engine) = (
+            format!("{REPO}/namespaces"),
+            format!("{v1}/nrese/namespaces"),
+        );
+        let put = Method::PUT;
+        let cases = [
+            (&put, format!("{v1}/new"), JSON, &*title, "title"),
+            (&Method::PATCH, format!("{v1}/nrese"), JSON, &title, "title"),
+            (&put, "/repositories/new".into(), turtle, &label, "title"),
+            (&put, format!("{rdf4j}/ex"), plain, &iri, "namespace"),
+            (&put, format!("{engine}/ex"), plain, &iri, "namespace"),
+            (
+                &put,
+                format!("{rdf4j}/{prefix}"),
+                plain,
+                "http://e/",
+                "prefix",
+            ),
+            (
+                &put,
+                format!("{engine}/{prefix}"),
+                plain,
+                "http://e/",
+                "prefix",
+            ),
+        ];
+        for (method, uri, content_type, body, field) in cases {
+            let (status, text) = send(&app, method.clone(), &uri, content_type, None, body).await;
+            let detail = serde_json::from_str::<serde_json::Value>(&text)
+                .map(|problem| problem["detail"].as_str().unwrap_or_default().to_owned())
+                .unwrap_or_default();
+            let named =
+                detail.contains(&format!("the {field} ")) && detail.contains(&format!("U+{code}"));
+            if status != StatusCode::BAD_REQUEST || !named {
+                wrong.push(format!(
+                    "U+{code} {method} {uri} ({field}): {status} {text}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let json = QueryResultsFormat::Json;
+    assert_eq!(
+        list(&app, "/repositories", json, ["id", "title"]).await,
+        pairs(&[("nrese", "NRESE")])
+    );
+    let bound = list(
+        &app,
+        &format!("{REPO}/namespaces"),
+        json,
+        ["prefix", "namespace"],
+    )
+    .await;
+    let prefixes: Vec<&str> = bound.iter().map(|[prefix, _]| prefix.as_str()).collect();
+    assert_eq!(prefixes, ["owl", "rdf", "rdfs", "xsd"]);
+}
+
+/// The controls XML 1.0 can carry (tab, LF, CR) are taken in a title and read back as
+/// themselves: a CR as CR, not as the LF a raw one reads as.
+#[tokio::test]
+async fn a_title_with_line_ends_reads_back_from_the_xml_list_as_set() {
+    let app = test_app().unwrap();
+    let title = "one\rtwo\tthree\nfour";
+    let settings = json!({"title": title}).to_string();
+    let uri = "/api/v1/repositories/lines";
+    let (status, text) = send(&app, Method::PUT, uri, JSON, None, &settings).await;
+    assert_eq!(status, StatusCode::CREATED, "{text}");
+    assert_eq!(
+        list(
+            &app,
+            "/repositories",
+            QueryResultsFormat::Xml,
+            ["id", "title"]
+        )
+        .await,
+        pairs(&[("nrese", "NRESE"), ("lines", title)])
+    );
+}
