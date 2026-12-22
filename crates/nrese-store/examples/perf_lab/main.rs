@@ -2202,21 +2202,36 @@ mod results_tests {
         assert_eq!(names, ["q"], "the loaded store's alone");
     }
 
-    /// Spec: `cache_hits` tells whether the result cache answered a query's timed runs: the first
-    /// run of a query is none, whatever ran it again after its time was taken (its answer
-    /// written), and the same query asked again is one.
+    /// Spec: with `--cache-hits`, `cache_hits` tells how often the result cache answered a query's
+    /// timed runs. The first run of a query is no hit, whatever ran it again after its time was
+    /// taken (its answer written); the same query asked again is one; a warm-up's are not counted.
     #[test]
     fn a_query_s_cache_hits_are_those_of_its_timed_runs() {
         // Ten thousand pairs summed into one row: worth keeping.
         let heavy =
             "SELECT (SUM(STRLEN(CONCAT(STR(?a), STR(?b)))) AS ?n) { ?a <e:p> ?x . ?b <e:p> ?y }";
-        let once = ["--warmup", "0", "--runs", "1", "--cache-bytes", "default"];
-        let queries = [("a-first", heavy), ("b-again", heavy)];
-        let (ended, queries, _) = lab("hits", &queries, &once, &[]);
-        assert_eq!(ended, Ok(()));
-        let hits: Vec<_> = queries.iter().map(|q| q["cache_hits"].as_u64()).collect();
-        assert_eq!(hits[0], Some(0));
-        assert!(hits[1] > Some(0), "{hits:?}");
+        let hits = |warmup: &str, more: &[&str]| {
+            let mut args = vec![
+                "--warmup",
+                warmup,
+                "--runs",
+                "1",
+                "--cache-bytes",
+                "default",
+            ];
+            args.extend(more);
+            let queries = [("a-first", heavy), ("b-again", heavy)];
+            let (ended, queries, _) = lab("hits", &queries, &args, &[]);
+            assert_eq!(ended, Ok(()));
+            [0, 1].map(|i: usize| queries[i]["cache_hits"].as_u64())
+        };
+        let [first, again] = hits("0", &["--cache-hits"]);
+        assert_eq!(first, Some(0));
+        assert!(again > Some(0), "{again:?}");
+        // One timed run each, after three warm-ups that hit too (all but the very first).
+        assert_eq!(hits("3", &["--cache-hits"]), [again, again]);
+        // Reading them walks the whole cache just before a timed run: only where asked for.
+        assert_eq!(hits("0", &[]), [None, None]);
     }
 
     /// Spec: `--cache-bytes default` is the cache a store has that sets none.
