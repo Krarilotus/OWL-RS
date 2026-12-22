@@ -1640,8 +1640,6 @@ struct Context<'a> {
     graph: RefCell<GraphScope>,
     /// [`QueryOptions::as_written`].
     as_written: bool,
-    /// Whether the request asks for that itself, not the query by a search it may hold.
-    asked_as_written: bool,
     /// Whether the query's pattern draws a value anywhere ([`pushdown::draw`]), found by one
     /// walk where its mode is decided; `true` for a context made without a query, whose
     /// places then walk their part ([`Self::draws_in`]).
@@ -1870,7 +1868,6 @@ impl<'a> Context<'a> {
             named,
             store_default,
             as_written,
-            asked_as_written: options.as_written,
             draws: true,
             calls_required: false,
             spatial_rewrite: !options.geosparql_stated_only,
@@ -3931,9 +3928,9 @@ impl<'a> Context<'a> {
 
     /// Joins `triples` to `result`, a pattern connected to what is bound first, each by
     /// probing the index where the running result is small. No text search is among them:
-    /// [`Self::bgp`] splits those off ([`Self::searched`]), and in a query that may hold one,
-    /// evaluated as written ([`search::as_written`]), no other caller runs for a part that
-    /// may ([`search::may_hold`]).
+    /// [`Self::bgp`] splits those off ([`Self::searched`]), and no other caller runs for a
+    /// query that may hold one, which is evaluated as written ([`search::as_written`]), or
+    /// for a part that may ([`search::may_hold`]).
     fn bgp_from(
         &self,
         mut result: Solutions,

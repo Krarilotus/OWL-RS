@@ -32,7 +32,6 @@ use nrese_sparql_syntax::visit::Node;
 
 use super::exists::mentioned;
 use super::exists::reads_and_draws;
-use super::search::may_hold;
 use super::spatial::constant;
 use super::{Context, NativeResult, PROBE_FACTOR, Solutions, as_path, bound_variables, pushdown};
 
@@ -155,14 +154,6 @@ impl Context<'_> {
     }
 }
 
-/// The triples of a basic graph pattern.
-fn triples(pattern: &GraphPattern) -> Option<&[TriplePattern]> {
-    match pattern {
-        GraphPattern::Bgp { patterns } => Some(patterns),
-        _ => None,
-    }
-}
-
 /// Whether an ORDER BY inside `pattern` fixes the order of its rows.
 fn ordered(pattern: &GraphPattern) -> bool {
     match pattern {
@@ -209,14 +200,37 @@ fn reads_only_bound(read: &[Variable], certain: &[Variable], seed: &Solutions) -
         .all(|v| seed.column(v).is_none() || certain.contains(v))
 }
 
+/// The triples of a basic graph pattern.
+fn triples(pattern: &GraphPattern) -> Option<&[TriplePattern]> {
+    match pattern {
+        GraphPattern::Bgp { patterns } => Some(patterns),
+        _ => None,
+    }
+}
+
 impl Context<'_> {
-    /// In a query evaluated as written for its search, the first of `inputs` that is a basic
-    /// graph pattern and may hold one: a join starts from its hits, and reads the plain basic
-    /// graph patterns beside it from the rows so far. That moves no triple between them.
-    fn search_among(&self, inputs: &[GraphPattern]) -> Option<usize> {
-        let searched = self.as_written && !self.asked_as_written && !inputs.iter().any(ordered);
-        let may = |p: &GraphPattern| matches!(p, GraphPattern::Bgp { .. }) && may_hold(p);
-        searched.then(|| inputs.iter().position(may)).flatten()
+    /// The join of `inputs` with the basic graph patterns it starts with read as one, up to the
+    /// first other input: the plain ones as part of the first that may hold a search, which so
+    /// starts their joins too. One that may hold a search itself, or a relation computed from
+    /// geometries, stays apart. `None` where nothing changes.
+    fn beside_a_search(&self, inputs: &[GraphPattern]) -> Option<GraphPattern> {
+        let run: Vec<&[TriplePattern]> = inputs.iter().map_while(triples).collect();
+        let may = |i: usize| super::search::may_hold(&inputs[i]);
+        let at = (0..run.len()).find(|&i| self.as_written && may(i))?;
+        let plain = |i: usize| {
+            i < run.len() && !may(i) && !run[i].iter().any(|triple| self.is_spatial(triple))
+        };
+        let beside: Vec<usize> = (0..run.len()).filter(|&i| plain(i)).collect();
+        if beside.is_empty() {
+            return None;
+        }
+        let parts = std::iter::once(&at).chain(&beside);
+        let patterns = parts.flat_map(|&i| run[i]).cloned().collect();
+        let mut out: Vec<GraphPattern> = Vec::with_capacity(inputs.len());
+        out.push(GraphPattern::Bgp { patterns });
+        let apart = |i: &usize| *i != at && !beside.contains(i);
+        out.extend((0..inputs.len()).filter(apart).map(|i| inputs[i].clone()));
+        Some(GraphPattern::join_all(out))
     }
 
     /// A cost estimate of `pattern` alone: the rows of its most selective triple pattern,
@@ -286,9 +300,11 @@ impl Context<'_> {
     /// shares a variable with the rows so far ([`connects`]) is taken before one that shares
     /// none; among the connected ones, in written order; a cross product only when nothing
     /// connected is left. Where every next input connects, that is the written order. Under
-    /// an `ORDER BY` inside, or as written, the rest go in written order. A search among the
-    /// inputs goes first ([`Self::search_among`]).
+    /// an `ORDER BY` inside, or as written, the rest go in written order.
     pub(super) fn join_inputs(&self, inputs: &[GraphPattern]) -> NativeResult<Solutions> {
+        if let Some(fewer) = self.beside_a_search(inputs) {
+            return self.eval(&fewer);
+        }
         let values = |p: &GraphPattern| matches!(p, GraphPattern::Values { .. });
         let candidates = || {
             inputs
@@ -297,29 +313,8 @@ impl Context<'_> {
                 .filter(|(_, input)| as_path(input).is_none())
         };
         let written = candidates().next().map_or(0, |(i, _)| i);
-        let search = self.search_among(inputs);
-        // Only plain groups beside the search, and it reads its own group alone: their triples
-        // join its hits in one go, as triples of one pattern do.
-        if let Some(at) = search
-            && let Some(mut parts) = triples(&inputs[at]).and_then(super::search::split)
-            && !inputs
-                .iter()
-                .flat_map(triples)
-                .flatten()
-                .any(|t| self.is_spatial(t))
-            && (inputs.iter().enumerate())
-                .all(|(i, p)| i == at || triples(p).is_some() && !may_hold(p))
-        {
-            let beside = inputs.iter().enumerate().filter(|&(i, _)| i != at);
-            parts
-                .1
-                .extend(beside.filter_map(|(_, p)| triples(p)).flatten().cloned());
-            return self.searched(parts, None, &mut Vec::new());
-        }
-        let fixed = search.is_none() && self.fixed(inputs);
-        let start = if let Some(search) = search {
-            search
-        } else if fixed {
+        let fixed = self.fixed(inputs);
+        let start = if fixed {
             written
         } else if let Some((i, _)) = candidates().find(|(_, input)| values(input)) {
             i
@@ -338,10 +333,7 @@ impl Context<'_> {
         };
         let rows = self.eval(first)?;
         let waiting = (0..inputs.len()).filter(|&i| i != start).collect();
-        // As written, an input is evaluated alone; beside a search, a plain pattern isn't.
-        let plain = |p: &GraphPattern| matches!(p, GraphPattern::Bgp { .. }) && !may_hold(p);
-        let alone = |p: &GraphPattern| self.as_written && (search.is_none() || !plain(p));
-        let step = |rows: Solutions, input: &GraphPattern| match (alone(input), as_path(input)) {
+        let step = |rows: Solutions, input: &GraphPattern| match (self.as_written, as_path(input)) {
             (_, Some(path)) => {
                 let reached = self.path_from(&rows, &path)?;
                 self.join(rows, reached)
