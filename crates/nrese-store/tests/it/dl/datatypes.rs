@@ -353,7 +353,7 @@ fn an_ill_typed_literal_of_a_datatype_outside_the_map_leaves_no_proof() {
 /// literals denote, and two of its literals may denote one value or two). Each: its name, a
 /// store with a model under every reading, and the statements that make it depend. Each first
 /// store is told consistent but [`UNPROVED_FIRST`]'s, whose value the engines can't judge.
-const DEPENDS: [(&str, &str, &str); 13] = [
+const DEPENDS: [(&str, &str, &str); 19] = [
     (
         "an integer on an equivalent property",
         ":born a owl:DatatypeProperty ; rdfs:range :myType . :alt a owl:DatatypeProperty ;
@@ -425,6 +425,43 @@ const DEPENDS: [(&str, &str, &str); 13] = [
         ":born a owl:DatatypeProperty . :p a owl:DatatypeProperty . :a a :A .",
         ":A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ;
          owl:someValuesFrom :myType ] .",
+    ),
+    (
+        "two of its values that may be one key of members of disjoint classes",
+        ":born a owl:DatatypeProperty . :myType a rdfs:Datatype . :K owl:hasKey ( :born ) .
+         :a a :K , :A . :b a :K , :B . :A owl:disjointWith :B .",
+        r#":a :born "x"^^:myType . :b :born "y"^^:myType ."#,
+    ),
+    (
+        "its value and an integer that may be one key of members of disjoint classes",
+        ":born a owl:DatatypeProperty . :myType a rdfs:Datatype . :K owl:hasKey ( :born ) .
+         :a a :K , :A ; :born 5 . :b a :K , :B . :A owl:disjointWith :B .",
+        r#":b :born "x"^^:myType ."#,
+    ),
+    (
+        "two of its values that may be one value of disjoint properties",
+        ":born a owl:DatatypeProperty ; owl:propertyDisjointWith :alt .
+         :alt a owl:DatatypeProperty . :myType a rdfs:Datatype .",
+        r#":a :born "x"^^:myType ; :alt "y"^^:myType ."#,
+    ),
+    (
+        "its value and an integer that may be one value of disjoint properties",
+        ":born a owl:DatatypeProperty ; owl:propertyDisjointWith :alt .
+         :alt a owl:DatatypeProperty . :myType a rdfs:Datatype .",
+        r#":a :born "x"^^:myType ; :alt 5 ."#,
+    ),
+    (
+        "a value that may be the one an empty class is defined by",
+        r#":born a owl:DatatypeProperty . :myType a rdfs:Datatype . :a :born "x"^^:myType .
+         :C rdfs:subClassOf owl:Nothing ."#,
+        r#":C owl:equivalentClass [ a owl:Restriction ; owl:onProperty :born ;
+         owl:hasValue "y"^^:myType ] ."#,
+    ),
+    (
+        "a value that may be the integer an empty class is defined by",
+        ":born a owl:DatatypeProperty . :myType a rdfs:Datatype . :C rdfs:subClassOf owl:Nothing ;
+         owl:equivalentClass [ a owl:Restriction ; owl:onProperty :born ; owl:hasValue 5 ] .",
+        r#":a :born "x"^^:myType ."#,
     ),
 ];
 
