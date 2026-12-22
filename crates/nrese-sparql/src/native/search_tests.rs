@@ -246,24 +246,29 @@ fn split_returns_none_for_plain_bgp_and_preserves_search_vocabularies() {
              SELECT ?o ?s WHERE { ?o bds:relevance ?s }"))
         .is_none()
     );
-    let (bds_searches, bds_rest) = split(&bgp(
+    let (bds_searches, bds_rest, bds_private) = split(&bgp(
         "PREFIX bds: <http://www.bigdata.com/rdf/search#> \
          SELECT ?s ?o ?r WHERE { ?o bds:search \"bridge\" ; bds:relevance ?r . ?s <http://e/l> ?o }",
     ))
     .expect("bds search");
     assert_eq!(bds_searches.len(), 1);
     assert_eq!(bds_rest.len(), 1);
+    assert!(bds_private.is_empty(), "{bds_private:?}");
 
-    let (jena_searches, jena_rest) = split(&bgp("PREFIX text: <http://jena.apache.org/text#> \
+    let (jena_searches, jena_rest, jena_private) =
+        split(&bgp("PREFIX text: <http://jena.apache.org/text#> \
          SELECT ?s WHERE { ?s text:query \"bridge\" }"))
-    .expect("jena search");
+        .expect("jena search");
     assert_eq!(jena_searches.len(), 1);
     assert_eq!(jena_rest.len(), 1);
+    // The literal and the property, neither named.
+    assert_eq!(jena_private.len(), 2, "{jena_private:?}");
 
-    let (luc_searches, luc_rest) =
+    let (luc_searches, luc_rest, luc_private) =
         split(&bgp("PREFIX luc: <http://www.ontotext.com/owlim/lucene#> \
          SELECT ?s ?r WHERE { ?s luc:anyIndex \"bridge\" ; luc:score ?r }"))
         .expect("luc search");
     assert_eq!(luc_searches.len(), 1);
     assert_eq!(luc_rest.len(), 1);
+    assert_eq!(luc_private.len(), 2, "{luc_private:?}");
 }

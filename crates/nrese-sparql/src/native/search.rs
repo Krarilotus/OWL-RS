@@ -247,18 +247,21 @@ fn luc(triple: &TriplePattern) -> Option<&str> {
     }
 }
 
-/// The searches among `triples` and the other triple patterns; `None` if there is no
+/// The searches among `triples`, the other triple patterns, and the variables made here for
+/// what a search leaves unnamed, which are no variables of the query; `None` if there is no
 /// search.
-pub(super) fn split(triples: &[TriplePattern]) -> Option<(Vec<Search>, Vec<TriplePattern>)> {
+pub(super) fn split(
+    triples: &[TriplePattern],
+) -> Option<(Vec<Search>, Vec<TriplePattern>, Vec<Variable>)> {
     if !triples
         .iter()
         .any(|t| is_jena(t) || bds_search(t).is_some())
     {
         return None;
     }
-    let (mut searches, triples) = match jena(triples) {
-        Some((searches, rest)) => (searches, std::borrow::Cow::Owned(rest)),
-        None => (Vec::new(), std::borrow::Cow::Borrowed(triples)),
+    let (mut searches, triples, private) = match jena(triples) {
+        Some((searches, rest, private)) => (searches, std::borrow::Cow::Owned(rest), private),
+        None => (Vec::new(), std::borrow::Cow::Borrowed(triples), Vec::new()),
     };
     let jena_searches = searches.len();
     for triple in triples.iter() {
@@ -304,7 +307,7 @@ pub(super) fn split(triples: &[TriplePattern]) -> Option<(Vec<Search>, Vec<Tripl
             _ => {}
         }
     }
-    Some((searches, rest))
+    Some((searches, rest, private))
 }
 
 /// The items of the RDF list `head` as the parser writes `( ... )` in a pattern
@@ -381,14 +384,19 @@ fn lucene(text: &str) -> (String, bool) {
 }
 
 /// The `text:query` patterns among `triples` as searches, each with the triple pattern
-/// that joins its literal to the subject (`?s <property> ?literal`), and the other triple
-/// patterns; `None` if there is none.
-fn jena(triples: &[TriplePattern]) -> Option<(Vec<Search>, Vec<TriplePattern>)> {
+/// that joins its literal to the subject (`?s <property> ?literal`), the other triple
+/// patterns, and the variables made for a literal or property without a name; `None` if
+/// there is none.
+fn jena(triples: &[TriplePattern]) -> Option<(Vec<Search>, Vec<TriplePattern>, Vec<Variable>)> {
     let (mut searches, mut joins, mut consumed) = (Vec::new(), Vec::new(), Vec::new());
+    let mut private = Vec::new();
     for (index, triple) in triples.iter().enumerate().filter(|(_, t)| is_jena(t)) {
         let n = searches.len();
-        let fresh =
-            |what: &str| nrese_sparql_syntax::internal::variable(&format!("text-{what}"), n);
+        let mut fresh = |what: &str| {
+            let made = nrese_sparql_syntax::internal::variable(&format!("text-{what}"), n);
+            private.push(made.clone());
+            made
+        };
         let variable = |term: &TermPattern| match term {
             TermPattern::Variable(v) => Some(v.clone()),
             _ => None,
@@ -461,7 +469,7 @@ fn jena(triples: &[TriplePattern]) -> Option<(Vec<Search>, Vec<TriplePattern>)> 
         .map(|(_, t)| t.clone())
         .chain(joins)
         .collect();
-    Some((searches, rest))
+    Some((searches, rest, private))
 }
 
 /// What a search ranks or selects among ([`crate::SearchScope`]): the dictionary's whole
