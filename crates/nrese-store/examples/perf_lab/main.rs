@@ -6,8 +6,9 @@
 //!     [--timeout-s 120] [--only SUBSTRING] [--label NAME] [--json OUT] [--baseline JSON] \
 //!     [--explain] [--qerror] [--format tsv|json|xml|csv] [--shapes FILE]
 //!     [--shacl-report FILE] [--reason MODE]
-//!     [--rules FILE.n3] [--reason-runs 1] [--results DIR] [--routes] [--commits FILE]
-//!     [--readers 0] [--clients N --duration-s 10] [--threads N] [--export FILE]
+//!     [--rules FILE.n3] [--reason-runs 1] [--results DIR] [--routes]
+//!     [--commits FILE [--first-read]] [--readers 0] [--clients N --duration-s 10] [--threads N]
+//!     [--export FILE]
 //!     [--canonicalize FILE]... [--prepare-vector-graph DIM:METRIC] [--read-graphs IRI,...]
 //!     [--replication COMMITS:QUADS [--store DIR] [--replication-probe swap-one]]
 //!     [--held-views N,...] [--staggered-views VIEWS:ROWS]
@@ -66,8 +67,10 @@
 //!   and phases in the report). `--commits FILE` applies one SPARQL update per line as a
 //!   commit through the mutation pipeline, which maintains the closure, with `--readers N`
 //!   threads running the query set meanwhile; after the commits the closure is computed
-//!   afresh and must have the same size. `--clients N` runs the query set on N threads for
-//!   `--duration-s`. `--threads N` sizes the thread pool (1: single-threaded). `--export`
+//!   afresh and must have the same size. A commit that is refused ends them, its time apart
+//!   (`refused_ms`). With `--first-read` the thread that commits runs one query of the set right
+//!   after each commit, timed apart (`first_reads`): what a reader waits for the new revision.
+//!   `--clients N` runs the query set on N threads for `--duration-s`. `--threads N` sizes the thread pool (1: single-threaded). `--export`
 //!   writes the store's statements, inferred ones included, as N-Triples (the closure the
 //!   stores without reasoning load). `--canonicalize` canonicalises blank nodes.
 //!   `--parse-turtle FILE` parses a Turtle file `--runs` times on one thread, nothing stored
@@ -459,6 +462,7 @@ struct Args {
     results: Option<PathBuf>,
     routes: bool,
     commits: Option<PathBuf>,
+    first_read: bool,
     readers: usize,
     clients: Vec<usize>,
     cache_bytes: usize,
@@ -518,6 +522,7 @@ fn parse_args() -> Result<Args, String> {
         results: None,
         routes: false,
         commits: None,
+        first_read: false,
         readers: 0,
         clients: Vec::new(),
         cache_bytes: 0,
@@ -591,6 +596,7 @@ fn parse_args() -> Result<Args, String> {
             }
             "--routes" => args.routes = true,
             "--commits" => args.commits = Some(value()?.into()),
+            "--first-read" => args.first_read = true,
             "--readers" => {
                 args.readers = value()?.parse().map_err(|e| format!("--readers: {e}"))?
             }
@@ -1707,10 +1713,13 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
                 Arc::new(ReasonerService::new(reasoner.clone())),
             )
         });
-        report.sections.push((
-            "commits",
-            modes::commits(&pipeline, file, &texts, args.readers)?,
-        ));
+        report.sections.extend(modes::commits(
+            &pipeline,
+            file,
+            &texts,
+            args.readers,
+            args.first_read,
+        )?);
         if let Some(program) = &program {
             // The maintained closure against one computed afresh, both as stored: the
             // report's count is the closure handed to the engine, which in compact mode

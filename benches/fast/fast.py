@@ -1199,6 +1199,17 @@ def shacl_report_counts(text: str) -> dict[str, int] | None:
     return {"values": values, "paths": paths}
 
 
+def log_answers(result: dict) -> str | None:
+    """A replayed log's answers in one digest (`log.answers`): every entry's name, its rows and,
+    where it answers one row, its first value, as the perf lab reports them for any case, so that
+    checking them runs nothing more. None where an entry failed, or without --routes (no values)."""
+    queries = result.get("queries") or []
+    if not OPTIONS["routes"] or not queries or any("error" in q for q in queries):
+        return None
+    text = "".join(f"{q['name']}\t{q['rows']}\t{q.get('value', '')}\n" for q in queries)
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
 def shacl_report_reading(path: Path) -> tuple[dict[str, int] | None, str]:
     """An invocation's SHACL report's counts (shacl_report_counts()), or None and why they're
     unknown: every way of not getting them (none written, not UTF-8, a failed read, not N-Triples
@@ -1262,7 +1273,10 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
         if "setup" in case:
             setup = ["/target/release/examples/perf_lab", *substitute(case["setup"], data, scratch)]
             script = f"rm -rf {scratch} && mkdir -p {scratch} && {' '.join(setup)} >/dev/null 2>&1 && "
-        if case.get("queries", "").startswith("@vectors"):
+        # A case that checks whole answers (`answers.NAME`) has each written, one more execution of the
+        # query after its timed ones; no other case does.
+        whole = any(path.startswith("answers.") for path in case.get("check", {}))
+        if whole or case.get("queries", "").startswith("@vectors"):
             command += ["--results", f"/out/results/{case['name']}"]
         samples_runs = []
         code = 0
@@ -1299,6 +1313,8 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
                 reporting = ["--shacl-report", f"/out/{report_nt.name}"] if shapes else []
                 if shapes:
                     made.append(report_nt)
+                for old in (SCRATCH / "results" / case["name"]).glob("*.out") if whole else ():
+                    old.unlink()  # an earlier process's answers are never this one's
                 # The setup (a store on disk) runs once; each repeat is a fresh process opening it.
                 shell = fresh + (script if index == 0 else "") + " ".join(f"'{c}'" for c in [*command, *reporting, *entry])
                 code, _, err, w = container(name, case["cap_gb"], ["bash", "-c", shell], case.get("env"), timeout=timeout_s)
@@ -1324,6 +1340,11 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
                 result["_page_cache"] = mode
                 if case.get("queries", "").startswith("@vectors") and code == 0:
                     result["recall"] = vector_recall(case, expect)
+                if case.get("queries") == "@cache-log":
+                    result["log"] = {"answers": log_answers(result)}
+                if whole:
+                    result["answers"] = {p.stem: file_digest(p)[:16]
+                                         for p in (SCRATCH / "results" / case["name"]).glob("*.out")}
                 observation = invocation_observation(case, result, err, identity)
                 if refused := refused_queries(result):
                     observation["refused"] = refused

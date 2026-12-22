@@ -90,6 +90,17 @@ Paths in a perf-lab result: `reason.inferred`, `reason.rounds`, `reason.p50_ms`,
 `whole_ms`, their telemetry's counters (`branch_points`, `clauses`, `nodes_created`, ...),
 `hash`.
 
+- `commits.refused_ms`: the time of the commit that was refused (it ends the commits, and is
+  none of `commits.p50_ms`'s).
+- `first_reads.p50_ms`, `first_reads.p99_ms`, `first_reads.rows`: with `--first-read`, the query
+  run right after each commit by the thread that committed, and the rows of all those reads.
+- `answers.QUERY`: a digest of the query's whole answer as it is written, in its order. For a
+  query whose `ORDER BY` fixes one answer: a tie it leaves open would make a legal answer wrong.
+  Writing it runs the query once more after its timed runs.
+- `log.answers`: a digest of a replayed log (`@cache-log`): every entry's rows and, of a one-row
+  answer, its value. Both are reported anyway, so the check runs nothing more; the content of the
+  longer answers is not in it.
+
 A perf-lab case timed by its load (`load_s`) has a second series, `ready` (per sweep entry,
 `ready ENTRY`): the load plus the planner statistics build the load command runs before it
 returns, where the side has one (the perf lab's `statistics_ms`, timed apart); a side without
