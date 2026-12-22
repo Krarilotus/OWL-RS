@@ -114,5 +114,82 @@ class CacheModes(unittest.TestCase):
         self.assertEqual(entry["memory"]["ratio"], 0.5)
 
 
+DL = {"name": "number", "semantics": "dl", "data": "dl-number n=4", "tool": "tableau", "repeat": 5, "cap_gb": 4,
+      "metric": "whole_ms", "check": {"answer": "expect.answer"}, "systems": ["hermit:dl", "konclude:dl"]}
+RULES = {"name": "closure", "semantics": "custom", "data": "graph nodes=4", "cap_gb": 6, "metric": "reason.p50_ms",
+         "args": ["--reason", "custom", "--reason-runs", "15"], "check": {"q.paths.value": "expect.path_pairs"},
+         "systems": ["nemo:custom"]}
+
+
+class Sides:
+    """Both sides of a reasoner comparison, scripted: each run of a side takes its next reading. `order` lists the
+    sides as they ran, `cases` the case each of NRESE's runs was given."""
+
+    def __init__(self, nrese, **others):
+        self.readings = {"nrese": iter(nrese), **{name: iter(found) for name, found in others.items()}}
+        self.order, self.cases = [], []
+
+    def run_case(self, case, label, rep):
+        self.order.append("nrese")
+        self.cases.append(case)
+        status, ms, answer = next(self.readings["nrese"])
+        (path,) = case.get("check") or {"answer": None}
+        checks = [{"path": path, "expected": answer, "got": answer, "ok": True}] if case.get("check") else []
+        return {"status": status, "metric": ms, "checks": checks, "notes": [], "result": {"answer": answer}}
+
+    def docker(self, argv, **kwargs):
+        done = subprocess.CompletedProcess(argv, 0, "", "")
+        if "batch" in argv:
+            mounts = dict(reversed(m.rsplit(":", 1)) for flag, m in zip(argv, argv[1:]) if flag == "-v")
+            manifest, results = (Path(mounts["/out"]) / argv[argv.index("batch") + i].removeprefix("/out/") for i in (1, 2))
+            rows = []
+            for line in manifest.read_text(encoding="utf-8").splitlines():
+                case, system, task, _ = line.split("\t")
+                self.order.append(system)
+                status, ms = next(self.readings[system])
+                rows.append("\t".join((case, system, task, status, str(ms), "")) + "\n")
+            results.write_text("".join(rows), encoding="utf-8")
+        elif any("nmo " in part for part in argv):
+            self.order.append("nemo")
+            ms, pairs = next(self.readings["nemo"])
+            done.stdout = f"Reasoning: {ms}ms\n{pairs}\n"
+        return done
+
+
+class Repeats(unittest.TestCase):
+    """PROTOCOL.md section 4: `--runs` independent repetitions of each side, interleaved, each round's order rotated by
+    one; a rule engine and a DL reasoner like any store."""
+
+    def test_each_dl_reasoner_and_nrese_are_measured_once_in_every_repetition(self):
+        sides = Sides([("ok", ms, "consistent") for ms in (3.0, 1.0, 2.0)],
+                      hermit=[("consistent", ms) for ms in (30, 10, 20)],
+                      konclude=[("consistent", ms) for ms in (6, 4, 5)])
+        found = competed(DL, 3, sides.run_case, sides.docker)[0]["comparisons"]["dl"]
+        self.assertEqual(found["nrese_ms"], 2.0)
+        self.assertEqual({name: r["ms"] for name, r in found["results"].items()}, {"hermit": 20.0, "konclude": 5.0})
+        self.assertEqual([r["ms"] for r in found["results"]["hermit"]["runs"]], [30.0, 10.0, 20.0])
+        self.assertEqual(sides.order, ["nrese", "hermit", "konclude", "hermit", "konclude", "nrese",
+                                       "konclude", "nrese", "hermit"])
+        # A repetition is a fresh process on NRESE's side too: its own repeats inside one would warm it alone.
+        self.assertEqual([(c["repeat"], c["cap_gb"]) for c in sides.cases], [(1, compete.DL_MEMORY_GB)] * 3)
+        self.assertIn("reading the file", found["span"])
+
+    def test_nemo_and_nrese_reason_once_in_every_repetition(self):
+        sides = Sides([("ok", ms, "42") for ms in (3.0, 1.0, 2.0)], nemo=[(30, 42), (10, 42), (20, 42)])
+        found = competed(RULES, 3, sides.run_case, sides.docker)[0]["comparisons"]["nemo:custom"]
+        self.assertEqual((found["reason_ms"], found["nrese_reason_ms"]), (20.0, 2.0))
+        self.assertEqual([r["ms"] for r in found["runs"]], [30.0, 10.0, 20.0])
+        self.assertEqual(sides.order, ["nrese", "nemo", "nemo", "nrese", "nrese", "nemo"])
+        self.assertEqual([c["args"][-2:] for c in sides.cases], [["--reason-runs", "1"]] * 3)
+        self.assertIn("loading", found["span"])
+
+    def test_repetitions_that_answer_differently_have_no_time(self):
+        # A time counts only with its answer: one that changes from run to run is no answer.
+        sides = Sides([("ok", 2.0, "42")] * 3, nemo=[(10, 42), (10, 42), (10, 41)])
+        found = competed(RULES, 3, sides.run_case, sides.docker)[0]["comparisons"]["nemo:custom"]
+        self.assertIsNone(found["reason_ms"])
+        self.assertIn("varies", found["status"])
+
+
 if __name__ == "__main__":
     unittest.main()
