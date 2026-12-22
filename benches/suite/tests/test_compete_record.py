@@ -36,6 +36,8 @@ def competed(case: dict, runs: int, run_case=None, docker=None, suite=None, fail
     suites = []
 
     def launch(start, command, **kwargs):
+        if command[0] == "git":
+            return start(command, **{k: v for k, v in kwargs.items() if k != "environ"})
         if any(str(part).endswith("suite.py") for part in command):
             suites.append(command)
             if failing:
@@ -61,7 +63,7 @@ def competed(case: dict, runs: int, run_case=None, docker=None, suite=None, fail
         (root / "scratch").mkdir()
         code = compete.compete(args)
         report = json.loads(next(root.glob("*/compete.json")).read_text(encoding="utf-8"))
-    return {**report["cases"][case["name"]], "exit": code}, suites
+    return {**report["cases"][case["name"]], "exit": code, "nrese": report.get("nrese")}, suites
 
 
 class FailedStart(unittest.TestCase):
@@ -427,6 +429,19 @@ class StoppedRuns(unittest.TestCase):
                 if not whole:
                     self.assertIn(f"{min(nrese, other)} of 3", entry["answers"])
                     self.assertIn(f"{min(nrese, other)} of 3", found["answers"])
+
+
+class TimedBuild(unittest.TestCase):
+    def test_the_record_names_the_build_it_timed_not_only_the_harness(self):
+        # A comparison job times the build of a named revision from a checkout that is another one.
+        def git(*argv):
+            return subprocess.run(["git", "-C", str(fast.ROOT), *argv], capture_output=True, text=True, check=True).stdout.strip()
+
+        revision = git("rev-parse", "HEAD")
+        with patch.dict("os.environ", {"NRESE_FAST_REVISION": revision}):
+            found, _ = competed({**DL, "systems": ["hermit:dl"]}, 1, *(lambda s: (s.run_case, s.docker))(
+                Sides([("ok", 2.0, "consistent")], hermit=[("consistent", 30)])))
+        self.assertEqual(found["nrese"], {"commit": revision, "tree": git("rev-parse", "HEAD^{tree}")})
 
 
 class Checked(unittest.TestCase):

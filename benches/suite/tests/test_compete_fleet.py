@@ -53,6 +53,7 @@ class CompeteJobs(unittest.TestCase):
         for job_argv in argv.values():
             self.assertEqual(job_argv[-5:], [REV, "mixed", job_argv[-3], "3", job_argv[-1]])
             self.assertIn("release-gate.sh build", job_argv[2])
+            self.assertIn('NRESE_FAST_REVISION="$rev"', job_argv[2])
             # The suite times through its own client, built before compete runs (compete passes --skip-build).
             self.assertLess(job_argv[2].index("benches/nrese-bench-harness/Cargo.toml"), job_argv[2].index("fast.py compete"))
 
