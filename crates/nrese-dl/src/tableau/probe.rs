@@ -98,7 +98,8 @@ pub struct Labels {
 }
 
 /// A probe's answer: `Inconsistent` refutes it (a subsumption or a type holds),
-/// `Consistent` comes with the model's labels.
+/// `Consistent` comes with the model's labels. So does `Unsupported` where the individuals' are
+/// wanted: of those only the `known` classes hold, for the model denies nothing.
 #[derive(Debug, Clone)]
 pub struct ProbeOutcome {
     pub answer: Answer,
@@ -258,8 +259,9 @@ impl Prepared {
     ) -> ProbeOutcome {
         let model = end == End::Model;
         let answer = answer_of(end, &self.program, engine);
-        let labels =
-            (answer == Answer::Consistent && model).then(|| self.labels_since(engine, want, since));
+        let told = answer == Answer::Consistent
+            || want.individuals && matches!(answer, Answer::Unsupported(_));
+        let labels = (told && model).then(|| self.labels_since(engine, want, since));
         let mut telemetry = engine.stats.clone();
         telemetry.total = started.elapsed();
         ProbeOutcome {

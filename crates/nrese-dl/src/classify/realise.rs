@@ -101,7 +101,8 @@ pub fn realise(ontology: &Ontology, options: &Options) -> Realisation {
         }
     };
     let mut work = Work::new(&r.taxonomy.classification, &individuals, options, deadline);
-    work.run(&program);
+    let two_kinds = prepared.diagnostics.iter().any(|d| d.joins_kinds());
+    work.run(&program, two_kinds);
     r.types = work
         .types
         .iter()
@@ -198,7 +199,8 @@ impl<'a> Work<'a> {
         }
     }
 
-    fn run(&mut self, program: &Prepared) {
+    /// Of a name of `two_kinds` the engines read one, so a type over it may not hold.
+    fn run(&mut self, program: &Prepared, two_kinds: bool) {
         let n = self.types.len();
         let config = self.deadline.config(&self.options.tableau);
         let want = Want {
@@ -210,17 +212,15 @@ impl<'a> Work<'a> {
             program.consistency_with_base(&config, want, self.options.reuse_model);
         self.stats.tests += 1;
         self.stats.work.accumulate(&out.telemetry);
-        match (&out.answer, &out.labels) {
-            (Answer::Consistent, Some(labels)) => {
-                for (a, label) in labels.individuals.iter().enumerate() {
-                    if let Some(label) = label {
-                        for &k in &label.known {
-                            self.prove(a, k);
-                        }
-                    }
+        for labels in out.labels.iter().filter(|_| !two_kinds) {
+            for (a, label) in labels.individuals.iter().enumerate() {
+                for &k in label.iter().flat_map(|label| &label.known) {
+                    self.prove(a, k);
                 }
-                self.observe(labels);
             }
+        }
+        match (&out.answer, &out.labels) {
+            (Answer::Consistent, Some(labels)) => self.observe(labels),
             (other, _) => {
                 self.incomplete.push(format!(
                     "the individuals' model not found ({}): {}",
