@@ -296,10 +296,16 @@ impl Datatype {
     }
 }
 
+/// Whether `iri` is a datatype literals have from their language tag: the one place that says.
+#[inline]
+fn needs_tag(iri: NamedNodeRef<'_>) -> bool {
+    iri == rdf::LANG_STRING || iri == rdf::DIR_LANG_STRING
+}
+
 impl<'a> DatatypeRef<'a> {
     /// `iri` unless it is a datatype literals have from their language tag.
     pub fn new(iri: NamedNodeRef<'a>) -> Result<Self, TermParseError> {
-        if iri == rdf::LANG_STRING || iri == rdf::DIR_LANG_STRING {
+        if needs_tag(iri) {
             return Err(TermParseError {
                 what: "datatype of a literal without a language tag",
                 text: iri.as_str().to_owned(),
@@ -363,23 +369,35 @@ impl TermRef<'_> {
     /// This term with the plain string `"x"` for `"x"^^rdf:langString` or
     /// `"x"^^rdf:dirLangString` without its language tag, itself or inside triple terms at any
     /// depth: no literals, but earlier versions stored and exported them. `None`: it holds
-    /// none, and stays as it is.
+    /// none, and stays as it is. Asked of every new statement, so that answer allocates
+    /// nothing.
+    #[inline]
     pub fn untagged_as_plain(self) -> Option<Term> {
+        let mut innermost = self;
+        while let TermRef::Triple(triple) = innermost {
+            innermost = triple.object.as_ref();
+        }
+        match innermost {
+            TermRef::Literal(LiteralRef {
+                value,
+                kind: KindRef::Typed(datatype),
+            }) if needs_tag(datatype) => Some(self.around(value)),
+            _ => None,
+        }
+    }
+
+    /// This term's triple terms around the plain string `value`.
+    #[cold]
+    fn around(self, value: &str) -> Term {
         let (mut innermost, mut around) = (self, Vec::new());
         while let TermRef::Triple(triple) = innermost {
             around.push(triple);
             innermost = triple.object.as_ref();
         }
-        let TermRef::Literal(literal) = innermost else {
-            return None;
-        };
-        if literal.language().is_some() || DatatypeRef::new(literal.datatype()).is_ok() {
-            return None;
-        }
-        let plain = Term::from(Literal::new_simple_literal(literal.value()));
-        Some(around.into_iter().rev().fold(plain, |object, triple| {
+        let plain = Literal::new_simple_literal(value).into();
+        around.into_iter().rev().fold(plain, |object, triple| {
             Triple::new(triple.subject.clone(), triple.predicate.clone(), object).into()
-        }))
+        })
     }
 }
 

@@ -78,12 +78,15 @@ pub enum EngineError {
 
 /// Refuses a new statement's `object` that is or holds an untagged language string
 /// ([`EngineError::UntaggedLanguageString`]).
+#[inline]
 pub(crate) fn check_tagged(object: nrese_rdf::TermRef<'_>) -> EngineResult<()> {
     match object.untagged_as_plain() {
         None => Ok(()),
-        Some(_) => {
-            let object = object.to_string().chars().take(300).collect();
-            Err(EngineError::UntaggedLanguageString(object))
-        }
+        Some(_) => Err(untagged(object)),
     }
+}
+
+#[cold]
+fn untagged(object: nrese_rdf::TermRef<'_>) -> EngineError {
+    EngineError::UntaggedLanguageString(object.to_string().chars().take(300).collect())
 }
