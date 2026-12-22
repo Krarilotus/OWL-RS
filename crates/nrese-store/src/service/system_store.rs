@@ -1,14 +1,20 @@
 //! A system or scratch store: the only store whose writes pass no validation gate.
 
-use crate::error::StoreResult;
+use std::sync::Arc;
+
+use crate::error::{StoreError, StoreResult};
 use crate::update::{SparqlUpdateRequest, UpdateExecutionReport};
-use crate::{GraphWriteReport, GraphWriteRequest, StoreConfig};
+use crate::{
+    CancellationToken, ClassificationReport, GraphWriteReport, GraphWriteRequest, PreparedQuery,
+    ReadContext, ReadScope, Runtime, ShaclValidation, ShaclValidationRequest, SparqlQueryRequest,
+    StatementPattern, StoreConfig, StoreMode,
+};
 
 use super::StoreService;
 
 /// A store for the server's own state (its access state, saved queries) or a scratch store
 /// (a draft's check), built by its own constructors and never from a repository's store. Its
-/// writes pass no gate; it reads as any store does ([`StoreService`]).
+/// writes pass no gate; it serves only the reads its users make, to them alone.
 ///
 /// It is built, not converted: a repository's store doesn't become one.
 ///
@@ -42,17 +48,21 @@ use super::StoreService;
 pub struct SystemStore(StoreService);
 
 impl SystemStore {
-    /// A system store over `config` ([`StoreService::new`]).
+    /// A scratch store over `config`, in memory: one on disk is refused
+    /// ([`StoreError::ScratchOnDisk`]), the server's own state opening only
+    /// [`SystemStore::beside`] its repository.
     pub fn new(config: StoreConfig) -> StoreResult<Self> {
+        if config.mode == StoreMode::OnDisk {
+            return Err(StoreError::ScratchOnDisk);
+        }
         StoreService::new(config).map(Self)
     }
 
-    /// A system store on resources shared with other stores ([`StoreService::with_runtime`]).
-    pub fn with_runtime(
-        config: StoreConfig,
-        runtime: std::sync::Arc<crate::Runtime>,
-    ) -> StoreResult<Self> {
-        StoreService::with_runtime(config, runtime).map(Self)
+    /// The system store of a server whose repository store has `repository`'s settings, on
+    /// `runtime`: in memory beside a repository in memory, else in the directory reserved
+    /// for it, `system` in the repository's data directory.
+    pub fn beside(repository: &StoreConfig, runtime: Arc<Runtime>) -> StoreResult<Self> {
+        StoreService::with_runtime(config_beside(repository), runtime).map(Self)
     }
 
     /// Applies an update with no gate, every graph.
@@ -70,13 +80,71 @@ impl SystemStore {
     ) -> StoreResult<GraphWriteReport> {
         self.0.graph_write_past_gates(request)
     }
+
+    // The reads of the access state and of a draft's check, as the store makes them.
+
+    pub(crate) fn statements(
+        &self,
+        read: &ReadContext<'_>,
+        pattern: &StatementPattern,
+    ) -> StoreResult<Vec<nrese_rdf::Quad>> {
+        self.0.statements(read, pattern)
+    }
+
+    pub(crate) fn maintenance_error(&self) -> Option<nrese_engine::EngineError> {
+        self.0.maintenance_error()
+    }
+
+    pub(crate) fn validate_shacl(
+        &self,
+        scope: &ReadScope,
+        request: &ShaclValidationRequest,
+        cancellation: &CancellationToken,
+    ) -> StoreResult<ShaclValidation> {
+        self.0.validate_shacl(scope, request, cancellation)
+    }
+
+    pub(crate) fn prepare_query(&self, request: &SparqlQueryRequest) -> StoreResult<PreparedQuery> {
+        self.0.prepare_query(request)
+    }
+
+    pub(crate) fn run_query(
+        &self,
+        prepared: &PreparedQuery,
+        cancellation: &CancellationToken,
+        out: impl std::io::Write,
+    ) -> StoreResult<()> {
+        self.0.run_query(prepared, cancellation, out)
+    }
+
+    pub(crate) fn rematerialise_until(
+        &self,
+        program: impl Into<nrese_reasoner::RuleProgram>,
+        stop: nrese_reasoner::eval::Stop<'_>,
+    ) -> StoreResult<crate::reasoning::MaterialisationReport> {
+        self.0.rematerialise_until(program, stop)
+    }
+
+    pub(crate) fn classify_until(
+        &self,
+        scope: &ReadScope,
+        stop: nrese_reasoner::eval::Stop<'_>,
+    ) -> StoreResult<ClassificationReport> {
+        self.0.classify_until(scope, stop)
+    }
 }
 
-impl std::ops::Deref for SystemStore {
-    type Target = StoreService;
-
-    fn deref(&self) -> &StoreService {
-        &self.0
+/// The settings of the system store beside a repository store with `repository`'s: its
+/// memory policy is the repository's (the operator's setting), never a default of its own
+/// that no setting reaches.
+pub(crate) fn config_beside(repository: &StoreConfig) -> StoreConfig {
+    let config = match repository.mode {
+        StoreMode::OnDisk => StoreConfig::on_disk(repository.data_dir.join("system")),
+        StoreMode::InMemory => StoreConfig::in_memory(),
+    };
+    StoreConfig {
+        process_memory_bytes: repository.process_memory_bytes,
+        ..config
     }
 }
 

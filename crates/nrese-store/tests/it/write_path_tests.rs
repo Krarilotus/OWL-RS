@@ -339,7 +339,9 @@ fn no_public_method_commits_outside_the_pipeline() {
 }
 
 /// The lines of source `name`, holding `text`, that write past the gates where `name` may
-/// not: a call of an ungated write (`*_ungated`) outside the listed callers.
+/// not: a call of an ungated write (`*_ungated`) outside the listed callers, or of the
+/// service's private writers past the gates (`*_past_gates`) outside the system store and
+/// the unit tests' shim.
 fn writes_past_the_gates(name: &str, text: &str) -> Vec<String> {
     const UNGATED_CALLERS: [&str; 15] = [
         "nrese-store/src/service.rs",
@@ -367,12 +369,36 @@ fn writes_past_the_gates(name: &str, text: &str) -> Vec<String> {
         // An access state from before ids, as an upgraded store holds it (SYN-64).
         "nrese-store/src/access/tests/identity.rs",
     ];
+    let lines: Vec<&str> = text.lines().collect();
+    // The service's unit-test shim: the line before the function's is `#[cfg(test)]`.
+    let in_test_shim = |at: usize| {
+        let signature = enclosing_fn(&lines, at);
+        let start = lines[..=at]
+            .iter()
+            .rposition(|line| line.trim_start() == signature)
+            .unwrap_or(0);
+        signature == "pub(crate) fn update_ungated("
+            && start > 0
+            && lines[start - 1].trim() == "#[cfg(test)]"
+    };
     let mut found = Vec::new();
-    for (at, line) in text.lines().enumerate() {
+    for (at, line) in lines.iter().enumerate() {
         let code = line.split("//").next().unwrap_or("");
-        if code.contains("_ungated(") && !code.contains("fn ") && !UNGATED_CALLERS.contains(&name) {
+        if code.contains("fn ") {
+            continue;
+        }
+        if code.contains("_ungated(") && !UNGATED_CALLERS.contains(&name) {
             found.push(format!(
                 "{name}:{}: an ungated write outside the store's own: {}",
+                at + 1,
+                line.trim()
+            ));
+        }
+        let past_gates_caller = name == "nrese-store/src/service/system_store.rs"
+            || name == "nrese-store/src/service.rs" && in_test_shim(at);
+        if code.contains("_past_gates(") && !past_gates_caller {
+            found.push(format!(
+                "{name}:{}: a write past the gates outside the system store: {}",
                 at + 1,
                 line.trim()
             ));

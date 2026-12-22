@@ -162,7 +162,7 @@ fn a_reused_name_starts_empty() {
 
     // C4: removed, the service restarted, then created again.
     let dir = tempfile::tempdir().unwrap();
-    let open = || SystemStore::new(StoreConfig::on_disk(dir.path())).unwrap();
+    let open = || super::durable(dir.path());
     let graph = {
         let control = enforcing(&open());
         control.apply(&alice, workspace("lab"), "start").unwrap();
