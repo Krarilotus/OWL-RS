@@ -339,7 +339,6 @@ struct HotNode {                     // expansion and blocking data only: one ca
     parent: u32, representative: u32, label: u32, first_edge: u32,
     last_edge: u32, todo: u32, existentials: u32, blocker: u32,
     depth: u32, nominal_level: u32, flags: u32, cold: u32,
-    blocking_hash: u128,
 }
 ```
 
