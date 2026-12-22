@@ -148,7 +148,13 @@ class Sides:
                 case, system, task, _ = line.split("\t")
                 self.order.append(system)
                 status, ms = next(self.readings[system])
+                if status == "killed":  # at the memory cap: the task it was on has no row
+                    done.returncode = 137
+                    break
                 rows.append("\t".join((case, system, task, status, str(ms), "")) + "\n")
+                if status == "timeout":  # Runner.java writes the row, then leaves the rest to a fresh JVM
+                    done.returncode = 3
+                    break
             results.write_text("".join(rows), encoding="utf-8")
         elif any("nmo " in part for part in argv):
             self.order.append("nemo")
@@ -174,6 +180,16 @@ class Repeats(unittest.TestCase):
         # A repetition is a fresh process on NRESE's side too: its own repeats inside one would warm it alone.
         self.assertEqual([(c["repeat"], c["cap_gb"]) for c in sides.cases], [(1, compete.DL_MEMORY_GB)] * 3)
         self.assertIn("reading the file", found["span"])
+
+    def test_a_reasoner_that_ran_out_of_time_never_ends_the_next_one(self):
+        # A reasoner behind one that timed out was recorded as a timeout of exactly the limit and never started.
+        sides = Sides([("ok", 2.0, "consistent")], hermit=[("timeout", 120003)], konclude=[("consistent", 500)],
+                      openllet=[("killed", None)])
+        case = {**DL, "systems": ["hermit:dl", "konclude:dl", "openllet:dl"]}
+        found = competed(case, 1, sides.run_case, sides.docker)[0]["comparisons"]["dl"]["results"]
+        self.assertEqual({name: (r["status"], r["ms"]) for name, r in found.items()},
+                         {"hermit": ("timeout", None), "konclude": ("consistent", 500.0), "openllet": ("memory-limit", None)})
+        self.assertEqual(sides.order, ["nrese", "hermit", "konclude", "openllet"])
 
     def test_nemo_and_nrese_reason_once_in_every_repetition(self):
         sides = Sides([("ok", ms, "42") for ms in (3.0, 1.0, 2.0)], nemo=[(30, 42), (10, 42), (20, 42)])
