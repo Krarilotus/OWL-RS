@@ -194,7 +194,14 @@ impl<'a> Driver<'a> {
                     self.profile.compile += program.compile_time();
                     Some(program)
                 }
-                Err(gave_up) => return Taxonomy::gave_up(gave_up),
+                // What was found so far holds; no test says more.
+                Err(gave_up) => {
+                    self.stopped |= gave_up.stopped;
+                    self.incomplete.push(gave_up.why.clone());
+                    let known = self.known.clone();
+                    let unknown = Verdict::Unknown(gave_up.why);
+                    return self.finish(&known, &lower_top, unknown, started);
+                }
             }
         } else {
             None
@@ -252,6 +259,7 @@ impl<'a> Driver<'a> {
                 full.as_ref().expect("non-exact program"),
                 base,
                 by_core.is_some(),
+                lower_top,
             )
         };
         self.finish(&subsumers, &top, consistency, started)
@@ -333,6 +341,7 @@ impl<'a> Driver<'a> {
         full: &'p Prepared,
         mut base: Option<Base<'p>>,
         consistency_by_core: bool,
+        lower_top: Vec<u32>,
     ) -> (Vec<Vec<u32>>, Vec<u32>) {
         super::trace("tableau programs");
         let tbox;
@@ -370,10 +379,7 @@ impl<'a> Driver<'a> {
                 Err(gave_up) => {
                     self.stopped |= gave_up.stopped;
                     self.incomplete.push(gave_up.why);
-                    return (
-                        self.known.clone(),
-                        self.top_known.take().unwrap_or_default(),
-                    );
+                    return (self.known.clone(), lower_top);
                 }
             };
             self.profile.compile += tbox.compile_time();
