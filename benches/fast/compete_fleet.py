@@ -25,11 +25,12 @@ from suitekit import hosts
 # The step: the gate's build of the revision (its directory by bin_of), then compete on that build.
 STEP = ('set -e; export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"; rev=$1; case=$2; systems=$3; runs=$4; '
         'export NRESE_GATE_DIR="$HOME/owlrs/$GATE_NAME" GATE="$HOME/owlrs/$GATE_NAME" GATE_BIN="$HOME/owlrs/gate-v2-bin"; '
-        'trap "bash scripts/release-gate.sh clean" EXIT; '
+        'trap "bash scripts/release-gate.sh clean; docker image rm nrese-bench/dl-reference:$GATE_NAME >/dev/null 2>&1 || true" EXIT; '
         'bash scripts/release-gate.sh build "$rev"; bin=$(. scripts/lib/gate-publish.sh; bin_of "$rev"); '
         'test -x "$bin/release/nrese-server" || { echo "no build of $rev at $bin"; exit 1; }; '
-        # The DL kit's image of this checkout, never an older one the host still has under its tag.
-        'if [ "$5" = dl ]; then docker build -q -t nrese-bench/dl-reference benches/reasoning/dl; fi; '
+        # The DL kit's image of this checkout, never an older one the host has under the shared tag, which stays as it is.
+        'if [ "$5" = dl ]; then export NRESE_DL_IMAGE="nrese-bench/dl-reference:$GATE_NAME"; '
+        'docker build -q -t "$NRESE_DL_IMAGE" benches/reasoning/dl; fi; '
         # The suite's client, where compete's suite run looks for it (CARGO_TARGET_DIR: the checkout's target).
         'bash scripts/cargo-guarded.sh build --release --locked --manifest-path benches/nrese-bench-harness/Cargo.toml; '
         'NRESE_TARGET_VOLUME="$bin" NRESE_FAST_RUNTIME=docker QUEUE_RESULTS="$FLEET_OUT/compete" '

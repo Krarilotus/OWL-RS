@@ -924,8 +924,9 @@ def ensure_data(spec: str) -> dict:
 
 @functools.cache
 def dl_image() -> str:
-    """The DL kit's reference image (benches/reasoning/dl), or its verified preserved alias here."""
-    return hosts.image("nrese-bench/dl-reference")
+    """The DL kit's reference image (benches/reasoning/dl), or its verified preserved alias here; the one a job
+    built for itself, where it names it (NRESE_DL_IMAGE)."""
+    return os.environ.get("NRESE_DL_IMAGE") or hosts.image("nrese-bench/dl-reference")
 
 
 def ensure_ore(name: str):
