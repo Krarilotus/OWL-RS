@@ -410,10 +410,12 @@ DatatypeTheory
     add_range(var, range, polarity, dep)
     add_not_equal(a, b, dep)
     check_until(component, stop) -> Sat | Clash(DepSetId) | Stopped
-    assign(component, stop) -> a value for each variable, for a model
+    assign(component, stop) -> a value for each variable, or none
 ```
 
 The tableau merges equal data values and walks the components; a literal is a range of one value.
+`assign` gives a model's values, and none where a sample of a variable's values misses or the
+search is stopped; the model then leaves the component out.
 
 - **Per connected component:** constraints are solved per component of data variables, not over the whole state at each literal.
 - **Value spaces** per the OWL 2 datatype map (W3C *OWL 2 Structural Specification*, §4):

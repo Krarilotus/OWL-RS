@@ -119,7 +119,9 @@ impl DatatypeTheory {
         });
     }
 
+    /// `a` and `b`, two variables, differ (the tableau clashes on a value unequal to itself).
     pub fn add_not_equal(&mut self, a: DataVar, b: DataVar, dep: DepSetId) {
+        debug_assert_ne!(a, b, "two variables");
         self.unequal.push((a.0, b.0, dep));
     }
 
