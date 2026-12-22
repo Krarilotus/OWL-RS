@@ -27,7 +27,7 @@ use nrese_sparql_syntax::{DEFAULT_MAX_NESTING, Query, SparqlParser};
 const STACK: usize = 2 << 20;
 
 /// Shapes whose length is not depth.
-const LONG: [&str; 9] = [
+const LONG: [&str; 10] = [
     "union",
     "groups",
     "and",
@@ -37,6 +37,7 @@ const LONG: [&str; 9] = [
     "values",
     "bind",
     "select",
+    "filters-search",
 ];
 
 /// Shapes whose length is depth.
@@ -171,6 +172,11 @@ fn query(shape: &str, n: usize) -> String {
         "sum" => format!(
             "SELECT * WHERE {{ ?s ?q ?o BIND(1{} AS ?sum) }}",
             " + 1".repeat(n)
+        ),
+        // Filters outside a subquery with a vector search, which all stay on top of its group.
+        "filters-search" => format!(
+            "SELECT * WHERE {{ {{ SELECT ?s ?o WHERE {{ ?s ?q ?o SERVICE <urn:nrese:vector:search> {{ ?o <urn:nrese:vector:near> \"[1]\" }} }} }} {} }}",
+            repeat(&|i| format!("FILTER(?s != <http://e/x{i}>) "))
         ),
         // Sibling SERVICE clauses beside a pattern, in one group.
         "services" => format!(
