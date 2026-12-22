@@ -90,6 +90,25 @@ def unsupported_mode(case: dict) -> str | None:
     return None
 
 
+def runner(case: dict, system: str, semantics: str, licensed: bool = False) -> tuple[str | None, str]:
+    """Which runner a comparator of the case goes to (`suite`, `dl`, `nemo`, `rewritten`), or None and why none does."""
+    hang = (case.get("hangs") or {}).get(f"{system}:{semantics}")
+    if hang:
+        return None, f"hangs: {hang}"  # known to hang: recorded as such, not run again
+    if system in LICENSED and not licensed:
+        return None, "licensed; fast.py compete --licensed"
+    if system in DL_SYSTEMS and semantics in ("dl", "el"):
+        return "dl", ""
+    if semantics == "rewritten":
+        return "rewritten", ""
+    if system == "nemo" and semantics == "custom":
+        return "nemo", ""
+    if system in SUITE_SYSTEMS and semantics in FAST_REGIMES:
+        mode = unsupported_mode(case)
+        return (None, f"{mode} has no suite runner yet") if mode else ("suite", "")
+    return None, "no runner for these semantics"
+
+
 def print_queries(case: dict) -> dict:
     """The case's queries printed by NRESE's OWL 2 QL printer in both forms
     (`ql_print_check`: each printed query run on a store without reasoning and its rows
@@ -505,17 +524,13 @@ def compete(args) -> int:
         dl: list[str] = []
         rewritten: list[str] = []
         for system, semantics in entries:
-            hang = (case.get("hangs") or {}).get(f"{system}:{semantics}")
-            if hang:
-                # A pair known to hang is recorded as such, not run again.
-                result["comparisons"][f"{system}:{semantics}"] = {"status": "hangs", "why": hang}
-                continue
-            if system in LICENSED and not licensed:
-                result["no_runner"].append(f"{system}:{semantics} (licensed; --licensed)")
-            elif system in DL_SYSTEMS and semantics in ("dl", "el"):
+            of, why = runner(case, system, semantics, licensed)
+            if of is None:
+                result["no_runner"].append(f"{system}:{semantics} ({why})")
+            elif of == "dl":
                 if not args.counts_only:
                     dl.append(system)
-            elif semantics == "rewritten":
+            elif of == "rewritten":
                 # The case's queries as NRESE's OWL 2 QL rewriter prints them (headline:
                 # property paths; secondary: VALUES lists of the hierarchy NRESE computed),
                 # never written by hand; NRESE runs the path form with reasoning off too.
@@ -528,14 +543,10 @@ def compete(args) -> int:
                     result["no_runner"].append(f"{system}:rewritten (no query set)")
                 else:
                     rewritten.append(system)
-            elif system == "nemo" and semantics == "custom":
+            elif of == "nemo":
                 if not args.counts_only:
                     result["comparisons"]["nemo:custom"] = nemo_custom(case)
-            elif system in SUITE_SYSTEMS and semantics in FAST_REGIMES and unsupported_mode(case):
-                result["no_runner"].append(f"{system}:{semantics} ({unsupported_mode(case)} has no suite runner yet)")
-            elif system in SUITE_SYSTEMS and semantics in FAST_REGIMES:
-                if args.counts_only:
-                    continue
+            elif not args.counts_only:
                 clients = "--clients" in case.get("args", [])
                 data = (case["name"],) if semantics == "closure" else (case["data"], *case.get("extra", []))
                 # Per case unless merged: each suite run holds the quiet slot for one case.
@@ -545,8 +556,6 @@ def compete(args) -> int:
                 if case not in group["cases"]:
                     group["cases"].append(case)
                 group["systems"].add(system)
-            else:
-                result["no_runner"].append(f"{system}:{semantics}")
         if dl:
             # NRESE under the same memory as the reference reasoners (and the same CPUs, DOCKER_CPUS).
             metric, record = nrese_metric({**case, "cap_gb": max(int(case["cap_gb"]), DL_MEMORY_GB)})
@@ -637,9 +646,6 @@ def print_case(name: str, result: dict):
             continue
         if semantics == "nemo:custom":
             print(f"  nemo (custom rules): {comparison}")
-            continue
-        if comparison.get("status") == "hangs":
-            print(f"  {semantics:<20} hangs: {comparison['why']}")
             continue
         if semantics.endswith(":rewritten"):
             print(f"  rewritten  {semantics.split(':')[0]:<9} {comparison['status']}: {comparison['why']}")

@@ -7,8 +7,7 @@ release gate's build of a named NRESE revision (NRESE_TARGET_VOLUME).
 One job per case and kind of comparator (the suite's stores, the DL kit's reasoners, Nemo's own program): every
 container of a job runs under its one declared memory and CPU count (fleet Spec 9, fast.run_args), NRESE's and
 its comparators' alike, so a job's systems compete on the same resources (benches/PROTOCOL.md). Writes each job's
-TOML into DIR and prints its id and memory, and what no job runs (licensed stores, rewritten query sets); nothing
-is submitted (`fleet submit DIR/*.toml`). Each job waits on free capacity (purpose background) and never starts
+TOML into DIR and prints its id and memory, and each comparator no job runs with its reason; nothing is submitted (`fleet submit DIR/*.toml`). Each job waits on free capacity (purpose background) and never starts
 after --start-within minutes; its results (compete.json, the suite's runs) are its fleet results.
 """
 from __future__ import annotations
@@ -22,7 +21,6 @@ import compete
 import fast
 import release_gate as rg
 from suitekit import hosts
-from suitekit.workloads import FAST_REGIMES
 
 # The step: the gate's build of the revision (its directory by bin_of), then compete on that build.
 STEP = ('set -e; export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"; rev=$1; case=$2; systems=$3; runs=$4; '
@@ -36,17 +34,12 @@ STEP = ('set -e; export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"; rev=$1; 
         'uv run --no-project python -B benches/fast/fast.py compete --cases "$case" --systems "$systems" --runs "$runs"')
 
 
-def kind(system: str, semantics: str) -> str | None:
-    """Which of compete's runners a comparator goes to; None for one these jobs don't run."""
-    if system in compete.LICENSED:
-        return None
-    if system in compete.DL_SYSTEMS and semantics in ("dl", "el"):
-        return "dl"
-    if system == "nemo" and semantics == "custom":
-        return "nemo"
-    if system in compete.SUITE_SYSTEMS and semantics in FAST_REGIMES:
-        return "suite"
-    return None
+def kind(case: dict, system: str, semantics: str) -> tuple[str | None, str]:
+    """Which of compete's runners a comparator goes to, or None and why these jobs don't run it."""
+    of, why = compete.runner(case, system, semantics)
+    if of == "rewritten":
+        return None, "rewritten queries: their printer takes other memory than the job declares"
+    return of, why
 
 
 def memory_gb(case: dict, of: str) -> int:
@@ -58,14 +51,17 @@ def memory_gb(case: dict, of: str) -> int:
 
 def jobs(cases: list[dict], nrese: str, *, runs: int, cpus: int, start_within_min: int, host: str | None, harness: str,
          systems: set[str] | None, est_min: int = 60) -> tuple[list[dict], list[str]]:
-    """The jobs for `cases` on NRESE revision `nrese`, and what no job runs ("CASE system:semantics")."""
+    """The jobs for `cases` on NRESE revision `nrese`, and what no job runs ("CASE system:semantics (why)")."""
     out, skipped = [], []
     for case in cases:
         kinds: dict[str, list[str]] = {}
-        for system, semantics in compete.comparators(case, systems):
-            of = kind(system, semantics)
+        declared = compete.comparators(case, systems)
+        if not declared:
+            skipped.append(f"{case['name']} (declares {'none of the systems asked for' if case['systems'] else 'no comparator'})")
+        for system, semantics in declared:
+            of, why = kind(case, system, semantics)
             if of is None:
-                skipped.append(f"{case['name']} {system}:{semantics}")
+                skipped.append(f"{case['name']} {system}:{semantics} ({why})")
             elif system not in kinds.setdefault(of, []):
                 kinds[of].append(system)
         for of, names in kinds.items():
