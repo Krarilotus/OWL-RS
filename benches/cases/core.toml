@@ -2877,7 +2877,7 @@ what = "what the result cache costs queries that never repeat: two stars, an OPT
 semantics = "none"
 data = "social people=300000"
 queries = "cache-never-repeated"
-args = ["--warmup", "0", "--runs", "1"]
+args = ["--warmup", "0", "--runs", "1", "--cache-hits"]
 sweep = [["--cache-bytes", "0"], ["--cache-bytes", "default"]]
 repeat = 5
 metric = "sum_p50_ms"

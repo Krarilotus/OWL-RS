@@ -76,7 +76,9 @@
 //!   every query measured as `NAME@STEM` (FILE's stem); a second file goes on from there. The
 //!   report's `states` tell what each measurement ran on (`modes::State`).
 //!   `--cache-bytes N` gives the store a result cache (0, the lab's default: none; `default`: the
-//!   one a store has that sets none); a query's `cache_hits` are those of its measured runs.
+//!   one a store has that sets none). `--cache-hits` reports what it answered in each query's
+//!   measured runs (`cache_hits`). The reading walks the whole cache just before them, outside
+//!   the time but not without effect on it, so only a case that needs it asks.
 //!   `--clients N` runs the query set on N threads for `--duration-s`. `--threads N` sizes the thread pool (1: single-threaded). `--export`
 //!   writes the store's statements, inferred ones included, as N-Triples (the closure the
 //!   stores without reasoning load). `--canonicalize` canonicalises blank nodes.
@@ -474,6 +476,7 @@ struct Args {
     readers: usize,
     clients: Vec<usize>,
     cache_bytes: usize,
+    cache_hits: bool,
     /// A durable store's automatic checkpoint threshold, in WAL bytes (unset: the default).
     checkpoint_after_wal_bytes: Option<u64>,
     duration: Duration,
@@ -535,6 +538,7 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
         readers: 0,
         clients: Vec::new(),
         cache_bytes: 0,
+        cache_hits: false,
         checkpoint_after_wal_bytes: None,
         duration: Duration::from_secs(10),
         threads: None,
@@ -616,6 +620,7 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
                     bytes => bytes.parse().map_err(|e| format!("--cache-bytes: {e}"))?,
                 }
             }
+            "--cache-hits" => args.cache_hits = true,
             "--checkpoint-after-wal-bytes" => {
                 args.checkpoint_after_wal_bytes = Some(
                     value()?
@@ -764,8 +769,8 @@ struct Measured {
     /// Page faults of the first execution, and the later executions' mean.
     first_faults: Option<u64>,
     faults: Option<u64>,
-    /// What the result cache answered in the measured runs (0 without one).
-    cache_hits: u64,
+    /// What the result cache answered in the measured runs (`--cache-hits`).
+    cache_hits: Option<u64>,
 }
 
 /// Runs the query `executions` times back to back under one timeout: the rows of an execution
@@ -849,7 +854,7 @@ fn measure(store: &StoreService, text: &str, args: &Args, batch: usize) -> Measu
                 error: Some(e.to_string()),
                 first_faults: None,
                 faults: None,
-                cache_hits: 0,
+                cache_hits: None,
             };
         }
     };
@@ -860,7 +865,7 @@ fn measure(store: &StoreService, text: &str, args: &Args, batch: usize) -> Measu
         error: None,
         first_faults: None,
         faults: None,
-        cache_hits: 0,
+        cache_hits: None,
     };
     // Page faults are read before the first execution, after it, and after the last sample,
     // never between two later samples: a read there (a /proc file on Linux) left the next
@@ -871,7 +876,7 @@ fn measure(store: &StoreService, text: &str, args: &Args, batch: usize) -> Measu
     let mut later_executions = 0u64;
     let mut hits = 0;
     for i in 0..args.warmup + args.runs {
-        if i == args.warmup {
+        if args.cache_hits && i == args.warmup {
             hits = store.query_cache_stats().hits;
         }
         let executions = if i >= args.warmup { batch } else { 1 };
@@ -902,7 +907,9 @@ fn measure(store: &StoreService, text: &str, args: &Args, batch: usize) -> Measu
             n => (end.saturating_sub(first) as f64 / n as f64).round() as u64,
         });
     }
-    measured.cache_hits = store.query_cache_stats().hits.saturating_sub(hits);
+    if args.cache_hits {
+        measured.cache_hits = Some(store.query_cache_stats().hits.saturating_sub(hits));
+    }
     measured.times.sort();
     measured
 }
@@ -1928,7 +1935,10 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
             Arc::new(ReasonerService::new(reasoner.clone())),
         )
     });
-    let mut states = vec![modes::State::loaded(&store)];
+    let mut states: Vec<modes::State> = pipeline
+        .iter()
+        .map(|_| modes::State::loaded(&store))
+        .collect();
     let rounds = (0..=args.then_commits.len()).flat_map(|round| {
         let set = files.iter().zip(&texts).enumerate();
         set.map(move |(i, (file, text))| (round, i == 0, file, text))
@@ -1991,7 +2001,10 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
             "{name:<28} {:>10} {p50:>11.2} {min:>10.2} {max:>10.2} {ratio:>9}",
             m.rows
         );
-        let mut extra = format!(",\n      \"cache_hits\": {}", m.cache_hits);
+        let mut extra = String::new();
+        if let Some(hits) = m.cache_hits {
+            extra.push_str(&format!(",\n      \"cache_hits\": {hits}"));
+        }
         if let Some(first) = m.first {
             extra.push_str(&format!(",\n      \"first_ms\": {:.3}", ms(first)));
         }
