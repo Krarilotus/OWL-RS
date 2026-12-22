@@ -1787,7 +1787,7 @@ pinned = "NRESE's answers, each equal term for term, in order, to Oxigraph 0.4.1
 [[case]]
 name = "q-after-commits"
 area = "query"
-what = "ordinary queries on a store as loaded and again after 1 small commit (@one), 100 (@hundred), and 2 more that replace a loaded title (@edited: a deletion lies in the index). Each commit adds a post that changes no answer, so a query's time against its own on the loaded store is the state's cost. Two groups, by name: untouched-* read only predicates that no commit writes, touched-* read some that every commit writes"
+what = "ordinary queries on a store as loaded (1 index run) and again after 1 small commit (@one: 2 runs), 100 (@hundred: only 4 runs, since small commits merge among themselves), and 2 more that replace a loaded title (@edited: 5 runs, a deletion among them). Each commit adds a post that changes no answer, so a query's time against its own on the loaded store is the state's cost. Two groups, by name: untouched-* read only predicates that no commit writes, touched-* read some that every commit writes"
 semantics = "none"
 data = "social people=300000"
 queries = "q-after-commits"
