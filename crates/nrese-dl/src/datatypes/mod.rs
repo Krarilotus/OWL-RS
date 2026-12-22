@@ -5,9 +5,10 @@
 //!   spaces (the OWL 2 datatype map), patterns and language ranges included, exact or
 //!   bounded both ways where a range can't be decided (datatypes outside the map, patterns
 //!   of binary data, more patterns than `MAX_PATTERNS`), and saying so;
-//! - [`DatatypeTheory`]: `add_literal`, `add_range` with polarity, `add_not_equal`,
-//!   `merge`, `min_cardinality`, and `check(component) -> Sat | Clash(DepSetId)`, solved
-//!   per connected component of data variables, clashes carrying dependency sets.
+//! - [`DatatypeTheory`]: `add_range` with polarity, `add_not_equal`, and
+//!   `check_until(component) -> Sat | Clash(DepSetId) | Stopped`, solved per connected
+//!   component of data variables, clashes carrying dependency sets. The tableau merges equal
+//!   values and finds the components.
 
 mod ranges;
 #[cfg(test)]

@@ -407,13 +407,13 @@ A component with its own interface, called by the tableau (D):
 
 ```text
 DatatypeTheory
-    add_literal(var, canonical_literal, dep)
     add_range(var, range, polarity, dep)
     add_not_equal(a, b, dep)
-    merge(a, b, dep)
-    min_cardinality(component)
-    check(component) -> Sat | Clash(DepSetId)
+    check_until(component, stop) -> Sat | Clash(DepSetId) | Stopped
+    assign(component, stop) -> a value for each variable, for a model
 ```
+
+The tableau merges equal data values and walks the components; a literal is a range of one value.
 
 - **Per connected component:** constraints are solved per component of data variables, not over the whole state at each literal.
 - **Value spaces** per the OWL 2 datatype map (W3C *OWL 2 Structural Specification*, §4):
