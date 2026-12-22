@@ -9,19 +9,27 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use nrese_exec::stop::StopSource;
 use nrese_reasoner::rulesets::Ruleset;
+use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
 
 use super::hooks;
 use crate::{
-    ReceiptKind, SparqlQueryRequest, SparqlUpdateRequest, StoreConfig, StoreError, StoreService,
+    MutationCommand, MutationPipeline, MutationTicket, ReceiptKind, Requester, SparqlQueryRequest,
+    SparqlUpdateRequest, StoreConfig, StoreError, StoreService,
 };
 
 const PREFIXES: &str = "PREFIX : <urn:case:> PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> ";
 
-fn update(store: &StoreService, data: &str) {
-    store
-        .update_ungated(&SparqlUpdateRequest::new(format!(
-            "{PREFIXES} INSERT DATA {{ {data} }}"
-        )))
+/// A commit through the mutation pipeline, with no reasoning.
+fn update(store: &Arc<StoreService>, data: &str) {
+    let reasoner = ReasonerService::new(ReasonerConfig::for_mode(ReasoningMode::Disabled));
+    MutationPipeline::new(Arc::clone(store), Arc::new(reasoner))
+        .apply(
+            MutationCommand::Update(SparqlUpdateRequest::new(format!(
+                "{PREFIXES} INSERT DATA {{ {data} }}"
+            ))),
+            &Requester::all(),
+            &MutationTicket::new(),
+        )
         .expect(data);
 }
 
@@ -43,7 +51,7 @@ struct Case {
     image: tempfile::TempDir,
     writable_dir: tempfile::TempDir,
     _primary_dir: tempfile::TempDir,
-    writable: StoreService,
+    writable: Arc<StoreService>,
     batch: nrese_engine::LogBatch,
     after: u64,
 }
@@ -54,15 +62,17 @@ fn case() -> Case {
         tempfile::tempdir().expect("writable directory"),
         tempfile::tempdir().expect("primary directory"),
     );
-    let writable = StoreService::new(StoreConfig::on_disk(writable_dir.path())).expect("writable");
+    let writable =
+        Arc::new(StoreService::new(StoreConfig::on_disk(writable_dir.path())).expect("writable"));
     update(&writable, ":a a :Dog . :Dog rdfs:subClassOf :Animal .");
     writable.use_reasoning_rules(Some(Ruleset::Rdfs.into()));
     writable.rematerialise(Ruleset::Rdfs).expect("closure");
     assert!(holds(&writable, ":a a :Animal"), "the closure");
     writable.backup_image(image.path()).expect("image");
     crate::restore_image(image.path(), primary_dir.path()).expect("restore the primary");
-    let primary =
-        StoreService::new(StoreConfig::on_disk(primary_dir.path())).expect("primary open");
+    let primary = Arc::new(
+        StoreService::new(StoreConfig::on_disk(primary_dir.path())).expect("primary open"),
+    );
     let after = writable.current_revision();
     assert_eq!(primary.current_revision(), after, "the image's revision");
     update(&primary, ":s :p :o .");
@@ -143,7 +153,7 @@ fn a_replica_applies_the_same_log() {
 #[test]
 fn a_replica_stopped_after_one_record_keeps_it_and_no_more() {
     let dir = tempfile::tempdir().expect("primary directory");
-    let primary = StoreService::new(StoreConfig::on_disk(dir.path())).expect("primary");
+    let primary = Arc::new(StoreService::new(StoreConfig::on_disk(dir.path())).expect("primary"));
     let replica = StoreService::new(StoreConfig {
         replica: true,
         ..StoreConfig::in_memory()
