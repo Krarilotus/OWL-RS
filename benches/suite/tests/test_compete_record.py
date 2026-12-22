@@ -20,6 +20,7 @@ import compete  # noqa: E402
 import fast  # noqa: E402
 from suitekit import driver, runtime, versus  # noqa: E402
 from suitekit.adapters import Step  # noqa: E402
+from suitekit.answers import TimingVerdicts  # noqa: E402
 from suitekit.schema import Result, Writer, read  # noqa: E402
 from suitekit.workloads import Plan  # noqa: E402
 
@@ -189,6 +190,60 @@ class Repeats(unittest.TestCase):
         found = competed(RULES, 3, sides.run_case, sides.docker)[0]["comparisons"]["nemo:custom"]
         self.assertIsNone(found["reason_ms"])
         self.assertIn("varies", found["status"])
+
+
+class Checked(unittest.TestCase):
+    """PROTOCOL.md section 2: a time counts only when its answer has been checked, by a known answer or a reference. The
+    record names who checked NRESE's answer, or says "unchecked"; a ratio stands only between two checked answers."""
+
+    def dl(self, nrese, check, **references):
+        case = {**DL, "check": check, "systems": [f"{name}:dl" for name in references]}
+        sides = Sides([nrese], **{name: [reading] for name, reading in references.items()})
+        return competed(case, 1, sides.run_case, sides.docker)[0]["comparisons"]["dl"]
+
+    def test_a_dl_answer_says_who_checked_it_and_has_a_ratio_only_with_a_checked_one(self):
+        ours, generated, pinned = ("ok", 2.0, "consistent"), {"answer": "expect.answer"}, {"answer": "consistent"}
+        for name, nrese, check, references, checked, ratios in (
+                ("no reference answered", ours, {}, {"hermit": ("timeout", 120000), "konclude": ("timeout", 120000)},
+                 "unchecked", {}),
+                ("a pinned answer may be NRESE's own", ours, pinned, {"hermit": ("timeout", 120000)}, "unchecked", {}),
+                ("the generator knows it", ours, generated, {"hermit": ("timeout", 120000)},
+                 "by the generator's known answer", {}),
+                ("one reference agrees", ours, {}, {"hermit": ("timeout", 120000), "konclude": ("consistent", 8)},
+                 "by konclude", {"konclude": 0.25}),
+                ("the references disagree", ours, {}, {"hermit": ("inconsistent", 4), "konclude": ("consistent", 8)},
+                 "disputed: differs from hermit", {}),
+                ("NRESE gave up", ("gave-up", None, "gave-up"), {}, {"konclude": ("consistent", 8)},
+                 "NRESE gave no answer (gave-up)", {})):
+            with self.subTest(name):
+                found = self.dl(nrese, check, **references)
+                self.assertEqual(found.get("checked"), checked)
+                self.assertEqual({r: v["ratio"] for r, v in found["results"].items() if "ratio" in v}, ratios)
+
+    def test_a_rule_engine_s_ratio_needs_equal_answers(self):
+        for pairs, answers, ratio in ((42, "alike", 0.2), (41, "differs", None)):
+            with self.subTest(pairs=pairs):
+                sides = Sides([("ok", 2.0, "42")], nemo=[(10, pairs)])
+                found = competed(RULES, 1, sides.run_case, sides.docker)[0]["comparisons"]["nemo:custom"]
+                self.assertEqual((found.get("answers"), found.get("ratio")), (answers, ratio))
+
+    def test_a_store_s_answers_no_reference_gave_are_said_unchecked(self):
+        # A store out of memory at every query: nothing answered beside NRESE, whose answers nobody checked.
+        base = dict(date="d", host="h", runtime="docker", version="-", publish="free", workload="fast", tier="c~plain",
+                    regime="none", run=1)
+        with tempfile.TemporaryDirectory() as tmp:
+            writer = Writer(Path(tmp) / "results.csv")
+            for system in ("nrese", "jena"):
+                writer.write(Result(**base, system=system, task="load", ms=1000.0))
+            writer.write(Result(**base, system="nrese", cache="off", task="query", item="q1", repeat=1, ms=10.0, rows=5))
+            writer.write(Result(**base, system="jena", task="query", item="q1", status="failed", note="Java heap space"))
+            rows = read(Path(tmp) / "results.csv")
+        verdict = {"workload": "fast", "tier": "c~plain", "regime": "none", "query": "q1.rq", "verdict": "incomplete"}
+        recorded = TimingVerdicts([{**verdict, "system": "nrese", "note": "no reference answered"},
+                                   {**verdict, "system": "jena", "note": "Java heap space"}])
+        found = compete.verdicts(compete.summarise_suite(rows, recorded))["jena"]
+        self.assertIn("unchecked", found["answers"])
+        self.assertIsNone(found["query_winner"])
 
 
 if __name__ == "__main__":
