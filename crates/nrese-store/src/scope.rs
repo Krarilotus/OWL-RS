@@ -81,9 +81,17 @@ impl ReadScope {
     /// and asked for, which a scan or a view of graphs it may not read can
     /// size.
     pub(crate) fn told<T>(&self, _entry: EntryPoint, result: StoreResult<T>) -> StoreResult<T> {
-        match result {
-            Err(error) if !self.reads_everything() => Err(error.without_amounts()),
-            result => result,
+        result.map_err(|error| self.told_refusal(error))
+    }
+
+    /// `error` as this requester may be told it, the projection of [`Self::told`]: a write's
+    /// admission refusals (the preflight's rebuild of the closure, the SHACL decision) take
+    /// it too, since a decision over every graph is sized by those it may not read.
+    pub(crate) fn told_refusal(&self, error: crate::StoreError) -> crate::StoreError {
+        if self.reads_everything() {
+            error
+        } else {
+            error.without_amounts()
         }
     }
 }
