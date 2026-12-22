@@ -491,3 +491,162 @@ fn a_value_the_upper_bound_cant_read_proves_no_consistency() {
             .collect(),
     );
 }
+
+const JSON: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#JSON";
+
+/// `"{"` is no JSON text, so `"{"^^rdf:JSON` has no value (RDF 1.2 Concepts §A.3): the data
+/// can't be told consistent, though nothing compares the literal. It is told undecided, for
+/// `rdf:JSON`'s values or for an ill-typed literal (or inconsistent, or the commit refused), on
+/// one load and on a later commit of the assertion alone, beside an axiom outside OWL 2 RL and
+/// without one.
+#[test]
+fn a_json_literal_outside_its_lexical_space_is_never_told_consistent() {
+    use nrese_store::dl::Verdict;
+    let last = format!(":a :q \"{{\"^^<{JSON}> .");
+    let mut wrong = Vec::new();
+    for (name, ontology) in [("beside a union", UNION), ("in OWL 2 RL", RL)] {
+        let ontology = format!("{ontology} :q a owl:DatatypeProperty .");
+        for commits in [1, 2] {
+            let dl = pipeline();
+            let committed = match commits {
+                1 => insert(&dl, &format!("{ontology} {last}")),
+                _ => insert(&dl, &ontology).and_then(|_| insert(&dl, &last)),
+            };
+            let (found, fine) = match committed {
+                Ok(_) => {
+                    let checked = dl.store().dl().status().expect("a status").consistency;
+                    let fine = match &checked.verdict {
+                        Verdict::Unknown(why) => why.contains(JSON) || why.contains("ill-typed"),
+                        Verdict::Inconsistent => true,
+                        _ => false,
+                    };
+                    (format!("{} {:?}", checked.engine, checked.verdict), fine)
+                }
+                Err(MutationError::Rejected(why)) => (format!("refused: {why:?}"), true),
+                Err(other) => (format!("{other:?}"), false),
+            };
+            let line = format!("{name}, {commits} commit(s): {found}");
+            eprintln!("\nCELL json {name} {commits} - {line}");
+            if !fine {
+                wrong.push(line);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The cells of [`json_forms`] whose store is told otherwise than `in_space` asks: for a form in
+/// `rdf:JSON`'s lexical space, beside OWL 2 RL axioms that compare no value, the data are told
+/// consistent (the DL verdict, where one is recorded, too) and a read of the literal complete;
+/// for a form outside it, the literal has no value (RDF 1.2 Concepts §A.3), so nothing is told
+/// consistent and no read complete, or the commit is refused. On each route: one load, a later
+/// commit of the literal alone, and a fresh snapshot (loaded past the pipeline, then
+/// rematerialised, so the first read judges the stored data). Each literal is held as written.
+fn json_forms(forms: &[&str], in_space: bool) -> Vec<String> {
+    use nrese_store::ConsistencyStatus::Consistent;
+    let ontology = format!("{RL} {DATA}");
+    let mut wrong = Vec::new();
+    for lexical in forms {
+        let quoted = lexical.replace('\\', "\\\\").replace('"', "\\\"");
+        let last = format!(":a :born \"{quoted}\"^^<{JSON}> .");
+        for route in ["one load", "a later commit", "a fresh snapshot"] {
+            let dl = pipeline();
+            let committed = match route {
+                "one load" => insert(&dl, &format!("{ontology} {last}")),
+                "a later commit" => insert(&dl, &ontology).and_then(|_| insert(&dl, &last)),
+                _ => {
+                    let data = format!("{} {ontology} {last}", super::PREFIXES);
+                    crate::support::load_past_the_pipeline(dl.store(), &data);
+                    let program = dl.reasoner().config().materialised_program().unwrap();
+                    dl.store()
+                        .rematerialise(program)
+                        .expect("the rematerialisation");
+                    Ok(0)
+                }
+            };
+            let (found, fine) = match committed {
+                Err(MutationError::Rejected(_)) => ("refused".to_owned(), !in_space),
+                Err(other) => panic!("{lexical} {route}: {other:?}"),
+                Ok(_) => {
+                    let (held, read) = query(&dl, "SELECT ?x { :a :born ?x }");
+                    assert_eq!(
+                        held,
+                        [*lexical],
+                        "{route}: the literal must be held as written"
+                    );
+                    let status = dl.store().dl().status().map(|s| s.consistency.verdict);
+                    let verdict = status.as_ref().map(|v| v.as_str());
+                    let store = dl.store().consistency();
+                    let told = (
+                        verdict.is_none_or(|v| v == "consistent"),
+                        store == Consistent,
+                    );
+                    let fine = match in_space {
+                        true => told == (true, true) && read.is_complete(),
+                        false => verdict != Some("consistent") && !told.1 && !read.is_complete(),
+                    };
+                    let found = format!(
+                        "dl {verdict:?}, store {store:?}, read complete {}, reasons {:?}",
+                        read.is_complete(),
+                        read.reasons()
+                    );
+                    (found, fine)
+                }
+            };
+            eprintln!("\nCELL json {lexical} {route} - {found}");
+            if !fine {
+                wrong.push(format!("{lexical} on {route}: {found}"));
+            }
+        }
+    }
+    wrong
+}
+
+/// `1e400x` breaks off after a number past a double's range, and 200 arrays opened are never
+/// closed: neither is a JSON text (RFC 8259 §§2, 6), however far a parser reads before its own
+/// limits stop it, so their `rdf:JSON` literals are never told consistent, on any route.
+#[test]
+fn a_text_that_goes_wrong_past_a_parsers_limits_is_never_told_consistent() {
+    let wrong = json_forms(&["1e400x", "[".repeat(200).as_str()], false);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A number past a double's range and arrays nested 200 deep are JSON texts (RFC 8259 §§2, 6),
+/// and I-JSON discourages such a number without forbidding it (RFC 7493 §2.2): their literals
+/// are in the lexical space and the data are told consistent, on any route.
+#[test]
+fn a_json_text_however_deep_or_large_its_number_is_told_consistent() {
+    let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    let wrong = json_forms(&["1e400", deep.as_str()], true);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// I-JSON forbids a noncharacter in a member name and in a string inside an array or an object
+/// member (RFC 7493 §2.1), and a JSON text may be a string alone (§4.1), which that leaves out:
+/// `"\uFDD0"` is in the lexical space, `["\uFDD0"]` and `{"\uFDD0":0}` are not.
+#[test]
+fn a_noncharacter_is_out_only_inside_an_array_or_an_object() {
+    let mut wrong = json_forms(&[r#""\uFDD0""#], true);
+    wrong.extend(json_forms(&[r#"["\uFDD0"]"#, r#"{"\uFDD0":0}"#], false));
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// I-JSON's other rules hold at any depth: no object repeats a member name once its escapes are
+/// read (RFC 7493 §2.3), no string nested deeper holds a noncharacter (§2.1), and no escape
+/// stands for a lone surrogate, which is no Unicode text (§2.1), at the root either. One name in
+/// two objects and an escaped surrogate pair are in.
+#[test]
+fn i_json_keeps_out_repeated_names_nested_noncharacters_and_lone_surrogates() {
+    let out = [
+        r#"{"a":1,"\u0061":2}"#,
+        r#"{"b":[{"a":"\uFDD0"}]}"#,
+        r#""\uD800""#,
+        r#"["\uDC00"]"#,
+    ];
+    let mut wrong = json_forms(&out, false);
+    wrong.extend(json_forms(
+        &[r#"{"a":{"a":1},"b":[{"a":"\uD83D\uDE00"}]}"#],
+        true,
+    ));
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

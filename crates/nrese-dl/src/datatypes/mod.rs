@@ -9,11 +9,13 @@
 //!   `merge`, `min_cardinality`, and `check(component) -> Sat | Clash(DepSetId)`, solved
 //!   per connected component of data variables, clashes carrying dependency sets.
 
+mod json;
 mod ranges;
 #[cfg(test)]
 mod tests;
 mod theory;
 
 pub use crate::tableau::depset::{DepSetId, DepSets};
+pub use json::json_lexical_space;
 pub use ranges::{Eval, Ranges};
 pub use theory::{DataVar, DatatypeTheory, Verdict};
