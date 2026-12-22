@@ -97,7 +97,7 @@ class Ratchet(unittest.TestCase):
     def test_each_guarded_count_asks_for_its_reason_and_takes_it(self):
         # Each count grows by a number of its own, so none can stand for another.
         files = {SRC + "long.rs": "// x\n" * 4801,  # one file, eight steps
-                 SRC + "texts.rs": "".join(f'const T{n}: &str = "one text";\n' for n in range(3)),
+                 SRC + "texts.rs": "".join(f'const T{n}: &str = "one text \\\n over two lines";\n' for n in range(3)),
                  SRC + "items.rs": "pub fn lonely() {}\npub(crate) struct Alone;\npub const SINGLE: u8 = 1;\n",
                  SRC + "lints.rs": grown(2) + "#![expect(\n    dead_code)]\n#[cfg_attr(not(test), allow(x))]\n",
                  SRC + "unsafes.rs": "fn f() { unsafe { g() } }\n" * 5,
