@@ -386,7 +386,9 @@ impl<'a> Parser<'a> {
         let label = &self.text[start..end];
         self.pos = end;
         self.note_name(label);
-        if self.used_blank_nodes.contains(label) {
+        if self.used_blank_nodes.contains(label)
+            || self.outer_blank_nodes.iter().any(|l| l.contains(label))
+        {
             let label = excerpt(REFUSED_TERM_BYTES, |f| write!(f, "_:{label}"));
             return Err(self.error_at(
                 at,

@@ -496,10 +496,15 @@ impl<'a> Parser<'a> {
             .unwrap_or_else(|_| unreachable!("N arguments")))
     }
 
-    /// The pattern of `EXISTS`: no aggregates inside, whatever surrounds it.
+    /// The pattern of `EXISTS`: no aggregates inside, whatever surrounds it. The labels of the
+    /// basic graph pattern around it, which a FILTER doesn't end, may not stand inside, and may
+    /// go on after it.
     fn exists_pattern(&mut self) -> ParseResult<crate::algebra::GraphPattern> {
         let allowed = std::mem::replace(&mut self.aggregates_allowed, false);
+        let around = std::mem::take(&mut self.current_blank_nodes);
+        self.outer_blank_nodes.push(around);
         let pattern = self.group_graph_pattern();
+        self.current_blank_nodes = self.outer_blank_nodes.pop().unwrap_or_default();
         self.aggregates_allowed = allowed;
         pattern
     }

@@ -552,6 +552,8 @@ pub(crate) struct Parser<'a> {
     used_blank_nodes: HashSet<String>,
     /// Blank node labels of the group being read.
     current_blank_nodes: HashSet<String>,
+    /// Those of the groups around the `EXISTS` being read, outermost first.
+    outer_blank_nodes: Vec<HashSet<String>>,
     /// The aggregates of the queries being read that have one, innermost last, each with its
     /// query's place in [`Self::open_queries`]: a query's entry is made at its first aggregate,
     /// so a query without one adds nothing here.
@@ -587,6 +589,7 @@ impl<'a> Parser<'a> {
             prefixes: options.prefixes.clone(),
             used_blank_nodes: HashSet::new(),
             current_blank_nodes: HashSet::new(),
+            outer_blank_nodes: Vec::new(),
             aggregates: Vec::new(),
             open_queries: 0,
             aggregates_allowed: false,
