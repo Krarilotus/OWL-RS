@@ -155,6 +155,14 @@ impl Context<'_> {
     }
 }
 
+/// The triples of a basic graph pattern.
+fn triples(pattern: &GraphPattern) -> Option<&[TriplePattern]> {
+    match pattern {
+        GraphPattern::Bgp { patterns } => Some(patterns),
+        _ => None,
+    }
+}
+
 /// Whether an ORDER BY inside `pattern` fixes the order of its rows.
 fn ordered(pattern: &GraphPattern) -> bool {
     match pattern {
@@ -290,6 +298,24 @@ impl Context<'_> {
         };
         let written = candidates().next().map_or(0, |(i, _)| i);
         let search = self.search_among(inputs);
+        // Only plain groups beside the search, and it reads its own group alone: their triples
+        // join its hits in one go, as triples of one pattern do.
+        if let Some(at) = search
+            && let Some(mut parts) = triples(&inputs[at]).and_then(super::search::split)
+            && !inputs
+                .iter()
+                .flat_map(triples)
+                .flatten()
+                .any(|t| self.is_spatial(t))
+            && (inputs.iter().enumerate())
+                .all(|(i, p)| i == at || triples(p).is_some() && !may_hold(p))
+        {
+            let beside = inputs.iter().enumerate().filter(|&(i, _)| i != at);
+            parts
+                .1
+                .extend(beside.filter_map(|(_, p)| triples(p)).flatten().cloned());
+            return self.searched(parts, None, &mut Vec::new());
+        }
         let fixed = search.is_none() && self.fixed(inputs);
         let start = if let Some(search) = search {
             search
