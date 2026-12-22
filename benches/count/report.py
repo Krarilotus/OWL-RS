@@ -22,7 +22,9 @@ THRESHOLD = 0.0025
 # Both classifications search, and equal runs of them differ more: how far, over 15 runs, their rows say.
 SEARCH_THRESHOLD = 0.01
 SEARCH = {"classify-horn": "equal runs differ by up to 0.8 %", "classify-tableau": "equal runs differ by up to 1.3 %"}
-HEAD = "**Instruction counts.**"
+HEAD = """\
+**Instruction counts. This report decides nothing.** It can't see time, memory, input and output, or waiting; a quiet report is
+no "no loss". It counts instructions of five store cases, one thread each, and nothing outside them."""
 
 
 def plan() -> list[str]:
@@ -34,12 +36,21 @@ def work(counts: list[list[str]], side: str, case: str) -> tuple[int, float, lis
     medians, ranges, answers = [], [], []
     for calls in CASES[case]:
         rows = [r for r in counts if r[:3] == [side, case, str(calls)]]
+        if sorted(r[3] for r in rows) != [str(n) for n in range(1, RUNS + 1)]:
+            return f"{side} has {len(rows)} runs of {calls} calls, not {RUNS}"
+        failed = [r for r in rows if r[5] != "0" or int(r[4]) <= 0 or not r[6]]
+        if failed:
+            return f"{side}, {calls} calls, run {failed[0][3]}: exit {failed[0][5]}, {failed[0][4]} instructions"
+        if len({r[6] for r in rows}) != 1:
+            return f"{side}, {calls} calls: runs answered differently"
         values = sorted(int(r[4]) for r in rows)
         medians.append(statistics.median(values))
         ranges.append(values[-2] - values[1])
         answers.append(rows[0][6])
     done = medians[1] - medians[0]
-    return done or 1, sum(ranges) / (done or 1), answers
+    if done <= 0:
+        return f"{side} counts no more for more calls"
+    return done, sum(ranges) / done, answers
 
 
 def row(counts: list[list[str]], case: str) -> tuple[bool, str]:
@@ -49,8 +60,11 @@ def row(counts: list[list[str]], case: str) -> tuple[bool, str]:
     if missing:
         return False, f"no count: {'; '.join(missing)}"
     (old, old_spread, old_answers), (new, new_spread, new_answers) = sides["before"], sides["after"]
+    if old_answers != new_answers:
+        return False, f"not comparable: the sides answer differently ({old_answers[1]}; {new_answers[1]})"
     step, spread = new / old - 1, old_spread + new_spread
-    threshold, label = THRESHOLD, "**a step**"
+    threshold = SEARCH_THRESHOLD if case in SEARCH else THRESHOLD
+    label = "within the spread" if abs(step) <= spread else "below the threshold" if abs(step) <= threshold else "**a step**"
     said = f"{label}: {100 * step:+.2f} % (spread {100 * spread:.2f} %, {old / 1e6:,.0f} M to {new / 1e6:,.0f} M)"
     return True, said + (f"; threshold {100 * threshold:g} %: {SEARCH[case]}" if case in SEARCH else "")
 
@@ -66,8 +80,21 @@ def report(job: str, result: dict) -> str:
     pair = [x[:9] for x in " ".join(lines(out / "pair.txt")).split()]
     refused, broken = lines(out / "refused.txt"), lines(out / "broken.txt")
     sums = [x.split()[0] for x in lines(out / "sha256.txt")]
-    counts = [x.split("\t") for x in lines(out / "counts.tsv")]
-    rows = {case: row(counts, case) for case in CASES}
+    if state != "done":
+        rows = dict.fromkeys(CASES, (False, f"no count: the job is {state or 'not known'}"))
+    elif not (out / "complete").exists() or len(pair) != 2:
+        rows = dict.fromkeys(CASES, (False, "no count: the job's result isn't complete"))
+    elif broken:
+        rows = dict.fromkeys(CASES, (False, f"no count: failed on AFTER: {', '.join(broken)}"))
+    elif refused:
+        rows = dict.fromkeys(CASES, (False, f"not comparable: {'; '.join(refused)}"))
+    elif len(sums) != 2:
+        rows = dict.fromkeys(CASES, (False, "no count: a side's program has no hash"))
+    elif sums[0] == sums[1]:
+        rows = dict.fromkeys(CASES, (False, "not compared: both sides are one program"))
+    else:
+        counts = [x.split("\t") for x in lines(out / "counts.tsv")]
+        rows = {case: row(counts, case) for case in CASES}
     text = [HEAD, "", f"{' to '.join(pair) or 'Unknown commits'}, job {job}: "
             f"{sum(compared for compared, _ in rows.values())} of {len(CASES)} cases compared.", "",
             "| case | instructions of its calls |", "|---|---|"]

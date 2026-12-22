@@ -107,11 +107,23 @@ fn commit(calls: u64) -> Outcome<String> {
 
 fn commit_with(there: &str, back: &str, calls: u64) -> Outcome<String> {
     let opened = Opened::new(ReasoningMode::Owl2Rl, &inputs::chain(CHAIN, 200))?;
-    let moved = |_: bool| -> Outcome<()> { Ok(()) };
+    let moved = |to_z: bool| -> Outcome<()> {
+        match (
+            opened.is_in("x0", CHAIN - 1)?,
+            opened.is_in("z", CHAIN - 1)?,
+        ) {
+            (x0, z) if x0 != to_z && z == to_z => Ok(()),
+            (x0, z) => Err(format!("moved {to_z}: x0 in the top class {x0}, z {z}")),
+        }
+    };
     let mut last = opened.update(there)?;
     moved(true)?;
     for text in std::iter::once(back).chain((0..calls).flat_map(|_| [there, back])) {
-        last = last.max(opened.update(text)?);
+        let revision = opened.update(text)?;
+        if revision <= last {
+            return Err(format!("a commit published nothing after revision {last}"));
+        }
+        last = revision;
     }
     moved(false)?;
     Ok(format!("commits={}", 2 * calls))
@@ -142,8 +154,23 @@ fn request_over(nodes: usize, calls: u64) -> Outcome<String> {
 
 /// Whether `payload` holds exactly the triangles of the ring of `nodes`, each row once.
 fn check_rows(payload: &[u8], nodes: usize) -> Outcome<()> {
-    let _ = (payload, nodes);
-    Ok(())
+    let answer: Value = serde_json::from_slice(payload).map_err(|e| format!("answer: {e}"))?;
+    let rows = answer["results"]["bindings"]
+        .as_array()
+        .ok_or("an answer without rows")?;
+    let term = |row: &Value, name: &str| {
+        let value = row[name]["value"].as_str().unwrap_or_default();
+        format!("<{value}>")
+    };
+    let mut found: Vec<[String; 3]> = rows
+        .iter()
+        .map(|row| ["a", "b", "c"].map(|name| term(row, name)))
+        .collect();
+    found.sort();
+    match found == inputs::triangles(nodes) {
+        true => Ok(()),
+        false => Err(format!("{} rows, not the ring's triangles", found.len())),
+    }
 }
 
 /// The inferences of a chain of 32 classes with 64 members, replaced by a full OWL 2 RL closure at
@@ -205,8 +232,12 @@ fn check_classes(
     complete: bool,
     expected: Expected,
 ) -> Outcome<String> {
-    let _ = (verdict, complete, expected);
-    Ok(format!("engine={} subsumptions={}", found.0, found.1))
+    match found == expected && verdict == "consistent" && complete {
+        true => Ok(format!("engine={} subsumptions={}", found.0, found.1)),
+        false => Err(format!(
+            "{found:?}, {verdict}, complete {complete}; expected {expected:?}"
+        )),
+    }
 }
 
 fn run(args: &[String]) -> Outcome<String> {
