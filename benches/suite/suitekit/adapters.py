@@ -167,7 +167,6 @@ class Context:
             cap = min(cap or ceiling, ceiling)
         return f"{cap}m" if cap else None
 
-
     def within(self, share: float, most: int) -> str:
         """A system's own memory setting inside its container: `share` of the container's memory in whole GB, at most
         `most`; `most` itself in an uncapped one."""
@@ -631,14 +630,14 @@ class Qlever(Adapter):
         # is 1): QLEVER_SIMULTANEOUS_QUERIES, 8 unless set (the concurrency case's defaults
         # track sets 1, its best-configuration track the core count).
         simultaneous = ctx.setting("QLEVER_SIMULTANEOUS_QUERIES", "8")
-        # The memory of queries (`-m`, MEMORY_FOR_QUERIES of a Qleverfile) and, with the cache on, of the cache (`-c`,
-        # CACHE_MAX_SIZE): QLEVER_MEMORY and QLEVER_CACHE_MAX_SIZE, else in the proportion of qlever-control's defaults,
-        # 5 GB and 2 GB (src/qlever/qleverfile.py), within the container's.
+        # The memory of queries and cache together (`-m`, MEMORY_FOR_QUERIES of a Qleverfile) and, with the cache on,
+        # the cache's part of it (`-c`, CACHE_MAX_SIZE; both as `qlever-server --help` has them): QLEVER_MEMORY and
+        # QLEVER_CACHE_MAX_SIZE, else three quarters and one quarter of the container's.
         if ctx.cache != "off":
             cache = ["-c", ctx.setting("QLEVER_CACHE_MAX_SIZE", ctx.within(2 / 8, 30))]
         spec = Spec(ctx.name("serve"), self.images(ctx)[0],
                     ["/qlever/qlever-server", "-i", "/index/idx", "-p", str(port), "-n", "-j", simultaneous,
-                     "-m", ctx.setting("QLEVER_MEMORY", ctx.within(5 / 8, 16)), *cache, "-s", f"{query_limit(ctx)}s"],
+                     "-m", ctx.setting("QLEVER_MEMORY", ctx.within(3 / 4, 16)), *cache, "-s", f"{query_limit(ctx)}s"],
                     mounts=ctx.mounts(Mount(store, "/index", readonly=False)), port=port,
                     workdir="/index", user="root", memory=ctx.memory)
         base = ctx.runtime.url(spec) + "/"
