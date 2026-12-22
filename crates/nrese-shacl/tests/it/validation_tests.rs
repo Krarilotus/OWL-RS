@@ -98,6 +98,7 @@ fn sh_pattern_matches_under_its_flags() {
         ("ABCXY", "; sh:flags \"i\"", false),
         ("ABCXYZ", "", false),
         ("ABCxyz", "", true),
+        ("xyz", "", false),
     ] {
         let store = engine(
             &format!("ex:a ex:p \"{value}\" ."),
