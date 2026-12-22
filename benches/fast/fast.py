@@ -1210,7 +1210,7 @@ def log_answers(result: dict) -> str | None:
     return hashlib.sha256(text.encode()).hexdigest()[:16]
 
 
-def judged(checks: list[dict], refused: dict) -> list[dict]:
+def refusals_unjudged(checks: list[dict], refused: dict) -> list[dict]:
     """The checks, but a digest over the answer of a query refused at its memory limit unjudged (ok
     None): there is no answer to be wrong. A refused query's own checks (`q.NAME...`) are left to
     failing(). The run still fails for the refusal."""
@@ -1358,8 +1358,8 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
                 if refused := refused_queries(result):
                     observation["refused"] = refused
                 observation["exit"] = code
-                observation["checks"] = judged([check(p, w, result, expect, alt_expect)
-                                                for p, w in case.get("check", {}).items()], refused)
+                observation["checks"] = refusals_unjudged([check(p, w, result, expect, alt_expect)
+                                                           for p, w in case.get("check", {}).items()], refused)
                 observation["routes"] = [route(p, w, result) for p, w in case.get("route", {}).items()]
                 observations.append(observation)
                 samples_runs.append(result)
@@ -1537,7 +1537,7 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
         for observation in observations:
             record["cache_peaks"].setdefault(observation["identity"]["cache"], []).append(observation["peak_mib"])
     record["checks"] = [check(path, want, result, expect, alt_expect) for path, want in case.get("check", {}).items()]
-    record["checks"] = judged(record["checks"], observations[-1].get("refused", {}) if observations else {})
+    record["checks"] = refusals_unjudged(record["checks"], observations[-1].get("refused", {}) if observations else {})
     if record["status"] == NOT_ANSWERED or (tool == "endpoint-classify" and "taxonomy_equal" not in result):
         # No answer to judge: its checks are neither right nor wrong (an observation's judged ones stay).
         record["checks"] = [{**c, "ok": None, "note": "not answered"} for c in record["checks"]]
