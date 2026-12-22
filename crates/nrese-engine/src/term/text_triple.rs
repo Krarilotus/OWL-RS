@@ -15,6 +15,7 @@
 //! of the text, as the parser's fallback was: the decode has no error to give (`decode` answers
 //! a term or none, and the key is one), and the literal keeps it total and bounded, the text.
 
+use nrese_rdf::vocab::rdf;
 use nrese_rdf::{
     BaseDirection, BlankNode, Datatype, Literal, NamedNode, NamedOrBlankNode, Term, Triple,
 };
@@ -37,16 +38,46 @@ pub(super) fn bound(len: usize) -> usize {
 /// read before that is let go first, one level at a time: a damaged key's chain may be deeper
 /// than a recursive drop has stack for.
 pub(super) fn decode(text: &str) -> Term {
+    parse(text, |datatype| Datatype::new(datatype).ok())
+        .unwrap_or_else(|| Literal::new_simple_literal(text).into())
+}
+
+/// Whether `text` writes a triple term whose innermost object is a literal of a language
+/// datatype without its tag, which [`decode`] doesn't read.
+pub(super) fn holds_untagged(text: &str) -> bool {
+    let datatypes = [rdf::LANG_STRING, rdf::DIR_LANG_STRING];
+    if !datatypes
+        .iter()
+        .any(|datatype| text.contains(datatype.as_str()))
+    {
+        return false;
+    }
+    #[allow(clippy::disallowed_methods)] // a stored literal, read as it was stored
+    let Some(term) = parse(text, |datatype| Some(Datatype::stored(datatype))) else {
+        return false;
+    };
+    let mut object = &term;
+    while let Term::Triple(triple) = object {
+        object = &triple.object;
+    }
+    let holds = matches!(object, Term::Literal(literal)
+        if literal.language().is_none() && datatypes.contains(&literal.datatype()));
+    let_go(term);
+    holds
+}
+
+/// The term `text` writes, a literal's datatype as `datatype` takes it, or `None`.
+fn parse(text: &str, datatype: impl Fn(NamedNode) -> Option<Datatype>) -> Option<Term> {
     let mut at = 0;
     let mut term = placeholder();
-    if read(text, &mut at, &mut term).is_some() && {
+    if read(text, &mut at, &mut term, &datatype).is_some() && {
         space(text, &mut at);
         at == text.len()
     } {
-        return term;
+        return Some(term);
     }
     let_go(term);
-    Literal::new_simple_literal(text).into()
+    None
 }
 
 /// How deep the term `text` writes nests ([`nrese_rdf::triple_depth`] of [`decode`]'s term),
@@ -70,7 +101,12 @@ fn let_go(mut term: Term) {
 /// term is boxed with a placeholder object (an empty IRI, which allocates nothing) that the
 /// next one, or the innermost object, replaces. `None` where the text is no term; `slot` then
 /// holds what was read.
-fn read(text: &str, at: &mut usize, slot: &mut Term) -> Option<()> {
+fn read(
+    text: &str,
+    at: &mut usize,
+    slot: &mut Term,
+    datatype: &impl Fn(NamedNode) -> Option<Datatype>,
+) -> Option<()> {
     space(text, at);
     let mut slot = slot;
     let mut open = 0usize;
@@ -95,7 +131,7 @@ fn read(text: &str, at: &mut usize, slot: &mut Term) -> Option<()> {
     *slot = match text.as_bytes().get(*at)? {
         b'<' => iri(text, at)?.into(),
         b'_' => blank(text, at)?.into(),
-        b'"' => literal(text, at)?.into(),
+        b'"' => literal(text, at, datatype)?.into(),
         _ => return None,
     };
     for _ in 0..open {
@@ -145,7 +181,11 @@ fn blank(text: &str, at: &mut usize) -> Option<BlankNode> {
 
 /// `"value"`, its escapes read, then `@tag`, `@tag--dir`, `^^<datatype>` or nothing. The tag
 /// in lower case, as the parser gave it.
-fn literal(text: &str, at: &mut usize) -> Option<Literal> {
+fn literal(
+    text: &str,
+    at: &mut usize,
+    datatype: &impl Fn(NamedNode) -> Option<Datatype>,
+) -> Option<Literal> {
     let bytes = text.as_bytes();
     let start = *at + 1;
     let mut end = start;
@@ -183,7 +223,7 @@ fn literal(text: &str, at: &mut usize) -> Option<Literal> {
     }
     if rest.starts_with("^^<") {
         *at += 2;
-        let datatype = Datatype::new(iri(text, at)?).ok()?;
+        let datatype = datatype(iri(text, at)?)?;
         return Some(Literal::new_typed_literal(value, datatype));
     }
     Some(Literal::new_simple_literal(value))

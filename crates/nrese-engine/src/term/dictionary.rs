@@ -2808,6 +2808,7 @@ fn validate_key(key: &[u8]) -> EngineResult<()> {
 }
 
 mod reader_search;
+mod untagged;
 
 #[cfg(test)]
 #[path = "dictionary_lock_tests.rs"]

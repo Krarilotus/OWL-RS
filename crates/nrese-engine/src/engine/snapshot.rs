@@ -2025,6 +2025,38 @@ impl Snapshot {
         })
     }
 
+    /// The objects of asserted statements that are a literal RDF doesn't have, or a triple term
+    /// that holds one: `"x"^^rdf:langString` and `"x"^^rdf:dirLangString`, without the language
+    /// tag their datatypes need, which an earlier version stored. Sorted. For a published
+    /// snapshot.
+    ///
+    /// Two seeks where no asserted statement has a typed literal or a triple term as its object;
+    /// else a parallel pass over the dictionary's keys, and a seek for each entry it finds.
+    pub fn untagged_language_strings(&self) -> Vec<TermId> {
+        let all = QuadPattern::all();
+        let may_hold = [crate::TermKind::TypedLiteral, crate::TermKind::Triple]
+            .into_iter()
+            .any(|kind| {
+                let (low, high) = TermId::kind_range(kind);
+                self.scan_range_in(ReadModel::Asserted, &all, Permutation::Ospg, low, high)
+                    .is_none_or(|mut quads| quads.next().is_some())
+            });
+        if !may_hold {
+            return Vec::new();
+        }
+        let mut found = self
+            .underlying()
+            .untagged_language_strings(self.shared_bound());
+        found.retain(|&object| {
+            let pattern = QuadPattern {
+                object: Some(object),
+                ..all
+            };
+            self.exists_in(ReadModel::Asserted, &pattern)
+        });
+        found
+    }
+
     /// Exact number of quads [`scan_range_in`](Self::scan_range_in) yields.
     pub fn count_range_in(
         &self,
