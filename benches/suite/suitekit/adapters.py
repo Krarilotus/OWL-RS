@@ -743,7 +743,8 @@ class Jena(Adapter):
 """, encoding="utf-8")
         self.endpoint = self.serve_config(ctx, env, store)
         return Step(Measured(self.endpoint.restart_ms or 0.0, None, 0),
-                    note=f"in memory, {reasoner}; the rules run at the first query (count)")
+                    note=f"load time: the server's start with the data read into memory, no rule run yet; {reasoner}, "
+                         "its rules run when it is first asked")
 
     def serve_config(self, ctx, env, store):
         port = ctx.listen(3030)

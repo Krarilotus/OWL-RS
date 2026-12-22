@@ -51,7 +51,7 @@ import fast
 from suitekit.answers import UNCHECKED, TimingVerdicts, timed as answer_timed
 from suitekit.workloads import FAST_REGIMES, fast_data_name
 from suitekit.summary import summarise
-from suitekit.versus import answer_verdicts
+from suitekit.versus import answer_verdicts, reasons_when_asked, until_answered
 
 TOOLBOX = fast.ROOT / ".cache/bench-toolbox"  # tools installed on this machine: their images stay
 DL_TIMEOUT_S = 120  # per reference reasoner and task in the comparisons
@@ -302,7 +302,11 @@ def summarise_suite(rows: list[dict], answered: TimingVerdicts | None = None) ->
             q["_cache"] = r.get("cache") or "-"
             if r["ms"]:
                 q["ms"].append(float(r["ms"]))
-    for s in out.values():
+    for name, s in out.items():
+        key, on = name.removesuffix(" (cache on)"), name.endswith(" (cache on)")
+        reached = until_answered([r for r in rows if r["system"] == key], "on" if on else "off")
+        s["until_answered_ms"] = statistics.median(reached.values()) if reached else None
+        s["counted"] = any(r["system"] == key and r["task"] == "count" and not r["item"] and r["status"] == "ok" for r in rows)
         pair = s.pop("_pair")
         # Publication restrictions are independent of answer completeness.
         s["complete"] = (pair is not None and replace(pair, publish="free").outcome()["outcome"] == "ok"
@@ -365,6 +369,10 @@ def verdicts(summary: dict[str, dict]) -> dict[str, dict]:
              "nrese_load_ms": nrese.get("load_ms"), "nrese_load_holds": load_holds(nrese),
              "statements": s.get("statements"), "nrese_statements": nrese.get("statements"),
              "publish": s["publish"], "notes": s["notes"][:3]}
+        if reasons_when_asked(system, s.get("regime") or ""):
+            # Its rules are in neither its load nor the sums above: comparable is the time until all is answered once.
+            v |= {"until_answered_ms": s["until_answered_ms"], "nrese_until_answered_ms": nrese["until_answered_ms"],
+                  "rules_ran": "in the count of every statement" if s["counted"] else "in the queries' first executions"}
         out[system] = v
     return out
 

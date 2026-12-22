@@ -15,6 +15,7 @@ An entry, per case (or workload tier) and comparator:
 | `checked` | per case: `answers.json` where its queries have captured verdicts; in a batch that recorded answers, `none: no verdict captured` where the case has none, so nothing of it is timed; `relation counts` for a rule engine's `reason` alone; `counts only` for a run that recorded no answers at all (timed by its counts, as compare and compete do) |
 | `timed` | queries both answered right and completely, of those both ran; for a rule engine, `reason` (its materialisation), timed only where its relation counts (`count:REL`) passed their checks |
 | `time` | NRESE / comparator: the sum of the timed queries' medians, its 95 % bootstrap interval |
+| `time_of` | beside a system that reasons when it is first asked (Jena's rules): what `time` is then, the load and every query's first execution, on both sides (until_answered) |
 | `verdict` | `win` (NRESE faster beyond max(10 %, spread) and 2 ms, the interval below 1), `loss` (the other way round), `tie`, or `no-verdict` (nothing timed both answered right) |
 | `load` | NRESE / comparator: the median load time, only where both sides' rows declare that it holds the same (`load time: ...` in their notes, adapters.py); else both times and what each holds, no ratio |
 | `memory` | NRESE / comparator: the median serve peak, with its kind, only where both sides' peaks are `anon-kernel` (memory in use, never cache: the owner's kind across systems, 13 Oct 2026); otherwise `refused`, naming the kinds, and no ratio (11 Nov 2026: `docker stats` counts active page cache, charged to whichever container touched a page first, and ranked engines differently on two hosts) |
@@ -29,6 +30,7 @@ import statistics
 from collections import defaultdict
 from pathlib import Path
 
+from .adapters import adapter
 from .answers import TimingVerdicts, timed as answer_timed
 from .compare import CROSS_SYSTEM_KIND, bootstrap_ratio, thin
 from .schema import read
@@ -37,6 +39,34 @@ THRESHOLD, MIN_MS = 0.10, 2.0
 # A rule engine's materialisation, timed beside the queries: a key no query's id can be, as no file
 # name holds a NUL (a query file named reason.rq is the query `reason`).
 REASON = "\0reason"
+
+
+# The time until every query is answered once, a key as REASON's.
+UNTIL = "\0until"
+
+
+def reasons_when_asked(system: str, regime: str) -> bool:
+    found = adapter(system)
+    return found is not None and regime not in ("none", "-", "") and found.lazy(regime)
+
+
+def until_answered(rows: list[dict], cache: str) -> dict[str, float]:
+    """Per repetition of a system's rows, the ms until each query was answered once: the load, the count of every
+    statement where it ran, each query's first execution. That is where a system that reasons when it is first asked
+    has its rules, which neither its load nor its later executions hold. None for a repetition with a part missing."""
+    total, seen, failed = defaultdict(float), defaultdict(set), set()
+    for r in rows:
+        query = r["task"] == "query" and not r["item"].startswith("clients-")
+        if (r["status"] == "skipped" or (query and (r.get("cache") or "-") not in (cache, "-"))
+                or not (query or (r["task"] in ("load", "count") and not r["item"]))):
+            continue
+        if r["status"] != "ok":
+            failed.add(r["run"])
+        elif not query or str(r["repeat"]) == "0":
+            total[r["run"]] += number(r["ms"]) or 0.0
+            seen[r["run"]].add(r["item"] if query else r["task"])
+    asked = {r["item"] for r in rows if r["task"] == "query" and not r["item"].startswith("clients-")} | {"load"}
+    return {run: ms for run, ms in total.items() if run not in failed and len(asked) > 1 and asked <= seen[run]}
 
 
 def number(text) -> float | None:
@@ -189,13 +219,19 @@ def versus(directory: Path, home_turfs: dict[str, str] | None = None) -> list[di
                 problems.append(f"reason unchecked ({who})")
                 bad.add(REASON)
         timed = [q for q in both if q not in bad]
-        verdict, time = judge(nrese, other, timed)
+        judged, first = timed, reasons_when_asked(system, mine[0]["regime"])
+        if first:
+            for s, own in ((nrese, ours), (other, mine)):
+                s["runs"] = {run: {UNTIL: [ms]} for run, ms in until_answered(own, "off").items()}
+            judged = [UNTIL] if both and not bad else []
+        verdict, time = judge(nrese, other, judged)
         entry = {"case": name, "semantics": semantics or "-", "system": system, "run": directory.name,
                  "home_turf": (home_turfs or {}).get(case, ""), "publish": other["publish"],
                  "answers": "ok" if not problems else "; ".join(problems[:6]) + (" ..." if len(problems) > 6 else ""),
                  "checked": ("counts only" if not recorded else "answers.json" if checked
                              else "relation counts" if both == [REASON] else "none: no verdict captured"),
-                 "timed": f"{len(timed)}/{len(both)}", "verdict": verdict, **({"time": time} if time else {})}
+                 "timed": f"{len(timed)}/{len(both)}", "verdict": verdict, **({"time": time} if time else {}),
+                 **({"time_of": "the load and every query's first execution: it reasons when it is first asked"} if first else {})}
         load = ratio(nrese["load"], other["load"])
         if load is not None:
             held = span(ours), span(mine)
