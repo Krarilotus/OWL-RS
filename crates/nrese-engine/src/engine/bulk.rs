@@ -142,7 +142,9 @@ impl<'e> BulkLoad<'e> {
 
     /// Adds a batch of quads as the next of this load's own numbering (chunk 0): in the
     /// order the calls come, which is the input's where one thread adds. Invariant: as
-    /// [`Self::add_at`]'s, checked before the batch takes its number.
+    /// [`Self::add_at`]'s, checked before the batch takes its number. That no object is or holds
+    /// a literal of `rdf:langString` or `rdf:dirLangString` without a language tag is the
+    /// caller's to see to, here and in the other adds: it is stored unchecked.
     pub fn add(&self, quads: &[Quad]) {
         self.assert_within_bound(quads);
         let batch = self

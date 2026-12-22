@@ -60,6 +60,11 @@ pub enum EngineError {
     /// interned or written.
     #[error(transparent)]
     TermTooDeep(#[from] nrese_rdf::TermTooDeep),
+    /// A new statement's object that is or holds a literal of `rdf:langString` or
+    /// `rdf:dirLangString` without a language tag, which RDF doesn't have: refused before
+    /// anything of it was interned.
+    #[error("a literal of rdf:langString or rdf:dirLangString needs a language tag: {0}")]
+    UntaggedLanguageString(String),
     /// A local change of a read replica's content ([`crate::EngineConfig::replica`]),
     /// refused: a commit, a bulk load, a rematerialisation or new system vocabulary.
     #[error("a read replica takes no local write: its content comes only from its primary's log")]
@@ -69,4 +74,16 @@ pub enum EngineError {
     /// it was. Applying it again can't succeed; the replica starts again from an image.
     #[error("a replicated batch doesn't continue this engine's dictionary: {0}")]
     LogMismatch(String),
+}
+
+/// Refuses a new statement's `object` that is or holds an untagged language string
+/// ([`EngineError::UntaggedLanguageString`]).
+pub(crate) fn check_tagged(object: nrese_rdf::TermRef<'_>) -> EngineResult<()> {
+    match object.untagged_as_plain() {
+        None => Ok(()),
+        Some(_) => {
+            let object = object.to_string().chars().take(300).collect();
+            Err(EngineError::UntaggedLanguageString(object))
+        }
+    }
 }

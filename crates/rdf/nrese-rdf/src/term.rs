@@ -290,6 +290,7 @@ impl Datatype {
     /// Unchecked, for a literal a store already holds or a stored rule names: earlier versions
     /// took `"x"^^rdf:langString`, and it reads as it did. Only [`Self::new`] is for what comes
     /// in anew: `clippy.toml` holds this workspace's callers to that, nothing holds others.
+    #[doc(hidden)]
     pub fn stored(iri: NamedNode) -> Self {
         Self { iri }
     }
@@ -308,6 +309,7 @@ impl<'a> DatatypeRef<'a> {
     }
 
     /// [`Datatype::stored`], borrowed.
+    #[doc(hidden)]
     pub const fn stored(iri: NamedNodeRef<'a>) -> Self {
         Self { iri }
     }

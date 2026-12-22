@@ -12,7 +12,7 @@ mod pending;
 pub(super) use self::pending::{Pending, SnapshotChanges};
 use super::{Inner, ReadModel, Snapshot, Version, VersionData, Watch};
 use crate::durability::codec::CommitRecord;
-use crate::error::EngineResult;
+use crate::error::{EngineResult, check_tagged};
 use crate::index::Layout;
 use crate::quad::{EncodedQuad, EncodedTriple, QuadPattern};
 use crate::term::TermId;
@@ -604,7 +604,9 @@ impl<'e> Transaction<'e> {
     ///
     /// Invariant: its object nests within the engine's triple-term limit
     /// ([`crate::EngineConfig::max_triple_term_depth`]); past it is the caller's error, a panic
-    /// before anything is interned. A request's quads go through [`Self::try_insert`].
+    /// before anything is interned. So is one that is or holds a literal of `rdf:langString` or
+    /// `rdf:dirLangString` without a language tag, which is stored unchecked. A request's quads
+    /// go through [`Self::try_insert`].
     pub fn insert(&mut self, quad: QuadRef<'_>) -> bool {
         let encoded = self.engine.shared.dictionary.intern_quad(quad);
         self.insert_encoded(encoded)
@@ -614,10 +616,13 @@ impl<'e> Transaction<'e> {
     /// ([`Self::charge_pending_to`]) before it happens, and before `quad`'s terms are interned:
     /// refused ([`crate::EngineError::MemoryLimit`]), nothing changes and nothing is interned.
     /// Without a budget attached it is [`Self::insert`]. A quad whose object nests past the
-    /// engine's triple-term limit is refused ([`crate::EngineError::TermTooDeep`]) first:
-    /// nothing changes and nothing of it is interned.
+    /// engine's triple-term limit is refused ([`crate::EngineError::TermTooDeep`]) first, and
+    /// so is one with an untagged language string
+    /// ([`crate::EngineError::UntaggedLanguageString`]): nothing changes and nothing of it is
+    /// interned.
     pub fn try_insert(&mut self, quad: QuadRef<'_>) -> EngineResult<bool> {
         self.engine.shared.dictionary.check_term(quad.object)?;
+        check_tagged(quad.object)?;
         if self.pending.insert_may_grow() {
             let dictionary = &self.engine.shared.dictionary;
             match dictionary.lookup_quad_bounded(quad, u64::MAX) {
