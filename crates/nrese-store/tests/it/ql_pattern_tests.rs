@@ -1142,6 +1142,36 @@ fn a_label_brings_a_search_nothing_from_another_pattern() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Spec (docs/design/ql-rewriting.md §1): the rewriting reads the default graph. What it doesn't
+/// read, a named graph's pattern or an aggregate's `EXISTS`, stays as it is written beside a
+/// group that is rewritten: no `VALUES` in the query that runs, nor in the printed one.
+#[test]
+fn a_pattern_the_rewriting_does_not_read_stays_as_written() {
+    let data = ":a a :C . :g { :b :p :n . :c :p :n . :u :q :v }";
+    let world = World::new(&format!("{}{data}", restrictions(AXIOMS)), AXIOMS);
+    let shared = "?x :p _:m . :u :q+ :v . ?y :p _:m";
+    let options = QueryOptions {
+        ql: ql(true),
+        ..QueryOptions::default()
+    };
+    for text in [
+        format!("SELECT ?x ?y WHERE {{ GRAPH :g {{ {shared} }} {{ ?n :p [] }} }}"),
+        format!("SELECT (SUM(IF(EXISTS {{ {shared} }}, 1, 0)) AS ?s) WHERE {{ ?n :p [] }}"),
+    ] {
+        let query = parse(&text).unwrap();
+        let snapshot = world.data.snapshot();
+        let (runs, report) = nrese_sparql::prepare_ql_query(&snapshot, &query, &options).unwrap();
+        assert!(report.is_some_and(|r| r.patterns > 0), "rewritten: {text}");
+        assert!(!runs.to_string().contains("VALUES"), "{runs}");
+        let printed = world
+            .on
+            .print_query(&format!("{PREFIXES}{text}"), PrintForm::Paths);
+        if let Ok(Printed::Query { text, .. }) = printed {
+            assert!(!text.contains("VALUES"), "{text}");
+        }
+    }
+}
+
 /// Spec: SPARQL 1.1 §18.5 Join, within a query's memory: a label on both sides of a path is one
 /// existential, and only the triples connected with it are read together. Here the path joins
 /// 6,000 `:big` triples on each side, none connected with the label: 3,000 answers in 64 MiB,

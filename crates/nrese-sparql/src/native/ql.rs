@@ -185,7 +185,11 @@ pub(crate) fn gathered(pattern: &GraphPattern) -> Option<GraphPattern> {
     let mut stack = vec![NodeMut::Pattern(&mut copy)];
     while let Some(node) = stack.pop() {
         match node {
-            NodeMut::Pattern(GraphPattern::Service { .. }) => {}
+            NodeMut::Pattern(p) if !entered(p) => {}
+            // An aggregate's `EXISTS` isn't read.
+            NodeMut::Pattern(GraphPattern::Group { inner, .. }) => {
+                stack.push(NodeMut::Pattern(inner));
+            }
             NodeMut::Pattern(p) => {
                 if let GraphPattern::Join { inputs } = p {
                     drop_loops(inputs);
@@ -199,6 +203,17 @@ pub(crate) fn gathered(pattern: &GraphPattern) -> Option<GraphPattern> {
         }
     }
     Some(copy)
+}
+
+/// Whether the rewriting reads what `pattern` holds: not a `SERVICE`'s, nor a named graph's.
+/// Another store's name for the default graph is read as the default graph is.
+fn entered(pattern: &GraphPattern) -> bool {
+    match pattern {
+        GraphPattern::Service { .. } => false,
+        GraphPattern::Graph { name, .. } => matches!(name, NamedNodePattern::NamedNode(name)
+            if crate::compat::names_default_graph(name.as_str())),
+        _ => true,
+    }
 }
 
 /// Leaves out each path from a blank node to itself that may take no step, where a triple of
@@ -635,12 +650,8 @@ impl Rewriter<'_> {
                     right: boxed(rewritten),
                 }
             }
-            // Another store's name for the default graph: read as the default graph is.
-            P::Graph {
-                name: NamedNodePattern::NamedNode(name),
-                inner,
-            } if crate::compat::names_default_graph(name.as_str()) => P::Graph {
-                name: NamedNodePattern::NamedNode(name.clone()),
+            P::Graph { name, inner } if entered(pattern) => P::Graph {
+                name: name.clone(),
                 inner: boxed(self.walk(inner, needed, set)),
             },
             P::OrderBy { inner, expression } => {
