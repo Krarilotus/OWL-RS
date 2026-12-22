@@ -19,7 +19,7 @@ from suitekit.schema import Result, Writer  # noqa: E402
 READS = ("benches/",)
 
 
-def run(directory: Path, times: dict[str, dict[str, float]], wrong: tuple = (), publish=None, rows=100):
+def run(directory: Path, times: dict[str, dict[str, float]], wrong: tuple = (), publish=None):
     """A suite run of tier `c~plain`: per system and query a latency (three runs of five)."""
     writer = Writer(directory / "results.csv")
     for system, queries in times.items():
@@ -31,7 +31,7 @@ def run(directory: Path, times: dict[str, dict[str, float]], wrong: tuple = (), 
             for query, ms in queries.items():
                 for repeat in range(1, 6):
                     writer.write(Result(**base, task="query", item=query, repeat=repeat, ms=ms * (1 + repeat / 100),
-                                        rows=rows))
+                                        rows=1))
     verdicts = [{"workload": "fast", "tier": "c~plain", "regime": "none", "query": f"{q}.rq", "system": s,
                  "verdict": "wrong" if (q, s) in wrong else "ok", "note": ""}
                 for s, queries in times.items() for q in queries]
@@ -53,16 +53,6 @@ class Versus(unittest.TestCase):
         self.assertEqual(found["oxigraph"]["verdict"], "tie")
         self.assertEqual(found["qlever"]["home_turf"], "qlever")
         self.assertEqual(found["qlever"]["load"], 0.5)
-
-    def test_a_small_answer_of_qlever_over_a_reused_connection_gives_no_ratio(self):
-        # About 40 ms of each are the connection's (its client's delayed acknowledgement), not the engine's. A long
-        # query's time holds them unnoticed, and other systems don't have them.
-        for system, rows, ms, verdict in (("qlever", 1, 42, "no-verdict"), ("qlever", 100, 42, "win"), ("qlever", 1, 4000, "win"),
-                                          ("oxigraph", 1, 42, "win")):
-            with self.subTest(system=system, rows=rows, ms=ms):
-                found = self.entries({"nrese": {"q1": 5}, system: {"q1": ms}}, rows=rows)[system]
-                self.assertEqual(found["verdict"], verdict)
-                self.assertEqual("q1 not timed: small answer" in found["answers"], verdict == "no-verdict")
 
     def test_an_answer_with_no_verdict_captured_is_never_timed(self):
         """versus.py's spec: "only queries both answered right are timed"; an answer nobody checked

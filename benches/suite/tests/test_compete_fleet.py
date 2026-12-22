@@ -100,6 +100,13 @@ class CompeteJobs(unittest.TestCase):
         self.assertEqual([entry.split(" (")[0] for entry in sorted(skipped)], ["mixed graphdb:plain", "mixed qlever:rewritten"])
         self.assertNotIn("graphdb", " ".join(" ".join(step(job)) for job in jobs))
 
+    def test_the_lookup_cases_leave_qlever_out_and_say_why(self):
+        for case in (c for c in fast.load_cases() if c["name"] in ("clients-lookups", "clients-sweep")):
+            with self.subTest(case=case["name"]):
+                (job,), skipped = made(case)
+                self.assertEqual(sorted(step(job)[-3].split(",")), ["jena:plain", "oxigraph:plain", "virtuoso:plain"])
+                self.assertEqual(skipped, [f"{case['name']} qlever:plain (its small answers wait on a reused connection, and both ways of measuring that are not yet there)"])
+
     def test_a_licensed_system_is_the_registry_s_word_whichever_it_is(self):
         # suite/systems.toml `publish`: permission. A list beside it had left one of them out.
         import tomllib
