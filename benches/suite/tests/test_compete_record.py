@@ -441,6 +441,37 @@ class StoppedRuns(unittest.TestCase):
                     self.assertIn(f"{min(nrese, other)} of 3", found["answers"])
 
 
+class LostRepetitions(unittest.TestCase):
+    """A repetition is done when all its steps ended, not when its load did."""
+
+    def entry(self, tier, regime, system, lost):
+        """versus.py's entry for three repetitions a side; in `system`'s second, `lost` takes the place of what follows
+        its load."""
+        with tempfile.TemporaryDirectory() as tmp:
+            writer = Writer(Path(tmp) / "results.csv")
+            for who, ms in (("nrese", 10.0), (system, 40.0)):
+                for run in (1, 2, 3):
+                    base = dict(date="d", host="h", runtime="docker", system=who, version="-", publish="free",
+                                workload="fast", tier=f"c~{tier}", regime=regime, run=run)
+                    writer.write(Result(**base, task="load", ms=1000.0))
+                    steps = [dict(task="count", ms=1.0, rows=7), *(dict(task="query", item="q1", repeat=i, ms=ms, rows=100) for i in (0, 1))]
+                    for step in lost(steps) if (who, run) == (system, 2) else steps:
+                        writer.write(Result(**base, **step))
+            (Path(tmp) / "manifest.json").write_text(json.dumps({"invocations": [{"protocol": {"runs": 3}}]}), encoding="utf-8")
+            (entry,) = versus.versus(Path(tmp))
+        return entry
+
+    def test_a_repetition_lost_after_its_load_is_missing(self):
+        for name, tier, regime, system, lost in (
+                ("its server didn't start", "plain", "none", "oxigraph", lambda steps: [dict(task="serve", status="failed", note="no start")]),
+                ("its count timed out", "owl-horst", "owl-horst", "jena", lambda steps: [dict(task="count", status="timeout"), *steps[1:]])):
+            with self.subTest(name):
+                self.assertIn("time", self.entry(tier, regime, system, lambda steps: steps))
+                entry = self.entry(tier, regime, system, lost)
+                self.assertNotIn("time", entry)
+                self.assertIn(f"repetitions: 2 of 3 ({system})", entry["answers"])
+
+
 class TimedBuild(unittest.TestCase):
     def test_the_record_names_the_build_it_timed_not_only_the_harness(self):
         # A comparison job times the build of a named revision from a checkout that is another one.
