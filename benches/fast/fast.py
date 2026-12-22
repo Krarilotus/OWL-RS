@@ -1234,9 +1234,11 @@ WRITTEN = ("answers", "bag")
 
 
 def bag_digest(path: Path) -> str:
-    """A written answer (TSV: a header, then a line per row) by its header and its sorted rows."""
-    header, *rows = path.read_bytes().splitlines(keepends=True) or [b""]
-    return hashlib.sha256(b"".join([header, *sorted(rows)])).hexdigest()[:16]
+    """A written answer by its sorted rows, behind its header where it has one: TSV has, `?s` ..., a
+    CONSTRUCT's N-Triples have none."""
+    lines = path.read_bytes().splitlines(keepends=True)
+    head = 0 if lines and lines[0].startswith((b"<", b"_:")) else 1
+    return hashlib.sha256(b"".join([*lines[:head], *sorted(lines[head:])])).hexdigest()[:16]
 
 
 def refusals_unjudged(checks: list[dict], refused: dict) -> list[dict]:
