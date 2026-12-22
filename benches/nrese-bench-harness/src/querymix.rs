@@ -170,7 +170,7 @@ async fn run_throughput(
             config.endpoint.clone(),
         );
         tasks.spawn(async move {
-            let mut samples: Vec<(usize, Result<f64, (String, String)>)> = Vec::new();
+            let mut samples: Vec<(usize, Result<f64, FailedRequests>)> = Vec::new();
             let mut next = client_index;
             while !queries.is_empty() && Instant::now() < deadline {
                 let index = next % queries.len();
@@ -202,15 +202,11 @@ async fn run_throughput(
         for (index, latency) in samples {
             match latency {
                 Ok(ms) => per_query[index].push((ms * 1000.0) as u128),
-                Err((kind, first)) => {
+                Err(failed) => {
                     errors += 1;
-                    match first_errors.iter_mut().find(|seen| seen.kind == kind) {
+                    match first_errors.iter_mut().find(|e| e.kind == failed.kind) {
                         Some(seen) => seen.count += 1,
-                        None => first_errors.push(FailedRequests {
-                            kind,
-                            count: 1,
-                            first,
-                        }),
+                        None => first_errors.push(failed),
                     }
                 }
             }
@@ -271,7 +267,12 @@ async fn run_throughput(
 
 /// A failed request's kind and its text: its HTTP status and the answer's body, or how the
 /// request itself failed.
-fn failure(error: &anyhow::Error) -> (String, String) {
+fn failure(error: &anyhow::Error) -> FailedRequests {
+    let failed = |kind: &str, first: &str| FailedRequests {
+        kind: kind.to_owned(),
+        count: 1,
+        first: first.to_owned(),
+    };
     let text = format!("{error:#}");
     let kind = match error.downcast_ref::<reqwest::Error>() {
         Some(error) if error.is_timeout() => "timeout",
@@ -279,12 +280,12 @@ fn failure(error: &anyhow::Error) -> (String, String) {
         Some(_) => "transport",
         None => match text.split_once(": ") {
             Some((status, body)) if status.starts_with("HTTP ") => {
-                return (status.to_owned(), body.to_owned());
+                return failed(status, body);
             }
             _ => "answer",
         },
     };
-    (kind.to_owned(), text)
+    failed(kind, &text)
 }
 
 /// Inserts one fresh triple per interval until the deadline. Returns the sorted latencies
