@@ -52,7 +52,7 @@ import fast
 from suitekit.answers import UNCHECKED, TimingVerdicts, timed as answer_timed
 from suitekit.workloads import FAST_REGIMES, fast_data_name
 from suitekit.summary import summarise
-from suitekit.versus import answer_verdicts, reasons_when_asked, until_answered
+from suitekit.versus import NO_COMPARABLE_TIME, answer_verdicts, reasons_when_asked
 
 TOOLBOX = fast.ROOT / ".cache/bench-toolbox"  # tools installed on this machine: their images stay
 DL_TIMEOUT_S = 120  # per task of a DL comparison, on both sides; a case's own limit where that is longer
@@ -322,11 +322,7 @@ def summarise_suite(rows: list[dict], answered: TimingVerdicts | None = None) ->
             q["_cache"] = r.get("cache") or "-"
             if r["ms"]:
                 q["ms"].append(float(r["ms"]))
-    for name, s in out.items():
-        key, on = name.removesuffix(" (cache on)"), name.endswith(" (cache on)")
-        reached = until_answered([r for r in rows if r["system"] == key], "on" if on else "off")
-        s["until_answered_ms"] = statistics.median(reached.values()) if reached else None
-        s["counted"] = any(r["system"] == key and r["task"] == "count" and not r["item"] and r["status"] == "ok" for r in rows)
+    for s in out.values():
         pair = s.pop("_pair")
         # Publication restrictions are independent of answer completeness.
         s["complete"] = (pair is not None and replace(pair, publish="free").outcome()["outcome"] == "ok"
@@ -391,22 +387,14 @@ def verdicts(summary: dict[str, dict], ran: dict | None = None) -> dict[str, dic
             answers += "; repetitions: " + ", ".join(f"{n} of {ran['runs_asked']} ({who})" for who, n in short.items())
         if not eligible:
             answers += "; incomplete, disputed or incompatible comparison"
-        summed = eligible and bool(timed) and len(timed) == len(same)
+        why = NO_COMPARABLE_TIME if reasons_when_asked(system, s.get("regime") or "") else ""
+        summed = eligible and bool(timed) and len(timed) == len(same) and not why
         v = {"status": s["status"], "answers": answers, "queries_compared": len(same),
              "their_query_ms": round(theirs, 2) if summed else None, "nrese_query_ms": round(ours, 2) if summed else None,
              "load_ms": s.get("load_ms"), "load_holds": load_holds(s),
              "nrese_load_ms": nrese.get("load_ms"), "nrese_load_holds": load_holds(nrese),
              "statements": s.get("statements"), "nrese_statements": nrese.get("statements"),
-             "publish": s["publish"], "notes": s["notes"][:3]}
-        if reasons_when_asked(system, s.get("regime") or ""):
-            # Its rules are in neither its load nor the sums above: comparable is the time until all is answered once,
-            # where every answer is checked and alike and every repetition whole.
-            reached = [side["until_answered_ms"] if eligible else None for side in (s, nrese)]
-            if None in reached:
-                reached = [None, None]
-                v["until_answered_missing"] = answers if not eligible else "a query's first execution is missing"
-            v |= {"until_answered_ms": reached[0], "nrese_until_answered_ms": reached[1],
-                  "rules_ran": "in the count of every statement" if s["counted"] else "in the queries' first executions"}
+             "publish": s["publish"], "notes": s["notes"][:3], **({"why": why} if why else {})}
         out[system] = v
     return out
 
@@ -821,6 +809,7 @@ def print_case(name: str, result: dict):
             restricted = " (restricted: stays local)" if v["publish"] != "free" else ""
             print(f"  {semantics:<10} {system:<9} {v['status']:<8} answers {v['answers']:<10} "
                   f"queries {v['their_query_ms']} ms, NRESE's {v['nrese_query_ms']}; "
-                  f"load {v['load_ms']} ms ({v['load_holds']}), NRESE's {v['nrese_load_ms']} ({v['nrese_load_holds']}){restricted}")
+                  f"load {v['load_ms']} ms ({v['load_holds']}), NRESE's {v['nrese_load_ms']} ({v['nrese_load_holds']})"
+                  + (f"; no verdict: {v['why']}" if "why" in v else "") + restricted)
     for missing in result["no_runner"]:
         print(f"  no runner: {missing}")
