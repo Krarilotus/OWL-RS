@@ -1271,6 +1271,16 @@ impl View {
         self.upper.is_some()
     }
 
+    /// Whether U1's only gap is a data value it invents ([`nrese_dl::bounds::INVENTED_VALUE`]):
+    /// then it bounds no answer, but a candidate of it the exact engines prove is one.
+    pub(crate) fn invents_only(&self) -> bool {
+        self.upper.as_ref().is_some_and(|lazy| {
+            let incomplete = &lazy.upper.program.incomplete;
+            let invented = |&(_, why): &(usize, &str)| why == nrese_dl::bounds::INVENTED_VALUE;
+            !incomplete.is_empty() && incomplete.iter().all(invented)
+        })
+    }
+
     /// Whether a fact matching `(subject, predicate, object)` exists in L ∪ U1, answering
     /// directly without materialising the derived upper snapshot when U1 has no equality classes,
     /// and respecting the caller's deadline and stop whenever materialisation is required.

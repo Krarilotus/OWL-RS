@@ -1859,7 +1859,7 @@ fn plan_status_built(
         status.path("closed-predicates");
         return Ok(status);
     }
-    if view.unavailable.is_some() {
+    if view.unavailable.is_some() && !proves_candidates(analysis, view, snapshot) {
         return Ok(status);
     }
     status.add(
@@ -1989,6 +1989,16 @@ pub(crate) enum Read {
     Lower(Snapshot),
 }
 
+/// Whether a read goes on past a U1 that bounds no answer, to its candidates: its only gap a data
+/// value it invents ([`View::invents_only`]), and U1 has facts beyond L on what the query reads
+/// that an answer can name. Each candidate returned is proved, so the read stays sound; its
+/// status keeps U1's reason (added before every path), never `complete`.
+fn proves_candidates(analysis: &Analysis, view: &View, snapshot: &Snapshot) -> bool {
+    view.invents_only()
+        && !no_gap(analysis, view, snapshot)
+        && !no_named_gap(analysis, view, snapshot)
+}
+
 fn decide_answers(
     store: &StoreService,
     prepared: &PreparedQuery,
@@ -2062,7 +2072,9 @@ fn decide_answers(
         #[cfg(not(debug_assertions))]
         return Ok(status.stream(lower_view(view)));
     }
-    if view.unavailable.is_some() {
+    if view.unavailable.is_some()
+        && (mode != DlAnswers::CertainWhereComplete || !proves_candidates(analysis, view, snapshot))
+    {
         return Ok(status.stream(lower_view(view)));
     }
     if mode == DlAnswers::Sound {
@@ -2297,7 +2309,8 @@ fn decide_answers(
         }
         (lower, _) => (lower, Counts::default(), None),
     };
-    if counts.upper == Some(counts.lower) {
+    // A U1 that bounds no answer ([`proves_candidates`]) claims no equality of bounds.
+    if counts.upper == Some(counts.lower) && view.unavailable.is_none() {
         status.path("bounds-equal");
     }
     if counts.unresolved > 0 {
