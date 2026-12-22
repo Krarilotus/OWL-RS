@@ -212,7 +212,7 @@ impl<A> Compiler<'_, A> {
                     if values.over.is_empty() {
                         // A value in no values (`≤ 0 d`, `∀ d.⊥`): a false disjunct.
                         false_atoms += 1;
-                    } else if !self.ranges.is_literal(*range) {
+                    } else if !self.ranges.is_every_value(*range) {
                         // Even a range of every value of the map leaves out a value outside it.
                         approx.data = true;
                         unchecked.get_or_insert("data values tested against a data range");
