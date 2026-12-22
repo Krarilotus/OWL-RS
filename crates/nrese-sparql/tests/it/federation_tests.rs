@@ -718,3 +718,84 @@ fn a_limit_over_an_optional_call_that_fails_fails_the_query() {
         }
     }
 }
+
+/// Endpoints by name, each with data of its own.
+struct Named(Vec<(&'static str, Asked)>);
+
+impl ServiceClient for Named {
+    fn select(
+        &self,
+        endpoint: &str,
+        query: &str,
+        call: ServiceCall<'_>,
+    ) -> Result<ServiceResults, QueryEvaluationError> {
+        let one = self.0.iter().find(|(name, _)| *name == endpoint);
+        let (_, one) = one.unwrap_or_else(|| panic!("no endpoint {endpoint}"));
+        one.select(endpoint, query, call)
+    }
+}
+
+/// Spec: SPARQL 1.1 Federated Query §4: the call for a solution goes to the endpoint the
+/// solution names, and its answer is joined to that solution. So what one endpoint says of
+/// another, or without naming one, never joins the other's solutions. An unbound ?x keeps the
+/// block from being sent the values.
+#[test]
+fn an_endpoint_answers_for_the_rows_that_name_it_alone() {
+    let (a, b) = ("http://a.example/", "http://b.example/");
+    let number = |n: i32| Term::from(Literal::from(n));
+    let quad = |s: &str, p: &str, n: i32| {
+        let subject = NamedNode::new_unchecked(s);
+        Quad::new(subject, ex(p), number(n), GraphName::DefaultGraph)
+    };
+    let holding = |quads: &[Quad]| Asked {
+        data: engine(quads),
+        calls: Mutex::default(),
+    };
+    let endpoints = Named(vec![
+        (
+            a,
+            holding(&[quad(b, "other", 7), quad(a, "own", 1), quad(a, "any", 1)]),
+        ),
+        (b, holding(&[quad(b, "own", 2), quad(b, "any", 2)])),
+    ]);
+    let options = QueryOptions {
+        services: Some(Services(Arc::new(endpoints))),
+        ..QueryOptions::default()
+    };
+    let local = engine(&[]);
+    let (one, two) = (number(1).to_string(), number(2).to_string());
+    let row = |name: &str, value: &str| format!("<{name}> {value}");
+    let mut wrong = Vec::new();
+    for silent in ["", "SILENT "] {
+        for (block, joined, optional) in [
+            ("?e :other ?x", vec![], vec![row(a, "-"), row(b, "-")]),
+            (
+                "?e :own ?x",
+                vec![row(a, &one), row(b, &two)],
+                vec![row(a, &one), row(b, &two)],
+            ),
+            (
+                "?s :any ?x OPTIONAL { ?s :none ?e }",
+                vec![row(a, &one), row(b, &two)],
+                vec![row(a, &one), row(b, &two)],
+            ),
+        ] {
+            let call = format!("SERVICE {silent}?e {{ {block} }}");
+            for (call, want) in [
+                (call.clone(), joined),
+                (format!("OPTIONAL {{ {call} }}"), optional),
+            ] {
+                for limit in ["", "LIMIT 2"] {
+                    let query = format!(
+                        "PREFIX : <{EX}> SELECT ?e ?x {{ VALUES (?e ?x) {{ (<{a}> UNDEF) (<{b}> UNDEF) }} {call} }} {limit}"
+                    );
+                    let got = rows(&local, &query, &options);
+                    if got.as_ref() != Ok(&want) {
+                        wrong.push(format!("{query}: got {got:?}, want {want:?}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

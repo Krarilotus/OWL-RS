@@ -329,19 +329,25 @@ impl Context<'_> {
                 ordered: false,
             };
             let found = self.call_silently(endpoint.as_str(), inner, Some(&subset), silent)?;
-            // The endpoint's rows carry the endpoint, so they join to the rows that named it:
-            // its column, charged before it is made.
-            let found = if found.vars.contains(variable) {
-                found
-            } else {
-                let rows = found.table.len();
-                self.reshaped(found, rows.saturating_mul(8), |mut found| {
+            // The endpoint's rows carry the endpoint, so they join to the rows that named it, and
+            // to no other's: a row that names another is dropped. Its column, or the mask of the
+            // rows that stay, charged before it is made.
+            let rows = found.table.len();
+            let found = self.reshaped(found, rows.saturating_mul(8), |mut found| {
+                if let Some(column) = found.column(variable) {
+                    let mut columns = std::mem::take(&mut found.table).into_columns();
+                    let own = |&value: &u64| value == id || value == UNDEF;
+                    let own: Vec<bool> = columns[column].iter().map(own).collect();
+                    columns[column].fill(id);
+                    found.table = IdTable::from_columns(columns);
+                    found.table.retain_mask(&own);
+                } else {
                     found.table.push_column(vec![id; rows]);
                     found.vars.push(variable.clone());
-                    found.ordered = false;
-                    found
-                })?
-            };
+                }
+                found.ordered = false;
+                found
+            })?;
             all = Some(match all {
                 Some(all) => self.union(all, found)?,
                 None => found,
