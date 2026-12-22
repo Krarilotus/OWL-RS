@@ -223,9 +223,10 @@ fn a_horn_ontology_is_classified_by_the_context_core_and_follows_commits() {
 /// Beside a datatype nothing judges, or a value the engines have no reading of, no model they
 /// find counts, but what follows with no choice holds in every model: a stated type, a
 /// superclass's, and one the rules don't derive, through a value the class says there is. Those
-/// are listed, as sound as ever and never complete. A type that takes a choice is not listed,
-/// though it follows. Of a name used as two kinds the engines read one, so nothing they derive
-/// over it is listed: the domain is the object property's, and `:p` has a literal of it.
+/// are listed, as sound as ever and never complete. A type one choice gives and another doesn't
+/// is not listed; one every choice gives (`:Adult`) only where the class hierarchy could prove
+/// it. Of a name used as two kinds the engines read one, so a type over it need not hold, and
+/// the answer is told `unsound`: the domain is the object property's, and `:p` has a literal.
 #[test]
 fn a_realisation_lists_the_types_that_take_no_choice_where_no_model_counts() {
     const HIERARCHY: &str = ":Student rdfs:subClassOf :Person . :p a :Student . :Person
@@ -234,22 +235,26 @@ fn a_realisation_lists_the_types_that_take_no_choice_where_no_model_counts() {
          :Adult . [ a owl:Restriction ; owl:onProperty :has ; owl:someValuesFrom :Heart ]
          rdfs:subClassOf :Living . :has a owl:ObjectProperty . :born a owl:DatatypeProperty .";
     let mut wrong = Vec::new();
-    for (cause, extra, listed) in [
-        ("JSON", ":born rdfs:range rdf:JSON .", true),
+    let proved: &[&str] = &["Living", "Person", "Student"];
+    for (cause, extra, listed, word) in [
+        ("JSON", ":born rdfs:range rdf:JSON .", proved, "sound-only"),
         (
             "any simple type",
             ":born rdfs:range xsd:anySimpleType .",
-            true,
+            proved,
+            "sound-only",
         ),
         (
             "a date",
             r#":born rdfs:range xsd:date . :p :born "2001-01-01"^^xsd:date ."#,
-            true,
+            &["Adult", "Living", "Person", "Student"][..],
+            "sound-only",
         ),
         (
             "two kinds",
             r#":q rdfs:domain :Owner . :p :q "x" . :r :q :s ."#,
-            false,
+            &["Living", "Owner", "Person", "Student"][..],
+            "unsound",
         ),
     ] {
         let dl = pipeline();
@@ -259,14 +264,21 @@ fn a_realisation_lists_the_types_that_take_no_choice_where_no_model_counts() {
             .filter(|(a, _)| *a == format!("{EX}p"))
             .flat_map(|(_, classes)| classes)
             .collect();
-        let expected = match listed {
-            true => vec!["Living", "Person", "Student"],
-            false => Vec::new(),
-        };
-        let expected: Vec<String> = expected.iter().map(|c| format!("{EX}{c}")).collect();
-        let word = real.claim.as_str();
-        if types != expected.iter().collect::<Vec<_>>() || word != "sound-only" {
-            wrong.push(format!("{cause}: {types:?}, {word}"));
+        let expected: Vec<String> = listed.iter().map(|c| format!("{EX}{c}")).collect();
+        let named = real
+            .claim
+            .reasons
+            .iter()
+            .any(|r| r.text.contains(&format!("{EX}q")));
+        let told = real.claim.as_str();
+        if types != expected.iter().collect::<Vec<_>>()
+            || told != word
+            || named != (word == "unsound")
+        {
+            wrong.push(format!(
+                "{cause}: {types:?}, {told} {:?}",
+                real.claim.reasons
+            ));
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
