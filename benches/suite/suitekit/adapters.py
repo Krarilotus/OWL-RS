@@ -844,6 +844,11 @@ class Virtuoso(Adapter):
         # virtuoso.ini): VIRTUOSO_HTTP_THREADS.
         if ctx.setting("VIRTUOSO_HTTP_THREADS"):
             env["VIRT_HTTPSERVER_SERVERTHREADS"] = ctx.setting("VIRTUOSO_HTTP_THREADS")
+        # The image's virtuoso.ini calls both MaxClientConnections, which the server reads where it finds no
+        # ServerThreads (viconfig.c cfg_setup): the same value under that name too.
+        for section in ("PARAMETERS", "HTTPSERVER"):
+            if threads := env.get(f"VIRT_{section}_SERVERTHREADS"):
+                env[f"VIRT_{section}_MAXCLIENTCONNECTIONS"] = threads
         return Spec(name, self.images(ctx)[0], [], env,
                     ctx.mounts(Mount(store, "/database", readonly=False)), port=port, entrypoint=True,
                     memory=ctx.memory)
