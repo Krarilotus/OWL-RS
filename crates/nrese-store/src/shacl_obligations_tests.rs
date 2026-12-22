@@ -10,13 +10,18 @@
 //! nothing disarms nothing: it is admitted.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
+use nrese_engine::{GraphSelector, TermId, Transaction};
 use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
+use nrese_shacl::{Selection, Shapes, SparqlFreeShapes, StoredRead, compile};
+use nrese_sparql::{CancellationToken, QueryEvaluationError, Resources};
 
+use super::{graph_iri, introduced_in};
 use crate::{
     DEFAULT_SHAPES_GRAPH, DatasetBackupFormat, GateSeverity, MutationCommand, MutationPipeline,
     MutationTicket, ReadScope, RejectKind, Requester, ShaclCause, ShaclGate, SparqlUpdateRequest,
-    StoreConfig, StoreService, UndecidedCause, UndecidedPolicy,
+    StoreConfig, StoreError, StoreService, UndecidedCause, UndecidedPolicy,
 };
 
 const PREFIXES: &str = "PREFIX ex: <urn:ex:> PREFIX sh: <http://www.w3.org/ns/shacl#> ";
@@ -27,6 +32,9 @@ const ARMED: &str = "ex:S a sh:NodeShape ; sh:targetNode ex:s ; \
 const DEACTIVATED: &str = "ex:S a sh:NodeShape ; sh:targetNode ex:s ; sh:deactivated true ; \
                            sh:property [ sh:path ex:p ; sh:maxCount 0 ] .";
 const UNTARGETED: &str = "ex:S a sh:NodeShape ; sh:property [ sh:path ex:p ; sh:maxCount 0 ] .";
+/// Fails every validation: no entailment regime is supported (SHACL §1.5).
+const ENTAILMENT: &str = "ex:graph sh:entailment <http://www.w3.org/ns/entailment/RDFS> .";
+const MALFORMED: &str = "ex:S a sh:PropertyShape ; sh:targetNode ex:s ; sh:path \"bad\" .";
 
 /// A store under an enforcing gate with `statements` in its shapes graph, put there ungated.
 fn enforcing(policy: UndecidedPolicy, statements: &str) -> (Arc<StoreService>, MutationPipeline) {
@@ -86,13 +94,13 @@ fn refused_no_shapes(answer: &Result<crate::MutationCommitReport, crate::Mutatio
     )
 }
 
-/// One update that changes the armed shape and inserts what it forbids.
+/// Updates that change the armed shape. All but the pure deletion insert what it forbids.
 fn changes() -> [(&'static str, String, &'static str); 4] {
     let forbidden = "ex:s ex:p ex:o";
     [
         (
             "every shapes statement deleted",
-            format!("{} ; INSERT DATA {{ {forbidden} }}", no_shapes_left()),
+            no_shapes_left(),
             "Marked(NoShapes)",
         ),
         (
@@ -139,19 +147,28 @@ fn a_shapes_change_that_leaves_no_active_target_is_no_shapes() {
     }
 }
 
-/// Parent failure: under `refuse`, a change that leaves no active shape with a target, where
-/// there was one, is refused. Nothing is published, and the shape still refuses what it forbids.
+/// Parent failure: under `refuse`, a change that leaves no active shape with a target and no
+/// `sh:entailment`, where there was one of them, is refused. Nothing is published, and what was
+/// armed still refuses a write.
 #[test]
 fn under_refuse_a_shapes_change_that_disarms_the_gate_is_refused() {
     let mut unexpected = Vec::new();
-    for (case, update, _) in changes()
+    let disarming = changes()
         .into_iter()
         .filter(|(_, _, receipt)| *receipt == "Marked(NoShapes)")
-    {
-        let (store, pipeline) = enforcing(UndecidedPolicy::Refuse, ARMED);
-        write(&pipeline, "INSERT DATA { ex:s ex:q ex:o }").expect("a write the shape allows");
+        .map(|(case, update, _)| (case, ARMED, update));
+    let entailment = (
+        "the only sh:entailment removed",
+        ENTAILMENT,
+        no_shapes_left(),
+    );
+    for (case, stored, update) in disarming.chain([entailment]) {
+        let (store, pipeline) = enforcing(UndecidedPolicy::Refuse, stored);
+        if stored == ARMED {
+            write(&pipeline, "INSERT DATA { ex:s ex:q ex:o }").expect("a write the shape allows");
+            assert_eq!(published(&store).1, "Checked", "{case}");
+        }
         let before = published(&store);
-        assert_eq!(before.1, "Checked", "{case}");
         let answer = write(&pipeline, &update);
         if !refused_no_shapes(&answer) || published(&store) != before {
             unexpected.push(format!("{case}: {answer:?}"));
@@ -177,12 +194,11 @@ fn under_refuse_a_shapes_change_that_disarms_the_gate_is_refused() {
 #[test]
 fn under_refuse_a_shapes_change_with_nothing_armed_before_is_admitted() {
     let insert = |statements| format!("INSERT DATA {{ {} }}", shapes(statements));
-    let malformed = "ex:S a sh:PropertyShape ; sh:targetNode ex:s ; sh:path \"bad\" .";
     for (case, stored, update) in [
         ("a first shape, untargeted", "", insert(UNTARGETED)),
         ("a first shape, deactivated", "", insert(DEACTIVATED)),
         ("a deactivated shape deleted", DEACTIVATED, no_shapes_left()),
-        ("malformed shapes cleared", malformed, no_shapes_left()),
+        ("malformed shapes cleared", MALFORMED, no_shapes_left()),
     ] {
         let (store, pipeline) = enforcing(UndecidedPolicy::Refuse, stored);
         let before = store.current_revision();
@@ -257,14 +273,19 @@ fn under_refuse_a_shapes_change_that_stays_armed_is_admitted() {
 /// validation, so it isn't.
 #[test]
 fn the_kept_state_is_vacuous_where_the_shapes_check_nothing() {
-    let entailment = "ex:graph sh:entailment <http://www.w3.org/ns/entailment/RDFS> .";
+    let active_and_deactivated = format!("{ARMED} ex:T sh:targetNode ex:s ; sh:deactivated true .");
     let mut unexpected = Vec::new();
     for (case, stored, vacuous) in [
         ("no shapes graph", "", true),
         ("an active shape with a target", ARMED, false),
+        (
+            "an active and a deactivated shape",
+            active_and_deactivated.as_str(),
+            false,
+        ),
         ("a deactivated shape with a target", DEACTIVATED, true),
         ("a shape without a target", UNTARGETED, true),
-        ("an sh:entailment alone", entailment, false),
+        ("an sh:entailment alone", ENTAILMENT, false),
     ] {
         let (store, _) = enforcing(UndecidedPolicy::Mark, stored);
         let state = store.shacl_gate_state();
@@ -273,4 +294,119 @@ fn the_kept_state_is_vacuous_where_the_shapes_check_nothing() {
         }
     }
     assert!(unexpected.is_empty(), "{unexpected:#?}");
+}
+
+/// Runs `check` on an open transaction that applies `update` over a store with `stored` in its
+/// shapes graph and a subclass in its data.
+fn in_transaction(stored: &str, update: &str, check: impl FnOnce(&Transaction<'_>, TermId)) {
+    let (store, _) = enforcing(UndecidedPolicy::Refuse, stored);
+    store
+        .update_str_ungated(
+            "INSERT DATA { <urn:ex:D> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <urn:ex:C> }",
+        )
+        .expect("the data");
+    let mut tx = store.engine().transaction();
+    let cancellation = CancellationToken::new();
+    let command = MutationCommand::Update(SparqlUpdateRequest::new(format!("{PREFIXES} {update}")));
+    command
+        .apply(
+            &mut tx,
+            &Requester::all(),
+            &store.update_context(store.envelope(None), &cancellation),
+        )
+        .expect("the update");
+    let iri = graph_iri(DEFAULT_SHAPES_GRAPH).expect("an IRI");
+    let shapes_id = tx.lookup(iri.as_ref().into()).expect("the shapes graph");
+    check(&tx, shapes_id);
+}
+
+/// Parent failure: a shapes change that leaves nothing to check reads no data: with no shape
+/// to start from and no `sh:entailment`, a validation can find nothing. Control: one that arms
+/// the gate reads the data, so the count counts.
+#[test]
+fn a_shapes_change_that_leaves_nothing_to_check_reads_no_data() {
+    let class = "ex:S a sh:NodeShape ; sh:targetClass ex:C ; \
+                 sh:property [ sh:path ex:p ; sh:maxCount 0 ] .";
+    let deactivated = format!("{class} ex:S sh:deactivated true .");
+    let replace = |statements: &str| {
+        format!(
+            "{} ; INSERT DATA {{ {} }}",
+            no_shapes_left(),
+            shapes(statements)
+        )
+    };
+    for (case, stored, update, armed) in [
+        ("nothing before", "", replace(&deactivated), false),
+        ("malformed before", MALFORMED, replace(&deactivated), false),
+        ("armed by the change", "", replace(class), true),
+    ] {
+        in_transaction(stored, &update, |tx, shapes_id| {
+            let read = AtomicUsize::new(0);
+            let allows = |graph: TermId| {
+                read.fetch_add(usize::from(graph != shapes_id), Ordering::Relaxed);
+                true
+            };
+            let never = || false;
+            let outcome = introduced_in(
+                tx,
+                &StoredRead::new(tx.base(), &allows, &never),
+                &StoredRead::new(&tx.pending_snapshot(), &allows, &never),
+                (shapes_id, None, None),
+                Vec::new,
+                SparqlFreeShapes::new,
+                &Resources::default(),
+            )
+            .expect(case);
+            let (report, cause) = outcome.expect("nothing was disarmed");
+            assert!(
+                report.results.is_empty() && report.failures.is_empty(),
+                "{case}"
+            );
+            assert_eq!(cause, (!armed).then_some(ShaclCause::NoShapes), "{case}");
+            let read = read.into_inner();
+            assert_eq!(read > 0, armed, "{case}: {read} data statements read");
+        });
+    }
+}
+
+/// A stop that arrives once both shapes are compiled is the outcome of a change that leaves
+/// nothing to check: never a verdict. Parent failure where it disarms; mutant check where
+/// nothing was armed before.
+#[test]
+fn a_stop_is_the_outcome_of_a_shapes_change_that_leaves_nothing_to_check() {
+    for (case, stored) in [("it disarms", ARMED), ("nothing armed before", DEACTIVATED)] {
+        in_transaction(stored, &no_shapes_left(), |tx, shapes_id| {
+            let after = tx.pending_snapshot();
+            let candidate = compile(&after, Selection::asserted(GraphSelector::Exact(shapes_id)))
+                .expect("no shapes");
+            let cancellation = CancellationToken::new();
+            let resources = Resources {
+                cancellation: Some(cancellation.clone()),
+                ..Resources::default()
+            };
+            // The state before is compiled last: the stop comes right after it.
+            let stop_after_compiling = |shapes: Shapes| {
+                cancellation.cancel();
+                Some(shapes)
+            };
+            let outcome = introduced_in(
+                tx,
+                tx.base(),
+                &after,
+                (shapes_id, None, Some(candidate)),
+                Vec::new,
+                stop_after_compiling,
+                &resources,
+            );
+            assert!(
+                matches!(
+                    &outcome,
+                    Err(StoreError::SparqlEvaluation(
+                        QueryEvaluationError::Cancelled
+                    ))
+                ),
+                "{case}: {outcome:?}"
+            );
+        });
+    }
 }
