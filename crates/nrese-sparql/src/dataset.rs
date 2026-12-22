@@ -19,7 +19,7 @@ mod tests;
 /// What a user may read (graph-level access control): the graphs, and three rights beside
 /// them. A query of such a user evaluates over its dataset restricted to the graphs: the
 /// others are absent, not forbidden (`GRAPH ?g` never binds them, counts don't see them).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct GraphAccess {
     /// The readable graphs.
     pub patterns: GraphPatterns,
@@ -32,6 +32,35 @@ pub struct GraphAccess {
     /// Whether the requester may call other endpoints with `SERVICE` (a privilege of its
     /// own: it makes the server fetch URLs). An unrestricted requester may.
     pub service: bool,
+}
+
+impl std::fmt::Debug for GraphAccess {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Part of the result cache's key: no `..`, so that a new field is printed or doesn't compile.
+        let Self {
+            patterns,
+            inferred,
+            inferred_by_support,
+            service,
+        } = self;
+        let GraphPatterns {
+            graphs,
+            prefixes,
+            default_graph,
+            excluded,
+            excluded_prefixes,
+        } = patterns;
+        f.debug_struct("GraphAccess")
+            .field("graphs", graphs)
+            .field("prefixes", prefixes)
+            .field("default_graph", default_graph)
+            .field("inferred", inferred)
+            .field("inferred_by_support", inferred_by_support)
+            .field("excluded", excluded)
+            .field("excluded_prefixes", excluded_prefixes)
+            .field("service", service)
+            .finish()
+    }
 }
 
 /// The default graph merged from `ids` (sorted, each once): nothing, the store's default
