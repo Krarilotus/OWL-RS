@@ -679,7 +679,7 @@ const ONLY: &str = "OWL 2 DL may not entail what the OWL 2 RL rules found here, 
 /// its own), whose refusal leaves it unknown. First [`left_out`], as recorded (pending: the
 /// base's, taken where it tells something, and where it tells nothing only where the pending
 /// changes keep it, as their commit would).
-fn reads_differently(store: &StoreService, at: Revision<'_>) -> Option<String> {
+pub(crate) fn reads_differently(store: &StoreService, at: Revision<'_>) -> Option<String> {
     let (snapshot, pending, keeps_record) = match at {
         Revision::Decided((_, view)) if view.rules => return None,
         Revision::Decided((snapshot, _)) => (snapshot, false, true),

@@ -38,6 +38,8 @@ pub struct Realisation {
     pub types: Vec<Vec<Term>>,
     /// Why it isn't complete (empty: it is).
     pub incomplete: Vec<String>,
+    /// Whether the engines read a name of two kinds as one, so that a type over it may not hold.
+    pub joined_kinds: bool,
     pub profile: Profile,
 }
 
@@ -50,6 +52,7 @@ impl Realisation {
             individuals: Vec::new(),
             types: Vec::new(),
             incomplete: vec![why],
+            joined_kinds: false,
             profile: Profile::default(),
         }
     }
@@ -69,6 +72,7 @@ pub fn realise(ontology: &Ontology, options: &Options) -> Realisation {
     let mut r = Realisation {
         individuals: individuals.clone(),
         incomplete: taxonomy.incomplete.clone(),
+        joined_kinds: ontology.diagnostics.iter().any(|d| d.joins_kinds()),
         profile: taxonomy.profile.clone(),
         types: Vec::new(),
         taxonomy,
@@ -101,8 +105,7 @@ pub fn realise(ontology: &Ontology, options: &Options) -> Realisation {
         }
     };
     let mut work = Work::new(&r.taxonomy.classification, &individuals, options, deadline);
-    let two_kinds = prepared.diagnostics.iter().any(|d| d.joins_kinds());
-    work.run(&program, two_kinds);
+    work.run(&program);
     r.types = work
         .types
         .iter()
@@ -199,8 +202,7 @@ impl<'a> Work<'a> {
         }
     }
 
-    /// Of a name of `two_kinds` the engines read one, so a type over it may not hold.
-    fn run(&mut self, program: &Prepared, two_kinds: bool) {
+    fn run(&mut self, program: &Prepared) {
         let n = self.types.len();
         let config = self.deadline.config(&self.options.tableau);
         let want = Want {
@@ -212,7 +214,7 @@ impl<'a> Work<'a> {
             program.consistency_with_base(&config, want, self.options.reuse_model);
         self.stats.tests += 1;
         self.stats.work.accumulate(&out.telemetry);
-        for labels in out.labels.iter().filter(|_| !two_kinds) {
+        for labels in &out.labels {
             for (a, label) in labels.individuals.iter().enumerate() {
                 for &k in label.iter().flat_map(|label| &label.known) {
                     self.prove(a, k);
