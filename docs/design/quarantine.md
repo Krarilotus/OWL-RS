@@ -114,6 +114,14 @@ error. Re-admitting one takes the fixed text.
   again, and the log is rewritten without it (aside, synced, renamed) before anything
   commits, so a later commit at that revision can't bring it back.
 
+`converted-<revision>.jsonl` lies beside them and is no part of the quarantine: the statements
+the commit of that revision changed when it made an earlier version's language strings without a
+language plain ones ([limits](../limits.md#language-datatypes)). A line has `was` and `now`, whole
+statements in N-Quads, the `reason`, and `joined` where the store held `now` already; lines with
+one `now` became one statement. The file is written aside, synced and named in the commit's note,
+before the commit is logged; one past the revision an open recovers is removed. Image backups
+don't carry it: archive it with them.
+
 Both survive restarts; checkpoints and the WAL don't touch them. Image backups and
 restores carry the engine's files only, as for the namespaces: a restored store starts
 with the quarantine its directory has. A store in memory keeps them in memory.

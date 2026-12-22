@@ -122,6 +122,8 @@ pub(super) fn parse_store_config(
         shacl_gate: parse_shacl_gate(source)?,
         shacl_reject_results: settings::SHACL_REJECT_RESULTS.read_usize_limit(source)?,
         dl: parse_dl(source)?,
+        // Off for the commands that only read (`main.rs`).
+        convert_language_strings: true,
         // The role is `replication.mode`'s, set at the open (`main.rs`).
         replica: false,
     })

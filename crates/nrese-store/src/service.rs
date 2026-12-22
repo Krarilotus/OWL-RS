@@ -853,6 +853,18 @@ impl StoreService {
         }
         // So are the owl2-dl bounds' U1 and read views (SYN-61), the same way.
         service.dl.bounds.set_kept(dl_kept);
+        let converts = service.config.convert_language_strings
+            && service.config.mode == StoreMode::OnDisk
+            && !service.config.replica;
+        if converts {
+            crate::language_strings::forget_beyond(&service.config.data_dir, before);
+        }
+        if converts && service.untagged_language_strings() > 0 {
+            // Its shapes parse as deep as the kept ones, below.
+            let width = rayon::current_num_threads();
+            let done = on_stack(width, || service.convert_language_strings())??;
+            tracing::warn!("{done}");
+        }
         // Under the writer slot, as every change of the certificate (Q06 remainder, invariant C).
         let tx = service.engine.transaction();
         let writer = tx.writer().expect("a transaction holds the writer slot");

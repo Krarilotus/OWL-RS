@@ -2,8 +2,8 @@
 //! `"x"^^rdf:dirLangString`, which RDF doesn't have: those datatypes need a language tag
 //! (RDF 1.2 Concepts §3.3), and no reader takes one. Opened for writing, such a store holds
 //! the plain string `"x"` instead, in every statement and inside triple terms, and
-//! `language-strings/` of its directory keeps what each changed statement was:
-//! one JSON object a line, `was` and `now` in N-Quads, and `joined` where the store held
+//! `quarantine/converted-<revision>.jsonl` of its directory keeps what each changed statement
+//! was: one JSON object a line, `was` and `now` in N-Quads, and `joined` where the store held
 //! `now` already.
 
 use std::path::Path;
@@ -16,6 +16,7 @@ use nrese_rdf::{
     NamedOrBlankNode, Quad, Term, Triple,
 };
 use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
+use nrese_store::catalog::{Catalog, RepositoryRules, RepositorySettings, write_settings};
 use nrese_store::{
     CancellationToken, DEFAULT_SHAPES_GRAPH, DatasetBackupFormat, DatasetRestoreRequest,
     GateSeverity, LogExpectation, MutationCommand, MutationPipeline, ReadScope, ShaclGate,
@@ -85,11 +86,13 @@ fn lines(store: &StoreService) -> Vec<String> {
 
 /// The record's lines: `was`, `now` and `joined`, sorted.
 fn record(dir: &Path) -> Vec<(String, String, bool)> {
-    let Ok(files) = std::fs::read_dir(dir.join("language-strings")) else {
+    let Ok(files) = std::fs::read_dir(dir.join("quarantine")) else {
         return Vec::new();
     };
     let mut kept: Vec<(String, String, bool)> = files
-        .map(|file| std::fs::read_to_string(file.expect("an entry").path()).expect("a record"))
+        .map(|file| file.expect("an entry"))
+        .filter(|file| file.file_name().to_string_lossy().ends_with(".jsonl"))
+        .map(|file| std::fs::read_to_string(file.path()).expect("a record"))
         .flat_map(|text| text.lines().map(str::to_owned).collect::<Vec<_>>())
         .map(|line| {
             let line: serde_json::Value = serde_json::from_str(&line).expect("JSON");
@@ -244,8 +247,8 @@ fn a_replica_takes_the_conversion_from_its_primary() {
 }
 
 /// Spec: under an enforcing gate, a shape that asks for `rdf:langString` took the old literal
-/// and doesn't take the plain string. The store opens converted all the same, a validation
-/// reports the violation, and the gate, which refuses what a commit introduces, lets
+/// and doesn't take the plain string. The conversion tells the violation, the store opens
+/// converted all the same, a validation reports the violation, and the gate, which refuses what a commit introduces, lets
 /// another statement in and refuses a second such violation.
 #[test]
 fn a_shape_that_refuses_the_plain_string_does_not_keep_the_store_shut() {
@@ -273,11 +276,13 @@ fn a_shape_that_refuses_the_plain_string_does_not_keep_the_store_shut() {
             ),
         ],
     );
-    let store = StoreService::new(StoreConfig {
+    let gated = |dir: &Path| StoreConfig {
         shacl_gate: ShaclGate::Enforce(GateSeverity::Violation),
-        ..StoreConfig::on_disk(dir.path())
-    })
-    .expect("the store opens");
+        ..StoreConfig::on_disk(dir)
+    };
+    let copy = tempfile::tempdir().expect("dir");
+    copy_dir(dir.path(), copy.path());
+    let store = StoreService::new(gated(dir.path())).expect("the store opens");
     let held = lines(&store);
     let plain = "<urn:s> <urn:p> \"x\" .".to_owned();
     assert!(held.contains(&plain), "{held:#?}");
@@ -291,6 +296,15 @@ fn a_shape_that_refuses_the_plain_string_does_not_keep_the_store_shut() {
     let results = validation.report.results_text();
     assert_eq!(results.len(), 1, "{results:#?}");
     assert_eq!(results[0].value.as_deref(), Some("\"x\""));
+    let done = StoreService::new(StoreConfig {
+        convert_language_strings: false,
+        ..gated(copy.path())
+    })
+    .expect("the copy opens")
+    .convert_language_strings()
+    .expect("converted");
+    let told = done.shacl.as_deref().unwrap_or_default();
+    assert!(told.contains("1 SHACL result(s)"), "{done:?}");
 
     let gated = MutationPipeline::new(
         Arc::new(store),
@@ -396,9 +410,9 @@ fn a_crash_between_the_record_and_the_commit_leaves_one_record() {
     copy_dir(whole.path(), crashed.path());
     drop(open(whole.path()));
     // What the crash leaves: the store as it was, with the record of the conversion.
-    let kept = whole.path().join("language-strings");
+    let kept = whole.path().join("quarantine");
     if kept.is_dir() {
-        copy_dir(&kept, &crashed.path().join("language-strings"));
+        copy_dir(&kept, &crashed.path().join("quarantine"));
     }
     assert_eq!(lines(&open(crashed.path())), ["<urn:s> <urn:p> \"x\" ."]);
     let converted = record(crashed.path());
@@ -406,4 +420,128 @@ fn a_crash_between_the_record_and_the_commit_leaves_one_record() {
     assert_eq!(converted, record(whole.path()));
     // Of the two, the one converted second found the plain string there.
     assert_eq!(converted.iter().filter(|(_, _, joined)| *joined).count(), 1);
+}
+
+/// Spec: where the originals can't be written, the store opens as it was, at its revision, and
+/// leaves no record; the next open converts it. The same where the record's directory can't be
+/// synced once the commit is about to be logged: refused then, the same store converts at the
+/// next call.
+#[test]
+fn a_record_that_cannot_be_written_leaves_the_store_as_it_was() {
+    let old = format!("<urn:s> <urn:p> \"x\"^^<{RDF}langString> .");
+    let plain = "<urn:s> <urn:p> \"x\" .";
+    let dirs = [(); 2].map(|()| tempfile::tempdir().expect("dir"));
+    let [unwritable, unsynced] = &dirs;
+    for dir in [unwritable, unsynced] {
+        written(dir.path(), &[quad("s", "p", untagged(rdf::LANG_STRING))]);
+    }
+    // A directory where the record is written first: its file can't be made.
+    let aside = unwritable.path().join("quarantine/converted.partial");
+    std::fs::create_dir_all(&aside).expect("a directory");
+    {
+        let store = open(unwritable.path());
+        assert_eq!(lines(&store), [old.as_str()]);
+        assert_eq!(store.current_revision(), 1);
+        assert_eq!(record(unwritable.path()), []);
+    }
+    std::fs::remove_dir(&aside).expect("removed");
+    assert_eq!(lines(&open(unwritable.path())), [plain]);
+    assert_eq!(record(unwritable.path()).len(), 1);
+
+    let store = StoreService::new(StoreConfig {
+        convert_language_strings: false,
+        ..StoreConfig::on_disk(unsynced.path())
+    })
+    .expect("the store opens");
+    let quarantine = unsynced.path().join("quarantine");
+    nrese_engine::fault_points::fail_dir_sync_after(Some((&quarantine, 0)));
+    let refused = store.convert_language_strings().expect("an answer");
+    nrese_engine::fault_points::fail_dir_sync_after(None);
+    assert_eq!(lines(&store), [old.as_str()]);
+    assert_eq!((refused.found, refused.converted), (1, 0), "{refused:?}");
+    assert!(refused.unconverted.is_some(), "{refused:?}");
+    assert!(!quarantine.exists(), "a file or its directory is left");
+    let done = store.convert_language_strings().expect("converted");
+    assert_eq!((done.converted, done.unconverted), (1, None));
+    assert_eq!(lines(&store), [plain]);
+    assert_eq!(record(unsynced.path()).len(), 1);
+}
+
+/// Spec: a configured ontology file gives the plain string for the literal an earlier version
+/// took from the same file, before the store's own is converted. The two are one statement, the
+/// record says the store held it already, and the next open adds and converts nothing.
+#[test]
+fn an_ontology_file_that_gives_the_plain_string_joins_the_stored_literal() {
+    let dirs = [(); 2].map(|()| tempfile::tempdir().expect("dir"));
+    let [dir, files] = &dirs;
+    written(dir.path(), &[quad("s", "p", untagged(rdf::LANG_STRING))]);
+    let ontology = files.path().join("ontology.nt");
+    std::fs::write(&ontology, "<urn:s> <urn:p> \"x\" .\n").expect("a file");
+    let observed = || {
+        let store = StoreService::new(StoreConfig {
+            ontology_path: Some(ontology.clone()),
+            ..StoreConfig::on_disk(dir.path())
+        })
+        .expect("the store opens");
+        (lines(&store), store.current_revision(), record(dir.path()))
+    };
+    let first = observed();
+    let plain = "<urn:s> <urn:p> \"x\" .".to_owned();
+    assert_eq!(first.0, [plain.clone()]);
+    let was = format!("<urn:s> <urn:p> \"x\"^^<{RDF}langString> .");
+    assert_eq!(first.2, [(was, plain, true)]);
+    assert_eq!(observed(), first);
+}
+
+/// Spec: a stored ruleset that concludes such a literal keeps its meaning, so the inferences hold
+/// it again after the stated ones are converted. Only stated ones are converted: the next open
+/// publishes nothing, keeps the record and derives nothing anew (the inferences' marker isn't
+/// written again).
+#[test]
+fn a_ruleset_that_derives_the_old_literal_converts_nothing_at_the_next_open() {
+    let dir = tempfile::tempdir().expect("dir");
+    let catalog = || {
+        let reasoner = ReasonerService::new(ReasonerConfig::default());
+        Catalog::open(open(dir.path()), reasoner).expect("the catalogue opens")
+    };
+    catalog()
+        .create("r", RepositorySettings::default())
+        .expect("created");
+    let repository = dir.path().join("repositories").join("r");
+    written(&repository, &[quad("s", "p", untagged(rdf::LANG_STRING))]);
+    let settings = RepositorySettings {
+        reasoning: Some("custom".to_owned()),
+        rules: Some(RepositoryRules {
+            name: "user.pie".to_owned(),
+            format: "pie".to_owned(),
+            text: format!(
+                "Rules\n{{\nId: conclusion\n  s <urn:p> o\n  ---\n  \
+                 s <urn:old> \"x\"^^<{RDF}langString>\n}}\n"
+            ),
+        }),
+        ..RepositorySettings::default()
+    };
+    write_settings(&repository.join("repository.json"), &settings).expect("settings");
+    let observed = || {
+        let catalog = catalog();
+        let (_, pipeline) = catalog.observe("r").expect("the repository opens");
+        let store = pipeline.store();
+        let answer = store
+            .execute_query_str("SELECT ?o WHERE { <urn:s> <urn:old> ?o }")
+            .expect("an answer");
+        let answer = String::from_utf8(answer.payload).expect("UTF-8");
+        let marker = std::fs::metadata(repository.join("reasoning.state")).expect("a marker");
+        (
+            lines(store),
+            answer.contains(&format!("{RDF}langString")),
+            store.current_revision(),
+            record(&repository),
+            marker.modified().expect("a time"),
+        )
+    };
+    let first = observed();
+    assert_eq!(first.0, ["<urn:s> <urn:p> \"x\" ."]);
+    assert!(first.1, "the rule's conclusion is there");
+    assert_eq!(first.3.len(), 1);
+    assert_eq!(observed(), first);
 }
