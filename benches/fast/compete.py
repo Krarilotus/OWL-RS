@@ -18,8 +18,9 @@ Who runs what:
 - Licensed systems run only with `--licensed` and their licence files; their results stay
   in benches/fast/results/ (git-ignored) and are printed as restricted.
 
-Answer counts must match NRESE's before a time counts: a differing count is reported as
-`differs`, never as a time. Every suite run also captures each system's full answers and
+The record says what ran, what it answered and how long each took; it names no winner and, for a
+store, gives no ratio: suitekit/versus.py decides those from the same runs. Answer counts must match
+NRESE's before a time counts: a differing count is reported as `differs`, never as a time. Every suite run also captures each system's full answers and
 classifies them against the reference systems (ANSWER_REFERENCES, in order; the case's own
 checks of single answers are the known answers): benches/suite/suitekit/answers.py; a query
 whose answer the contract doesn't time (answers.timed: any but ok and the reference's own, so
@@ -320,8 +321,8 @@ def summarise_suite(rows: list[dict], answered: TimingVerdicts | None = None) ->
 
 
 def verdicts(summary: dict[str, dict]) -> dict[str, dict]:
-    """Per system against NRESE (in the same cache mode): answers match?, query sum ratio,
-    load ratio."""
+    """Per system beside NRESE (in the same cache mode): whether the answers match, what is missing, and the times
+    of both. The queries' sums stand only where every answer is there, checked and alike on both sides."""
     out = {}
     for system, s in summary.items():
         nrese = summary.get("nrese (cache on)" if system.endswith("(cache on)") else "nrese")
@@ -350,15 +351,12 @@ def verdicts(summary: dict[str, dict]) -> dict[str, dict]:
             answers += f"; NRESE's {UNCHECKED}, no reference answered: {','.join(alone)}"
         if not eligible:
             answers += "; incomplete, disputed or incompatible comparison"
-        v = {"status": s["status"], "answers": answers,
-             "queries_compared": len(same), "their_query_ms": round(theirs, 2), "nrese_query_ms": round(ours, 2),
-             "query_winner": None, "load_ms": s.get("load_ms"), "nrese_load_ms": nrese.get("load_ms"),
+        summed = eligible and bool(timed) and len(timed) == len(same)
+        v = {"status": s["status"], "answers": answers, "queries_compared": len(same),
+             "their_query_ms": round(theirs, 2) if summed else None, "nrese_query_ms": round(ours, 2) if summed else None,
+             "load_ms": s.get("load_ms"), "nrese_load_ms": nrese.get("load_ms"),
              "statements": s.get("statements"), "nrese_statements": nrese.get("statements"),
              "publish": s["publish"], "notes": s["notes"][:3]}
-        if eligible and timed and len(timed) == len(same):
-            v["query_winner"] = "nrese" if ours < theirs else system
-        if eligible and v["load_ms"] and v["nrese_load_ms"]:
-            v["load_winner"] = "nrese" if v["nrese_load_ms"] < v["load_ms"] else system
         out[system] = v
     return out
 
@@ -753,7 +751,7 @@ def print_case(name: str, result: dict):
         for system, v in comparison["verdicts"].items():
             restricted = " (restricted: stays local)" if v["publish"] != "free" else ""
             print(f"  {semantics:<10} {system:<9} {v['status']:<8} answers {v['answers']:<10} "
-                  f"queries {v['their_query_ms']} vs NRESE {v['nrese_query_ms']} ms → {v['query_winner']}; "
-                  f"load {v['load_ms']} vs {v['nrese_load_ms']} ms → {v.get('load_winner')}{restricted}")
+                  f"queries {v['their_query_ms']} ms, NRESE's {v['nrese_query_ms']}; "
+                  f"load {v['load_ms']} ms, NRESE's {v['nrese_load_ms']}{restricted}")
     for missing in result["no_runner"]:
         print(f"  no runner: {missing}")
