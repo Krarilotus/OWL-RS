@@ -1916,7 +1916,10 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
             _ => args.batch,
         };
         let m = measure(&store, text, args, batch);
-        if let Some(dir) = &args.results {
+        // A query without an answer has none to write: its error is reported below.
+        if let Some(dir) = &args.results
+            && m.error.is_none()
+        {
             write_results(&store, text, args, &dir.join(format!("{name}.out")))?;
         }
         if args.explain {

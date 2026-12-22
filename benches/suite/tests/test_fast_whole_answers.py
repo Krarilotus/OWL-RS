@@ -160,14 +160,12 @@ class FirstReads(unittest.TestCase):
     def test_reads_that_lag_behind_their_commit_fail_the_case(self):
         catalog = {c["name"]: c for c in cases.load()}
         right = self.rows(0)
-        expect = {"club7_read_after_adding": right[0], "club7_read_after_removing": right[1],
-                  "club7_members_read": sum(right)}
+        expect = {"club7_read_after_adding": right[0], "club7_read_after_removing": right[1]}
         for name in ("commits-first-read-rdfs", "commits-first-read-rl", "dlmode-commits-first-read"):
             checks = {p: w for p, w in catalog[name]["check"].items() if p.startswith("first_reads.")}
             for lag in (0, 1, 2, 43, 100):
                 adding, removing = self.rows(lag)
-                result = {"first_reads": {"rows": adding + removing, "rows_after_adding": adding,
-                                          "rows_after_removing": removing}}
+                result = {"first_reads": {"rows_after_adding": adding, "rows_after_removing": removing}}
                 ok = [fast.check(p, w, result, expect, {})["ok"] for p, w in checks.items()]
                 with self.subTest(case=name, lag=lag):
                     self.assertTrue(ok)

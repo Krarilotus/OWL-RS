@@ -692,8 +692,8 @@ fn ql_memberships(p: &Params, nt: &mut Nt, commits: &str) -> std::io::Result<Exp
 /// person with types and links and later remove them: after the last commit the store
 /// holds what it held before, so the closure must too. `schema=N`: N more classes in a
 /// tree of fan 8 under `Person`, which no commit touches; `delete=0`: the adding commits
-/// only; `links=1`: each commit is one statement, a new person's membership of a club, which
-/// has no other members.
+/// only; `links=1`: each commit is one statement, a new person's membership of one of 50 clubs,
+/// each with a founder in the data, so that none is ever empty; club 50 never has a member.
 fn churn(p: &Params, nt: &mut Nt, commits: &str) -> std::io::Result<Expect> {
     let (people, changes) = (p.get("people", 200_000), p.get("changes", 1000));
     let sub = rdfs("subClassOf");
@@ -740,6 +740,20 @@ fn churn(p: &Params, nt: &mut Nt, commits: &str) -> std::io::Result<Expect> {
     }
     let mut out = BufWriter::new(File::create(commits)?);
     let links = p.get("links", 0) == 1;
+    if links {
+        if p.get("existing", 0) > 0 {
+            // The members counted below are those the changes leave, not a deletion tail's.
+            return Err(std::io::Error::other("links=1 takes no existing=N"));
+        }
+        for c in 0..50 {
+            nt.t(
+                &ex(format!("founder{c}")),
+                &ex("memberOf"),
+                &ex(format!("club{c}")),
+            )?;
+        }
+        nt.t(&ex("club50"), &rdf("type"), &ex("Club"))?;
+    }
     let statements = |i: u64| {
         if links {
             return format!("<{EX}new{i}> <{EX}memberOf> <{EX}club{}>", i % 50);
@@ -775,11 +789,13 @@ fn churn(p: &Params, nt: &mut Nt, commits: &str) -> std::io::Result<Expect> {
     out.flush()?;
     let mut e = Expect::new();
     if links {
-        // The members of club 7 a read after each commit finds, over all the commits together.
+        // The members of club 7 a read after each commit finds: its founder and the new people
+        // there. Summed apart over the adding and the removing commits.
         let joined = |n: u64| (n + 42) / 50; // of the new people 0..n
-        let adding: u64 = (1..=changes).map(joined).sum();
-        let removing: u64 = (1..=deletes).map(|n| joined(changes) - joined(n)).sum();
-        e.insert("club7_members_read".into(), json!(adding + removing));
+        let adding: u64 = (1..=changes).map(|n| 1 + joined(n)).sum();
+        let removing: u64 = (1..=deletes).map(|n| 1 + joined(changes) - joined(n)).sum();
+        e.insert("club7_read_after_adding".into(), json!(adding));
+        e.insert("club7_read_after_removing".into(), json!(removing));
     }
     e.insert("people".into(), json!(people));
     e.insert(

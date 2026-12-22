@@ -81,8 +81,9 @@ fn join_readers(
 /// latencies, whether every commit was maintained incrementally (no full rematerialisation
 /// since `revision_before`), and the time of the commit that was refused, if one was (it ends
 /// the run). With `first_read` the thread that committed also reads after each commit, the
-/// queries in turn, and the same query once more: the `first_reads` section, with the rows of
-/// all the first reads together. What a first read waits for is what it takes above the second.
+/// queries in turn, and the same query once more: the `first_reads` section. The first reads'
+/// rows are summed apart after the commits that insert and after the others, since a read that
+/// lags behind its commit finds too few after the ones and too many after the others.
 pub fn commits(
     pipeline: &MutationPipeline,
     file: &Path,
@@ -96,7 +97,8 @@ pub fn commits(
         .filter(|_| first_read)
         .map(|q| PreparedQuery::parse(&crate::tsv_request(q)))
         .collect::<Result<_, _>>()?;
-    let (mut first_reads, mut first_rows, mut again) = (Vec::new(), 0u64, Vec::new());
+    let (mut first_reads, mut again) = (Vec::new(), Vec::new());
+    let (mut adding_rows, mut removing_rows, mut again_rows) = (0u64, 0u64, 0u64);
     let updates: Vec<String> = std::fs::read_to_string(file)?
         .lines()
         .filter(|l| !l.trim().is_empty())
@@ -137,8 +139,13 @@ pub fn commits(
             };
             let (first, rows) = read()?;
             first_reads.push(first);
-            first_rows += rows;
-            again.push(read()?.0);
+            match update.starts_with("INSERT") {
+                true => adding_rows += rows,
+                false => removing_rows += rows,
+            }
+            let (second, rows) = read()?;
+            again.push(second);
+            again_rows += rows;
         }
         if let Some(run) = pipeline.last_reasoning_run() {
             inserted += run.inferred_inserted;
@@ -225,10 +232,12 @@ pub fn commits(
         sections.push((
             "first_reads",
             format!(
-                "{{\"reads\": {}, \"rows\": {first_rows}, \"p50_ms\": {p50:.4}, \"p99_ms\": {p99:.4}, \
-                 \"max_ms\": {max:.3}, \"again_p50_ms\": {a50:.4}, \"again_p99_ms\": {a99:.4}, \
-                 \"samples_ms\": [{samples}]}}",
+                "{{\"reads\": {}, \"rows_after_adding\": {adding_rows}, \"rows_after_removing\": {removing_rows}, \
+                 \"p50_ms\": {p50:.4}, \"p99_ms\": {p99:.4}, \"max_ms\": {max:.3}, \
+                 \"again_reads\": {}, \"again_rows\": {again_rows}, \"again_p50_ms\": {a50:.4}, \
+                 \"again_p99_ms\": {a99:.4}, \"samples_ms\": [{samples}]}}",
                 first_reads.len(),
+                again.len(),
             ),
         ));
     }

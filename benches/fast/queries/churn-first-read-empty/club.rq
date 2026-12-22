@@ -1,0 +1,3 @@
+PREFIX e: <http://example.org/fast/>
+# No one is ever a member of club 50.
+SELECT ?x WHERE { ?x e:worksWith e:club50 }
