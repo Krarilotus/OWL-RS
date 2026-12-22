@@ -5,8 +5,8 @@ use std::io::BufRead;
 
 use nrese_rdf::vocab::{rdf, xsd};
 use nrese_rdf::{
-    BaseDirection, BlankNode, Literal, NamedNode, NamedOrBlankNode, NamedOrBlankNodeRef, Term,
-    TermRef, Triple, Variable,
+    BaseDirection, BlankNode, Literal, MAX_TRIPLE_TERM_DEPTH, NamedNode, NamedOrBlankNode,
+    NamedOrBlankNodeRef, Term, TermRef, Triple, Variable,
 };
 
 use crate::error::{QueryResultsParseError, QueryResultsSyntaxError, TextPosition};
@@ -240,9 +240,6 @@ fn error(line: u64, message: impl Into<String>) -> QueryResultsSyntaxError {
     QueryResultsSyntaxError::located(message, at..at)
 }
 
-/// How deep triple terms may nest: deeper input is an error, not a stack overflow.
-const MAX_NESTING: usize = 64;
-
 struct Cursor<'a> {
     text: &'a str,
     at: usize,
@@ -264,7 +261,7 @@ impl<'a> Cursor<'a> {
         self.skip_space();
         let rest = self.rest();
         if rest.starts_with("<<(") {
-            if depth >= MAX_NESTING {
+            if depth >= MAX_TRIPLE_TERM_DEPTH {
                 return Err("triple terms nested too deeply".to_owned());
             }
             self.at += 3;

@@ -11,8 +11,8 @@ use std::sync::Arc;
 
 use nrese_rdf::vocab::{rdf, xsd};
 use nrese_rdf::{
-    BlankNode, Literal, NamedNode, NamedOrBlankNode, NamedOrBlankNodeRef, Term, TermRef, Triple,
-    Variable,
+    BlankNode, Literal, MAX_TRIPLE_TERM_DEPTH, NamedNode, NamedOrBlankNode, NamedOrBlankNodeRef,
+    Term, TermRef, Triple, Variable,
 };
 use quick_xml::NsReader;
 use quick_xml::events::{BytesStart, Event};
@@ -259,9 +259,6 @@ enum Item {
     End,
     Eof,
 }
-
-/// How deep triple terms may nest: deeper input is an error, not a stack overflow.
-const MAX_NESTING: usize = 64;
 
 /// What the start of a document says.
 pub(crate) enum Start {
@@ -522,7 +519,7 @@ impl<R: BufRead> XmlSolutions<R> {
                 }
             }
             Tag::Triple => {
-                if depth >= MAX_NESTING {
+                if depth >= MAX_TRIPLE_TERM_DEPTH {
                     return Err(syntax("triple terms nested too deeply"));
                 }
                 let (mut subject, mut predicate, mut object) = (None, None, None);
