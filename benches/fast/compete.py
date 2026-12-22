@@ -635,12 +635,22 @@ def split(summary: dict[str, dict], case: str) -> dict[str, dict]:
     return out
 
 
+def timed_build(harness: dict) -> dict:
+    """The NRESE build being timed: the revision a job names (NRESE_FAST_REVISION, beside its NRESE_TARGET_VOLUME), else
+    the harness's own checkout; and its tree."""
+    commit = os.environ.get("NRESE_FAST_REVISION") or harness.get("commit") or ""
+    tree = fast.hosts.launch(subprocess.run, ["git", "-C", str(fast.ROOT), "rev-parse", "--verify", f"{commit}^{{tree}}"],
+                             capture_output=True, text=True)
+    return {"commit": commit, "tree": tree.stdout.strip() if tree.returncode == 0 else ""}
+
+
 @fast.hosts.run_snapshot
 def compete(args) -> int:
     cases = fast.select(fast.load_cases(), args)
     only = set(args.systems.split(",")) if args.systems else None
     stamp = datetime.datetime.now().strftime("%Y-%m-%d-%H%M")
-    report = {"started": stamp, "git": fast.manifest.git(fast.ROOT), "cases": {}}
+    harness = fast.manifest.git(fast.ROOT)
+    report = {"started": stamp, "git": harness, "nrese": timed_build(harness), "cases": {}}
     licensed = getattr(args, "licensed", False)
     batch = fast.hosts.evidence_path(results_home() / stamp, fast.hosts.private_session(), fast.ROOT)
     report_path = fast.hosts.evidence_path(batch / "compete.json", fast.hosts.private_session(), fast.ROOT)
