@@ -1,6 +1,6 @@
 # Benchmark status
 
-Generated 2026-11-21 by `python benches/suite/suite.py status --write` from [suite/systems.toml](suite/systems.toml), [suite/workloads.toml](suite/workloads.toml) and the run records in [runs/](runs/README.md). Don't edit it by hand: change those and regenerate. How to read and extend it: [README.md](README.md).
+Generated 2026-12-22 by `python benches/suite/suite.py status --write` from [suite/systems.toml](suite/systems.toml), [suite/workloads.toml](suite/workloads.toml) and the run records in [runs/](runs/README.md). Don't edit it by hand: change those and regenerate. How to read and extend it: [README.md](README.md).
 
 ## At a glance
 
@@ -660,7 +660,7 @@ Each contender's home-turf cases, whether they can run here and its newest verdi
 
 | Contender | Home-turf cases | Runnable here | Newest verdict on its home turf |
 |---|---|---|---|
-| qlever | q-large-result, text-search, clients-sweep, cache-replay, sparqloscope-dblp | yes; cache-replay: no content check (not timed); sparqloscope-dblp: declared memory-limit; sparqloscope-dblp: no content check (not timed) | q-large-result: not measured; text-search: not measured; clients-sweep: not measured; cache-replay: not measured; sparqloscope-dblp: not measured |
+| qlever | q-large-result, text-search, clients-sweep, cache-replay, sparqloscope-dblp | yes; sparqloscope-dblp: declared memory-limit; sparqloscope-dblp: no content check (not timed) | q-large-result: not measured; text-search: not measured; clients-sweep: not measured; cache-replay: not measured; sparqloscope-dblp: not measured |
 | oxigraph | open-first-query, watdiv-10m | yes; watdiv-10m: no content check (not timed) | open-first-query: not measured; watdiv-10m: not measured |
 | virtuoso | clients-lookups, writes-under-readers, bsbm-explore-100m, bsbm-bi-100m | yes; bsbm-explore-100m: no content check (not timed); bsbm-bi-100m: no content check (not timed) | clients-lookups: not measured; writes-under-readers: not measured; bsbm-explore-100m: not measured; bsbm-bi-100m: not measured |
 | jena | horst-lubm10, load-entities, watdiv-100m | yes; horst-lubm10: no content check (not timed); watdiv-100m: no content check (not timed) | horst-lubm10: not measured; load-entities: not measured; watdiv-100m: not measured |
@@ -674,7 +674,7 @@ Each contender's home-turf cases, whether they can run here and its newest verdi
 | hermit | **gap: none defined** | yes (kit) | - |
 | openllet | dl-transitive | yes | dl-transitive: not measured |
 | konclude | dl-transitive-400, horn-classify | yes; dl-transitive-400: declared gave-up; horn-classify: no content check (not timed) | dl-transitive-400: not measured; horn-classify: not measured |
-| elk | el-classify, el-classify-irregular | yes | el-classify: not measured; el-classify-irregular: not measured |
+| elk | el-classify, el-classify-80k, el-classify-irregular | yes | el-classify: not measured; el-classify-80k: not measured; el-classify-irregular: not measured |
 | graphdb | **gap: none defined** | licensed: runs, its results stay local | - |
 | rdfox | **gap: none defined** | no: refused (no evaluation licence (12 Oct 2026): its published numbers only, as reported) | - |
 | allegrograph | **gap: none defined** | no: refused (no evaluation licence (12 Oct 2026): its published numbers only, as reported) | - |

@@ -1,0 +1,4 @@
+PREFIX e: <http://example.org/fast/>
+# About 5,900 posts tie on the highest score. Only the key is projected, so that every legal
+# choice among them is the same answer.
+SELECT ?s WHERE { ?p e:score ?s } ORDER BY DESC(?s) LIMIT 20

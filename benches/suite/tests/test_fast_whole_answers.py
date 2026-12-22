@@ -18,6 +18,7 @@ sys.path.insert(0, str(ROOT / "benches/suite"))
 sys.path.insert(0, str(ROOT / "benches/fast"))
 
 import fast  # noqa: E402
+from suitekit import cases  # noqa: E402
 
 READS = ("benches/cases/core.toml", "benches/cases/sparql.toml", "benches/competitors/queries/",
          "benches/datasets.toml", "benches/fast/compete.py", "benches/fast/fast.py", "benches/fast/queries/",
@@ -114,6 +115,15 @@ class WholeAnswer(unittest.TestCase):
         # Writing an answer executes the query once more: never in a case that didn't ask for it.
         _, commands = measured({**CASE, "queries": "q-topk", "check": {"q.top.rows": 2}}, self.QUERIES)
         self.assertNotIn("--results", commands[0])
+
+    def test_the_catalogue_s_whole_answers_are_of_queries_that_state_their_order(self):
+        # Without ORDER BY any sequence of the rows is right, and a digest would call all but one wrong.
+        checked = [(c["queries"], path.removeprefix("answers.")) for c in cases.load()
+                   for path in c.get("check", {}) if path.startswith("answers.")]
+        self.assertTrue(checked)
+        for folder, name in checked:
+            text = (ROOT / "benches/fast/queries" / folder / f"{name}.rq").read_text(encoding="utf-8")
+            self.assertRegex(text, r"\bORDER BY\b", f"{folder}/{name}")
 
 
 if __name__ == "__main__":
