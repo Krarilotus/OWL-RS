@@ -24,7 +24,8 @@ classifies them against the reference systems (ANSWER_REFERENCES, in order; the 
 checks of single answers are the known answers): benches/suite/suitekit/answers.py; a query
 whose answer the contract doesn't time (answers.timed: any but ok and the reference's own, so
 also unchecked, which no reference answered, missing, which its run recorded no verdict for,
-and a name it doesn't know) gives no time either.
+and a name it doesn't know) gives no time either. Beside a DL reasoner or Nemo's program the record
+says who checked NRESE's answer (`checked`), and only a checked one has a ratio.
 Results:
 benches/fast/results/<stamp>/compete.json, and answers.json with one verdict per distinct
 query over all the runs.
@@ -46,7 +47,7 @@ import time
 from pathlib import Path
 
 import fast
-from suitekit.answers import TimingVerdicts, timed as answer_timed
+from suitekit.answers import UNCHECKED, TimingVerdicts, timed as answer_timed
 from suitekit.workloads import FAST_REGIMES, fast_data_name
 from suitekit.summary import summarise
 from suitekit.versus import answer_verdicts
@@ -330,6 +331,9 @@ def verdicts(summary: dict[str, dict]) -> dict[str, dict]:
         answers = "differ: " + ",".join(differ) if differ else ("match" if same else "none compared")
         if untimed:
             answers += "; not timed: " + "; ".join(f"{q} {', '.join(why)}" for q, why in untimed.items())
+        alone = [q for q, ours_ in nrese["queries"].items() if q not in shared and ours_.get("answer") == UNCHECKED]
+        if alone:
+            answers += f"; NRESE's {UNCHECKED}, no reference answered: {','.join(alone)}"
         if not eligible:
             answers += "; incomplete, disputed or incompatible comparison"
         v = {"status": s["status"], "answers": answers,
@@ -349,6 +353,10 @@ def verdicts(summary: dict[str, dict]) -> dict[str, dict]:
 DL_SPAN = ("reading the file to the answer, process and JVM start left out; a classification's also holds writing its "
            "result, Konclude's also the conversion of the file to its syntax and its own process start")
 RULES_SPAN = "the rules alone, as each engine reports them: loading and process start left out"
+
+
+# The checks of a case's one answer: a DL case's consistency, the closure's pairs of the rules case.
+ANSWERS = ("answer", "q.paths.value")
 
 
 def once(case: dict) -> dict:
@@ -388,11 +396,38 @@ def settled(runs: list[dict]) -> dict:
             "detail": next((r["detail"] for r in runs if r["detail"]), ""), "runs": runs}
 
 
+def stated(case: dict, nrese: dict, others: dict[str, dict]) -> str:
+    """Who checked NRESE's answer: the generator's known answer, the references that gave the same one, or nobody
+    (`unchecked`). Each comparator is told how its answer compares (`answers`) and, only where NRESE's is checked and
+    its own is alike, NRESE's time over its (`ratio`: the medians of the repetitions in `runs`)."""
+    alike = [name for name, other in others.items() if other["answer"] is not None and other["answer"] == nrese["answer"]]
+    differ = [name for name, other in others.items() if None not in (other["answer"], nrese["answer"]) and name not in alike]
+    # A literal in a case's check may be NRESE's own pinned answer; only the generator's (`expect.`) is known.
+    known = nrese["ms"] is not None and any(path in ANSWERS and str(want).startswith("expect.")
+                                            for path, want in case.get("check", {}).items())
+    if nrese["status"] == "wrong":
+        checked = "wrong against the case's check"
+    elif nrese["ms"] is None:
+        checked = f"NRESE gave no answer ({nrese['status']})"
+    elif differ and not known:
+        checked = "disputed: differs from " + ", ".join(differ)  # no majority vote: a person settles it
+    elif known or alike:
+        checked = "by " + ", ".join([*(["the generator's known answer"] if known else []), *alike])
+    else:
+        checked = UNCHECKED
+    for name, other in others.items():
+        other["answers"] = ("alike" if name in alike else "differs" if name in differ else
+                            f"none ({other['status']})" if other["answer"] is None else "not compared")
+        if checked.startswith("by ") and name in alike and other["ms"]:
+            other["ratio"] = round(nrese["ms"] / other["ms"], 3)
+    return checked
+
+
 def nrese_reading(case: dict, run: int) -> dict:
     """NRESE's own reading of the case, one fresh process of the fast suite's (perf lab or DL tool)."""
     record = fast.run_case(once(case), "compete", run)
     result = record.get("result", {})
-    check = next((c for c in record.get("checks", []) if c["path"] in ("answer", "q.paths.value")), {})
+    check = next((c for c in record.get("checks", []) if c["path"] in ANSWERS), {})
     answer = next((a for a in (check.get("got"), result.get("answer"), result.get("hash")) if a is not None), None)
     right = record["status"] in ("ok", "off-route")  # off its route, an answer is still right and its time its own
     return {"status": record["status"], "answer": str(answer) if answer is not None and (right or record["status"] == "wrong") else None,
@@ -456,6 +491,7 @@ def dl_run(case: dict, systems: list[str], runs: int) -> dict:
         for found in results.values():
             found["taxonomy"] = found["answer"]
         out["nrese_taxonomy"] = nrese_taxonomy(case, work, results) if nrese["answer"] else None
+        nrese["answer"] = out["nrese_taxonomy"]  # comparable only over a reference's signature
         # A reference taxonomy for the fast run's check (`reference` in cases.toml): ELK's
         # for EL cases, else the first reasoner's that classified.
         keep = next((r for r in ("elk", "konclude", "hermit", "openllet") if results.get(r, {}).get("status") == "classified"), None)
@@ -463,6 +499,7 @@ def dl_run(case: dict, systems: list[str], runs: int) -> dict:
             fast.docker([*fast.run_args(), "--rm", "-v", f"{fast.data_volume()}:/work", "alpine", "sh", "-c",
                          f"mkdir -p /work/ref && cp /work/{work}-tax/{case['name']}.{keep}.tax "
                          f"/work/{case['reference'].removeprefix('/fast/')}"])
+    out["checked"] = stated(case, nrese, results)
     return out
 
 
@@ -512,7 +549,9 @@ def nemo_run(case: dict, runs: int) -> dict:
     """Nemo and NRESE on the case's rules, under the case's memory."""
     readings = repeated({"nrese": partial(nrese_reading, case), "nemo": partial(nemo_reading, case)}, runs)
     nrese, nemo = settled(readings["nrese"]), settled(readings["nemo"])
-    return {"status": nemo["status"], "reason_ms": nemo["ms"], "pairs": nemo["answer"], "detail": nemo["detail"],
+    checked = stated(case, nrese, {"nemo": nemo})
+    return {"checked": checked, "answers": nemo["answers"], **({"ratio": nemo["ratio"]} if "ratio" in nemo else {}),
+            "status": nemo["status"], "reason_ms": nemo["ms"], "pairs": nemo["answer"], "detail": nemo["detail"],
             "runs": nemo["runs"], "span": RULES_SPAN, "nrese_status": nrese["status"], "nrese_reason_ms": nrese["ms"],
             "nrese_pairs": nrese["answer"], "nrese_runs": nrese["runs"]}
 
@@ -684,18 +723,14 @@ def print_case(name: str, result: dict):
     for semantics, comparison in result["comparisons"].items():
         if semantics == "dl":
             r = comparison
-            print(f"  DL: NRESE {r['nrese_ms']} ms (answer {r.get('nrese_answer')}, hash {r.get('nrese_hash')})")
-            ours = r.get("nrese_taxonomy")
-            if ours:
-                print(f"    NRESE's taxonomy {ours[:16]}")
+            print(f"  DL: NRESE {r['nrese_status']} {r['nrese_ms']} ms; its answer checked: {r['checked']}")
             for reasoner, v in r["results"].items():
-                same = ""
-                if ours and v.get("answer"):
-                    same = "taxonomy equal" if v["answer"] == ours else "TAXONOMY DIFFERS"
-                print(f"    {reasoner:<9} {v.get('status', '-'):<13} {v.get('ms', '-')} ms  {same}")
+                print(f"    {reasoner:<9} {v['status']:<13} {v['ms']} ms  answers {v['answers']}, NRESE / it {v.get('ratio', '-')}")
             continue
         if semantics == "nemo:custom":
-            print(f"  nemo (custom rules): {comparison}")
+            r = comparison
+            print(f"  nemo (custom rules): {r['status']} {r['reason_ms']} ms, answers {r['answers']}; NRESE {r['nrese_status']} "
+                  f"{r['nrese_reason_ms']} ms, checked: {r['checked']}; NRESE / it {r.get('ratio', '-')}")
             continue
         if semantics.endswith(":rewritten"):
             print(f"  rewritten  {semantics.split(':')[0]:<9} {comparison['status']}: {comparison['why']}")
