@@ -131,7 +131,7 @@ pub fn main(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut rng = Rng(params.get("seed", 1));
     let commits = format!("{out}.commits.ru");
     let mut expect = match kind.as_str() {
-        "social" | "social4" => social(&params, &mut rng, &mut nt)?,
+        "social" | "social4" => social(&params, &mut rng, &mut nt, out)?,
         "geo4" => geo4(&params, &mut rng, &mut nt)?,
         "hierarchy" => hierarchy(&params, &mut rng, &mut nt)?,
         "clique" => clique(&params, &mut rng, &mut nt, &commits)?,
@@ -180,8 +180,9 @@ pub fn main(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 /// A social network for the query shapes: people who follow each other (each person
 /// closes a directed triangle and a 4-cycle with its neighbours), posts with authors,
 /// dates, tags and likes, a tag hierarchy. About 27 statements per person. `paths=1` adds, after
-/// all that, what the path cases ask about ([`path_ends`]).
-fn social(p: &Params, rng: &mut Rng, nt: &mut Nt) -> std::io::Result<Expect> {
+/// all that, what the path cases ask about ([`path_ends`]), `moves=1` what the update cases
+/// move ([`moves`]).
+fn social(p: &Params, rng: &mut Rng, nt: &mut Nt, out: &str) -> std::io::Result<Expect> {
     let n = p.get("people", 300_000);
     let words = 5000;
     let (person, name, age, born, city, follows) = (
@@ -279,6 +280,9 @@ fn social(p: &Params, rng: &mut Rng, nt: &mut Nt) -> std::io::Result<Expect> {
     if paths {
         path_ends(&followed, nt, &mut e)?;
     }
+    if p.get("moves", 0) == 1 {
+        moves(n, nt, out, &mut e)?;
+    }
     e.insert("distinct_statements".into(), json!(nt.count - duplicates));
     Ok(e)
 }
@@ -323,6 +327,37 @@ fn path_ends(followed: &[BTreeSet<u64>], nt: &mut Nt, e: &mut Expect) -> std::io
         }
         let pairs = size as u64 * (reached + 1);
         e.insert(format!("reached_by_team{size}"), json!(pairs));
+    }
+    Ok(())
+}
+
+/// Groups of 1, 1,000 and 100,000 people, where there are as many, each person `at` theirs, and
+/// for each group `OUT.moveN.ru`, one `DELETE/INSERT ... WHERE` a line: all who are `at` the group
+/// become its `former` ones, then all are `at` it again, and so on. Every update matches the whole
+/// group. Their number is odd, so at the end the group is `former` and the others are untouched.
+fn moves(people: u64, nt: &mut Nt, out: &str, e: &mut Expect) -> std::io::Result<()> {
+    let groups = [(1, 201), (1000, 51), (100_000, 11)];
+    let groups = groups.into_iter().filter(|&(size, _)| size <= people);
+    let all: u64 = groups.clone().map(|(size, _)| size).sum();
+    for (size, updates) in groups {
+        for i in 0..size {
+            nt.t(&ex(format!("u{i}")), &ex("at"), &ex(format!("g{size}")))?;
+        }
+        let turn = |i| match i % 2 {
+            0 => ("at", "former"),
+            _ => ("former", "at"),
+        };
+        let mut file = BufWriter::new(File::create(format!("{out}.move{size}.ru"))?);
+        for (from, to) in (0..updates).map(turn) {
+            writeln!(
+                file,
+                "PREFIX e: <{EX}> DELETE {{ ?p e:{from} e:g{size} }} INSERT {{ ?p e:{to} e:g{size} }} \
+                 WHERE {{ ?p e:{from} e:g{size} }}"
+            )?;
+        }
+        file.flush()?;
+        e.insert(format!("move{size}_updates"), json!(updates));
+        e.insert(format!("move{size}_left"), json!(all - size));
     }
     Ok(())
 }
