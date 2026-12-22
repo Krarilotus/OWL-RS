@@ -257,9 +257,10 @@ pub struct OntologyData<A: ?Sized> {
     pub assertions: A,
 }
 
-/// The properties OWL 2 gives a fixed meaning, by their ids in the source (`None` where
-/// the source doesn't have the IRI): the normalisation gives them their semantics or
-/// reports what uses them as unsupported, never reads them as ordinary properties.
+/// The properties and classes OWL 2 gives a fixed meaning, by their ids in the source
+/// (`None` where the source doesn't have the IRI): the normalisation gives the properties
+/// their semantics or reports what uses them as unsupported, never reads them as ordinary
+/// ones.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BuiltinProperties {
     /// `owl:topObjectProperty`: every pair of individuals.
@@ -270,6 +271,10 @@ pub struct BuiltinProperties {
     pub top_data: Option<Term>,
     /// `owl:bottomDataProperty`: no pair.
     pub bottom_data: Option<Term>,
+    /// `owl:Thing`: every individual.
+    pub thing: Option<Term>,
+    /// `owl:Nothing`: no individual.
+    pub nothing: Option<Term>,
 }
 
 impl BuiltinProperties {
@@ -280,9 +285,12 @@ impl BuiltinProperties {
             bottom_object: v.owl_bottom_object_property,
             top_data: v.owl_top_data_property,
             bottom_data: v.owl_bottom_data_property,
+            thing: v.owl_thing,
+            nothing: v.owl_nothing,
         }
     }
 
+    /// The properties' ids.
     pub(crate) fn terms(self) -> impl Iterator<Item = Term> {
         [
             self.top_object,

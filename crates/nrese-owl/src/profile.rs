@@ -257,7 +257,7 @@ pub(crate) enum Rule {
     /// intersections of them, `∃R.C` over a named `R`, values, a single nominal, `∃D` over
     /// an EL range.
     El,
-    /// QL's `subClassExpression` (§3.2.3): a class, `∃R.⊤`, `∃D.Literal`.
+    /// QL's `subClassExpression` (§3.2.3): a class, `∃R.⊤`, `∃D` over a QL range.
     QlSub,
     QlSuper,
     /// A class of a QL class assertion: a class only.
@@ -303,7 +303,7 @@ impl Walk<'_, '_, '_> {
                 (Rule::QlSub, expr) => match expr {
                     ClassExpr::Class(_) | ClassExpr::Thing | ClassExpr::Nothing => Is(true),
                     ClassExpr::Some(_, f) => Is(thing(f)),
-                    ClassExpr::DataSome(_, r) => Is(matches!(o.range(*r), DataRange::Literal)),
+                    ClassExpr::DataSome(_, r) => Is(self.range(*r).ql),
                     _ => Is(false),
                 },
                 (Rule::QlClass, expr) => Is(matches!(
