@@ -85,6 +85,37 @@ class Settings(unittest.TestCase):
         self.assertEqual(flags("on", DOCKER_MEMORY="32g", QLEVER_MEMORY="26G", QLEVER_CACHE_MAX_SIZE="6G"),
                          ["8G", "26G", "6G"])
 
+    def virtuoso(self, clients=0, **settings):
+        box = Box()
+        ctx = self.context(box, **settings)
+        ctx.clients = clients
+        adapters.Virtuoso().serve(ctx, "store", "none")
+        return box.specs[0].env
+
+    def test_virtuoso_s_buffers_are_its_documentation_s_for_the_container_s_memory(self):
+        # https://docs.openlinksw.com/virtuoso/rdfperformancetuning/ (table 16.18, by memory: buffers, dirty buffers).
+        for memory, buffers, dirty in (("4g", 340000, 250000), ("8g", 680000, 500000), ("10g", 680000, 500000),
+                                       ("28g", 1360000, 1000000), ("32g", 2720000, 2000000)):
+            env = self.virtuoso(DOCKER_MEMORY=memory)
+            self.assertEqual((env["VIRT_PARAMETERS_NUMBEROFBUFFERS"], env["VIRT_PARAMETERS_MAXDIRTYBUFFERS"]),
+                             (str(buffers), str(dirty)), memory)
+        self.assertEqual(self.virtuoso(DOCKER_MEMORY="8g", VIRTUOSO_NUMBER_OF_BUFFERS="7")["VIRT_PARAMETERS_NUMBEROFBUFFERS"],
+                         "7")
+
+    def test_virtuoso_has_a_thread_and_a_kept_connection_for_every_client(self):
+        # Its ini reference (https://docs.openlinksw.com/virtuoso/ch-server/): [HTTPServer] ServerThreads requests are
+        # served at once, MaxKeepAlives connections kept, [Parameters] ServerThreads near the number of connections,
+        # 100 in most places, and above the HTTP server's. With 10 of each, 64 clients waited up to 100 s.
+        import fast
+        sweep = next(c for c in fast.load_cases() if c["name"] == "clients-sweep")
+        env = self.virtuoso(clients=64, DOCKER_MEMORY="8g", **sweep["tracks"]["best"])
+        self.assertEqual((env.get("VIRT_HTTPSERVER_SERVERTHREADS"), env.get("VIRT_HTTPSERVER_MAXKEEPALIVES")), ("64", "64"))
+        self.assertGreater(int(env["VIRT_PARAMETERS_SERVERTHREADS"]), 64)
+        self.assertGreaterEqual(int(env["VIRT_PARAMETERS_SERVERTHREADS"]), 100)
+        # The track of the defaults stays Virtuoso's own.
+        env = self.virtuoso(clients=64, DOCKER_MEMORY="8g", **sweep["tracks"]["defaults"])
+        self.assertEqual((env["VIRT_PARAMETERS_SERVERTHREADS"], env.get("VIRT_HTTPSERVER_SERVERTHREADS")), ("10", None))
+
 
 if __name__ == "__main__":
     unittest.main()
