@@ -54,7 +54,7 @@ from suitekit.summary import summarise
 from suitekit.versus import answer_verdicts, reasons_when_asked, until_answered
 
 TOOLBOX = fast.ROOT / ".cache/bench-toolbox"  # tools installed on this machine: their images stay
-DL_TIMEOUT_S = 120  # per reference reasoner and task in the comparisons
+DL_TIMEOUT_S = 120  # per task of a DL comparison, on both sides; a case's own limit where that is longer
 # The reference image starts its JVM with -Xmx8g: its container gets that and room around it,
 # whatever the case's own cap (below it the kernel kills the JVM before it reports).
 DL_MEMORY_GB = 10
@@ -484,7 +484,7 @@ def dl_reading(case: dict, system: str, task: str, work: str, run: int) -> dict:
     manifest.write_text(f"{case['name']}\t{system}\t{task}\t/work/{file}\n", encoding="utf-8", newline="\n")
     done = comparator(f"compete {case['name']} {system}",
                       ["-v", f"{fast.data_volume()}:/work", fast.pinned(fast.dl_image()), "batch", f"/out/{manifest.name}",
-                       f"/out/{results.name}", f"/work/{work}-tax", str(DL_TIMEOUT_S)], DL_TIMEOUT_S + 300, DL_MEMORY_GB, work)
+                       f"/out/{results.name}", f"/work/{work}-tax", str(case["timeout_s"])], case["timeout_s"] + 300, DL_MEMORY_GB, work)
     # Its one row: id, reasoner, task, status, ms, detail (Runner.java); none when it was stopped before it answered.
     row = results.read_text(encoding="utf-8").rstrip("\n").split("\t") if results.exists() else []
     if len(row) >= 5:
@@ -501,9 +501,9 @@ def dl_reading(case: dict, system: str, task: str, work: str, run: int) -> dict:
 
 
 def dl_run(case: dict, systems: list[str], runs: int) -> dict:
-    """The DL kit's reference reasoners and NRESE on the case's ontology, all under the same memory and CPUs
-    (DOCKER_CPUS)."""
-    case = {**case, "cap_gb": max(int(case["cap_gb"]), DL_MEMORY_GB)}
+    """The DL kit's reference reasoners and NRESE on the case's ontology, all under the same memory, CPUs
+    (DOCKER_CPUS) and time limit."""
+    case = {**case, "cap_gb": max(int(case["cap_gb"]), DL_MEMORY_GB), "timeout_s": max(case.get("timeout_s") or 0, DL_TIMEOUT_S)}
     task = "consistency" if case.get("tool", "") == "tableau" else "classify"
     # Its files in the shared fast volume: this job's own (another may run the case too).
     work = f"{fast.ns.name('dl', fast.ROOT)}-{case['name']}"
@@ -512,7 +512,7 @@ def dl_run(case: dict, systems: list[str], runs: int) -> dict:
                          **{s: partial(dl_reading, case, s, task, work) for s in systems}}, runs)
     nrese, results = settled(readings.pop("nrese")), {name: settled(found) for name, found in readings.items()}
     out = {"results": results, "wall_s": round(time.monotonic() - started, 1), "span": DL_SPAN,
-           "nrese_ms": nrese["ms"], "nrese_status": nrese["status"], "nrese_runs": nrese["runs"],
+           "limit_s": case["timeout_s"], "nrese_ms": nrese["ms"], "nrese_status": nrese["status"], "nrese_runs": nrese["runs"],
            "nrese_answer": nrese["answer"] if task == "consistency" else None,
            "nrese_hash": nrese["answer"] if task == "classify" else None}
     if task == "classify":
