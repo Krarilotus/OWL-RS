@@ -222,7 +222,6 @@ query: SELECT ?x WHERE { ?x :p _:m FILTER EXISTS { :a :ok :yes } _:m :q :z }
 oracle: SELECT ?x WHERE { ?x :p ?m FILTER EXISTS { :a :ok :yes } ?m :q :z }
 kept: ?x
 hand: :a
-carried: refused today, accepted by the standard: the label scope's own change
 
 name: a label across EXISTS beside a path
 data: :b :p :n1 . :n1 :q :n2 . :n2 :q :n3 . :n1 :r :n4 . :n1 :s :n5 . :c :p :m1 . :m1 :q :m2 . :a a :C .
@@ -230,7 +229,6 @@ query: SELECT ?x ?y WHERE { ?x :p _:m FILTER EXISTS { :a a :C } _:m :q* ?y }
 oracle: SELECT ?x ?y WHERE { ?x :p ?m FILTER EXISTS { :a a :C } ?m :q* ?y }
 kept: ?x ?y
 hand: :b :n1 | :b :n2 | :b :n3 | :c :m1 | :c :m2
-carried: refused today, accepted by the standard: the label scope's own change
 
 name: a root across BIND
 data: :start :r :a . :a a :C . :b a :C .
@@ -255,3 +253,9 @@ oracle: SELECT ?x WHERE { ?x :r ?m . BIND(1 AS ?v) ?m :p [] . }
 kept: ?x ?m
 hand: :a
 carried: a label across BIND: the standard refuses it, its scope is the label scope's own change
+
+name: a label on both sides of a VALUES
+data: :a a :C . :u :q :v .
+query: SELECT ?x WHERE { ?x :p _:m . VALUES ?k { 1 } :a :p _:m }
+kept: ?x
+hand: :a

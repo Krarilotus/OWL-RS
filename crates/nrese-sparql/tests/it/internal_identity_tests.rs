@@ -452,10 +452,11 @@ fn a_pre_bound_endpoint_that_is_no_iri_is_never_called() {
     }
 }
 
-/// NRESE reads a blank node label on both sides of a path or a `VALUES` as one node:
-/// `<urn:k>`, which has both the edge and the value, answers, and `<urn:l>`, with a value
-/// alone, doesn't. The letter of SPARQL 1.1 (§5.1.1, §19.6) is stricter: a label may stand in
-/// one basic graph pattern only, and a path that stays one (§18.2.2.5) or a `VALUES` ends it.
+/// Spec: SPARQL 1.1 Query's erratum query-17: a blank node label may be reused across property
+/// paths, and is one hidden variable there: `<urn:k>`, which has both the edge and the value,
+/// answers, and `<urn:l>`, with a value alone, doesn't. NRESE reads a label on both sides of a
+/// `VALUES` alike. The published text (§5.1.1, §19.6) allows a label in one basic graph pattern
+/// only, which a path that stays one (§18.2.2.5) or a `VALUES` ends.
 #[test]
 fn a_label_on_both_sides_of_a_path_or_values_is_one_node() {
     let engine = engine(&[

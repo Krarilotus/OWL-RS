@@ -1,9 +1,11 @@
 //! Under the QL rewriting a query answers by its own syntactic basic graph patterns
 //! (docs/design/ql-rewriting.md §2, §3): a blank node confined to one basic graph pattern
 //! keeps its existential reading among its triples; one that a path in the pattern also uses
-//! answers as its named form. A path's inner node and a blank node used outside its pattern
-//! match what a named variable in its place matches; a variable nothing outside its pattern
-//! uses (not returned, not read by `COUNT(*)`) is existential.
+//! answers as its named form. A label on both sides of a path or a `VALUES` that don't use it
+//! is one existential among the triples of both (SPARQL 1.1 Query's erratum query-17). A
+//! path's inner node and a blank node used outside its pattern match what a named variable in
+//! its place matches; a variable nothing outside its pattern uses (not returned, not read by
+//! `COUNT(*)`) is existential.
 //!
 //! Each case's header and rows come from an oracle, never from the evaluators agreeing: the
 //! data under the chase of `ql_rewriting_tests` (an anonymous successor only where the data
@@ -502,7 +504,7 @@ const CONSTRUCTS: &[(&str, &str)] = &[
     ("label-across-minus", "{f} MINUS { :u :s ?k } {g}"),
 ];
 
-const ACROSS: &str = "a label across BIND, VALUES, OPTIONAL or MINUS: the standard refuses it, its scope is the label scope's own change";
+const ACROSS: &str = "a label across OPTIONAL or MINUS: the standard refuses it, its scope is the label scope's own change";
 
 /// The case of `construct` over the position's elements `f` and `g`.
 fn case(position: &str, f: &str, g: &str, construct: &str, pattern: &str) -> Option<Case> {
@@ -511,6 +513,8 @@ fn case(position: &str, f: &str, g: &str, construct: &str, pattern: &str) -> Opt
         // One element: no label crosses anything.
         return None;
     }
+    // Across a VALUES or a BIND the label is one existential, as across a path.
+    let across = across && !["label-across-values", "label-across-bind"].contains(&construct);
     let shared = construct == "two-groups" && g.contains("_:m") || across;
     // A label shared with another group or across an element is the named variable `?m`.
     let (f, g) = if shared {
@@ -999,6 +1003,93 @@ fn witnesses_answer_their_rows_by_hand() {
         }
     }
     compare(&["witness-", "prepared "], &reds);
+}
+
+/// Spec (docs/design/ql-rewriting.md §7): an answer that may miss rows never says `complete`.
+/// A label on both sides of a path or a `VALUES` is one existential (SPARQL 1.1 Query's erratum
+/// query-17): `:a`, whose `:p` successor is anonymous, answers, and completely, as within one
+/// pattern. Where a path uses the label itself, or a `BIND` parts its patterns, it is read as
+/// a named node, and the answer says so: `sound-only`, and `unsound` where it is subtracted.
+/// With the rewriting off there is no such status.
+#[test]
+fn a_shared_label_answers_completely_or_says_that_it_does_not() {
+    let world = World::new(
+        &format!("{}:a a :C . :b :p :n . :u :q :v .", restrictions(AXIOMS)),
+        AXIOMS,
+    );
+    let shared = "a blank node that a property path or a second basic graph pattern shares";
+    let mut wrong = Vec::new();
+    for (pattern, rows, word) in [
+        ("?x :p _:m . :a :p _:m", Some(":a"), "complete"),
+        ("?x :p _:m . :u :q+ :v . :a :p _:m", Some(":a"), "complete"),
+        (
+            "?x :p _:m . VALUES ?k { 1 } :a :p _:m",
+            Some(":a"),
+            "complete",
+        ),
+        ("?x :p _:m . _:m :q* ?y", None, "sound-only"),
+        ("?x :p _:m . BIND(1 AS ?k) :a :p _:m", None, "sound-only"),
+        ("?x :p ?n MINUS { ?x :p _:m . _:m :q* ?y }", None, "unsound"),
+    ] {
+        let request = SparqlQueryRequest::all(format!("{PREFIXES}SELECT ?x WHERE {{ {pattern} }}"));
+        let result = world.on.execute_query(&request).unwrap();
+        let (header, found) = solutions(&result.payload);
+        let got = Answer::new(&header, found).short();
+        let told = result.completeness.expect("a status").header();
+        let named = told.contains(shared) == (word != "complete");
+        let right = rows.is_none_or(|rows| got == format!("[x] 1 rows: ({rows})"));
+        if !right || !told.starts_with(&format!("{word};")) || !named {
+            wrong.push(format!("{pattern}: {got}, {told}"));
+        }
+        assert!(world.off.execute_query(&request).unwrap().ql.is_none());
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec: SPARQL 1.1 §18.5 Join, within a query's memory: a label on both sides of a path is one
+/// existential, and only the triples connected with it are read together. Here the path joins
+/// 6,000 `:big` triples on each side, none connected with the label: 3,000 answers in 64 MiB,
+/// where the two sides read together make 36,000,000 pairs.
+#[test]
+fn a_shared_label_takes_only_the_triples_connected_with_it() {
+    // `:C ⊑ ∃:p.⊤` and a `:C` without a `:p`: else there is nothing to rewrite.
+    let mut nquads = "<http://e/k> <http://e/p> <http://e/q> .\n\
+        <http://e/a> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://e/C> .\n\
+        <http://e/C> <http://www.w3.org/2000/01/rdf-schema#subClassOf> _:r .\n\
+        _:r <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> \
+        <http://www.w3.org/2002/07/owl#Restriction> .\n\
+        _:r <http://www.w3.org/2002/07/owl#onProperty> <http://e/p> .\n\
+        _:r <http://www.w3.org/2002/07/owl#someValuesFrom> \
+        <http://www.w3.org/2002/07/owl#Thing> .\n"
+        .to_owned();
+    for i in 0..3000 {
+        nquads.push_str(&format!(
+            "<http://e/b{i}> <http://e/big> <http://e/m{i}> .\n\
+             <http://e/m{i}> <http://e/l> <http://e/w{i}> .\n\
+             <http://e/w{i}> <http://e/big> <http://e/d{i}> .\n"
+        ));
+    }
+    let engine = engine(&nquads);
+    let query =
+        parse("SELECT DISTINCT ?b ?d WHERE { _:k :p ?q . ?b :big ?m . ?m :l+ ?w . ?w :big ?d . _:k :p ?r }")
+            .unwrap();
+    for as_written in [false, true] {
+        let options = QueryOptions {
+            ql: ql(true),
+            as_written,
+            resources: nrese_sparql::Resources {
+                memory: nrese_exec::Envelope::new(Some(64 << 20), None),
+                ..Default::default()
+            },
+            ..QueryOptions::default()
+        };
+        let (_, report) =
+            nrese_sparql::prepare_ql_query(&engine.snapshot(), &query, &options).unwrap();
+        assert!(report.is_some_and(|r| r.patterns > 0), "rewritten");
+        let answer = evaluate(&engine.snapshot(), &query, &options)
+            .unwrap_or_else(|e| panic!("as_written={as_written}: {e}"));
+        assert_eq!(answer.rows.len(), 3000, "as_written={as_written}");
+    }
 }
 
 const RECORDS: &str = include_str!("ql_pattern/records.txt");

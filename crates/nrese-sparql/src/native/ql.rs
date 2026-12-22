@@ -146,6 +146,7 @@ pub(crate) fn rewrite_query(
         access,
         stop,
         unseen: std::cell::RefCell::new(Vec::new()),
+        named: HashSet::new(),
         report: QlReport::default(),
     };
     let needed = match needed {
@@ -153,14 +154,18 @@ pub(crate) fn rewrite_query(
         Some(vars) => Needed::Only(vars.into_iter().collect()),
     };
     // A blank node another node mentions is the variable it stands for, everywhere: only one
-    // confined to its basic graph pattern is existential (design §2).
-    let shared = shared_blanks(pattern);
+    // confined to its basic graph pattern is existential (design §2), once the patterns of a
+    // group that share it are one.
+    let (split, lowered) = shared_blanks(pattern);
     let converted;
-    let pattern = if shared.is_empty() {
+    let pattern = if split.is_empty() && lowered.is_empty() {
         pattern
     } else {
         let mut copy = pattern.clone();
-        as_variables(&mut copy, &shared);
+        gather(&mut copy, &split);
+        let (split, lowered) = shared_blanks(&copy);
+        rewriter.named = split.iter().map(internal::blank_variable).collect();
+        as_variables(&mut copy, &split.union(&lowered).cloned().collect());
         converted = copy;
         &converted
     };
@@ -168,10 +173,61 @@ pub(crate) fn rewrite_query(
     (out, rewriter.report)
 }
 
+/// In each group of `pattern`, the triples connected with a blank node of `labels` made one
+/// basic graph pattern, where the first of them stands. A label on both sides of a path or a
+/// `VALUES` is one existential (SPARQL 1.1 Query's erratum query-17: a label may be reused
+/// across property paths), so the rewriting reads its triples as one conjunctive query.
+/// Triples no variable connects with it stay where they are: no cross product is added.
+fn gather(pattern: &mut GraphPattern, labels: &HashSet<BlankNode>) {
+    let mut stack = vec![NodeMut::Pattern(pattern)];
+    while let Some(node) = stack.pop() {
+        match node {
+            NodeMut::Pattern(GraphPattern::Service { .. }) => {}
+            NodeMut::Pattern(p) => {
+                if let GraphPattern::Join { inputs } = p {
+                    let mut triples = Vec::new();
+                    let mut keys: Vec<Vec<(usize, Variable)>> = Vec::new();
+                    for (i, input) in inputs.iter_mut().enumerate() {
+                        let GraphPattern::Bgp { patterns } = input else {
+                            continue;
+                        };
+                        for t in std::mem::take(patterns) {
+                            let mut blanks = Vec::new();
+                            blank_nodes(&t.subject, &mut blanks);
+                            blank_nodes(&t.object, &mut blanks);
+                            // A variable connects within its own pattern, a label across them.
+                            let of = |b: &BlankNode| if labels.contains(b) { 0 } else { i + 1 };
+                            let mut key: Vec<_> = (blanks.iter())
+                                .map(|b| (of(b), internal::blank_variable(b)))
+                                .collect();
+                            let one = GraphPattern::Bgp { patterns: vec![t] };
+                            key.extend(mentioned(&one).into_iter().map(|v| (i + 1, v)));
+                            keys.push(key);
+                            triples.push((i, one));
+                        }
+                    }
+                    let roots = crate::plan::components(keys.iter().map(Vec::as_slice));
+                    let homes: Vec<usize> = roots.into_iter().map(|r| triples[r].0).collect();
+                    for ((_, one), home) in triples.into_iter().zip(homes) {
+                        if let (GraphPattern::Bgp { patterns }, GraphPattern::Bgp { patterns: t }) =
+                            (&mut inputs[home], one)
+                        {
+                            patterns.extend(t);
+                        }
+                    }
+                    *p = GraphPattern::join_all(std::mem::take(inputs));
+                }
+                stack.extend(p.children_mut());
+            }
+            NodeMut::Expression(e) => stack.extend(e.children_mut()),
+        }
+    }
+}
+
 /// The blank nodes of `pattern` that a node other than their own mentions: a second basic
-/// graph pattern or path, or any node by the variable a blank node stands for (as the
-/// triple-term lowering writes it). A `SERVICE` pattern is its endpoint's.
-fn shared_blanks(pattern: &GraphPattern) -> HashSet<BlankNode> {
+/// graph pattern or path; and those any node mentions by the variable a blank node stands for
+/// (as the triple-term lowering writes it). A `SERVICE` pattern is its endpoint's.
+fn shared_blanks(pattern: &GraphPattern) -> (HashSet<BlankNode>, HashSet<BlankNode>) {
     let mut first: HashMap<BlankNode, usize> = HashMap::new();
     let mut shared = HashSet::new();
     let mut node = 0;
@@ -200,12 +256,10 @@ fn shared_blanks(pattern: &GraphPattern) -> HashSet<BlankNode> {
     pattern.on_used_variable(&mut |v| {
         variables.insert(v.clone());
     });
-    shared.extend(
-        first
-            .into_keys()
-            .filter(|b| variables.contains(&internal::blank_variable(b))),
-    );
-    shared
+    let lowered = (first.into_keys())
+        .filter(|b| variables.contains(&internal::blank_variable(b)))
+        .collect();
+    (shared, lowered)
 }
 
 fn blank_nodes(term: &TermPattern, out: &mut Vec<BlankNode>) {
@@ -276,6 +330,9 @@ struct Rewriter<'a> {
     /// The `k`-th has the id `UNSEEN - k`, which no [`TermId`] has (tag 15 is no kind:
     /// `an_unseen_constants_id_is_no_term_id`).
     unseen: std::cell::RefCell<Vec<Term>>,
+    /// The blank nodes that a path, or a pattern [`gather`] can't reach, still shares: read as
+    /// named nodes.
+    named: HashSet<Variable>,
     report: QlReport,
 }
 
@@ -296,6 +353,17 @@ impl Rewriter<'_> {
         use GraphPattern as P;
         let boxed = |p: GraphPattern| Box::new(p);
         // What the rewriting doesn't enter here may miss answers (design §7).
+        if !self.named.is_empty()
+            && matches!(pattern, P::Bgp { .. } | P::Path { .. })
+            && mentioned(pattern).iter().any(|v| self.named.contains(v))
+        {
+            self.report.completeness.incomplete(
+                "ql",
+                "a blank node that a property path or a second basic graph pattern shares is \
+                 read as a named node"
+                    .to_owned(),
+            );
+        }
         match pattern {
             P::Service { .. } => self.unread(Node::Pattern(pattern), "SERVICE"),
             P::Path { .. } => self.unread(Node::Pattern(pattern), "a property path"),
