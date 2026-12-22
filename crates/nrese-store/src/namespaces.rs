@@ -92,20 +92,21 @@ impl Namespaces {
             .cloned()
     }
 
-    /// Binds `prefix` to `iri`, replacing an earlier binding. Refused
-    /// ([`StoreError::InvalidNamespace`]): an empty IRI, and a character XML 1.0 can't carry
-    /// in either.
+    /// Binds `prefix` to `iri`, white space around it aside, replacing an earlier binding.
+    /// Refused ([`StoreError::InvalidNamespace`]): a character XML 1.0 can't carry in either
+    /// (looked for before the trimming, which takes some of them), and an empty IRI.
     pub fn set(&self, prefix: &str, iri: &str) -> StoreResult<()> {
-        if iri.trim().is_empty() {
+        carried_by_xml("prefix", prefix)
+            .and_then(|()| carried_by_xml("namespace", iri))
+            .map_err(StoreError::InvalidNamespace)?;
+        let iri = iri.trim();
+        if iri.is_empty() {
             return Err(StoreError::InvalidNamespace(format!(
                 "namespace '{prefix}' needs an IRI"
             )));
         }
-        carried_by_xml("prefix", prefix)
-            .and_then(|()| carried_by_xml("namespace", iri))
-            .map_err(StoreError::InvalidNamespace)?;
         self.change(|map| {
-            map.insert(prefix.to_owned(), iri.trim().to_owned());
+            map.insert(prefix.to_owned(), iri.to_owned());
         })
     }
 

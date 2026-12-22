@@ -632,16 +632,11 @@ pub async fn namespace_put(
     guard::enforce_update_write(&state, &authenticated).await?;
     let state = state.for_repository(&id)?;
     let iri = std::str::from_utf8(&body)
-        .map_err(|_| ApiError::bad_request("the namespace must be UTF-8"))?
-        .trim()
-        .to_owned();
-    if iri.is_empty() {
-        return Err(ApiError::bad_request("the namespace is empty"));
-    }
+        .map_err(|_| ApiError::bad_request("the namespace must be UTF-8"))?;
     state
         .store()
         .namespaces()
-        .set(&prefix, &iri)
+        .set(&prefix, iri)
         .map_err(store_error)?;
     Ok(StatusCode::NO_CONTENT)
 }
