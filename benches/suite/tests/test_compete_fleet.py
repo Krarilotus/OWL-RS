@@ -19,7 +19,7 @@ import isolation  # noqa: E402,F401
 import compete_fleet  # noqa: E402
 import fast  # noqa: E402
 
-CASE = {"name": "mixed", "cap_gb": 4, "semantics": "none", "data": "gen:x",
+CASE = {"name": "mixed", "cap_gb": 4, "semantics": "none", "data": "gen:x", "tool": "tableau",
         "systems": ["oxigraph:plain", "jena:plain", "hermit:dl", "elk:el", "graphdb:plain", "qlever:rewritten"]}
 REV = "a" * 40
 
@@ -109,6 +109,11 @@ class CompeteJobs(unittest.TestCase):
                 ({"systems": ["qlever:text"]}, ["mixed qlever:text (no runner for these semantics)"]),
                 ({"systems": ["jena:plain"], "hangs": {"jena:plain": "no answer in 2 h"}},
                  ["mixed jena:plain (hangs: no answer in 2 h)"]),
+                # The store's classification reports counts, so a reference's taxonomy has nothing to stand beside.
+                ({"tool": "perf_lab", "systems": ["hermit:dl"]},
+                 ["mixed hermit:dl (NRESE reports counts there, no answer a reference's could be compared with)"]),
+                ({"data_alt": "gen:y", "systems": ["hermit:dl"]},
+                 ["mixed hermit:dl (NRESE is timed over two files there, a reference over one)"]),
                 ({"systems": []}, ["mixed (declares no comparator)"])):
             with self.subTest(change=change):
                 jobs, not_run = made({**CASE, **change})
