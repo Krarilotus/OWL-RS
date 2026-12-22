@@ -52,6 +52,7 @@ from suitekit.workloads import FAST_REGIMES, fast_data_name
 from suitekit.summary import summarise
 from suitekit.versus import answer_verdicts
 
+TOOLBOX = fast.ROOT / ".cache/bench-toolbox"  # tools installed on this machine: their images stay
 DL_TIMEOUT_S = 120  # per reference reasoner and task in the comparisons
 # The reference image starts its JVM with -Xmx8g: its container gets that and room around it,
 # whatever the case's own cap (below it the kernel kills the JVM before it reports).
@@ -230,7 +231,7 @@ def suite_run(case: dict, semantics: str, systems: list[str], runs: int, stamp: 
     env.update(settings or {})
     command = [sys.executable, str(fast.ROOT / "benches/suite/suite.py"), "run",
                "--systems", ",".join(["nrese", *systems]), "--workloads", "fast", "--tier", f"fast={tier}",
-               "--runs", str(runs), "--query-runs", "2", "--cache", "off,on", "--skip-build",
+               "--runs", str(runs), "--query-runs", "2", "--cache", "off,on", "--skip-build", "--keep",
                "--data", f"volume:{fast.data_volume()}", "--results", str(out), "--query-timeout-s", "120",
                "--timeout-s", "900", "--answers", "full",
                "--answers-reference", ",".join((case.get("expect") or {}).get("answers") or [ANSWER_REFERENCES])]
@@ -248,6 +249,18 @@ def suite_run(case: dict, semantics: str, systems: list[str], runs: int, stamp: 
         print(f"  no results; see {log}")
         return [], TimingVerdicts()
     return list(csv.DictReader(open(path, encoding="utf-8"))), answer_verdicts(out)
+
+
+def remove_kept_images(batch: Path):
+    """The images the batch's suite runs built or pulled, kept for one another (--keep: the job runs an image by the ID
+    it had at its first use), once the last of them is over. Installed tools stay, as in the suite's own cleanup."""
+    if TOOLBOX.exists():
+        return
+    kept = [image for path in sorted(batch.glob("*/manifest.json"))
+            for run in json.loads(path.read_text(encoding="utf-8")).get("invocations", [])
+            for image in run.get("cleanup", {}).get("residuals", {}).get("images", [])]
+    for image in dict.fromkeys(kept):
+        fast.docker(["image", "rm", image])
 
 
 def summarise_suite(rows: list[dict], answered: TimingVerdicts | None = None) -> dict[str, dict]:
@@ -706,6 +719,7 @@ def compete(args) -> int:
                                           "no_runner": []})
         save()
     save()
+    remove_kept_images(batch)
     runs = sorted(batch.glob("*/answers.json"))
     if runs:
         # One verdict per distinct query over every run of this batch (restricted systems left out).
