@@ -171,10 +171,11 @@ def printed_dir(case: dict, form: str, verdicts: dict) -> Path | None:
 
 
 def comparators(case: dict, only: set[str] | None) -> list[tuple[str, str]]:
+    """The case's pairs of system and semantics; of `only`, those named whole or by their system."""
     out = []
     for entry in case.get("systems", []):
         system, _, semantics = entry.partition(":")
-        if only and system not in only:
+        if only and not {system, entry} & only:
             continue
         out.append((system, semantics))
     return out

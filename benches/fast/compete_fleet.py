@@ -65,8 +65,8 @@ def jobs(cases: list[dict], nrese: str, *, runs: int, cpus: int, start_within_mi
             of, why = kind(case, system, semantics)
             if of is None:
                 skipped.append(f"{case['name']} {system}:{semantics} ({why})")
-            elif system not in kinds.setdefault(of, []):
-                kinds[of].append(system)
+            else:
+                kinds.setdefault(of, []).append(f"{system}:{semantics}")
         for of, names in kinds.items():
             memory = memory_gb(case, of)
             job_id = f"compete-{case['name']}-{of}-{nrese[:8]}-{harness[:8]}"
