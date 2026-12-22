@@ -376,6 +376,9 @@ def verdicts(summary: dict[str, dict], ran: dict | None = None) -> dict[str, dic
         alone = [q for q, ours_ in nrese["queries"].items() if q not in shared and ours_.get("answer") == UNCHECKED]
         if alone:
             answers += f"; NRESE's {UNCHECKED}, no reference answered: {','.join(alone)}"
+        if s.get("regime") == "none" and None not in (counts := (s.get("statements"), nrese.get("statements"))) and counts[0] != counts[1]:
+            eligible = False
+            answers += f"; statements: {counts[0]} against NRESE's {counts[1]}"
         done = (ran or {}).get("runs_done", {})
         short = {who: done[who] for who in ("nrese", system.removesuffix(" (cache on)"))
                  if who in done and done[who] != ran["runs_asked"]}

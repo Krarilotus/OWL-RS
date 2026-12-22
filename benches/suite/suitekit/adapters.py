@@ -309,11 +309,13 @@ def wait_ready(ctx: Context, endpoint: Endpoint, timeout_s: float) -> bool:
 
 
 def count_all(ctx: Context, endpoint: Endpoint) -> tuple[int | None, float, str]:
-    """Every statement the endpoint answers with (asserted and inferred): count, ms, error."""
+    """Every statement the endpoint answers with (asserted and inferred): count, ms, error. Of a store whose data went
+    into a graph of its own (Virtuoso, whose other graphs are its system's), those of that graph."""
     if ctx.dry:
         return None, 0.0, ""
     started = time.monotonic()
-    status, body = post(endpoint.query, {"query": "SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o }"},
+    graph = f"FROM <{endpoint.write_graph}> " if endpoint.write_graph else ""
+    status, body = post(endpoint.query, {"query": f"SELECT (COUNT(*) AS ?n) {graph}WHERE {{ ?s ?p ?o }}"},
                         timeout=ctx.timeout_s)
     ms = (time.monotonic() - started) * 1000
     if status == 0:

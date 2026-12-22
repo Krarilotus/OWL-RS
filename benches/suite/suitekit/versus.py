@@ -197,6 +197,12 @@ def versus(directory: Path, home_turfs: dict[str, str] | None = None) -> list[di
         name = case if workload == "fast" else f"{workload} {tier}"
         both = sorted(set(nrese["status"]) & set(other["status"]))
         problems, checked, recorded, bad = [], False, bool(verdicts), set()
+        # The same plain data holds the same statements: a store that counts others loaded others.
+        held = [{r["rows"] for r in own if r["task"] == "count" and not r["item"] and r["status"] == "ok" and r["rows"] != ""}
+                for own in (ours, mine)]
+        if mine[0]["regime"] == "none" and all(held) and held[0] != held[1]:
+            problems.append(f"statements: {'/'.join(sorted(held[1]))} against NRESE's {'/'.join(sorted(held[0]))}")
+            bad |= set(both)
         # Every repetition asked for, on both sides, or no ratio: the missing ones may be the slow ones.
         done = {who: len({r["run"] for r in own if r["task"] == "load" and r["status"] == "ok"})
                 for who, own in (("nrese", ours), (system, mine))}
