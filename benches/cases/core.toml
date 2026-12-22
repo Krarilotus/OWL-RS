@@ -1744,6 +1744,70 @@ est_min = 2
 pinned = "the generator's own search, and Oxigraph's answers on the same file"
 
 [[case]]
+name = "q-construct"
+area = "query"
+what = "a CONSTRUCT over a million rows, written whole as N-Triples: once every row gives a triple of its own, once eight rows give the same one (125,000 triples); beside them the same million rows as a SELECT. The time is the three medians' sum; the time to the first byte is not in it, it needs a server"
+semantics = "none"
+data = "social people=125000 moves=1"
+queries = "construct"
+metric = "sum_p50_ms"
+check = { "q.pairs.rows" = "expect.follows", "q.each-once.rows" = "expect.follows", "bag.each-once" = "9dc3b19602045abc", "q.repeated.rows" = "expect.people", "bag.repeated" = "dac60a0c869ff984" }
+route = {}
+cap_gb = 6
+systems = []
+args = ["--runs", "5"]
+est_min = 1
+pinned = "the rows from the generator; the digests from Oxigraph's own answers on the same file"
+
+[[case]]
+name = "update-where-1"
+area = "maintenance"
+what = "one `DELETE/INSERT ... WHERE` that matches one person, without reasoning, in memory: 201 updates, one commit each, move the same people from one group to another and back. The time is the median commit, its WHERE included"
+semantics = "none"
+data = "social people=125000 moves=1"
+args = ["--commits", "{data}.move1.ru"]
+queries = "moves"
+metric = "commits.p50_ms"
+# The number of updates is odd: the group is left empty, the others are as they were loaded.
+check = { "commits.commits" = "expect.move1_updates", "q.former.value" = 1, "q.at.value" = "expect.move1_left" }
+route = {}
+cap_gb = 6
+systems = []
+est_min = 1
+
+[[case]]
+name = "update-where-1k"
+area = "maintenance"
+what = "one `DELETE/INSERT ... WHERE` that matches 1,000 people, without reasoning, in memory: 51 updates, one commit each, move the same people from one group to another and back. The time is the median commit, its WHERE included"
+semantics = "none"
+data = "social people=125000 moves=1"
+args = ["--commits", "{data}.move1000.ru"]
+queries = "moves"
+metric = "commits.p50_ms"
+# The number of updates is odd: the group is left empty, the others are as they were loaded.
+check = { "commits.commits" = "expect.move1000_updates", "q.former.value" = 1000, "q.at.value" = "expect.move1000_left" }
+route = {}
+cap_gb = 6
+systems = []
+est_min = 1
+
+[[case]]
+name = "update-where-100k"
+area = "maintenance"
+what = "one `DELETE/INSERT ... WHERE` that matches 100,000 people, without reasoning, in memory: 11 updates, one commit each, move the same people from one group to another and back. The time is the median commit, its WHERE included"
+semantics = "none"
+data = "social people=125000 moves=1"
+args = ["--commits", "{data}.move100000.ru"]
+queries = "moves"
+metric = "commits.p50_ms"
+# The number of updates is odd: the group is left empty, the others are as they were loaded.
+check = { "commits.commits" = "expect.move100000_updates", "q.former.value" = 100000, "q.at.value" = "expect.move100000_left" }
+route = {}
+cap_gb = 6
+systems = []
+est_min = 1
+
+[[case]]
 name = "q-sideways"
 area = "query"
 what = "LIMIT pushed into a join, a VALUES-seeded star, EXISTS as a set"

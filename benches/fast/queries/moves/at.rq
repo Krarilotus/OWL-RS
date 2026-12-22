@@ -1,0 +1,2 @@
+PREFIX e: <http://example.org/fast/>
+SELECT (COUNT(?p) AS ?n) WHERE { ?p e:at ?g }
