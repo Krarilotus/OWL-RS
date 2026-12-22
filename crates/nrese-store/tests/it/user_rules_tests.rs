@@ -4,11 +4,13 @@
 
 use std::sync::Arc;
 
-use crate::support::in_memory_store_config;
-use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode, RuleProgram, UserRules};
+use crate::support::{Writes, in_memory_store_config};
+use nrese_reasoner::{
+    ReasonerConfig, ReasonerService, ReasoningMode, RuleFormat, RuleProgram, UserRules,
+};
 use nrese_store::{
-    MutationCommand, MutationError, MutationPipeline, MutationTicket, SparqlUpdateRequest,
-    StoreService,
+    DatasetBackupFormat, DatasetRestoreRequest, MutationCommand, MutationError, MutationPipeline,
+    MutationTicket, SparqlUpdateRequest, StoreService,
 };
 
 const EX: &str = "http://example.com/";
@@ -232,4 +234,47 @@ fn graphdb_rulesets_are_read_as_user_rules() {
         matches!(rejected, Err(MutationError::Rejected(_))),
         "{rejected:?}"
     );
+}
+
+/// Spec: a ruleset an earlier version accepted may derive `"x"^^rdf:langString`, a literal RDF
+/// doesn't have (RDF 1.2 Concepts §3.3). An update that copies derived values into the data
+/// succeeds and writes the plain string, so the backup restores whole.
+#[test]
+fn a_value_copied_from_a_stored_rules_conclusion_is_backed_up_and_restored() {
+    const LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString";
+    let text = format!(
+        "Prefices\n{{\n  ex : {EX}\n}}\nRules\n{{\nId: labelled\n  s <ex:p> o\n  ---\n  \
+         s <ex:label> \"x\"^^<{LANG_STRING}>\n}}\n"
+    );
+    let (rules, refusal) =
+        UserRules::stored("old.pie", &text, RuleFormat::Pie).expect("stored rules open");
+    assert!(refusal.is_some(), "a new ruleset is refused");
+    let store = StoreService::new(in_memory_store_config()).expect("store");
+    let config = ReasonerConfig::for_mode(ReasoningMode::Custom)
+        .with_rules(Some(Arc::new(rules)))
+        .expect("custom rules");
+    let pipeline = MutationPipeline::new(Arc::new(store), Arc::new(ReasonerService::new(config)));
+    let everything = nrese_store::Requester::all();
+    let copy = format!("INSERT {{ ?s <{EX}copy> ?o }} WHERE {{ ?s <{EX}label> ?o }}");
+    for command in [insert(&format!("<{EX}a> <{EX}p> 1")), update(copy)] {
+        pipeline
+            .apply(command, &everything, &MutationTicket::new())
+            .expect("applied");
+    }
+    let derived = format!("<{EX}a> <{EX}label> ?o FILTER(DATATYPE(?o) = <{LANG_STRING}>)");
+    assert!(contains(&pipeline, &derived), "derived as stored");
+    let copied = format!("<{EX}a> <{EX}copy> \"x\"");
+    assert!(contains(&pipeline, &copied));
+    let backup = pipeline
+        .store()
+        .export_dataset(&nrese_store::ReadScope::All, DatasetBackupFormat::NQuads)
+        .expect("a backup");
+    let restored = StoreService::new(in_memory_store_config()).expect("store");
+    let report = restored
+        .restore_dataset(&DatasetRestoreRequest {
+            format: DatasetBackupFormat::NQuads,
+            payload: backup.payload,
+        })
+        .expect("restored");
+    assert_eq!(report.quad_count, 2);
 }

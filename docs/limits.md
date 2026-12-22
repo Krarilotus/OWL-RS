@@ -139,7 +139,8 @@ come with. What is in is on
   language tag (`"x"@`), still opens and matches as it did, and the log warns of it at each
   start: correct the rule. A store written by an earlier
   version can hold such a literal, since its RDF/XML, JSON-LD and Binary RDF readers and SPARQL
-  took one. It is answered as it was stored, but `DELETE DATA` can't name it: remove it with
+  took one. It is answered as it was stored, and an update whose `INSERT` template takes it
+  from the data writes the plain string `"x"`. `DELETE DATA` can't name it: remove it with
   `DELETE { ?s ?p ?o } WHERE { ?s ?p ?o FILTER(DATATYPE(?o) = rdf:langString && LANG(?o) = "") }`.
 - N3 has no form for a triple term, so the library's two N3 writers (`n3::N3Serializer`,
   and `RdfSerializer` for `RdfFormat::N3`) refuse a graph that holds one, and the error names
