@@ -212,8 +212,10 @@ impl StoreError {
                 })
                 .into();
             }
+            // The configured limit, not a table's working allowance, which memory in use
+            // elsewhere changes.
             Some(QueryEvaluationError::MemoryLimit(exceeded)) => {
-                Some((Some(exceeded.limit), exceeded.shared))
+                Some((Some(exceeded.ceiling()), exceeded.shared))
             }
             // A view's refusal, which an update's `WHERE` carries as its dataset's failure
             // (`crate::support::as_evaluation`): told as it is.

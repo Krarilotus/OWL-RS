@@ -223,6 +223,16 @@ impl SharedBudget {
         self.known_limit().unwrap_or(0)
     }
 
+    /// The limit of the level whose room bounds this budget's ([`Self::room`]): its own, or
+    /// the one above that leaves less.
+    pub fn bounding_limit(&self) -> usize {
+        let own = self.limit().saturating_sub(self.used());
+        match &self.parent {
+            Some(parent) if parent.remaining() < own => parent.bounding_limit(),
+            _ => self.limit(),
+        }
+    }
+
     /// The limit, a lazy budget's found at this first need: one load of an atomic once known.
     fn known_limit(&self) -> Result<usize, Unread> {
         let limit = self.limit.load(Ordering::Relaxed);
@@ -658,11 +668,26 @@ pub struct BudgetExceeded {
 }
 
 /// A table past the rows its memory has room for (`rows`: `room + 1` where not counted).
+/// A table past its room has a row at least, so `rows` is never 0: an `Option` of this is
+/// no larger, and a refusal ([`BudgetExceeded`]) carries the `ceiling` at the size it had
+/// without it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RowsPast {
-    pub rows: usize,
+    pub rows: std::num::NonZeroUsize,
     pub width: usize,
     pub room: usize,
+    /// The configured limit of the budget whose room bounded the table
+    /// ([`Budget::bounding_limit`]): the refusal's `limit` is its working allowance, what
+    /// its part used and the room left, which other memory in use changes.
+    pub ceiling: usize,
+}
+
+impl BudgetExceeded {
+    /// The configured limit of the budget that refused: `limit`, but a table's
+    /// ([`RowsPast::ceiling`]), whose `limit` is the allowance it had.
+    pub fn ceiling(&self) -> usize {
+        self.rows.map_or(self.limit, |rows| rows.ceiling)
+    }
 }
 
 /// A limit as a refusal writes it: `usize::MAX` is none.
@@ -687,13 +712,17 @@ impl std::fmt::Display for BudgetExceeded {
             "query memory budget exceeded"
         };
         let (used, limit) = (self.used >> 20, limit_text(self.limit));
-        let Some(RowsPast { rows, width, room }) = self.rows else {
+        let Some(RowsPast {
+            rows, width, room, ..
+        }) = self.rows
+        else {
             let requested = match self.requested {
                 usize::MAX => "more requested than memory can address".to_owned(),
                 bytes => format!("{} MiB more requested", bytes >> 20),
             };
             return write!(f, "{what}: {used} MiB in use, {requested}, limit {limit}");
         };
+        let rows = rows.get();
         let rows = match rows > room.saturating_add(1) {
             true => rows.to_string(),
             false => format!("more than {room}"),
@@ -1216,6 +1245,23 @@ impl Budget {
     /// The highest amount in use at any time.
     pub fn peak(&self) -> usize {
         self.taken.peak.load(Ordering::Relaxed)
+    }
+
+    /// The configured limit of the level whose room bounds this budget's ([`Self::room`]):
+    /// its own, or the one above that leaves less.
+    pub fn bounding_limit(&self) -> usize {
+        let own = self.limit.saturating_sub(self.used());
+        match &self.parent {
+            Some(Parent::Server(shared))
+                if shared.remaining().saturating_add(self.credit()) < own =>
+            {
+                shared.bounding_limit()
+            }
+            Some(Parent::Envelope(envelope)) if envelope.remaining() < own => {
+                envelope.bounding_limit()
+            }
+            _ => self.limit,
+        }
     }
 
     /// Whether the rest is the server's and not the request's own (for the error message).
