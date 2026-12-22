@@ -121,7 +121,7 @@ fn a_shapes_change_lists_a_result_reached_twice_once() {
         let (foci, omitted) = refused_results(write(&pipeline, &update));
         assert_eq!(
             foci,
-            ["<urn:ex:n3>", "<urn:ex:n4>"],
+            ["urn:ex:n3", "urn:ex:n4"],
             "{case}: omitted {omitted}"
         );
         assert_eq!(omitted, 0, "{case}");
@@ -130,7 +130,8 @@ fn a_shapes_change_lists_a_result_reached_twice_once() {
 }
 
 /// Parent failure: a shapes change that leaves ex:T's failure at ex:n5 as it was, the shapes
-/// before having been evaluated, is admitted and checked.
+/// before having been evaluated, is admitted, marked as a shapes change over what the
+/// later validation found.
 #[test]
 fn a_failure_the_earlier_shapes_also_gave_refuses_nothing() {
     let dir = tempfile::tempdir().expect("dir");
@@ -142,7 +143,10 @@ fn a_failure_the_earlier_shapes_also_gave_refuses_nothing() {
     );
     assert!(answer.is_ok(), "{answer:?}");
     assert_eq!(store.current_revision(), revision + 1);
-    assert_eq!(store.published_receipt().kind(), ReceiptKind::Checked);
+    assert_eq!(
+        store.published_receipt().kind(),
+        ReceiptKind::Marked(crate::ShaclCause::ShapesChange)
+    );
 }
 
 /// Control: with an unsupported `sh:entailment` on both sides as well, the same change is

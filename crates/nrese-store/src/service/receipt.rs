@@ -37,6 +37,9 @@ impl ShaclCause {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", content = "cause", rename_all = "snake_case")]
 pub enum ReceiptKind {
+    /// The gate's check of this write ran to completion: what it introduced was compared
+    /// with the shapes before where they compiled; where they didn't, they contribute no
+    /// earlier result, and the check covers the whole later validation.
     Checked,
     Marked(ShaclCause),
     NotAWrite,

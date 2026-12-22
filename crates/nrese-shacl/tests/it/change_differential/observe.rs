@@ -6,6 +6,8 @@ use nrese_rdf::{Literal, NamedNode, Term};
 use nrese_shacl::{PropertyPath, ValidationReport, ValidationResult};
 use serde::Deserialize;
 
+use super::gaps::EntryPoint;
+
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum ResultTerm {
     Rdf(Term),
@@ -176,7 +178,19 @@ fn delta<K: Clone + Ord>(
         .collect()
 }
 
+/// Whether a failure is graph-wide: an unsupported `sh:entailment`, which has no focus node
+/// and fails every validation (SHACL §1.5).
+fn graph_wide(failure: &str) -> bool {
+    failure.starts_with("the shapes graph asks for the entailment regime")
+}
+
+/// What `entry` is expected to report, given the full validations `before` and `after`.
+/// Results: each key new after, once. Failures: the graph-wide ones after, always. Focus-node
+/// failures: on a shapes change (C2, whole validation), each one after less a copy for each
+/// the state before had; on a data change (C1, the affected walk), at most the ones after,
+/// since only the nodes the change reaches are evaluated (rows pin the exact count).
 pub(crate) fn compare(
+    entry: EntryPoint,
     before: &Observation,
     after: &Observation,
     actual: &Observation,
@@ -188,9 +202,24 @@ pub(crate) fn compare(
         .cloned()
         .map(|key| (key, 1))
         .collect();
+    let mut failures = BTreeMap::new();
+    for (failure, &count) in &after.failures {
+        let expected = match entry {
+            _ if graph_wide(failure) => count,
+            EntryPoint::Shapes => {
+                count.saturating_sub(before.failures.get(failure).copied().unwrap_or_default())
+            }
+            EntryPoint::Data => {
+                count.min(actual.failures.get(failure).copied().unwrap_or_default())
+            }
+        };
+        if expected > 0 {
+            failures.insert(failure.clone(), expected);
+        }
+    }
     Deviation {
         results: delta(&expected, &actual.results, |key| format!("{key:?}")),
-        failures: delta(&after.failures, &actual.failures, Clone::clone),
+        failures: delta(&failures, &actual.failures, Clone::clone),
     }
 }
 
@@ -199,7 +228,8 @@ mod tests {
     use super::*;
 
     // Spec: the SHACL change differential expects one copy of each introduced
-    // key and every post-state failure, including repeated failures.
+    // key and, on a shapes change, every post-state failure the state before didn't have,
+    // repeated failures included.
     #[test]
     fn compare_counts_results_and_failures_independently() {
         let node = NamedNode::new_unchecked("urn:focus");
@@ -223,7 +253,7 @@ mod tests {
             results: BTreeMap::from([(key, 2)]),
             failures: BTreeMap::from([("validation failed".into(), 1)]),
         };
-        let deviation = compare(&before, &after, &actual);
+        let deviation = compare(EntryPoint::Shapes, &before, &after, &actual);
         assert_eq!(
             deviation.results.values().copied().collect::<Vec<_>>(),
             [Count {
@@ -241,6 +271,55 @@ mod tests {
                 }
             )])
         );
+    }
+
+    // Spec (design 9a §6.3): a focus-node failure the state before had too is not a shapes
+    // change's; a data change reports focus-node failures only where it reaches, so fewer
+    // than the full validation's, never more; a graph-wide failure is expected of both.
+    #[test]
+    fn failures_are_expected_by_entry_point() {
+        let (focus, wide) = (
+            "a SPARQL constraint at focus node <urn:n>: failed",
+            "the shapes graph asks for the entailment regime <urn:e> (sh:entailment), \
+             which this processor doesn't support",
+        );
+        let observed = |failures: &[(&str, usize)]| Observation {
+            results: BTreeMap::new(),
+            failures: failures.iter().map(|&(f, n)| (f.to_owned(), n)).collect(),
+        };
+        let both = observed(&[(focus, 1), (wide, 1)]);
+        let count = |expected, actual| Count { expected, actual };
+        for (entry, actual, deviation) in [
+            (EntryPoint::Shapes, observed(&[(wide, 1)]), vec![]),
+            (
+                EntryPoint::Shapes,
+                observed(&[(focus, 1), (wide, 1)]),
+                vec![(focus, count(0, 1))],
+            ),
+            (EntryPoint::Shapes, observed(&[]), vec![(wide, count(1, 0))]),
+            (EntryPoint::Data, observed(&[(wide, 1)]), vec![]),
+            (
+                EntryPoint::Data,
+                observed(&[(focus, 2), (wide, 1)]),
+                vec![(focus, count(1, 2))],
+            ),
+            (
+                EntryPoint::Data,
+                observed(&[(focus, 1)]),
+                vec![(wide, count(1, 0))],
+            ),
+        ] {
+            let expected: Delta = deviation
+                .into_iter()
+                .map(|(failure, count)| (failure.to_owned(), count))
+                .collect();
+            assert_eq!(
+                compare(entry, &both, &both, &actual).failures,
+                expected,
+                "{entry:?}: {:?}",
+                actual.failures
+            );
+        }
     }
 
     // Spec: a deviation names each key's direction (missed, duplicate, extra) with its

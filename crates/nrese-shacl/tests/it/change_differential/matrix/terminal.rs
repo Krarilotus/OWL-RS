@@ -89,8 +89,9 @@ fn stops() -> Vec<Row> {
     rows
 }
 
-// Spec: both change APIs report every failure of the later validation, one per solution
-// (SHACL §3.6.2), however alike their text.
+// Spec: both change APIs report every failure the change brings, one per solution
+// (SHACL §3.6.2), however alike their text; a data change reports those at the focus
+// nodes it reaches.
 fn failures() -> [Row; 3] {
     let shapes = "ex:T sh:targetNode ex:n5 ; sh:sparql ex:Check .
         ex:Check sh:select '''SELECT $this ?v ?failure WHERE {
@@ -115,7 +116,8 @@ fn failures() -> [Row; 3] {
         ex:Check sh:select '''SELECT $this ?failure WHERE { BIND(true AS ?failure) }''' .";
     let mut persistent = Row::new(
         "failure-excluded-edit",
-        "An edit only in the excluded shapes graph keeps the failure of both validations.",
+        "An edit only in the excluded shapes graph keeps the failure of both validations \
+         and reaches no focus node, so the change reports none.",
         Case::new(
             unconditional,
             "",
@@ -126,6 +128,7 @@ fn failures() -> [Row; 3] {
     );
     persistent.before_failures = BTreeMap::from([(FAILURE.into(), 1)]);
     persistent.after_failures = persistent.before_failures.clone();
+    persistent.actual_failures = Some(BTreeMap::new());
     [
         row("failure-trigger-data", Step::insert(trigger)),
         row("failure-trigger-shapes", step).for_shapes(),

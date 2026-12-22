@@ -24,7 +24,7 @@
 
 use std::borrow::Borrow;
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use nrese_engine::{EncodedQuad, EqualityClasses, GraphSelector, Snapshot, TermId};
@@ -363,14 +363,18 @@ fn validate_data_full<V: ReadView + Sync>(
 
 /// The results a change of the shapes introduces in `data`: full validation against
 /// `shapes_after` in `after`, less what full validation against `shapes_before` found in
-/// `before` (`None`: the shapes didn't compile before, so nothing was found), with the
-/// failures of the state after. Both views must share one dictionary, and each set of
-/// shapes be compiled from it. Runs on `resources` as [`crate::validate`] does.
+/// `before` (`None`: the shapes didn't compile before, so nothing was found, and the whole
+/// later validation is the outcome), each finding once, with the failures of the state
+/// after less its focus-node failures the state before had too. Both views must share one
+/// dictionary, and each set of shapes be compiled from it. Runs on `resources` as
+/// [`crate::validate`] does.
 ///
-/// The state before is validated only to tell its results apart: not at all when the state
-/// after has none, and without its failures, which are neither made nor charged. So a
-/// commit that removes what failed (an unsupported `sh:entailment`, a broken constraint)
-/// can't be refused by what it removes.
+/// The state before is validated only to tell the state after's results and focus-node
+/// failures apart: not at all when the state after has neither, and making no failure but
+/// one the state after has. So a commit that removes what failed (an unsupported
+/// `sh:entailment`, a broken constraint) can't be refused by what it removes, and one that
+/// leaves a focus-node failure as it was isn't refused for it. A graph-wide failure (an
+/// unsupported `sh:entailment`) is the state after's whatever was before.
 ///
 /// A result is the same finding in either compilation when its focus node, path, value,
 /// shape (by node), component, source constraint, the shape's severity and the messages in
@@ -426,27 +430,75 @@ fn validate_full_difference<V: ReadView + Sync>(
 ) -> Result<(validate::Kept, bool), QueryEvaluationError> {
     // Its results are compared only where there were shapes before.
     let compares = shapes_before.is_some();
-    let (raw, failures, held_after) =
+    let (raw, mut failures, held_after) =
         validate::validate_raw(after, shapes_after, data, resources, compares)?;
     let clean = raw.is_empty() && failures.list.is_empty();
     // Declared after their charge, so dropped before it, whatever the outcome.
     let mut later = raw;
+    let focus_failures = failures.list.len() - failures.graph_wide;
     if let Some(shapes_before) = shapes_before
-        && !later.is_empty()
+        && (!later.is_empty() || focus_failures > 0)
     {
         // Both states tell a query's terms stored or computed by the state after's
         // dictionary, which the state after's own ids (its shapes' paths included) are of.
         let graph_after = GraphView::new(after, data);
         let frontier = |term: &Term| graph_after.lookup(term);
-        let (earlier, held_before) =
-            validate::validate_raw_results(before, shapes_before, data, resources, &frontier)?;
+        let mut held = Reservation::new(Arc::new(resources.memory.part()));
+        held.charge(2 * focus_failures * std::mem::size_of::<&str>())?;
+        let among: HashSet<&str> = failures.list[failures.graph_wide..]
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let (earlier, earlier_failures, held_before) = validate::validate_raw_results(
+            before,
+            shapes_before,
+            data,
+            resources,
+            &frontier,
+            &among,
+        )?;
+        drop(among);
+        drop(held);
         let kept = introduced(&earlier, shapes_before, later, shapes_after, resources);
         // The earlier results are freed, then their charge returned.
         drop(earlier);
         drop(held_before);
         later = kept?;
+        // A focus-node failure the earlier shapes gave too is not the change's: one copy
+        // for each the state before had. Graph-wide failures stay, whatever was before.
+        let mut before: HashMap<&str, usize> = HashMap::new();
+        for failure in &earlier_failures.list {
+            *before.entry(failure.as_str()).or_default() += 1;
+        }
+        let (mut released, mut at, graph_wide) = (0, 0, failures.graph_wide);
+        failures.list.retain(|failure| {
+            at += 1;
+            let seen = (at > graph_wide)
+                .then(|| before.get_mut(failure.as_str()))
+                .flatten()
+                .filter(|count| **count > 0);
+            let Some(count) = seen else {
+                return true;
+            };
+            *count -= 1;
+            released += validate::failure_bytes(failure);
+            false
+        });
+        failures.held.release(released);
     }
-    Ok(((later, failures, held_after), clean))
+    Ok(((unique(later, shapes_after), failures, held_after), clean))
+}
+
+/// `results` with one witness for each finding ([`Key`]: SHACL 1.0 §2.1.3 makes a shape's
+/// focus nodes a set, so a result reached from two targets is one), in raw result order.
+fn unique(mut results: Vec<RawResult>, shapes: &Shapes) -> Vec<RawResult> {
+    fn order(a: &RawResult, b: &RawResult, shapes: &Shapes) -> Ordering {
+        Key { result: a, shapes }.order(&Key { result: b, shapes })
+    }
+    results.sort_unstable_by(|a, b| order(a, b, shapes));
+    results.dedup_by(|a, b| order(a, b, shapes).is_eq());
+    results.sort_unstable();
+    results
 }
 
 /// A message in effect, borrowed, as it is compared: a stored one by id, before any a query

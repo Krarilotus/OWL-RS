@@ -183,6 +183,24 @@ fn path_bytes(path: &Path) -> usize {
 pub(crate) struct Failures {
     pub(crate) list: Vec<String>,
     pub(crate) held: Reservation,
+    /// How many of `list`'s first entries are graph-wide (an unsupported `sh:entailment`):
+    /// they have no focus node. The rest are each at a focus node.
+    pub(crate) graph_wide: usize,
+}
+
+/// The size a failure is charged at where it is kept ([`charge_to`]), and released at.
+pub(crate) fn failure_bytes(failure: &str) -> usize {
+    2 * std::mem::size_of::<String>() + failure.len()
+}
+
+/// Which failures a validator keeps.
+#[derive(Clone, Copy)]
+enum KeptFailures<'a> {
+    All,
+    /// None is made or charged ([`validate_raw_results`]).
+    None,
+    /// Only focus-node failures whose text is one of these; no graph-wide one is made.
+    Among(&'a std::collections::HashSet<&'a str>),
 }
 
 /// What a validation keeps ([`Validator::into_failures`]): its results, its failures with
@@ -244,24 +262,30 @@ pub(crate) fn validate_raw<V: ReadView + Sync>(
     Ok((results, failures, held))
 }
 
-/// [`validate_raw`]'s results alone, with their charge, for a validation whose failures are
-/// thrown away (the state before a change, compared with the state after): its failures
-/// are neither kept nor charged, so they can't refuse it. Its terms are told stored or
-/// computed against `frontier`, the state after's dictionary ([`ResultTerm`]).
+/// [`validate_raw`]'s results, with their charge, for the state before a change, compared
+/// with the state after: of its failures it makes and charges only the focus-node ones
+/// whose text is `among` (the state after's), so they can't refuse it; with `among` empty,
+/// none. Its terms are told stored or computed against `frontier`, the state after's
+/// dictionary ([`ResultTerm`]).
 pub(crate) fn validate_raw_results<'a, V: ReadView + Sync>(
     view: &'a V,
     shapes: &'a Shapes,
     data: Selection,
     resources: &'a Resources,
     frontier: &'a Frontier<'a>,
-) -> Result<(Vec<RawResult>, Reservation), QueryEvaluationError> {
+    among: &'a std::collections::HashSet<&'a str>,
+) -> Result<Kept, QueryEvaluationError> {
     resources.check()?;
-    let validator = Validator::discarding_failures(view, shapes, data, resources)
+    let kept = match among.is_empty() {
+        true => KeptFailures::None,
+        false => KeptFailures::Among(among),
+    };
+    let validator = Validator::build(view, shapes, data, resources, kept)
         .with_frontier(frontier)
         .comparing();
     let results = validate_every_focus(&validator, shapes);
-    let (_, held) = validator.into_failures()?;
-    Ok((results, held))
+    let (failures, held) = validator.into_failures()?;
+    Ok((results, failures, held))
 }
 
 /// Every targeted shape against each of its focus nodes; after a stop, nothing (freed
@@ -405,9 +429,11 @@ pub(crate) struct Validator<'a, V: ReadView> {
     held_results: std::sync::Mutex<Reservation>,
     /// The budget the results are charged to (`held_results`' and the tasks').
     results_budget: Arc<Budget>,
-    /// Whether failures are kept: not where they are thrown away ([`validate_raw_results`]),
+    /// Which failures are kept: none where they are thrown away ([`validate_raw_results`]),
     /// so they are neither made nor charged there.
-    keep_failures: bool,
+    keep_failures: KeptFailures<'a>,
+    /// How many of the failures are graph-wide: those made as the validator is built.
+    graph_wide: usize,
     /// The view whose dictionary decides whether a term a query bound is stored or computed
     /// ([`ResultTerm`]); `None`: this validator's own.
     frontier: Option<&'a Frontier<'a>>,
@@ -458,7 +484,7 @@ impl<'a, V: ReadView> Validator<'a, V> {
         data: Selection,
         resources: &'a Resources,
     ) -> Self {
-        Self::build(view, shapes, data, resources, true)
+        Self::build(view, shapes, data, resources, KeptFailures::All)
     }
 
     /// A validator whose failures are thrown away: none is made or charged.
@@ -468,7 +494,7 @@ impl<'a, V: ReadView> Validator<'a, V> {
         data: Selection,
         resources: &'a Resources,
     ) -> Self {
-        Self::build(view, shapes, data, resources, false)
+        Self::build(view, shapes, data, resources, KeptFailures::None)
     }
 
     fn build(
@@ -476,7 +502,7 @@ impl<'a, V: ReadView> Validator<'a, V> {
         shapes: &'a Shapes,
         data: Selection,
         resources: &'a Resources,
-        keep_failures: bool,
+        keep_failures: KeptFailures<'a>,
     ) -> Self {
         let graph = GraphView::new(view, data);
         let results_budget = Arc::new(resources.memory.part());
@@ -493,6 +519,7 @@ impl<'a, V: ReadView> Validator<'a, V> {
             held_results: std::sync::Mutex::new(Reservation::new(Arc::clone(&results_budget))),
             results_budget,
             keep_failures,
+            graph_wide: 0,
             frontier: None,
             compares: false,
             classes: HashMap::new(),
@@ -519,7 +546,7 @@ impl<'a, V: ReadView> Validator<'a, V> {
         }
         // The shapes graph's `sh:entailment` values are failures of every validation (SHACL
         // §1.5: no entailment regime is supported), the first ones, charged as the others are.
-        if validator.keep_failures {
+        if matches!(validator.keep_failures, KeptFailures::All) {
             for &regime in &shapes.entailments {
                 let regime = graph
                     .decode(regime)
@@ -531,13 +558,12 @@ impl<'a, V: ReadView> Validator<'a, V> {
                 if charge_to(
                     &validator.held_failures,
                     &validator.stop,
-                    2 * std::mem::size_of::<String>() + failure.len(),
+                    failure_bytes(&failure),
                 ) {
-                    validator
-                        .failures
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push(failure);
+                    let failures = validator.failures.get_mut();
+                    let failures = failures.unwrap_or_else(std::sync::PoisonError::into_inner);
+                    failures.push(failure);
+                    validator.graph_wide = failures.len();
                 }
             }
         }
@@ -688,7 +714,15 @@ impl<'a, V: ReadView> Validator<'a, V> {
             .held_results
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok((Failures { list, held }, results))
+        let graph_wide = self.graph_wide;
+        Ok((
+            Failures {
+                list,
+                held,
+                graph_wide,
+            },
+            results,
+        ))
     }
 
     /// Whether a stop was met: the results made are then dropped before the validator (and
@@ -1102,7 +1136,7 @@ impl<'a, V: ReadView> Validator<'a, V> {
         };
         let failure = |problem: &str| {
             // Where failures are thrown away, none is made.
-            if !self.keep_failures {
+            if matches!(self.keep_failures, KeptFailures::None) {
                 return;
             }
             let at = self
@@ -1110,13 +1144,14 @@ impl<'a, V: ReadView> Validator<'a, V> {
                 .decode(focus)
                 .map_or_else(String::new, |term| term.to_string());
             let failure = format!("a SPARQL constraint at focus node {at}: {problem}");
+            if let KeptFailures::Among(kept) = self.keep_failures
+                && !kept.contains(failure.as_str())
+            {
+                return;
+            }
             // Charged first (twice its slot, for the vector's growth), to the failures' own
             // charge, which the report takes over with them.
-            if charge_to(
-                &self.held_failures,
-                &self.stop,
-                2 * std::mem::size_of::<String>() + failure.len(),
-            ) {
+            if charge_to(&self.held_failures, &self.stop, failure_bytes(&failure)) {
                 self.failures
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)

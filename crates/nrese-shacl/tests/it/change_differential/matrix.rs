@@ -22,6 +22,8 @@ struct Row {
     after: BTreeSet<ResultKey>,
     before_failures: BTreeMap<String, usize>,
     after_failures: BTreeMap<String, usize>,
+    /// The failures the row's entry point reports, where they aren't `after_failures`.
+    actual_failures: Option<BTreeMap<String, usize>>,
 }
 
 impl Row {
@@ -41,6 +43,7 @@ impl Row {
             after: after.into_iter().collect(),
             before_failures: BTreeMap::new(),
             after_failures: BTreeMap::new(),
+            actual_failures: None,
         }
     }
 
@@ -142,7 +145,8 @@ pub(super) fn run() {
                 let stop = case.stop.filter(|(entry, _)| *entry == outcome.entry);
                 let actual = match (&outcome.actual, stop.map(|(_, stop)| stop)) {
                     (Outcome::Report(actual), None) => {
-                        let deviation = compare(&outcome.before, &outcome.after, actual);
+                        let deviation =
+                            compare(outcome.entry, &outcome.before, &outcome.after, actual);
                         if deviation != Deviation::default() {
                             let at = Location {
                                 case: &case_id,
@@ -203,7 +207,7 @@ pub(super) fn run() {
                         &location,
                         "actual failures",
                         &actual.failures,
-                        &row.after_failures,
+                        row.actual_failures.as_ref().unwrap_or(&row.after_failures),
                     );
                 }
                 if case.fresh_value {
