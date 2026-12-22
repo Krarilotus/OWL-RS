@@ -56,6 +56,12 @@ class CompeteJobs(unittest.TestCase):
             # The suite times through its own client, built before compete runs (compete passes --skip-build).
             self.assertLess(job_argv[2].index("benches/nrese-bench-harness/Cargo.toml"), job_argv[2].index("fast.py compete"))
 
+    def test_a_dl_job_runs_the_kit_s_image_of_its_own_checkout(self):
+        # Under its one tag a host may still have an older image, whose runner starts Konclude without its CPUs.
+        script = step(next(job for job in made()[0] if job["env"]["COMPETE_KIND"] == "dl"))[2]
+        self.assertIn("docker build -q -t nrese-bench/dl-reference benches/reasoning/dl", script)
+        self.assertLess(script.index("docker build"), script.index("fast.py compete"))
+
     def test_a_job_takes_one_git_input_its_checkout(self):
         # The fleet stages one git input per job, its checkout (F150): a second would never be staged.
         for job in made()[0]:
