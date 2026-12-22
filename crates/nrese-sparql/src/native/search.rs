@@ -195,25 +195,11 @@ pub(super) fn as_written(
     pattern: &nrese_sparql_syntax::algebra::GraphPattern,
     options: &crate::QueryOptions,
 ) -> bool {
-    options.as_written || holds(pattern, options.pre_bound.as_deref(), options.ql.is_some())
-}
-
-/// Whether `pattern`, as evaluation reads it, may hold a search ([`as_written`]'s "may").
-pub(super) fn may_hold(pattern: &nrese_sparql_syntax::algebra::GraphPattern) -> bool {
-    holds(pattern, None, false)
-}
-
-/// [`as_written`] for a pattern whose variables `pre_bound` puts values in, before QL
-/// rewriting if `rewritten`.
-fn holds(
-    pattern: &nrese_sparql_syntax::algebra::GraphPattern,
-    pre_bound: Option<&HashMap<Variable, Term>>,
-    rewritten: bool,
-) -> bool {
     use nrese_sparql_syntax::{
         algebra::{Expression, GraphPattern},
         visit::Node,
     };
+    let pre_bound = options.pre_bound.as_deref();
     let may_search = |patterns: &[TriplePattern], substituted: bool| {
         patterns.iter().any(|t| match &t.predicate {
             NamedNodePattern::NamedNode(n) => names_search(n.as_str()),
@@ -227,14 +213,21 @@ fn holds(
             matches!(node, Node::Pattern(GraphPattern::Bgp { patterns }) if may_search(patterns, true))
         })
     };
-    pattern.find(&mut |node| match node {
-        Node::Pattern(GraphPattern::Bgp { patterns }) => may_search(patterns, false),
-        Node::Pattern(GraphPattern::Lateral { right, .. }) => substituted(right),
-        Node::Expression(Expression::Exists(inner)) => {
-            (rewritten || !joined(inner)) && substituted(inner)
-        }
-        _ => false,
-    })
+    options.as_written
+        || pattern.find(&mut |node| match node {
+            Node::Pattern(GraphPattern::Bgp { patterns }) => may_search(patterns, false),
+            Node::Pattern(GraphPattern::Lateral { right, .. }) => substituted(right),
+            Node::Expression(Expression::Exists(inner)) => {
+                (options.ql.is_some() || !joined(inner)) && substituted(inner)
+            }
+            _ => false,
+        })
+}
+
+/// Whether `pattern`, as evaluation reads it (what the request puts in is in it), may hold a
+/// search ([`as_written`]'s "may").
+pub(super) fn may_hold(pattern: &nrese_sparql_syntax::algebra::GraphPattern) -> bool {
+    as_written(pattern, &crate::QueryOptions::default())
 }
 
 /// Whether evaluation joins `EXISTS { pattern }` to its rows, whatever they bind, instead of
