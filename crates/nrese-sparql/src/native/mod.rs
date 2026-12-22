@@ -3860,15 +3860,16 @@ impl<'a> Context<'a> {
         })
     }
 
-    /// The rows of a basic graph pattern as [`search::split`] took it apart, joined to those of
-    /// `seed`; the variables made for the searches are dropped at the end. The searches run
+    /// The rows of a basic graph pattern as [`search::split`] took it apart, joined to those
+    /// of `seed`; the variables made for the searches are dropped at the end. The searches run
     /// first, whatever the seed. Their tables and the seed's are then made one: two that share
-    /// a variable are joined, and an empty one with any; else, of the triple patterns on the way from one table to the
+    /// a variable are joined; else, of the triple patterns on the way from one table to the
     /// others, the one with the fewest statements is joined to its table. So tables that
-    /// patterns connect are never paired whole, but for two that one pattern touches and whose
-    /// pairs are no more than their rows. A table nothing connects is joined to the patterns
-    /// it reaches, and paired last. The patterns are stored statements, a search's lookup too,
-    /// whatever its property.
+    /// patterns connect are never paired whole, but for a table of one row with another that
+    /// the next pattern touches. An empty table is joined with any: the group has no rows
+    /// then, and nothing more is read for it. A table nothing connects is joined to the
+    /// patterns it reaches, and paired last. The patterns are stored statements, a search's
+    /// lookup too, whatever its property.
     fn searched(
         &self,
         (searches, mut triples, private): (Vec<search::Search>, Vec<TriplePattern>, Vec<Variable>),
@@ -3887,6 +3888,9 @@ impl<'a> Context<'a> {
             triples.extend(search.lookup.clone());
         }
         tables.extend(seed);
+        // Each with its variables.
+        let mut patterns: Vec<(Vec<Variable>, TriplePattern)> =
+            (triples.into_iter().map(|t| (triple_variables(&t), t))).collect();
         let shares =
             |rows: &Solutions, vars: &[Variable]| vars.iter().any(|v| rows.column(v).is_some());
         let statements = |triple: &TriplePattern| {
@@ -3908,35 +3912,37 @@ impl<'a> Context<'a> {
                 continue;
             }
             // Each table's nearest pattern to the others; of equals, the longest waiting table's.
-            let steps = (0..tables.len()).filter_map(|at| {
+            let nearest = |at: usize| {
                 let others = tables.iter().enumerate().filter(|&(other, _)| other != at);
-                let others: Vec<Variable> = others.flat_map(|(_, t)| t.vars.clone()).collect();
-                let (near, _) = search::outwards(&others, triples.clone());
-                let mut near = near.into_iter();
-                Some((
-                    at,
-                    near.find(|t| shares(&tables[at], &triple_variables(t)))?,
-                ))
-            });
-            if let Some((at, next)) = steps.min_by_key(|(_, next)| statements(next)) {
-                triples.retain(|t| *t != next);
+                let others = others.flat_map(|(_, t)| &t.vars).collect();
+                let near = search::outwards(others, &patterns);
+                let next = (near.into_iter()).find(|&p| shares(&tables[at], &patterns[p].0))?;
+                Some((at, next))
+            };
+            let mut steps: Vec<_> = (0..tables.len()).filter_map(nearest).collect();
+            steps.dedup_by_key(|(_, next)| *next);
+            let step = (steps.into_iter()).min_by_key(|&(_, next)| statements(&patterns[next].1));
+            if let Some((at, next)) = step {
+                let (vars, next) = patterns.remove(next);
                 let mut table = tables.remove(at);
-                let (rows, vars) = (table.table.len(), triple_variables(&next));
-                if let Some(other) = tables.iter().position(|t| {
-                    shares(t, &vars) && rows.saturating_mul(t.table.len()) <= rows + t.table.len()
-                }) {
+                if table.table.len() == 1
+                    && let Some(other) = tables.iter().position(|t| shares(t, &vars))
+                {
                     table = self.join(table, tables.remove(other))?;
                 }
                 tables.push(self.stated_from(table, &[next], filters)?);
             } else {
                 let table = tables.remove(0);
-                let (near, others) = search::outwards(&table.vars, triples);
-                triples = others;
+                let mut near = search::outwards(table.vars.iter().collect(), &patterns);
+                near.sort_unstable();
+                let near = near.into_iter().rev().map(|p| patterns.remove(p).1);
+                let near: Vec<TriplePattern> = near.collect();
                 apart.push(self.stated_from(table, &near, filters)?);
             }
         }
         let last = tables.pop().expect("a search's table");
-        let mut result = self.stated_from(last, &triples, filters)?;
+        let rest: Vec<_> = patterns.into_iter().map(|(_, triple)| triple).collect();
+        let mut result = self.stated_from(last, &rest, filters)?;
         for table in apart {
             result = self.join(table, result)?;
         }

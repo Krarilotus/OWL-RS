@@ -520,24 +520,22 @@ pub(super) enum SearchIn {
     Reader(Option<(Option<Reservation>, TextScope)>),
 }
 
-/// `triples` apart: those that `vars` reach over shared variables, nearest first, and the
-/// others.
-pub(super) fn outwards(
-    vars: &[Variable],
-    mut others: Vec<TriplePattern>,
-) -> (Vec<TriplePattern>, Vec<TriplePattern>) {
-    let (mut near, mut reached) = (Vec::new(), vars.to_vec());
+/// The places in `patterns` (each with its variables) of those that the variables `reached`
+/// get to over shared ones, nearest first.
+pub(super) fn outwards<'a>(
+    mut reached: Vec<&'a Variable>,
+    patterns: &'a [(Vec<Variable>, TriplePattern)],
+) -> Vec<usize> {
+    let mut near = Vec::new();
     loop {
-        let (level, rest): (Vec<_>, Vec<_>) = others.into_iter().partition(|t| {
-            super::triple_variables(t)
-                .iter()
-                .any(|v| reached.contains(v))
-        });
-        others = rest;
+        let touched = |at: &usize| patterns[*at].0.iter().any(|v| reached.contains(&v));
+        let level: Vec<usize> = (0..patterns.len())
+            .filter(|at| !near.contains(at) && touched(at))
+            .collect();
         if level.is_empty() {
-            return (near, others);
+            return near;
         }
-        reached.extend(level.iter().flat_map(super::triple_variables));
+        reached.extend(level.iter().flat_map(|&at| &patterns[at].0));
         near.extend(level);
     }
 }

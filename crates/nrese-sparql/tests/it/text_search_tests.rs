@@ -1641,18 +1641,18 @@ fn a_text_query_reads_its_property_s_statements() {
 }
 
 /// Spec: two searches whose subjects a statement links cost no pair of their subjects: 300
-/// subjects share one literal, or three, on each side, 90,000 pairs past the 1 MiB given, and
+/// subjects share one literal, two or three on each side, 90,000 pairs past the 1 MiB given, and
 /// one statement links `a0` to `b0`.
 #[test]
 fn two_searches_a_statement_links_read_no_pairs_of_their_subjects() {
     let mut turtle = String::from("@prefix ex: <http://example.com/> . ex:a0 ex:link ex:b0 .\n");
     for i in 0..300 {
-        let kind = i % 3;
+        let (half, kind) = (i % 2, i % 3);
         turtle.push_str(&format!(
-            "ex:a{i} ex:p \"alpha\" ; ex:g \"gamma {kind}\" .\n"
+            "ex:a{i} ex:p \"alpha\" ; ex:g \"gamma {kind}\" ; ex:i \"eta {half}\" .\n"
         ));
         turtle.push_str(&format!(
-            "ex:b{i} ex:q \"beta\" ; ex:h \"delta {kind}\" .\n"
+            "ex:b{i} ex:q \"beta\" ; ex:h \"delta {kind}\" ; ex:j \"iota {half}\" .\n"
         ));
     }
     let engine = engine_of(&turtle);
@@ -1660,6 +1660,7 @@ fn two_searches_a_statement_links_read_no_pairs_of_their_subjects() {
     let mut wrong = Vec::new();
     for (left, right) in [
         ("(ex:p \"alpha\")", "(ex:q \"beta\")"),
+        ("(ex:i \"eta\")", "(ex:j \"iota\")"),
         ("(ex:g \"gamma\")", "(ex:h \"delta\")"),
     ] {
         let query = format!(
@@ -1674,18 +1675,20 @@ fn two_searches_a_statement_links_read_no_pairs_of_their_subjects() {
 }
 
 /// Spec: a search's rows are held once: the subjects of one literal, 16 bytes each, answer an
-/// ASK within the memory their one table takes to grow, and a quarter more.
+/// ASK within the memory their one table takes to grow, and a quarter more. Beside a search
+/// without a match they are not read: the answer needs less than their table.
 #[test]
 fn a_search_holds_the_subjects_of_a_literal_once() {
-    let (subjects, bytes) = (1 << 15, 5 << 18);
+    let subjects = 1 << 15;
     let mut turtle = String::from("@prefix ex: <http://example.com/> .\n");
     for i in 0..subjects {
         turtle.push_str(&format!("ex:s{i} ex:p \"alpha\" .\n"));
     }
-    let got = rows_within(
-        &engine_of(&turtle),
-        bytes,
-        "ASK { ?s text:query (ex:p \"alpha\") }",
-    );
-    assert_eq!(got, Ok(vec![vec!["true".to_owned()]]));
+    let engine = engine_of(&turtle);
+    let alone = "?s text:query (ex:p \"alpha\")";
+    let beside = format!("{alone} . ?t text:query (ex:p \"none\") . ?s ex:link ?t");
+    for (bytes, body, holds) in [(5 << 18, alone, "true"), (1 << 18, &beside, "false")] {
+        let got = rows_within(&engine, bytes, &format!("ASK {{ {body} }}"));
+        assert_eq!(got, Ok(vec![vec![holds.to_owned()]]), "{body}");
+    }
 }
