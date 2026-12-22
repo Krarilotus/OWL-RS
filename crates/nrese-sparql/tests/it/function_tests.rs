@@ -90,6 +90,67 @@ fn replace_uses_xpath_replacement_syntax() {
     }
 }
 
+/// REPLACE replaces the match that starts first, and of the alternatives that match there
+/// the first one (XPath and XQuery Functions and Operators 3.1 §5.6.4), also where a later
+/// alternative matches inside it; the next match is looked for after its end.
+#[test]
+fn replace_takes_the_match_that_starts_first() {
+    let mut wrong = Vec::new();
+    for (text, pattern, expected) in [
+        // Every match ends in the same text.
+        ("zabb", ".abb|b", "[zabb]"),
+        ("zabb", ".bb|b", "z[abb]"),
+        ("zzzabbz", ".abb|b", "zz[zabb]z"),
+        (" zabb", r"\s+\w+bb|b", "[ zabb]"),
+        ("bagging", "[a-z]+ing|g", "[bagging]"),
+        ("xaaabb", "(?:[a-wyz]{3}|[a-wyz]).b", "x[aaabb]"),
+        ("!aabaab", "(?:[ac-z]{2}b[ac-z])?[ac-z]b", "![aabaab]"),
+        ("!acbzb", "(?:[a-z]cb|c)[a-z]*b", "![acbzb]"),
+        ("xabcabc", "(?:.abc)?a+b+c", "[xabcabc]"),
+        // Every match has the same text inside.
+        ("xzbacbbac", "(?:..acbb|b)a(?:c|d)", "x[zbacbbac]"),
+        (" xzbacbbac", r"(?:\s+.\w+acbb|b)a(?:c|d)", "[ xzbacbbac]"),
+        ("!aaabaa", "(?:[ac-z]{3}|[ac-z])(?:aba|baa)", "![aaabaa]"),
+        ("xabcabc", "(?:.abc)?a+b+c.*", "[xabcabc]"),
+        // The same kinds of pattern where no match lies inside another.
+        ("zabb", "abb|b", "z[abb]"),
+        ("cabac", "(?:ab|c)*c", "[c]aba[c]"),
+        ("cabac", "(?:ab|c)*c[de]*", "[c]aba[c]"),
+        (
+            "abcHolmes xyz Holmes",
+            r"\w+\s+Holmes",
+            "abcHolmes [xyz Holmes]",
+        ),
+        (" xingabcing ", r"\s[A-Za-z]{0,12}ing\s", "[ xingabcing ]"),
+    ] {
+        let pattern = pattern.replace('\\', r"\\");
+        // The text around a match shows where it starts and ends, with a group reference in
+        // the replacement and without one.
+        for (replacement, expected) in [("[$0]", expected.to_owned()), ("X", around(expected))] {
+            let expression = format!(r#"REPLACE("{text}", "{pattern}", "{replacement}")"#);
+            let answer = value(&expression);
+            if answer.as_ref() != Some(&expected) {
+                wrong.push(format!("{expression} is {answer:?}, not {expected:?}"));
+            }
+        }
+        // Whether there is a match at all doesn't depend on where it starts.
+        let expression = format!(r#"REGEX("{text}", "{pattern}")"#);
+        assert_eq!(value(&expression).as_deref(), Some("true"), "{expression}");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// `marked` with each `[…]` in it, brackets included, as one `X`.
+fn around(marked: &str) -> String {
+    let mut parts = marked.split('[');
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        out.push('X');
+        out.push_str(part.split_once(']').unwrap().1);
+    }
+    out
+}
+
 /// A group reference's number is found in one pass over its digits: a reference of 300,000
 /// leading zeros then 300,000 ones (each shorter prefix parsed again would be 9e10 digit
 /// visits) is group 1 and the ones after it.
