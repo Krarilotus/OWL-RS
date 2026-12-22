@@ -1172,3 +1172,130 @@ fn a_query_without_a_search_keeps_its_plan_beside_a_joined_exists() {
     let fired = rewrites(&engine, query);
     assert!(fired.contains(&"join-groups"), "planned: {fired:?}");
 }
+
+/// Spec: SPARQL 1.1 §18.5: MINUS drops no row of a side that shares no variable with it, and
+/// OPTIONAL extends a row by every compatible one, as any two without a shared variable are.
+/// Two `text:query` calls whose queries name no common variable share none: what a call makes
+/// for a literal or property the query doesn't name is no variable of the query. First each
+/// with those named.
+#[test]
+fn two_text_queries_without_a_common_variable_share_none() {
+    let engine = engine_of(
+        "@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+         <http://example.org/a> rdfs:label \"alpha beta\" .
+         <http://example.org/b> rdfs:label \"gamma\" .",
+    );
+    let (a, b) = ("http://example.org/a", "http://example.org/b");
+    let mut wrong = Vec::new();
+    for (query, want) in [
+        (
+            "SELECT ?s { (?s ?x ?l) text:query (rdfs:label \"alpha\") \
+             MINUS { (?t ?y ?m) text:query (rdfs:label \"beta\") } }",
+            table(&[&[a]]),
+        ),
+        (
+            "SELECT ?s { ?s text:query \"alpha\" MINUS { ?t text:query \"beta\" } }",
+            table(&[&[a]]),
+        ),
+        (
+            "SELECT ?s ?t { (?s ?x ?l) text:query (rdfs:label \"alpha\") \
+             OPTIONAL { (?t ?y ?m) text:query (rdfs:label \"gamma\") } }",
+            table(&[&[a, b]]),
+        ),
+        (
+            "SELECT ?s ?t { ?s text:query \"alpha\" OPTIONAL { ?t text:query \"gamma\" } }",
+            table(&[&[a, b]]),
+        ),
+    ] {
+        let got = sorted(rows(&engine, query, &QueryOptions::default()));
+        if got != want {
+            wrong.push(format!("{query}: got {got:?}, want {want:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec: SPARQL 1.1 §18.5: `COUNT(DISTINCT *)` counts the distinct solutions over the
+/// query's variables. `a` has two literals matching "alpha", under two properties: two
+/// solutions, both `?s` = `a`, so one distinct.
+#[test]
+fn a_text_query_binds_only_the_variables_it_names() {
+    let engine = engine_of(
+        "@prefix ex: <http://example.com/> . ex:a ex:p \"alpha one\" ; ex:q \"alpha two\" .",
+    );
+    let query = "SELECT (COUNT(DISTINCT *) AS ?d) (COUNT(*) AS ?n) { ?s text:query \"alpha\" }";
+    let got = rows(&engine, query, &QueryOptions::default());
+    assert_eq!(got, table(&[&["1", "2"]]));
+}
+
+/// `a` and `b` inside `box`, `c` outside it; `a` and `c` labelled "needle", `b` "other".
+fn boxed_engine() -> Engine {
+    engine_of(
+        "@prefix ex: <http://example.com/> .
+         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+         @prefix geo: <http://www.opengis.net/ont/geosparql#> .
+         ex:box geo:asWKT \"POLYGON((0 0, 10 0, 10 10, 0 10, 0 0))\"^^geo:wktLiteral .
+         ex:a geo:asWKT \"POINT(1 1)\"^^geo:wktLiteral ; rdfs:label \"needle\" .
+         ex:b geo:asWKT \"POINT(2 2)\"^^geo:wktLiteral ; rdfs:label \"other\" .
+         ex:c geo:asWKT \"POINT(50 50)\"^^geo:wktLiteral ; rdfs:label \"needle\" .",
+    )
+}
+
+/// The features inside `box` whose label matches "needle", in two search vocabularies: `a`.
+const NEEDLES_IN_THE_BOX: [&str; 2] = [
+    "PREFIX geo: <http://www.opengis.net/ont/geosparql#> \
+     SELECT ?g { ?g geo:sfWithin ex:box . ?g text:query \"needle\" }",
+    "PREFIX geo: <http://www.opengis.net/ont/geosparql#> \
+     SELECT ?g { ?g geo:sfWithin ex:box . ?l bds:search \"needle\" . ?g rdfs:label ?l }",
+];
+
+/// Spec: a text search in a group with a spatial relation whose one side is fixed finds its
+/// matches, and the group's rows are those both allow.
+#[test]
+fn a_search_beside_a_relation_with_a_fixed_side_finds_its_matches() {
+    let engine = boxed_engine();
+    for query in NEEDLES_IN_THE_BOX {
+        answers_as_written(&engine, "beside a relation", query, &[&["a"]]);
+    }
+}
+
+/// Spec: a text search beside a spatial relation is run once for its group, however many
+/// features the relation gives.
+#[test]
+fn a_search_beside_a_relation_runs_once() {
+    let engine = boxed_engine();
+    for query in NEEDLES_IN_THE_BOX {
+        let options = QueryOptions::default();
+        assert_eq!(rows(&engine, query, &options), table(&[&["a"]]), "{query}");
+        let steps = explain_query(&engine.snapshot(), &parsed(query), &options)
+            .unwrap()
+            .steps;
+        let searches = steps.iter().filter(|s| s.operator == "text search").count();
+        assert_eq!(searches, 1, "{query}: {steps:#?}");
+    }
+}
+
+/// Spec: a text search in an OPTIONAL extends the nearest hit of a vector search as it
+/// extends any row, also where the vector search runs first and the rest is read from its
+/// hits. 60 subjects, each with a vector and a label of its own; `s0`'s vector is the
+/// nearest to the one asked for.
+#[test]
+fn a_search_in_an_optional_extends_a_vector_search_s_hit() {
+    let mut turtle = String::from(
+        "@prefix ex: <http://example.com/> .
+         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n",
+    );
+    for i in 0..60 {
+        let (sin, cos) = f64::from(i * 3).to_radians().sin_cos();
+        turtle.push_str(&format!(
+            "ex:s{i} ex:vec \"[{cos:.6}, {sin:.6}]\"^^<urn:nrese:vector:vector> ; \
+             rdfs:label \"needle {i}\" .\n"
+        ));
+    }
+    let engine = engine_of(&turtle);
+    let query = "PREFIX nrv: <urn:nrese:vector:> SELECT ?s ?l { ?s ex:vec ?v \
+                 OPTIONAL { ?l bds:search \"needle\" . ?s rdfs:label ?l } \
+                 SERVICE nrv:search { ?v nrv:near \"[1, 0]\"^^nrv:vector ; nrv:k 1 } }";
+    let got = rows(&engine, query, &QueryOptions::default());
+    assert_eq!(got, table(&[&["s0", "needle 0"]]));
+}
