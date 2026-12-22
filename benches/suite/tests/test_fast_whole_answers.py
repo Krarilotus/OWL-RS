@@ -22,8 +22,8 @@ from suitekit import cases  # noqa: E402
 
 READS = ("benches/cases/core.toml", "benches/cases/sparql.toml", "benches/competitors/queries/",
          "benches/datasets.toml", "benches/fast/compete.py", "benches/fast/fast.py", "benches/fast/queries/",
-         "benches/hosts.toml", "benches/reasoning/queries/lubm/", "benches/reasoning/queries/owl2bench/",
-         "benches/suite/suitekit/*")
+         "benches/fast/release_gate.py", "benches/hosts.toml", "benches/reasoning/queries/lubm/",
+         "benches/reasoning/queries/owl2bench/", "benches/suite/suitekit/*")
 
 
 def digest(text: str) -> str:
