@@ -2916,15 +2916,17 @@ est_min = 1
 systems = []
 
 [[case]]
-name = "dlmode-commits-first-read-empty"
+name = "dlmode-commits-first-read-unknown"
 absent = { main = "OWL 2 DL reasoning mode" }
 area = "maintenance"
-what = "a first read under owl2-dl that finds nothing: dlmode-commits-first-read's schema and people, 40 one-statement commits, and after each a query for the members of a club that has none, timed whole"
+what = "a first read under owl2-dl that finds nothing because it asks for a term no statement has: dlmode-commits-first-read's schema and people, 40 one-statement commits, and after each a query for the members of a club mentioned nowhere, timed whole"
 semantics = "owl2-dl"
 data = "churn people=200000 changes=20 links=1 violate=2"
 args = ["--reason", "owl2-dl", "--commits", "{data}.commits.ru", "--first-read"]
-queries = "churn-first-read-empty"
+queries = "churn-first-read-unknown"
 metric = "first_reads.p50_ms"
+# In a run each of the 40 waited about 0.4 s and the same query again 1 ms, while a club without members that
+# a statement does mention answered in 0.03 ms: the term makes the wait, not the empty answer.
 # Nothing is the right answer after every commit, so this check sees rows that shouldn't be there, but not a
 # read that lags: dlmode-commits-first-read does.
 check = { "commits.commits" = 40, "first_reads.reads" = 40, "first_reads.rows_after_adding" = 0, "first_reads.rows_after_removing" = 0, "commits.error" = "has inconsistent under OWL 2 DL" }

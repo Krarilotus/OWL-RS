@@ -693,7 +693,7 @@ fn ql_memberships(p: &Params, nt: &mut Nt, commits: &str) -> std::io::Result<Exp
 /// holds what it held before, so the closure must too. `schema=N`: N more classes in a
 /// tree of fan 8 under `Person`, which no commit touches; `delete=0`: the adding commits
 /// only; `links=1`: each commit is one statement, a new person's membership of one of 50 clubs,
-/// each with a founder in the data, so that none is ever empty; club 50 never has a member.
+/// each with a founder in the data, so that none is ever empty; no statement mentions club 50.
 fn churn(p: &Params, nt: &mut Nt, commits: &str) -> std::io::Result<Expect> {
     let (people, changes) = (p.get("people", 200_000), p.get("changes", 1000));
     let sub = rdfs("subClassOf");
@@ -752,7 +752,6 @@ fn churn(p: &Params, nt: &mut Nt, commits: &str) -> std::io::Result<Expect> {
                 &ex(format!("club{c}")),
             )?;
         }
-        nt.t(&ex("club50"), &rdf("type"), &ex("Club"))?;
     }
     let statements = |i: u64| {
         if links {
