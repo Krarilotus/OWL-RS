@@ -41,8 +41,10 @@ fn shape_quads(turtle: &str) -> Vec<Quad> {
         .collect()
 }
 
-/// The terms of `quads`, each once, the last to occur first. A store that names them in this
-/// order ([`name`]) before it takes the quads gives the lower id to the other of any two.
+/// A second order of the fresh names in `quads`: the terms, each once, the last to occur first.
+/// A store given them first ([`name`]) numbers most pairs of them the other way round. Not every
+/// pair: a term the store names on its own keeps its place, and so may one that a later change
+/// brings in.
 pub(crate) fn in_reverse<'a>(quads: impl IntoIterator<Item = &'a Quad>) -> Vec<Term> {
     let mut seen = HashSet::new();
     let mut terms = Vec::new();
@@ -152,7 +154,8 @@ impl Case {
         self.run_naming(&[], &self.shapes_rdf())
     }
 
-    /// [`Self::run`], then the same case in a store that names its terms in reverse. Both read
+    /// [`Self::run`], then the same case in a store given a second order of its fresh names
+    /// ([`in_reverse`], for which every step's shapes come before the data's changes). Both read
     /// one parse of the shapes, so a blank node has one label in both.
     pub fn run_in_both_orders(&self) -> Result<[Vec<Evaluation>; 2], String> {
         let shapes = self.shapes_rdf();
@@ -167,7 +170,7 @@ impl Case {
         Ok([
             self.run_naming(&[], &shapes)?,
             (self.run_naming(&reversed, &shapes))
-                .map_err(|error| format!("named in reverse: {error}"))?,
+                .map_err(|error| format!("in the second order: {error}"))?,
         ])
     }
 

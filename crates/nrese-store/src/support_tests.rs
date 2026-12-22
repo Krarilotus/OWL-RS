@@ -235,8 +235,8 @@ fn by_value(snapshot: &Snapshot) -> [std::collections::BTreeSet<String>; 2] {
 /// the view adds them). Each store gets three rounds of changes, checked after each (a request's
 /// later operations): inserts and deletes of memberships in every graph and the default graph,
 /// among them base-inferred statements asserted now, view-added ones asserted where the reader
-/// reads, and deletions; each kind must occur. The gathering read is also made in a second
-/// store that names the terms in reverse: which of two terms has the lower id decides nothing.
+/// reads, and deletions; each kind must occur. A second store, given a second order of the
+/// fresh names, reads its own gathered one too, and both stores read the same.
 #[test]
 fn a_pending_read_is_the_gathered_one() {
     use nrese_rdf::{GraphName, NamedNode, Quad};
@@ -373,18 +373,19 @@ fn a_pending_read_is_the_gathered_one() {
                 other_tx.insert(quad.as_ref());
                 data.push(quad);
             }
-            let pending = reading
-                .pending(&tx, &Arc::new(Budget::unlimited()))
-                .unwrap();
+            let read = |reading: &Reading, tx: &Transaction<'_>, order: &str| {
+                let pending = reading.pending(tx, &Arc::new(Budget::unlimited())).unwrap();
+                assert_eq!(
+                    statements(&pending),
+                    statements(&gathered(reading, tx)),
+                    "seed {seed}, round {round}, {order} order of names"
+                );
+                by_value(&pending)
+            };
             assert_eq!(
-                statements(&pending),
-                statements(&gathered(&reading, &tx)),
-                "seed {seed}, round {round}"
-            );
-            assert_eq!(
-                by_value(&pending),
-                by_value(&gathered(&other_reading, &other_tx)),
-                "seed {seed}, round {round}, the gathering store named in reverse"
+                read(&reading, &tx, "first"),
+                read(&other_reading, &other_tx, "second"),
+                "seed {seed}, round {round}, across the orders of names"
             );
         }
     }

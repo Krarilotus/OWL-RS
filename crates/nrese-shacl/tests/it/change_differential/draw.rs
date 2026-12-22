@@ -4,15 +4,10 @@ use nrese_rdf::Quad;
 
 use super::case::{Case, Evaluation, Step, quads};
 use super::gaps::EntryPoint;
+use super::observe::{Count, Deviation};
 use crate::incremental_tests::{Rng, fuzz};
 
 const SAME_AS: &str = "http://www.w3.org/2002/07/owl#sameAs";
-/// Restriction for the known gap `shapes-change-repeats-shared-result`, removed with it: a
-/// drawn case is left out whole, before any comparison, where full validation through the
-/// shapes change entry point reports a new result more than once (one result reached by two
-/// routes). Decided from full validation alone; every nesting still draws from all shapes,
-/// and a result with one reporting route, nested or not, is compared.
-const SHAPES_CHANGES_MAY_REPEAT: bool = false;
 const OBJECTS: [&str; 5] = ["\"a\"", "\"a\"@en", "\"a\"@de", "1", "\"1\"^^xsd:decimal"];
 const TEMPLATES: [&str; 2] = [
     "SELECT $this ?value WHERE { $this <http://example.com/p0> ?value FILTER(isLiteral(?value)) }",
@@ -158,15 +153,25 @@ fn equality_case(rng: &mut Rng, index: u64) -> Case {
     case
 }
 
-/// The known gap whose trigger a drawn case's `evaluations` hold, if a restriction leaves it out.
-pub(super) fn left_out(evaluations: &[Evaluation]) -> Option<&'static str> {
-    let repeats = |evaluation: &Evaluation| {
-        let new = |key| !evaluation.before.results.contains_key(key);
-        evaluation.entry == EntryPoint::Shapes
-            && (evaluation.after.results.iter()).any(|(key, count)| *count > 1 && new(key))
-    };
-    (!SHAPES_CHANGES_MAY_REPEAT && evaluations.iter().any(repeats))
-        .then_some("shapes-change-repeats-shared-result")
+/// The known gap `shapes-change-repeats-shared-result`, removed with it: a shapes change reports
+/// a new result as often as full validation reaches it, not once. Takes exactly those counts
+/// out of the `deviation` of `evaluation`'s change report, and nothing else; whether it took any.
+pub(super) fn excuse_repeats(evaluation: &Evaluation, deviation: &mut Deviation) -> bool {
+    if evaluation.entry != EntryPoint::Shapes {
+        return false;
+    }
+    let deviating = deviation.results.len();
+    for (key, &reached) in &evaluation.after.results {
+        let key = format!("{key:?}");
+        let repeated = Count {
+            expected: 1,
+            actual: reached,
+        };
+        if reached > 1 && deviation.results.get(&key) == Some(&repeated) {
+            deviation.results.remove(&key);
+        }
+    }
+    deviation.results.len() < deviating
 }
 
 fn difference(left: &[Quad], right: &[Quad]) -> Vec<Quad> {

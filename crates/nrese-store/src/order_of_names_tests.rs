@@ -1,13 +1,13 @@
 //! What a store answers follows its data, never which of two terms it named first (the one with
 //! the lower id). Random datasets made for the rules: cycles of equivalent classes and
 //! properties, inclusions and restrictions over them, and statements in named graphs whose
-//! inferences fall in the default graph. Each is held by stores that name its terms in opposite
-//! orders, and compared by value: a blank node keeps its label in every store.
+//! inferences fall in the default graph. Each is held by stores given two orders of its fresh
+//! names, and compared by value: a blank node keeps its label in every store.
 //!
 //! Every edit is committed past the pipeline and the store closed anew, so neither a writer's
 //! verdict nor its maintenance of the closure is part of a comparison.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use nrese_engine::{EncodedQuad, GraphSelector, QuadPattern, ReadModel, Snapshot};
@@ -17,17 +17,8 @@ use nrese_reasoner::rulesets::Ruleset;
 use nrese_shacl::{Selection, ValidationReport, validate, validate_changes};
 use nrese_sparql::{GraphAccess, Resources};
 
+use crate::ontology_generator::{SchemaIn, random_dataset, rng};
 use crate::{ReadContext, ReadScope, StatementPattern, StoreConfig, StoreService};
-
-#[allow(
-    dead_code,
-    clippy::duplicate_mod,
-    reason = "each module that includes this file uses its part; the other one here is private to the prepared writes' tests"
-)]
-#[path = "../../nrese-reasoner/src/tests/ontology_generator.rs"]
-mod generator;
-
-use generator::{SchemaIn, random_dataset, rng};
 
 const PREFIXES: &str = "PREFIX ex: <http://example.org/> \
                         PREFIX owl: <http://www.w3.org/2002/07/owl#> \
@@ -35,8 +26,10 @@ const PREFIXES: &str = "PREFIX ex: <http://example.org/> \
                         PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> \
                         PREFIX sh: <http://www.w3.org/ns/shacl#> ";
 
-/// The terms of `quads`, each once, the last to occur first. A store that names them in this
-/// order ([`name`]) before it takes the quads gives the lower id to the other of any two.
+/// A second order of the fresh names in `quads`: the terms, each once, the last to occur first.
+/// A store given them first ([`name`]) numbers most pairs of them the other way round. Not every
+/// pair: a term the store names on its own keeps its place, and so may one that a later change
+/// brings in.
 pub(crate) fn in_reverse<'a>(quads: impl IntoIterator<Item = &'a Quad>) -> Vec<Term> {
     let mut seen = HashSet::new();
     let mut terms = Vec::new();
@@ -141,8 +134,8 @@ fn read(store: &StoreService, scope: ReadScope) -> BTreeSet<String> {
 
 /// Spec (docs/design/reasoner-provenance.md; `crate::support`): a reader by support of the
 /// graphs `R` sees an inferred statement exactly when the statements in `R` derive it. So it
-/// reads what a reader of every graph reads of a store that holds only `R`, and which of its
-/// terms either store named first decides nothing.
+/// reads what a reader of every graph reads of a store that holds only `R`, in two orders of
+/// the fresh names.
 #[test]
 fn a_restricted_reader_reads_the_closure_of_its_own_graphs_in_either_order() {
     let mut next = rng(0x0dde_7ead_2026_1222);
@@ -168,7 +161,7 @@ fn a_restricted_reader_reads_the_closure_of_its_own_graphs_in_either_order() {
         let expected = read(&reference, ReadScope::All);
         for (order, first) in [
             ("as they occur", Vec::new()),
-            ("in reverse", in_reverse(&data)),
+            ("in a second order", in_reverse(&data)),
         ] {
             let store = closed(StoreConfig::in_memory(), &first, &data);
             let told = read(&store, reader.clone());
@@ -217,22 +210,42 @@ fn stored(snapshot: &Snapshot, model: ReadModel) -> BTreeSet<EncodedQuad> {
         .collect()
 }
 
-fn findings(report: &ValidationReport) -> BTreeSet<String> {
+/// Results and how many copies of each.
+type Findings = BTreeMap<String, usize>;
+
+/// The results of `report`, which has no failure: nothing in these shapes can fail.
+fn findings(report: &ValidationReport) -> Findings {
     assert!(report.failures.is_empty(), "{:?}", report.failures);
-    (report.results.iter())
-        .map(|result| format!("{result:?}"))
+    let mut findings = Findings::new();
+    for result in &report.results {
+        *findings.entry(format!("{result:?}")).or_default() += 1;
+    }
+    findings
+}
+
+/// Each result that `found` holds in another number of copies than `expected`.
+fn differing(expected: &Findings, found: &Findings) -> Vec<String> {
+    let keys: BTreeSet<&String> = expected.keys().chain(found.keys()).collect();
+    keys.into_iter()
+        .filter_map(|key| {
+            let copies = |findings: &Findings| findings.get(key).copied().unwrap_or_default();
+            let (expected, found) = (copies(expected), copies(found));
+            (expected != found).then(|| format!("{key}: expected {expected}, found {found}"))
+        })
         .collect()
 }
 
-/// For each edit, what validation of the change reports and what full validation finds after it
-/// and not before, in a store that names the terms `first` before any other. A `compact` store
-/// keeps the closure over one term of each equality class, the one it named first.
-fn introduced(
-    compact: bool,
-    first: &[Term],
-    start: &[Quad],
-    edits: &[Edit],
-) -> Vec<[BTreeSet<String>; 2]> {
+/// The full reports before and after an edit, and the change's own.
+struct Reports {
+    before: Findings,
+    after: Findings,
+    change: Findings,
+}
+
+/// The reports of each edit, in a store that names the terms `first` before any other. A
+/// `compact` store keeps the closure over one term of each equality class, the one it named
+/// first.
+fn reports(compact: bool, first: &[Term], start: &[Quad], edits: &[Edit]) -> Vec<Reports> {
     let config = StoreConfig {
         equality_compact: compact,
         ..StoreConfig::in_memory()
@@ -264,17 +277,21 @@ fn introduced(
                 .collect();
             let report = validate_changes(&before, &after, &shapes, data, &changed, &resources)
                 .expect("nothing stops it");
-            let expected = full(&after).difference(&full(&before)).cloned().collect();
+            let reports = Reports {
+                before: full(&before),
+                after: full(&after),
+                change: findings(&report),
+            };
             before = after;
-            [findings(&report), expected]
+            reports
         })
         .collect()
 }
 
 /// Spec (docs/design/shacl.md, commit gate): validation of a change reports exactly what full
-/// validation finds after it and not before, over the inferred statements too. SHACL section
-/// 3.4: a report is a function of the data graph and the shapes graph, so a store that names
-/// the same terms in reverse reports the same.
+/// validation finds after it and not before, each once, over the inferred statements too. SHACL
+/// section 3.4: a report is a function of the data graph and the shapes graph, so every report
+/// is the same in a second order of the fresh names, copy for copy.
 #[test]
 fn changes_under_the_rules_validate_alike_in_either_order() {
     let mut next = rng(0x5ac1_0dde_2026_1222);
@@ -303,17 +320,22 @@ fn changes_under_the_rules_validate_alike_in_either_order() {
             .flat_map(|edit| edit.insert.iter().chain(&edit.remove));
         let reversed = in_reverse(start.iter().chain(edited));
         let compact = case % 2 == 1;
-        let as_they_occur = introduced(compact, &[], &start, &edits);
-        let in_reverse = introduced(compact, &reversed, &start, &edits);
-        for (step, (one, other)) in as_they_occur.iter().zip(&in_reverse).enumerate() {
-            let expected = &one[1];
+        let first_order = reports(compact, &[], &start, &edits);
+        let second_order = reports(compact, &reversed, &start, &edits);
+        for (step, (one, other)) in first_order.iter().zip(&second_order).enumerate() {
+            let expected: Findings = (one.after.keys())
+                .filter(|key| !one.before.contains_key(*key))
+                .map(|key| (key.clone(), 1))
+                .collect();
             introducing += usize::from(!expected.is_empty());
-            for (what, found) in [
-                ("the change's report", &one[0]),
-                ("the change's report, named in reverse", &other[0]),
-                ("full validation, named in reverse", &other[1]),
+            for (what, expected, found) in [
+                ("the change's report", &expected, &one.change),
+                ("the second order's change report", &expected, &other.change),
+                ("the second order's full before", &one.before, &other.before),
+                ("the second order's full after", &one.after, &other.after),
             ] {
-                if found != expected {
+                let differing = differing(expected, found);
+                if !differing.is_empty() {
                     let edits: Vec<String> = (edits[..=step].iter())
                         .map(|edit| {
                             format!(
@@ -324,9 +346,7 @@ fn changes_under_the_rules_validate_alike_in_either_order() {
                         })
                         .collect();
                     wrong.push(format!(
-                        "case {case}, compact {compact}, step {step}, {what}: missing {:#?}, extra {:#?}\n{}{}",
-                        expected.difference(found).collect::<Vec<_>>(),
-                        found.difference(expected).collect::<Vec<_>>(),
+                        "case {case}, compact {compact}, step {step}, {what}: {differing:#?}\n{}{}",
                         written(&start),
                         edits.concat()
                     ));

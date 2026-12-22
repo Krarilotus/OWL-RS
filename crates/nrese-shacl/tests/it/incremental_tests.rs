@@ -1,8 +1,6 @@
 //! Incremental validation (C2) against full validation: on random data and random changes,
 //! the results `validate_changes` reports are exactly those full validation finds after
-//! the change and not before, whichever of the terms the store named first.
-
-use std::collections::BTreeSet;
+//! the change and not before, each once, in two orders of the fresh names.
 
 use nrese_engine::{Engine, EngineConfig, GraphSelector, Snapshot, TermId};
 use nrese_rdf::vocab::xsd;
@@ -12,7 +10,7 @@ use nrese_shacl::{Selection, Shapes, ValidationReport, compile, validate, valida
 use nrese_sparql::{QueryEvaluationError, Resources};
 
 use super::change_differential::case::{in_reverse, name};
-use super::change_differential::observe::{Observer, ResultKey};
+use super::change_differential::observe::{Deviation, Observation, Observer, compare, difference};
 
 const EX: &str = "http://example.com/";
 const SHAPES_GRAPH: &str = "http://example.com/shapes";
@@ -235,9 +233,10 @@ fn load_quads(engine: &Engine, quads: &[Quad]) -> (Snapshot, Shapes) {
 }
 
 /// On random data and random changes, under `shapes`, the results `validate_changes`
-/// reports are exactly those full validation finds after the change and not before. Each round
-/// runs in two stores, the second naming the terms in reverse: both report the same (SHACL
-/// section 3.4: a report is a function of the data graph and the shapes graph).
+/// reports are exactly those full validation finds after the change and not before, each once,
+/// and its failures those of the later validation. Each round runs in two stores, the second
+/// given a second order of the fresh names: every report is the same in both, copy for copy
+/// (SHACL section 3.4: a report is a function of the data graph and the shapes graph).
 fn differences_agree(shapes_turtle: &str, seed: u64) {
     let mut rng = Rng(fuzz(seed));
     let shapes = shape_quads(shapes_turtle);
@@ -273,17 +272,26 @@ fn differences_agree(shapes_turtle: &str, seed: u64) {
             Change::Insert(quad) | Change::Remove(quad) => quad,
         });
         let reversed = in_reverse(start.iter().chain(changed));
-        let (incremental, expected) = introduced(&start, &changes, &[]);
+        let one = reports(&start, &changes, &[]);
+        let other = reports(&start, &changes, &reversed);
         assert_eq!(
-            incremental, expected,
-            "round {round}: incremental results differ from the full difference"
+            compare(&one.before, &one.after, &one.change),
+            Deviation::default(),
+            "round {round}: the change's report differs from the full difference"
         );
-        assert_eq!(
-            introduced(&start, &changes, &reversed),
-            (incremental, expected.clone()),
-            "round {round}: a store that names the terms in reverse reports otherwise"
-        );
-        checked += usize::from(!expected.is_empty());
+        for (what, one, other) in [
+            ("full before", &one.before, &other.before),
+            ("full after", &one.after, &other.after),
+            ("the change's report", &one.change, &other.change),
+        ] {
+            assert_eq!(
+                difference(one, other),
+                Deviation::default(),
+                "round {round}, {what}: the second order of names reports otherwise"
+            );
+        }
+        let new = |key| !one.before.results.contains_key(key);
+        checked += usize::from(one.after.results.keys().any(new));
     }
     assert!(covered(checked), "only {checked} rounds introduced results");
 }
@@ -293,13 +301,15 @@ enum Change {
     Remove(Quad),
 }
 
-/// What `changes` to a store of `start` introduce, as the incremental validation reports it and
-/// as the difference of the full validations. The store names the terms `first` before any other.
-fn introduced(
-    start: &[Quad],
-    changes: &[Change],
-    first: &[Term],
-) -> (BTreeSet<ResultKey>, BTreeSet<ResultKey>) {
+/// The full reports before and after a change, and the change's own.
+struct Reports {
+    before: Observation,
+    after: Observation,
+    change: Observation,
+}
+
+/// The reports of `changes` to a store of `start` that names the terms `first` before any other.
+fn reports(start: &[Quad], changes: &[Change], first: &[Term]) -> Reports {
     let engine = Engine::new(EngineConfig::default()).unwrap();
     name(&engine, first);
     let (before, shapes) = load_quads(&engine, start);
@@ -314,12 +324,15 @@ fn introduced(
     let after = tx.pending_snapshot();
     let resources = Resources::default();
     let observer = Observer::new(&before, &after, false);
-    let results = |report: ValidationReport| observer.observe(&report).unwrap().result_set();
+    let observe = |report: ValidationReport| observer.observe(&report).unwrap();
     let full = |snapshot: &Snapshot| {
-        results(validate(snapshot, &shapes, DATA, &resources).expect("validated"))
+        observe(validate(snapshot, &shapes, DATA, &resources).expect("validated"))
     };
-    let incremental = validate_changes(&before, &after, &shapes, DATA, &changed, &resources)
+    let change = validate_changes(&before, &after, &shapes, DATA, &changed, &resources)
         .expect("nothing stops it");
-    let expected = full(&after).difference(&full(&before)).cloned().collect();
-    (results(incremental), expected)
+    Reports {
+        before: full(&before),
+        after: full(&after),
+        change: observe(change),
+    }
 }

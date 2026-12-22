@@ -15,8 +15,7 @@ fn matrix() {
 }
 
 // Spec: under drawn data, inferred and shapes changes, each change report holds exactly
-// the introduced keys and the later validation's failures, in whichever order the store
-// named the terms.
+// the introduced keys and the later validation's failures, in two orders of the fresh names.
 #[test]
 fn random_changes() {
     random::run();
