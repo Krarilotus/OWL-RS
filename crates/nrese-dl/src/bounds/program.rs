@@ -136,8 +136,8 @@ impl Rule {
     }
 }
 
-/// The terms U1 adds to the source's: fresh classes, Skolem constants, the clash
-/// predicate, and the OWL terms it uses.
+/// The terms U1 adds to the source's, its Skolem constants apart: fresh classes,
+/// projections, the clash predicate, and the OWL terms it uses.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Names {
     pub rdf_type: Term,
@@ -148,8 +148,6 @@ pub struct Names {
     pub clash: Term,
     /// The class of each fresh name of the clauses, by its number.
     pub fresh: Vec<Term>,
-    /// The Skolem constants, in the order they were made.
-    pub skolems: Vec<Term>,
     /// The classes that say a part of a rule body is satisfiable (the exact rewriting of
     /// `project`, against cross products of independent successors).
     pub projections: Vec<Term>,
@@ -343,11 +341,6 @@ impl Program {
 
     pub(crate) fn add_projection(&mut self, id: Term) {
         self.names.projections.push(id);
-        self.internal.insert(id);
-    }
-
-    pub(crate) fn add_skolem(&mut self, id: Term) {
-        self.names.skolems.push(id);
         self.internal.insert(id);
     }
 
