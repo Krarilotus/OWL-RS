@@ -1869,3 +1869,69 @@ mod churn_tests {
         assert!(made("tail", &tail).0.is_err());
     }
 }
+
+/// What the path cases rely on in `social ... paths=1`, searched for in the file it writes.
+#[cfg(test)]
+mod path_ends_tests {
+    use std::collections::{HashMap, VecDeque};
+
+    const PEOPLE: usize = 5000;
+
+    fn written(name: &str, option: &[&str]) -> String {
+        let file = std::env::temp_dir().join(format!("nrese-{name}-{}.nt", std::process::id()));
+        let mut args = vec!["social".to_owned(), file.to_string_lossy().into_owned()];
+        args.push(format!("people={PEOPLE}"));
+        args.extend(option.iter().map(|&o| o.to_owned()));
+        super::main(&args).expect("written");
+        let text = std::fs::read_to_string(&file).expect("the file");
+        std::fs::remove_file(&file).expect("removed");
+        text
+    }
+
+    #[test]
+    fn the_far_one_is_found_last_and_the_ones_apart_never() {
+        let (plain, data) = (written("plain", &[]), written("path-ends", &["paths=1"]));
+        let ex = |local: &str| format!("<{}{local}>", super::EX);
+        let (follows, member) = (ex("follows"), ex("in"));
+        let (mut followed, mut followers) = (HashMap::<_, Vec<_>>::new(), HashMap::new());
+        let mut teams = HashMap::new();
+        for line in data.lines() {
+            let mut terms = line.splitn(4, ' ');
+            let (s, p, o) = (terms.next(), terms.next(), terms.next());
+            let (Some(s), Some(p), Some(o)) = (s, p, o) else {
+                continue;
+            };
+            if p == follows {
+                followed.entry(s).or_default().push(o);
+                *followers.entry(o).or_insert(0) += 1;
+            } else if p == member {
+                *teams.entry(o).or_insert(0) += 1;
+            }
+        }
+        // The steps to each node from u0, breadth first.
+        let start = ex("u0");
+        let (mut steps, mut queue) = (HashMap::new(), VecDeque::from([(start.as_str(), 0)]));
+        while let Some((node, step)) = queue.pop_front() {
+            for &next in followed.get(node).into_iter().flatten() {
+                steps.entry(next).or_insert_with(|| {
+                    queue.push_back((next, step + 1));
+                    step + 1
+                });
+            }
+        }
+        let (far, apart) = (ex("far"), ex("apart500"));
+        let last = steps.values().max();
+        assert_eq!(steps.get(far.as_str()), last, "no one is further");
+        let as_far = steps.values().filter(|&step| Some(step) == last).count();
+        assert_eq!(as_far, 1, "and no one as far");
+        assert_eq!(steps.get(ex("u1").as_str()), Some(&1), "a direct neighbour");
+        assert_eq!(steps.get(apart.as_str()), None);
+        assert!(followers[apart.as_str()] > 0, "someone does follow it");
+        assert!(followed.contains_key(apart.as_str()));
+        assert_eq!(steps.len(), PEOPLE + 1, "everyone else is reached");
+        for size in [100, 4000, 4500] {
+            assert_eq!(teams.get(ex(&format!("team{size}")).as_str()), Some(&size));
+        }
+        assert!(data.starts_with(&plain), "the data every other case reads");
+    }
+}
