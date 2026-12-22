@@ -27,21 +27,24 @@ from suitekit.workloads import Plan  # noqa: E402
 READS = ("benches/",)
 
 
-def competed(case: dict, runs: int, run_case=None, docker=None, suite=None) -> tuple[dict, list[list[str]]]:
+def competed(case: dict, runs: int, run_case=None, docker=None, suite=None, failing=None) -> tuple[dict, list[list[str]]]:
     """`fast.py compete` on CASE alone: its entry in compete.json, and the argv of every suite run it starts. Nothing
     runs: NRESE's own runs are `run_case`'s records, its containers `docker`'s answers, a suite run is `suite`'s (its
-    options) and leaves no rows."""
+    options) and leaves no rows; `failing`: a suite run ends with this code, having said this much. The entry's `exit`
+    is compete's own exit code."""
     done = subprocess.CompletedProcess([], 0, "", "")
     suites = []
 
     def launch(start, command, **kwargs):
         if any(str(part).endswith("suite.py") for part in command):
             suites.append(command)
-            if suite:
+            if failing:
+                kwargs["stdout"].write(failing[1])
+            if suite and not failing:
                 options = driver.arguments(command[command.index("run") + 1:])
                 options.environ = kwargs["environ"]
                 suite(options)
-        return done
+        return subprocess.CompletedProcess(command, failing[0], "", "") if failing else done
 
     args = SimpleNamespace(cases=case["name"], areas=None, systems=None, runs=runs, licensed=False, merge=False,
                            counts_only=False)
@@ -56,9 +59,9 @@ def competed(case: dict, runs: int, run_case=None, docker=None, suite=None) -> t
                 (fast.hosts, "launch", launch), (compete, "results_home", lambda: root)):
             patched.enter_context(patch.object(target, name, value))
         (root / "scratch").mkdir()
-        compete.compete(args)
+        code = compete.compete(args)
         report = json.loads(next(root.glob("*/compete.json")).read_text(encoding="utf-8"))
-    return report["cases"][case["name"]], suites
+    return {**report["cases"][case["name"]], "exit": code}, suites
 
 
 class FailedStart(unittest.TestCase):
@@ -381,6 +384,49 @@ class ReasonsWhenAsked(unittest.TestCase):
             (entry,) = versus.versus(Path(tmp))
         self.assertEqual((entry["verdict"], entry["time"]["nrese_ms"], entry["time"]["their_ms"]), ("win", 940.0, 8100.0))
         self.assertIn("first execution", entry["time_of"])
+
+
+class StoppedRuns(unittest.TestCase):
+    """Every comparison gives a statement or says why not: a suite run that ended early, or before its first row."""
+
+    CASE = {"name": "lookups", "semantics": "none", "data": "social people=10", "queries": "lookups", "cap_gb": 4,
+            "systems": ["oxigraph:plain"]}
+
+    def test_a_suite_run_that_died_leaves_its_reason_and_fails_the_job(self):
+        found, _ = competed(self.CASE, 3, failing=(1, "starting\nimages: its pin can't be pulled\n"))
+        ran = found["comparisons"]["plain"].get("run", {})
+        self.assertEqual((ran.get("exit"), ran.get("runs_asked"), ran.get("runs_done")), (1, 3, {"nrese": 0, "oxigraph": 0}))
+        self.assertIn("its pin can't be pulled", ran["log_end"])
+        self.assertEqual(found["exit"], 1)
+
+    def rows(self, directory, done, asked):
+        writer = Writer(directory / "results.csv")
+        for system, ms in (("nrese", 10.0), ("oxigraph", 40.0)):
+            for run in range(1, done[system] + 1):
+                base = dict(date="d", host="h", runtime="docker", system=system, version="-", publish="free",
+                            workload="fast", tier="c~plain", regime="none", run=run)
+                writer.write(Result(**base, task="load", ms=1000.0))
+                writer.write(Result(**base, task="query", item="q1", repeat=1, ms=ms, rows=100))
+        (directory / "manifest.json").write_text(json.dumps({"invocations": [{"protocol": {"runs": asked}}]}), encoding="utf-8")
+
+    def test_no_ratio_from_fewer_repetitions_than_asked_for(self):
+        for nrese, other, asked, whole in ((3, 3, 3, True), (1, 1, 3, False), (3, 2, 3, False)):
+            with self.subTest(nrese=nrese, other=other), tempfile.TemporaryDirectory() as tmp:
+                done = {"nrese": nrese, "oxigraph": other}
+                self.rows(Path(tmp), done, asked)
+                (entry,) = versus.versus(Path(tmp))
+                self.assertEqual("time" in entry, whole, entry)
+
+                def suite(options):
+                    Path(options.results).mkdir(parents=True)
+                    self.rows(Path(options.results), done, asked)
+
+                record, _ = competed(self.CASE, asked, suite=suite)
+                found = record["comparisons"]["plain"]["verdicts"]["oxigraph"]
+                self.assertEqual((found["nrese_query_ms"], record["exit"]), (10.0, 0) if whole else (None, 1))
+                if not whole:
+                    self.assertIn(f"{min(nrese, other)} of 3", entry["answers"])
+                    self.assertIn(f"{min(nrese, other)} of 3", found["answers"])
 
 
 class Checked(unittest.TestCase):
