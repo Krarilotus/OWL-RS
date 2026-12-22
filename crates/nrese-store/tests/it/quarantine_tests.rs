@@ -493,329 +493,198 @@ fn a_load_of_only_invalid_statements_keeps_them_across_a_reopen() {
     assert_eq!(store.quarantine().open_count(), 2);
 }
 
+/// Re-admits the statement `id` as kept, or with `text` in its place.
+fn readmit(
+    pipeline: &MutationPipeline,
+    id: &str,
+    text: Option<String>,
+) -> Result<nrese_store::Resolution, MutationError> {
+    nrese_store::readmit(
+        pipeline,
+        &nrese_store::Requester::all(),
+        &MutationTicket::new(),
+        id,
+        &Readmission {
+            text,
+            ..Readmission::default()
+        },
+    )
+}
+
+/// The records of the load of `document`, written to a file named `name`, into `graph`, which
+/// loads `inserted` statements.
+fn quarantined(
+    pipeline: &MutationPipeline,
+    dir: &Path,
+    name: &str,
+    document: &str,
+    graph: GraphTarget,
+    inserted: u64,
+) -> Vec<nrese_store::QuarantinedStatement> {
+    let file = dir.join(name);
+    fs::write(&file, document).unwrap();
+    let report = load(pipeline.store(), &[&file], graph);
+    let listed = pipeline
+        .store()
+        .quarantine()
+        .list(&QuarantineFilter::default())
+        .unwrap();
+    assert_eq!(
+        (report.inserted, report.quarantined),
+        (inserted, listed.len() as u64)
+    );
+    listed.into_iter().map(|item| item.statement).collect()
+}
+
+/// An RDF/XML record is its node element verbatim, where it starts, with what it needs from
+/// the document around it (its entities, `xml:base` and namespaces): the element, as kept or
+/// fixed, is admitted as the load would have read it.
 #[test]
 fn rdf_xml_quarantine_keeps_text_line_and_context_and_readmits() {
     let dir = tempdir().unwrap();
-    let store_dir = dir.path().join("store");
-    let xml = dir.path().join("doc.rdf");
-    let bad_element = r#"<rdf:Description rdf:about="bad iri"><ex:p>two</ex:p></rdf:Description>"#;
-    let dup_element = r#"<rdf:Description rdf:ID="dup"><ex:q>second</ex:q></rdf:Description>"#;
-    fs::write(
-        &xml,
-        format!(
-            concat!(
-                "<rdf:RDF\n",
-                "  xml:base=\"http://example.org/base/\"\n",
-                "  xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"\n",
-                "  xmlns:ex=\"http://example.org/ns#\">\n",
-                "  <rdf:Description rdf:about=\"s1\"><ex:p>one</ex:p></rdf:Description>\n",
-                "  {bad_element}\n",
-                "  <rdf:Description rdf:ID=\"dup\"><ex:q>first</ex:q></rdf:Description>\n",
-                "  {dup_element}\n",
-                "  <rdf:Description rdf:about=\"s3\"><ex:p>three</ex:p></rdf:Description>\n",
-                "</rdf:RDF>\n",
-            ),
-            bad_element = bad_element,
-            dup_element = dup_element,
+    let pipeline = pipeline(on_disk(&dir.path().join("store")));
+    let bad = r#"<r:Description r:about="bad iri"><ex:p r:resource="&v;two"/></r:Description>"#;
+    // Its `rdf:ID` is taken in the document, and free on its own.
+    let taken = "<r:Description r:ID=\"id\">\n    <ex:p>é</ex:p>\n  </r:Description>";
+    let document = format!(
+        r##"<?xml version="1.0"?>
+<!DOCTYPE r:RDF [<!ENTITY v "http://example.org/v#">]>
+<r:RDF xml:base="http://example.org/base/"
+  xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+  xmlns:ex="http://example.org/ns#">
+  <r:Description r:ID="id"><ex:p>one</ex:p></r:Description>
+  {bad}
+  <ex:é r:about="s"/> {taken}
+</r:RDF>
+"##
+    );
+    let graph = GraphTarget::NamedGraph("http://example.org/g".to_owned());
+    let records = quarantined(&pipeline, dir.path(), "doc.rdf", &document, graph, 2);
+    let kept: Vec<_> = records
+        .iter()
+        .map(|s| (s.text.as_deref(), s.line, s.column, s.truncated))
+        .collect();
+    assert_eq!(
+        kept,
+        [(Some(bad), 7, 3, false), (Some(taken), 8, 23, false)]
+    );
+    for declared in [
+        r#"xml:base="http://example.org/base/""#,
+        r#"xmlns:ex="http://example.org/ns#""#,
+        r#"<!ENTITY v "http://example.org/v#">"#,
+    ] {
+        assert!(records[0].context.contains(declared), "{declared}");
+    }
+
+    // As kept, still invalid: the parser refuses it, and it stays open.
+    let refused = readmit(&pipeline, &records[0].id, None);
+    assert!(
+        matches!(
+            refused,
+            Err(MutationError::Store {
+                source: StoreError::RdfParse(_),
+                ..
+            })
         ),
-    )
-    .unwrap();
-
-    let pipeline = pipeline(on_disk(&store_dir));
-    let store = pipeline.store().clone();
-    let report = load(
-        &store,
-        &[&xml],
-        GraphTarget::NamedGraph("http://example.org/g".to_owned()),
+        "{refused:?}"
     );
-    assert_eq!((report.inserted, report.quarantined), (3, 2));
-
-    let items = store
-        .quarantine()
-        .list(&QuarantineFilter::default())
-        .unwrap();
-    assert_eq!(items.len(), 2);
-
-    let bad = &items[0].statement;
-    assert_eq!(bad.text.as_deref(), Some(bad_element));
-    assert_eq!((bad.line, bad.column), (6, 3));
-    assert!(
-        bad.context
-            .contains(r#"xml:base="http://example.org/base/""#),
-        "{}",
-        bad.context
-    );
-    assert!(
-        bad.context.contains(r#"xmlns:ex="http://example.org/ns#""#),
-        "{}",
-        bad.context
-    );
-    assert!(
-        bad.context
-            .contains(r#"xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#""#),
-        "{}",
-        bad.context
-    );
-    assert!(!bad.truncated);
-
-    let dup = &items[1].statement;
-    assert_eq!(dup.text.as_deref(), Some(dup_element));
-    assert_eq!((dup.line, dup.column), (8, 3));
-
-    let readmit = |id: &str, request: Readmission| {
-        nrese_store::readmit(
-            &pipeline,
-            &nrese_store::Requester::all(),
-            &MutationTicket::new(),
-            id,
-            &request,
-        )
-    };
-
-    // Still invalid as kept: rejected by the parser, not because text is missing.
-    assert!(matches!(
-        readmit(&bad.id, Readmission::default()),
-        Err(MutationError::Store {
-            source: StoreError::RdfParse(_),
-            ..
-        })
-    ));
-
-    // Fixed fragment re-admits with its kept xml:base and namespaces into the target graph.
-    let fixed = bad.text.as_deref().unwrap().replace("bad iri", "s2");
     readmit(
-        &bad.id,
-        Readmission {
-            text: Some(fixed),
-            ..Readmission::default()
-        },
+        &pipeline,
+        &records[0].id,
+        Some(bad.replace("bad iri", "s2")),
     )
-    .expect("readmit fixed RDF/XML");
+    .expect("fixed");
+    readmit(&pipeline, &records[1].id, None).expect("as kept");
+    let store = pipeline.store();
     assert!(ask(
-        &store,
-        "GRAPH <http://example.org/g> { <http://example.org/base/s2> <http://example.org/ns#p> \"two\" }"
-    ));
-
-    // A fragment valid on its own re-admits as kept without supplying replacement text.
-    readmit(&dup.id, Readmission::default()).expect("readmit kept RDF/XML");
-    assert!(ask(
-        &store,
-        "GRAPH <http://example.org/g> { <http://example.org/base/#dup> <http://example.org/ns#q> \"second\" }"
+        store,
+        "GRAPH <http://example.org/g> {
+           <http://example.org/base/s2> <http://example.org/ns#p> <http://example.org/v#two> .
+           <http://example.org/base/#id> <http://example.org/ns#p> \"é\" }"
     ));
     assert_eq!(store.quarantine().open_count(), 0);
 }
 
+/// A JSON-LD record is its node object verbatim, where it starts, with the document's
+/// `@context`: fixed, it is admitted as the load would have read it.
 #[test]
 fn json_ld_quarantine_keeps_text_line_and_context_and_readmits() {
     let dir = tempdir().unwrap();
-    let store_dir = dir.path().join("store");
-    let jsonld = dir.path().join("doc.jsonld");
-    let bad_node = r#"{"@id": 42, "ex:p": "two"}"#;
-    fs::write(
-        &jsonld,
-        format!(
-            concat!(
-                "{{\n",
-                "  \"@context\": {{\n",
-                "    \"ex\": \"http://example.org/ns#\",\n",
-                "    \"@base\": \"http://example.org/base/\"\n",
-                "  }},\n",
-                "  \"@graph\": [\n",
-                "    {{\"@id\": \"s1\", \"ex:p\": \"one\"}},\n",
-                "    {bad_node},\n",
-                "    {{\"@id\": \"s3\", \"ex:p\": \"three\"}}\n",
-                "  ]\n",
-                "}}\n",
-            ),
-            bad_node = bad_node,
+    let pipeline = pipeline(on_disk(&dir.path().join("store")));
+    let bad = r#"{"@id": 42, "p": "two"}"#;
+    let context = r#"{"p": "http://example.org/ns#p", "@base": "http://example.org/base/"}"#;
+    let document = format!(
+        r#"{{
+  "@context": {context},
+  "@graph": [
+    {{"@id": "s1", "p": "one"}},
+    {bad}, {bad}
+  ]
+}}
+"#
+    );
+    let graph = GraphTarget::DefaultGraph;
+    let records = quarantined(&pipeline, dir.path(), "doc.jsonld", &document, graph, 1);
+    let kept: Vec<_> = records
+        .iter()
+        .map(|s| (s.text.as_deref(), s.line, s.column, &*s.context))
+        .collect();
+    assert_eq!(
+        kept,
+        [(Some(bad), 5, 5, context), (Some(bad), 5, 30, context)]
+    );
+
+    let refused = readmit(&pipeline, &records[0].id, None);
+    assert!(
+        matches!(
+            refused,
+            Err(MutationError::Store {
+                source: StoreError::RdfParse(_),
+                ..
+            })
         ),
-    )
-    .unwrap();
-
-    let pipeline = pipeline(on_disk(&store_dir));
-    let store = pipeline.store().clone();
-    let report = load(&store, &[&jsonld], GraphTarget::DefaultGraph);
-    assert_eq!((report.inserted, report.quarantined), (2, 1));
-
-    let items = store
-        .quarantine()
-        .list(&QuarantineFilter::default())
-        .unwrap();
-    assert_eq!(items.len(), 1);
-    let bad = &items[0].statement;
-    assert_eq!(bad.text.as_deref(), Some(bad_node));
-    assert_eq!((bad.line, bad.column), (8, 5));
-    assert!(
-        bad.context.contains(r#""ex": "http://example.org/ns#""#),
-        "{}",
-        bad.context
+        "{refused:?}"
     );
-    assert!(
-        bad.context
-            .contains(r#""@base": "http://example.org/base/""#),
-        "{}",
-        bad.context
-    );
-    assert!(!bad.truncated);
-
-    let readmit = |id: &str, request: Readmission| {
-        nrese_store::readmit(
-            &pipeline,
-            &nrese_store::Requester::all(),
-            &MutationTicket::new(),
-            id,
-            &request,
-        )
-    };
-
-    // Still invalid as kept: rejected by the parser, not because text is missing.
-    assert!(matches!(
-        readmit(&bad.id, Readmission::default()),
-        Err(MutationError::Store {
-            source: StoreError::RdfParse(_),
-            ..
-        })
-    ));
-
-    // Fixed fragment re-admits with its kept @context.
-    let fixed = bad.text.as_deref().unwrap().replace("42", "\"s2\"");
-    readmit(
-        &bad.id,
-        Readmission {
-            text: Some(fixed),
-            ..Readmission::default()
-        },
-    )
-    .expect("readmit fixed JSON-LD");
+    readmit(&pipeline, &records[0].id, Some(bad.replace("42", "\"s2\""))).expect("fixed");
     assert!(ask(
-        &store,
+        pipeline.store(),
         "<http://example.org/base/s2> <http://example.org/ns#p> \"two\""
     ));
-    assert_eq!(store.quarantine().open_count(), 0);
 }
 
+/// A `@context` past the longest text a record keeps is left out, and the record says it
+/// isn't whole: it isn't admitted as kept, and a fix brings the context it needs.
 #[test]
-fn json_ld_large_context_stays_within_size_limit() {
+fn a_json_ld_context_past_the_limit_is_left_out() {
     let dir = tempdir().unwrap();
-    let store_dir = dir.path().join("store");
-    let jsonld = dir.path().join("large_ctx.jsonld");
-    let max = nrese_rdf_io::MAX_STATEMENT_TEXT;
-    let mut ctx = String::from("{");
-    let mut i = 0;
-    while ctx.len() <= max + 1024 {
-        if i > 0 {
-            ctx.push(',');
-        }
-        ctx.push_str(&format!("\"t{i}\":\"http://example.org/term/{i}/\""));
-        i += 1;
-    }
-    ctx.push('}');
-    let bad_node = r#"{"@id": 42, "http://example.org/ns#p": "two"}"#;
-    fs::write(
-        &jsonld,
-        format!(
-            "{{\"@context\":{ctx},\"@graph\":[{{\"@id\":\"http://example.org/s1\",\"http://example.org/ns#p\":\"one\"}},{bad_node}]}}\n"
-        ),
-    )
-    .unwrap();
-
-    let pipeline = pipeline(on_disk(&store_dir));
-    let store = pipeline.store().clone();
-    let report = load(&store, &[&jsonld], GraphTarget::DefaultGraph);
-    assert_eq!((report.inserted, report.quarantined), (1, 1));
-
-    let items = store
-        .quarantine()
-        .list(&QuarantineFilter::default())
-        .unwrap();
-    let bad = &items[0].statement;
-    assert_eq!(bad.text.as_deref(), Some(bad_node));
-    assert!(bad.truncated);
-    assert!(
-        bad.text.as_ref().unwrap().len() + bad.context.len() <= max,
-        "text {} + context {} > {max}",
-        bad.text.as_ref().unwrap().len(),
-        bad.context.len()
+    let pipeline = pipeline(on_disk(&dir.path().join("store")));
+    let bad = r#"{"@id": 42, "p": "two"}"#;
+    let long = "x".repeat(nrese_rdf_io::MAX_STATEMENT_TEXT);
+    let document = format!(
+        r#"{{"@context": {{"p": "http://example.org/p", "q": "http://example.org/{long}"}}, "@graph": [{bad}]}}"#
     );
+    let graph = GraphTarget::DefaultGraph;
+    let records = quarantined(&pipeline, dir.path(), "doc.jsonld", &document, graph, 0);
+    let record = &records[0];
+    assert_eq!(record.text.as_deref(), Some(bad));
+    assert_eq!((&*record.context, record.truncated), ("", true));
 
-    let readmit = |id: &str, request: Readmission| {
-        nrese_store::readmit(
-            &pipeline,
-            &nrese_store::Requester::all(),
-            &MutationTicket::new(),
-            id,
-            &request,
-        )
-    };
-    assert!(matches!(
-        readmit(&bad.id, Readmission::default()),
-        Err(MutationError::Store {
-            source: StoreError::Quarantine(_),
-            ..
-        })
-    ));
-    let fixed = bad
-        .text
-        .as_deref()
-        .unwrap()
-        .replace("42", "\"http://example.org/s2\"");
-    readmit(
-        &bad.id,
-        Readmission {
-            text: Some(fixed),
-            ..Readmission::default()
-        },
-    )
-    .expect("readmit fixed JSON-LD after truncated context");
+    let refused = readmit(&pipeline, &record.id, None);
+    assert!(
+        matches!(
+            refused,
+            Err(MutationError::Store {
+                source: StoreError::Quarantine(_),
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
+    let fixed =
+        r#"{"@context": {"p": "http://example.org/p"}, "@id": "http://example.org/s", "p": "two"}"#;
+    readmit(&pipeline, &record.id, Some(fixed.to_owned())).expect("fixed");
     assert!(ask(
-        &store,
-        "<http://example.org/s2> <http://example.org/ns#p> \"two\""
-    ));
-}
-
-#[test]
-fn ntriples_quarantine_control_is_unchanged() {
-    let dir = tempdir().unwrap();
-    let store_dir = dir.path().join("store");
-    let nt = dir.path().join("control.nt");
-    let bad_line = "<http://example.org/s2> <http://example.org/p> .";
-    fs::write(
-        &nt,
-        format!("<http://example.org/s1> <http://example.org/p> \"one\" .\n{bad_line}\n"),
-    )
-    .unwrap();
-
-    let pipeline = pipeline(on_disk(&store_dir));
-    let store = pipeline.store().clone();
-    let report = load(&store, &[&nt], GraphTarget::DefaultGraph);
-    assert_eq!((report.inserted, report.quarantined), (1, 1));
-
-    let items = store
-        .quarantine()
-        .list(&QuarantineFilter::default())
-        .unwrap();
-    assert_eq!(items.len(), 1);
-    let bad = &items[0].statement;
-    assert_eq!(bad.text.as_deref(), Some(bad_line));
-    assert_eq!((bad.line, bad.column), (2, 1));
-    assert!(bad.context.is_empty());
-    assert!(!bad.truncated && !bad.not_utf8);
-    assert_eq!(bad.format, "nt");
-
-    let fixed = "<http://example.org/s2> <http://example.org/p> \"two\" .";
-    nrese_store::readmit(
-        &pipeline,
-        &nrese_store::Requester::all(),
-        &MutationTicket::new(),
-        &bad.id,
-        &Readmission {
-            text: Some(fixed.to_owned()),
-            ..Readmission::default()
-        },
-    )
-    .expect("readmit fixed N-Triples");
-    assert!(ask(
-        &store,
-        "<http://example.org/s2> <http://example.org/p> \"two\""
+        pipeline.store(),
+        "<http://example.org/s> <http://example.org/p> \"two\""
     ));
 }

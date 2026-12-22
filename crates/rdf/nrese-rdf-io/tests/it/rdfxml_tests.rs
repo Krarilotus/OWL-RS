@@ -324,3 +324,53 @@ fn rdf_xml_reads_triple_terms_to_the_ceiling_and_refuses_past_it() {
         .join()
         .expect("read and refused");
 }
+
+/// A recovering RDF/XML parser gives each element it skips once, whatever else is wrong in it:
+/// its span in the document (a byte order mark counted) and the start of the document it reads
+/// under; from a slice and a reader alike. XML that stops being well-formed inside an element
+/// skipped ends the document with that error.
+#[test]
+fn recovering_rdf_xml_gives_the_elements_it_skips() {
+    let several = r#"<r:Description r:about="bad iri"><e:p x="1" x="2">&none;</e:p><e:q xml:lang="a/b"/></r:Description>"#;
+    let empty = r#"<r:Description r:about="also bad"/>"#;
+    let at_its_end = r#"<r:Description r:about="c"><e:p r:resource="d">text</e:p></r:Description>"#;
+    let root = "<r:RDF xml:base=\"http://example.org/\"\n xmlns:r=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:e=\"http://example.org/ns#\">";
+    let good = r#"<r:Description r:about="ok" e:p="1"/>"#;
+    let document =
+        format!("\u{FEFF}{root}\n{several} <!-- between -->\n{empty}{at_its_end}{good}</r:RDF>");
+    let read = |document: &str, slice: bool| {
+        let parser = RdfParser::from_format(RdfFormat::RdfXml).recovering();
+        let items: Vec<_> = match slice {
+            true => parser.for_slice(document.as_bytes()).collect(),
+            false => parser.for_reader(document.as_bytes()).collect(),
+        };
+        let skipped: Vec<_> = items
+            .iter()
+            .filter_map(|item| match item {
+                Ok(_) => None,
+                Err(nrese_rdf_io::RdfParseError::Syntax(error)) => Some(error),
+                Err(error) => panic!("{error}"),
+            })
+            .map(|error| {
+                let statement = error.statement().map(|s| {
+                    let span = s.span.start.offset as usize..s.span.end.offset as usize;
+                    (document[span].to_owned(), s.context.clone())
+                });
+                (statement, error.message().to_owned())
+            })
+            .collect();
+        (items.len() - skipped.len(), skipped)
+    };
+    for slice in [true, false] {
+        let (quads, skipped) = read(&document, slice);
+        let statements: Vec<_> = skipped.into_iter().map(|(s, _)| s).collect();
+        let expected =
+            [several, empty, at_its_end].map(|text| Some((text.to_owned(), root.to_owned())));
+        assert_eq!((quads, statements), (1, expected.to_vec()));
+
+        let broken = document.replace("</e:p><e:q", "</e:q><e:q");
+        let (quads, skipped) = read(&broken, slice);
+        assert_eq!((quads, skipped.len()), (0, 2), "{skipped:?}");
+        assert!(skipped[1].1.contains("not well-formed"), "{skipped:?}");
+    }
+}
