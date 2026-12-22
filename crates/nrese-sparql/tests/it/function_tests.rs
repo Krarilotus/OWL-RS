@@ -2,7 +2,10 @@
 //! XPath and XQuery Functions and Operators 3.1): the reference evaluator shares the
 //! native one's functions, so the differential tests can't catch them.
 
+use std::collections::BTreeSet;
+
 use nrese_engine::{Engine, EngineConfig};
+use nrese_rdf::{GraphName, NamedNode, Quad};
 use nrese_sparql::{QueryOptions, QueryResults, evaluate_query};
 use nrese_sparql_syntax::SparqlParser;
 
@@ -139,6 +142,63 @@ fn replace_takes_the_match_that_starts_first() {
         assert_eq!(value(&expression).as_deref(), Some("true"), "{expression}");
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A FILTER with REGEX keeps the texts that hold a match anywhere (XPath and XQuery
+/// Functions and Operators 3.1 §5.6.3), whatever fixed text the pattern ends in.
+#[test]
+fn a_regex_filter_keeps_the_texts_with_a_match_anywhere() {
+    // The pattern, its flags, the texts kept and the texts dropped.
+    type Row = (
+        &'static str,
+        &'static str,
+        &'static [&'static str],
+        &'static [&'static str],
+    );
+    let rows: [Row; 11] = [
+        (
+            r"\\w+ing",
+            "",
+            &["singing", "éing", " ing ring"],
+            &["ing", " ing", "sin", "RING"],
+        ),
+        (r"\\w+ing", "i", &["RING"], &["ING"]),
+        (r"\\w+aa", "", &["aaa", "éaa"], &["aa", " aa"]),
+        (r"\\w+é", "", &["caé", "éé"], &["é", "cae"]),
+        (r"\\w{2}ing", "", &["ring ering"], &["ring", " ring"]),
+        (r"\\w+ing\\b", "", &["singer ring"], &["singer"]),
+        (r"\\w+ing\\s\\w+ed", "", &["ring red"], &["red", "ing red"]),
+        (r"^\\w+ing$", "m", &["a\nring"], &["a\nring b"]),
+        (r"\\w+ing|dog", "", &["dog", "ring"], &["ing"]),
+        (r"(\\w+)(ing)", "", &["ring"], &["ing"]),
+        (r"\\w*", "", &["", " "], &[]),
+    ];
+    for (pattern, flags, kept, dropped) in rows {
+        let engine = Engine::new(EngineConfig::default()).unwrap();
+        let mut tx = engine.transaction();
+        let p = NamedNode::new_unchecked("http://e/p");
+        for text in kept.iter().chain(dropped) {
+            let o = nrese_rdf::Literal::from(*text);
+            tx.insert(Quad::new(p.clone(), p.clone(), o, GraphName::DefaultGraph).as_ref());
+        }
+        tx.commit().unwrap();
+        let text = format!(r#"SELECT ?o {{ ?s ?p ?o FILTER REGEX(?o, "{pattern}", "{flags}") }}"#);
+        let query = SparqlParser::new().parse_query(&text).unwrap();
+        let snapshot = engine.snapshot();
+        let QueryResults::Solutions(solutions) =
+            evaluate_query(&snapshot, &query, &QueryOptions::default()).unwrap()
+        else {
+            panic!("solutions")
+        };
+        let answer: BTreeSet<String> = solutions
+            .map(|row| match row.unwrap().get("o") {
+                Some(nrese_rdf::Term::Literal(o)) => o.value().to_owned(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        let expected = kept.iter().map(ToString::to_string).collect();
+        assert_eq!(answer, expected, "{text}");
+    }
 }
 
 /// `marked` with each `[…]` in it, brackets included, as one `X`.

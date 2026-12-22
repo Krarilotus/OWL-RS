@@ -31,6 +31,7 @@ mod geo;
 mod geo_formats;
 mod late;
 mod lateral;
+mod matcher;
 mod numeric;
 
 /// The reference system (an IRI) and geometry of a GeoSPARQL literal: WKT, GeoJSON or
