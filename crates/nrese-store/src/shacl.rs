@@ -457,7 +457,9 @@ fn introduced_in<V: ValidationView>(
     let Some(shapes) = compiled(before)?.map_err(compile_error)? else {
         return Ok(None);
     };
-    // A shapes graph with only `sh:entailment` still makes every validation fail.
+    // A shapes graph with only `sh:entailment` still makes every validation fail. A data
+    // write's cause stays on `is_vacuous`, not on the active obligations, until it is decided
+    // whether `refuse` refuses a write into shapes that check nothing.
     if shapes.borrow().is_vacuous() {
         return Ok(None);
     }
