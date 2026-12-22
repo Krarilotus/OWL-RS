@@ -13,9 +13,9 @@
 //!   metrics.
 //!
 //! A replica behind what the primary's log holds (a checkpoint covered it, or a bulk load
-//! or rematerialisation wrote no records) can't catch up from the log: its status says so,
-//! and it starts again from an empty data directory. The primary keeps its log for
-//! replicas that fall behind with `store.wal_archive = true`.
+//! or rematerialisation wrote no records) can't catch up from the log: it stops following,
+//! its status says why, and it starts again from an empty data directory. The primary keeps
+//! its log for replicas that fall behind with `store.wal_archive = true`.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -152,9 +152,9 @@ pub struct ReplicationStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
     /// Set when this replica stopped following: at its primary's latest revision its counts
-    /// differ from the primary's, the primary's latest revision is before its own, or the
-    /// primary's records don't continue its dictionary. It isn't ready, and starts again from
-    /// an empty data directory.
+    /// differ from the primary's, the primary's latest revision is before its own, the
+    /// primary's records don't continue its dictionary, or the primary's log no longer holds
+    /// its next revision. It isn't ready, and starts again from an empty data directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diverged: Option<String>,
     /// A replica's: whether a round has come to its verdict since this server started,
@@ -639,12 +639,13 @@ async fn round(
         let mut response = begin(authorised(client.get(url), config), Some(HEADERS)).await?;
         let status = response.status();
         if status == reqwest::StatusCode::GONE {
-            anyhow::bail!(
+            // For good: a log never holds again what it let go.
+            return Err(replication.diverge(format!(
                 "the primary's log no longer holds revision {}: start this replica again from \
                  an empty data directory (the primary keeps its log for replicas with \
                  store.wal_archive = true)",
                 after.saturating_add(1)
-            );
+            )));
         }
         if !status.is_success() {
             anyhow::bail!(

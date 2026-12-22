@@ -28,7 +28,8 @@ data must still fit one machine; partitioning across machines is a later step.
   - A replica stops following where a well-formed answer says the primary's latest revision
     is before its own, where the first record it hasn't applied doesn't start the dictionary
     where its own ends, or where, at the primary's latest revision, the counts the primary
-    reports differ from its own. It logs why, asks no more and isn't ready (`diverged` in its
+    reports differ from its own, and where the primary's log no longer holds its next revision
+    ([below](#falling-behind)). It logs why, asks no more and isn't ready (`diverged` in its
     status). A restart clears this: it follows again at once, and its
     rounds check it again.
 - **Both** need an on-disk store.
@@ -60,10 +61,11 @@ address (a redirect is reported as the primary's error).
 The primary's log holds the records since its last checkpoint, unless `store.wal_archive`
 keeps them. Bulk loads and rematerialisations write a checkpoint, not records.
 
-A replica that asks for records the log no longer holds gets 410 Gone. It keeps serving
-what it has and reports the error in its status. To catch up, it starts again from an
-empty data directory: it takes a fresh image. With `store.wal_archive = true` on the
-primary, only bulk loads and rematerialisations send replicas back to an image.
+A replica that asks for records the log no longer holds gets 410 Gone and stops following:
+it isn't ready (`diverged`, with why in its status), and still answers reads with what it
+has. To catch up, it starts again from an empty data directory: it takes a fresh image.
+With `store.wal_archive = true` on the primary, only bulk loads and rematerialisations
+send replicas back to an image.
 `nrese-server prune-archive REVISION` removes archived segments that every replica has.
 
 ## Watching
