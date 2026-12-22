@@ -25,6 +25,7 @@ mod http_api_tests;
 mod http_fuzz_tests;
 mod import_job_end_tests;
 mod import_rules_change_tests;
+mod language_string_commands_tests;
 mod lifecycle_tests;
 mod list_limit_tests;
 mod maintenance_tests;
