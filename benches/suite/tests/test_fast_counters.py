@@ -558,6 +558,14 @@ class FastPageCache(unittest.TestCase):
         self.assertEqual(fast.case_manifest([case])["invocation_series"]["s"], [["_"]] * 8)
         self.assertEqual(len(fast.invocation_plan({**case, "tool": "tableau"})), 1)
 
+    def test_a_sweep_s_entries_take_turns(self):
+        """Spec: a sweep is read by the difference between its entries, so with `repeat` they take
+        turns, in either order: a slow spell on the host falls on all of them alike."""
+        plan = fast.invocation_plan({"sweep": [["--x", "1"], ["--x", "2"]], "repeat": 3})
+        for runs, turn in ((plan, [0, 1]), (fast.reversed_plan(plan), [1, 0])):
+            self.assertEqual([i["sweep"] for i in runs], turn * 3)
+            self.assertEqual([i["repeat"] for i in runs], [0, 0, 1, 1, 2, 2])
+
     def test_each_invocation_keeps_its_counters_clients_and_scope_peak(self):
         case = {"metric": "clients.p99_ms"}
         result = {"nodes_created": 7, "clients": {"clients": 4, "qps": 30, "p99_ms": 2},
