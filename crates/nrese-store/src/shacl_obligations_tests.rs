@@ -74,7 +74,8 @@ fn changes() -> [(&'static str, String, &'static str); 3] {
             format!(
                 "DELETE DATA {{ {} }} ; INSERT DATA {{ {} {forbidden} }}",
                 shapes("ex:S sh:targetNode ex:s"),
-                shapes("ex:S sh:targetNode ex:t")
+                // A class with no instance: `sh:targetNode` would add its node as a focus node.
+                shapes("ex:S sh:targetClass ex:Unused")
             ),
             "Checked",
         ),
@@ -100,17 +101,23 @@ fn a_shapes_change_that_leaves_no_active_target_is_no_shapes() {
 /// insert; each shapes change above is admitted; a data write after a deactivation is too.
 #[test]
 fn under_refuse_the_same_writes_are_admitted() {
-    for (case, update, _) in changes() {
+    for (case, update, expected) in changes() {
         let (store, pipeline) = armed(UndecidedPolicy::Refuse);
         let before = store.current_revision();
         let refused = write(&pipeline, "INSERT DATA { ex:s ex:p ex:armed }");
         assert!(
-            refused.is_err(),
-            "{case}: the armed shape admitted {refused:?}"
+            matches!(
+                &refused,
+                Err(crate::MutationError::Rejected(reject))
+                    if reject.kind == crate::RejectKind::ShapesViolated
+            ),
+            "{case}: the armed shape's refusal: {refused:?}"
         );
         assert_eq!(store.current_revision(), before, "{case}");
         let answer = write(&pipeline, &update);
         assert!(answer.is_ok(), "{case}: {answer:?}");
+        let receipt = format!("{:?}", store.published_receipt().kind());
+        assert_eq!(receipt, expected, "{case}");
         let data = write(&pipeline, "INSERT DATA { ex:s ex:p ex:later }");
         assert!(data.is_ok(), "{case}, a later data write: {data:?}");
         assert_eq!(store.current_revision(), before + 2, "{case}");
