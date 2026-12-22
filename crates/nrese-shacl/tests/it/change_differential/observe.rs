@@ -6,8 +6,6 @@ use nrese_rdf::{Literal, NamedNode, Term};
 use nrese_shacl::{PropertyPath, ValidationReport, ValidationResult};
 use serde::Deserialize;
 
-use super::gaps::EntryPoint;
-
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum ResultTerm {
     Rdf(Term),
@@ -184,13 +182,13 @@ fn graph_wide(failure: &str) -> bool {
     failure.starts_with("the shapes graph asks for the entailment regime")
 }
 
-/// What `entry` is expected to report, given the full validations `before` and `after`.
-/// Results: each key new after, once. Failures: the graph-wide ones after, always. Focus-node
-/// failures: on a shapes change (C2, whole validation), each one after less a copy for each
-/// the state before had; on a data change (C1, the affected walk), at most the ones after,
-/// since only the nodes the change reaches are evaluated (rows pin the exact count).
+/// What either entry point is expected to report, given the full validations `before` and
+/// `after`. Results: each key new after, once. Failures: the graph-wide ones after, always.
+/// Focus-node failures, by text: at least the copies after beyond those before, and at most
+/// the copies after. A failure is the same on both sides by its shape, focus node and source,
+/// which its text doesn't tell: a failure moved to another source is a new one under the same
+/// text, so between the bounds (rows pin the exact count).
 pub(crate) fn compare(
-    entry: EntryPoint,
     before: &Observation,
     after: &Observation,
     actual: &Observation,
@@ -204,14 +202,12 @@ pub(crate) fn compare(
         .collect();
     let mut failures = BTreeMap::new();
     for (failure, &count) in &after.failures {
-        let expected = match entry {
-            _ if graph_wide(failure) => count,
-            EntryPoint::Shapes => {
-                count.saturating_sub(before.failures.get(failure).copied().unwrap_or_default())
-            }
-            EntryPoint::Data => {
-                count.min(actual.failures.get(failure).copied().unwrap_or_default())
-            }
+        let expected = if graph_wide(failure) {
+            count
+        } else {
+            let earlier = before.failures.get(failure).copied().unwrap_or_default();
+            let reported = actual.failures.get(failure).copied().unwrap_or_default();
+            reported.clamp(count.saturating_sub(earlier), count)
         };
         if expected > 0 {
             failures.insert(failure.clone(), expected);
@@ -253,7 +249,7 @@ mod tests {
             results: BTreeMap::from([(key, 2)]),
             failures: BTreeMap::from([("validation failed".into(), 1)]),
         };
-        let deviation = compare(EntryPoint::Shapes, &before, &after, &actual);
+        let deviation = compare(&before, &after, &actual);
         assert_eq!(
             deviation.results.values().copied().collect::<Vec<_>>(),
             [Count {
@@ -273,11 +269,11 @@ mod tests {
         );
     }
 
-    // Spec (design 9a §6.3): a focus-node failure the state before had too is not a shapes
-    // change's; a data change reports focus-node failures only where it reaches, so fewer
-    // than the full validation's, never more; a graph-wide failure is expected of both.
+    // Spec (design 9a §6.3): a focus-node failure is expected at least as often as the
+    // state after has it beyond the state before, and at most as often as the state after
+    // has it; a graph-wide failure is expected as often as the state after has it.
     #[test]
-    fn failures_are_expected_by_entry_point() {
+    fn focus_failures_are_bounded_and_graph_wide_ones_exact() {
         let (focus, wide) = (
             "a SPARQL constraint at focus node <urn:n>: failed",
             "the shapes graph asks for the entailment regime <urn:e> (sh:entailment), \
@@ -287,36 +283,29 @@ mod tests {
             results: BTreeMap::new(),
             failures: failures.iter().map(|&(f, n)| (f.to_owned(), n)).collect(),
         };
-        let both = observed(&[(focus, 1), (wide, 1)]);
+        let (before, after) = (observed(&[(focus, 1)]), observed(&[(focus, 3), (wide, 1)]));
         let count = |expected, actual| Count { expected, actual };
-        for (entry, actual, deviation) in [
-            (EntryPoint::Shapes, observed(&[(wide, 1)]), vec![]),
+        for (actual, deviation) in [
+            (observed(&[(focus, 2), (wide, 1)]), vec![]),
+            (observed(&[(focus, 3), (wide, 1)]), vec![]),
             (
-                EntryPoint::Shapes,
                 observed(&[(focus, 1), (wide, 1)]),
-                vec![(focus, count(0, 1))],
-            ),
-            (EntryPoint::Shapes, observed(&[]), vec![(wide, count(1, 0))]),
-            (EntryPoint::Data, observed(&[(wide, 1)]), vec![]),
-            (
-                EntryPoint::Data,
-                observed(&[(focus, 2), (wide, 1)]),
-                vec![(focus, count(1, 2))],
+                vec![(focus, count(2, 1))],
             ),
             (
-                EntryPoint::Data,
-                observed(&[(focus, 1)]),
-                vec![(wide, count(1, 0))],
+                observed(&[(focus, 4), (wide, 1)]),
+                vec![(focus, count(3, 4))],
             ),
+            (observed(&[(focus, 2)]), vec![(wide, count(1, 0))]),
         ] {
             let expected: Delta = deviation
                 .into_iter()
                 .map(|(failure, count)| (failure.to_owned(), count))
                 .collect();
             assert_eq!(
-                compare(entry, &both, &both, &actual).failures,
+                compare(&before, &after, &actual).failures,
                 expected,
-                "{entry:?}: {:?}",
+                "{:?}",
                 actual.failures
             );
         }

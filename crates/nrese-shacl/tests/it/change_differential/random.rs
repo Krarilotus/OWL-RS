@@ -12,9 +12,9 @@ use super::{draw, matrix, shrink, witnesses};
 const DRAWS: u64 = 64;
 
 pub(super) enum Verdict {
-    /// With the number of evaluations whose change introduces a result: draws that never
-    /// do test little.
-    Pass(usize),
+    /// With the numbers of evaluations whose change introduces a result, and a focus-node
+    /// failure: draws that never do test little.
+    Pass(usize, usize),
     /// The first deviation, stop or error: its step, entry point and delta.
     Fail(String),
 }
@@ -28,20 +28,20 @@ pub(super) fn check(case: &Case, location: &str, gaps: &[Gap]) -> Verdict {
         Err(error) => return Verdict::Fail(format!("error: {error}")),
     };
     let mut allowance = Allowances::default();
-    let mut introducing = 0;
+    let (mut introducing, mut failing) = (0, 0);
     for evaluation in &evaluations {
-        let new = |key| !evaluation.before.results.contains_key(key);
-        introducing += usize::from(evaluation.after.results.keys().any(new));
+        let (before, after) = (&evaluation.before, &evaluation.after);
+        let new = |key| !before.results.contains_key(key);
+        introducing += usize::from(after.results.keys().any(new));
+        let more = |(failure, count): (&String, &usize)| {
+            *count > before.failures.get(failure).copied().unwrap_or_default()
+        };
+        failing += usize::from(after.failures.iter().any(more));
         let at = format!("step {}, {:?}", evaluation.step, evaluation.entry);
         let Outcome::Report(actual) = &evaluation.actual else {
             return Verdict::Fail(format!("{at}: unexpected stop {:?}", evaluation.actual));
         };
-        let deviation = compare(
-            evaluation.entry,
-            &evaluation.before,
-            &evaluation.after,
-            actual,
-        );
+        let deviation = compare(before, after, actual);
         let here = Location {
             case: location,
             step: evaluation.step,
@@ -59,7 +59,7 @@ pub(super) fn check(case: &Case, location: &str, gaps: &[Gap]) -> Verdict {
     if let Some(closed) = allowance.unused(gaps, &ran).first() {
         return Verdict::Fail(format!("{closed} shows nothing: fixed, delete the entry"));
     }
-    Verdict::Pass(introducing)
+    Verdict::Pass(introducing, failing)
 }
 
 /// Where a failing case's fixtures go: a path its replay line determines, made safe for
@@ -139,10 +139,10 @@ pub(super) fn run() {
         Vec::new()
     };
     let (mut equality, mut shapes_edits, mut inferred_edits, mut introducing) = (0, 0, 0, 0);
-    let (mut count, mut controls) = (0, 0);
+    let (mut count, mut controls, mut failing) = (0, 0, 0);
     let mut failures = Vec::new();
     for draw in draws {
-        if !replaying && count >= DRAWS && introducing > 0 {
+        if !replaying && count >= DRAWS && introducing > 0 && failing > 0 {
             break;
         }
         count += 1;
@@ -155,7 +155,7 @@ pub(super) fn run() {
         }
         let verdict = check(case, selector, &gaps);
         // A saved fixture must still show what it recorded.
-        if let (Some(recorded), Verdict::Pass(_)) = (recorded, &verdict) {
+        if let (Some(recorded), Verdict::Pass(..)) = (recorded, &verdict) {
             let replay = replay("random_changes", &outer, selector);
             failures.push(format!(
                 "{replay}\nchanged: the saved case recorded {recorded}, now it shows none"
@@ -163,7 +163,10 @@ pub(super) fn run() {
             continue;
         }
         match verdict {
-            Verdict::Pass(evaluations) => introducing += evaluations,
+            Verdict::Pass(results, brought) => {
+                introducing += results;
+                failing += brought;
+            }
             Verdict::Fail(signature) => {
                 let replay = replay("random_changes", &outer, selector);
                 let changed = (recorded.as_ref())
@@ -208,7 +211,7 @@ pub(super) fn run() {
     println!(
         "{count} draws: {equality} with equality, {shapes_edits} shapes edits, {controls} \
          ordinary edits of the shapes graph, {inferred_edits} inferred edits, {introducing} \
-         evaluations introducing results"
+         evaluations introducing results, {failing} introducing focus-node failures"
     );
     if let Some(first) = failures.first() {
         panic!("{first}\n{} of {count} draws deviate", failures.len());
@@ -216,5 +219,9 @@ pub(super) fn run() {
     assert!(
         replaying || introducing > 0,
         "no draw of {count} introduced a result: the batch compared nothing new"
+    );
+    assert!(
+        replaying || failing > 0,
+        "no draw of {count} introduced a focus-node failure: the batch compared none"
     );
 }

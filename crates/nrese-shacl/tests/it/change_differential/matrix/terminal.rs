@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 use nrese_shacl::Component;
 
 use super::{Row, core_key, predicate};
-use crate::change_differential::case::{Case, Step, ex};
+use crate::change_differential::case::{Case, Step, ex, quads};
 use crate::change_differential::gaps::EntryPoint;
 use crate::change_differential::observe::ResultKey;
 use crate::change_differential::stops::Stop;
@@ -92,7 +92,7 @@ fn stops() -> Vec<Row> {
 // Spec: both change APIs report every failure the change brings, one per solution
 // (SHACL §3.6.2), however alike their text; a data change reports those at the focus
 // nodes it reaches.
-fn failures() -> [Row; 3] {
+fn failures() -> [Row; 7] {
     let shapes = "ex:T sh:targetNode ex:n5 ; sh:sparql ex:Check .
         ex:Check sh:select '''SELECT $this ?v ?failure WHERE {
             $this <http://example.com/p0> ?v .
@@ -129,9 +129,94 @@ fn failures() -> [Row; 3] {
     persistent.before_failures = BTreeMap::from([(FAILURE.into(), 1)]);
     persistent.after_failures = persistent.before_failures.clone();
     persistent.actual_failures = Some(BTreeMap::new());
+    let [moved_shapes, moved_data, beside, alone] = kept_failures(unconditional);
     [
         row("failure-trigger-data", Step::insert(trigger)),
         row("failure-trigger-shapes", step).for_shapes(),
         persistent,
+        moved_shapes,
+        moved_data,
+        beside,
+        alone,
+    ]
+}
+
+// Spec (design 9a §6.3): a focus-node failure is the same on both sides when its shape,
+// focus node and source constraint are, whatever its text: one the change moves to another
+// source is the change's, one at an evaluated node it leaves as it was is not.
+fn kept_failures(unconditional: &str) -> [Row; 4] {
+    let once = BTreeMap::from([(FAILURE.to_owned(), 1)]);
+    let row = |id, description, case, kept: &[ResultKey], actual: &BTreeMap<String, usize>| {
+        let mut row = Row::new(id, description, case, kept.to_vec(), kept.to_vec());
+        row.before_failures = once.clone();
+        row.after_failures = once.clone();
+        row.actual_failures = Some(actual.clone());
+        row
+    };
+    let other = "ex:T sh:targetNode ex:n5 ; sh:sparql ex:Other .
+        ex:Other sh:select '''SELECT $this ?failure WHERE { BIND(true AS ?failure) }''' .";
+    let moved_shapes = Step {
+        shapes: Some(other.to_owned()),
+        ..Step::default()
+    };
+    let check = |name: &str, predicate: &str| {
+        format!(
+            "{name} sh:select '''SELECT $this ?failure WHERE {{ \
+             $this <http://example.com/{predicate}> ?v BIND(true AS ?failure) }}''' ."
+        )
+    };
+    let cycle = format!(
+        "ex:T sh:targetNode ex:n5 ; sh:sparql ex:CheckA , ex:CheckB ; sh:property ex:Loop .
+        ex:Loop sh:path ex:q ; sh:node ex:T . {} {}",
+        check("ex:CheckA", "pa"),
+        check("ex:CheckB", "pb")
+    );
+    let mut moved_data = Step::insert("ex:n5 ex:pb ex:x .");
+    moved_data.remove = quads("ex:n5 ex:pa ex:x .");
+    let class = ResultKey {
+        path: None,
+        ..core_key(
+            "n5",
+            predicate("p0"),
+            Some(ex("n5").into()),
+            "T",
+            Component::Class,
+        )
+    };
+    let at_n5 = Step::insert("ex:n5 ex:p7 ex:v1 .");
+    [
+        row(
+            "failure-moved-by-shapes",
+            "A shapes change moves the failing check to another source with the same text.",
+            Case::new(unconditional, "", moved_shapes),
+            &[],
+            &once,
+        )
+        .for_shapes(),
+        row(
+            "failure-moved-by-data",
+            "A data change moves the failure to another check; a shape cycle makes it whole.",
+            Case::new(cycle, "ex:n5 ex:pa ex:x .", moved_data),
+            &[],
+            &once,
+        ),
+        row(
+            "failure-kept-beside-a-result",
+            "A data change at the failing node keeps its failure, beside an old result.",
+            Case::new(
+                format!("{unconditional} ex:T sh:class ex:Missing ."),
+                "",
+                at_n5.clone(),
+            ),
+            &[class],
+            &BTreeMap::new(),
+        ),
+        row(
+            "failure-kept-alone",
+            "A data change at the failing node keeps its failure, with no result.",
+            Case::new(unconditional, "", at_n5),
+            &[],
+            &BTreeMap::new(),
+        ),
     ]
 }

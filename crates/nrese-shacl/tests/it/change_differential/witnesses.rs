@@ -175,7 +175,7 @@ pub(super) fn verified_gaps() -> Vec<Gap> {
             let Outcome::Report(actual) = &outcome.actual else {
                 panic!("{}: witness stopped: {:?}", gap.id, outcome.actual);
             };
-            let raw = compare(outcome.entry, &outcome.before, &outcome.after, actual);
+            let raw = compare(&outcome.before, &outcome.after, actual);
             if raw != Deviation::default() {
                 assert_eq!(
                     (outcome.step, outcome.entry),

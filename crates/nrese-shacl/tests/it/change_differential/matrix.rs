@@ -145,8 +145,7 @@ pub(super) fn run() {
                 let stop = case.stop.filter(|(entry, _)| *entry == outcome.entry);
                 let actual = match (&outcome.actual, stop.map(|(_, stop)| stop)) {
                     (Outcome::Report(actual), None) => {
-                        let deviation =
-                            compare(outcome.entry, &outcome.before, &outcome.after, actual);
+                        let deviation = compare(&outcome.before, &outcome.after, actual);
                         if deviation != Deviation::default() {
                             let at = Location {
                                 case: &case_id,
