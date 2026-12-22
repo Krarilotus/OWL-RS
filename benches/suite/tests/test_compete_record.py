@@ -92,6 +92,40 @@ class FailedStart(unittest.TestCase):
         self.assertNotIn("never-log-this", notes[0])
 
 
+class FailedRequests(unittest.TestCase):
+    def test_the_first_error_of_each_kind_under_load_is_in_the_record(self):
+        # A store broke down at 64 clients and the record held only a number of errors: nobody could say why.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "queries").mkdir()
+            (root / "queries" / "q1.rq").write_text("ASK {}", encoding="utf-8")
+            (root / "logs").mkdir()
+            suite = driver.Suite(driver.arguments(["--runtime", "process", "--data", tmp, "--results", str(root / "r"),
+                                                   "--query-runs", "1"]), {}, {}, root)
+            suite.say = Mock()
+
+            def client(command, log):
+                report = {"queries": [{"id": "q1", "rows": 1, "first_ms": 1.0, "latencies_ms": [1.0]}]}
+                if "--clients" in command:
+                    report["throughput"] = {
+                        "errors": 7, "completed": 40, "queries_per_s": 10.0, "per_query": [{"id": "q1", "p99_ms": 9.0}],
+                        "first_errors": [{"kind": "HTTP 503 Service Unavailable", "count": 6, "first": "no free thread"},
+                                         {"kind": "timeout", "count": 1, "first": "operation timed out"}]}
+                Path(command[command.index("--report-json") + 1]).write_text(json.dumps(report), encoding="utf-8")
+                return 0
+
+            suite.host_command = client
+            base = dict(date="d", host="h", runtime="docker", system="virtuoso", version="-", publish="free",
+                        workload="fast", tier="c~plain", regime="none", run=1, cache="-")
+            suite.queries(SimpleNamespace(logs=root / "logs"),
+                          Plan("fast", "c~plain", queries=root / "queries", clients=[64]), "virtuoso",
+                          SimpleNamespace(answers_only=False), SimpleNamespace(query="http://x/sparql"), base, 1)
+            rows = read(suite.results / "results.csv")
+        note = compete.summarise_suite(rows)["virtuoso"]["clients"]["clients-64"]["note"]
+        self.assertIn("no free thread", note)
+        self.assertIn("operation timed out", note)
+
+
 class Images(unittest.TestCase):
     def test_an_image_one_track_built_serves_the_next_and_goes_after_the_last(self):
         # A job runs an image by the ID it had at its first use (ns.pin_images). The first track removed the image it

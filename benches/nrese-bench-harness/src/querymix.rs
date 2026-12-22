@@ -511,7 +511,83 @@ fn print_row(result: &QueryResult) {
 
 #[cfg(test)]
 mod tests {
-    use super::{json_rows, schedule};
+    use std::io::{Read, Write};
+    use std::time::Duration;
+
+    use super::{json_rows, run_throughput, schedule};
+    use crate::model::QueryMixConfig;
+
+    /// A server that fails under load: the report says how it failed, once per kind of failure,
+    /// not only how often.
+    #[tokio::test]
+    async fn failed_requests_under_load_keep_the_first_error_of_each_kind() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/sparql", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for (n, stream) in listener.incoming().enumerate() {
+                let mut stream = stream.unwrap();
+                // The whole request (its form ends in `{}`) before the answer: closed on unread
+                // bytes, the connection would be reset and the answer lost.
+                let (mut request, mut part) = (Vec::new(), [0; 4096]);
+                while !request.ends_with(b"%7D") {
+                    match stream.read(&mut part) {
+                        Ok(n) if n > 0 => request.extend_from_slice(&part[..n]),
+                        _ => break,
+                    }
+                }
+                let status = ["500 Internal Server Error", "503 Service Unavailable"][n % 2];
+                let body = format!("reason {n}");
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let config = QueryMixConfig {
+            endpoint,
+            queries: "unread".into(),
+            label: "failing".into(),
+            warmup: 0,
+            runs: 1,
+            shuffle_seed: None,
+            timeout_s: 5,
+            clients: 1,
+            duration_s: 1,
+            interactive_ms: 1000.0,
+            update_endpoint: None,
+            write_interval_ms: 1000,
+            write_graph: None,
+            report_json_path: None,
+        };
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let queries = vec![("q".to_owned(), "ASK {}".to_owned())];
+        let report = run_throughput(&client, &config, 1, queries).await;
+        let report = serde_json::to_value(report).unwrap();
+        let first: Vec<_> = report["first_errors"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|e| (e["kind"].as_str().unwrap(), e["first"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            first,
+            [
+                ("HTTP 500 Internal Server Error", "reason 0"),
+                ("HTTP 503 Service Unavailable", "reason 1"),
+            ]
+        );
+        let counted: u64 = report["first_errors"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|e| e["count"].as_u64().unwrap())
+            .sum();
+        assert_eq!(Some(counted), report["errors"].as_u64());
+    }
 
     #[test]
     fn json_results_are_counted_without_building_them() {
