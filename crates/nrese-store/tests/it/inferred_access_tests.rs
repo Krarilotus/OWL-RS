@@ -1075,7 +1075,7 @@ fn smallest(answered: impl Fn(usize) -> bool) -> usize {
     high
 }
 
-/// Spec: crates/nrese-store/src/support.rs (`Reading::committed`): under compact equality a
+/// Spec: crates/nrese-store/src/scopes/mod.rs (`Layer::committed`): under compact equality a
 /// reader who sees every inference is charged as before the withheld claim. Where every
 /// populated graph is its own it reads the publication itself: `true` within the smallest
 /// total query memory that answers the reader of every graph. Where it can't read a populated

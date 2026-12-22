@@ -623,7 +623,7 @@ fn scoped_dataset(
     request: &SparqlQueryRequest,
     query: &mut Query,
 ) -> StoreResult<(QueryDatasetSpecification, nrese_sparql::GraphAccess)> {
-    use nrese_sparql::{GraphAccess, GraphPatterns, QueryEvaluationError::Argument};
+    use nrese_sparql::QueryEvaluationError::Argument;
     let bad = |reason: &str| StoreError::from(Argument(reason.into()));
     if request.read_model.unwrap_or_default() != ReadModel::Materialised {
         return Err(bad("inference-scope=dataset conflicts with infer=false"));
@@ -645,7 +645,7 @@ fn scoped_dataset(
     }) {
         return Err(bad("every FROM NAMED graph must also be a FROM graph"));
     }
-    let mut graphs: Vec<_> = defaults
+    let graphs: Vec<_> = defaults
         .iter()
         .filter_map(|graph| match graph {
             GraphName::NamedNode(iri) => Some(iri.as_str().to_owned()),
@@ -663,22 +663,9 @@ fn scoped_dataset(
             "a pseudo-graph or default graph name cannot scope inference",
         ));
     }
-    if let Some(access) = request.scope.access() {
-        graphs.retain(|iri| access.patterns.allows(iri));
-    }
-    graphs.sort_unstable();
-    graphs.dedup();
     dataset.include_scoped_inference();
-    let scope = GraphAccess {
-        patterns: GraphPatterns {
-            graphs,
-            ..GraphPatterns::default()
-        },
-        inferred: true,
-        inferred_by_support: true,
-        ..GraphAccess::default()
-    };
-    Ok((dataset, scope))
+    let premises = crate::scopes::of_dataset(graphs, &request.scope);
+    Ok((dataset, premises))
 }
 
 fn pseudo_graph_model(explicit: bool, implicit: bool) -> Option<ReadModel> {

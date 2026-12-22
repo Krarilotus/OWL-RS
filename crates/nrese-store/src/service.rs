@@ -2089,7 +2089,7 @@ impl StoreService {
     }
 
     /// [`Self::read_snapshot_within`] of `snapshot`, a committed revision
-    /// ([`crate::support::Reading::committed`]). The unrestricted path (every graph, or no
+    /// ([`crate::scopes::Layer::committed`]). The unrestricted path (every graph, or no
     /// inferences, or every inference over every named graph) is the snapshot itself: no
     /// support state is read.
     fn view_of(
@@ -2101,27 +2101,26 @@ impl StoreService {
     ) -> StoreResult<nrese_engine::Snapshot> {
         #[cfg(feature = "fault-points")]
         self.record_explanation_work(ExplanationStage::ViewAdmission);
-        match self.reading(access, memory, cancellation) {
-            Some(reading) => Ok(reading.committed(snapshot)?),
+        let rights = crate::ReadScope::of(access.cloned());
+        let means = self.means(memory, cancellation);
+        match crate::scopes::resolve(&means, &rights, None).layer {
+            Some(layer) => Ok(layer.committed(snapshot)?),
             None => Ok(snapshot.clone()),
         }
     }
 
-    /// What a read by a reader with `access` sees ([`crate::support::Reading::of`]).
-    fn reading(
-        &self,
-        access: Option<&std::sync::Arc<nrese_sparql::GraphAccess>>,
-        memory: &nrese_exec::Envelope,
-        cancellation: Option<&CancellationToken>,
-    ) -> Option<crate::support::Reading> {
-        crate::support::Reading::of(
-            &self.supports,
-            self.support_compilation(),
-            &crate::ReadScope::of(access.cloned()),
+    /// What this store makes a read's layer with ([`crate::scopes::resolve`]).
+    fn means<'a>(
+        &'a self,
+        memory: &'a nrese_exec::Envelope,
+        cancellation: Option<&'a CancellationToken>,
+    ) -> crate::scopes::Means<'a> {
+        crate::scopes::Means {
+            supports: &self.supports,
+            compilation: self.support_compilation(),
             memory,
             cancellation,
-        )
-        .1
+        }
     }
 
     fn query_view(
@@ -2135,13 +2134,11 @@ impl StoreService {
         if let Some(view) = hooks::QUERY_VIEW.with_borrow_mut(Option::take) {
             return Ok(view(base));
         }
-        let Some(scope) = &prepared.inference_scope else {
+        let means = self.means(memory, Some(cancel));
+        let Some(layer) = crate::scopes::of_dataset_query(&means, prepared) else {
             return self.view_of(base, prepared.access(), memory, Some(cancel));
         };
-        let view = self
-            .reading(Some(scope), memory, Some(cancel))
-            .expect("the dataset's selector requests inferred statements")
-            .scoped(base, prepared.read_model(), prepared.access().is_some())?;
+        let view = layer.scoped(base, prepared.read_model())?;
         self.refuse_exact(prepared, base, || {
             let at = Revision::View {
                 base,
@@ -3194,8 +3191,9 @@ impl StoreService {
         // A stop inside the check answers "don't keep" for this request alone: it ends
         // cancelled, as its other stops end it, and its session keeps nothing of it.
         cancellation.check()?;
-        let view = match self.reading(scope.access(), memory, Some(cancellation)) {
-            Some(reading) => reading.pending(&tx, &budget)?,
+        let means = self.means(memory, Some(cancellation));
+        let view = match crate::scopes::resolve(&means, scope, None).layer {
+            Some(layer) => layer.pending(&tx, &budget)?,
             // Operations that touch no input of the list scan (a list fact; under compact
             // equality, any) leave out the lists their base does (a reader's own view, above,
             // may drop equality's copies of list cells: it scans).

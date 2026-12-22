@@ -1,6 +1,7 @@
 //! The support graph sets and the closure that decides what their cap left open, when the
 //! rules change (`Supports::use_rules`) between a read's steps.
 
+use nrese_engine::Transaction;
 use nrese_sparql::{GraphPatterns, ReadView};
 
 use super::*;
@@ -107,7 +108,7 @@ fn a_rule_change_during_a_read_leaves_it_its_rules_and_keeps_nothing_of_it() {
     );
 }
 
-/// Spec: an update's `WHERE` reads what its requester's queries read ([`Reading`], PR #50),
+/// Spec: an update's `WHERE` reads what its requester's queries read ([`crate::scopes::resolve`], PR #50),
 /// under the update's cancellation. Its read
 /// source, cancelled while it makes the requester's view, fails as cancelled and keeps
 /// nothing; a requester of every graph reads the data as stored, and has none.
@@ -180,11 +181,15 @@ fn asserted(view: &impl ReadView, access: &GraphAccess, fact: Triple) -> Asserte
     found
 }
 
-/// The spec of a pending read (D5; what `Reading::pending` gathered before it was delta-sized):
+/// The spec of a pending read (D5; what `Layer::pending` gathered before it was delta-sized):
 /// the pending snapshot, its inferred statements those of the reader's view of the base the
 /// changes leave: a base-inferred one while the transaction still holds it as inferred, one the
 /// view adds while no change asserts it where the reader reads it. Every statement scanned.
-fn gathered(reading: &Reading, tx: &Transaction<'_>) -> Snapshot {
+fn gathered(
+    reading: &crate::scopes::Layer,
+    access: &GraphAccess,
+    tx: &Transaction<'_>,
+) -> Snapshot {
     if tx.pending() == (0, 0) && tx.inferred_pending() == (0, 0) {
         return reading.committed(tx.base()).unwrap();
     }
@@ -197,7 +202,7 @@ fn gathered(reading: &Reading, tx: &Transaction<'_>) -> Snapshot {
         .filter(
             |quad| match tx.base().contains_in(ReadModel::Inferred, quad) {
                 true => tx.contains_in(ReadModel::Inferred, quad),
-                false => asserted(tx, &reading.access, triple(*quad)) != Asserted::InReach,
+                false => asserted(tx, access, triple(*quad)) != Asserted::InReach,
             },
         )
         .collect();
@@ -309,15 +314,14 @@ fn a_pending_read_is_the_gathered_one() {
             inferred_by_support: seed % 2 == 0,
             ..GraphAccess::default()
         });
-        let reading = Reading::of(
-            store.supports(),
-            store.support_compilation(),
-            &crate::ReadScope::Graphs(Arc::clone(&access)),
-            &store.envelope(None),
-            None,
-        )
-        .1
-        .unwrap();
+        let means = crate::scopes::Means {
+            supports: store.supports(),
+            compilation: store.support_compilation(),
+            memory: &store.envelope(None),
+            cancellation: None,
+        };
+        let rights = crate::ReadScope::Graphs(Arc::clone(&access));
+        let reading = crate::scopes::resolve(&means, &rights, None).layer.unwrap();
         let mut tx = store.engine().transaction();
         let view = reading.committed(tx.base()).unwrap();
         // Dictionary 3.0: a view showing facts its published base doesn't
@@ -366,7 +370,7 @@ fn a_pending_read_is_the_gathered_one() {
                         .pending(&tx, &Arc::new(Budget::unlimited()))
                         .unwrap()
                 ),
-                statements(&gathered(&reading, &tx)),
+                statements(&gathered(&reading, &access, &tx)),
                 "seed {seed}, round {round}"
             );
         }

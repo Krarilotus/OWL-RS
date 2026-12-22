@@ -450,14 +450,14 @@ fn a_staged_update_s_view_of_the_pending_state_is_kept_on_the_request_s_envelope
     // The same staged state on a private transaction, as a staged update's `WHERE` reads it,
     // and what the view adds to it, gathered beforehand as the pending read gathers it.
     let reading = |memory: &nrese_exec::Envelope| {
-        let scoped = crate::support::Reading::of(
-            store.supports(),
-            store.support_compilation(),
-            &scope,
+        let means = crate::scopes::Means {
+            supports: store.supports(),
+            compilation: store.support_compilation(),
             memory,
-            None,
-        );
-        scoped.1.expect("a reader through a view")
+            cancellation: None,
+        };
+        let resolved = crate::scopes::resolve(&means, &scope, None);
+        resolved.layer.expect("a reader through a view")
     };
     let made = reading(&store.envelope(None));
     let unlimited = || Arc::new(nrese_exec::Budget::unlimited());
@@ -501,7 +501,7 @@ fn a_staged_update_s_view_of_the_pending_state_is_kept_on_the_request_s_envelope
         N,
         "setup: the facts the view shows as inferred"
     );
-    let read = |reading: &crate::support::Reading, budget: &Arc<nrese_exec::Budget>| {
+    let read = |reading: &crate::scopes::Layer, budget: &Arc<nrese_exec::Budget>| {
         nrese_sparql::ReadSource::private_state(reading, &tx, budget).map_err(StoreError::from)
     };
     // The pending state as the reader reads it: each of them asserted in the open graph, and

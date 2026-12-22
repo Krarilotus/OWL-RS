@@ -44,7 +44,7 @@ impl ReadScope {
 
     /// The statements a read in this scope reads at most: the inferred ones too where it sees
     /// them, else the asserted ones only. Queries, statement reads and updates' `WHERE` clauses
-    /// take their model from here (`crate::support::Reading::of`).
+    /// take their model from here (`crate::scopes::resolve`).
     pub fn model(&self) -> nrese_engine::ReadModel {
         match self.sees_inferred() {
             true => nrese_engine::ReadModel::Materialised,
