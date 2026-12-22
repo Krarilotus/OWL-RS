@@ -2324,3 +2324,36 @@ fn keyed_on_a_stack_of(stack: usize) {
         .join()
         .unwrap_or_else(|_| panic!("the validation on {stack} bytes of stack ends"));
 }
+
+/// Spec: SHACL §4.4.3: the values of `sh:pattern` are valid patterns of SPARQL's REGEX, and
+/// one that isn't makes the shape ill-formed. A valid pattern past this engine's size limit is
+/// another matter: its shape is refused, and the error names the limit. One within it is
+/// matched.
+#[test]
+fn a_pattern_is_called_invalid_only_where_it_is() {
+    for (pattern, invalid, named) in [
+        ("(", true, "isn't a valid regular expression"),
+        (r"^\\w{1,30}$", false, "1 MiB"),
+        (r"^(\\w{100}){100}$", false, "1 MiB"),
+    ] {
+        let shape = format!("ex:S sh:targetNode ex:a ; sh:pattern \"{pattern}\" .");
+        let engine = engine("ex:a ex:p ex:b .", &shape);
+        let snapshot = engine.snapshot();
+        let errors = compile(&snapshot, shapes_selection(&snapshot)).expect_err(&shape);
+        let [error] = &errors[..] else {
+            panic!("one error: {errors:?}")
+        };
+        assert_eq!(
+            error.message.contains("isn't a valid"),
+            invalid,
+            "{pattern}: {error}"
+        );
+        assert!(error.message.contains("sh:pattern"), "{pattern}: {error}");
+        assert!(error.message.contains(named), "{pattern}: {error}");
+    }
+    let shape = "ex:S sh:targetObjectsOf ex:p ; sh:pattern \"^[A-Za-z0-9_]{1,255}$\" .";
+    let engine = engine("ex:a ex:p \"word\" , \"two words\" .", shape);
+    let snapshot = engine.snapshot();
+    let shapes = compile(&snapshot, shapes_selection(&snapshot)).expect(shape);
+    assert_eq!(validate(&snapshot, &shapes, DEFAULT).results.len(), 1);
+}
