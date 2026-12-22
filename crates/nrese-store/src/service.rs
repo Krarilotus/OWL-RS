@@ -329,12 +329,15 @@ impl PublicationBasis {
         upper
     }
 
-    /// [`Self::record_dl`] where the version has no status yet: a later check of the same
-    /// data, stopped or out of time, never replaces one decided before it.
-    pub(crate) fn record_dl_unset(snapshot: &Snapshot, status: crate::dl::DlStatus) {
+    /// [`Self::record_dl`] unless decided: a decided check replaces an undecided one, not back.
+    pub(crate) fn record_dl_unless_decided(snapshot: &Snapshot, status: crate::dl::DlStatus) {
+        let decided = |s: &crate::dl::DlStatus| s.consistency.verdict.decided().is_some();
         if let Some(basis) = Self::of(snapshot) {
             let mut recorded = basis.dl_status.lock().unwrap_or_else(|p| p.into_inner());
-            recorded.get_or_insert(status);
+            match &*recorded {
+                Some(old) if decided(old) || !decided(&status) => {}
+                _ => *recorded = Some(status),
+            }
         }
     }
 

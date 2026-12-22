@@ -719,8 +719,11 @@ impl MutationPipeline {
             let supports = self.store.supports();
             let touched = supports.wants_commits().then(|| supports.touched(&tx));
             let before = tx.base().revision();
-            // The version the gate checked: a commit that changes nothing publishes no other.
-            let base = tx.base().clone();
+            // Nothing pending publishes no version: keep the one the DL gate checked, only then.
+            let unchanged = dl.as_ref().is_some_and(|(gate, _, _)| gate.record_verdict)
+                && tx.pending() == (0, 0)
+                && tx.inferred_pending() == (0, 0);
+            let base = unchanged.then(|| tx.base().clone());
             // Its rights hold from here through the publication (contracts.md, lock order).
             let rights = ticket.hold_rights()?;
             // In quarantine (the base's record holds the rules' hold) the commit checks only its
@@ -782,10 +785,9 @@ impl MutationPipeline {
                         consistency: gate.checked,
                         left_out,
                     };
-                    // Nothing published: the gate checked the base's own data, so its verdict
-                    // is that version's, where it has none yet (not a newer one's).
-                    if summary.revision == before {
-                        crate::service::PublicationBasis::record_dl_unset(&base, status.clone());
+                    // Nothing published: the verdict is the checked version's, not a newer one's.
+                    if let Some(base) = base.as_ref().filter(|_| summary.revision == before) {
+                        PublicationBasis::record_dl_unless_decided(base, status.clone());
                     }
                     self.store.dl().record(status);
                 }

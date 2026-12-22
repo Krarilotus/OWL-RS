@@ -3337,16 +3337,14 @@ fn an_exact_verdict_is_not_carried_across_an_insert_that_entails_by_cases() {
     );
 }
 
-/// A write that changes nothing records its check on the version it checked only where that
-/// version has none: a check of the same data that was stopped or ran out of time never
-/// replaces one decided before it.
+/// A write that changes nothing records its check on the version it checked unless that
+/// version's status is decided: a check of the same data that decides replaces an undecided
+/// one, and one stopped or out of time never replaces a decided one.
 #[test]
-fn a_later_check_of_the_same_data_never_replaces_a_recorded_one() {
+fn a_decided_check_replaces_an_undecided_one_never_the_other_way() {
     use crate::dl::{Checked, DlStatus, Verdict};
     use crate::service::PublicationBasis;
-    let store = StoreService::new(crate::StoreConfig::in_memory()).unwrap();
-    let snapshot = store.engine().snapshot();
-    let status = |verdict| DlStatus {
+    let status = |snapshot: &Snapshot, verdict| DlStatus {
         revision: snapshot.revision(),
         consistency: Checked {
             verdict,
@@ -3355,9 +3353,16 @@ fn a_later_check_of_the_same_data_never_replaces_a_recorded_one() {
         },
         left_out: None,
     };
-    PublicationBasis::record_dl_unset(&snapshot, status(Verdict::Consistent));
-    let stopped = Verdict::Unknown("the deadline passed".to_owned());
-    PublicationBasis::record_dl_unset(&snapshot, status(stopped));
-    let kept = PublicationBasis::dl_status(&snapshot).expect("a record");
-    assert_eq!(kept.consistency.verdict, Verdict::Consistent);
+    let stopped = || Verdict::Unknown("the deadline passed".to_owned());
+    for (first, then) in [
+        (Verdict::Consistent, stopped()),
+        (stopped(), Verdict::Consistent),
+    ] {
+        let store = StoreService::new(crate::StoreConfig::in_memory()).unwrap();
+        let snapshot = store.engine().snapshot();
+        PublicationBasis::record_dl_unless_decided(&snapshot, status(&snapshot, first));
+        PublicationBasis::record_dl_unless_decided(&snapshot, status(&snapshot, then));
+        let kept = PublicationBasis::dl_status(&snapshot).expect("a record");
+        assert_eq!(kept.consistency.verdict, Verdict::Consistent);
+    }
 }
