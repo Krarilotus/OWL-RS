@@ -284,3 +284,51 @@ async fn a_character_at_a_namespaces_edge_is_refused_and_the_binding_stays() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// The default repository is listed with the title its settings hold, one stored before such
+/// titles were refused too, and with `NRESE` when they hold none.
+#[tokio::test]
+async fn the_default_repository_is_listed_with_its_own_title() {
+    let dir = store_dir().unwrap();
+    let title = json!({"title": "d\u{1}e"}).to_string();
+    std::fs::write(dir.path().join("repository.json"), title).unwrap();
+    let app = test_app_with_store_config(
+        StoreConfig::on_disk(dir.path()),
+        PolicyConfig::default(),
+        ReasonerConfig::default(),
+    )
+    .unwrap();
+    let mut listed = Vec::new();
+    for settings in [
+        None,
+        Some(r#"{"title": "Mended"}"#),
+        Some(r#"{"title": null}"#),
+    ] {
+        if let Some(settings) = settings {
+            let uri = "/api/v1/repositories/nrese";
+            let (status, text) = send(&app, Method::PATCH, uri, JSON, None, settings).await;
+            assert_eq!(status, StatusCode::OK, "{text}");
+        }
+        for format in [QueryResultsFormat::Xml, QueryResultsFormat::Json] {
+            let rows = list(&app, "/repositories", format, ["id", "title"]).await;
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            listed.push(rows[0][1].clone());
+        }
+        let rest = kept(&app, "/rest/repositories/nrese").await;
+        listed.push(rest["title"].as_str().unwrap().to_owned());
+    }
+    assert_eq!(
+        listed,
+        [
+            "d\u{FFFD}e",
+            "d\u{1}e",
+            "d\u{1}e", // as stored: XML, JSON, GraphDB's list
+            "Mended",
+            "Mended",
+            "Mended", //
+            "NRESE",
+            "NRESE",
+            "NRESE",
+        ]
+    );
+}
