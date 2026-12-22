@@ -358,7 +358,8 @@ class LoadSpans(unittest.TestCase):
 
 class ReasonsWhenAsked(unittest.TestCase):
     """Jena's rules run when it is first asked, NRESE's at its load. Comparable is the time until every query is
-    answered once: the load, the count of everything where it ran, and each query's first execution, on both sides."""
+    answered once: the load, the server's start, the count of everything where it ran, and each query's first
+    execution, on both sides. Jena's load is its server's start; NRESE's server starts after its load."""
 
     def rows(self, tmp, count="skipped"):
         writer = Writer(Path(tmp) / "results.csv")
@@ -367,6 +368,8 @@ class ReasonsWhenAsked(unittest.TestCase):
                 base = dict(date="d", host="h", runtime="docker", system=system, version="-", publish="free",
                             workload="fast", tier="c~owl-horst", regime="owl-horst", run=run)
                 writer.write(Result(**base, task="load", ms=load, note="load time: all"))
+                if system == "nrese":
+                    writer.write(Result(**base, task="restart", ms=200.0))
                 writer.write(Result(**base, task="count", status=count, ms=50.0 if count == "ok" else "", rows=""))
                 for item in ("q1", "q2"):
                     writer.write(Result(**base, task="query", item=item, repeat=0, ms=first, rows=100))
@@ -374,7 +377,7 @@ class ReasonsWhenAsked(unittest.TestCase):
         return read(Path(tmp) / "results.csv")
 
     def test_the_record_keeps_the_time_until_every_query_is_answered_once(self):
-        for count, ours, theirs, where in (("skipped", 940.0, 8100.0, "first executions"), ("ok", 990.0, 8150.0, "count")):
+        for count, ours, theirs, where in (("skipped", 1140.0, 8100.0, "first executions"), ("ok", 1190.0, 8150.0, "count")):
             with self.subTest(count=count), tempfile.TemporaryDirectory() as tmp:
                 found = compete.verdicts(compete.summarise_suite(self.rows(tmp, count)))["jena"]
                 self.assertEqual((found.get("nrese_until_answered_ms"), found.get("until_answered_ms")), (ours, theirs))
@@ -384,7 +387,7 @@ class ReasonsWhenAsked(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             self.rows(tmp)
             (entry,) = versus.versus(Path(tmp))
-        self.assertEqual((entry["verdict"], entry["time"]["nrese_ms"], entry["time"]["their_ms"]), ("win", 940.0, 8100.0))
+        self.assertEqual((entry["verdict"], entry["time"]["nrese_ms"], entry["time"]["their_ms"]), ("win", 1140.0, 8100.0))
         self.assertIn("first execution", entry["time_of"])
 
 
