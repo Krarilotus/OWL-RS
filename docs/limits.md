@@ -287,7 +287,7 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   premises or conclusion (split a longer rule); with user rules no answer is claimed
   complete ([user rules](spec/reasoning-semantics.md#user-rules-notation3)).
 - Under `owl2-dl`, a commit whose consistency check isn't decided
-  (a budget or the timeout) goes through, and the status says `unknown`. No answer is then
+  (a budget or the timeout) goes through, and `dl.consistency` reads `unknown`. No answer is then
   complete ([consistency](spec/reasoning-semantics.md#consistency)). Raise `dl.timeout`
   and the `dl.*` budgets ([configuration](ops/config-reference.md#reasoner)).
 - Under `owl2-dl`, the datatypes of the standard vocabularies outside the OWL 2 datatype map
