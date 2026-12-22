@@ -212,7 +212,8 @@ impl<A> Compiler<'_, A> {
                     if values.over.is_empty() {
                         // A value in no values (`≤ 0 d`, `∀ d.⊥`): a false disjunct.
                         false_atoms += 1;
-                    } else if !values.under.complement().is_empty() {
+                    } else if !self.ranges.is_literal(*range) {
+                        // Even a range of every value of the map leaves out a value outside it.
                         approx.data = true;
                         unchecked.get_or_insert("data values tested against a data range");
                     }
@@ -357,16 +358,12 @@ impl<A> Compiler<'_, A> {
     }
 
     /// Whether `range` surely has `n` values, so that `≥ n` over it can't be a
-    /// contradiction: as the datatype theory evaluates it. A datatype outside the map that
-    /// no definition gives has no fixed values, so a model can give it the one value an
-    /// existential needs (its other value constraints are unchecked).
+    /// contradiction: as the datatype theory evaluates it. Of the datatypes outside the map
+    /// that no definition gives, those with values have the one an existential needs (its
+    /// other value constraints are unchecked); any other may be empty.
     fn has_values(&self, n: u32, range: RangeId) -> bool {
         let values = self.ranges.eval(range);
-        values.under.count().at_least(u64::from(n))
-            || (n <= 1
-                && values.approximate.is_some()
-                && matches!(self.ranges.get(range), DataRange::Datatype(t)
-                    if !self.normalised.definitions.iter().any(|(d, _)| d == t)))
+        values.under.count().at_least(u64::from(n)) || (n <= 1 && self.ranges.is_valued(range))
     }
 
     /// The values a data existential derives, and whether they are a Skolem constant:

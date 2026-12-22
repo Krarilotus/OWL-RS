@@ -104,6 +104,9 @@ impl<A: ?Sized> OntologyData<A> {
     }
 }
 
+/// What a [`Diagnostic::GlobalRestriction`] says of a datatype neither built in nor defined.
+pub(crate) const UNDEFINED_DATATYPE: &str = "undefined datatype";
+
 /// A problem found while reading.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Diagnostic {
@@ -247,6 +250,15 @@ impl Diagnostic {
             | Self::Reserved { .. }
             | Self::Rule { .. } => true,
         }
+    }
+
+    /// Whether a model of the read ontology says nothing of the source: a fatal diagnostic,
+    /// but for an undefined datatype. Its axiom is read as written, and the engines say
+    /// themselves where they can't judge whether it has a value.
+    pub fn denies_a_model(&self) -> bool {
+        let undefined =
+            matches!(self, Self::GlobalRestriction { what, .. } if *what == UNDEFINED_DATATYPE);
+        self.is_fatal() && !undefined
     }
 
     /// Whether the reader left an axiom out whose statements the OWL 2 RL rules may still

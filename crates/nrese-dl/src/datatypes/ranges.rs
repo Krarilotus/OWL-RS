@@ -207,6 +207,13 @@ impl Ranges {
         matches!(self.get(id), DataRange::Literal)
     }
 
+    /// Whether `id` is an undefined datatype that has a value under every reading.
+    pub fn is_valued(&self, id: RangeId) -> bool {
+        matches!(self.get(id), DataRange::Datatype(t) if !self.definitions.contains_key(t)
+            && (self.data.iris.get(t))
+                .is_some_and(|iri| nrese_owl::vocab::VALUED_DATATYPES.contains(&iri.as_str())))
+    }
+
     /// Evaluates every range (call once all are interned).
     pub fn finish(&mut self) {
         self.finish_within(&mut Poll::unstopped())

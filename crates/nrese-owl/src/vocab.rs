@@ -45,6 +45,16 @@ pub(crate) const DL_DATATYPES: &[&str] = datatype_map![
     RDFS => "Literal"; // §11.2, line 4884
 ];
 
+/// Datatypes outside the map with at least one value under every reading: XML Schema 1.1 or RDF
+/// fixes their values. Not `xsd:error`, which has none, `xsd:NOTATION`, `xsd:ENTITY` and
+/// `xsd:ENTITIES`, whose values a schema declares, nor `xsd:anyType`, no datatype.
+pub const VALUED_DATATYPES: &[&str] = datatype_map![
+    XSD => "date", "time", "gYearMonth", "gYear", "gMonthDay", "gDay", "gMonth";
+    XSD => "duration", "yearMonthDuration", "dayTimeDuration", "ID", "IDREF", "IDREFS";
+    XSD => "NMTOKENS", "QName", "anySimpleType", "anyAtomicType";
+    RDF => "HTML", "JSON", "langString", "dirLangString";
+];
+
 /// The IRIs of the OWL 2 datatype map's datatypes and facets, `rdfs:Literal` and
 /// `rdf:langString`: those a source's ids are looked up by when it can't give an IRI's
 /// text. Joined at compile time, so a caller that looks them up pays no allocation for

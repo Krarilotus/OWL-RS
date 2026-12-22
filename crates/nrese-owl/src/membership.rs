@@ -86,7 +86,7 @@ impl<'a> Membership<'a> {
                     }
                 } else if !self.definitions.contains_key(&term) {
                     self.axiom = witness;
-                    self.report(term, "undefined datatype");
+                    self.report(term, crate::diagnostics::UNDEFINED_DATATYPE);
                 }
             }
             self.cycles();
