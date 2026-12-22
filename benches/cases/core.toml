@@ -1801,6 +1801,22 @@ est_min = 1
 pinned = "NRESE's answers in every state, each the same rows as Oxigraph 0.4.11's on the same file after the same updates (touched-limit-join: its rows are among those without the LIMIT)"
 
 [[case]]
+name = "q-exists-few-rows"
+area = "query"
+what = "does EXISTS, NOT EXISTS or MINUS cost by its few outer rows or by the store? From 1 and 15 people, over one pattern (600 k posts) and, from 15, over a join of two; beside each the same question as an OPTIONAL (*-as-optional), which starts from the rows. The control-heavy-* queries are the control: one outer row whose key has very many matches (a tag on 55 k posts, the class of 300 k people), where starting from the row and reading them all is the dear way"
+semantics = "none"
+data = "social people=300000"
+queries = "q-exists-few-rows"
+args = ["--runs", "300"]
+metric = "sum_p50_ms"
+check = { "bag.control-heavy-class-exists" = "90bcf469ef74e4b9", "bag.control-heavy-class-minus" = "388928a5ba591d21", "bag.control-heavy-tag-exists" = "d68043757537119c", "bag.control-heavy-tag-minus" = "388928a5ba591d21", "bag.from1-exists" = "211d46092b24a4e1", "bag.from1-exists-as-optional" = "211d46092b24a4e1", "bag.from1-minus" = "5dd6ae31acda9e3e", "bag.from1-none-as-optional" = "5dd6ae31acda9e3e", "bag.from1-not-exists" = "5dd6ae31acda9e3e", "bag.from15-exists" = "df6ec7e8f6c60cf0", "bag.from15-exists-as-optional" = "df6ec7e8f6c60cf0", "bag.from15-join-exists" = "c79201b2c0af7950", "bag.from15-join-exists-as-optional" = "c79201b2c0af7950", "bag.from15-join-minus" = "57b5d6443e4a0eee", "bag.from15-join-none-as-optional" = "57b5d6443e4a0eee", "bag.from15-join-not-exists" = "57b5d6443e4a0eee", "bag.from15-minus" = "a02a0ef331fa6641", "bag.from15-none-as-optional" = "a02a0ef331fa6641", "bag.from15-not-exists" = "a02a0ef331fa6641" }
+route = {}
+cap_gb = 6
+systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]
+est_min = 1
+pinned = "NRESE's answers, each the same rows as Oxigraph 0.4.11's on the same file; the forms of one question have one digest"
+
+[[case]]
 name = "op-group"
 area = "operator"
 what = "COUNT … GROUP BY on one pattern, NOT EXISTS by a group walk, COUNT DISTINCT"
