@@ -740,3 +740,77 @@ fn a_path_variable_reads_as_its_path_only_as_a_predicate() {
     let written = parse("SELECT * { ?s <http://e/p>/^<http://e/q> ?o . ?o ?PATHX \"$PATH\" }");
     assert_eq!(substituted, written);
 }
+
+/// Spec: SPARQL 1.1 §5.1 and §5.1.1: a FILTER doesn't end a basic graph pattern, so a blank
+/// node label may stand on both sides of one that holds a group too (`EXISTS`). The group
+/// inside is another pattern: the label may not stand there as well.
+#[test]
+fn a_blank_node_label_spans_a_filter_with_a_group_inside() {
+    let spanning = |filter: &str| format!("SELECT * {{ _:b <urn:p> ?x {filter} _:b <urn:q> ?y }}");
+    let refused: Vec<String> = [
+        "FILTER(?x > 1)",
+        "FILTER EXISTS { ?x <urn:r> ?z }",
+        "FILTER NOT EXISTS { ?x <urn:r> ?z }",
+        "FILTER(?x > 1 && EXISTS { ?x <urn:r> ?z })",
+    ]
+    .into_iter()
+    .filter_map(|filter| {
+        let error = SparqlParser::new().parse_query(&spanning(filter)).err()?;
+        Some(format!("{filter}: {error}"))
+    })
+    .collect();
+    assert!(refused.is_empty(), "{refused:#?}");
+    let inside = "SELECT * { _:b <urn:p> ?x FILTER EXISTS { _:b <urn:q> ?y } }";
+    assert!(SparqlParser::new().parse_query(inside).is_err(), "{inside}");
+}
+
+/// Spec: ADR-0012: the limit counts what nests, and groups side by side are one join, no
+/// level of their own: two of them parse where one group of their triples does. At the default
+/// limit, 126 `OPTIONAL`s after them (a level each) fit with the projection and the triples;
+/// one more doesn't.
+#[test]
+fn groups_side_by_side_add_no_nesting_level() {
+    let parses = |limit: usize, text: String| {
+        std::thread::Builder::new()
+            .stack_size(4 << 20)
+            .spawn(move || {
+                SparqlParser::new()
+                    .with_max_nesting(limit)
+                    .parse_query(&text)
+                    .map(|_| ())
+                    .map_err(|e| e.message().to_owned())
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    };
+    let limit = nrese_sparql_syntax::DEFAULT_MAX_NESTING;
+    let groups = "{ ?s ?p ?o } { ?s ?q ?x }";
+    let optionals = |first: &str, n: usize| {
+        let optional = "OPTIONAL { ?s <urn:p> ?y } ".repeat(n);
+        format!("SELECT * {{ {first} {optional} }}")
+    };
+    let refused: Vec<String> = [
+        (
+            "one group of two triples",
+            limit,
+            optionals("{ ?s ?p ?o . ?s ?q ?x }", limit - 2),
+        ),
+        (
+            "two groups at the least limit",
+            2,
+            format!("SELECT * {{ {groups} }}"),
+        ),
+        (
+            "two groups at the default limit",
+            limit,
+            optionals(groups, limit - 2),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(name, limit, text)| Some(format!("{name}: {}", parses(limit, text).err()?)))
+    .collect();
+    assert!(refused.is_empty(), "{refused:#?}");
+    let past = parses(limit, optionals(groups, limit - 1)).unwrap_err();
+    assert!(past.contains("nested deeper"), "{past}");
+}
