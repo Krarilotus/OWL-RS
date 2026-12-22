@@ -11,7 +11,7 @@
 use nrese_store::{MutationError, MutationPipeline};
 
 use super::queries::query;
-use super::{insert, pipeline};
+use super::{insert, pipeline, pipeline_of, update};
 
 const DATA: &str = ":born a owl:DatatypeProperty .";
 const RL: &str = ":A a owl:Class . :p a owl:ObjectProperty . :a a :A . :a :p :b .";
@@ -255,6 +255,144 @@ fn datatype_ranges_must_be_built_in_or_defined_once() {
         let got = told_after(name, &[data]);
         assert!(got.ends_with(" consistent; read complete"), "{name}: {got}");
     }
+}
+
+/// Stores whose consistency depends on what `:myType`, which nothing defines, means: under one
+/// reading each has a model, under another none (its values may be any set that holds those its
+/// literals denote, and two of its literals may denote one value or two). Each: its name, a
+/// store with a model under every reading, and the statements that make it depend.
+const DEPENDS: [(&str, &str, &str); 12] = [
+    (
+        "an integer",
+        ":born a owl:DatatypeProperty ; rdfs:range :myType .",
+        ":a :born 5 .",
+    ),
+    (
+        "a value of another undefined datatype",
+        ":born a owl:DatatypeProperty ; rdfs:range :myType .",
+        r#":a :born "x"^^:other ."#,
+    ),
+    (
+        "an integer on a property below",
+        ":born a owl:DatatypeProperty ; rdfs:range :myType . :sub a owl:DatatypeProperty ;
+         rdfs:subPropertyOf :born .",
+        ":a :sub 5 .",
+    ),
+    (
+        "a value of another undefined datatype on a property below",
+        ":born a owl:DatatypeProperty ; rdfs:range :myType . :sub a owl:DatatypeProperty ;
+         rdfs:subPropertyOf :born .",
+        r#":a :sub "x"^^:other ."#,
+    ),
+    (
+        "its own value under an integer range too",
+        ":born a owl:DatatypeProperty ; rdfs:range :myType , xsd:integer .",
+        r#":a :born "x"^^:myType ."#,
+    ),
+    (
+        "its own value under an integer range of a property above",
+        ":born a owl:DatatypeProperty ; rdfs:range :myType ; rdfs:subPropertyOf :up .
+         :up a owl:DatatypeProperty ; rdfs:range xsd:integer .",
+        r#":a :born "x"^^:myType ."#,
+    ),
+    (
+        "two of its values under a functional property with its range",
+        ":born a owl:DatatypeProperty , owl:FunctionalProperty ; rdfs:range :myType .",
+        r#":a :born "x"^^:myType , "y"^^:myType ."#,
+    ),
+    (
+        "two of its values under a functional property, the datatype declared alone",
+        ":born a owl:DatatypeProperty , owl:FunctionalProperty . :myType a rdfs:Datatype .",
+        r#":a :born "x"^^:myType , "y"^^:myType ."#,
+    ),
+    (
+        "a second of its values under a functional property, the datatype declared alone",
+        r#":born a owl:DatatypeProperty , owl:FunctionalProperty . :myType a rdfs:Datatype .
+         :a :born "x"^^:myType ."#,
+        r#":a :born "y"^^:myType ."#,
+    ),
+    (
+        "a value that may be the one a negative assertion excludes",
+        r#":born a owl:DatatypeProperty ; rdfs:range :myType . [] a owl:NegativePropertyAssertion ;
+         owl:sourceIndividual :a ; owl:assertionProperty :born ; owl:targetValue "y"^^:myType ."#,
+        r#":a :born "x"^^:myType ."#,
+    ),
+    (
+        "an integer beside its own value",
+        ":born a owl:DatatypeProperty ; rdfs:range :myType .",
+        r#":a :born "x"^^:myType . :b :born 5 ."#,
+    ),
+    (
+        "a value of it that a member needs",
+        r#":born a owl:DatatypeProperty . :p a owl:DatatypeProperty . :A rdfs:subClassOf
+         [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom :myType ] .
+         :b :born "x"^^:other ."#,
+        ":a a :A .",
+    ),
+];
+
+/// What a store may be told whose consistency depends on an undefined datatype.
+fn undecided(told: &str) -> bool {
+    told.ends_with(" unknown; read not complete")
+}
+
+/// Spec (OWL 2 Direct Semantics §2.3, a datatype map being any that holds the axioms' datatypes):
+/// a store that has a model under one reading of `:myType` only isn't consistent for sure, nor
+/// inconsistent. So it isn't told either, nor a read of `:born` complete: in one commit, and
+/// where the last statements come in a commit after one that was told consistent.
+#[test]
+fn a_store_that_depends_on_an_undefined_datatype_is_told_neither() {
+    let mut wrong = Vec::new();
+    for (name, before, last) in DEPENDS {
+        let once = told_after(name, &[before, last]);
+        let dl = pipeline();
+        insert(&dl, before).expect("a store with a model");
+        let first = told(&dl, name);
+        let then = match insert(&dl, last) {
+            Ok(_) => told(&dl, name),
+            Err(why) => format!("{why:?}"),
+        };
+        println!("CASE {name}: once {once}; first {first}; then {then}");
+        if !undecided(&once) || !undecided(&then) || !first.contains(" consistent; ") {
+            wrong.push(format!("{name}: once {once}; first {first}; then {then}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The same stores opened again, where no commit's verdict is kept.
+#[test]
+fn a_reopened_store_that_depends_on_an_undefined_datatype_is_told_neither() {
+    let mut wrong = Vec::new();
+    for (name, before, last) in DEPENDS {
+        let dir = tempfile::tempdir().expect("dir");
+        let open = || pipeline_of(nrese_store::StoreConfig::on_disk(dir.path()));
+        insert(&open(), &format!("{before} {last}")).expect("data");
+        let dl = open();
+        // The first read checks the consistency and records it.
+        query(&dl, "SELECT ?s ?v { ?s :born ?v }");
+        let got = told(&dl, name);
+        if !undecided(&got) {
+            wrong.push(format!("{name}: {got}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A member of `:A` needs a value of `:myType`, and a literal of it is stored elsewhere, so there
+/// is one. With the literal deleted `:myType` may be empty: the store isn't told consistent then,
+/// whatever it was told before.
+#[test]
+fn a_deleted_literal_of_an_undefined_datatype_leaves_no_proof_that_it_has_a_value() {
+    let dl = pipeline();
+    let literal = r#":b :born "x"^^:myType ."#;
+    let needs = ":born a owl:DatatypeProperty . :p a owl:DatatypeProperty . :a a :A .
+        :A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom :myType ] .";
+    insert(&dl, &format!("{needs} {literal}")).expect("data");
+    let before = told(&dl, "with the literal");
+    update(&dl, &format!("DELETE DATA {{ {literal} }}")).expect("a delete");
+    let after = told(&dl, "without it");
+    assert!(undecided(&after), "with it {before}; without it {after}");
 }
 
 /// A commit that adds only a value on a data property the RL route already knows keeps the
