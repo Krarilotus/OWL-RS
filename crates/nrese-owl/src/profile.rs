@@ -17,6 +17,7 @@ use nrese_exec::Stop;
 
 use crate::model::{Axiom, Characteristic, ClassExpr, DataRange, ExprId, ObjProp, RangeId};
 use crate::poll::Poll;
+use crate::vocab::{OWL, RDF, RDFS, XSD};
 use crate::{ReadView, Term};
 
 /// The profiles an axiom (or an ontology: each of its axioms) is in.
@@ -57,11 +58,6 @@ impl Profiles {
             .collect()
     }
 }
-
-const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
-const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
-const RDFS: &str = "http://www.w3.org/2000/01/rdf-schema#";
-const OWL: &str = "http://www.w3.org/2002/07/owl#";
 
 /// EL's and QL's datatypes (§2.2.1, §3.2.1).
 const EL_QL_DATATYPES: &[&str] = &[

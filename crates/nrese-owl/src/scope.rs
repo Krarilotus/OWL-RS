@@ -31,11 +31,10 @@ use crate::model::{
     Axiom, Characteristic, ClassExpr, DataRange, DataTerms, EntityKind, ExprId, Literal, ObjProp,
     RangeId, Term,
 };
+use crate::vocab::{OWL, XSD};
 
 /// The IRIs of the universe's entities: `{SCOPE}A`, `{SCOPE}r`, `{SCOPE}a`, ...
 pub const SCOPE: &str = "http://example.org/scope#";
-const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
-const OWL: &str = "http://www.w3.org/2002/07/owl#";
 
 /// An object property expression of the universe: r or s (`0`, `1`), possibly inverse,
 /// or one of the two built-in properties.

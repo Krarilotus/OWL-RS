@@ -109,11 +109,6 @@ impl Classes {
         members
     }
 
-    /// Whether `id` represents its class (or is in none).
-    pub fn is_representative(&self, id: u64) -> bool {
-        self.representative(id) == id
-    }
-
     /// The classes of two or more ids: representative and members (in no particular
     /// order), each class one step of a dense list.
     pub fn classes(&self) -> impl ExactSizeIterator<Item = (u64, &[u64])> {
@@ -263,8 +258,7 @@ mod tests {
         assert_eq!(classes.members(7), &[3, 5, 7, 9]);
         assert_eq!(classes.representative(9), 3);
         assert_eq!(classes.members(42), vec![42]);
-        assert!(classes.is_representative(3) && !classes.is_representative(5));
-        assert!(classes.is_representative(42));
+        assert_eq!([3, 5, 42].map(|id| classes.representative(id)), [3, 3, 42]);
         assert_eq!(classes.rewrite([9, 1, 42]), [3, 1, 42]);
         assert_eq!(classes.expand([3, 1, 42]).len(), 4);
         // The representative that lost its place is reported, whichever side is larger.
