@@ -21,10 +21,7 @@ use std::fmt;
 
 use crate::eval::Poller;
 
-pub const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
-pub const RDFS: &str = "http://www.w3.org/2000/01/rdf-schema#";
-pub const OWL: &str = "http://www.w3.org/2002/07/owl#";
-pub const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
+pub use nrese_owl::vocab::{OWL, RDF, RDFS, XSD};
 
 /// Interns the constants rules mention. The store implementation interns into the
 /// engine's dictionary; tests use a local one.

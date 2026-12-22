@@ -32,7 +32,7 @@ from suitekit.lock import lock  # noqa: E402
 
 READS = (".gitattributes", ".githooks/pre-push", "benches/fast/release_gate.py", "benches/hosts.toml",
          "benches/suite/suitekit/", "rust-toolchain.toml", "scripts/cargo-guarded.sh", "scripts/check.sh",
-         "scripts/lib/*")
+         "scripts/lib/*", "scripts/ratchet.py")
 
 BASH = shutil.which("bash")
 # Run from a git hook or inside a gate job, the caller's variables (git's own: isolation.inherit()
@@ -49,7 +49,7 @@ COPIED = (".githooks/pre-push", "scripts/check.sh", "scripts/cargo-guarded.sh", 
           "scripts/lib/gate-record.py", "scripts/lib/windows-job.ps1", "scripts/lib/windows-job.sh",
           "scripts/lib/suite-python.sh", "scripts/lib/gate-node.sh", "scripts/lib/gate-nextest.sh", *isolation.NS_SH,
           "benches/suite/requirements.txt", "scripts/lib/gate-job.sh", "scripts/lib/private_terms.py",
-          "benches/hosts.toml", "benches/suite/suitekit/hosts.py")
+          "benches/hosts.toml", "benches/suite/suitekit/hosts.py", "scripts/ratchet.py")
 # The private overlay's [fleet] lists fleet-gate.sh reads (benches/suite/suitekit/hosts.py fleet).
 FLEET_LISTS = """[fleet]
 gate_unconfirmed = ["dev-host", "dev-host-wsl"]
@@ -291,6 +291,38 @@ class PushGate(Repo):
         self.assertIn("message matches", done.stdout)
         self.assertNotIn("zznamezz", done.stdout + done.stderr)
 
+    def test_growth_without_a_reason_stops_the_push_before_the_fleet(self):
+        # Spec (scripts/ratchet.py, its own contract test_ratchet.py): asked on the pusher's machine, before any job.
+        self.fleet("pending")
+        for name, text, jobs in (("crates/a/src/a.rs", "#[allow(dead_code)]\nfn f() {}\n", 0),
+                                 ("scripts/ratchet/a.tsv", "lint-exceptions\t+1\tthe reader needs it\n", 1)):
+            tip = self.add(name, text)
+            done = self.push(("refs/heads/pkg/x", tip, "refs/heads/pkg/x", ZERO))
+            self.assertEqual((done.returncode != 0, len(self.jobs())), (True, jobs),
+                             f"SPEC ratchet: {name}\n{done.stdout}{done.stderr}")
+            self.assertEqual("lint-exceptions\t+1\t<why>" in done.stdout, not jobs, done.stdout)
+
+    def test_only_a_push_with_a_landing_ref_and_a_given_base_is_walked_as_a_landing(self):
+        # Spec (as above): a package that merged the line into itself, run by hand with the landing ref alone, is
+        # judged as a package and goes on to the fleet; with a base given too it is a landing, to be rebuilt on the
+        # line. The quick check lands nothing: always a package.
+        self.git(self.repo, "checkout", "-q", "--detach", self.base)
+        moved = self.commit("c.txt", "the line moved\n")
+        self.git(self.repo, "push", "-q", "origin", "HEAD:refs/heads/refactor/engine-v2")
+        self.git(self.repo, "checkout", "-q", "--detach", self.base)
+        self.commit("a.txt", "a changed\n")
+        self.git(self.repo, "merge", "-q", "--no-ff", "-m", "the line", moved)
+        self.fleet("pending")
+        ref = {"NRESE_PUSH_REF": "refs/heads/refactor/engine-v2"}
+        for mode, given, jobs in (("push", {}, 1), ("push", {"NRESE_PUSH_BASE": moved}, 1),
+                                  ("quick", {"NRESE_PUSH_BASE": moved}, 2)):
+            with self.subTest(mode=mode, given=bool(given)):
+                done = subprocess.run([BASH, "scripts/check.sh", mode], cwd=self.repo, capture_output=True, text=True,
+                                      env={**self.env, **ref, **given}, timeout=120, stdin=subprocess.DEVNULL)
+                walked = mode == "push" and bool(given)
+                self.assertEqual((done.returncode, len(self.jobs()), "rebuild on the line" in done.stdout),
+                                 (2 if walked else 75, jobs, walked), f"SPEC landing\n{done.stdout}{done.stderr}")
+
     def test_fake_submit_refuses_a_job_it_cannot_copy(self):
         # Spec: D16-150: the fleet fake cannot acknowledge a submission it lost.
         done = subprocess.run([BASH, str(self.fake / "fleet"), "submit", "missing.toml"],
@@ -500,7 +532,7 @@ class PushGate(Repo):
         run over more crates isn't the same check of each; and a workspace-wide file selects every
         crate. A pass whose files beyond the push's reach a crate (under crates/, or workspace-wide)
         doesn't cover it: the push is gated on its own (here refused: no verdict)."""
-        cases = (("crates/alpha/src/lib.rs", "b.txt"), ("Cargo.lock", "c.txt"))
+        cases = (("crates/alpha/src/a.rs", "b.txt"), ("Cargo.lock", "c.txt"))
         for n, (other, own) in enumerate(cases):
             with self.subTest(other=other):
                 # Each case's range starts where the last one's commits end, whatever its outcome.

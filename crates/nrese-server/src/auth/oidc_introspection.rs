@@ -7,8 +7,6 @@ use crate::auth::{Authenticated, Identity, extract_bearer_token};
 use crate::error::ApiError;
 
 /// Defaults for `auth.oidc_introspection.*`, shared with `config::settings`.
-pub const DEFAULT_READ_ROLE: &str = "nrese.read";
-pub const DEFAULT_ADMIN_ROLE: &str = "nrese.admin";
 pub const DEFAULT_TIMEOUT_MILLIS: u64 = 5_000;
 
 #[derive(Debug, Clone)]
