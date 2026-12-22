@@ -30,6 +30,7 @@ mod ill_typed_literal_status_tests;
 mod image_backup_tests;
 mod implicit_prefix_tests;
 mod inferred_access_tests;
+mod language_datatype_tests;
 mod literal_equality_status_tests;
 mod mutation_pipeline_tests;
 mod mutation_safety_tests;

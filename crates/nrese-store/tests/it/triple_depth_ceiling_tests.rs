@@ -12,10 +12,13 @@ use nrese_engine::{Engine, EngineConfig};
 use nrese_rdf::rdfc::Rdfc10;
 use nrese_rdf::{
     BlankNode, Dataset, GraphName, MAX_TRIPLE_TERM_DEPTH, NamedNode, NamedOrBlankNode, Quad, Term,
-    Triple,
+    Triple, Variable,
 };
 use nrese_rdf_io::{RdfFormat, RdfParser, RdfSerializer};
-use nrese_sparql_results::{QueryResultsFormat, write_term};
+use nrese_sparql_results::{
+    QueryResultsFormat, QueryResultsParser, QueryResultsSerializer, ReaderQueryResultsParserOutput,
+    SliceQueryResultsParserOutput, write_term,
+};
 
 /// The stacks each walk runs on: 2 MiB and 1 MiB.
 const STACKS: [usize; 2] = [2 << 20, 1 << 20];
@@ -154,6 +157,89 @@ fn a_term_at_the_ceiling_is_written_as_n_quads_turtle_and_json() {
             MAX_TRIPLE_TERM_DEPTH
         );
     });
+}
+
+/// Query results in `format` with one solution, whose one value is a term `depth` deep.
+fn results_with_a_deep_value(format: QueryResultsFormat, depth: usize) -> Vec<u8> {
+    let mut writer = QueryResultsSerializer::from_format(format)
+        .serialize_solutions_to_writer(Vec::new(), vec![Variable::new_unchecked("x")])
+        .expect("a head");
+    writer
+        .serialize_row(&[Some(deep(depth).as_ref())])
+        .expect("a row");
+    writer.finish().expect("finished")
+}
+
+/// The values of the solutions of `document`, or the refusal, read from memory and from a
+/// reader.
+fn values_read(format: QueryResultsFormat, document: &[u8]) -> [Result<Vec<Term>, String>; 2] {
+    let slice = || -> Result<Vec<Term>, String> {
+        let parser = QueryResultsParser::from_format(format);
+        match parser.for_slice(document).map_err(|e| e.to_string())? {
+            SliceQueryResultsParserOutput::Solutions(rows) => rows
+                .map(|row| row.map(|row| row.get("x").expect("x").clone()))
+                .map(|value| value.map_err(|e| e.to_string()))
+                .collect(),
+            SliceQueryResultsParserOutput::Boolean(_) => panic!("{format}: solutions"),
+        }
+    };
+    let reader = || -> Result<Vec<Term>, String> {
+        let parser = QueryResultsParser::from_format(format);
+        match parser.for_reader(document).map_err(|e| e.to_string())? {
+            ReaderQueryResultsParserOutput::Solutions(rows) => rows
+                .map(|row| row.map(|row| row.get("x").expect("x").clone()))
+                .map(|value| value.map_err(|e| e.to_string()))
+                .collect(),
+            ReaderQueryResultsParserOutput::Boolean(_) => panic!("{format}: solutions"),
+        }
+    };
+    [slice(), reader()]
+}
+
+/// Spec ([`MAX_TRIPLE_TERM_DEPTH`]): a term the store may hold is read back from the results
+/// its queries are answered in, as another server's `SERVICE` call reads them; a term one
+/// level deeper is refused with an error, not read.
+fn results_are_read_up_to_the_ceiling(format: QueryResultsFormat) {
+    on_a_small_stack(move || {
+        let at = results_with_a_deep_value(format, MAX_TRIPLE_TERM_DEPTH);
+        for (read, from) in values_read(format, &at)
+            .into_iter()
+            .zip(["memory", "a reader"])
+        {
+            let read = read.unwrap_or_else(|refusal| {
+                panic!("{format} from {from}: a term at the ceiling is refused: {refusal}")
+            });
+            assert!(
+                read == [deep(MAX_TRIPLE_TERM_DEPTH)],
+                "{format} from {from}: the term written"
+            );
+        }
+        let past = results_with_a_deep_value(format, MAX_TRIPLE_TERM_DEPTH + 1);
+        for (read, from) in values_read(format, &past)
+            .into_iter()
+            .zip(["memory", "a reader"])
+        {
+            assert!(
+                read.is_err(),
+                "{format} from {from}: a term past the ceiling is refused"
+            );
+        }
+    });
+}
+
+#[test]
+fn json_results_are_read_up_to_the_ceiling_and_no_deeper() {
+    results_are_read_up_to_the_ceiling(QueryResultsFormat::Json);
+}
+
+#[test]
+fn xml_results_are_read_up_to_the_ceiling_and_no_deeper() {
+    results_are_read_up_to_the_ceiling(QueryResultsFormat::Xml);
+}
+
+#[test]
+fn tsv_results_are_read_up_to_the_ceiling_and_no_deeper() {
+    results_are_read_up_to_the_ceiling(QueryResultsFormat::Tsv);
 }
 
 #[test]
