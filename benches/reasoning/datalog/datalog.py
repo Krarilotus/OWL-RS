@@ -240,7 +240,7 @@ def prepare_oxford(case: dict, target: Path):
     with open(staging / "facts.nt.partial", "wb") as out:
         import subprocess
         subprocess.run(["docker", "run", "--rm", "-u", f"{os.getuid()}:{os.getgid()}", "-v", f"{staging}:/in:ro",
-                        "--entrypoint", "/opt/apache-jena-6.2.0/bin/riot", "nrese-bench/jena:6.2.0",
+                        "--entrypoint", "/opt/apache-jena-6.3.0/bin/riot", "nrese-bench/jena:6.3.0",
                         "--quiet", "--output=nt", f"/in/{turtle}"], stdout=out, check=True)
     target.mkdir(parents=True, exist_ok=True)
     (staging / "facts.nt.partial").rename(target / "facts.nt")

@@ -27,7 +27,7 @@ def run(directory: Path, times: dict[str, dict[str, float]], wrong: tuple = (), 
             base = dict(date="d", host="h", runtime="docker", system=system, version="-",
                         publish=(publish or {}).get(system, "free"), workload="fast", tier="c~plain",
                         regime="none", run=n, cache="off" if system == "nrese" else "-")
-            writer.write(Result(**base, task="load", ms=1000.0 if system == "nrese" else 2000.0))
+            writer.write(Result(**base, task="load", ms=1000.0 if system == "nrese" else 2000.0, note="load time: all"))
             for query, ms in queries.items():
                 for repeat in range(1, 6):
                     writer.write(Result(**base, task="query", item=query, repeat=repeat, ms=ms * (1 + repeat / 100),
