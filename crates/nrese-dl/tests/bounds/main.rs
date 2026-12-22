@@ -785,13 +785,14 @@ fn a_proof_of_consistency_needs_a_model() {
 }
 
 /// XML Schema 1.1 and RDF 1.1/1.2 give each of these datatypes outside the OWL 2 map at least one
-/// value, so a class whose members have some value of it has a model.
+/// value, so a class whose members have some value of it has a model. `xsd:anySimpleType` and
+/// `xsd:anyAtomicType` have values too, but an impossible literal of theirs isn't noticed.
 #[test]
 fn each_datatype_with_values_outside_the_map_keeps_the_proof_of_consistency() {
     let mut wrong = Vec::new();
     for datatype in "xsd:date xsd:time xsd:gYearMonth xsd:gYear xsd:gMonthDay xsd:gDay xsd:gMonth \
         xsd:duration xsd:yearMonthDuration xsd:dayTimeDuration xsd:ID xsd:IDREF xsd:IDREFS \
-        xsd:NMTOKENS xsd:QName xsd:anySimpleType xsd:anyAtomicType rdf:HTML rdf:langString"
+        xsd:NMTOKENS xsd:QName rdf:HTML rdf:langString"
         .split_whitespace()
     {
         let e = example(&format!(

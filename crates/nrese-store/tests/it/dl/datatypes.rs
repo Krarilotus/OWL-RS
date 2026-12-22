@@ -275,7 +275,9 @@ fn a_date_under_a_datatype_defined_as_every_value_is_told_consistent() {
 
 /// An impossible literal of these datatypes isn't noticed, so a store whose axioms name one isn't
 /// told consistent, whatever literal it holds: `{` is no JSON text, `1` no name (XML Schema 1.1
-/// Part 2 §3.3.10 and §3.4.13), and a directional string has a language.
+/// Part 2 §3.3.10 and §3.4.13), a directional string has a language, and U+0000 is no XML
+/// character, which every form of the two types above all others is made of (§3.2.1.2, §3.2.2.2).
+/// In one commit, in a later one, and opened again.
 #[test]
 fn a_datatype_whose_literals_arent_judged_leaves_no_proof_where_an_axiom_names_it() {
     const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
@@ -287,6 +289,8 @@ fn a_datatype_whose_literals_arent_judged_leaves_no_proof_where_an_axiom_names_i
         ("xsd:ENTITIES".to_owned(), "1"),
         ("xsd:NOTATION".to_owned(), "1"),
         ("xsd:datetime".to_owned(), "x"),
+        ("xsd:anySimpleType".to_owned(), r"\u0000"),
+        ("xsd:anyAtomicType".to_owned(), r"\u0000"),
     ] {
         let named = format!("{DATA} {datatype} a rdfs:Datatype .");
         let literal = format!(":a :born \"{form}\"^^{datatype} .");
@@ -295,8 +299,17 @@ fn a_datatype_whose_literals_arent_judged_leaves_no_proof_where_an_axiom_names_i
         insert(&dl, &named).expect("a declaration");
         insert(&dl, &literal).expect("a literal");
         let then = told(&dl, &datatype);
-        if !undecided(&once) || !undecided(&then) {
-            wrong.push(format!("{datatype}: once {once}; then {then}"));
+        let dir = tempfile::tempdir().expect("dir");
+        let open = || pipeline_of(nrese_store::StoreConfig::on_disk(dir.path()));
+        insert(&open(), &format!("{named} {literal}")).expect("data");
+        let dl = open();
+        // The first read checks the consistency and records it.
+        query(&dl, "SELECT ?s ?v { ?s :born ?v }");
+        let again = told(&dl, &datatype);
+        if ![&once, &then, &again].into_iter().all(|t| undecided(t)) {
+            wrong.push(format!(
+                "{datatype}: once {once}; then {then}; again {again}"
+            ));
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
