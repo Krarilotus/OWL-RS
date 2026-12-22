@@ -45,6 +45,17 @@ REASON = "\0reason"
 UNTIL = "\0until"
 
 
+# QLever's small answers wait about 40 ms on a reused connection: its client's delayed acknowledgement, not the engine.
+# No ratio from one that can fit a single TCP segment (1,448 bytes: fewer than about 25 rows) while the wait is more than
+# a tenth of its time, until the client measures both ways for every system.
+WAITING, SMALL_ROWS, WAIT_COUNTS_BELOW_MS = "qlever", 25, 400.0
+
+
+def waits_on_the_connection(system: str, rows, ms: float | None) -> bool:
+    return (system.startswith(WAITING) and (number(rows) or 0) < SMALL_ROWS and ms is not None
+            and ms < WAIT_COUNTS_BELOW_MS)
+
+
 def reasons_when_asked(system: str, regime: str) -> bool:
     found = adapter(system)
     return found is not None and regime not in ("none", "-", "") and found.lazy(regime)
@@ -236,6 +247,11 @@ def versus(directory: Path, home_turfs: dict[str, str] | None = None) -> list[di
                 # (PR #56, alike in compare and compete).
                 if recorded and (not found or None in found):
                     problems.append(f"{q} unchecked: no verdict captured ({who})")
+                    bad.add(q)
+            for q in both:
+                answered = [r for r in own if r["item"] == q and str(r["repeat"]) not in ("0", "") and number(r["ms"]) is not None]
+                if answered and waits_on_the_connection(who, answered[0]["rows"], statistics.median(number(r["ms"]) for r in answered)):
+                    problems.append(f"{q} not timed: small answer over a reused connection, about 40 ms of waiting ({who})")
                     bad.add(q)
             # Answers before time: a rule engine whose counts failed their check isn't timed.
             failed = sorted(c for c, statuses in s["checks"].items() if statuses != {"ok"})
