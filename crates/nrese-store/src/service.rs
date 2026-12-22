@@ -3523,13 +3523,18 @@ impl StoreService {
     ///
     /// The answer says what it carries (`expected`): one that doesn't hold exactly that is
     /// refused with nothing applied. `stop` ends it between records; what was published
-    /// before stays ([`nrese_engine::Applied`]).
+    /// before stays ([`nrese_engine::Applied`]). On a store that isn't a read replica
+    /// ([`crate::StoreConfig::replica`]) it is refused before anything changes, its marker
+    /// included ([`crate::StoreError::NotAReplica`]).
     pub fn apply_replication_log(
         &self,
         frames: &[u8],
         expected: &nrese_engine::LogExpectation,
         stop: &StopSource,
     ) -> StoreResult<nrese_engine::Applied> {
+        if !self.config.replica {
+            return Err(crate::StoreError::NotAReplica);
+        }
         // A marker left from a start as a primary would vouch, after a restart, for the
         // records applied here (nothing reasons on a replica to write one again).
         if self.marker.load(std::sync::atomic::Ordering::Acquire) {
@@ -3540,6 +3545,8 @@ impl StoreService {
         let applied = self
             .engine
             .apply_log_with_certificate(frames, expected, stop, || {
+                #[cfg(test)]
+                hooks::run(&hooks::REPLICA_RECORD);
                 Some(self.unreasoned_basis(receipt))
             });
         #[cfg(test)]
@@ -4676,6 +4683,8 @@ pub(crate) mod hooks {
         pub(crate) static AFTER_PUBLICATION: Hook = const { RefCell::new(None) };
         /// A write has published and is about to return or refresh its shapes count.
         pub(crate) static AFTER_WRITE_PUBLICATION: Hook = const { RefCell::new(None) };
+        /// A replica's log apply has passed a record's stop check and is about to publish it.
+        pub(crate) static REPLICA_RECORD: Hook = const { RefCell::new(None) };
         /// A change of the QL rewriting setting has read the certificate and is about to
         /// install the rewriting it calls for.
         pub(crate) static AFTER_QL_READ: Hook = const { RefCell::new(None) };
@@ -6196,6 +6205,10 @@ mod run_envelope_tests;
 #[cfg(test)]
 #[path = "record_stop_tests.rs"]
 mod record_stop_tests;
+
+#[cfg(test)]
+#[path = "replica_apply_tests.rs"]
+mod replica_apply_tests;
 
 /// A rematerialisation under `reasoner.equality = "compact"` is read as it will be certified
 /// from the moment its stack is published: a reader between the publication and the
