@@ -884,6 +884,8 @@ mod commit_tests {
         // One member, two, then one again: an answer from before its commit would miss one.
         assert_eq!(reads["rows"], 1 + 2 + 1);
         assert_eq!(reads["samples_ms"].as_array().map(Vec::len), Some(3));
+        // The same query once more on the same revision: what a first read waits is the difference.
+        assert!(reads["again_p50_ms"].is_number(), "{reads}");
         assert_eq!(sections["commits"]["commits"], 3);
     }
 
