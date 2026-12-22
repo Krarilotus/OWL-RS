@@ -6200,6 +6200,10 @@ mod certificate_lifecycle_tests;
 mod retired_rules_tests;
 
 #[cfg(test)]
+#[path = "stored_rules_tests.rs"]
+mod stored_rules_tests;
+
+#[cfg(test)]
 #[path = "open_stack_tests.rs"]
 mod open_stack_tests;
 

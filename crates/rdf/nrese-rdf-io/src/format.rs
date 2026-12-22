@@ -135,6 +135,24 @@ impl fmt::Display for RdfFormat {
 mod tests {
     use super::*;
 
+    /// Spec ([`RdfFormat::ALL`]): every format there is. A new one doesn't compile here
+    /// without an arm, nor its arm, `ALL[8]`, without its place in the list.
+    #[test]
+    fn all_holds_every_format() {
+        const ALL: [RdfFormat; RdfFormat::ALL.len()] = RdfFormat::ALL;
+        let listed = |format| match format {
+            RdfFormat::NTriples => ALL[0],
+            RdfFormat::NQuads => ALL[1],
+            RdfFormat::Turtle => ALL[2],
+            RdfFormat::TriG => ALL[3],
+            RdfFormat::RdfXml => ALL[4],
+            RdfFormat::JsonLd => ALL[5],
+            RdfFormat::N3 => ALL[6],
+            RdfFormat::BinaryRdf => ALL[7],
+        };
+        assert_eq!(ALL.map(listed), ALL);
+    }
+
     #[test]
     fn names_round_trip() {
         for format in RdfFormat::ALL {
