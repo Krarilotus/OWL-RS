@@ -593,6 +593,106 @@ fn a_validation_past_the_writes_memory_fails_the_write_under_any_gate() {
     assert!(!holds(&pipeline, "ex:s0 ex:p ex:o"));
 }
 
+/// A pattern past the size limit of a compiled regular expression, and one within it. The value
+/// "a" matches neither.
+const PAST_THE_LIMIT: &str = "^([a-z]{1000}){1000}$";
+const WITHIN_THE_LIMIT: &str = "^b$";
+
+/// A SELECT constraint that the values of `ex:p` on `ex:a` violate by matching `pattern`, and an
+/// ASK validator that they violate by not matching it, each with whether the value "a" conforms.
+fn pattern_constraints(pattern: &str) -> [(String, bool); 2] {
+    let select = format!(
+        "ex:Select a sh:NodeShape ; sh:targetNode ex:a ; sh:sparql ex:Q .
+         ex:Q sh:select '''SELECT $this WHERE {{
+             $this <http://example.com/p> ?v FILTER REGEX(?v, \"{pattern}\") }}''' ."
+    );
+    let ask = format!(
+        "ex:C a sh:ConstraintComponent ; sh:parameter [ sh:path ex:checked ] ;
+           sh:validator [ a sh:SPARQLAskValidator ;
+             sh:ask '''ASK {{ FILTER REGEX($value, \"{pattern}\") }}''' ] .
+         ex:Ask a sh:PropertyShape ; sh:targetNode ex:a ; sh:path ex:p ; ex:checked true ."
+    );
+    [(select, true), (ask, false)]
+}
+
+/// Spec: a constraint that needs a regular expression past this engine's size limit is a
+/// validation failure for a gate. The enforcing gate refuses the write with the failure, which
+/// names the limit, and nothing is committed; the reporting gate commits it. Within the limit
+/// the verdict decides.
+#[test]
+fn a_constraint_past_the_pattern_size_limit_is_a_failure_for_the_gate() {
+    let insert = "INSERT DATA { ex:a ex:p \"a\" }";
+    for gate in [
+        ShaclGate::Enforce(GateSeverity::Violation),
+        ShaclGate::Report,
+    ] {
+        for (pattern, fails) in [(PAST_THE_LIMIT, true), (WITHIN_THE_LIMIT, false)] {
+            for (shape, conforms) in pattern_constraints(pattern) {
+                let pipeline = pipeline(gate);
+                install_shape(&pipeline, &shape);
+                let written = update(&pipeline, insert);
+                let commits = gate == ShaclGate::Report || (conforms && !fails);
+                assert_eq!(written.is_ok(), commits, "{gate:?}, {shape}: {written:?}");
+                assert_eq!(
+                    holds(&pipeline, "ex:a ex:p \"a\""),
+                    commits,
+                    "{gate:?}, {shape}"
+                );
+                if let Err(error) = written {
+                    let MutationError::Rejected(reject) = error else {
+                        panic!("a rejection: {error:?}")
+                    };
+                    let report = reject.shacl.as_ref().expect("SHACL refusal report");
+                    let named = report.failures.iter().any(|text| text.contains("1 MiB"));
+                    assert_eq!(named, fails, "{shape}: {report:?}");
+                }
+            }
+        }
+    }
+}
+
+/// Spec (`nrese_shacl::validate_shapes_change`): a commit can't be refused by what it removes.
+/// The stored data has a value that a constraint past the pattern size limit applies to, and
+/// violates the same shape's `sh:minCount`. A write that brings the constraint's query within the
+/// limit is accepted, and so is one that removes the value.
+#[test]
+fn a_write_that_removes_the_need_of_a_pattern_past_the_size_limit_is_accepted() {
+    // Both the shapes and the data are loaded without passing the gate.
+    let shapes = format!(
+        r#"<http://example.com/Select> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/ns/shacl#NodeShape> .
+<http://example.com/Select> <http://www.w3.org/ns/shacl#targetNode> <http://example.com/a> .
+<http://example.com/Select> <http://www.w3.org/ns/shacl#sparql> <http://example.com/Q> .
+<http://example.com/Q> <http://www.w3.org/ns/shacl#select> "SELECT $this WHERE {{ $this <http://example.com/p> ?v FILTER REGEX(?v, \"{PAST_THE_LIMIT}\") }}" .
+<http://example.com/Select> <http://www.w3.org/ns/shacl#property> <http://example.com/Named> .
+<http://example.com/Named> <http://www.w3.org/ns/shacl#path> <http://example.com/name> .
+<http://example.com/Named> <http://www.w3.org/ns/shacl#minCount> "1"^^<http://www.w3.org/2001/XMLSchema#integer> ."#
+    );
+    let replace = format!(
+        "DELETE {{ GRAPH <{DEFAULT_SHAPES_GRAPH}> {{ ex:Q sh:select ?query }} }}
+         INSERT {{ GRAPH <{DEFAULT_SHAPES_GRAPH}> {{ ex:Q sh:select ?within }} }}
+         WHERE {{ GRAPH <{DEFAULT_SHAPES_GRAPH}> {{ ex:Q sh:select ?query }}
+                  BIND(REPLACE(?query, \"1000\", \"2\") AS ?within) }}"
+    );
+    let enforce = ShaclGate::Enforce(GateSeverity::Violation);
+    let remove = "DELETE DATA { ex:a ex:p \"a\" }";
+    for (gate, write) in [
+        (enforce, replace.as_str()),
+        (enforce, remove),
+        (ShaclGate::Report, replace.as_str()),
+        (ShaclGate::Report, remove),
+    ] {
+        let pipeline = pipeline(gate);
+        load_shapes(&pipeline, &shapes);
+        load_ntriples(
+            pipeline.store(),
+            GraphTarget::DefaultGraph,
+            "<http://example.com/a> <http://example.com/p> \"a\" .",
+        );
+        let written = update(&pipeline, write);
+        assert!(written.is_ok(), "{gate:?}, {write}: {written:?}");
+    }
+}
+
 /// Spec: a report that fits the write's envelope can still have
 /// results omitted if their refusal text cannot fit alongside it.
 #[test]

@@ -145,9 +145,33 @@ pub struct Evaluator {
     /// Under canonical answers, the classes the canonical-name function names terms by
     /// ([`super::canonical`]).
     canonical: Option<super::canonical::Names>,
-    /// The first triple term past the ceiling the request would build
-    /// ([`Self::triple`]): it fails the request whole.
-    refused: OnceLock<nrese_rdf::TermTooDeep>,
+    /// The first thing past a limit the request would build ([`Refused`]): it fails the
+    /// request whole.
+    refused: OnceLock<Refused>,
+}
+
+/// What a request would build past a limit of this engine.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Refused {
+    /// A triple term past the ceiling ([`Evaluator::triple`]).
+    TermTooDeep(nrese_rdf::TermTooDeep),
+    /// A regular expression past the size limit ([`compile_regex`]).
+    RegexTooLarge,
+}
+
+impl From<nrese_rdf::TermTooDeep> for Refused {
+    fn from(refused: nrese_rdf::TermTooDeep) -> Self {
+        Self::TermTooDeep(refused)
+    }
+}
+
+impl From<Refused> for crate::QueryEvaluationError {
+    fn from(refused: Refused) -> Self {
+        match refused {
+            Refused::TermTooDeep(refused) => Self::TermTooDeep(refused),
+            Refused::RegexTooLarge => Self::RegexTooLarge,
+        }
+    }
 }
 
 /// A triple term of `subject`, `predicate` and `object`, or the refusal where it would nest
@@ -195,14 +219,13 @@ impl Evaluator {
         }
     }
 
-    /// Records `refused`, a triple term past the ceiling the request would build; the first
-    /// one is kept.
-    pub(super) fn refuse(&self, refused: nrese_rdf::TermTooDeep) {
-        let _ = self.refused.set(refused);
+    /// Records `refused`, what the request would build past a limit; the first one is kept.
+    pub(super) fn refuse(&self, refused: impl Into<Refused>) {
+        let _ = self.refused.set(refused.into());
     }
 
-    /// The first triple term past the ceiling the request would build, if any.
-    pub(super) fn refusal(&self) -> Option<nrese_rdf::TermTooDeep> {
+    /// The first thing past a limit the request would build, if any.
+    pub(super) fn refusal(&self) -> Option<Refused> {
         self.refused.get().copied()
     }
 
@@ -262,7 +285,8 @@ impl Evaluator {
         aliases.shrink_to_fit();
     }
 
-    /// The compiled `pattern` with `flags`, cached per query; `None` if it doesn't compile.
+    /// The compiled `pattern` with `flags`, cached per query; `None` if it is invalid, or past
+    /// the size limit, which refuses the request ([`Self::refuse`]).
     /// Matching runs outside the lock. The rows share a pattern whose arguments `written` are
     /// constants, and with it the search tables matching builds; any other is a clone, whose
     /// tables go with it, so that patterns from the rows don't gather theirs. The number
@@ -276,7 +300,17 @@ impl Evaluator {
         let share = regexes.len() < SHARED_PATTERNS && written.into_iter().flatten().all(constant);
         let (regex, shared) = regexes
             .entry((pattern.to_owned(), flags.to_owned()))
-            .or_insert_with(|| (compile_regex(pattern, flags).map(Arc::new), share))
+            .or_insert_with(|| {
+                let regex = match compile_regex(pattern, flags) {
+                    Ok(regex) => Some(Arc::new(regex)),
+                    Err(RegexError::Invalid) => None,
+                    Err(RegexError::TooLarge) => {
+                        self.refuse(Refused::RegexTooLarge);
+                        None
+                    }
+                };
+                (regex, share)
+            })
             .clone();
         match shared {
             true => regex,
@@ -934,10 +968,26 @@ fn xpath_replacement(replacement: &str, groups: usize) -> Option<String> {
     Some(out)
 }
 
-/// The regular expression of SPARQL's `REGEX(_, pattern, flags)`; `None` if the pattern
-/// or a flag is invalid. Flags (XPath): i, s, m, x, and q (the pattern is a literal string).
-/// With q only i still applies; s, m and x have no effect (F&O 3.1 §5.6.1).
-pub fn compile_regex(pattern: &str, flags: &str) -> Option<Regex> {
+/// The size limit of [`compile_regex`], in MiB of the compiled expression.
+const REGEX_MIB: usize = 1;
+
+/// Why a regular expression isn't there to match with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum RegexError {
+    #[error("isn't a valid regular expression")]
+    Invalid,
+    /// It is past the size limit: refused by name, never answered for.
+    #[error(
+        "is a regular expression that compiles to more than {} MiB: a limit of this engine, not an error in the expression",
+        REGEX_MIB
+    )]
+    TooLarge,
+}
+
+/// The regular expression of SPARQL's `REGEX(_, pattern, flags)`. Flags (XPath): i, s, m, x,
+/// and q (the pattern is a literal string). With q only i still applies; s, m and x have no
+/// effect (F&O 3.1 §5.6.1).
+pub fn compile_regex(pattern: &str, flags: &str) -> Result<Regex, RegexError> {
     let mut builder_pattern = String::new();
     let literal = flags.contains('q');
     for flag in flags.chars() {
@@ -948,7 +998,7 @@ pub fn compile_regex(pattern: &str, flags: &str) -> Option<Regex> {
                 builder_pattern.push(')');
             }
             'i' | 's' | 'm' | 'x' | 'q' => {}
-            _ => return None,
+            _ => return Err(RegexError::Invalid),
         }
     }
     if literal {
@@ -957,9 +1007,12 @@ pub fn compile_regex(pattern: &str, flags: &str) -> Option<Regex> {
         builder_pattern.push_str(pattern);
     }
     regex::RegexBuilder::new(&builder_pattern)
-        .size_limit(1 << 20)
+        .size_limit(REGEX_MIB << 20)
         .build()
-        .ok()
+        .map_err(|error| match error {
+            regex::Error::CompiledTooBig(_) => RegexError::TooLarge,
+            _ => RegexError::Invalid,
+        })
 }
 
 fn arithmetic(operator: Operator, (x, y): (Value, Value)) -> Option<Term> {

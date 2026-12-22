@@ -427,7 +427,7 @@ fn validate_full_difference<V: ReadView + Sync>(
     // Its results are compared only where there were shapes before.
     let compares = shapes_before.is_some();
     let (raw, failures, held_after) =
-        validate::validate_raw(after, shapes_after, data, resources, compares)?;
+        validate::validate_raw(after, shapes_after, data, resources, compares, false)?;
     let clean = raw.is_empty() && failures.list.is_empty();
     // Declared after their charge, so dropped before it, whatever the outcome.
     let mut later = raw;
