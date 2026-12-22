@@ -19,7 +19,11 @@ use nrese_sparql::{GraphAccess, Resources};
 
 use crate::{ReadContext, ReadScope, StatementPattern, StoreConfig, StoreService};
 
-#[allow(dead_code, reason = "each crate that includes this file uses its part")]
+#[allow(
+    dead_code,
+    clippy::duplicate_mod,
+    reason = "each module that includes this file uses its part; the other one here is private to the prepared writes' tests"
+)]
 #[path = "../../nrese-reasoner/src/tests/ontology_generator.rs"]
 mod generator;
 
