@@ -42,28 +42,21 @@ pub(super) fn decode(text: &str) -> Term {
         .unwrap_or_else(|| Literal::new_simple_literal(text).into())
 }
 
-/// Whether `text` writes a triple term whose innermost object is a literal of a language
-/// datatype without its tag, which [`decode`] doesn't read.
-pub(super) fn holds_untagged(text: &str) -> bool {
-    let datatypes = [rdf::LANG_STRING, rdf::DIR_LANG_STRING];
-    if !datatypes
-        .iter()
-        .any(|datatype| text.contains(datatype.as_str()))
-    {
-        return false;
+/// The triple term `text` writes where its innermost object is a literal of a language datatype
+/// without its tag, which [`decode`] doesn't read; `None` for any other text.
+pub(super) fn as_written(text: &str) -> Option<Term> {
+    if !text.contains(rdf::LANG_STRING.as_str()) && !text.contains(rdf::DIR_LANG_STRING.as_str()) {
+        return None;
     }
     #[allow(clippy::disallowed_methods)] // a stored literal, read as it was stored
-    let Some(term) = parse(text, |datatype| Some(Datatype::stored(datatype))) else {
-        return false;
-    };
-    let mut object = &term;
-    while let Term::Triple(triple) = object {
-        object = &triple.object;
+    let term = parse(text, |datatype| Some(Datatype::stored(datatype)))?;
+    match term.as_ref().untagged_as_plain() {
+        Some(_) => Some(term),
+        None => {
+            let_go(term);
+            None
+        }
     }
-    let holds = matches!(object, Term::Literal(literal)
-        if literal.language().is_none() && datatypes.contains(&literal.datatype()));
-    let_go(term);
-    holds
 }
 
 /// The term `text` writes, a literal's datatype as `datatype` takes it, or `None`.

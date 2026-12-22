@@ -2,6 +2,7 @@
 //! `"x"^^rdf:dirLangString`, whose datatypes need a language tag
 //! ([`nrese_rdf::Datatype::new`] makes no new one).
 
+use nrese_rdf::Term;
 use nrese_rdf::vocab::rdf;
 use rayon::prelude::*;
 
@@ -12,15 +13,13 @@ use crate::term::{TermId, TermKind, strings, text_triple};
 impl Dictionary {
     /// The entries below `limit` that are such a literal or a triple term that holds one, at
     /// any depth, sorted. Whether a statement uses an entry is the caller's to check: the terms
-    /// of deleted statements and of aborted transactions stay.
-    ///
-    /// One parallel pass over the keys, which decodes a compressed key only where its tag says
-    /// it may be one; where it finds any, a second pass, over the triple terms after the first.
+    /// of deleted statements and of aborted transactions stay. One parallel pass over the keys,
+    /// which decodes a compressed key only where its tag says it may be one.
     pub(crate) fn untagged_language_strings(&self, limit: u64) -> Vec<TermId> {
         let view = self.view();
         let inner = view.pieces();
-        let len = limit.min(inner.len());
-        let slices: Vec<(usize, usize)> = strings::slices(len as usize).collect();
+        let slices: Vec<(usize, usize)> =
+            strings::slices(limit.min(inner.len()) as usize).collect();
         let mut found: Vec<TermId> = slices
             .into_par_iter()
             .flat_map_iter(|(first, last)| {
@@ -29,22 +28,21 @@ impl Dictionary {
                     .filter_map(move |index| untagged(inner, index, &mut decoded))
             })
             .collect();
-        let Some(first) = found.first() else {
-            return found;
-        };
-        // A triple term's object is an earlier entry, so in id order each one's is decided.
-        let mut holding: hashbrown::HashSet<TermId> = found.iter().copied().collect();
-        for index in first.payload()..len {
-            if tag(inner, index) == Some(TAG_TRIPLE_IDS)
-                && stored_triple_ids(inner, index).is_some_and(|ids| holding.contains(&ids[2]))
-            {
-                let id = TermId::new(TermKind::Triple, index);
-                holding.insert(id);
-                found.push(id);
-            }
-        }
         found.sort_unstable();
         found
+    }
+
+    /// [`Self::decode`], but a triple term keyed by its text as that text writes it, where it
+    /// holds such a literal: its decode gives the text. No triple term keyed by ids holds one
+    /// keyed by its text, since its components are interned with it.
+    pub(crate) fn decode_as_written(&self, id: TermId) -> Option<Term> {
+        let written = (id.kind() == TermKind::Triple).then(|| {
+            let inner = self.inner.read();
+            let key = (id.payload() < inner.len()).then(|| inner.key(id.payload()))?;
+            let text = key.strip_prefix(&[TAG_TRIPLE])?;
+            text_triple::as_written(std::str::from_utf8(text).ok()?)
+        });
+        written.flatten().or_else(|| self.decode(id))
     }
 }
 
@@ -56,46 +54,49 @@ fn stored(inner: &Inner, index: u64) -> &[u8] {
     }
 }
 
-fn tag(inner: &Inner, index: u64) -> Option<u8> {
-    stored(inner, index).first().copied()
-}
-
-/// Entry `index`'s id if its own key writes such a literal: a typed literal, or a triple term
-/// keyed by its text ([`text_triple`]).
+/// Entry `index`'s id if it is such a literal, or a triple term whose innermost object is one:
+/// keyed by its components' ids, or by its text ([`text_triple`]).
 fn untagged(inner: &Inner, index: u64, decoded: &mut Vec<u8>) -> Option<TermId> {
-    let mut key = stored(inner, index);
+    let mut at = index;
+    let mut key = stored(inner, at);
+    while key.first() == Some(&TAG_TRIPLE_IDS) {
+        let object = stored_triple_ids(inner, at)?[2];
+        // An object is an earlier entry: a damaged key ends the walk.
+        if !object.kind().is_dictionary() || object.payload() >= at {
+            return None;
+        }
+        at = object.payload();
+        key = stored(inner, at);
+    }
     let tag = *key.first()?;
     if !matches!(tag, TAG_TYPED | TAG_TRIPLE) {
         return None;
     }
-    if index < inner.base_len()
+    if at < inner.base_len()
         && let Some(codec) = inner.base.as_ref().and_then(|base| base.codec.as_ref())
     {
         decoded.clear();
         codec.decompress(key, decoded);
         key = decoded;
     }
-    let (kind, is) = match tag {
-        TAG_TYPED => {
-            let of = |datatype: &str| {
-                key[1..]
-                    .strip_prefix(datatype.as_bytes())
-                    .is_some_and(|rest| rest.first() == Some(&SEP))
-            };
-            let is = of(rdf::LANG_STRING.as_str()) || of(rdf::DIR_LANG_STRING.as_str());
-            (TermKind::TypedLiteral, is)
-        }
-        _ => {
-            let is = std::str::from_utf8(&key[1..]).is_ok_and(text_triple::holds_untagged);
-            (TermKind::Triple, is)
-        }
+    let is = if tag == TAG_TYPED {
+        [rdf::LANG_STRING, rdf::DIR_LANG_STRING].iter().any(|of| {
+            let rest = key[1..].strip_prefix(of.as_str().as_bytes());
+            rest.is_some_and(|rest| rest.first() == Some(&SEP))
+        })
+    } else {
+        std::str::from_utf8(&key[1..]).is_ok_and(|text| text_triple::as_written(text).is_some())
+    };
+    let kind = match at == index && tag == TAG_TYPED {
+        true => TermKind::TypedLiteral,
+        false => TermKind::Triple,
     };
     is.then(|| TermId::new(kind, index))
 }
 
 #[cfg(test)]
 mod tests {
-    use nrese_rdf::{Literal, NamedNode, Term, Triple};
+    use nrese_rdf::{Literal, NamedNode, Triple};
 
     use super::*;
 

@@ -2871,6 +2871,12 @@ impl Snapshot {
         self.underlying().text_order_ready()
     }
 
+    /// [`Self::decode`] of an entry [`Self::untagged_language_strings`] found: a triple term an
+    /// early version keyed by its text comes back as the triple term, not as that text.
+    pub fn decode_as_written(&self, id: TermId) -> Option<Term> {
+        self.underlying().decode_as_written(id)
+    }
+
     /// The size of this snapshot's dictionary text in bytes (the arena: what
     /// [`matching_strings`](Self::matching_strings) reads).
     pub fn dictionary_bytes(&self) -> u64 {
