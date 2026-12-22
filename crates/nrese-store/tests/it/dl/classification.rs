@@ -13,7 +13,7 @@ use nrese_reasoner::{ReasonerConfig, ReasonerService};
 use nrese_store::catalog::{Catalog, RepositorySettings};
 use nrese_store::{ReadScope, Refusal, StoreError};
 
-use super::{insert, pipeline};
+use super::{insert, pipeline, pipeline_with};
 
 const EX: &str = "http://example.com/";
 
@@ -220,68 +220,85 @@ fn a_horn_ontology_is_classified_by_the_context_core_and_follows_commits() {
     assert!(unsat.contains("http://example.com/B") && unsat.contains("http://example.com/A"));
 }
 
-/// Beside a datatype nothing judges, or a value the engines have no reading of, no model they
-/// find counts, but what follows with no choice holds in every model: a stated type, a
-/// superclass's, and one the rules don't derive, through a value the class says there is. Those
-/// are listed, as sound as ever and never complete. A type one choice gives and another doesn't
-/// is not listed; one every choice gives (`:Adult`) only where the class hierarchy could prove
-/// it. Of a name used as two kinds the engines read one, so a type over it need not hold, and
-/// the answer is told `unsound`: the domain is the object property's, and `:p` has a literal.
+/// Beside a restriction of OWL 2 DL the source breaks for a datatype (§11.2: one nothing defines
+/// or judges, one defined twice), every axiom is still read, and what the engines prove holds: a
+/// stated type, a superclass's, one through a value a class says there is, and one that every
+/// choice gives. The class hierarchy lists the same. Neither is complete, and both name the
+/// datatype: a model of the axioms read doesn't settle whether the source has one. A type only
+/// one choice gives is never listed.
 #[test]
-fn a_realisation_lists_the_types_that_take_no_choice_where_no_model_counts() {
+fn the_reports_list_what_is_proved_beside_a_datatype_in_doubt() {
     const HIERARCHY: &str = ":Student rdfs:subClassOf :Person . :p a :Student . :Person
          rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :has ; owl:someValuesFrom :Heart ] ,
          [ owl:unionOf ( :Woman :Man ) ] . :Woman rdfs:subClassOf :Adult . :Man rdfs:subClassOf
          :Adult . [ a owl:Restriction ; owl:onProperty :has ; owl:someValuesFrom :Heart ]
          rdfs:subClassOf :Living . :has a owl:ObjectProperty . :born a owl:DatatypeProperty .";
     let mut wrong = Vec::new();
-    let proved: &[&str] = &["Living", "Person", "Student"];
-    for (cause, extra, listed, word) in [
-        ("JSON", ":born rdfs:range rdf:JSON .", proved, "sound-only"),
+    for (extra, named) in [
+        (":born rdfs:range rdf:JSON .", "rdf-syntax-ns#JSON"),
         (
-            "any simple type",
             ":born rdfs:range xsd:anySimpleType .",
-            proved,
-            "sound-only",
+            "XMLSchema#anySimpleType",
         ),
         (
-            "a date",
-            r#":born rdfs:range xsd:date . :p :born "2001-01-01"^^xsd:date ."#,
-            &["Adult", "Living", "Person", "Student"][..],
-            "sound-only",
-        ),
-        (
-            "two kinds",
-            r#":q rdfs:domain :Owner . :p :q "x" . :r :q :s ."#,
-            &["Living", "Owner", "Person", "Student"][..],
-            "unsound",
+            ":T a rdfs:Datatype ; owl:equivalentClass xsd:integer , xsd:string .
+             :born rdfs:range :T .",
+            "example.com/T",
         ),
     ] {
         let dl = pipeline();
         insert(&dl, &format!("{HIERARCHY} {extra}")).expect("a store with a model");
         let real = dl.store().realise(&ReadScope::All).expect("realisation");
-        let types: Vec<&String> = (real.types.iter())
-            .filter(|(a, _)| *a == format!("{EX}p"))
-            .flat_map(|(_, classes)| classes)
-            .collect();
-        let expected: Vec<String> = listed.iter().map(|c| format!("{EX}{c}")).collect();
-        let named = real
-            .claim
-            .reasons
-            .iter()
-            .any(|r| r.text.contains(&format!("{EX}q")));
-        let told = real.claim.as_str();
-        if types != expected.iter().collect::<Vec<_>>()
-            || told != word
-            || named != (word == "unsound")
+        let types = ["Adult", "Living", "Person", "Student"].map(|c| format!("{EX}{c}"));
+        if !real.types.contains(&(format!("{EX}p"), types.to_vec())) {
+            wrong.push(format!("{extra}: types {:?}", real.types));
+        }
+        let classes = dl
+            .store()
+            .classify(&ReadScope::All)
+            .expect("classification");
+        let pairs = [
+            ("Student", "Person"),
+            ("Student", "Adult"),
+            ("Person", "Living"),
+        ];
+        if !pairs.iter().all(|(a, b)| has(&classes.subsumptions, a, b))
+            || has(&classes.subsumptions, "Person", "Woman")
         {
-            wrong.push(format!(
-                "{cause}: {types:?}, {told} {:?}",
-                real.claim.reasons
-            ));
+            wrong.push(format!("{extra}: pairs {:?}", classes.subsumptions));
+        }
+        for (claim, verdict) in [
+            (&real.claim, &real.consistency),
+            (&classes.claim, &classes.consistency),
+        ] {
+            let names = claim.reasons.iter().any(|r| r.text.contains(named));
+            if claim.as_str() != "sound-only" || verdict.as_str() != "unknown" || !names {
+                wrong.push(format!("{extra}: {verdict:?}, {:?}", claim.reasons));
+            }
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// An inconsistency the engines find beside such a datatype stands: the axioms that clash are
+/// the source's. Nothing is listed then.
+#[test]
+fn a_clash_beside_a_datatype_in_doubt_stands() {
+    let dl = pipeline_with(nrese_store::DlConfig {
+        consistency: nrese_store::DlConsistency::Off,
+        ..Default::default()
+    });
+    let clash = ":A rdfs:subClassOf [ owl:unionOf ( :B :C ) ] . :A owl:disjointWith :B , :C .
+         :a a :A . :born a owl:DatatypeProperty ; rdfs:range rdf:JSON .";
+    insert(&dl, clash).expect("an unchecked commit");
+    let real = dl.store().realise(&ReadScope::All).expect("realisation");
+    assert_eq!(
+        real.consistency.as_str(),
+        "inconsistent",
+        "{:?}",
+        real.incomplete
+    );
+    assert!(real.types.is_empty(), "{:?}", real.types);
 }
 
 /// Spec (OWL 2 Structural Specification §5.7: a literal's form is in its datatype's lexical
