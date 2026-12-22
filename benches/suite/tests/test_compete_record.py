@@ -224,7 +224,7 @@ class Sides:
 
     def __init__(self, nrese, **others):
         self.readings = {"nrese": iter(nrese), **{name: iter(found) for name, found in others.items()}}
-        self.order, self.cases = [], []
+        self.order, self.cases, self.limits = [], [], []
 
     def run_case(self, case, label, rep):
         self.order.append("nrese")
@@ -237,6 +237,7 @@ class Sides:
     def docker(self, argv, **kwargs):
         done = subprocess.CompletedProcess(argv, 0, "", "")
         if "batch" in argv:
+            self.limits.append(int(argv[-1]))
             mounts = dict(reversed(m.rsplit(":", 1)) for flag, m in zip(argv, argv[1:]) if flag == "-v")
             manifest, results = (Path(mounts["/out"]) / argv[argv.index("batch") + i].removeprefix("/out/") for i in (1, 2))
             rows = []
@@ -286,6 +287,15 @@ class Repeats(unittest.TestCase):
         self.assertEqual({name: (r["status"], r["ms"]) for name, r in found.items()},
                          {"hermit": ("timeout", None), "konclude": ("consistent", 500.0), "openllet": ("memory-limit", None)})
         self.assertEqual(sides.order, ["nrese", "hermit", "konclude", "openllet"])
+
+    def test_a_dl_comparison_has_one_time_limit_and_records_it(self):
+        # The references had 120 s; NRESE its case's own: 30, 300 or 900 s.
+        for own, limit in ((None, 120), (30, 120), (300, 300)):
+            with self.subTest(own=own):
+                sides = Sides([("ok", 2.0, "consistent")], hermit=[("consistent", 30)])
+                case = {**DL, "systems": ["hermit:dl"], **({"timeout_s": own} if own else {})}
+                found = competed(case, 1, sides.run_case, sides.docker)[0]["comparisons"]["dl"]
+                self.assertEqual((found.get("limit_s"), sides.cases[0].get("timeout_s"), sides.limits), (limit, limit, [limit]))
 
     def test_nemo_and_nrese_reason_once_in_every_repetition(self):
         sides = Sides([("ok", ms, "42") for ms in (3.0, 1.0, 2.0)], nemo=[(30, 42), (10, 42), (20, 42)])
