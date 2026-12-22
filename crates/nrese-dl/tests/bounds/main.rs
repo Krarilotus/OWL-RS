@@ -758,3 +758,315 @@ fn the_equality_rules_are_owl_2_rls() {
     let five = |rules: Vec<ir::Rule>| rules.into_iter().filter(facts).collect::<Vec<_>>();
     assert_eq!(five(support::reasoner_rules(&e.program)), five(rl));
 }
+
+/// The union of every datatype of the OWL 2 datatype map, one per family of values: it holds
+/// every value the map has, and no value outside it.
+const EVERY_DATATYPE_OF_THE_MAP: &str = "[ a rdfs:Datatype ; owl:unionOf ( owl:real xsd:float \
+     xsd:double rdf:PlainLiteral xsd:boolean xsd:hexBinary xsd:base64Binary xsd:anyURI \
+     xsd:dateTime rdf:XMLLiteral ) ]";
+
+/// Whether the bounds of `e` prove its ontology consistent: U1 over its input, with what the
+/// program checks and what the closure holds.
+fn upper_proves_consistency(e: &Example) -> bool {
+    Bounds::new(
+        &e.program,
+        &e.table,
+        e.lower.facts.clone(),
+        e.upper.facts.clone(),
+    )
+    .consistent()
+}
+
+/// An example over `axioms`, with the prefixes the tests below use.
+fn with_prefixes(axioms: &str) -> Example {
+    example(&format!(
+        "@prefix : <http://example.org/kex#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+{axioms}"
+    ))
+}
+
+/// The data domain may hold values outside every datatype of the map (OWL 2 Direct
+/// Semantics §2.2: `rdfs:Literal` is the whole data domain, each datatype a part of it), so
+/// `A ⊑ ∃p.¬M`, with `M` every datatype of the map, has a model: `a`'s `p`-value is such a
+/// value, and `p`'s domain makes `a` a `C`. The bounds never answer `C`'s instances exactly
+/// without `a`. `∃p.¬rdfs:Literal` has no value at all: there U1 derives a clash at `a`.
+#[test]
+fn an_existential_outside_every_datatype_of_the_map_never_answers_its_domain_exactly() {
+    let some = |range: &str| {
+        with_prefixes(&format!(
+            ":A a owl:Class . :C a owl:Class . :p a owl:DatatypeProperty ; rdfs:domain :C . \
+             :a a :A . :A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; \
+             owl:someValuesFrom [ a rdfs:Datatype ; owl:datatypeComplementOf {range} ] ] ."
+        ))
+    };
+    let mut e = some(EVERY_DATATYPE_OF_THE_MAP);
+    let (a, c) = (ex(&mut e.table, "a"), ex(&mut e.table, "C"));
+    let bounds = Bounds::new(
+        &e.program,
+        &e.table,
+        e.lower.facts.clone(),
+        e.upper.facts.clone(),
+    );
+    let answer = bounds.answer(AtomicQuery::Instances(c));
+    assert!(
+        !matches!(&answer, Answer::Exact(found) if !found.iter().any(|t| t[0] == a)),
+        "the instances of C answered exactly without a: {answer:?}"
+    );
+    let mut none = some("rdfs:Literal");
+    let a = ex(&mut none.table, "a");
+    let clash = none.program.names.clash;
+    assert!(
+        none.upper.facts.iter().any(|f| f[0] == a && f[1] == clash),
+        "no clash at a over the complement of rdfs:Literal"
+    );
+}
+
+/// A range that holds every value of the datatype map may still miss the value of a literal
+/// of a datatype outside the map (`"x"^^:T`, `:T` defined nowhere): under some map that value
+/// is outside every datatype of this one. So U1 doesn't prove `range(p) = M`, `p(a, "x"^^:T)`
+/// consistent. `rdfs:Literal` holds every value under every map: as a range it tests nothing,
+/// and U1 proves the same assertion consistent.
+#[test]
+fn a_range_holding_every_value_of_the_map_still_tests_a_literal_outside_it() {
+    let mut wrong = Vec::new();
+    for (name, range, proved) in [
+        (
+            "every datatype of the map",
+            EVERY_DATATYPE_OF_THE_MAP,
+            false,
+        ),
+        ("rdfs:Literal", "rdfs:Literal", true),
+    ] {
+        let e = with_prefixes(&format!(
+            ":p a owl:DatatypeProperty ; rdfs:range {range} . :a :p \"x\"^^:T ."
+        ));
+        let clash = e.upper.facts.iter().any(|f| f[1] == e.program.names.clash);
+        let got = upper_proves_consistency(&e);
+        if got != proved {
+            wrong.push(format!(
+                "{name}: proved {got}, clash {clash}, unchecked {:?}, incomplete {:?}",
+                e.program.unchecked, e.program.incomplete
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A subproperty's values are its super-property's too, so where a key compares the values of
+/// `:id`, U1 compares those written on `:id2 ⊑ :id` as well (and reads them by value): its
+/// compared predicates name both, and a property no key reaches stays uncompared.
+#[test]
+fn a_key_compares_the_values_of_every_subproperty_of_its_property() {
+    let mut e = with_prefixes(
+        ":K a owl:Class ; owl:hasKey ( :id ) . :id a owl:DatatypeProperty . \
+         :id2 a owl:DatatypeProperty ; rdfs:subPropertyOf :id . \
+         :id3 a owl:DatatypeProperty ; rdfs:subPropertyOf :id2 . \
+         :name a owl:DatatypeProperty . \
+         :a a :K ; :id3 \"07\"^^xsd:integer ; :name \"a\" . :b a :K ; :id \"7\"^^xsd:integer .",
+    );
+    let compared = e.program.compared_predicates().clone();
+    let mut missing = Vec::new();
+    for local in ["id", "id2", "id3"] {
+        if !compared.contains(&ex(&mut e.table, local)) {
+            missing.push(local);
+        }
+    }
+    assert!(missing.is_empty(), "not compared: {missing:?}");
+    assert!(
+        !compared.contains(&ex(&mut e.table, "name")),
+        "a property no key reaches is compared"
+    );
+}
+
+/// Equal data values written two ways are one value, and a key compares its values by value
+/// (OWL 2 Direct Semantics §2.3.5): `"07"` written on `:id3 ⊑ :id2 ⊑ :id` and `"7"` on `:id`,
+/// both `xsd:integer`, give `a` and `b` one `:id` value, so the key makes them one individual
+/// and `b` an `E`. Bounds over closures that keep the two literals apart, as `Bounds::new`
+/// gets them here (each literal its own term), never answer `E`'s instances exactly without
+/// `b`, and with `a owl:differentFrom b`, which has no model, never prove the ontology
+/// consistent.
+#[test]
+fn bounds_over_literals_kept_apart_never_decide_what_a_key_over_equal_values_entails() {
+    let key = ":K a owl:Class ; owl:hasKey ( :id ) . :id a owl:DatatypeProperty . \
+         :id2 a owl:DatatypeProperty ; rdfs:subPropertyOf :id . \
+         :id3 a owl:DatatypeProperty ; rdfs:subPropertyOf :id2 . :E a owl:Class . \
+         :a a owl:NamedIndividual , :K , :E ; :id3 \"07\"^^xsd:integer . \
+         :b a owl:NamedIndividual , :K ; :id \"7\"^^xsd:integer .";
+    let bounds = |e: &Example| {
+        Bounds::new(
+            &e.program,
+            &e.table,
+            e.lower.facts.clone(),
+            e.upper.facts.clone(),
+        )
+    };
+    let mut wrong = Vec::new();
+    let mut e = with_prefixes(key);
+    let (b, class) = (ex(&mut e.table, "b"), ex(&mut e.table, "E"));
+    if let Answer::Exact(found) = bounds(&e).answer(AtomicQuery::Instances(class))
+        && !found.iter().any(|t| t[0] == b)
+    {
+        wrong.push(format!(
+            "E's instances answered exactly without b: {found:?}"
+        ));
+    }
+    let different = with_prefixes(&format!("{key} :a owl:differentFrom :b ."));
+    if bounds(&different).consistent() {
+        wrong.push("proved consistent with a owl:differentFrom b".to_owned());
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A valid literal of a datatype of the map has its value there however large it is:
+/// `"1"` followed by forty zeros, as `xsd:integer`, is an integer, so it is in every
+/// datatype of the map's union `M`. A range `M` therefore holds every value `p` has here,
+/// and U1 proves `range(p) = M` with `p(a, 5)` consistent, with `p(a, that integer)` too,
+/// and with that integer on another property `q` while `p` has no value at all.
+#[test]
+fn a_range_of_every_datatype_of_the_map_proves_its_own_values_consistent() {
+    let large = "\"10000000000000000000000000000000000000000\"^^xsd:integer";
+    let mut wrong = Vec::new();
+    for (name, assertion) in [
+        ("a small integer on p", ":a :p 5 .".to_owned()),
+        ("a large integer on p", format!(":a :p {large} .")),
+        (
+            "a large integer on another property",
+            format!(":q a owl:DatatypeProperty . :a :q {large} ."),
+        ),
+    ] {
+        let e = with_prefixes(&format!(
+            ":p a owl:DatatypeProperty ; rdfs:range {EVERY_DATATYPE_OF_THE_MAP} . {assertion}"
+        ));
+        let clash = e.upper.facts.iter().any(|f| f[1] == e.program.names.clash);
+        if !upper_proves_consistency(&e) {
+            wrong.push(format!(
+                "{name}: not proved, clash {clash}, unchecked {:?}, incomplete {:?}",
+                e.program.unchecked, e.program.incomplete
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A range `M` of every datatype of the map fails only for a value outside the map, wherever
+/// that value comes from, and U1 drops the range: a literal of a datatype outside the map on
+/// `q ⊑ p` reaches `p` through the subproperty, so the bounds don't prove it consistent;
+/// `A ⊑ ∃p.rdfs:Literal` can take a value of the map, which `M` holds: proved. Under the range
+/// `rdfs:Literal`, which holds every value, both are proved, so a cell that isn't fails for its
+/// range. `:T` stays undeclared: the reader reads a datatype outside the map with no definition
+/// as outside OWL 2 DL ("undefined datatype"), and then nothing is proved. So `A ⊑ ∃p.:T`, which
+/// may need a value outside the map, is read so whatever the range, and its guard is pinned at the
+/// program: under `M` the range's clause is unchecked, under `rdfs:Literal` it isn't.
+#[test]
+fn a_range_of_the_map_is_proved_only_where_no_value_outside_the_map_reaches_its_property() {
+    const RANGE: &str = "data values tested against a data range";
+    let some = |filler: &str| {
+        format!(
+            ":A a owl:Class ; rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; \
+             owl:someValuesFrom {filler} ] . :a a :A ."
+        )
+    };
+    let with_range = |range: &str, axioms: &str| {
+        with_prefixes(&format!(
+            ":p a owl:DatatypeProperty ; rdfs:range {range} . {axioms}"
+        ))
+    };
+    let state = |e: &Example| {
+        let clash = e.upper.facts.iter().any(|f| f[1] == e.program.names.clash);
+        format!(
+            "clash {clash}, left out {}, unchecked {:?}, incomplete {:?}",
+            e.program.left_out, e.program.unchecked, e.program.incomplete
+        )
+    };
+    let mut wrong = Vec::new();
+    for (name, axioms, proved) in [
+        (
+            "a literal outside the map through a subproperty",
+            ":q a owl:DatatypeProperty ; rdfs:subPropertyOf :p . :a :q \"x\"^^:T .".to_owned(),
+            false,
+        ),
+        (
+            "an existential over rdfs:Literal",
+            some("rdfs:Literal"),
+            true,
+        ),
+    ] {
+        for (range, want) in [(EVERY_DATATYPE_OF_THE_MAP, proved), ("rdfs:Literal", true)] {
+            let e = with_range(range, &axioms);
+            let got = upper_proves_consistency(&e);
+            if got != want {
+                wrong.push(format!(
+                    "{name}, range {range}: proved {got}, {}",
+                    state(&e)
+                ));
+            }
+        }
+    }
+    let name = "an existential over a datatype outside the map";
+    for (range, want) in [(EVERY_DATATYPE_OF_THE_MAP, true), ("rdfs:Literal", false)] {
+        let e = with_range(range, &some(":T"));
+        let got = e.program.unchecked.iter().any(|&(_, why)| why == RANGE);
+        if got != want {
+            wrong.push(format!(
+                "{name}, range {range}: the range's clause unchecked {got}, {}",
+                state(&e)
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The compared predicates close over subproperties in whatever order the inclusions are
+/// written: a chain of a thousand written from its far end (`r1000 ⊑ r999`, …, `r1 ⊑ p0`),
+/// a cycle that reaches the key's property (`c1 ⊑ c2`, `c2 ⊑ c1`, `c2 ⊑ p0`), each compared
+/// where the key is on `p0`. A property a chain member is under (`r1 ⊑ s`) and a pair no key
+/// reaches (`q1 ⊑ q2`) are not compared.
+#[test]
+fn a_key_compares_every_subproperty_in_any_order_and_no_other_property() {
+    const LINKS: usize = 1000;
+    let mut axioms = String::from(
+        ":K a owl:Class ; owl:hasKey ( :p0 ) . :p0 a owl:DatatypeProperty . \
+         :c1 a owl:DatatypeProperty ; rdfs:subPropertyOf :c2 . \
+         :c2 a owl:DatatypeProperty ; rdfs:subPropertyOf :c1 , :p0 . \
+         :s a owl:DatatypeProperty . \
+         :q1 a owl:DatatypeProperty ; rdfs:subPropertyOf :q2 . :q2 a owl:DatatypeProperty . ",
+    );
+    for i in (1..=LINKS).rev() {
+        let up = if i == 1 {
+            "p0".to_owned()
+        } else {
+            format!("r{}", i - 1)
+        };
+        axioms.push_str(&format!(
+            ":r{i} a owl:DatatypeProperty ; rdfs:subPropertyOf :{up} . "
+        ));
+    }
+    axioms.push_str(":r1 rdfs:subPropertyOf :s . :a a :K ; :p0 \"1\"^^xsd:integer .");
+    let mut e = with_prefixes(&axioms);
+    let compared = e.program.compared_predicates().clone();
+    let mut wrong = Vec::new();
+    let wanted = ["p0", "c1", "c2"]
+        .map(str::to_owned)
+        .into_iter()
+        .chain((1..=LINKS).map(|i| format!("r{i}")));
+    let missing: Vec<String> = wanted
+        .filter(|local| !compared.contains(&ex(&mut e.table, local)))
+        .collect();
+    if !missing.is_empty() {
+        wrong.push(format!(
+            "not compared ({} of them): {:?}",
+            missing.len(),
+            &missing[..missing.len().min(5)]
+        ));
+    }
+    for local in ["s", "q1", "q2"] {
+        if compared.contains(&ex(&mut e.table, local)) {
+            wrong.push(format!("{local} compared"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

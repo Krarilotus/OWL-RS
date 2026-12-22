@@ -73,8 +73,20 @@ pub(crate) struct Values {
     by_value: HashMap<nrese_xsd::owl::Value, u64>,
     /// Literals already read.
     seen: HashSet<u64>,
-    /// A compared literal's value couldn't be read.
-    unread: bool,
+    /// The compared literals of the view's facts whose value couldn't be read. Live: a commit
+    /// that deletes the last compared fact holding one releases it ([`Upper::change`]).
+    unread: HashSet<u64>,
+    /// Whether a compared literal of the program's own (its facts' or its rules' constants,
+    /// which no commit deletes) has a value that couldn't be read.
+    unread_pinned: bool,
+    /// The literals with no value of the map ([`outside_the_map`]) the view's facts hold under
+    /// a predicate a range of every value of the map tests
+    /// ([`bounds::Program::range_tested`]): U1 dropped the range, which fails for them, so it
+    /// proves no consistency. Live, as `unread` is. (An ill-typed literal also turns the DL
+    /// verdict unknown at the gate: `super::bounds::find_ill_typed_after`.)
+    outside: HashSet<u64>,
+    /// Whether the program's own facts or rule heads give such a predicate such a literal.
+    outside_pinned: bool,
 }
 
 impl Values {
@@ -84,7 +96,7 @@ impl Values {
             return;
         }
         let Some(value) = value_of(view, id) else {
-            self.unread = true;
+            self.unread.insert(id);
             return;
         };
         match self.by_value.entry(value) {
@@ -102,18 +114,41 @@ impl Values {
         }
     }
 
-    /// Notes the literals among the objects of `facts` whose predicate U1's rules compare
-    /// values of (`compared`).
-    fn add_objects<'a>(
-        &mut self,
-        view: &Snapshot,
-        facts: impl IntoIterator<Item = &'a Triple>,
-        compared: &HashSet<u64>,
-    ) {
-        for t in facts {
-            if compared.contains(&t[1]) {
-                self.add(view, t[2]);
-            }
+    /// [`Values::add`] for a literal of the program's own, which no commit deletes: one whose
+    /// value can't be read keeps the bound from excluding while the program stands.
+    fn add_pinned(&mut self, view: &Snapshot, id: u64) {
+        if TermId::from_raw(id).kind().is_literal() && value_of(view, id).is_none() {
+            self.unread_pinned = true;
+        }
+        self.add(view, id);
+    }
+
+    /// Whether a compared literal's value couldn't be read.
+    fn unread(&self) -> bool {
+        self.unread_pinned || !self.unread.is_empty()
+    }
+
+    /// Notes `id` if, as the object of a range-tested predicate, it is a literal outside the map.
+    fn add_outside(&mut self, view: &Snapshot, id: u64) {
+        if outside_the_map(view, id) {
+            self.outside.insert(id);
+        }
+    }
+
+    /// Whether a range-tested predicate holds a literal outside the map.
+    fn outside(&self) -> bool {
+        self.outside_pinned || !self.outside.is_empty()
+    }
+
+    /// Forgets the unread literals no compared fact holds any more (read afresh if a later
+    /// commit brings one back), and the literals outside the map no range-tested fact does.
+    fn release(&mut self, unread: &[u64], outside: &[u64]) {
+        for id in unread {
+            self.unread.remove(id);
+            self.seen.remove(id);
+        }
+        for id in outside {
+            self.outside.remove(id);
         }
     }
 
@@ -138,7 +173,9 @@ impl Values {
         }
         self.by_value.extend(noted.by_value);
         self.seen.extend(noted.seen);
-        self.unread |= noted.unread;
+        self.unread.extend(noted.unread);
+        self.unread_pinned |= noted.unread_pinned;
+        self.outside.extend(noted.outside);
     }
 }
 
@@ -159,7 +196,7 @@ impl Noting<'_> {
             return;
         }
         let Some(value) = value_of(view, id) else {
-            self.added.unread = true;
+            self.added.unread.insert(id);
             return;
         };
         let known = self.base.by_value.get(&value);
@@ -216,6 +253,24 @@ fn value_of(view: &Snapshot, id: u64) -> Option<nrese_xsd::owl::Value> {
     };
     let datatype = nrese_xsd::owl::Datatype::from_iri(literal.datatype().as_str())?;
     nrese_xsd::owl::Value::parse(literal.value(), datatype, literal.language()).ok()
+}
+
+/// Whether `id` is a literal with no value of the OWL 2 datatype map: a datatype outside it,
+/// or ill-typed. A valid value too large to represent here is still the map's.
+fn outside_the_map(view: &Snapshot, id: u64) -> bool {
+    if !TermId::from_raw(id).kind().is_literal() {
+        return false;
+    }
+    let Some(nrese_rdf::Term::Literal(literal)) = view.decode(TermId::from_raw(id)) else {
+        return false;
+    };
+    let Some(datatype) = nrese_xsd::owl::Datatype::from_iri(literal.datatype().as_str()) else {
+        return true;
+    };
+    matches!(
+        nrese_xsd::owl::Value::parse(literal.value(), datatype, literal.language()),
+        Err(nrese_xsd::owl::LiteralError::IllTyped(_))
+    )
 }
 
 /// U1's input and its stack as the delta executor reads them: the store's materialised
@@ -412,6 +467,10 @@ pub struct Change {
     program: Option<GroundProgram>,
     /// The literals the change read by value first ([`Noting`]).
     noted: Values,
+    /// The unread literals the change leaves no compared fact holding ([`Values::release`]).
+    released: Vec<u64>,
+    /// The literals outside the map the change leaves no range-tested fact holding.
+    outside_released: Vec<u64>,
     pub elapsed: Duration,
     /// The change derives an equality between two terms: U1 then has classes, which it
     /// keeps by representatives, so it is evaluated afresh instead.
@@ -659,6 +718,8 @@ pub struct UpperVersion {
     pub(super) gap: Option<Arc<GapSummary>>,
     facts: Arc<ProgramFacts>,
     values_unread: bool,
+    /// A range-tested predicate holds a literal outside the map ([`Values`]).
+    values_outside: bool,
     pub(crate) literals_by_value: usize,
 }
 
@@ -865,15 +926,41 @@ impl Upper {
                 }
             }
         }
-        let program_facts: Vec<Triple> = program.facts.iter().map(|(f, _)| *f).collect();
-        values.add_objects(view, &program_facts, compared);
-        for rule in &program.rules {
-            for atom in rule.body.iter().chain(&rule.head) {
-                for slot in atom.0 {
-                    if let bounds::Slot::Const(t) = slot {
-                        values.add(view, t);
-                    }
+        let tested = program.range_tested();
+        if !tested.is_empty() {
+            for &[_, p, o] in &input {
+                poll.tick(1).map_err(stopped)?;
+                if tested.contains(&p) {
+                    values.add_outside(view, o);
                 }
+            }
+        }
+        let program_facts: Vec<Triple> = program.facts.iter().map(|(f, _)| *f).collect();
+        // The values the program itself gives a range-tested predicate: its facts' and its
+        // rule heads' constant objects.
+        let head_constants =
+            (program.rules.iter().flat_map(|rule| &rule.head)).filter_map(|atom| match atom.0 {
+                [_, bounds::Slot::Const(p), bounds::Slot::Const(o)] => Some([0, p, o]),
+                _ => None,
+            });
+        for [_, p, o] in program_facts.iter().copied().chain(head_constants) {
+            values.outside_pinned |= tested.contains(&p) && outside_the_map(view, o);
+        }
+        // The program's own literals a comparison can reach, which no commit deletes: its facts'
+        // objects and its rules' constant objects of a compared predicate (a `hasValue`'s in a
+        // body, a value a head gives a key's property through inclusions). A constant no
+        // comparison reaches is never joined, so its value needn't be read.
+        let rule_constants = program
+            .rules
+            .iter()
+            .flat_map(|rule| rule.body.iter().chain(&rule.head));
+        let constant_objects = rule_constants.filter_map(|atom| match atom.0 {
+            [_, bounds::Slot::Const(p), bounds::Slot::Const(o)] => Some([0, p, o]),
+            _ => None,
+        });
+        for [_, p, o] in program_facts.iter().copied().chain(constant_objects) {
+            if compared.contains(&p) {
+                values.add_pinned(view, o);
             }
         }
         let mut rules = reasoner_rules(&program, &values);
@@ -970,7 +1057,8 @@ impl Upper {
                 stack,
                 eligible,
                 gap,
-                values_unread: values.unread,
+                values_unread: values.unread(),
+                values_outside: values.outside(),
                 literals_by_value: values.seen.len(),
             },
             signature,
@@ -1026,6 +1114,10 @@ impl Upper {
             added: Values::default(),
         };
         values.add_objects(view, inserted, self.program.compared_predicates());
+        let tested = self.program.range_tested();
+        for t in inserted.iter().filter(|t| tested.contains(&t[1])) {
+            values.added.add_outside(view, t[2]);
+        }
         let mut inserted: Vec<Triple> = inserted
             .iter()
             .map(|&t| values.map(t))
@@ -1041,6 +1133,21 @@ impl Upper {
             .copied()
             .collect();
         inserted.retain(|&t| !self.stack.contains(t));
+        // The unread literals a deleted fact held under a compared predicate, and the literals
+        // outside the map one held under a range-tested predicate: released below where no such
+        // fact of the view after the commit holds them any more.
+        let compared = self.program.compared_predicates();
+        let held = |set: &HashSet<u64>, predicates: &HashSet<u64>| {
+            let mut held: Vec<u64> = (deleted.iter())
+                .filter(|t| predicates.contains(&t[1]) && set.contains(&t[2]))
+                .map(|t| t[2])
+                .collect();
+            held.sort_unstable();
+            held.dedup();
+            held
+        };
+        let unread_held = held(&self.values.unread, compared);
+        let outside_held = held(&self.values.outside, tested);
         let mut deleted: Vec<Triple> = deleted
             .iter()
             .map(|&t| values.map(t))
@@ -1068,8 +1175,34 @@ impl Upper {
             }
         }
         deleted.truncate(kept);
+        // A literal no such fact holds any more no longer keeps the bound from excluding or from
+        // proving: its support is gone, as on a fresh load of what the commit leaves.
+        let release = |held: Vec<u64>, predicates: &HashSet<u64>| {
+            let mut released = Vec::new();
+            for o in held {
+                let reads = |n| prep.visit(n);
+                let mut kept = false;
+                for q in base.view.quads(
+                    ReadModel::Materialised,
+                    &pattern([None, None, Some(o)]),
+                    &reads,
+                ) {
+                    let q = q.map_err(|Stopped| stopped())?;
+                    if predicates.contains(&q.predicate.raw()) {
+                        kept = true;
+                        break;
+                    }
+                }
+                if !kept {
+                    released.push(o);
+                }
+            }
+            Ok::<_, GaveUp>(released)
+        };
         let mut change = Change {
             moved,
+            released: release(unread_held, compared)?,
+            outside_released: release(outside_held, tested)?,
             ..Change::default()
         };
         if inserted.is_empty() && deleted.is_empty() {
@@ -1187,7 +1320,15 @@ impl Upper {
         let version = UpperVersion {
             program: Arc::clone(&self.program),
             facts: Arc::clone(&self.facts),
-            values_unread: self.values.unread || change.noted.unread,
+            // U1's unread literals but those the change released, and the ones it read first. A
+            // released list is a sorted, deduplicated subset of its set (`held`): one stays where
+            // the set is the larger.
+            values_unread: self.values.unread_pinned
+                || change.noted.unread()
+                || self.values.unread.len() > change.released.len(),
+            values_outside: self.values.outside_pinned
+                || !change.noted.outside.is_empty()
+                || self.values.outside.len() > change.outside_released.len(),
             literals_by_value: self.values.seen.len() + change.noted.seen.len(),
             stack,
             eligible,
@@ -1202,6 +1343,8 @@ impl Upper {
             self.ground = Some(program);
         }
         self.values.absorb(change.noted);
+        self.values
+            .release(&change.released, &change.outside_released);
         self.elapsed = change.elapsed;
         self.version = version;
     }
@@ -1236,7 +1379,17 @@ impl UpperVersion {
     /// Whether U1 proves the ontology consistent (PAGOdA, Theorem 5.5 (i)): no clash, and
     /// U1 checks every `⊥` ([`bounds::Program::proves_consistency`]).
     pub fn proves_consistency(&self) -> bool {
-        self.program.proves_consistency() && self.clashes() == 0 && !self.values_unread
+        self.program.proves_consistency()
+            && self.clashes() == 0
+            && !self.values_unread
+            && !self.values_outside
+    }
+
+    /// Whether a value U1's rules compare couldn't be read ([`Values`]): it stands for itself,
+    /// so U1 may miss an equality of it with another value, and bounds no answer (a key over
+    /// it could equate two individuals U1 keeps apart).
+    pub fn values_unread(&self) -> bool {
+        self.values_unread
     }
 
     /// U1's `owl:sameAs` classes: its stack is over their representatives, each other

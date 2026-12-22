@@ -7,7 +7,7 @@
 //! [`Rule::head`]), or as Notation3 text ([`Program::to_n3`]), the store's user-rule
 //! language.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use nrese_owl::{Axiom, ClassExpr, EntityKind, NormalisedData, ObjProp, ReadView, Term};
@@ -302,6 +302,8 @@ pub struct Program {
     internal: HashSet<Term>,
     /// [`Program::compared_predicates`], read once the rules are complete.
     compared: HashSet<Term>,
+    /// [`Program::range_tested`], read once the rules are complete.
+    pub(crate) range_tested: HashSet<Term>,
 }
 
 /// A program that has no Notation3 form.
@@ -359,15 +361,77 @@ impl Program {
 
     /// The predicates whose object values the rules compare by term: in a rule body, with
     /// a constant object or an object variable another atom reads (a key's values, a
-    /// negative assertion's, a `hasValue`'s). Other objects are only carried, never
-    /// compared. The equality rules' atoms with a variable predicate join only over
-    /// `owl:sameAs`, which no literal has in U1.
+    /// negative assertion's, a `hasValue`'s), and every predicate whose object a rule
+    /// carries into a compared one's (a subproperty's values are its super-property's, so a
+    /// key on the one compares the values written on the other). Other objects are only
+    /// carried, never compared. The equality rules' atoms with a variable predicate join
+    /// only over `owl:sameAs`, which no literal has in U1.
     pub fn compared_predicates(&self) -> &HashSet<Term> {
         &self.compared
     }
 
-    /// Reads [`Program::compared_predicates`] from the rules, which must be complete.
-    pub(crate) fn find_compared(&mut self) {
+    /// The predicates whose object values a range of every value of the map tests (it holds
+    /// each of them, a value outside the map it doesn't), with every predicate whose object a
+    /// rule carries into one of them. U1 drops the test: its consistency proof stands only
+    /// while none of their objects is a literal outside the map or ill-typed, which the caller
+    /// checks over U1's closure (`Bounds::new`) or its input (the store).
+    pub fn range_tested(&self) -> &HashSet<Term> {
+        &self.range_tested
+    }
+
+    /// The predicates a rule head gives an object variable no body atom's object binds: a
+    /// value from a subject or a class membership, not one a predicate carries.
+    pub(crate) fn untracked_objects(&self) -> HashSet<Term> {
+        let mut out = HashSet::new();
+        for rule in &self.rules {
+            for head in &rule.head {
+                let [_, Slot::Const(d), value @ Slot::Var(_)] = head.0 else {
+                    continue;
+                };
+                let carried = (rule.body.iter())
+                    .any(|from| matches!(from.0, [_, Slot::Const(_), o] if o == value));
+                if !carried {
+                    out.insert(d);
+                }
+            }
+        }
+        out
+    }
+
+    /// How the rules, which must be complete, move object values between predicates: per
+    /// predicate `d`, the predicates `e` whose object a rule moves into `d`'s object
+    /// (`x e y → x d y`, a subproperty's values its super-property's); and the predicates a
+    /// rule moves an object out of an object position from (`x e y → y r x`, inverses the
+    /// reader accepts on data properties outside OWL 2 DL, or into a variable predicate).
+    pub(crate) fn value_flows(&self) -> (HashMap<Term, Vec<Term>>, HashSet<Term>) {
+        let mut into: HashMap<Term, Vec<Term>> = HashMap::new();
+        let mut escapes = HashSet::new();
+        for rule in &self.rules {
+            for from in &rule.body {
+                let [_, Slot::Const(e), value @ Slot::Var(_)] = from.0 else {
+                    continue;
+                };
+                for to in rule.head.iter().filter(|to| to.0.contains(&value)) {
+                    match to.0 {
+                        [s, Slot::Const(d), _] if s != value => {
+                            if d != e {
+                                into.entry(d).or_default().push(e);
+                            }
+                        }
+                        _ => {
+                            escapes.insert(e);
+                        }
+                    }
+                }
+            }
+        }
+        (into, escapes)
+    }
+
+    /// Reads [`Program::compared_predicates`] from the rules, which must be complete: the
+    /// predicates a rule body compares, then every predicate whose values `into`
+    /// ([`Program::value_flows`]) moves into one of them.
+    pub(crate) fn find_compared(&mut self, into: &HashMap<Term, Vec<Term>>) {
         let mut compared = HashSet::new();
         for rule in &self.rules {
             for (i, atom) in rule.body.iter().enumerate() {
@@ -387,9 +451,36 @@ impl Program {
                 }
             }
         }
+        // A value a rule carries into a compared predicate's object is compared there, so the
+        // predicate it came from is compared too.
+        close_over(&mut compared, into);
         self.compared = compared;
     }
+}
 
+#[cfg(test)]
+thread_local! {
+    /// The edges [`close_over`] followed on this thread: what a test bounds its work by.
+    pub(crate) static CLOSE_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `set` with every predicate whose values `into` ([`Program::value_flows`]) moves into one
+/// of its members, directly or through others: one worklist, each edge followed once, so the
+/// cost is the edges', whatever order the rules come in.
+pub(crate) fn close_over(set: &mut HashSet<Term>, into: &HashMap<Term, Vec<Term>>) {
+    let mut todo: Vec<Term> = set.iter().copied().collect();
+    while let Some(d) = todo.pop() {
+        for &e in into.get(&d).into_iter().flatten() {
+            #[cfg(test)]
+            CLOSE_STEPS.with(|steps| steps.set(steps.get() + 1));
+            if set.insert(e) {
+                todo.push(e);
+            }
+        }
+    }
+}
+
+impl Program {
     /// Whether a clash-free U1 proves the ontology consistent (PAGOdA, Theorem 5.5 (i)):
     /// U1 covers every axiom but for the values it invents ([`INVENTED_VALUE`]), checks
     /// every clause's `⊥`, and nothing was left out.
