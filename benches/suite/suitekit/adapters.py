@@ -37,7 +37,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from . import hosts, ns
@@ -398,6 +398,12 @@ class Adapter:
     def serve(self, ctx: Context, store: str, regime: str) -> Endpoint:
         raise NotImplementedError
 
+    def after_load(self, ctx: Context, what: str, spec: Spec) -> str:
+        """A step the system's documentation runs once the data is loaded, timed apart from the load: what the
+        load's note says of it."""
+        done = ctx.runtime.run(spec, ctx.logs / f"{what.split()[-1]}.log", ctx.timeout_s)
+        return f"{what} after it, {done.ms:.0f} ms{'' if done.ok else ', FAILED'}, not in this time"
+
     def start(self, ctx: Context, spec: Spec, endpoint: Endpoint, timeout_s: float | None = None) -> Endpoint:
         """Starts a server and waits until its endpoint answers; sets restart_ms."""
         started = time.monotonic()
@@ -490,7 +496,8 @@ class Nrese(Adapter):
         return Step(measured,
                     asserted=last_int(r"bulk load complete.*?inserted=(\d+)", text),
                     inferred=last_int(r"inferred stack rematerialised.*?inferred=(\d+)", text),
-                    note="reasoning included in the load" if regime != "none" else "")
+                    note=("reasoning included in the load; " if regime != "none" else "") +
+                    "load time: container start, parsing, the indexes, a synced checkpoint, the planner's statistics")
 
     def serve(self, ctx, store, regime):
         port = ctx.listen(8080)
@@ -611,7 +618,8 @@ class Qlever(Adapter):
         spec = Spec(ctx.name("load"), self.images(ctx)[0], ["sh", "-c", script, "sh", *inputs], env,
                     mounts=ctx.mounts(Mount(store, "/index", readonly=False)), workdir="/index",
                     user="root", memory=ctx.memory)
-        return Step(ctx.runtime.run(spec, ctx.logs / "load.log", ctx.timeout_s))
+        return Step(ctx.runtime.run(spec, ctx.logs / "load.log", ctx.timeout_s),
+                    note="load time: container start, parsing, all six permutations, the pattern index")
 
     def serve(self, ctx, store, regime):
         port = ctx.listen(7001)
@@ -656,7 +664,13 @@ class Oxigraph(Adapter):
         spec = Spec(ctx.name("load"), self.images(ctx)[0], ["load", "--location", "/store", *files],
                     mounts=ctx.mounts(Mount(store, "/store", readonly=False)), entrypoint=True,
                     memory=ctx.memory)
-        return Step(ctx.runtime.run(spec, ctx.logs / log_name, ctx.timeout_s))
+        loaded = ctx.runtime.run(spec, ctx.logs / log_name, ctx.timeout_s)
+        note = "load time: container start, parsing, all indexes"
+        if loaded.ok:
+            # Its README: after the last load, to compact the database and refresh the optimizer's statistics.
+            note += "; " + self.after_load(ctx, "oxigraph optimize", replace(
+                spec, name=ctx.name("optimize"), command=["optimize", "--location", "/store"]))
+        return Step(loaded, note=note)
 
     def serve(self, ctx, store, regime):
         port = ctx.listen(7878)
@@ -702,7 +716,14 @@ class Jena(Adapter):
                        ["tdb2.tdbloader", "--loader=parallel", "--loc", "/store/db", *inputs])
             spec = Spec(ctx.name("load"), self.image(ctx), command, env,
                         ctx.mounts(Mount(store, "/store", readonly=False)), memory=ctx.memory)
-            return Step(ctx.runtime.run(spec, ctx.logs / "load.log", ctx.timeout_s))
+            loaded = ctx.runtime.run(spec, ctx.logs / "load.log", ctx.timeout_s)
+            note = "load time: container and JVM start, parsing, the node table, the triple indexes"
+            if loaded.ok and all_ntriples(inputs):
+                # Its optimizer page (https://jena.apache.org/documentation/tdb/optimizer.html): load, then tdbstats, its
+                # output moved into the database once whole. It reads the default graph, so not for quads.
+                note += "; " + self.after_load(ctx, "tdb2.tdbstats", replace(spec, name=ctx.name("stats"), command=[
+                    "sh", "-c", "tdb2.tdbstats --loc /store/db > /store/stats.opt && mv /store/stats.opt /store/db/Data-0001/"]))
+            return Step(loaded, note=note)
         # A rule reasoner over an in-memory model: Fuseki reads the data at start-up, the
         # rules run when the model is first asked (the count).
         reasoner = JENA_REASONERS[regime] or ctx.setting("JENA_OWL_REASONER", "OWLMicroFBRuleReasoner")
@@ -775,7 +796,7 @@ class Jena(Adapter):
 
 VIRTUOSO_ENV = {
     "DBA_PASSWORD": "bench",
-    "VIRT_PARAMETERS_DIRSALLOWED": "., /data, /rggs, /work, ../vad, /usr/share/proj",
+    "VIRT_PARAMETERS_DIRSALLOWED": "., /data, /database, /rggs, /work, ../vad, /usr/share/proj",
     # Complete results: no row cap, no cost-based rejection.
     "VIRT_SPARQL_RESULTSETMAXROWS": "1000000000",
     "VIRT_SPARQL_MAXQUERYEXECUTIONTIME": "0",
@@ -790,7 +811,7 @@ VIRTUOSO_BUFFERS = {2: (170000, 130000), 4: (340000, 250000), 8: (680000, 500000
 
 
 class Virtuoso(Adapter):
-    """Loads through its running server: ld_dir, six loaders, checkpoint (start-up excluded)."""
+    """Loads through its running server: ld_dir, its loaders, checkpoint (start-up excluded)."""
 
     key = "virtuoso"
 
@@ -831,6 +852,22 @@ class Virtuoso(Adapter):
     def isql(self, ctx, command: str) -> tuple[int, str]:
         return ctx.runtime.exec(self.server, ["isql", "1111", "dba", "bench", f"exec={command}"], ctx.timeout_s)
 
+    def parts(self, ctx, inputs: list[str], loaders: int) -> list[tuple[str, str]]:
+        """Directory and mask of what each input is loaded from. One loader reads one file, so the bulk loader guide
+        (https://vos.openlinksw.com/dataspace/owiki/wiki/VOS/VirtBulkRDFLoader) splits a data set into several:
+        N-Triples, cut at line ends into a part for each loader, in the database's directory. A file with blank
+        nodes stays whole, as a label names one node within its file only."""
+        out = []
+        for n, path in enumerate(inputs):
+            directory, file = path.rsplit("/", 1)
+            cut = f"/database/parts/{n}"
+            if loaders > 1 and path.endswith(".nt") and ctx.runtime.exec(self.server, [
+                    "sh", "-c", f"! grep -q -m1 '_:' {path} && mkdir -p {cut} && split -n l/{loaders} "
+                                f"--additional-suffix=.nt {path} {cut}/part-"], ctx.timeout_s)[0] == 0:
+                directory, file = cut, "*.nt"
+            out.append((directory, file))
+        return out
+
     def load(self, ctx, store, inputs, regime):
         self.server = ctx.runtime.start(self.spec(ctx, ctx.name("load"), store), ctx.logs / "load-server.log")
         deadline = time.monotonic() + 600
@@ -839,19 +876,24 @@ class Virtuoso(Adapter):
                 self.stop(ctx)
                 return Step(Measured(0.0, None, 1), note="the server didn't start")
             time.sleep(0.3)
+        # The guide's most: cores / 2.5.
+        loaders = max(1, int(float(ns.declared_cpus() or ctx.setting("DOCKER_CPUS") or os.cpu_count() or 1) / 2.5))
+        parts = self.parts(ctx, inputs, loaders)
         started = time.monotonic()
         output = []
-        for path in inputs:
-            directory, file = path.rsplit("/", 1)
+        for directory, file in parts:
             output.append(self.isql(ctx, f"ld_dir('{directory}', '{file}', 'http://bench');")[1])
-        with ThreadPoolExecutor(6) as pool:
-            output += [r[1] for r in pool.map(lambda _: self.isql(ctx, "rdf_loader_run();"), range(6))]
+        with ThreadPoolExecutor(loaders) as pool:
+            output += [r[1] for r in pool.map(lambda _: self.isql(ctx, "rdf_loader_run();"), range(loaders))]
         rc, text = self.isql(ctx, "checkpoint;")
         output.append(text)
         ms = (time.monotonic() - started) * 1000
         hosts.evidence_path(ctx.logs / "load.log").write_text("\n".join(output), encoding="utf-8")
+        ctx.runtime.exec(self.server, ["sh", "-c", "rm -rf /database/parts"], ctx.timeout_s)
         peak, kind, memory_note = self.stop_memory(ctx)
-        return Step(Measured(ms, peak, rc, memory_kind=kind, memory_note=memory_note), note="server start-up excluded")
+        return Step(Measured(ms, peak, rc, memory_kind=kind, memory_note=memory_note),
+                    note=f"load time: parsing, all indexes, the checkpoint, by {loaders} loaders; not in it: the server's "
+                         f"start and cutting {sum(file == '*.nt' for _, file in parts)} of {len(inputs)} files into parts")
 
     def serve(self, ctx, store, regime):
         port = ctx.listen(8890, fixed=True)
