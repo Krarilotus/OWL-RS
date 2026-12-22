@@ -221,3 +221,265 @@ fn a_preflight_memory_refusal_is_told_alike_to_a_restricted_writer() {
     );
     assert_eq!(format!("{:?}", refused(&restricted())), format!("{told:?}"));
 }
+
+/// The limit a request with no limit of its own is told: the queries' pool, its 64 KiB.
+const POOL: usize = QUERY_MEMORY;
+/// A request's own limit, below the pool's.
+const OWN: usize = 48 * 1024;
+/// The process's limit, above the pool's.
+const PROCESS: usize = 1 << 20;
+
+/// A store over `runtime` (a process of [`PROCESS`] and a pool of [`POOL`]), holding `n`
+/// subjects of ex:p in ex:g, read under no memory watch of its own.
+fn store_on(runtime: &Arc<crate::Runtime>, n: usize) -> Arc<StoreService> {
+    let config = StoreConfig {
+        process_memory_bytes: ProcessMemory::Bytes(0),
+        ..StoreConfig::in_memory()
+    };
+    let store = Arc::new(StoreService::with_runtime(config, Arc::clone(runtime)).expect("store"));
+    let dir = tempfile::tempdir().expect("dir");
+    let file = dir.path().join("seed.trig");
+    let data: String = (0..n)
+        .map(|i| format!("<{EX}s{i}> <{EX}p> <{EX}o{i}> . "))
+        .collect();
+    std::fs::write(&file, format!("<{EX}g> {{ {data} }}")).expect("seed file");
+    store
+        .bulk_load(&BulkLoadRequest {
+            files: vec![file],
+            replace: false,
+            graph: GraphTarget::DefaultGraph,
+            invalid: None,
+        })
+        .expect("seed load");
+    store
+}
+
+fn runtime() -> Arc<crate::Runtime> {
+    Arc::new(crate::Runtime::new(PROCESS as u64, POOL))
+}
+
+/// `bytes` held of `budget` by another holder, as long as the result lives.
+fn held_of(
+    budget: Arc<nrese_exec::SharedBudget>,
+    bytes: usize,
+) -> (nrese_exec::Envelope, nrese_exec::Reservation) {
+    let other = nrese_exec::Envelope::new(None, Some(budget));
+    let mut held = nrese_exec::Reservation::new(Arc::new(other.part()));
+    held.charge(bytes).expect("room for the other holder");
+    (other, held)
+}
+
+/// The query's refusal for `scope`, with the request's own limit `limit`, at its
+/// preparation or its run.
+fn read_refusal(
+    store: &StoreService,
+    query: &str,
+    scope: ReadScope,
+    limit: Option<usize>,
+) -> StoreError {
+    let mut request = crate::SparqlQueryRequest::new(query, scope);
+    request.memory_limit = limit;
+    let prepared = match store.prepare_query(&request) {
+        Ok(prepared) => prepared,
+        Err(refused) => return refused,
+    };
+    store
+        .run_query(&prepared, &crate::CancellationToken::new(), std::io::sink())
+        .expect_err("refused")
+}
+
+/// The join of [`forty`]'s product, past every limit here.
+fn join() -> String {
+    format!(
+        "SELECT * WHERE {{ GRAPH <{EX}g> {{ ?a <{EX}p> ?x . ?b <{EX}p> ?y . ?c <{EX}p> ?z }} }}"
+    )
+}
+
+/// Whether `refusal` is a memory refusal with the amounts a reader of every graph is told,
+/// a join's (`rows`) or an ordinary charge's.
+fn full(refusal: &StoreError, join: bool) -> bool {
+    matches!(
+        refusal,
+        StoreError::SparqlEvaluation(nrese_sparql::QueryEvaluationError::MemoryLimit(amounts))
+            if amounts.rows.is_some() == join
+    )
+}
+
+/// Parent failure: a restricted reader's join, with a limit of its own, is told that limit
+/// whether its own envelope binds or the queries' pool does, which another holder's load
+/// decides; a reader of every graph, the control, is told the join's diagnostic.
+#[test]
+fn a_join_refusal_is_told_alike_whichever_of_request_and_pool_binds() {
+    let runtime = runtime();
+    let store = store_on(&runtime, 40);
+    let told = |load: usize| {
+        let _other = held_of(runtime.query_pool().expect("pool").clone(), load);
+        assert!(full(
+            &read_refusal(&store, &join(), ReadScope::All, Some(OWN)),
+            true
+        ));
+        read_refusal(&store, &join(), restricted().read, Some(OWN))
+    };
+    let (envelope, pool) = (told(0), told(POOL - 16 * 1024));
+    assert!(
+        matches!(
+            envelope,
+            StoreError::MemoryLimitWithoutAmounts {
+                limit: Some(OWN),
+                shared: false
+            }
+        ),
+        "{envelope:?}"
+    );
+    assert_eq!(format!("{pool:?}"), format!("{envelope:?}"));
+}
+
+/// Parent failure: with no limit of its own, a restricted reader's join is told the
+/// queries' pool whether the pool binds or the process does, which maintenance's load
+/// decides: two shared levels, two configured limits, one refusal class.
+#[test]
+fn a_join_refusal_is_told_alike_whichever_shared_level_binds() {
+    let runtime = runtime();
+    let store = store_on(&runtime, 40);
+    let told = |load: usize| {
+        let _maintenance = held_of(runtime.memory().expect("process"), load);
+        read_refusal(&store, &join(), restricted().read, None)
+    };
+    let (pool, process) = (told(0), told(PROCESS - 16 * 1024));
+    assert!(
+        matches!(
+            pool,
+            StoreError::MemoryLimitWithoutAmounts {
+                limit: Some(POOL),
+                shared: true
+            }
+        ),
+        "{pool:?}"
+    );
+    assert_eq!(format!("{process:?}"), format!("{pool:?}"));
+}
+
+/// Parent failure: an ordinary charge's refusal, a scan's columns past the room left, with
+/// no limit of its own, is told a restricted reader alike whether the queries' pool
+/// refuses it or the process does, which other holders' loads decide (all of a level's
+/// room held); a reader of every graph, the control, is told the charge's amounts, the
+/// refusing level's limit among them.
+#[test]
+fn an_ordinary_refusal_is_told_alike_whichever_level_refuses() {
+    let runtime = runtime();
+    let store = store_on(&runtime, 400);
+    let scan = format!("SELECT * WHERE {{ GRAPH <{EX}g> {{ ?s ?p ?o }} }}");
+    let told = |level: Arc<nrese_exec::SharedBudget>, limit: usize| {
+        let _other = held_of(Arc::clone(&level), limit - level.used());
+        let amounts = match read_refusal(&store, &scan, ReadScope::All, None) {
+            StoreError::SparqlEvaluation(nrese_sparql::QueryEvaluationError::MemoryLimit(
+                amounts,
+            )) if amounts.rows.is_none() => amounts,
+            other => panic!("{other:?}"),
+        };
+        (
+            amounts.limit,
+            read_refusal(&store, &scan, restricted().read, None),
+        )
+    };
+    let pool = told(runtime.query_pool().expect("pool").clone(), POOL);
+    let ((pool_limit, pool), (process_limit, process)) =
+        (pool, told(runtime.memory().expect("process"), PROCESS));
+    assert_eq!((pool_limit, process_limit), (POOL, PROCESS));
+    assert!(
+        matches!(
+            pool,
+            StoreError::MemoryLimitWithoutAmounts {
+                limit: Some(POOL),
+                shared: true
+            }
+        ),
+        "{pool:?}"
+    );
+    assert_eq!(format!("{process:?}"), format!("{pool:?}"));
+}
+
+/// Parent failure: a query whose parse outgrows its own limit is refused at its
+/// preparation, before any run: a restricted reader is told that limit and the class, no
+/// bytes held or asked for; a reader of every graph, the control, is told them.
+#[test]
+fn a_refused_parse_is_told_to_a_restricted_reader_without_amounts() {
+    let runtime = runtime();
+    let store = store_on(&runtime, 1);
+    // The parse charges the IRIs it builds from prefixed names.
+    let values: String = (0..5_000).map(|i| format!(" e:u{i}")).collect();
+    let query =
+        format!("PREFIX e: <http://e/> SELECT * WHERE {{ VALUES ?u {{{values} }} ?u ?p ?o }}");
+    let full = read_refusal(&store, &query, ReadScope::All, Some(1024));
+    assert!(
+        matches!(
+            &full,
+            StoreError::SparqlEvaluation(nrese_sparql::QueryEvaluationError::MemoryLimit(_))
+        ),
+        "{full:?}"
+    );
+    let restricted = read_refusal(&store, &query, restricted().read, Some(1024));
+    assert!(
+        matches!(
+            restricted,
+            StoreError::MemoryLimitWithoutAmounts {
+                limit: Some(1024),
+                shared: false
+            }
+        ),
+        "{restricted:?}"
+    );
+}
+
+/// Parent failure: a read on pending operations whose update's parse outgrows the
+/// update's own limit is refused before the read runs: a restricted reader is told the
+/// update's limit and the class, no bytes held or asked for; a reader of every graph, the
+/// control, is told them.
+#[test]
+fn a_refused_pending_parse_is_told_to_a_restricted_reader_without_amounts() {
+    let runtime = runtime();
+    let store = store_on(&runtime, 1);
+    // The parse charges the IRIs it builds from prefixed names.
+    let data: String = (0..2_000)
+        .map(|i| format!("e:s{i} e:p e:o{i} . "))
+        .collect();
+    let mut update = SparqlUpdateRequest::new(format!(
+        "PREFIX e: <http://e/> INSERT DATA {{ GRAPH <{EX}g> {{ {data}}} }}"
+    ));
+    update.memory_limit = Some(1024);
+    let pending = crate::StatementsRequest::new(vec![crate::StatementOp::Update(update)]);
+    let read = |scope: ReadScope| {
+        let request = crate::SparqlQueryRequest::new(
+            format!("ASK {{ GRAPH <{EX}g> {{ ?s ?p ?o }} }}"),
+            scope,
+        );
+        let prepared = store.prepare_query(&request).expect("prepared");
+        store
+            .run_query_pending(
+                &pending,
+                &prepared,
+                &crate::CancellationToken::new(),
+                std::io::sink(),
+            )
+            .expect_err("refused")
+    };
+    let full = read(ReadScope::All);
+    assert!(
+        matches!(
+            &full,
+            StoreError::SparqlEvaluation(nrese_sparql::QueryEvaluationError::MemoryLimit(_))
+        ),
+        "{full:?}"
+    );
+    let restricted = read(restricted().read);
+    assert!(
+        matches!(
+            restricted,
+            StoreError::MemoryLimitWithoutAmounts {
+                limit: Some(1024),
+                shared: false
+            }
+        ),
+        "{restricted:?}"
+    );
+}
