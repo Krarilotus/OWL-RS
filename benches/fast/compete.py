@@ -45,6 +45,7 @@ import statistics
 import subprocess
 import sys
 import time
+import tomllib
 from pathlib import Path
 
 import fast
@@ -62,7 +63,8 @@ DL_MEMORY_GB = 10
 SUITE_SYSTEMS = {"qlever", "oxigraph", "virtuoso", "jena", "rdf4j", "nemo", "owlrl",
                  "graphdb", "rdfox", "anzograph", "stardog"}
 DL_SYSTEMS = {"hermit", "openllet", "konclude", "elk"}
-LICENSED = {"graphdb", "rdfox", "stardog", "anzograph"}
+LICENSED = {name for name, system in tomllib.loads((fast.ROOT / "benches/suite/systems.toml").read_text(encoding="utf-8")).items()
+            if system.get("publish") == "permission"}
 # A queue job's results directory when it runs as one (the measurement queue before the fleet), else here.
 def results_home() -> Path:
     private = fast.hosts.private_session()

@@ -43,7 +43,7 @@ Results: one record per run in [../runs/](../runs/README.md).
 | QLever 0.7.0 | `adfreiburg/qlever:0.7.0` | `qlever-index -p true` |
 | Jena 6.3.0 TDB2 (Fuseki) | `nrese-bench/jena:6.3.0` (`jena/Dockerfile`) | `tdb2.tdbloader --loader=parallel` |
 | Oxigraph 0.5.14 | `ghcr.io/oxigraph/oxigraph:0.5.14` | `oxigraph load` |
-| Virtuoso 7.2.17 Open Source | `openlink/virtuoso-opensource-7:7.2.17` | `ld_dir` + 6 × `rdf_loader_run` + `checkpoint`, excluding server start-up |
+| Virtuoso 7.2.17 Open Source | `openlink/virtuoso-opensource-7:7.2.17` | `ld_dir` + `rdf_loader_run` by the guide's cores / 2.5 loaders, N-Triples cut into a part for each, + `checkpoint`, excluding server start-up and the cutting |
 | MillenniumDB 1.1.1 | `nrese-bench/millenniumdb:f1141c3` (`millenniumdb/Dockerfile`) | `mdb import` |
 
 Pin changes (a result is shown only beside results under the same pins):

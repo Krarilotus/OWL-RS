@@ -625,8 +625,7 @@ class Qlever(Adapter):
     def serve(self, ctx, store, regime):
         port = ctx.listen(7001)
         # Cache off: `-k 0`, no entries (size caps alone would still keep every small
-        # result, such as a count, so a repeated run would be a cache hit). On: QLever's
-        # default cache.
+        # result, such as a count, so a repeated run would be a cache hit). On: bounded below.
         cache = ["-k", "0"] if ctx.cache == "off" else []
         # Queries answered at once (`-j`, --num-simultaneous-queries; QLever's own default
         # is 1): QLEVER_SIMULTANEOUS_QUERIES, 8 unless set (the concurrency case's defaults
@@ -634,7 +633,7 @@ class Qlever(Adapter):
         simultaneous = ctx.setting("QLEVER_SIMULTANEOUS_QUERIES", "8")
         # The memory of queries and cache together (`-m`, MEMORY_FOR_QUERIES of a Qleverfile) and, with the cache on,
         # the cache's part of it (`-c`, CACHE_MAX_SIZE; both as `qlever-server --help` has them): QLEVER_MEMORY and
-        # QLEVER_CACHE_MAX_SIZE, else three quarters and one quarter of the container's.
+        # QLEVER_CACHE_MAX_SIZE, else three quarters (at most 16 GB) and one quarter (at most 30 GB) of the container's.
         if ctx.cache != "off":
             cache = ["-c", ctx.setting("QLEVER_CACHE_MAX_SIZE", ctx.within(2 / 8, 30))]
         spec = Spec(ctx.name("serve"), self.images(ctx)[0],
