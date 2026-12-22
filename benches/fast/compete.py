@@ -52,7 +52,7 @@ import fast
 from suitekit.answers import UNCHECKED, TimingVerdicts, timed as answer_timed
 from suitekit.workloads import FAST_REGIMES, fast_data_name
 from suitekit.summary import summarise
-from suitekit.versus import answer_verdicts, reasons_when_asked, until_answered, waits_on_the_connection
+from suitekit.versus import answer_verdicts, reasons_when_asked, until_answered
 
 TOOLBOX = fast.ROOT / ".cache/bench-toolbox"  # tools installed on this machine: their images stay
 DL_TIMEOUT_S = 120  # per task of a DL comparison, on both sides; a case's own limit where that is longer
@@ -105,6 +105,8 @@ def runner(case: dict, system: str, semantics: str, licensed: bool = False) -> t
     hang = (case.get("hangs") or {}).get(f"{system}:{semantics}")
     if hang:
         return None, f"hangs: {hang}"  # known to hang: recorded as such, not run again
+    if why := (case.get("not_run") or {}).get(f"{system}:{semantics}"):
+        return None, why  # the case says why the pair gives no fair measurement yet
     if system in LICENSED and not licensed:
         return None, "licensed; fast.py compete --licensed"
     if system in DL_SYSTEMS and semantics in ("dl", "el"):
@@ -396,8 +398,6 @@ def verdicts(summary: dict[str, dict], ran: dict | None = None) -> dict[str, dic
              "nrese_load_ms": nrese.get("load_ms"), "nrese_load_holds": load_holds(nrese),
              "statements": s.get("statements"), "nrese_statements": nrese.get("statements"),
              "publish": s["publish"], "notes": s["notes"][:3]}
-        if waiting := [q for q, found in s["queries"].items() if waits_on_the_connection(system, found["rows"], found.get("median_ms"))]:
-            v["notes"].append("about 40 ms of these are the reused connection's, no ratio: " + ", ".join(waiting))
         if reasons_when_asked(system, s.get("regime") or ""):
             # Its rules are in neither its load nor the sums above: comparable is the time until all is answered once.
             v |= {"until_answered_ms": s["until_answered_ms"], "nrese_until_answered_ms": nrese["until_answered_ms"],

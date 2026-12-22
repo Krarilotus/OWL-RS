@@ -1844,6 +1844,7 @@ check = { "q.name.rows" = 1 }
 route = {}
 cap_gb = 6
 systems = ["virtuoso:plain", "qlever:plain", "oxigraph:plain", "jena:plain"]
+not_run = { "qlever:plain" = "its small answers wait on a reused connection, and both ways of measuring that are not yet there" }
 home_turf = "virtuoso"
 
 # --- services ----------------------------------------------------------------------------------
@@ -2604,6 +2605,7 @@ route = {}
 cap_gb = 6
 systems = ["qlever:plain", "virtuoso:plain", "oxigraph:plain", "jena:plain"]
 tracks = { defaults = { QLEVER_SIMULTANEOUS_QUERIES = "1", VIRTUOSO_SERVER_THREADS = "10" }, best = { QLEVER_SIMULTANEOUS_QUERIES = "16" } }
+not_run = { "qlever:plain" = "its small answers wait on a reused connection, and both ways of measuring that are not yet there" }
 home_turf = "qlever"
 
 [[case]]

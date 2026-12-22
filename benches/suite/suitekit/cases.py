@@ -86,7 +86,7 @@ KEYS = {
     # what a right answer and the right route are
     "check", "pinned", "route", "expect", "reference", "outcome", "known", "frontier",
     # the comparators
-    "systems", "home_turf", "rewrite", "hangs", "settings", "tracks", "guards",
+    "systems", "home_turf", "rewrite", "hangs", "not_run", "settings", "tracks", "guards",
     # a release-gate baseline whose product lacks what the case needs (release_gate.py family_of)
     "absent",
     # a classifier tool's phases the case is compared by, where the tool can't resolve the others
@@ -181,9 +181,10 @@ def problems(cases: list[dict], systems: dict, workloads: dict | None = None,
                 out.append(f"{where}: comparator {entry!r}: semantics {semantics!r} is not one of "
                            f"{', '.join(sorted(COMPARATOR_SEMANTICS))}")
             compared.add(system)
-        for entry in c.get("hangs") or {}:
-            if entry not in c["systems"]:
-                out.append(f"{where}: hangs names {entry!r}, which isn't among its systems")
+        for field in ("hangs", "not_run"):
+            for entry in c.get(field) or {}:
+                if entry not in c["systems"]:
+                    out.append(f"{where}: {field} names {entry!r}, which isn't among its systems")
         if not all(isinstance(v, str) for v in (c.get("settings") or {}).values()):
             out.append(f"{where}: settings: the suite's environment, NAME = \"VALUE\"")
         turf = c.get("home_turf")
