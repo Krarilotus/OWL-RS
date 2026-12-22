@@ -74,6 +74,48 @@ fn lower_true_ask_evaluates_once_and_delivers_that_result() {
         .with(|n| assert_eq!(n.get(), 1, "upper was never evaluated"));
 }
 
+/// Beside a data value U1 invents (`C9 ⊑ ∃d.xsd:integer`, its only gap): a read of `B`, which
+/// U1's union puts `:a` in, evaluates L and U1 once each and puts `:a` to the exact engines,
+/// which refute it; a read of `C9`, which U1 adds nothing to, is streamed over L with no bound
+/// evaluated.
+#[test]
+fn beside_an_invented_value_only_a_read_with_candidates_evaluates_the_bounds() {
+    let invented = "<urn:test:C9> <http://www.w3.org/2000/01/rdf-schema#subClassOf> [ \
+        a owl:Restriction ; owl:onProperty :d ; \
+        owl:someValuesFrom <http://www.w3.org/2001/XMLSchema#integer> ] . \
+        :d a owl:DatatypeProperty . :x a :C9 .";
+    let store = lower_true_store_with(crate::StoreConfig::in_memory(), invented);
+    let run = |query: &str| {
+        let request = crate::SparqlQueryRequest::all(query);
+        let prepared = store.prepare_query(&request).unwrap();
+        crate::query_executor::BOUND_EVALUATIONS.with(|n| n.set(0));
+        let outcome = answer(
+            &store,
+            Revision::Committed(&store.engine().snapshot()),
+            &prepared,
+            &CancellationToken::new(),
+            &nrese_exec::Envelope::unlimited(),
+            DlAnswers::CertainWhereComplete,
+            None,
+        )
+        .unwrap();
+        let evaluated = crate::query_executor::BOUND_EVALUATIONS.with(|n| n.get());
+        (outcome, evaluated)
+    };
+    let (outcome, evaluated) = run("SELECT ?x { ?x a <urn:test:B> }");
+    let Outcome::Answers(_, status, detail) = outcome else {
+        panic!("the candidate :a is decided")
+    };
+    assert_eq!((detail.refuted, evaluated), (1, 2), "{:?}", detail.paths);
+    assert!(!status.complete);
+    let (outcome, evaluated) = run("SELECT ?x { ?x a <urn:test:C9> }");
+    let Outcome::Stream(status, _, _) = outcome else {
+        panic!("streamed over L")
+    };
+    assert_eq!(evaluated, 0, "no bound evaluated");
+    assert!(!status.complete);
+}
+
 #[test]
 fn retained_dl_answers_honor_reporting_cancellation_before_writing() {
     let store = lower_true_store();
