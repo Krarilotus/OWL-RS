@@ -23,6 +23,21 @@ use super::StoreService;
 ///     let _ = nrese_store::SystemStore(repository);
 /// }
 /// ```
+///
+/// Nor does it give a repository's store: a repository's store is cloned, a system store
+/// is not reached through.
+///
+/// ```no_run
+/// fn clone(repository: &nrese_store::StoreService) {
+///     let _: nrese_store::StoreService = nrese_store::StoreService::clone(repository);
+/// }
+/// ```
+///
+/// ```compile_fail
+/// fn clone(system: nrese_store::SystemStore) {
+///     let _: nrese_store::StoreService = nrese_store::StoreService::clone(&*system);
+/// }
+/// ```
 #[derive(Clone)]
 pub struct SystemStore(StoreService);
 
@@ -64,3 +79,7 @@ impl std::ops::Deref for SystemStore {
         &self.0
     }
 }
+
+#[cfg(test)]
+#[path = "system_store_tests.rs"]
+mod tests;
