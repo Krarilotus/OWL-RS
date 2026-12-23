@@ -66,6 +66,8 @@ impl Context<'_> {
         let admission = self.snapshot.admission();
         let cache = ResultCache::for_admission(&shared, admission, &self.memory);
         let mut encoder = Encoder::default();
+        // What follows takes less than 64 bytes, but for lists of graphs.
+        encoder.bytes.reserve_exact(fixed.len() + 64);
         encoder.bytes.extend_from_slice(&fixed);
         encoder.tag(self.model as u8);
         // Every graph, the listed ones, or every graph but the listed ones: each told apart
@@ -134,9 +136,10 @@ impl Context<'_> {
     }
 
     /// An encoder holding the start of every key of this context: its options and the
-    /// active graph.
-    fn key_start(&self, scope: &CacheScope) -> Encoder {
+    /// active graph. Its room is reserved once, `weight` bytes, no more than its key was charged.
+    fn key_start(&self, scope: &CacheScope, weight: usize) -> Encoder {
         let mut encoder = Encoder::default();
+        encoder.bytes.reserve_exact(weight);
         encoder.bytes.extend_from_slice(&scope.context);
         match &*self.graph.borrow() {
             GraphScope::Default => encoder.tag(b'd'),
@@ -161,8 +164,9 @@ impl Context<'_> {
         &self,
         scope: &CacheScope,
         pattern: &GraphPattern,
+        weight: usize,
     ) -> Option<(Arc<[u8]>, Vec<Variable>)> {
-        let mut encoder = self.key_start(scope);
+        let mut encoder = self.key_start(scope, weight);
         encoder.pattern(pattern).ok()?;
         Some((encoder.bytes.into(), encoder.vars))
     }
@@ -209,7 +213,7 @@ impl Context<'_> {
                 None => self.eval_operator(pattern),
             };
         }
-        let Some((key, vars)) = self.cache_key(scope, pattern) else {
+        let Some((key, vars)) = self.cache_key(scope, pattern, weight) else {
             if pin.is_some() {
                 return Err(QueryEvaluationError::Argument(
                     "the query can't be pinned: it calls RAND, NOW, UUID, STRUUID or BNODE, \
@@ -428,13 +432,15 @@ impl Context<'_> {
 /// (parts of renamed queries share answers), but these bytes hold the names in their header.
 /// `None` if the query isn't cached (no cache, a volatile query, pre-bound variables). These
 /// are its part bytes: the cache keys them by the admission's snapshot. The mode the query is
-/// evaluated in ([`Context::for_query`]) is not among them: it follows from them.
+/// evaluated in ([`Context::for_query`]) is not among them: it follows from them. `weight` is
+/// what the caller charged for them.
 pub(crate) fn output_key(
     snapshot: &nrese_engine::Snapshot,
     query: &nrese_sparql_syntax::Query,
     options: &crate::QueryOptions,
     format: &str,
     context: &[u8],
+    weight: usize,
 ) -> Option<Arc<[u8]>> {
     use nrese_sparql_syntax::Query;
     if options.pre_bound.is_some() {
@@ -454,7 +460,7 @@ pub(crate) fn output_key(
         return None;
     }
     let scope = ctx.cache.as_ref()?;
-    let mut encoder = ctx.key_start(scope);
+    let mut encoder = ctx.key_start(scope, weight);
     encoder.tag(b'S');
     // The answer is the context's reading of `snapshot`, which the cache keys it by: where
     // the context reads another view of it (canonical answers read a view with an identity
@@ -611,7 +617,7 @@ impl Context<'_> {
                     .iter()
                     .map(|(_, read)| keys.applies_from(read))
                     .collect();
-                let mut encoder = self.key_start(scope);
+                let mut encoder = self.key_start(scope, 0);
                 encoder.tag(b'Q');
                 let start = encoder.bytes.len();
                 let mut link = [0u8; 32];
@@ -798,7 +804,7 @@ mod tests {
             let query = SparqlParser::new()
                 .parse_query(&format!("SELECT ?s WHERE {{ ?s <urn:ex:p> {object} }}"))
                 .unwrap();
-            super::output_key(&snapshot, &query, &options, "text/csv", b"").unwrap()
+            super::output_key(&snapshot, &query, &options, "text/csv", b"", 0).unwrap()
         };
         assert_ne!(key("?term"), key("_:term"));
         assert_eq!(key("_:term"), key("_:renamed"));
@@ -827,9 +833,9 @@ mod tests {
             result_cache: Some(std::sync::Arc::new(ResultCache::new(1 << 20))),
             ..QueryOptions::default()
         };
-        let plain = super::output_key(&snapshot, &query, &options, "text/csv", b"").unwrap();
+        let plain = super::output_key(&snapshot, &query, &options, "text/csv", b"", 0).unwrap();
         options.dataset.as_mut().unwrap().include_scoped_inference();
-        let scoped = super::output_key(&snapshot, &query, &options, "text/csv", b"").unwrap();
+        let scoped = super::output_key(&snapshot, &query, &options, "text/csv", b"", 0).unwrap();
         assert_ne!(plain, scoped);
     }
 
@@ -867,7 +873,7 @@ mod tests {
             ..QueryOptions::default()
         };
         let key = |canonical: bool| {
-            super::output_key(&snapshot, &query, &options(canonical), "text/csv", b"")
+            super::output_key(&snapshot, &query, &options(canonical), "text/csv", b"", 0)
                 .expect("an answer that is cached")
         };
         let (canonical, given) = (key(true), key(false));
@@ -900,7 +906,7 @@ mod tests {
                 ql: ql.map(|(c, l)| std::sync::Arc::new(QlRewriting::new(c).with_limits(l))),
                 ..QueryOptions::default()
             };
-            super::output_key(&snapshot, &query, &options, "text/csv", b"")
+            super::output_key(&snapshot, &query, &options, "text/csv", b"", 0)
                 .expect("an answer that is cached")
         };
         let base = (
