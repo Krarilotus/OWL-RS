@@ -1372,6 +1372,13 @@
             "description": "The reasoning mode in effect.",
             "type": "string"
           },
+          "reasons_with": {
+            "description": "In words, what a repository with rules of its own reasons with: whose mode, and whether\nthe server's rules apply. Absent without such rules.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "settings": {
             "oneOf": [
               {

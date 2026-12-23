@@ -90,6 +90,10 @@ struct RepositoryView {
     default: bool,
     /// The reasoning mode in effect.
     reasoning: &'static str,
+    /// In words, what a repository with rules of its own reasons with: whose mode, and whether
+    /// the server's rules apply. Absent without such rules.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasons_with: Option<String>,
     /// Its settings as created or since changed; none while they are the defaults (the server's).
     #[serde(skip_serializing_if = "Option::is_none")]
     settings: Option<crate::repository_config::RepositorySettings>,
@@ -111,14 +115,17 @@ pub async fn repository_get(
     let (settings, reasoning) = repository
         .observe_repository()
         .ok_or_else(|| ApiError::not_found(format!("no repository '{id}'")))?;
-    Ok(Json(repository_view(id, settings, reasoning)).into_response())
+    let server = state.repositories().server_reasoner().config();
+    Ok(Json(repository_view(id, settings, reasoning, server)).into_response())
 }
 
 fn repository_view(
     id: String,
     settings: crate::repository_config::RepositorySettings,
     reasoning: &'static str,
+    server: &nrese_reasoner::ReasonerConfig,
 ) -> RepositoryView {
+    let reasons_with = settings.reasons_with(server);
     let settings = Some(settings)
         .filter(|settings| *settings != crate::repository_config::RepositorySettings::default());
     RepositoryView {
@@ -129,6 +136,7 @@ fn repository_view(
             .unwrap_or_else(|| format!("NRESE: {id}")),
         default: id == DEFAULT_REPOSITORY,
         reasoning,
+        reasons_with,
         settings,
         id,
     }
@@ -1509,6 +1517,7 @@ async fn change_repository(
             changing.repository_id().to_owned(),
             settings,
             reasoning,
+            changing.repositories().server_reasoner().config(),
         )))
     })
     .await

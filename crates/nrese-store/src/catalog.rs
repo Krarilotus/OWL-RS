@@ -208,18 +208,48 @@ impl RepositorySettings {
         self.reasoning.as_deref().and_then(ReasoningMode::from_name)
     }
 
+    /// The mode the settings give a repository on a server that reasons as `server`; `None`:
+    /// the server's configuration as it is. Rules without a mode join the server's, in place
+    /// of the server's own rules: a configuration has one set. With no reasoning to join they
+    /// run alone.
+    fn mode_on(&self, server: &ReasonerConfig) -> Option<ReasoningMode> {
+        match (self.reasoning_mode(), &self.rules, server.mode()) {
+            (Some(mode), ..) => Some(mode),
+            (None, None, _) => None,
+            (None, Some(_), ReasoningMode::Disabled) => Some(ReasoningMode::Custom),
+            (None, Some(_), mode) => Some(mode),
+        }
+    }
+
+    /// What a repository with rules of its own reasons with on a server that reasons as
+    /// `server`, in words; `None` without rules.
+    pub fn reasons_with(&self, server: &ReasonerConfig) -> Option<String> {
+        let own = format!("this repository's rules '{}'", self.rules.as_ref()?.name);
+        let whose = match self.reasoning_mode() {
+            Some(_) => "this repository's",
+            None => "the server's",
+        };
+        let mut words = match self.mode_on(server)? {
+            ReasoningMode::Custom => format!("{own} alone"),
+            mode => format!("{whose} mode {} with {own}", mode.as_str()),
+        };
+        if let Some(rules) = &server.rules {
+            words.push_str(&format!(
+                "; the server's rules '{}' don't apply",
+                rules.name()
+            ));
+        }
+        Some(words)
+    }
+
     /// The repository's reasoner configuration, if the settings choose one (else
-    /// `server`'s applies). Rules without a mode join the server's, in place of the server's
-    /// own rules: a configuration has one set. With no reasoning to join they run alone.
+    /// `server`'s applies).
     pub fn reasoner_config(
         &self,
         server: &ReasonerConfig,
     ) -> Result<Option<ReasonerConfig>, String> {
-        let mode = match (self.reasoning_mode(), &self.rules, server.mode()) {
-            (Some(mode), ..) => mode,
-            (None, None, _) => return Ok(None),
-            (None, Some(_), ReasoningMode::Disabled) => ReasoningMode::Custom,
-            (None, Some(_), mode) => mode,
+        let Some(mode) = self.mode_on(server) else {
+            return Ok(None);
         };
         let rules = self
             .rules
