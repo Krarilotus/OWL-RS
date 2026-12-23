@@ -13,6 +13,7 @@ use nrese_store::StoreConfig;
 use serde_json::json;
 
 use crate::engine_api_tests::send;
+use crate::rest_repositories_tests::{config, config_part, multipart, multipart_type};
 use crate::support::{store_dir, test_app_with_store_config};
 
 const BASE: &str = "/api/v1/repositories/nrese";
@@ -307,6 +308,59 @@ async fn the_answer_says_what_the_repository_reasons_with() {
     let view = put_rules(&app, "own.pie", OWN_RULESET).await;
     if view["reasons_with"] != format!("this repository's rules 'own.pie' alone; {unused}") {
         wrong.push(format!("a ruleset: {view}"));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A configuration with a ruleset file and rules of its own is refused with 400, naming both,
+/// and makes no repository: by RDF4J's `PUT` and GraphDB's `POST`, whichever of its `ruleset`
+/// statements comes last.
+#[tokio::test]
+async fn a_configuration_with_two_sets_of_rules_makes_no_repository() {
+    let app = app(
+        StoreConfig::in_memory(),
+        server(ReasoningMode::Disabled, false),
+    );
+    let form = multipart_type();
+    let mut wrong = Vec::new();
+    for (i, rulesets) in [
+        r#"graphdb:ruleset "/no/such/file.pie" ;"#,
+        r#"graphdb:ruleset "/no/such/file.pie" ; owlim:ruleset "rdfs" ;"#,
+        r#"owlim:ruleset "rdfs" ; graphdb:ruleset "/no/such/file.pie" ;"#,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sail = format!("{rulesets} <https://nrese.dev/ns/config#rules> \"{OWN_RULES}\" ;");
+        let (by_put, by_post) = (format!("put-{i}"), format!("post-{i}"));
+        let turtle = config(&by_put, &sail, "two sets");
+        let parts = multipart(b"", &[config_part(&config(&by_post, &sail, "two sets"))]);
+        let parts = String::from_utf8(parts).unwrap();
+        for (method, uri, media, body) in [
+            (
+                Method::PUT,
+                format!("/repositories/{by_put}"),
+                "text/turtle",
+                &turtle,
+            ),
+            (
+                Method::POST,
+                "/rest/repositories".to_owned(),
+                &*form,
+                &parts,
+            ),
+        ] {
+            let (status, text) = send(&app, method.clone(), &uri, Some(media), body).await;
+            let named = text.contains("file.pie") && text.contains("nrc:rules");
+            if status != StatusCode::BAD_REQUEST || !named {
+                wrong.push(format!("{method} {rulesets}: {status} {text}"));
+            }
+        }
+    }
+    let (_, text) = send(&app, Method::GET, "/api/v1/repositories", None, "").await;
+    let listed: serde_json::Value = serde_json::from_str(&text).unwrap();
+    if listed.as_array().unwrap().len() != 1 {
+        wrong.push(format!("made: {text}"));
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

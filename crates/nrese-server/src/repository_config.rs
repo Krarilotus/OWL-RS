@@ -341,6 +341,24 @@ mod tests {
             refused.contains("family.pie") && refused.contains("nrc:rules"),
             "{refused}"
         );
+        // Whichever ruleset is named last, and where no file may be read: refused for the two
+        // sets, the file untouched (it isn't there).
+        let graphdb = "http://www.ontotext.com/config/graphdb#ruleset";
+        let owlim = "http://www.ontotext.com/trree/owlim#ruleset";
+        for names in [["/no/such/file.pie", "rdfs"], ["rdfs", "/no/such/file.pie"]] {
+            for files in [RulesetFile::Read, RulesetFile::Refuse] {
+                let quads = [
+                    quad("s", graphdb, literal(names[0])),
+                    quad("s", owlim, literal(names[1])),
+                    quad("r", CONFIG_RULES, literal(rule)),
+                ];
+                let refused = from_config("x", &quads, files).unwrap_err();
+                assert!(
+                    refused.contains("file.pie") && refused.contains("nrc:rules"),
+                    "{names:?}, {files:?}: {refused}"
+                );
+            }
+        }
         let missing = vec![quad(
             "s",
             "http://www.ontotext.com/config/graphdb#ruleset",
