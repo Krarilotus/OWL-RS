@@ -61,6 +61,9 @@ impl Drop for MutationPipeline {
 }
 
 impl MutationPipeline {
+    /// The write path of a store whose inferences are in line with `reasoner`'s rules already
+    /// ([`Self::open`] brings them in line). Over another store, reads until its first write
+    /// have the inferences as they are stored, `not-certified`.
     pub fn new(store: Arc<StoreService>, reasoner: Arc<ReasonerService>) -> Self {
         let rules = reasoner
             .config()
@@ -81,8 +84,12 @@ impl MutationPipeline {
         }
     }
 
-    /// The write path of `store` under `reasoner`'s rules, for a program that embeds the store.
+    /// The write path of `store` under `reasoner`'s rules, the inferences brought in line with
+    /// them first ([`StoreService::settle_inferences`]): how a program that embeds the store
+    /// opens it. After a write that didn't finish, or a change of rules, that is a rebuild, and
+    /// its error (the process's memory limit, say) is returned.
     pub fn open(store: Arc<StoreService>, reasoner: Arc<ReasonerService>) -> StoreResult<Self> {
+        store.settle_inferences(reasoner.config().materialised_program().as_ref())?;
         Ok(Self::new(store, reasoner))
     }
 

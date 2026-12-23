@@ -545,10 +545,10 @@ impl Catalog {
             })?;
         effective.apply(&store);
         store.log_shacl_gate_state(DEFAULT_REPOSITORY);
-        let default = Repository::new(
-            MutationPipeline::new(Arc::new(store), Arc::new(effective.reasoner(&reasoner))),
-            default_settings,
-        );
+        let default =
+            MutationPipeline::open(Arc::new(store), Arc::new(effective.reasoner(&reasoner)))
+                .map_err(|error| CatalogError::of_store(&error))?;
+        let default = Repository::new(default, default_settings);
         let root = matches!(template.mode, StoreMode::OnDisk)
             .then(|| template.data_dir.join("repositories"));
         let repositories = Self {
@@ -674,26 +674,10 @@ impl Catalog {
         if let Some(services) = services {
             store.set_service_client(services.0);
         }
-        if !self.template.replica {
-            match reasoner.config().materialised_program() {
-                Some(program) if !store.reasoning_is_current(&program) => {
-                    store
-                        .rematerialise(&program)
-                        .map_err(|error| CatalogError::of_store(&error))?;
-                }
-                Some(_) => {}
-                None => {
-                    store
-                        .clear_inferred()
-                        .map_err(|error| CatalogError::of_store(&error))?;
-                }
-            }
-        }
-        store.log_shacl_gate_state(id);
-        Ok(Repository::new(
-            MutationPipeline::new(Arc::new(store), Arc::new(reasoner)),
-            settings,
-        ))
+        let pipeline = MutationPipeline::open(Arc::new(store), Arc::new(reasoner))
+            .map_err(|error| CatalogError::of_store(&error))?;
+        pipeline.store().log_shacl_gate_state(id);
+        Ok(Repository::new(pipeline, settings))
     }
 
     /// Where repository `id`'s settings are kept (`None` in memory).

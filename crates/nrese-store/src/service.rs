@@ -693,7 +693,22 @@ impl fmt::Debug for StoreService {
     }
 }
 
+/// What [`StoreService::settle_inferences`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettledInferences {
+    /// Nothing: a replica's inferences are its primary's.
+    Replica,
+    /// Nothing: they were current.
+    Current,
+    Rebuilt,
+    /// Reasoning is off: this many inferred statements were cleared.
+    Cleared(u64),
+}
+
 impl StoreService {
+    /// Opens the store alone. It knows no rules, so its reads have the inferences as they are
+    /// stored, `not-certified` where the last write or rebuild didn't finish; a program that
+    /// reasons opens the store's pipeline over it ([`crate::MutationPipeline::open`]).
     pub fn new(config: StoreConfig) -> StoreResult<Self> {
         config
             .process_memory_bytes
@@ -4112,6 +4127,27 @@ impl StoreService {
                 }
                 _ => "equality: stopped by the process memory limit".to_owned(),
             })
+    }
+
+    /// Brings the inferred stack in line with `program` before the first read of whatever reads
+    /// inferences ([`crate::MutationPipeline::open`], the server's start): rebuilt unless the
+    /// recorded state says it is current (same rules and semantics), and without reasoning
+    /// cleared, so that no read sees leftover inferences. A replica's come with its primary's
+    /// records: nothing changes. After an error the store vouches for no inferences, and the
+    /// next call tries again.
+    pub fn settle_inferences(
+        &self,
+        program: Option<&nrese_reasoner::RuleProgram>,
+    ) -> StoreResult<SettledInferences> {
+        Ok(match program {
+            _ if self.config.replica => SettledInferences::Replica,
+            Some(program) if self.reasoning_is_current(program) => SettledInferences::Current,
+            Some(program) => {
+                self.rematerialise(program)?;
+                SettledInferences::Rebuilt
+            }
+            None => SettledInferences::Cleared(self.clear_inferred()?),
+        })
     }
 
     /// Replaces the inferred stack with `program`'s closure over the asserted data, as one
