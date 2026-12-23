@@ -1100,6 +1100,26 @@ fn a_filtered_limit_joins_no_more_rows_at_once_than_a_whole_read() {
     }
 }
 
+/// Spec: rows read for a LIMIT's join are held once while it runs.
+///
+/// - Input: 8,192 statements, 1,024 of them loops, each of whose subjects has one partner. The budget
+///   has room for the loops' rows, and for the join over them, but not for a copy of them beside it.
+/// - Expected: ten rows.
+#[test]
+fn a_limit_joins_the_rows_it_read_without_a_copy_beside_them() {
+    let first = (0..8_192).map(|i| match i < 1_024 {
+        true => (format!("s{i}"), "p".to_owned(), format!("s{i}")),
+        false => (format!("s{i}"), "p".to_owned(), "o".to_owned()),
+    });
+    let partners = (0..1_024).map(|i| (format!("s{i}"), "q".to_owned(), "b".to_owned()));
+    let others = (0..40_000).map(|i| (format!("z{i}"), "q".to_owned(), "b".to_owned()));
+    let engine = default_store(first.chain(partners).chain(others));
+    engine.compact();
+    let text = "SELECT * WHERE { ?s <urn:p> ?s . ?s <urn:q> ?b } LIMIT 10";
+    let found = found_within(&engine.snapshot(), text, 45_000, false);
+    assert_eq!(found, Ok(10));
+}
+
 /// Spec: a LIMIT's joins run without the memory of the read before them, also where that read
 /// expands equal names, whose merge holds a key for each: 16,384 names of one thing, 512 KiB.
 ///
