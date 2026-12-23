@@ -85,9 +85,12 @@ final class Konclude {
     private static Outcome process(Path work, String command, Path input, long timeout) throws Exception {
         Path output = work.resolve(command + ".ofn");
         Path logFile = work.resolve(command + ".log");
+        // As many workers as the container has CPUs, as every system of a comparison gets them. The JVM
+        // reads the container's limit; Konclude's own AUTO would count the machine's processors.
+        String workers = Integer.toString(Runtime.getRuntime().availableProcessors());
         List<String> line = command.equals("consistency")
-            ? List.of(BINARY, "consistency", "-i", input.toString())
-            : List.of(BINARY, command, "-i", input.toString(), "-o", output.toString());
+            ? List.of(BINARY, "consistency", "-w", workers, "-i", input.toString())
+            : List.of(BINARY, command, "-w", workers, "-i", input.toString(), "-o", output.toString());
         Process p = new ProcessBuilder(line).redirectErrorStream(true).redirectOutput(logFile.toFile()).start();
         if (!p.waitFor(timeout, TimeUnit.SECONDS)) {
             p.destroyForcibly().waitFor();

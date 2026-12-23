@@ -17,6 +17,7 @@ use std::fmt;
 use serde::de::{DeserializeSeed, Deserializer, Error as _, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 
+use crate::http::json_walk::{Kind, Walk};
 use crate::repository_config::RepositorySettings;
 
 /// What a setting holds besides `null`, which removes it.
@@ -225,84 +226,6 @@ impl<'de> Visitor<'de> for Rules {
             fault = fault.or(found);
         }
         Ok(fault)
-    }
-}
-
-/// What a value read through was.
-#[derive(Clone, Copy)]
-enum Kind {
-    Scalar,
-    Array,
-    Object,
-}
-
-impl Kind {
-    /// The kind, if it holds a tree.
-    fn tree(self) -> Option<Kind> {
-        (!matches!(self, Kind::Scalar)).then_some(self)
-    }
-
-    /// An empty value of this kind.
-    fn empty(self) -> Value {
-        match self {
-            Kind::Array => Value::Array(Vec::new()),
-            _ => Value::Object(Map::new()),
-        }
-    }
-}
-
-/// Reads a value through and keeps none of it.
-struct Walk;
-
-impl<'de> DeserializeSeed<'de> for Walk {
-    type Value = Kind;
-
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Kind, D::Error> {
-        deserializer.deserialize_any(self)
-    }
-}
-
-impl<'de> Visitor<'de> for Walk {
-    type Value = Kind;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-        formatter.write_str("a JSON value")
-    }
-
-    fn visit_bool<E>(self, _: bool) -> Result<Kind, E> {
-        Ok(Kind::Scalar)
-    }
-
-    fn visit_i64<E>(self, _: i64) -> Result<Kind, E> {
-        Ok(Kind::Scalar)
-    }
-
-    fn visit_u64<E>(self, _: u64) -> Result<Kind, E> {
-        Ok(Kind::Scalar)
-    }
-
-    fn visit_f64<E>(self, _: f64) -> Result<Kind, E> {
-        Ok(Kind::Scalar)
-    }
-
-    fn visit_str<E>(self, _: &str) -> Result<Kind, E> {
-        Ok(Kind::Scalar)
-    }
-
-    fn visit_unit<E>(self) -> Result<Kind, E> {
-        Ok(Kind::Scalar)
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Kind, A::Error> {
-        while items.next_element_seed(Walk)?.is_some() {}
-        Ok(Kind::Array)
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<Kind, A::Error> {
-        while entries.next_key_seed(Walk)?.is_some() {
-            entries.next_value_seed(Walk)?;
-        }
-        Ok(Kind::Object)
     }
 }
 

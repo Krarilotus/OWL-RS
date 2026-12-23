@@ -4,7 +4,7 @@
 
 pub use nrese_store::catalog::{
     Catalog, CatalogError, DEFAULT_REPOSITORY, Effective, PipelineSlot, Removal, Repository, check,
-    default_settings_file, stored_default_settings, write_settings,
+    check_title, default_settings_file, stored_default_settings, write_settings,
 };
 
 use crate::error::ApiError;

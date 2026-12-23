@@ -13,6 +13,7 @@ mod effect;
 mod graph_store;
 pub(crate) mod guard;
 mod handlers;
+mod json_walk;
 mod media;
 mod metrics;
 mod mutation;
