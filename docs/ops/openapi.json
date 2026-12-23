@@ -8437,7 +8437,7 @@
     },
     "/api/v1/repositories/{id}/sessions/{session}/query": {
       "get": {
-        "description": "A query on the data as the session's operations would leave it. A session refuses `explain` (400).",
+        "description": "A query on the data as the session's operations would leave it. It refuses `explain=true` and `explain=plan` (400).",
         "operationId": "session_query_get",
         "parameters": [
           {
@@ -8630,7 +8630,7 @@
         ]
       },
       "post": {
-        "description": "A query on the data as the session's operations would leave it. A session refuses `explain` (400).",
+        "description": "A query on the data as the session's operations would leave it. It refuses `explain=true` and `explain=plan` (400).",
         "operationId": "session_query_post",
         "parameters": [
           {

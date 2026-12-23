@@ -118,7 +118,7 @@ fn fits(schema: &Value, body: &Value) -> bool {
     match body {
         Value::Null => is("null"),
         Value::Bool(_) => is("boolean"),
-        Value::Number(_) => is("integer"),
+        Value::Number(number) => is("integer") && (number.is_u64() || number.is_i64()),
         Value::String(_) => is("string"),
         Value::Array(items) => is("array") && items.iter().all(|item| fits(&schema["items"], item)),
         Value::Object(members) => {

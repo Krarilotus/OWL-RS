@@ -710,7 +710,7 @@ protocol!(sparql_post, post, path = "/api/v1/repositories/{id}/sparql", tag = "s
 const SESSION: &str = "The session's id";
 pub(super) const NO_SESSION: &str = "No such session, or it expired";
 protocol!(session_query_get, get, path = "/api/v1/repositories/{id}/sessions/{session}/query", tag = "sessions",
-    description = "A query on the data as the session's operations would leave it. A session refuses `explain` (400).",
+    description = "A query on the data as the session's operations would leave it. It refuses `explain=true` and `explain=plan` (400).",
     params(("id" = String, Path, description = ID), ("session" = String, Path, description = SESSION),
         ("query" = String, Query, description = "The query, once"),
         ("default-graph-uri" = Option<Vec<String>>, Query), ("named-graph-uri" = Option<Vec<String>>, Query),
@@ -723,7 +723,7 @@ protocol!(session_query_get, get, path = "/api/v1/repositories/{id}/sessions/{se
         (status = 422, description = QUERY_422, body = Problem),
         (status = 426, description = HTTP_1_0, body = Problem, headers(("Upgrade"))), (status = 501, description = QUERY_501, body = Problem)));
 protocol!(session_query_post, post, path = "/api/v1/repositories/{id}/sessions/{session}/query", tag = "sessions",
-    description = "A query on the data as the session's operations would leave it. A session refuses `explain` (400).",
+    description = "A query on the data as the session's operations would leave it. It refuses `explain=true` and `explain=plan` (400).",
     params(("id" = String, Path, description = ID), ("session" = String, Path, description = SESSION),
         ("query" = Option<String>, Query, description = "The query, where the request has no body"),
         ("default-graph-uri" = Option<Vec<String>>, Query, description = AFTER_BODY),
