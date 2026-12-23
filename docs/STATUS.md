@@ -147,8 +147,9 @@ For incrementality ([design](design/owl2-dl.md) §9), U1 and the RL closure are 
 commit. After a commit of assertions only, from a consistent revision, the consistency gate
 checks nothing for removals and only the ABox islands the additions touch, and schema changes,
 the taxonomy, classification and realisation recompute. Each maintained path is tested against
-a cold rebuild (store: 3,200 random commits, every one accepted exactly when a fresh store
-accepts its data). The context core's incremental saturation, bounded-cone TBox deletion and
+a cold rebuild (store: `incremental_consistency_on_commit_is_the_cold_check`, 8 fixed random
+sequences of 16 commits, by default and in the nightly form, each commit accepted exactly when a
+fresh store accepts its data). The context core's incremental saturation, bounded-cone TBox deletion and
 footprint caches are not built.
 
 Two things are open. One is a hard tiny case where NRESE's search is slow (`cover:3` case 2413,
