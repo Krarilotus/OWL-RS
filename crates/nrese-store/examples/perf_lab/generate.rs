@@ -1997,6 +1997,39 @@ mod churn_tests {
     }
 }
 
+/// `churn hubs=1`'s groups, counted in the file it writes.
+#[cfg(test)]
+mod hubs_tests {
+    /// Spec: the hubs have 100, 10,000 and 150,000 members and share none, and the students that
+    /// the cases' commits add to them are in none. Fewer people than the hubs need are refused.
+    #[test]
+    fn each_hub_has_its_members_and_the_joining_students_are_in_none() {
+        let path = std::env::temp_dir().join(format!("nrese-hubs-{}.nt", std::process::id()));
+        let path = path.to_string_lossy().into_owned();
+        let written = |people: &str| {
+            let args = ["churn", &path, people, "changes=0", "hubs=1"].map(str::to_owned);
+            let done = super::main(&args).is_ok();
+            let data = std::fs::read_to_string(&path).unwrap_or_default();
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(format!("{path}.commits.ru"));
+            done.then_some(data)
+        };
+        let data = written("people=200000").expect("written");
+        let mut members = std::collections::HashSet::new();
+        for hub in [100, 10_000, 150_000] {
+            let end = format!("memberOf> <{}hub{hub}> .", super::EX);
+            let joined = data.lines().filter(|line| line.ends_with(&end));
+            let joined: Vec<_> = joined.map(|line| line.split(' ').next()).collect();
+            assert_eq!(joined.len(), hub);
+            assert!(joined.into_iter().all(|student| members.insert(student)));
+        }
+        for i in 20_000..20_020 {
+            assert!(!members.contains(&Some(super::ex(format!("s{i}")).as_str())));
+        }
+        assert!(written("people=199999").is_none());
+    }
+}
+
 /// The shapes `churn` writes for the cases that commit to them.
 #[cfg(test)]
 mod gate_shapes_tests {
