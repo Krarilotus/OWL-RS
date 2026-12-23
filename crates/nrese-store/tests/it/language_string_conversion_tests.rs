@@ -540,7 +540,7 @@ fn an_ontology_file_that_gives_the_plain_string_joins_the_stored_literal() {
     };
     let first = observed();
     let plain = "<urn:s> <urn:p> \"x\" .".to_owned();
-    assert_eq!(first.0, [plain.clone()]);
+    assert_eq!(first.0, std::slice::from_ref(&plain));
     let was = format!("<urn:s> <urn:p> \"x\"^^<{RDF}langString> .");
     assert_eq!(first.2, [(was, plain, true)]);
     assert_eq!(observed(), first);
