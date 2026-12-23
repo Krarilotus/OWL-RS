@@ -24,9 +24,11 @@ use crate::error::{EngineError, EngineResult};
 /// (released) between listing and opening.
 const OPEN_ATTEMPTS: usize = 3;
 
-/// The log segments of the store at `root` that may hold `after + 1` or later, in order,
-/// archived ones first, each open. Segments are named after their first revision. `None`
-/// when they kept moving through every attempt: the log is being cut faster than it is read.
+/// The log segments of the store at `root` that may hold `after + 1` or later, in order, each
+/// open. The log is listed before the archive: a segment moves only from the one to the other,
+/// so it is seen in at least one; of two copies the log's is read, the only one that grows.
+/// Segments are named after their first revision. `None` when they kept moving through every
+/// attempt: the log is being cut faster than it is read.
 fn open_segments(
     root: &std::path::Path,
     after: u64,
@@ -35,7 +37,11 @@ fn open_segments(
     'list: loop {
         attempt += 1;
         let mut segments = Vec::new();
-        for dir in [wal::archive_dir(root), wal::wal_dir(root)] {
+        for dir in [wal::wal_dir(root), wal::archive_dir(root)] {
+            #[cfg(test)]
+            if !segments.is_empty() {
+                tests::between_the_listings();
+            }
             if dir.is_dir() {
                 segments.extend(wal::list_segments(&dir)?);
             }
@@ -489,6 +495,18 @@ mod tests {
         });
     }
 
+    thread_local! {
+        /// What a test does once the feed has listed segments in the first of its two
+        /// directories, before it lists the second.
+        static BETWEEN_LISTINGS: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    }
+
+    pub(super) fn between_the_listings() {
+        if let Some(act) = BETWEEN_LISTINGS.take() {
+            act();
+        }
+    }
+
     pub(super) fn between_listing_and_opening() {
         BETWEEN.with(|between| {
             if let Some(act) = between.borrow_mut().as_mut() {
@@ -580,6 +598,54 @@ mod tests {
         let batch = engine.log_since(0, 1 << 20).unwrap();
         BETWEEN.with(|between| *between.borrow_mut() = None);
         assert_eq!((batch.records, batch.last), (3, 3));
+    }
+
+    /// Spec (docs/ops/replication.md): a primary that archives its log has every record since
+    /// its archive began, also while a checkpoint moves a segment to the archive: one that
+    /// moves between the feed's two listings is found. The log is `1[1]`, archived, `2[2]`,
+    /// which moves, and `3[3]`.
+    #[test]
+    fn a_segment_archived_between_the_two_listings_is_still_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let small = EngineConfig {
+            durability: DurabilityConfig {
+                wal_segment_bytes: 1,
+                ..durable().durability
+            },
+            ..durable()
+        };
+        let engine = Engine::open(dir.path(), small).unwrap();
+        for n in 0..3 {
+            commit(&engine, n);
+        }
+        let (wal, archive) = (
+            super::wal::wal_dir(dir.path()),
+            super::wal::archive_dir(dir.path()),
+        );
+        std::fs::create_dir_all(&archive).unwrap();
+        let moved = move |name: u64| {
+            let name = format!("{name:020}.wal");
+            std::fs::rename(wal.join(&name), archive.join(&name)).unwrap();
+        };
+        moved(1);
+        BETWEEN_LISTINGS.set(Some(Box::new(move || moved(2))));
+        let batch = engine.log_since(1, 1 << 20).unwrap();
+        assert!(BETWEEN_LISTINGS.take().is_none(), "the segment moved");
+        assert_eq!((batch.records, batch.last), (2, 3));
+    }
+
+    /// Spec: where a segment is both in the log and in the archive, the feed reads the log's,
+    /// which alone can have grown since the other was copied: here the archive's holds
+    /// revisions 1 to 3, the log's 4 too.
+    #[test]
+    fn of_two_copies_of_a_segment_the_feed_reads_the_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = three_commits(dir.path());
+        let archive = super::wal::archive_dir(dir.path());
+        copy_dir(&super::wal::wal_dir(dir.path()), &archive);
+        commit(&engine, 3);
+        let batch = engine.log_since(3, 1 << 20).unwrap();
+        assert_eq!((batch.records, batch.last), (1, 4));
     }
 
     fn durable() -> EngineConfig {

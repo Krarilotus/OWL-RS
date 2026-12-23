@@ -14,6 +14,7 @@ mod engine_tests;
 mod group_range_tests;
 mod index_encoding_tests;
 mod inferred_stack_tests;
+mod log_names_tests;
 mod private_search_tests;
 mod replication_tests;
 mod support;
