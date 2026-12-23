@@ -290,7 +290,15 @@ impl MutationPipeline {
     ) -> Result<MutationCommitReport, MutationError> {
         let kind = command.kind();
         let known_error = |error| ticket.end_error(error);
-        let store_error = |source| known_error(MutationError::Store { kind, source });
+        // Every store refusal of this write as its writer may be told it, the SHACL gate's
+        // and the preflight's included (`ReadScope::told_refusal`).
+        let store_error = |source| {
+            // A write's envelope has no limit of its own ([`StoreService::envelope`]).
+            let source = requester
+                .read
+                .told_refusal(source, &self.store.envelope(None));
+            known_error(MutationError::Store { kind, source })
+        };
         write_stop.check_entry()?;
         // A read replica's content is its primary's: refused before anything is interned.
         if let Err(refused) = self.store.refuse_on_replica() {

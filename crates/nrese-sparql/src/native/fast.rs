@@ -30,9 +30,9 @@ use nrese_exec::{UNDEF, computed_index};
 use nrese_rdf::Variable;
 use nrese_rdf::vocab::xsd;
 use nrese_sparql_syntax::algebra::{Expression, Function};
-use regex::Regex;
 
 use super::expr::{Evaluator, compile_regex};
+use super::matcher::Matcher;
 
 /// A three-valued result, plus "not decided here".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,7 +71,7 @@ pub(crate) enum Fast {
     LangMatches(Variable, String),
     /// Operand: the variable itself (`false`) or `STR(?v)` (`true`).
     Text(Variable, bool, TextOp, String),
-    Regex(Variable, bool, Regex),
+    Regex(Variable, bool, Matcher),
     /// `?v <op> integer`: `Ordering` of the variable against the constant must be in the set.
     IntCompare(Variable, Vec<Ordering>, i64),
     /// `?v <op> date` (or dateTime), the constant's inline id: as [`Self::IntCompare`].
@@ -439,7 +439,8 @@ pub(crate) fn compile(expr: &Expression, snapshot: &Snapshot) -> Option<Fast> {
                     Some(f) => simple(f)?,
                     None => "",
                 };
-                Fast::Regex(v.clone(), str, compile_regex(simple(pattern)?, flags)?)
+                let regex = compile_regex(simple(pattern)?, flags)?;
+                Fast::Regex(v.clone(), str, Matcher::new(regex))
             }
             _ => return None,
         },

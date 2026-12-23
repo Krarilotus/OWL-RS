@@ -6,23 +6,27 @@ Who runs what:
 - SPARQL stores and rule reasoners (QLever, Oxigraph, Virtuoso, Jena, RDF4J, Nemo's
   OWL 2 RL encoding, owlrl, and the licensed ones) go through the suite's driver
   (benches/suite, workload `fast`, tier `CASE~SEMANTICS`), beside an NRESE server on the
-  same data and semantics: loads, statement counts and the case's queries, cache off.
+  same data and semantics: loads, statement counts and the case's queries, a system with
+  a result cache with it off, then on after a restart (PROTOCOL.md section 3).
   `closure` loads the closure NRESE exported (perf_lab --export); `plain` the data as it
   is.
 - The DL reasoners (HermiT, Openllet, Konclude, ELK) run in the DL kit's image
   (benches/reasoning/dl): consistency for `tableau` cases, classification for the
-  `classify-*` ones, taxonomies compared by their canonical hash.
+  `classify-*` ones, taxonomies compared by their canonical hash. Every repetition (`--runs`)
+  is a fresh process on each side, as Nemo's below.
 - Nemo under `custom` runs the case's Datalog program (rules/*.rls).
 - Licensed systems run only with `--licensed` and their licence files; their results stay
   in benches/fast/results/ (git-ignored) and are printed as restricted.
 
-Answer counts must match NRESE's before a time counts: a differing count is reported as
-`differs`, never as a time. Every suite run also captures each system's full answers and
+The record says what ran, what it answered and how long each took; it names no winner and, for a
+store, gives no ratio: suitekit/versus.py decides those from the same runs. Answer counts must match
+NRESE's before a time counts: a differing count is reported as `differs`, never as a time. Every suite run also captures each system's full answers and
 classifies them against the reference systems (ANSWER_REFERENCES, in order; the case's own
 checks of single answers are the known answers): benches/suite/suitekit/answers.py; a query
 whose answer the contract doesn't time (answers.timed: any but ok and the reference's own, so
 also unchecked, which no reference answered, missing, which its run recorded no verdict for,
-and a name it doesn't know) gives no time either.
+and a name it doesn't know) gives no time either. Beside a DL reasoner or Nemo's program the record
+says who checked NRESE's answer (`checked`), and only a checked one has a ratio.
 Results:
 benches/fast/results/<stamp>/compete.json, and answers.json with one verdict per distinct
 query over all the runs.
@@ -32,21 +36,26 @@ from __future__ import annotations
 import csv
 from dataclasses import replace
 import datetime
+from functools import partial
 import hashlib
 import json
 import os
+import re
+import statistics
 import subprocess
 import sys
 import time
+import tomllib
 from pathlib import Path
 
 import fast
-from suitekit.answers import TimingVerdicts, timed as answer_timed
+from suitekit.answers import UNCHECKED, TimingVerdicts, timed as answer_timed
 from suitekit.workloads import FAST_REGIMES, fast_data_name
 from suitekit.summary import summarise
-from suitekit.versus import answer_verdicts
+from suitekit.versus import NO_COMPARABLE_TIME, answer_verdicts, reasons_when_asked
 
-DL_TIMEOUT_S = 120  # per reference reasoner and task in the comparisons
+TOOLBOX = fast.ROOT / ".cache/bench-toolbox"  # tools installed on this machine: their images stay
+DL_TIMEOUT_S = 120  # per task of a DL comparison, on both sides; a case's own limit where that is longer
 # The reference image starts its JVM with -Xmx8g: its container gets that and room around it,
 # whatever the case's own cap (below it the kernel kills the JVM before it reports).
 DL_MEMORY_GB = 10
@@ -54,7 +63,8 @@ DL_MEMORY_GB = 10
 SUITE_SYSTEMS = {"qlever", "oxigraph", "virtuoso", "jena", "rdf4j", "nemo", "owlrl",
                  "graphdb", "rdfox", "anzograph", "stardog"}
 DL_SYSTEMS = {"hermit", "openllet", "konclude", "elk"}
-LICENSED = {"graphdb", "rdfox", "stardog", "anzograph"}
+LICENSED = {name for name, system in tomllib.loads((fast.ROOT / "benches/suite/systems.toml").read_text(encoding="utf-8")).items()
+            if system.get("publish") == "permission"}
 # A queue job's results directory when it runs as one (the measurement queue before the fleet), else here.
 def results_home() -> Path:
     private = fast.hosts.private_session()
@@ -88,6 +98,31 @@ def unsupported_mode(case: dict) -> str | None:
         if flag in args:
             return what
     return None
+
+
+def runner(case: dict, system: str, semantics: str, licensed: bool = False) -> tuple[str | None, str]:
+    """Which runner a comparator of the case goes to (`suite`, `dl`, `nemo`, `rewritten`), or None and why none does."""
+    hang = (case.get("hangs") or {}).get(f"{system}:{semantics}")
+    if hang:
+        return None, f"hangs: {hang}"  # known to hang: recorded as such, not run again
+    if why := (case.get("not_run") or {}).get(f"{system}:{semantics}"):
+        return None, why  # the case says why the pair gives no fair measurement yet
+    if system in LICENSED and not licensed:
+        return None, "licensed; fast.py compete --licensed"
+    if system in DL_SYSTEMS and semantics in ("dl", "el"):
+        if case.get("tool") not in ("tableau", "classify-el", "classify-horn"):
+            return None, "NRESE reports counts there, no answer a reference's could be compared with"
+        if case.get("data_alt"):
+            return None, "NRESE is timed over two files there, a reference over one"
+        return "dl", ""
+    if semantics == "rewritten":
+        return "rewritten", ""
+    if system == "nemo" and semantics == "custom":
+        return "nemo", ""
+    if system in SUITE_SYSTEMS and semantics in FAST_REGIMES:
+        mode = unsupported_mode(case)
+        return (None, f"{mode} has no suite runner yet") if mode else ("suite", "")
+    return None, "no runner for these semantics"
 
 
 def print_queries(case: dict) -> dict:
@@ -144,10 +179,11 @@ def printed_dir(case: dict, form: str, verdicts: dict) -> Path | None:
 
 
 def comparators(case: dict, only: set[str] | None) -> list[tuple[str, str]]:
+    """The case's pairs of system and semantics; of `only`, those named whole or by their system."""
     out = []
     for entry in case.get("systems", []):
         system, _, semantics = entry.partition(":")
-        if only and system not in only:
+        if only and not {system, entry} & only:
             continue
         out.append((system, semantics))
     return out
@@ -159,7 +195,7 @@ def copy_volume_files(case: dict):
     for spec in [case["data"], *case.get("extra", [])]:
         if spec.startswith("volume:"):
             name = fast_data_name(spec)
-            fast.docker(["run", "--rm", "-v", f"{fast.bench_volume()}:/data:ro", "-v", f"{fast.data_volume()}:/fast",
+            fast.docker([*fast.run_args(), "--rm", "-v", f"{fast.bench_volume()}:/data:ro", "-v", f"{fast.data_volume()}:/fast",
                          "alpine", "sh", "-c", f"test -s /fast/{name} || cp /data/{name} /fast/{name}"])
 
 
@@ -167,7 +203,7 @@ def export_closure(case: dict) -> str | None:
     """NRESE's closure of the case's data (asserted and inferred), for the stores without
     reasoning; None if it fails."""
     target = f"/fast/{case['name']}.closure.nt"
-    found = fast.docker(["run", "--rm", "-v", f"{fast.data_volume()}:/fast", "alpine", "test", "-s", target])
+    found = fast.docker([*fast.run_args(), "--rm", "-v", f"{fast.data_volume()}:/fast", "alpine", "test", "-s", target])
     if found.returncode == 0:
         return target
     loads = [x for f in [case["data"], *case.get("extra", [])] for x in ("--load", fast.data_file(f))]
@@ -182,12 +218,12 @@ def export_closure(case: dict) -> str | None:
 
 def suite_run(case: dict, semantics: str, systems: list[str], runs: int, stamp: str,
               queries: Path | None = None, track: str = "", settings: dict | None = None,
-              cache: str = "off", expect: dict | None = None) -> tuple[list[dict], TimingVerdicts]:
-    """The suite's driver on tier CASE~SEMANTICS for NRESE and `systems`; its rows and its
-    answer verdicts (answers.json, as answers.TimingVerdicts). A track
+              expect: dict | None = None) -> tuple[list[dict], TimingVerdicts, dict]:
+    """The suite's driver on tier CASE~SEMANTICS for NRESE and `systems`; its rows, its
+    answer verdicts (answers.json, as answers.TimingVerdicts) and how it ran: its exit code, the
+    repetitions asked for and done by each system, and the end of its log where they fall short. A track
     (the case's `tracks`) adds its settings, such as how many queries a store answers at
-    once; `cache` the result-cache modes of the systems that have one (`off,on` for a
-    replayed log)."""
+    once."""
     tier = f"{case['name']}~{semantics}"
     out = results_home() / stamp / (tier.replace("~", "-") + (f"-{track}" if track else ""))
     cap = int(fast.capped(max(int(case["cap_gb"]), 8)))
@@ -206,7 +242,7 @@ def suite_run(case: dict, semantics: str, systems: list[str], runs: int, stamp: 
     env.update(settings or {})
     command = [sys.executable, str(fast.ROOT / "benches/suite/suite.py"), "run",
                "--systems", ",".join(["nrese", *systems]), "--workloads", "fast", "--tier", f"fast={tier}",
-               "--runs", str(runs), "--query-runs", "2", "--cache", cache, "--skip-build",
+               "--runs", str(runs), "--query-runs", "2", "--cache", "off,on", "--skip-build", "--keep",
                "--data", f"volume:{fast.data_volume()}", "--results", str(out), "--query-timeout-s", "120",
                "--timeout-s", "900", "--answers", "full",
                "--answers-reference", ",".join((case.get("expect") or {}).get("answers") or [ANSWER_REFERENCES])]
@@ -214,12 +250,38 @@ def suite_run(case: dict, semantics: str, systems: list[str], runs: int, stamp: 
     log = out.with_suffix(".log")
     out.parent.mkdir(parents=True, exist_ok=True)
     with open(fast.hosts.evidence_path(log), "w", encoding="utf-8") as f, fast.quiet_slot(f"compete {tier} {track}".strip()):
-        fast.hosts.launch(subprocess.run, command, stdout=f, stderr=subprocess.STDOUT, environ=env, cwd=fast.ROOT)
+        # The slot's token exists only now: the suite's driver labels its containers with it (ns.run_args), and
+        # the slot's watcher pauses any of the job's containers without it.
+        token = {"NRESE_QUIET_TOKEN": fast.ENV["NRESE_QUIET_TOKEN"]} if fast.ENV.get("NRESE_QUIET_TOKEN") else {}
+        code = fast.hosts.launch(subprocess.run, command, stdout=f, stderr=subprocess.STDOUT, environ={**env, **token},
+                                 cwd=fast.ROOT).returncode
     path = out / "results.csv"
-    if not path.exists():
-        print(f"  no results; see {log}")
-        return [], TimingVerdicts()
-    return list(csv.DictReader(open(path, encoding="utf-8"))), answer_verdicts(out)
+    rows = list(csv.DictReader(open(path, encoding="utf-8"))) if path.exists() else []
+    # A system the suite skipped (its row says why) was never to repeat anything.
+    skipped = {r["system"] for r in rows if r["task"] == "load" and r["status"] == "skipped"}
+    ran = {"exit": code, "runs_asked": runs, "runs_done": {
+        s: len({r["run"] for r in rows if r["system"] == s}) for s in ["nrese", *systems] if s not in skipped}}
+    if stopped(ran):
+        ran["log_end"] = "\n".join(log.read_text(encoding="utf-8", errors="replace").splitlines()[-20:])
+        print(f"  the suite run ended with exit {code}, repetitions done of {runs}: {ran['runs_done']}; see {log}")
+    return rows, answer_verdicts(out) if rows else TimingVerdicts(), ran
+
+
+def stopped(ran: dict) -> bool:
+    """Whether a suite run is not whole: its own failure (a comparator's leaves its exit code 0) or a repetition missing."""
+    return ran["exit"] != 0 or any(done != ran["runs_asked"] for done in ran["runs_done"].values())
+
+
+def remove_kept_images(batch: Path):
+    """The images the batch's suite runs built or pulled, kept for one another (--keep: the job runs an image by the ID
+    it had at its first use), once the last of them is over. Installed tools stay, as in the suite's own cleanup."""
+    if TOOLBOX.exists():
+        return
+    kept = [image for path in sorted(batch.glob("*/manifest.json"))
+            for run in json.loads(path.read_text(encoding="utf-8")).get("invocations", [])
+            for image in run.get("cleanup", {}).get("residuals", {}).get("images", [])]
+    for image in dict.fromkeys(kept):
+        fast.docker(["image", "rm", image])
 
 
 def summarise_suite(rows: list[dict], answered: TimingVerdicts | None = None) -> dict[str, dict]:
@@ -233,12 +295,14 @@ def summarise_suite(rows: list[dict], answered: TimingVerdicts | None = None) ->
         system = r["system"] + (" (cache on)" if r.get("cache") == "on" else "")
         s = out.setdefault(system, {"queries": {}, "status": "ok", "notes": [], "publish": r["publish"]})
         s["_pair"] = pairs.get((r["workload"], r["tier"], r["system"]))
-        if r["status"] not in ("ok", ""):
+        # A count of everything the case leaves out (SKIP_COUNT) is no failure of the system's.
+        if r["status"] not in ("ok", "") and (r["task"], r["status"]) != ("count", "skipped"):
             s["status"] = r["status"] if s["status"] == "ok" else s["status"]
             if r.get("note"):
-                s["notes"].append(f"{r['task']} {r['item']}: {r['note'][:120]}")
-        if r["task"] == "load" and r["ms"]:
-            s["load_ms"] = float(r["ms"])
+                s["notes"].append(f"{r['task']} {r['item']}: {r['note']}")
+        if r["task"] == "load" and r["ms"] and r["status"] == "ok":
+            s.setdefault("loads", []).append({"run": r["run"], "ms": float(r["ms"]), "note": r.get("note") or ""})
+            s["load_ms"] = statistics.median(load["ms"] for load in s["loads"])
             s["load_peak_mib"] = float(r["peak_mib"]) if r["peak_mib"] else None
         if r["task"] == "reason" and r["ms"]:
             s["reason_ms"] = float(r["ms"])
@@ -277,9 +341,15 @@ def summarise_suite(rows: list[dict], answered: TimingVerdicts | None = None) ->
     return out
 
 
-def verdicts(summary: dict[str, dict]) -> dict[str, dict]:
-    """Per system against NRESE (in the same cache mode): answers match?, query sum ratio,
-    load ratio."""
+def load_holds(side: dict) -> str:
+    """What a side's load time holds, as its adapter says it; a repetition whose step after the load failed first."""
+    notes = [load["note"].partition("; docker stats")[0] for load in side.get("loads", [])]
+    return next((note for note in notes if "FAILED" in note), notes[-1] if notes else "")
+
+
+def verdicts(summary: dict[str, dict], ran: dict | None = None) -> dict[str, dict]:
+    """Per system beside NRESE (in the same cache mode): whether the answers match, what is missing, and the times
+    of both. The queries' sums stand only where every answer is there, checked and alike on both sides."""
     out = {}
     for system, s in summary.items():
         nrese = summary.get("nrese (cache on)" if system.endswith("(cache on)") else "nrese")
@@ -303,88 +373,186 @@ def verdicts(summary: dict[str, dict]) -> dict[str, dict]:
         answers = "differ: " + ",".join(differ) if differ else ("match" if same else "none compared")
         if untimed:
             answers += "; not timed: " + "; ".join(f"{q} {', '.join(why)}" for q, why in untimed.items())
+        alone = [q for q, ours_ in nrese["queries"].items() if q not in shared and ours_.get("answer") == UNCHECKED]
+        if alone:
+            answers += f"; NRESE's {UNCHECKED}, no reference answered: {','.join(alone)}"
+        if s.get("regime") == "none" and None not in (counts := (s.get("statements"), nrese.get("statements"))) and counts[0] != counts[1]:
+            eligible = False
+            answers += f"; statements: {counts[0]} against NRESE's {counts[1]}"
+        done = (ran or {}).get("runs_done", {})
+        short = {who: done[who] for who in ("nrese", system.removesuffix(" (cache on)"))
+                 if who in done and done[who] != ran["runs_asked"]}
+        if short:
+            eligible = False
+            answers += "; repetitions: " + ", ".join(f"{n} of {ran['runs_asked']} ({who})" for who, n in short.items())
         if not eligible:
             answers += "; incomplete, disputed or incompatible comparison"
-        v = {"status": s["status"], "answers": answers,
-             "queries_compared": len(same), "their_query_ms": round(theirs, 2), "nrese_query_ms": round(ours, 2),
-             "query_winner": None, "load_ms": s.get("load_ms"), "nrese_load_ms": nrese.get("load_ms"),
+        why = NO_COMPARABLE_TIME if reasons_when_asked(system, s.get("regime") or "") else ""
+        summed = eligible and bool(timed) and len(timed) == len(same) and not why
+        v = {"status": s["status"], "answers": answers, "queries_compared": len(same),
+             "their_query_ms": round(theirs, 2) if summed else None, "nrese_query_ms": round(ours, 2) if summed else None,
+             "load_ms": s.get("load_ms"), "load_holds": load_holds(s),
+             "nrese_load_ms": nrese.get("load_ms"), "nrese_load_holds": load_holds(nrese),
              "statements": s.get("statements"), "nrese_statements": nrese.get("statements"),
-             "publish": s["publish"], "notes": s["notes"][:3]}
-        if eligible and timed and len(timed) == len(same):
-            v["query_winner"] = "nrese" if ours < theirs else system
-        if eligible and v["load_ms"] and v["nrese_load_ms"]:
-            v["load_winner"] = "nrese" if v["nrese_load_ms"] < v["load_ms"] else system
+             "publish": s["publish"], "notes": s["notes"][:3], **({"why": why} if why else {})}
         out[system] = v
     return out
 
 
-def dl_run(case: dict, systems: list[str], nrese_ms: float | None, stamp: str) -> dict:
-    """The DL kit's reference reasoners on the case's ontology."""
+# What a time of each route covers, on both sides (the record states it).
+DL_SPAN = ("reading the file to the answer, process and JVM start left out; a classification's also holds writing its "
+           "result, Konclude's also the conversion of the file to its syntax and its own process start")
+RULES_SPAN = "the rules alone, as each engine reports them: loading and process start left out"
+
+
+# The checks of a case's one answer: a DL case's consistency, the closure's pairs of the rules case.
+ANSWERS = ("answer", "q.paths.value")
+
+
+def once(case: dict) -> dict:
+    """The case measured once per process: a comparison's repetitions are fresh processes on both sides, and repeats
+    inside one would warm NRESE alone. A classification's taxonomy is judged against this comparison's own references,
+    so it needs no reference file from an earlier one."""
+    args = list(case.get("args", []))
+    if "--reason-runs" in args:
+        args[args.index("--reason-runs") + 1] = "1"
+    case = {**case, "args": args, "repeat": 1, "processes": 1}
+    if case.get("reference"):
+        del case["reference"]
+        case["check"] = {path: want for path, want in case.get("check", {}).items() if path != "taxonomy_equal"}
+    return case
+
+
+def repeated(sides: dict, runs: int) -> dict[str, list[dict]]:
+    """Each side's readings over `runs` repetitions, interleaved, each round's order rotated by one (PROTOCOL.md
+    section 4). A side is a function of the repetition's number that runs one fresh process."""
+    names, out = list(sides), {name: [] for name in sides}
+    for run in range(runs):
+        turn = run % len(names)
+        for name in names[turn:] + names[:turn]:
+            out[name].append(sides[name](run + 1))
+    return out
+
+
+def settled(runs: list[dict]) -> dict:
+    """A side's readings as one: the median time only where every repetition gave the same answer; all of them in
+    `runs`. A reading: `status`, `answer` (None: it gave none), `ms`, `detail`."""
+    ends = list(dict.fromkeys((r["status"], r["answer"]) for r in runs))
+    status, answer = ends[0] if len(ends) == 1 else (
+        "varies: " + ", ".join(status + (f" {answer}" if answer else "") for status, answer in ends), None)
+    times = [r["ms"] for r in runs]
+    return {"status": status, "answer": answer,
+            "ms": statistics.median(times) if answer is not None and None not in times else None,
+            "detail": next((r["detail"] for r in runs if r["detail"]), ""), "runs": runs}
+
+
+def stated(case: dict, nrese: dict, others: dict[str, dict]) -> str:
+    """Who checked NRESE's answer: the generator's known answer, the references that gave the same one, or nobody
+    (`unchecked`). Each comparator is told how its answer compares (`answers`) and, only where NRESE's is checked and
+    its own is alike, NRESE's time over its (`ratio`: the medians of the repetitions in `runs`)."""
+    alike = [name for name, other in others.items() if other["answer"] is not None and other["answer"] == nrese["answer"]]
+    differ = [name for name, other in others.items() if None not in (other["answer"], nrese["answer"]) and name not in alike]
+    # A literal in a case's check may be NRESE's own pinned answer; only the generator's (`expect.`) is known.
+    known = nrese["ms"] is not None and any(path in ANSWERS and str(want).startswith("expect.")
+                                            for path, want in case.get("check", {}).items())
+    if nrese["status"] == "wrong":
+        checked = "wrong against the case's check"
+    elif nrese["ms"] is None:
+        checked = f"NRESE gave no answer ({nrese['status']})"
+    elif differ and not known:
+        checked = "disputed: differs from " + ", ".join(differ)  # no majority vote: a person settles it
+    elif known or alike:
+        checked = "by " + ", ".join([*(["the generator's known answer"] if known else []), *alike])
+    else:
+        checked = UNCHECKED
+    for name, other in others.items():
+        other["answers"] = ("alike" if name in alike else "differs" if name in differ else
+                            f"none ({other['status']})" if other["answer"] is None else "not compared")
+        if checked.startswith("by ") and name in alike and other["ms"]:
+            other["ratio"] = round(nrese["ms"] / other["ms"], 3)
+    return checked
+
+
+def nrese_reading(case: dict, run: int) -> dict:
+    """NRESE's own reading of the case, one fresh process of the fast suite's (perf lab or DL tool)."""
+    record = fast.run_case(once(case), "compete", run)
+    result = record.get("result", {})
+    check = next((c for c in record.get("checks", []) if c["path"] in ANSWERS), {})
+    answer = next((a for a in (check.get("got"), result.get("answer"), result.get("hash")) if a is not None), None)
+    right = record["status"] in ("ok", "off-route")  # off its route, an answer is still right and its time its own
+    return {"status": record["status"], "answer": str(answer) if answer is not None and (right or record["status"] == "wrong") else None,
+            "ms": record.get("metric") if right else None, "detail": "; ".join(record.get("notes", []))}
+
+
+def comparator(what: str, argv: list[str], timeout: float, memory_gb: int, name: str) -> subprocess.CompletedProcess | None:
+    """One container of a comparator's in the quiet slot, under the given memory and the run's CPUs; None past
+    `timeout`, removed."""
+    with fast.quiet_slot(what):
+        try:
+            return fast.docker([*fast.run_args(name, f"{memory_gb}g", fast.cpus()), "--rm",
+                                "-v", f"{fast.host_path(fast.SCRATCH)}:/out", *argv], timeout=timeout)
+        except subprocess.TimeoutExpired:
+            fast.docker(["rm", "-f", name])
+            return None
+
+
+def dl_reading(case: dict, system: str, task: str, work: str, run: int) -> dict:
+    """One reference reasoner on the case's ontology in a JVM of its own (the DL kit's image)."""
     # The ontology as the fast suite's volume holds it, mounted at /work here.
     file = fast.data_file(case["data"]).removeprefix("/fast/")
+    fast.SCRATCH.mkdir(parents=True, exist_ok=True)
+    manifest, results = (fast.SCRATCH / f"{work}.{part}.tsv" for part in ("manifest", "results"))
+    results.unlink(missing_ok=True)
+    manifest.write_text(f"{case['name']}\t{system}\t{task}\t/work/{file}\n", encoding="utf-8", newline="\n")
+    done = comparator(f"compete {case['name']} {system}",
+                      ["-v", f"{fast.data_volume()}:/work", fast.pinned(fast.dl_image()), "batch", f"/out/{manifest.name}",
+                       f"/out/{results.name}", f"/work/{work}-tax", str(case["timeout_s"])], case["timeout_s"] + 300, DL_MEMORY_GB, work)
+    # Its one row: id, reasoner, task, status, ms, detail (Runner.java); none when it was stopped before it answered.
+    row = results.read_text(encoding="utf-8").rstrip("\n").split("\t") if results.exists() else []
+    if len(row) >= 5:
+        status, ms, detail = row[3], float(row[4]), row[5] if len(row) > 5 else ""
+    elif done is None:
+        status, ms, detail = "timeout", None, ""
+    elif done.returncode == 137:
+        status, ms, detail = "memory-limit", None, f"killed at {DL_MEMORY_GB} GB"
+    else:
+        status, ms, detail = "failed", None, f"exit {done.returncode}: {(done.stderr or done.stdout).strip()}"
+    # A classification's answer is its taxonomy's hash, the row's detail.
+    answer = detail if status == "classified" else status if status in ("consistent", "inconsistent") else None
+    return {"status": status, "answer": answer, "ms": ms if answer else None, "detail": detail}
+
+
+def dl_run(case: dict, systems: list[str], runs: int) -> dict:
+    """The DL kit's reference reasoners and NRESE on the case's ontology, all under the same memory, CPUs
+    (DOCKER_CPUS) and time limit."""
+    case = {**case, "cap_gb": max(int(case["cap_gb"]), DL_MEMORY_GB), "timeout_s": max(case.get("timeout_s") or 0, DL_TIMEOUT_S)}
     task = "consistency" if case.get("tool", "") == "tableau" else "classify"
     # Its files in the shared fast volume: this job's own (another may run the case too).
     work = f"{fast.ns.name('dl', fast.ROOT)}-{case['name']}"
-    lines = "\n".join(f"{case['name']}\t{s}\t{task}\t/work/{file}" for s in systems) + "\n"
-    manifest_path = f"/work/{work}.manifest.tsv"
-    script = (f"printf '%s' '{lines}' > {manifest_path} && rm -f /work/{work}.results.tsv /work/{work}.part.tsv && "
-              f"mkdir -p /work/{work}-tax")
-    fast.docker(["run", "--rm", "-v", f"{fast.data_volume()}:/work", "alpine", "sh", "-c", script])
     started = time.monotonic()
-    # One JVM per batch; after a timeout the runner exits (3) for a fresh one, so the rest
-    # of the manifest runs again until every reasoner has a result (as reference.py does).
-    timeout_s = DL_TIMEOUT_S
-    for _ in systems:
-        rest = (f"cut -f1,2 /work/{work}.results.tsv 2>/dev/null > /tmp/done; "
-                f"grep -v -F -f /tmp/done {manifest_path} > /work/{work}.rest.tsv || true; "
-                f"test -s /tmp/done || cp {manifest_path} /work/{work}.rest.tsv; wc -l < /work/{work}.rest.tsv")
-        left = fast.docker(["run", "--rm", "-v", f"{fast.data_volume()}:/work", "alpine", "sh", "-c", rest])
-        if left.stdout.strip() in ("", "0"):
-            break
-        with fast.quiet_slot(f"compete {case['name']} dl"):
-            done = fast.docker(["run", "--rm", *fast.ns.name_args(work, fast.ROOT, fast.OWNER), f"--memory={DL_MEMORY_GB}g",
-                                f"--memory-swap={DL_MEMORY_GB}g", *fast.cpu_args(), "-v", f"{fast.data_volume()}:/work",
-                                fast.pinned(fast.dl_image()), "batch", f"/work/{work}.rest.tsv", f"/work/{work}.part.tsv",
-                                f"/work/{work}-tax", str(timeout_s)], timeout=timeout_s * len(systems) + 300)
-        # Results so far, and a timeout for the task the runner stopped at.
-        merge = (f"cat /work/{work}.part.tsv >> /work/{work}.results.tsv 2>/dev/null; rm -f /work/{work}.part.tsv; "
-                 f"cut -f1,2 /work/{work}.results.tsv > /tmp/done; "
-                 f"next=$(grep -v -F -f /tmp/done /work/{work}.rest.tsv | head -1); "
-                 f"if [ {done.returncode} -eq 3 ] && [ -n \"$next\" ]; then "
-                 f"echo \"$next\" | awk -F'\\t' -v OFS='\\t' '{{print $1,$2,$3,\"timeout\",{timeout_s * 1000},\"\"}}' "
-                 f">> /work/{work}.results.tsv; fi; "
-                 # Killed at the memory cap (137): the task it stopped at is recorded as such.
-                 f"if [ {done.returncode} -eq 137 ] && [ -n \"$next\" ]; then "
-                 f"echo \"$next\" | awk -F'\\t' -v OFS='\\t' '{{print $1,$2,$3,\"memory-limit\",0,\"killed at {DL_MEMORY_GB} GB\"}}' "
-                 f">> /work/{work}.results.tsv; fi")
-        fast.docker(["run", "--rm", "-v", f"{fast.data_volume()}:/work", "alpine", "sh", "-c", merge])
-    wall = time.monotonic() - started
-    out = fast.docker(["run", "--rm", "-v", f"{fast.data_volume()}:/work", "alpine", "sh", "-c",
-                       f"cat /work/{work}.results.tsv; for f in /work/{work}-tax/*.tax; do [ -e \"$f\" ] || continue; "
-                       f"echo \"TAX $(basename $f) $(sha256sum < $f | cut -c1-16)\"; done"])
-    results = {}
-    for line in out.stdout.splitlines():
-        parts = line.split("\t")
-        if line.startswith("TAX "):
-            fields = line.split()
-            if len(fields) != 3:
-                continue
-            _, name, digest = fields
-            reasoner = name.split(".")[-2]
-            results.setdefault(reasoner, {})["taxonomy"] = digest
-        elif len(parts) >= 5:
-            results.setdefault(parts[1], {}).update({"status": parts[3], "ms": float(parts[4]),
-                                                     "detail": parts[5] if len(parts) > 5 else ""})
-    out = {"results": results, "wall_s": round(wall, 1), "nrese_ms": nrese_ms}
+    readings = repeated({"nrese": partial(nrese_reading, case),
+                         **{s: partial(dl_reading, case, s, task, work) for s in systems}}, runs)
+    nrese, results = settled(readings.pop("nrese")), {name: settled(found) for name, found in readings.items()}
+    out = {"results": results, "wall_s": round(time.monotonic() - started, 1), "span": DL_SPAN,
+           "limit_s": case["timeout_s"], "nrese_ms": nrese["ms"], "nrese_status": nrese["status"], "nrese_runs": nrese["runs"],
+           "nrese_answer": nrese["answer"] if task == "consistency" else None,
+           "nrese_hash": nrese["answer"] if task == "classify" else None}
     if task == "classify":
-        out["nrese_taxonomy"] = nrese_taxonomy(case, work, results)
+        for found in results.values():
+            found["taxonomy"] = found["answer"]
+        out["nrese_taxonomy"] = nrese_taxonomy(case, work, results) if nrese["answer"] else None
+        # Comparable only over a reference's signature; where none classified, a reference that called the ontology
+        # inconsistent still disagrees with a classification.
+        classified = any(found["status"] == "classified" for found in results.values())
+        nrese["answer"] = out["nrese_taxonomy"] if classified else nrese["answer"] and "classified"
         # A reference taxonomy for the fast run's check (`reference` in cases.toml): ELK's
         # for EL cases, else the first reasoner's that classified.
         keep = next((r for r in ("elk", "konclude", "hermit", "openllet") if results.get(r, {}).get("status") == "classified"), None)
         if keep and case.get("reference"):
-            fast.docker(["run", "--rm", "-v", f"{fast.data_volume()}:/work", "alpine", "sh", "-c",
+            fast.docker([*fast.run_args(), "--rm", "-v", f"{fast.data_volume()}:/work", "alpine", "sh", "-c",
                          f"mkdir -p /work/ref && cp /work/{work}-tax/{case['name']}.{keep}.tax "
                          f"/work/{case['reference'].removeprefix('/fast/')}"])
+    out["checked"] = stated(case, nrese, results)
     return out
 
 
@@ -398,7 +566,7 @@ def nrese_taxonomy(case: dict, work: str, results: dict) -> str | None:
     reference = next((r for r, v in results.items() if v.get("status") == "classified"), None)
     if reference is None or not closure.exists():
         return None
-    tax = fast.docker(["run", "--rm", "-v", f"{fast.data_volume()}:/work", "alpine", "cat",
+    tax = fast.docker([*fast.run_args(), "--rm", "-v", f"{fast.data_volume()}:/work", "alpine", "cat",
                        f"/work/{work}-tax/{case['name']}.{reference}.tax"])
     if tax.returncode != 0:
         return None
@@ -409,30 +577,36 @@ def nrese_taxonomy(case: dict, work: str, results: dict) -> str | None:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def nemo_custom(case: dict) -> dict:
-    """Nemo on the case's Datalog program (rules/<name>.rls, the same rules as the N3)."""
+def nemo_reading(case: dict, run: int) -> dict:
+    """Nemo once on the case's Datalog program (rules/<name>.rls, the same rules as the N3)."""
     rules = fast.HERE / "rules" / "tc.rls"
     data = fast.data_file(case["data"])
     script = (f"mkdir -p /tmp/in /tmp/nemo && cp {data} /tmp/in/input.nt && "
               "nmo -I /tmp/in -D /tmp/nemo -o --report short /rules/tc.rls 2>&1 && wc -l < /tmp/nemo/path.csv")
-    with fast.quiet_slot(f"compete {case['name']} nemo"):
-        started = time.monotonic()
-        done = fast.docker(["run", "--rm", f"--memory={case['cap_gb']}g", f"--memory-swap={case['cap_gb']}g",
-                            *fast.cpu_args(), "-v", f"{fast.data_volume()}:/fast", "-v", f"{rules.parent.as_posix()}:/rules:ro",
-                            "--entrypoint", "sh", fast.pinned(fast.hosts.image("nrese-bench/nemo")), "-c", script], timeout=900)
-        wall = time.monotonic() - started
-    text = done.stdout
-    import re
-    reasoning = re.search(r"Reasoning: +(\d+)ms", text)
-    pairs = text.strip().splitlines()[-1] if text.strip() else ""
-    return {"status": "ok" if done.returncode == 0 else "failed", "reason_ms": int(reasoning.group(1)) if reasoning else None,
-            "wall_s": round(wall, 2), "pairs": int(pairs) if pairs.isdigit() else None}
+    done = comparator(f"compete {case['name']} nemo",
+                      ["-v", f"{fast.data_volume()}:/fast", "-v", f"{rules.parent.as_posix()}:/rules:ro", "--entrypoint", "sh",
+                       fast.pinned(fast.hosts.image("nrese-bench/nemo")), "-c", script], 900, case["cap_gb"],
+                      f"{fast.ns.name('nemo', fast.ROOT)}-{case['name']}")
+    if done is None:
+        return {"status": "timeout", "answer": None, "ms": None, "detail": ""}
+    if done.returncode != 0:
+        return {"status": "failed", "answer": None, "ms": None,
+                "detail": f"exit {done.returncode}: {(done.stdout + done.stderr).strip()}"}
+    reasoning = re.search(r"Reasoning: +(\d+)ms", done.stdout)
+    pairs = done.stdout.strip().splitlines()[-1]
+    return {"status": "ok", "answer": pairs if pairs.isdigit() else None,
+            "ms": float(reasoning.group(1)) if reasoning else None, "detail": ""}
 
 
-def nrese_metric(case: dict) -> tuple[float | None, dict]:
-    """NRESE's own number for the case, from one fast-suite run (perf lab or DL tool)."""
-    record = fast.run_case(case, "compete", 1)
-    return record.get("metric"), record
+def nemo_run(case: dict, runs: int) -> dict:
+    """Nemo and NRESE on the case's rules, under the case's memory."""
+    readings = repeated({"nrese": partial(nrese_reading, case), "nemo": partial(nemo_reading, case)}, runs)
+    nrese, nemo = settled(readings["nrese"]), settled(readings["nemo"])
+    checked = stated(case, nrese, {"nemo": nemo})
+    return {"checked": checked, "answers": nemo["answers"], **({"ratio": nemo["ratio"]} if "ratio" in nemo else {}),
+            "status": nemo["status"], "reason_ms": nemo["ms"], "pairs": nemo["answer"], "detail": nemo["detail"],
+            "runs": nemo["runs"], "span": RULES_SPAN, "nrese_status": nrese["status"], "nrese_reason_ms": nrese["ms"],
+            "nrese_pairs": nrese["answer"], "nrese_runs": nrese["runs"]}
 
 
 def merged_queries(cases: list[dict], key: str) -> Path | None:
@@ -464,12 +638,23 @@ def split(summary: dict[str, dict], case: str) -> dict[str, dict]:
     return out
 
 
+def timed_build() -> dict:
+    """The NRESE build being timed: the revision a job names (NRESE_FAST_REVISION, beside its NRESE_TARGET_VOLUME) and
+    its tree. Where nobody names one, the record says so: the harness's own revision may be another."""
+    commit = os.environ.get("NRESE_FAST_REVISION")
+    if not commit:
+        return {"commit": "revision not given", "tree": ""}
+    tree = fast.hosts.launch(subprocess.run, ["git", "-C", str(fast.ROOT), "rev-parse", "--verify", f"{commit}^{{tree}}"],
+                             capture_output=True, text=True)
+    return {"commit": commit, "tree": tree.stdout.strip() if tree.returncode == 0 else ""}
+
+
 @fast.hosts.run_snapshot
 def compete(args) -> int:
     cases = fast.select(fast.load_cases(), args)
     only = set(args.systems.split(",")) if args.systems else None
     stamp = datetime.datetime.now().strftime("%Y-%m-%d-%H%M")
-    report = {"started": stamp, "git": fast.manifest.git(fast.ROOT), "cases": {}}
+    report = {"started": stamp, "git": fast.manifest.git(fast.ROOT), "nrese": timed_build(), "cases": {}}
     licensed = getattr(args, "licensed", False)
     batch = fast.hosts.evidence_path(results_home() / stamp, fast.hosts.private_session(), fast.ROOT)
     report_path = fast.hosts.evidence_path(batch / "compete.json", fast.hosts.private_session(), fast.ROOT)
@@ -503,17 +688,13 @@ def compete(args) -> int:
         dl: list[str] = []
         rewritten: list[str] = []
         for system, semantics in entries:
-            hang = (case.get("hangs") or {}).get(f"{system}:{semantics}")
-            if hang:
-                # A pair known to hang is recorded as such, not run again.
-                result["comparisons"][f"{system}:{semantics}"] = {"status": "hangs", "why": hang}
-                continue
-            if system in LICENSED and not licensed:
-                result["no_runner"].append(f"{system}:{semantics} (licensed; --licensed)")
-            elif system in DL_SYSTEMS and semantics in ("dl", "el"):
+            of, why = runner(case, system, semantics, licensed)
+            if of is None:
+                result["no_runner"].append(f"{system}:{semantics} ({why})")
+            elif of == "dl":
                 if not args.counts_only:
                     dl.append(system)
-            elif semantics == "rewritten":
+            elif of == "rewritten":
                 # The case's queries as NRESE's OWL 2 QL rewriter prints them (headline:
                 # property paths; secondary: VALUES lists of the hierarchy NRESE computed),
                 # never written by hand; NRESE runs the path form with reasoning off too.
@@ -526,14 +707,10 @@ def compete(args) -> int:
                     result["no_runner"].append(f"{system}:rewritten (no query set)")
                 else:
                     rewritten.append(system)
-            elif system == "nemo" and semantics == "custom":
+            elif of == "nemo":
                 if not args.counts_only:
-                    result["comparisons"]["nemo:custom"] = nemo_custom(case)
-            elif system in SUITE_SYSTEMS and semantics in FAST_REGIMES and unsupported_mode(case):
-                result["no_runner"].append(f"{system}:{semantics} ({unsupported_mode(case)} has no suite runner yet)")
-            elif system in SUITE_SYSTEMS and semantics in FAST_REGIMES:
-                if args.counts_only:
-                    continue
+                    result["comparisons"]["nemo:custom"] = nemo_run(case, args.runs)
+            elif not args.counts_only:
                 clients = "--clients" in case.get("args", [])
                 data = (case["name"],) if semantics == "closure" else (case["data"], *case.get("extra", []))
                 # Per case unless merged: each suite run holds the quiet slot for one case.
@@ -543,16 +720,8 @@ def compete(args) -> int:
                 if case not in group["cases"]:
                     group["cases"].append(case)
                 group["systems"].add(system)
-            else:
-                result["no_runner"].append(f"{system}:{semantics}")
         if dl:
-            # NRESE under the same memory as the reference reasoners (and the same CPUs, DOCKER_CPUS).
-            metric, record = nrese_metric({**case, "cap_gb": max(int(case["cap_gb"]), DL_MEMORY_GB)})
-            dl_result = dl_run(case, dl, metric, stamp)
-            dl_result["nrese_answer"] = record.get("result", {}).get("answer")
-            dl_result["nrese_hash"] = record.get("result", {}).get("hash")
-            dl_result["nrese_status"] = record.get("status")
-            result["comparisons"]["dl"] = dl_result
+            result["comparisons"]["dl"] = dl_run(case, dl, args.runs)
         if rewritten:
             # Counts first: the printer's queries answer as NRESE does before any store runs them.
             printed = print_queries(case)
@@ -568,14 +737,10 @@ def compete(args) -> int:
                     result["no_runner"].append(f"rewritten-{form}: no printed query with NRESE's rows")
                     continue
                 copy_volume_files(case)
-                rows, answered = suite_run(case, "plain", rewritten, args.runs, stamp, directory, f"rewritten-{form}",
-                                           expect=expects.get(case["name"]))
+                rows, answered, ran = suite_run(case, "plain", rewritten, args.runs, stamp, directory, f"rewritten-{form}",
+                                                expect=expects.get(case["name"]))
                 summary = summarise_suite(rows, answered)
-                result["comparisons"][f"rewritten-{form}"] = {"summary": summary, "verdicts": verdicts(summary)}
-        if "nemo:custom" in result["comparisons"]:
-            metric, record = nrese_metric(case)
-            result["comparisons"]["nemo:custom"]["nrese_reason_ms"] = record.get("metric")
-            result["comparisons"]["nemo:custom"]["nrese_pairs"] =                 next((c["got"] for c in record.get("checks", []) if c["path"].startswith("q.paths")), None)
+                result["comparisons"][f"rewritten-{form}"] = {"run": ran, "summary": summary, "verdicts": verdicts(summary, ran)}
         print_case(case["name"], result)
         save()
     for (data, semantics, clients), group in groups.items():
@@ -592,20 +757,20 @@ def compete(args) -> int:
         # A case's tracks (defaults, best configuration) each run with their own settings.
         tracks = first.get("tracks") or {"": {}}
         for track, settings in tracks.items():
-            rows, answered = suite_run(first, semantics, sorted(group["systems"]), args.runs, stamp, queries,
-                                       track, {k: str(v) for k, v in settings.items()},
-                                       "off,on" if first.get("queries") == "@cache-log" else "off",
-                                       expect=expects.get(first["name"]))
+            rows, answered, ran = suite_run(first, semantics, sorted(group["systems"]), args.runs, stamp, queries,
+                                            track, {k: str(v) for k, v in {**first.get("settings", {}), **settings}.items()},
+                                            expect=expects.get(first["name"]))
             summary = summarise_suite(rows, answered)
             label = f"{semantics}@{track}" if track else semantics
             for case in group["cases"]:
                 mine = split(summary, case["name"]) if queries else summary
-                report["cases"][case["name"]]["comparisons"][label] = {"summary": mine, "verdicts": verdicts(mine)}
+                report["cases"][case["name"]]["comparisons"][label] = {"run": ran, "summary": mine, "verdicts": verdicts(mine, ran)}
                 print(f"\n{case['name']} ({label})")
                 print_case(case["name"], {"comparisons": {label: report["cases"][case["name"]]["comparisons"][label]},
                                           "no_runner": []})
         save()
     save()
+    remove_kept_images(batch)
     runs = sorted(batch.glob("*/answers.json"))
     if runs:
         # One verdict per distinct query over every run of this batch (restricted systems left out).
@@ -616,28 +781,26 @@ def compete(args) -> int:
     print(f"\nresults: {shown}/compete.json")
     print(f"record: python benches/suite/suite.py ledger {shown}"
           " (then standings --write)")
-    return 0
+    # Every reason is in the record by now; a run of ours that stopped still fails the job.
+    broken = [f"{case} ({label})" for case, r in report["cases"].items() for label, c in r["comparisons"].items()
+              if "run" in c and stopped(c["run"])]
+    if broken:
+        print(f"suite runs not whole: {', '.join(broken)}")
+    return 1 if broken else 0
 
 
 def print_case(name: str, result: dict):
     for semantics, comparison in result["comparisons"].items():
         if semantics == "dl":
             r = comparison
-            print(f"  DL: NRESE {r['nrese_ms']} ms (answer {r.get('nrese_answer')}, hash {r.get('nrese_hash')})")
-            ours = r.get("nrese_taxonomy")
-            if ours:
-                print(f"    NRESE's taxonomy {ours[:16]}")
+            print(f"  DL: NRESE {r['nrese_status']} {r['nrese_ms']} ms; its answer checked: {r['checked']}")
             for reasoner, v in r["results"].items():
-                same = ""
-                if ours and v.get("status") == "classified":
-                    same = "taxonomy equal" if v.get("detail", "").startswith(ours) else "TAXONOMY DIFFERS"
-                print(f"    {reasoner:<9} {v.get('status', '-'):<13} {v.get('ms', '-')} ms  {same}")
+                print(f"    {reasoner:<9} {v['status']:<13} {v['ms']} ms  answers {v['answers']}, NRESE / it {v.get('ratio', '-')}")
             continue
         if semantics == "nemo:custom":
-            print(f"  nemo (custom rules): {comparison}")
-            continue
-        if comparison.get("status") == "hangs":
-            print(f"  {semantics:<20} hangs: {comparison['why']}")
+            r = comparison
+            print(f"  nemo (custom rules): {r['status']} {r['reason_ms']} ms, answers {r['answers']}; NRESE {r['nrese_status']} "
+                  f"{r['nrese_reason_ms']} ms, checked: {r['checked']}; NRESE / it {r.get('ratio', '-')}")
             continue
         if semantics.endswith(":rewritten"):
             print(f"  rewritten  {semantics.split(':')[0]:<9} {comparison['status']}: {comparison['why']}")
@@ -645,7 +808,8 @@ def print_case(name: str, result: dict):
         for system, v in comparison["verdicts"].items():
             restricted = " (restricted: stays local)" if v["publish"] != "free" else ""
             print(f"  {semantics:<10} {system:<9} {v['status']:<8} answers {v['answers']:<10} "
-                  f"queries {v['their_query_ms']} vs NRESE {v['nrese_query_ms']} ms → {v['query_winner']}; "
-                  f"load {v['load_ms']} vs {v['nrese_load_ms']} ms → {v.get('load_winner')}{restricted}")
+                  f"queries {v['their_query_ms']} ms, NRESE's {v['nrese_query_ms']}; "
+                  f"load {v['load_ms']} ms ({v['load_holds']}), NRESE's {v['nrese_load_ms']} ({v['nrese_load_holds']})"
+                  + (f"; no verdict: {v['why']}" if "why" in v else "") + restricted)
     for missing in result["no_runner"]:
         print(f"  no runner: {missing}")
