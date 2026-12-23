@@ -391,17 +391,17 @@ mod tests {
             let config = crate::StoreConfig::on_disk(dir.path());
             Arc::new(crate::StoreService::new(config).unwrap())
         };
+        let reasoner = |mode| Arc::new(ReasonerService::new(ReasonerConfig::for_mode(mode)));
         // The rules read the annotation property's domain, OWL 2 DL doesn't.
-        store()
-            .update_str_ungated(
+        crate::MutationPipeline::new(store(), reasoner(ReasoningMode::Disabled))
+            .execute_update_str(
                 "PREFIX : <http://example.org/> PREFIX owl: <http://www.w3.org/2002/07/owl#>
                  PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
                  INSERT DATA { :note a owl:AnnotationProperty ; rdfs:domain :C .
                                :C owl:disjointWith :D . :x a :D ; :note 1 }",
             )
             .unwrap();
-        let config = ReasonerConfig::for_mode(ReasoningMode::Owl2Dl);
-        let reasoner = Arc::new(ReasonerService::new(config));
+        let reasoner = reasoner(ReasoningMode::Owl2Dl);
         for (open, rebuilds) in [("without inferences", true), ("with current ones", false)] {
             let store = store();
             let before = get(Site::ClashRead);
