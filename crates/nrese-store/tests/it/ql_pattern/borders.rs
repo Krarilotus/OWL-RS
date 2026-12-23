@@ -1,5 +1,5 @@
 //! What keeps the two sides of a blank-node label apart (docs/design/ql-rewriting.md §2): a `BIND`
-//! that somebody reads stays where the query writes it. Each
+//! or a path that somebody reads, or whose copies count, stays where the query writes it. Each
 //! query here answers otherwise if it is moved or left out, and holds a pattern that is rewritten: one
 //! the rewriting adds nothing to runs as it is written.
 //!
@@ -18,6 +18,9 @@ const REWRITTEN: &str = "FILTER EXISTS { ?any :p [] }";
 /// it: moved before it, `_:m :q ?v` would give `?k` its value.
 const READ: &str =
     ":b :p _:m . BIND(COALESCE(?v, :none) AS ?k) _:m :q ?v . FILTER EXISTS { ?any :p [] }";
+
+/// A label with a path to itself that `:n` takes twice, once by each alternative.
+const TWICE: &str = "?x :p _:m . _:m (:q*|:t*) _:m . FILTER(?x = :b)";
 
 fn world() -> World {
     World::new(&format!("{}{DATA}", restrictions(AXIOMS)), AXIOMS)
@@ -200,6 +203,61 @@ fn a_bind_that_a_count_of_distinct_solutions_reads_draws_once() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Spec (SPARQL 1.1 §18.4: `*` pairs a node with itself, each alternative on its own): the copies of
+/// a path from a label to itself count wherever solutions are counted or cut, also under a
+/// `DISTINCT` or an `EXISTS` around that.
+#[test]
+fn the_copies_a_path_gives_stay_where_they_count() {
+    let count = format!("SELECT (COUNT(*) AS ?n) WHERE {{ {TWICE} }}");
+    let some = "?x :p _:m . _:m (:q*|:t*) _:m . FILTER(?x != :a)";
+    let cases = [
+        (format!("SELECT ?x WHERE {{ {TWICE} }}"), "(:b) (:b)"),
+        (count.clone(), "(2)"),
+        (
+            format!("SELECT DISTINCT ?n WHERE {{ {{ {count} }} }}"),
+            "(2)",
+        ),
+        (
+            format!(
+                "SELECT ?y WHERE {{ VALUES ?y {{ 1 }} FILTER EXISTS {{ {{ {count} }} FILTER(?n = 2) }} }}"
+            ),
+            "(1)",
+        ),
+        (
+            format!(
+                "SELECT DISTINCT ?x WHERE {{
+                {{ SELECT ?x WHERE {{ {some} }} ORDER BY ?x LIMIT 2 }} }}"
+            ),
+            "(:b)",
+        ),
+    ];
+    let wrong = wrong(&cases);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec (SPARQL 1.1 §18.4): a path of at least one step says something of the label, and so does a
+/// path to a node that is read.
+#[test]
+fn a_path_that_says_something_of_a_label_stays() {
+    let of = |negation: &str| {
+        format!(
+            "SELECT ?x WHERE {{ VALUES ?x {{ :b :n1 }} {REWRITTEN}
+            FILTER NOT EXISTS {{ {negation} }} }}"
+        )
+    };
+    let cases = [
+        (of(":b :p _:m . _:m :q+ _:m . ?x :p _:m"), "(:b) (:n1)"),
+        (of(":b :p _:m . _:m :q* ?x"), "(:b) (:n1)"),
+        (of(":b :p _:m . _:m :q* ?o . ?x :q ?o"), "(:b)"),
+        (
+            format!("SELECT ?o WHERE {{ :b :p _:m . _:m :q* ?o . {REWRITTEN} }}"),
+            "(:n) (:o1) (:o2)",
+        ),
+    ];
+    let wrong = wrong(&cases);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Spec (SPARQL 1.1 §10.1, §18.5): a `BIND` of a variable that is unbound binds nothing, so what is
 /// after it is no longer held to that variable.
 #[test]
@@ -209,5 +267,15 @@ fn a_bind_of_an_unbound_variable_gives_no_other_name() {
         BIND(?y AS ?x) ?x :p _:m . {REWRITTEN} }}"
     );
     let wrong = wrong(&[(text, "(:b :b) (:b UNDEF) (:d UNDEF)")]);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec (docs/design/ql-rewriting.md §2): a path from the label to itself that may take no step
+/// says nothing beside a triple that holds the label, also with a `BIND` between them.
+#[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+fn a_loop_before_a_bind_leaves_the_label_one_existential() {
+    let text = "SELECT ?x WHERE { _:m :t? _:m . BIND(1 AS ?j) ?x :p _:m }";
+    let wrong = wrong(&[(text.to_owned(), "(:a) (:b) (:d)")]);
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
