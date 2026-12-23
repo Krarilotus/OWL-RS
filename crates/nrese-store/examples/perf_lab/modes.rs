@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use nrese_store::{
-    CancellationToken, MutationCommand, MutationPipeline, MutationTicket, PreparedQuery, Requester,
-    SparqlUpdateRequest, StoreService,
+    CancellationToken, MutationCommand, MutationPipeline, MutationTicket, PreparedQuery, ReadScope,
+    ReceiptKind, Requester, ShaclGate, ShaclValidationRequest, SparqlUpdateRequest, StoreService,
 };
 
 use crate::CountingSink;
@@ -154,6 +154,80 @@ impl State {
     }
 }
 
+/// The commits applied and those the SHACL gate checked, by the receipt each left.
+#[derive(Default)]
+pub struct Receipts {
+    pub commits: usize,
+    pub checked: usize,
+}
+
+/// The `gate` section, after the commits of `receipts`: whether the SHACL gate did what `policy`
+/// says. `proof` is `held`, or says which of three points failed:
+/// 1. the receipts: every commit checked under a gate that is on, none under one that is off;
+/// 2. the violating update of the file `probe`: refused at its node, the first its update names,
+///    or let through;
+/// 3. the data the commits left: conforming, by a validation of the whole store.
+pub fn gate(
+    pipeline: &MutationPipeline,
+    policy: ShaclGate,
+    receipts: &Receipts,
+    probe: Option<&Path>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let store = pipeline.store();
+    let on = policy != ShaclGate::Off;
+    let Receipts { commits, checked } = *receipts;
+    let mut failed = Vec::new();
+    if checked != if on { commits } else { 0 } {
+        failed.push(format!(
+            "1 the receipts: {checked} of {commits} commits checked"
+        ));
+    }
+    let left = store.validate_shacl(
+        &ReadScope::All,
+        &ShaclValidationRequest::default(),
+        &CancellationToken::new(),
+    )?;
+    let results = left.report.results.len();
+    let update = probe.map(std::fs::read_to_string).transpose()?;
+    let update = update.unwrap_or_default();
+    let pattern = update.split_once('{').map_or("", |(_, pattern)| pattern);
+    let node = pattern.split(['<', '>']).nth(1).unwrap_or_default();
+    let outcome = pipeline.apply(
+        MutationCommand::Update(SparqlUpdateRequest::new(update.clone())),
+        &Requester::all(),
+        &MutationTicket::new(),
+    );
+    let (as_it_should, outcome) = match outcome {
+        Ok(_) => (!on, "let through".to_owned()),
+        Err(e) => {
+            let why = e.to_string();
+            (
+                on && why.contains(&format!("<{node}>")),
+                format!("refused: {why}"),
+            )
+        }
+    };
+    if node.is_empty() || !as_it_should {
+        failed.push(format!("2 the violating update at <{node}>: {outcome}"));
+    }
+    if results > 0 || !left.applicable {
+        failed.push(format!(
+            "3 the data: {results} results, anything checked: {}",
+            left.applicable
+        ));
+    }
+    let proof = match failed.is_empty() {
+        true => "held".to_owned(),
+        false => format!("failed: {}", failed.join("; ")),
+    };
+    eprintln!("SHACL gate {}: {proof}", policy.name());
+    Ok(format!(
+        "{{\"policy\": {:?}, \"commits\": {commits}, \"checked\": {checked}, \"results\": {results}, \
+         \"probe\": {outcome:?}, \"proof\": {proof:?}}}",
+        policy.name()
+    ))
+}
+
 /// Applies every line of `file` (one SPARQL update each) as a commit through `pipeline`,
 /// with `readers` threads running `queries` meanwhile. The `commits` section: commit and read
 /// latencies, whether every commit was maintained incrementally (no full rematerialisation
@@ -161,13 +235,15 @@ impl State {
 /// the run). With `first_read` the thread that committed also reads after each commit, the
 /// queries in turn, and the same query once more: the `first_reads` section. The first reads'
 /// rows are summed apart after the commits that insert and after the others, since a read that
-/// lags behind its commit finds too few after the ones and too many after the others.
+/// lags behind its commit finds too few after the ones and too many after the others. `receipts`
+/// counts the commits and those the SHACL gate checked, read after each commit's time is taken.
 pub fn commits(
     pipeline: &MutationPipeline,
     file: &Path,
     queries: &[String],
     readers: usize,
     first_read: bool,
+    mut receipts: Option<&mut Receipts>,
 ) -> Result<Vec<(&'static str, String)>, Box<dyn std::error::Error>> {
     let store = Arc::clone(pipeline.store());
     let after: Vec<PreparedQuery> = queries
@@ -207,6 +283,11 @@ pub fn commits(
             }
         }
         times.push(at.elapsed());
+        if let Some(receipts) = &mut receipts {
+            let checked = store.published_receipt().kind() == ReceiptKind::Checked;
+            receipts.commits += 1;
+            receipts.checked += usize::from(checked);
+        }
         if !after.is_empty() {
             let query = &after[first_reads.len() % after.len()];
             let read = || -> Result<(Duration, u64), Box<dyn std::error::Error>> {
@@ -949,7 +1030,7 @@ mod commit_tests {
         let file = std::env::temp_dir().join(format!("nrese-{name}-{}.ru", std::process::id()));
         std::fs::write(&file, updates.join("\n")).expect("the updates written");
         let queries: Vec<String> = query.into_iter().collect();
-        let measured = super::commits(&pipeline, &file, &queries, 0, !queries.is_empty());
+        let measured = super::commits(&pipeline, &file, &queries, 0, !queries.is_empty(), None);
         std::fs::remove_file(&file).expect("the updates removed");
         let sections = measured.expect("measured").into_iter();
         let section = |json: String| serde_json::from_str(&json).expect("a JSON object");
