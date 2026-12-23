@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use crate::catalog::{Catalog, CatalogError, Removal, RepositorySettings};
-use crate::removal::{TRASH, mark_path, marked, staging_path};
+use crate::removal::{TRASH, held_path, mark_path, marked};
 
 fn on_disk(dir: &Path) -> Catalog {
     let store = crate::StoreService::new(crate::StoreConfig::on_disk(dir)).unwrap();
@@ -30,12 +30,13 @@ fn with_statement(catalog: &Catalog, id: &str) {
         .expect("acknowledged");
 }
 
-/// The names the server stages in the repositories' folder: only a mark's, and no id's
-/// staging name is any id's mark, a repository's directory (no `~`) or trash. The mark's
-/// staging name was the mark's own plus `.tmp`: the mark of the id ending in `.tmp`, which a
-/// crash left there. Ids: the review's, a 64-character one.
+/// A removal writes no file but its own mark, and a mark's name is no other id's mark (case
+/// folded, ids that are one directory aside), no repository's directory (no `~`) and no trash.
+/// A staging name of the mark's own plus `.tmp` was the mark of the id ending in `.tmp`, which
+/// a crash left there. Ids: the review's, a 64-character one. Through the catalogue: a DELETE of
+/// `made` leaves `made.tmp` serving, and nothing but `made.tmp` in the folder.
 #[test]
-fn a_marks_staging_name_is_no_other_files_name() {
+fn no_removal_writes_a_file_at_any_name_but_its_own_mark() {
     let root = Path::new("repositories");
     let long = "a".repeat(64);
     let ids = [
@@ -45,22 +46,28 @@ fn a_marks_staging_name_is_no_other_files_name() {
         "Made.TMP",
         long.as_str(),
     ];
-    for staged in ids.map(|id| staging_path(root, id)) {
-        let name = staged.file_name().unwrap().to_str().unwrap();
-        for other in ids {
-            assert_ne!(
-                staged,
-                mark_path(root, other),
-                "{name} is the mark of {other}"
-            );
+    for id in ids {
+        let mark = mark_path(root, id);
+        let name = mark.file_name().unwrap().to_str().unwrap();
+        assert_eq!(marked(name), Some(id), "{name}");
+        for other in ids.iter().filter(|other| !other.eq_ignore_ascii_case(id)) {
             assert!(
-                !name.eq_ignore_ascii_case(&format!("~removed-{other}")),
-                "{name}"
+                !name.eq_ignore_ascii_case(&format!("~deleted-{other}"))
+                    && !name.eq_ignore_ascii_case(&format!("~removed-{other}")),
+                "{name} is a mark of {other}"
             );
         }
-        assert!(marked(name).is_none(), "{name} reads as a mark");
         assert!(name.starts_with('~') && !name.starts_with(TRASH), "{name}");
     }
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = on_disk(dir.path());
+    with_statement(&catalog, "made");
+    with_statement(&catalog, "made.tmp");
+    assert_eq!(catalog.delete("made").unwrap(), Removal::Reclaimed);
+    drop(catalog);
+    let catalog = on_disk(dir.path());
+    assert!(has_statement(&catalog, "made.tmp"), "made.tmp gone");
+    assert_eq!(names(&dir.path().join("repositories")), ["made.tmp"]);
 }
 
 /// A removal drops its own handle on the repository's store before it moves the directory
@@ -97,22 +104,27 @@ fn has_statement(catalog: &Catalog, id: &str) -> bool {
 }
 
 /// A DELETE that fails before its mark is in place (here a non-empty directory at the mark's
-/// staging name, so the mark can't be staged) is an error and changes nothing: the repository
-/// is still served and answers its statement, no mark is there, and the next start opens it.
+/// name, which is no mark) is an error and changes nothing: the repository is still served and
+/// answers its statement, and no mark is made. With the directory moved out while stopped, the
+/// next start opens it.
 #[test]
 fn a_delete_that_fails_before_the_rename_leaves_the_repository_serving() {
     let dir = tempfile::tempdir().unwrap();
     let catalog = on_disk(dir.path());
     with_statement(&catalog, "kept");
     let root = dir.path().join("repositories");
-    std::fs::create_dir_all(staging_path(&root, "kept").join("x")).unwrap();
+    std::fs::create_dir_all(mark_path(&root, "kept").join("x")).unwrap();
     assert!(catalog.delete("kept").is_err(), "the premise: DELETE fails");
     assert!(
         catalog.get("kept").is_some() && has_statement(&catalog, "kept"),
-        "not served after a DELETE that failed before the rename"
+        "not served after a DELETE that failed before its mark"
     );
-    assert!(!mark_path(&root, "kept").exists(), "a mark left");
+    assert!(
+        mark_path(&root, "kept").join("x").is_dir(),
+        "the entry replaced"
+    );
     drop(catalog);
+    std::fs::rename(mark_path(&root, "kept"), dir.path().join("moved")).unwrap();
     let catalog = on_disk(dir.path());
     assert!(
         catalog.get("kept").is_some() && has_statement(&catalog, "kept"),
@@ -120,41 +132,39 @@ fn a_delete_that_fails_before_the_rename_leaves_the_repository_serving() {
     );
 }
 
-/// Only the word a removal writes deletes. A mark without it (an earlier version's empty
-/// one, a failed write's) beside a repository holds the repository at the next start:
-/// neither opened nor deleted, listed with both steps. A DELETE then removes one; the other,
-/// its mark moved out of the folder while stopped, serves its statement after the start.
+/// An earlier version's mark, empty or holding the word an earlier form wrote, beside a
+/// repository holds it at the next start: neither opened nor deleted, listed with both ways
+/// out. A DELETE then removes one; the other, its mark moved out of the folder while stopped,
+/// serves its statement after the start.
 #[test]
-fn a_mark_without_the_word_holds_its_repository() {
+fn an_earlier_versions_mark_holds_its_repository() {
     let dir = tempfile::tempdir().unwrap();
     let catalog = on_disk(dir.path());
     with_statement(&catalog, "kept");
     with_statement(&catalog, "dropped");
     drop(catalog);
     let root = dir.path().join("repositories");
-    for id in ["kept", "dropped"] {
-        std::fs::write(mark_path(&root, id), b"").unwrap();
-    }
+    std::fs::write(held_path(&root, "kept"), b"").unwrap();
+    std::fs::write(held_path(&root, "dropped"), b"removed\n").unwrap();
     let catalog = on_disk(dir.path());
-    assert!(
-        root.join("kept").is_dir(),
-        "deleted on a mark without the word"
-    );
-    assert!(catalog.get("kept").is_none(), "opened beside a mark");
+    for id in ["kept", "dropped"] {
+        assert!(
+            root.join(id).is_dir(),
+            "{id} deleted on an earlier version's mark"
+        );
+        assert!(catalog.get(id).is_none(), "{id} opened beside a mark");
+    }
     let why = catalog.unavailable("kept").expect("listed");
     assert!(
         why.contains("~removed-kept")
-            && why.contains("To keep")
-            && why.contains("To remove it, DELETE it; if ")
-            && why.contains(
-                "~removed-kept is a directory, which a DELETE can't replace, move it out and start the server first"
-            ),
+            && why.contains("If its removal was asked for, DELETE it again")
+            && why.contains("To keep"),
         "{why}"
     );
     assert_eq!(catalog.delete("dropped").unwrap(), Removal::Reclaimed);
-    assert!(!root.join("dropped").exists());
+    assert!(!root.join("dropped").exists() && !held_path(&root, "dropped").exists());
     drop(catalog);
-    std::fs::rename(mark_path(&root, "kept"), dir.path().join("moved-mark")).unwrap();
+    std::fs::rename(held_path(&root, "kept"), dir.path().join("moved-mark")).unwrap();
     let catalog = on_disk(dir.path());
     assert!(
         has_statement(&catalog, "kept"),
@@ -162,19 +172,21 @@ fn a_mark_without_the_word_holds_its_repository() {
     );
 }
 
-/// A link at a mark's staging name is unlinked, never written through: on Unix, with
-/// `~staging-removed-a` a link to `~removed-b`, a DELETE of `a` leaves `b` serving its
-/// statement after the next start.
+/// A link at a mark's name is never written through, and refuses the DELETE: on Unix, with
+/// `~deleted-a` a link to `~deleted-b` (which isn't there), a DELETE of `a` is an error, `a`
+/// serves on, no `~deleted-b` is made, and `b` serves its statement after the next start.
 #[cfg(unix)]
 #[test]
-fn a_link_at_the_staging_name_is_never_written_through() {
+fn a_link_at_the_marks_name_refuses_the_delete() {
     let dir = tempfile::tempdir().unwrap();
     let catalog = on_disk(dir.path());
     with_statement(&catalog, "a");
     with_statement(&catalog, "b");
     let root = dir.path().join("repositories");
-    std::os::unix::fs::symlink(mark_path(&root, "b"), staging_path(&root, "a")).unwrap();
-    assert_eq!(catalog.delete("a").unwrap(), Removal::Reclaimed);
+    std::os::unix::fs::symlink(mark_path(&root, "b"), mark_path(&root, "a")).unwrap();
+    assert!(catalog.delete("a").is_err(), "the premise: DELETE fails");
+    assert!(catalog.get("a").is_some() && has_statement(&catalog, "a"));
+    assert!(!mark_path(&root, "b").exists(), "written through the link");
     drop(catalog);
     let catalog = on_disk(dir.path());
     assert!(
@@ -235,7 +247,7 @@ fn a_mark_of_the_folder_itself_or_its_parent_is_skipped() {
     let dir = tempfile::tempdir().unwrap();
     with_statement(&on_disk(dir.path()), "beside");
     let root = dir.path().join("repositories");
-    for name in ["~removed-", "~removed-.."] {
+    for name in ["~removed-", "~removed-..", "~deleted-", "~deleted-.."] {
         std::fs::write(root.join(name), b"removed\n").unwrap();
     }
     let catalog = on_disk(dir.path());
@@ -284,7 +296,7 @@ fn a_listed_repository_whose_removal_cant_move_stays_listed() {
     let dir = tempfile::tempdir().unwrap();
     with_statement(&on_disk(dir.path()), "kept");
     let root = dir.path().join("repositories");
-    std::fs::write(mark_path(&root, "kept"), b"").unwrap();
+    std::fs::write(held_path(&root, "kept"), b"").unwrap();
     let catalog = on_disk(dir.path());
     assert!(catalog.unavailable("kept").is_some(), "the premise: held");
     let blocker = root.join(format!("{TRASH}kept-0"));
@@ -305,7 +317,7 @@ fn a_listed_repository_whose_removal_cant_move_stays_listed() {
     std::fs::remove_dir_all(root.join("kept")).unwrap();
     let catalog = on_disk(dir.path());
     assert!(
-        !mark_path(&root, "kept").exists(),
+        !mark_path(&root, "kept").exists() && !held_path(&root, "kept").exists(),
         "the removal not finished"
     );
     catalog
@@ -313,8 +325,9 @@ fn a_listed_repository_whose_removal_cant_move_stays_listed() {
         .unwrap();
 }
 
-/// A mark beside no directory is cleared by a start whose sync held, whatever it holds and
-/// however long its id: an earlier version's mark of a 64-character id's `.tmp` is one.
+/// A mark beside no directory is cleared by a start whose sync held: a removal's, and an
+/// earlier version's whatever it holds and however long its id (an earlier version's mark of a
+/// 64-character id's `.tmp` is one).
 #[test]
 fn a_mark_of_no_directory_is_cleared() {
     let dir = tempfile::tempdir().unwrap();
@@ -322,11 +335,11 @@ fn a_mark_of_no_directory_is_cleared() {
     let root = dir.path().join("repositories");
     std::fs::create_dir_all(&root).unwrap();
     let long = format!("{}.tmp", "a".repeat(64));
-    std::fs::write(mark_path(&root, &long), b"").unwrap();
-    std::fs::write(mark_path(&root, "gone"), b"removed\n").unwrap();
+    std::fs::write(held_path(&root, &long), b"").unwrap();
+    std::fs::write(held_path(&root, "gone"), b"removed\n").unwrap();
+    std::fs::write(mark_path(&root, "made"), b"").unwrap();
     let catalog = on_disk(dir.path());
-    assert!(!mark_path(&root, &long).exists());
-    assert!(!mark_path(&root, "gone").exists());
+    assert!(names(&root).is_empty(), "left: {:?}", names(&root));
     assert!(catalog.unavailable_list().is_empty());
 }
 
@@ -336,7 +349,7 @@ fn held_message(marked: fn(SystemTime) -> SystemTime) -> String {
     let dir = tempfile::tempdir().unwrap();
     with_statement(&on_disk(dir.path()), "live");
     let root = dir.path().join("repositories");
-    let mark = std::fs::File::create(mark_path(&root, "live")).unwrap();
+    let mark = std::fs::File::create(held_path(&root, "live")).unwrap();
     mark.set_modified(marked(SystemTime::now())).unwrap();
     drop(mark);
     on_disk(dir.path()).unavailable("live").expect("held")
@@ -381,8 +394,8 @@ fn a_checkpoint_after_the_mark_doesnt_flag() {
     let committed = SystemTime::now();
     let root = dir.path().join("repositories");
     std::thread::sleep(Duration::from_millis(50));
-    std::fs::write(mark_path(&root, "live"), b"").unwrap();
-    let marked = std::fs::metadata(mark_path(&root, "live"))
+    std::fs::write(held_path(&root, "live"), b"").unwrap();
+    let marked = std::fs::metadata(held_path(&root, "live"))
         .and_then(|meta| meta.modified())
         .unwrap();
     std::thread::sleep(Duration::from_millis(50));
@@ -450,6 +463,72 @@ fn a_delete_again_after_an_undurable_mark_finishes() {
     assert_eq!(catalog.delete("probe").unwrap(), Removal::Reclaimed);
     let root = dir.path().join("repositories");
     assert!(names(&root).is_empty(), "left: {:?}", names(&root));
+}
+
+/// A mark made although its open was refused (on Linux a file is made before it is opened, and
+/// a file-access monitor can refuse the open) decides: the DELETE goes on, and the repository
+/// is never served again, after a start too.
+#[test]
+fn a_mark_made_before_a_refused_open_decides() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = on_disk(dir.path());
+    with_statement(&catalog, "x");
+    let refused = Arc::new(Mutex::new(false));
+    let record = Arc::clone(&refused);
+    crate::removal::tests::AT_MARK.set(Some(Box::new(move |made| {
+        drop(made?);
+        *record.lock().unwrap() = true;
+        Err(std::io::ErrorKind::PermissionDenied.into())
+    })));
+    let removal = catalog.delete("x");
+    crate::removal::tests::AT_MARK.set(None);
+    assert!(catalog.get("x").is_none(), "served after its mark was made");
+    assert!(
+        *refused.lock().unwrap(),
+        "the premise: a made mark's open refused"
+    );
+    assert_eq!(removal.unwrap(), Removal::Reclaimed);
+    drop(catalog);
+    assert!(
+        on_disk(dir.path()).get("x").is_none(),
+        "served after a start"
+    );
+}
+
+/// A mark whose make was refused and whose presence then can't be read (on Unix: the folder
+/// moved aside and a file put at its path) is taken as made: the DELETE is an error that says so
+/// and to DELETE again, and the repository is out of service and listed. With the folder back,
+/// the DELETE again finishes.
+#[cfg(unix)]
+#[test]
+fn a_mark_that_cant_be_read_after_a_refused_make_takes_the_repository_out_of_service() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = on_disk(dir.path());
+    with_statement(&catalog, "x");
+    let root = dir.path().join("repositories");
+    let aside = dir.path().join("aside");
+    let (folder, moved) = (root.clone(), aside.clone());
+    crate::removal::tests::AT_MARK.set(Some(Box::new(move |made| {
+        drop(made?);
+        std::fs::rename(&folder, &moved)?;
+        std::fs::write(&folder, b"")?;
+        Err(std::io::ErrorKind::PermissionDenied.into())
+    })));
+    let first = catalog.delete("x");
+    crate::removal::tests::AT_MARK.set(None);
+    std::fs::remove_file(&root).unwrap();
+    std::fs::rename(&aside, &root).unwrap();
+    assert!(
+        catalog.get("x").is_none() && catalog.unavailable("x").is_some(),
+        "served, or not listed, after a DELETE whose mark can't be read"
+    );
+    assert!(
+        matches!(&first, Err(CatalogError::Store(why))
+            if why.contains("isn't known to be there") && why.contains("DELETE it again")),
+        "{first:?}"
+    );
+    assert_eq!(catalog.delete("x").unwrap(), Removal::Reclaimed);
+    assert!(!root.join("x").exists());
 }
 
 /// Only an empty plain file at `~deleted-<id>` is a removal mark. Anything else there (a file

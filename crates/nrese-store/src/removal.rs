@@ -1,86 +1,103 @@
 //! A repository's removal on disk: its mark beside the repositories, the reclaim of its
-//! directory, and what a start or a creation decides from the mark.
+//! directory, and what a start or a creation decides from the marks.
 //!
-//! The mark is `~removed-<id>` holding [`WORD`], and only that word deletes: an empty mark (an
-//! earlier version's) or any other content holds the repository, neither opened nor deleted.
-//! It is staged at `~staging-removed-<id>`, a name no version reads (no repository has `~`, and
-//! it is neither a mark nor trash): a staging name of the mark's own plus `.tmp` was another
-//! id's mark, and a crash left it there.
+//! The decision is an empty plain file `~deleted-<id>`, made at its own name (never through
+//! what is there) and the folder synced: empty, it needs no data block a full volume lacks, and
+//! it is never half written. An earlier version's mark `~removed-<id>`, of any content, holds the
+//! repository, neither opened nor deleted. A repository's own directory may be a link, followed
+//! as before; nothing is written or removed through it by a mark.
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::catalog::Removal;
+use crate::metadata::WriteError;
 
+const DELETED: &str = "~deleted-";
 const REMOVED: &str = "~removed-";
-const STAGING: &str = "~staging-removed-";
 /// What a repository's directory is renamed to while it is removed: a name no repository
 /// can have, now or before (no `~`), so that the start never deletes one.
 pub(crate) const TRASH: &str = "~trash-";
-/// The mark's content: the removal is decided.
-const WORD: &[u8] = b"removed\n";
 
-/// Repository `id`'s mark.
+/// Repository `id`'s mark, the decision.
 pub(crate) fn mark_path(root: &Path, id: &str) -> PathBuf {
+    root.join(format!("{DELETED}{id}"))
+}
+
+/// An earlier version's mark of `id`, which holds it.
+pub(crate) fn held_path(root: &Path, id: &str) -> PathBuf {
     root.join(format!("{REMOVED}{id}"))
 }
 
-/// The id a directory entry marks, if it is a mark of a child of the folder: never empty, `.`
-/// or `..` (the folder itself or its parent), before any path is joined, and without `~` (no
-/// id has one: such a name is another mark's or trash). Over-long ids stay.
+/// The id a directory entry marks, decided or held, if it is a mark of a child of the folder:
+/// never empty, `.` or `..` (the folder itself or its parent), before any path is joined, and
+/// without `~` (no id has one: such a name is another mark's or trash). Over-long ids stay.
 pub(crate) fn marked(name: &str) -> Option<&str> {
-    name.strip_prefix(REMOVED)
-        .filter(|id| !id.contains('~') && !matches!(*id, "" | "." | ".."))
+    (name
+        .strip_prefix(DELETED)
+        .or_else(|| name.strip_prefix(REMOVED)))
+    .filter(|id| !id.contains('~') && !matches!(*id, "" | "." | ".."))
 }
 
-/// What a probe of a mark found.
+/// What a probe of `id`'s marks found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mark {
     None,
-    Word,
-    /// A mark without the word: held.
-    Other,
+    /// The decision: an empty plain file at the mark's name.
+    Decided,
+    /// Anything else at the mark's name: no mark this version makes.
+    Foreign,
+    /// No decision, an earlier version's mark: held.
+    Held,
 }
 
-/// Reads `id`'s mark by its path, the entry itself first: a link (dangling too) or anything
-/// else but a plain file is [`Mark::Other`]. An error is unknown, never absent.
+/// Reads `id`'s marks by their paths, the entries themselves (a link is foreign): the mark's
+/// name decides alone, else an earlier version's mark holds. An error is unknown, never absent.
 pub(crate) fn mark(root: &Path, id: &str) -> std::io::Result<Mark> {
-    let path = mark_path(root, id);
-    match std::fs::symlink_metadata(&path) {
-        Ok(meta) if meta.is_file() => {}
-        Ok(_) => return Ok(Mark::Other),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Mark::None),
-        Err(error) => return Err(error),
+    match std::fs::symlink_metadata(mark_path(root, id)) {
+        Ok(meta) if meta.is_file() && meta.len() == 0 => Ok(Mark::Decided),
+        Ok(_) => Ok(Mark::Foreign),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(match present(&held_path(root, id))? {
+                true => Mark::Held,
+                false => Mark::None,
+            })
+        }
+        Err(error) => Err(error),
     }
-    let mut bytes = Vec::new();
-    std::fs::File::open(&path)?
-        .take(WORD.len() as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    Ok(if bytes == WORD {
-        Mark::Word
-    } else {
-        Mark::Other
-    })
 }
 
-/// Writes `id`'s mark: before the rename an error leaves everything as it was; after it
-/// (`renamed`), the removal is decided but may not survive a crash.
-pub(crate) fn write_mark(root: &Path, id: &str) -> Result<(), crate::metadata::WriteError> {
-    crate::metadata::write_staged(&mark_path(root, id), &staging_path(root, id), WORD)
+/// Makes `id`'s mark, or takes one already there as made (an earlier DELETE's, whose sync
+/// failed), and syncs the folder: before the mark is there an error leaves everything as it
+/// was; after it, or where that can't be read (`renamed`), the removal is decided but may not
+/// survive a crash.
+pub(crate) fn write_mark(root: &Path, id: &str) -> Result<(), WriteError> {
+    let unmade = |error| WriteError {
+        error,
+        renamed: false,
+    };
+    let made = |error| WriteError {
+        error,
+        renamed: true,
+    };
+    crate::metadata::name(root).map_err(unmade)?;
+    let created = std::fs::File::create_new(mark_path(root, id));
+    #[cfg(test)]
+    let created = tests::at_mark(created);
+    // A file can be made and its open still refused: what is there decides, not the error.
+    if let Err(error) = created
+        && mark(root, id).map_err(made)? != Mark::Decided
+    {
+        return Err(unmade(error));
+    }
+    crate::metadata::sync(root).map_err(made)
 }
 
-/// Where `id`'s mark is staged.
-pub(crate) fn staging_path(root: &Path, id: &str) -> PathBuf {
-    root.join(format!("{STAGING}{id}"))
-}
-
-/// Deletes marked repository `id`'s directory: moved aside, the move synced, the mark
-/// unlinked and synced, then the trash deleted. A failure keeps what is left for the next
-/// start, logged with why.
+/// Deletes marked repository `id`'s directory: moved aside, the move synced, its marks unlinked
+/// (an entry at the mark's name that is no mark stays) and synced, then the trash deleted. A
+/// failure keeps what is left, retried at each start, logged with why.
 pub(crate) fn reclaim(root: &Path, id: &str) -> Removal {
     let dir = root.join(id);
-    let mark = mark_path(root, id);
     let trash = (0..)
         .map(|n| root.join(format!("{TRASH}{id}-{n}")))
         // The entry itself (a link, dangling too, takes its name); one that can't be read is
@@ -101,12 +118,17 @@ pub(crate) fn reclaim(root: &Path, id: &str) -> Removal {
             return Removal::Pending;
         }
     };
-    let unmarked = moved.and_then(|moved| crate::metadata::remove(&mark).map(|()| moved));
+    let unmarked = moved.and_then(|moved| {
+        if mark(root, id)? != Mark::Foreign {
+            crate::metadata::remove(&mark_path(root, id))?;
+        }
+        crate::metadata::remove(&held_path(root, id)).map(|()| moved)
+    });
     match unmarked {
         Ok(true) => match std::fs::remove_dir_all(&trash) {
             Ok(()) => Removal::Reclaimed,
             Err(error) => {
-                tracing::warn!(dir = %trash.display(), %error, "removed repository's files not deleted yet; deleted at the next start");
+                tracing::warn!(dir = %trash.display(), %error, "removed repository's files not deleted yet; retried at each start");
                 Removal::Pending
             }
         },
@@ -114,7 +136,7 @@ pub(crate) fn reclaim(root: &Path, id: &str) -> Removal {
         // A creation of the id first syncs the folder, so a mark unlinked undurably can't
         // come back over a new repository.
         Err(error) => {
-            tracing::warn!(repository = %id, %error, "removal not finished durably; finished at the next start");
+            tracing::warn!(repository = %id, %error, "removal not finished durably; retried at each start");
             Removal::Pending
         }
     }
@@ -148,7 +170,7 @@ fn held_facts(root: &Path, id: &str) -> String {
     };
     let now = micros(SystemTime::now());
     let ago = |at: u64| format!("{:.1} h ago", now.saturating_sub(at) as f64 / 3.6e9);
-    let made = std::fs::symlink_metadata(mark_path(root, id)).and_then(|meta| meta.modified());
+    let made = std::fs::symlink_metadata(held_path(root, id)).and_then(|meta| meta.modified());
     let (commit, at) = match nrese_engine::last_commit(&root.join(id)) {
         Ok(Some((revision, Some(at)))) => (format!("revision {revision}, {}", ago(at)), at),
         Ok(Some((revision, None))) => (format!("revision {revision}, its time not kept"), 0),
@@ -174,7 +196,7 @@ pub(crate) enum Decision {
     Unavailable(String),
 }
 
-/// Decides id `id` by probing its mark and directory by path: open it, nothing (gone), or
+/// Decides id `id` by probing its marks and directory by path: open it, nothing (gone), or
 /// list it unavailable. `synced`: the start's sync of the folder held, so that clearing a
 /// mark without a directory can be made durable.
 pub(crate) fn decide(root: &Path, id: &str, synced: bool) -> Decision {
@@ -182,27 +204,39 @@ pub(crate) fn decide(root: &Path, id: &str, synced: bool) -> Decision {
     let probed = mark(root, id).and_then(|mark| Ok((mark, present(&root.join(id))?)));
     match probed {
         Err(error) => Decision::Unavailable(format!(
-            "its removal mark {} or its directory can't be read ({error}); neither opened nor deleted until a start can read them",
-            mark_file.display()
+            "its removal marks {} and {} or its directory can't be read ({error}); neither opened nor deleted until a start can read them",
+            mark_file.display(),
+            held_path(root, id).display()
         )),
         Ok((Mark::None, true)) => Decision::Open,
         Ok((Mark::None, false)) => Decision::Gone,
         // Moved aside, its trash or mark left for later, it is gone; else it stays listed.
-        Ok((Mark::Word, true)) => match reclaim(root, id) {
+        Ok((Mark::Decided, true)) => match reclaim(root, id) {
             Removal::Pending if present(&root.join(id)).unwrap_or(true) => {
                 Decision::Unavailable(unmovable(root, id))
             }
             _ => Decision::Gone,
         },
-        Ok((Mark::Other, true)) => Decision::Unavailable(format!(
-            "held: {0} lies beside it without the word a removal writes (an earlier version's mark, or a failed write), so it is neither opened nor deleted. {1}. These are times only: a write can have ended during the removal, and clocks can differ. Check your own record of removals before you delete. To keep the repository, stop the server, move {0} out of the folder, and start the server. To remove it, DELETE it; if {0} is a directory, which a DELETE can't replace, move it out and start the server first",
-            mark_file.display(),
+        Ok((Mark::Foreign, true)) => Decision::Unavailable(format!(
+            "{} lies beside it and is no removal mark this version makes (an empty file): neither opened nor deleted. Stop the server, move it out of the folder, and start the server",
+            mark_file.display()
+        )),
+        Ok((Mark::Held, true)) => Decision::Unavailable(format!(
+            "held: {0} lies beside it, an earlier version's removal mark, which this version doesn't act on: neither opened nor deleted. {1}. These are times only: a write can have ended during the removal, and clocks can differ. Check your own record of removals before you delete. If its removal was asked for, DELETE it again. To keep the repository, stop the server, move {0} out of the folder, and start the server",
+            held_path(root, id).display(),
             held_facts(root, id)
         )),
+        Ok((Mark::Foreign, false)) => {
+            tracing::warn!(mark = %mark_file.display(), "no removal mark this version makes, beside no directory: left as it is");
+            Decision::Gone
+        }
         // No directory: cleared once that is durable. After the start's good sync any move
         // is durable, and trash alone is never opened.
         Ok((_, false)) => {
-            if synced && let Err(error) = crate::metadata::remove(&mark_file) {
+            if synced
+                && let Err(error) = crate::metadata::remove(&mark_file)
+                    .and_then(|()| crate::metadata::remove(&held_path(root, id)))
+            {
                 tracing::warn!(mark = %mark_file.display(), %error, "a removal mark beside no directory not cleared; retried at each start");
             }
             Decision::Gone
@@ -216,5 +250,20 @@ pub(crate) mod tests {
         /// Runs just before a removal moves the directory aside: a test's look at what is open.
         pub(crate) static BEFORE_MOVE: std::cell::RefCell<Option<Box<dyn Fn()>>> =
             const { std::cell::RefCell::new(None) };
+        /// Given what making a removal's mark gave, gives what the removal sees: a test's
+        /// refused open, or its entry at the mark's name.
+        pub(crate) static AT_MARK: std::cell::RefCell<Option<Box<MarkHook>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(crate) type MarkHook =
+        dyn Fn(std::io::Result<std::fs::File>) -> std::io::Result<std::fs::File>;
+
+    /// What making the mark gave, through [`AT_MARK`] where a test set it.
+    pub(super) fn at_mark(made: std::io::Result<std::fs::File>) -> std::io::Result<std::fs::File> {
+        AT_MARK.with_borrow(|hook| match hook {
+            Some(hook) => hook(made),
+            None => made,
+        })
     }
 }
