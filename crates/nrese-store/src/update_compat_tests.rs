@@ -450,13 +450,13 @@ fn a_staged_update_s_view_of_the_pending_state_is_kept_on_the_request_s_envelope
     // The same staged state on a private transaction, as a staged update's `WHERE` reads it,
     // and what the view adds to it, gathered beforehand as the pending read gathers it.
     let reading = |memory: &nrese_exec::Envelope| {
-        let means = crate::scopes::Means {
+        let means = || crate::scopes::Means {
             supports: store.supports(),
             compilation: store.support_compilation(),
             memory,
             cancellation: None,
         };
-        let resolved = crate::scopes::resolve(&means, &scope, None);
+        let resolved = crate::scopes::resolve(means, &scope, None);
         resolved.layer.expect("a reader through a view")
     };
     let made = reading(&store.envelope(None));

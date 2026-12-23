@@ -333,13 +333,14 @@ fn a_pending_read_is_the_gathered_one() {
         });
         let rights = crate::ReadScope::Graphs(Arc::clone(&access));
         let [reading, other_reading] = [&store, &other].map(|store| {
-            let means = crate::scopes::Means {
+            let memory = store.envelope(None);
+            let means = || crate::scopes::Means {
                 supports: store.supports(),
                 compilation: store.support_compilation(),
-                memory: &store.envelope(None),
+                memory: &memory,
                 cancellation: None,
             };
-            crate::scopes::resolve(&means, &rights, None).layer.unwrap()
+            crate::scopes::resolve(means, &rights, None).layer.unwrap()
         });
         let mut tx = store.engine().transaction();
         let mut other_tx = other.engine().transaction();

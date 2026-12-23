@@ -53,9 +53,9 @@ pub(crate) struct Resolved {
 /// asked with `inference-scope=dataset` ([`of_dataset`]), whose closure it then reads in place
 /// of the store's. Without one, a reader of every graph and a reader who sees no inferred
 /// statement have no layer; a reader of some graphs who sees them, by their support or every
-/// one, has its own.
-pub(crate) fn resolve(
-    means: &Means<'_>,
+/// one, has its own. `means` is asked only where there is a layer to make with it.
+pub(crate) fn resolve<'a>(
+    means: impl FnOnce() -> Means<'a>,
     rights: &crate::ReadScope,
     dataset: Option<&Arc<GraphAccess>>,
 ) -> Resolved {
@@ -64,13 +64,16 @@ pub(crate) fn resolve(
         Some(graphs) => Some(graphs),
         None => rights.access().filter(|_| model == ReadModel::Materialised),
     };
-    let layer = premises.map(|premises| Layer {
-        supports: Arc::clone(means.supports),
-        compilation: means.compilation,
-        premises: Arc::clone(premises),
-        reader_of_some_graphs: !rights.reads_everything(),
-        memory: means.memory.clone(),
-        cancellation: means.cancellation.cloned(),
+    let layer = premises.map(|premises| {
+        let means = means();
+        Layer {
+            supports: Arc::clone(means.supports),
+            compilation: means.compilation,
+            premises: Arc::clone(premises),
+            reader_of_some_graphs: !rights.reads_everything(),
+            memory: means.memory.clone(),
+            cancellation: means.cancellation.cloned(),
+        }
     });
     Resolved { model, layer }
 }
@@ -101,7 +104,7 @@ pub(crate) fn of_dataset_query<'a>(
 ) -> Option<Layer> {
     let dataset = prepared.inference_scope.as_ref()?;
     let rights = crate::ReadScope::of(prepared.access().cloned());
-    resolve(&means(), &rights, Some(dataset)).layer
+    resolve(means, &rights, Some(dataset)).layer
 }
 
 /// One closure a read sees: of a committed revision ([`Self::committed`], [`Self::scoped`]) or

@@ -2145,8 +2145,8 @@ impl StoreService {
         #[cfg(feature = "fault-points")]
         self.record_explanation_work(ExplanationStage::ViewAdmission);
         let rights = crate::ReadScope::of(access.cloned());
-        let means = self.means(memory, cancellation);
-        match crate::scopes::resolve(&means, &rights, None).layer {
+        let means = || self.means(memory, cancellation);
+        match crate::scopes::resolve(means, &rights, None).layer {
             Some(layer) => Ok(layer.committed(snapshot)?),
             None => Ok(snapshot.clone()),
         }
@@ -3255,8 +3255,8 @@ impl StoreService {
         // A stop inside the check answers "don't keep" for this request alone: it ends
         // cancelled, as its other stops end it, and its session keeps nothing of it.
         cancellation.check()?;
-        let means = self.means(memory, Some(cancellation));
-        let view = match crate::scopes::resolve(&means, scope, None).layer {
+        let means = || self.means(memory, Some(cancellation));
+        let view = match crate::scopes::resolve(means, scope, None).layer {
             Some(layer) => layer.pending(&tx, &budget)?,
             // Operations that touch no input of the list scan (a list fact; under compact
             // equality, any) leave out the lists their base does (a reader's own view, above,

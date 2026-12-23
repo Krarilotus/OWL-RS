@@ -229,13 +229,13 @@ impl UpdateContext<'_> {
         using: Option<nrese_sparql::QueryDatasetSpecification>,
         memory: &nrese_exec::Envelope,
     ) -> UpdateOptions {
-        let means = crate::scopes::Means {
+        let means = || crate::scopes::Means {
             supports: &self.supports,
             compilation: self.compilation,
             memory,
             cancellation: Some(self.cancellation),
         };
-        let resolved = crate::scopes::resolve(&means, &requester.read, None);
+        let resolved = crate::scopes::resolve(means, &requester.read, None);
         UpdateOptions {
             using,
             resources: nrese_sparql::Resources {
