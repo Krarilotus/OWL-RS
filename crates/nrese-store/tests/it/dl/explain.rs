@@ -105,6 +105,69 @@ fn a_dl_answer_is_explained_by_a_minimal_set_of_axioms() {
     );
 }
 
+/// Beside a datatype nothing judges, an explanation names what proves the statement and nothing
+/// else. It is told `sound-only`, for the reason that names the datatype; that the engines find a
+/// model without a statement doesn't show it isn't held, so that is undecided.
+#[test]
+fn an_explanation_beside_a_datatype_in_doubt_names_what_proves_it() {
+    let rdf_type = NamedNode::new_unchecked("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
+    let named_in = |text: &str, datatype: &str| text.contains(datatype);
+    for datatype in ["rdf-syntax-ns#JSON", "XMLSchema#anySimpleType"] {
+        let dl = pipeline();
+        let prefix = if datatype.starts_with("rdf") {
+            "1999/02/22-"
+        } else {
+            "2001/"
+        };
+        insert(
+            &dl,
+            &format!(
+                ":x a :A . :A rdfs:subClassOf [ owl:unionOf ( :B :C ) ] . :B rdfs:subClassOf :D .
+                 :C rdfs:subClassOf :D . :p a :Student . :Student rdfs:subClassOf :Person .
+                 :born a owl:DatatypeProperty ; rdfs:range <http://www.w3.org/{prefix}{datatype}> ."
+            ),
+        )
+        .expect("data");
+        let explain = |class: &str| {
+            let (x, class) = (named("x"), named(class));
+            let terms = [
+                x.as_ref().into(),
+                rdf_type.as_ref().into(),
+                class.as_ref().into(),
+            ];
+            dl.store().explain_dl(&ReadScope::All, terms)
+        };
+        let explained = explain("D").expect("decided").expect("x a D holds");
+        let mut axioms: Vec<String> = (explained.axioms.iter())
+            .map(|a| a.axiom.replace(EX, ":"))
+            .collect();
+        axioms.sort();
+        let four = [
+            "ClassAssertion(<:A> <:x>)",
+            "SubClassOf(<:A> ObjectUnionOf(<:B> <:C>))",
+            "SubClassOf(<:B> <:D>)",
+            "SubClassOf(<:C> <:D>)",
+        ];
+        assert_eq!(axioms, four, "{datatype}");
+        let reasons = &explained.claim.reasons;
+        assert_eq!(explained.claim.as_str(), "sound-only", "{reasons:?}");
+        assert!(
+            reasons.iter().any(|r| named_in(&r.text, datatype)),
+            "{reasons:?}"
+        );
+        match explain("B") {
+            Err(StoreError::Incomplete(answer)) => {
+                let reasons = &answer.status.reasons;
+                assert!(
+                    reasons.iter().any(|r| named_in(&r.text, datatype)),
+                    "{reasons:?}"
+                );
+            }
+            other => panic!("undecided, got {other:?}"),
+        }
+    }
+}
+
 /// Spec (C-501): a budget that stops the first entailment test leaves the explanation
 /// undecided, an incomplete answer naming the budget, never "doesn't hold" (w a D holds:
 /// the test above).
