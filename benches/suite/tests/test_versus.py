@@ -283,6 +283,20 @@ class Lead(unittest.TestCase):
             self.assertEqual([versus.versus(d)[0]["verdict"] for d in (Path(tmp), Path(tmp) / "stopped", Path(tmp) / "whole")],
                              ["no-verdict", "no-verdict", "win"])
 
+    def test_a_stopped_attempt_gives_no_verdict_with_or_without_a_plan(self):
+        """A run killed after its last warm-up has rows but no receipt, so no plan either. One whose receipts are from
+        before the plans is judged as it was."""
+        for complete, verdict in ((True, "win"), (False, "no-verdict")):
+            with self.subTest(complete=complete), tempfile.TemporaryDirectory() as tmp:
+                run(Path(tmp), ahead_by("nrese"))
+                receipt(Path(tmp), ["nrese", "qlever"], complete=complete)
+                manifest = json.loads((Path(tmp) / "manifest.json").read_text(encoding="utf-8"))
+                manifest["invocations"][0].pop("plans", None)
+                (Path(tmp) / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+                (found,) = versus.versus(Path(tmp))
+                self.assertEqual((found["verdict"], found["lead"], "time" in found), (verdict, False, complete))
+                self.assertEqual("did not run its whole protocol (nrese)" in found.get("why", ""), not complete)
+
     def test_the_standings_count_nothing_but_a_lead(self):
         """A record from before the plans is judged as it was and says so; a rule engine's materialisation has no plan; an
         entry stored without the field claims nothing, whoever's client its verdict names."""
