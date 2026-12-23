@@ -248,7 +248,7 @@ fn an_undefined_datatype_of_the_premise_withholds_no_answer() {
         "{CASES} :T a rdfs:Datatype ; owl:equivalentClass xsd:integer . :born rdfs:range :T ."
     );
     let born = |rest: &str| format!(":born a owl:DatatypeProperty . {rest}");
-    let range = born(":born rdfs:range xsd:date .");
+    let value = born(":x :born \"2000-02-29\"^^xsd:date .");
     let undefined = born(":born rdfs:range :Undefined .");
     let second = ":T a rdfs:Datatype ; owl:equivalentClass xsd:string .";
     answers(&[
@@ -256,7 +256,7 @@ fn an_undefined_datatype_of_the_premise_withholds_no_answer() {
         (&date, ":x a :E .", "entailed", "consistent"),
         (&date, ":x a :D .", "entailed", "consistent"),
         (&date, ":x a :B .", "not-entailed", "consistent"),
-        (&date, &range, "entailed", "consistent"),
+        (&date, &value, "not-entailed", "consistent"),
         (&date, &undefined, "unknown", "consistent"),
         (&defined, ":x a :D .", "entailed", "consistent"),
         (&defined, second, "unknown", "consistent"),
