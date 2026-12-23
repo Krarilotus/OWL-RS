@@ -1673,3 +1673,52 @@ fn service_sends_its_pattern_as_it_does() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// A SERVICE endpoint that is down.
+struct Down;
+
+impl ServiceClient for Down {
+    fn select(
+        &self,
+        _: &str,
+        _: &str,
+        _: ServiceCall<'_>,
+    ) -> Result<ServiceResults, QueryEvaluationError> {
+        Err(QueryEvaluationError::Service("down".into()))
+    }
+}
+
+/// Spec (SPARQL 1.1 §10.1, Federated Query §3): a `BIND` is evaluated for the solutions before it,
+/// and a call in it that fails without `SILENT` fails the query, whatever stands after the `BIND`.
+#[test]
+fn a_call_in_a_bind_is_made_whatever_a_label_after_it_matches() {
+    let world = World::new(&format!("{}{DATA}", restrictions(AXIOMS)), AXIOMS);
+    let mut wrong = Vec::new();
+    for (returned, asked, after) in [
+        ("?x ?hit", ":b :check ?z", "_:m :nothing ?w ."),
+        ("?x", ":b :check ?z", "_:m :nothing ?w ."),
+        ("?x ?hit", "?x :check ?z", "_:m :nothing ?w ."),
+        ("?x ?hit", ":b :check ?z", "_:m :q ?w ."),
+    ] {
+        let text = format!(
+            "SELECT {returned} WHERE {{ ?x :q _:m .
+            BIND(EXISTS {{ SERVICE <http://r/> {{ {asked} }} }} AS ?hit) {after}
+            FILTER EXISTS {{ ?any :p [] }} }}"
+        );
+        for (on, as_written) in [(false, false), (false, true), (true, false), (true, true)] {
+            let options = QueryOptions {
+                ql: ql(on),
+                as_written,
+                services: Some(Services(Arc::new(Down))),
+                ..QueryOptions::default()
+            };
+            let got = evaluate(&world.data.snapshot(), &parse(&text).unwrap(), &options);
+            if !got.as_ref().is_err_and(|e| e.contains("SERVICE")) {
+                wrong.push(format!(
+                    "{text} (rewriting {on}, as written {as_written}): {got:?}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
