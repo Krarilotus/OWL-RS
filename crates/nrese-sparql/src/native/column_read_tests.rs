@@ -208,3 +208,91 @@ fn a_scan_past_its_memory_is_refused_before_it_decodes() {
         assert!(beyond <= 2 << 10, "{commits} commits: {beyond} bytes");
     }
 }
+
+/// `nI p nJ` for I from 1 to `2n` and J from 1 to `n`, two subjects an object, the odd I
+/// asserted and the even ones inferred, in one commit; then a statement of another predicate in
+/// one of its own. With the terms `p`, `n1`, `n2` and on.
+fn both_stacks(n: usize) -> (Engine, Vec<TermId>) {
+    let engine = loaded(false);
+    let mut tx = engine.transaction();
+    let ids: Vec<TermId> = (0..2 * n + 2)
+        .map(|i| {
+            let name = match i {
+                0 => "p2".to_owned(),
+                _ => format!("n{i}"),
+            };
+            let iri = NamedNode::new_unchecked(format!("http://e/{name}"));
+            tx.intern(iri.as_ref().into())
+        })
+        .collect();
+    for i in 0..2 * n {
+        let triple = EncodedTriple::new(ids[i + 1], ids[0], ids[1 + (i * 7) % n]);
+        assert!(match i % 2 {
+            0 => tx.insert_encoded(triple.in_default_graph()),
+            _ => tx.insert_inferred(triple),
+        });
+    }
+    tx.commit().unwrap();
+    commit(&engine, false, [elsewhere()], true);
+    (engine, ids)
+}
+
+/// The rows `read` gives within `limit` bytes, and whether the request was marked refused.
+fn within(
+    engine: &Engine,
+    limit: Option<usize>,
+    read: impl FnOnce(&Context<'_>, &ScanPattern) -> NativeResult<Solutions>,
+) -> (Option<Vec<[u64; 2]>>, bool) {
+    let snapshot = engine.snapshot();
+    let options = QueryOptions {
+        resources: crate::Resources {
+            memory: nrese_exec::Envelope::new(limit, None),
+            ..crate::Resources::default()
+        },
+        ..QueryOptions::default()
+    };
+    let ctx = Context::new(&snapshot, &options, None, None);
+    let rows = read(&ctx, &scan(&ctx.snapshot, "?s p2 ?o"))
+        .ok()
+        .map(|solutions| {
+            let table = &solutions.table;
+            let rows = (0..table.len()).map(|row| [table.get(row, 0), table.get(row, 1)]);
+            let rows = rows.collect();
+            ctx.consumed(solutions);
+            rows
+        });
+    (rows, ctx.memory.refused() || ctx.budget.refused())
+}
+
+/// Spec: a read of both stacks for which the columns and their merge have no room is answered row
+/// by row, where that fits, and the request isn't told of a refusal.
+///
+/// - Input: 131,072 and 200,000 rows of `?s p2 ?o` over both stacks after a commit elsewhere,
+///   within the smallest limits at which release 1.5.0 answers them row by row; and without a
+///   limit.
+/// - Expected: every row, in the same order, and nothing marked refused. One byte in place of
+///   the limit is refused, and marked.
+#[test]
+fn a_read_of_both_stacks_without_room_to_merge_columns_is_answered_row_by_row() {
+    for (n, limit) in [(65_536, 2_621_536), (100_000, 5_242_976)] {
+        let (engine, ids) = both_stacks(n);
+        let scan = |ctx: &Context<'_>, pattern: &ScanPattern| ctx.scan(pattern, None);
+        let (whole, _) = within(&engine, None, scan);
+        let mut rows = whole.clone().expect("an unlimited read");
+        rows.sort_unstable();
+        let mut written: Vec<[u64; 2]> = (0..2 * n)
+            .map(|i| [ids[i + 1].raw(), ids[1 + (i * 7) % n].raw()])
+            .collect();
+        written.sort_unstable();
+        assert!(rows == written, "{n}: other rows than written");
+        let (near, refused) = within(&engine, Some(limit), scan);
+        assert!(near.is_some(), "{n}: refused within {limit} bytes");
+        assert!(near == whole, "{n}: other rows within {limit} bytes");
+        assert!(!refused, "{n}: marked refused");
+        assert_eq!(
+            within(&engine, Some(1), scan),
+            (None, true),
+            "{n}: one byte"
+        );
+    }
+}
