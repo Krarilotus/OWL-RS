@@ -103,7 +103,7 @@ For the maintainer's checkouts:
   gates HEAD) before a long push: the hook then passes at once. A push that only deletes refs
   needs no gate.
 - Before the `push` and `quick` tiers go there, `scripts/ratchet.py` asks for a reason, one line in a
-  file of the change's own, where the change made a guarded count grow (600-line steps of files,
+  file of the change's own, where the change made a guarded count grow (lines of files over 600,
   repeated text constants, unused public items, lint exceptions, `unsafe`); it prints the line.
 - `scripts/check.sh windows [COMMIT]` (default HEAD) runs COMMIT's own `windows` tier on a Windows
   machine of the project's: the whole workspace built, all its tests, its doc tests and the suite
