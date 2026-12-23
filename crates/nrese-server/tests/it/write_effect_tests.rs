@@ -12,6 +12,7 @@ use axum::http::{Method, Request, StatusCode};
 use nrese_engine::fault_points::fail_dir_sync_of;
 use nrese_reasoner::{ReasonerConfig, ReasoningMode};
 use nrese_server::policy::PolicyConfig;
+use nrese_server::state::AppState;
 use nrese_store::{
     BulkLoadRequest, GateSeverity, GraphTarget, InvalidStatements, ShaclGate, StoreConfig,
     UndecidedPolicy,
@@ -303,17 +304,37 @@ fn a_change_of_access_cut_off_in_the_log_is_told_as_unknown() {
     });
 }
 
-/// A settings change whose file is in place but may not last, and a rebuild whose checkpoint
-/// may not: each is told as unknown, not as a failure that changed nothing.
+/// Settings or namespaces whose file is in place but may not last, and a rebuild whose
+/// checkpoint may not, asked for or run before an update: each is told as unknown, in the same
+/// words, not as a failure that changed nothing nor with the engine's own text.
 #[test]
-fn an_unknown_outcome_of_the_catalogue_is_told_as_unknown() {
+fn an_unknown_outcome_is_told_in_the_same_words_on_every_route() {
     on_one_writing_thread(async {
         let settings = "/api/v1/repositories/nrese";
         let rebuild = "/api/v1/repositories/nrese/reasoning/rematerialise";
-        for (method, uri, body) in [
-            (Method::PATCH, settings, r#"{"title":"After"}"#),
-            (Method::POST, rebuild, ""),
+        let namespace = "/api/v1/repositories/nrese/namespaces/ex";
+        let rdf4j = "/repositories/nrese/namespaces/ex";
+        let insert = "INSERT DATA { <http://example.org/a> a <http://example.org/Dog> }";
+        let mut wrong = Vec::new();
+        for (method, uri, content_type, body) in [
+            (
+                Method::PATCH,
+                settings,
+                "application/json",
+                r#"{"title":"After"}"#,
+            ),
+            (Method::POST, rebuild, "application/json", ""),
+            (Method::PUT, namespace, "text/plain", "http://example.org/"),
+            (Method::DELETE, namespace, "text/plain", ""),
+            (Method::PUT, rdf4j, "text/plain", "http://example.org/"),
+            (
+                Method::POST,
+                "/dataset/update",
+                "application/sparql-update",
+                insert,
+            ),
         ] {
+            let row = format!("{method} {uri}");
             let dir = tempfile::tempdir().unwrap();
             let state = test_state_with_store_config(
                 StoreConfig::on_disk(dir.path().join("store")),
@@ -335,13 +356,115 @@ fn an_unknown_outcome_of_the_catalogue_is_told_as_unknown() {
                 .unwrap();
             let app = nrese_server::build_app(state);
             fail_syncs_of(Some(dir.path().join("store"))).await;
-            let (status, told) = send(&app, method, uri, Some("application/json"), body).await;
+            let (status, told) = send(&app, method, uri, Some(content_type), body).await;
             fail_syncs_of(None).await;
-            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{told}");
-            let told: Value = serde_json::from_str(&told).unwrap();
-            assert_eq!(told["detail"], UNKNOWN, "{uri}");
+            let problem = serde_json::from_str(&told).unwrap_or(Value::Null);
+            if status != StatusCode::INTERNAL_SERVER_ERROR || problem["detail"] != UNKNOWN {
+                wrong.push(format!("{row}: {status}: {told}"));
+            }
         }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     });
+}
+
+/// The server's state over a store in `dir` that holds [`BASELINE`], where no rebuild can
+/// record its inferences from now on: their file's staging name is taken.
+async fn unrecordable(dir: &std::path::Path, mode: ReasoningMode) -> (Router, AppState) {
+    let state = test_state_with_store_config(
+        StoreConfig::on_disk(dir),
+        PolicyConfig::default(),
+        ReasonerConfig::for_mode(mode),
+    )
+    .unwrap();
+    let app = nrese_server::build_app(state.clone());
+    let ntriples = Some("application/n-triples");
+    let (status, body) = send(&app, Method::POST, IMPORT, ntriples, BASELINE).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    std::fs::create_dir(dir.join("reasoning.state.tmp")).unwrap();
+    (app, state)
+}
+
+/// A change of the reasoning that is installed and then fails is told after the way back: the
+/// previous reasoning in place again, it gives the cause and claims no publication; where the
+/// way back fails too, it names both, and what is published stays in the answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rules_change_is_told_after_its_way_back() {
+    for (from, to, undone) in [
+        (ReasoningMode::Disabled, "rdfs", true),
+        (ReasoningMode::Rdfs, "owl2-rl", false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, state) = unrecordable(dir.path(), from).await;
+        let (status, body) = send(
+            &app,
+            Method::PATCH,
+            "/api/v1/repositories/nrese",
+            Some("application/json"),
+            &format!(r#"{{"reasoning":"{to}"}}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{to}: {body}");
+        let problem: Value = serde_json::from_str(&body).unwrap();
+        let told = problem["detail"].as_str().unwrap();
+        let causes = told.matches("couldn't be recorded").count();
+        assert_eq!(state.store().unavailable().is_none(), undone, "{to}");
+        if undone {
+            assert!(
+                told.contains("previous reasoning is in place again"),
+                "{told}"
+            );
+            assert!(!told.contains("published"), "{told}");
+            assert_eq!((causes, problem.get("write_effect")), (1, None), "{body}");
+        } else {
+            assert!(told.contains("couldn't be restored"), "{told}");
+            assert_eq!(causes, 2, "{told}");
+            assert_eq!(problem["write_effect"]["kind"], "published", "{body}");
+        }
+    }
+}
+
+/// An import that changed no data and whose rebuild fails claims no publication, whichever
+/// route it came by. Its statements were there already: the rebuild's failure is all there is
+/// to tell. It kept a quarantine: that is named, and that it needn't be sent again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_import_that_changed_nothing_claims_no_publication() {
+    let mut wrong = Vec::new();
+    for (data, quarantined) in [(BASELINE, false), ("not a statement\n", true)] {
+        for asynchronous in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (app, state) = unrecordable(dir.path(), ReasoningMode::Rdfs).await;
+            let uri = format!("{IMPORT}?async={asynchronous}");
+            let ntriples = Some("application/n-triples");
+            let (status, body) = send(&app, Method::POST, &uri, ntriples, data).await;
+            let (effect, told) = if asynchronous {
+                let job = ended_job(&app, &body).await;
+                assert_eq!(job["state"], "failed", "{job}");
+                (job["report"]["load_effect"].clone(), job["error"].clone())
+            } else {
+                assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+                let problem: Value = serde_json::from_str(&body).unwrap();
+                (problem["load_effect"].clone(), problem["detail"].clone())
+            };
+            assert_eq!(effect["kind"], "nothing_published", "{effect}");
+            let told = told.as_str().unwrap();
+            let listed = state
+                .store()
+                .quarantine()
+                .list(&Default::default())
+                .unwrap();
+            let kept = listed
+                .iter()
+                .any(|item| told.contains(&item.statement.load));
+            let right = told.contains("couldn't be recorded")
+                && !told.contains("published revision")
+                && told.contains("Don't send it again") == quarantined
+                && kept == quarantined;
+            if !right {
+                wrong.push(format!("async={asynchronous}, {data:?}: {told}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// An import whose quarantine record and whose rebuild both fail names both, with the load it

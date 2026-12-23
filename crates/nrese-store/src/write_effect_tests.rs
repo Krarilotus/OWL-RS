@@ -1,9 +1,10 @@
 //! What a failed write tells its caller: nothing changed, the change is installed and a later
 //! step failed, or it is unknown. Each test reads the store first, then the answer.
 
+use std::cell::Cell;
 use std::io::ErrorKind;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use nrese_engine::EngineError;
@@ -16,8 +17,8 @@ use crate::metadata::tests::FAIL_DIR_SYNC;
 use crate::service::hooks;
 use crate::{
     BulkLoadRequest, GraphTarget, InvalidStatements, LoadProgress, MutationCommand, MutationError,
-    MutationPipeline, MutationTicket, Publication, Readmission, RecordPublication, Requester,
-    SparqlUpdateRequest, StoreConfig, StoreError, StoreService, WriteEffect,
+    MutationPipeline, MutationTicket, Readmission, Requester, SparqlUpdateRequest, StoreConfig,
+    StoreError, StoreService, WriteEffect,
 };
 
 const TYPE: &str = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>";
@@ -98,6 +99,26 @@ fn says_installed(error: &impl std::fmt::Display, revision: u64) {
         told.contains(&format!("published at revision {revision}")),
         "the error must say that revision {revision} is installed: {told}"
     );
+}
+
+/// Makes the step after this thread's next commit fail, and gives the revision that commit
+/// installed, read from the store before that step.
+fn fail_the_later_step(store: &Arc<StoreService>) -> Rc<Cell<u64>> {
+    let (served, installed) = (Arc::clone(store), Rc::new(Cell::new(0)));
+    let seen = Rc::clone(&installed);
+    hooks::BEFORE_REVALIDATION.set(Some(Box::new(move || {
+        seen.set(served.current_revision());
+        FAIL_DIR_SYNC.set(true);
+    })));
+    installed
+}
+
+/// What a panic said; `None` where nothing panicked.
+#[cfg(debug_assertions)]
+pub(crate) fn panic_text(run: impl FnOnce()) -> Option<String> {
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).err()?;
+    let text = caught.downcast_ref::<&str>().map(|text| (*text).to_owned());
+    text.or_else(|| caught.downcast_ref::<String>().cloned())
 }
 
 /// An I/O error before a load's install (its old reasoning marker can't be removed durably):
@@ -208,17 +229,16 @@ fn an_update_whose_later_step_fails_names_its_revision() {
     store.rematerialise(Ruleset::Owl2Rl).expect("rematerialise");
     assert!(store.is_quarantined());
     let pipeline = pipeline(&store, ReasoningMode::Owl2Rl);
-    let ticket = MutationTicket::new();
     let clashing = "<http://example.org/x> a <http://example.org/B>";
+    let delete = format!("DELETE DATA {{ {clashing} }}");
 
-    hooks::BEFORE_REVALIDATION.set(Some(Box::new(|| FAIL_DIR_SYNC.set(true))));
-    let result = update(&pipeline, &ticket, &format!("DELETE DATA {{ {clashing} }}"));
+    let installed = fail_the_later_step(&store);
+    let result = update(&pipeline, &MutationTicket::new(), &delete);
     hooks::BEFORE_REVALIDATION.set(None);
     FAIL_DIR_SYNC.set(false);
 
     assert!(!holds(&store, clashing));
-    let revision = ticket.write_effect().revision().expect("the repair's own");
-    says_installed(&result.expect_err("the later step fails"), revision);
+    says_installed(&result.expect_err("the later step fails"), installed.get());
 }
 
 /// The first update after a load rebuilds the inferences, and that rebuild's outcome is
@@ -295,7 +315,7 @@ fn a_readmission_whose_later_step_fails_is_still_resolved() {
         ..Default::default()
     };
 
-    hooks::BEFORE_REVALIDATION.set(Some(Box::new(|| FAIL_DIR_SYNC.set(true))));
+    let installed = fail_the_later_step(&store);
     let id = &open[0].statement.id;
     let result = crate::readmit(&pipeline, &Requester::all(), &ticket, id, &readmission);
     hooks::BEFORE_REVALIDATION.set(None);
@@ -311,28 +331,130 @@ fn a_readmission_whose_later_step_fails_is_still_resolved() {
         &readmission,
     );
     assert!(again.is_err(), "it can't be admitted twice: {again:?}");
-    let revision = ticket.write_effect().revision().expect("the admission's");
-    says_installed(&result.expect_err("the later step fails"), revision);
+    says_installed(&result.expect_err("the later step fails"), installed.get());
+    drop((pipeline, store));
+    let store = self::open(&dir);
+    assert!(
+        holds(&store, REX) && store.quarantine().open_count() == 0,
+        "reopened"
+    );
+}
+
+/// A ticket serves one write. Used again, or as a clone, it is refused before anything of the
+/// second write is read, and the first one's revision proves nothing for it: a statement given
+/// to a readmission so stays open and out of the data, after a reopen too.
+#[test]
+fn a_used_ticket_is_refused_and_proves_nothing_for_a_second_write() {
+    let dir = TempDir::new().expect("dir");
+    let store = open(&dir);
+    load(&store, &dir, "not a statement\n");
+    let open = store.quarantine().list(&Default::default()).expect("list");
+    let pipeline = pipeline(&store, ReasoningMode::Disabled);
+    let ticket = MutationTicket::new();
+    let insert = |pattern: &str| format!("INSERT DATA {{ {pattern} }}");
+    update(&pipeline, &ticket, &insert(FIDO)).expect("the ticket's own write");
+    let readmission = Readmission {
+        text: Some(dog("rex")),
+        ..Default::default()
+    };
+    let (all, id) = (Requester::all(), &open[0].statement.id);
+    let answers = [
+        crate::readmit(&pipeline, &all, &ticket.clone(), id, &readmission).map(drop),
+        update(&pipeline, &ticket, &insert(REX)).map(drop),
+        update(&pipeline, &ticket, "not an update").map(drop),
+    ];
+    let untouched = |store: &StoreService| {
+        assert_eq!(store.quarantine().open_count(), 1, "the statement is open");
+        assert!(holds(store, FIDO) && !holds(store, REX));
+    };
+    untouched(&store);
+    for answer in answers {
+        let told = answer.expect_err("the ticket was used");
+        let MutationError::Store { source, .. } = &told else {
+            panic!("{told:?}");
+        };
+        assert!(source.is_request_error(), "{told:?}");
+        assert!(told.to_string().contains("ticket"), "{told}");
+    }
+    drop((pipeline, store));
+    untouched(&self::open(&dir));
+}
+
+/// Namespaces in place that may not last are told as unknown, not as an I/O error.
+#[test]
+fn a_namespace_that_may_not_last_is_told_as_unknown() {
+    let dir = TempDir::new().expect("dir");
+    let store = open(&dir);
+    FAIL_DIR_SYNC.set(true);
+    let told = store.namespaces().set("ex", "http://example.org/");
+    FAIL_DIR_SYNC.set(false);
+    let told = told.expect_err("the sync fails").to_string();
+    assert!(
+        told.contains("unknown until the store is opened again"),
+        "{told}"
+    );
+}
+
+/// The worker of a rebuild or of a settings change whose client is gone ends as any other: it
+/// reads its record itself, so nobody else has to.
+#[cfg(debug_assertions)]
+#[test]
+fn a_write_whose_client_is_gone_ends_quietly() {
+    let nobody = || {
+        let (answer, record) = crate::Publication::record();
+        drop(answer);
+        record
+    };
+    let rebuild = || {
+        let store = StoreService::new(StoreConfig::in_memory()).expect("store");
+        store
+            .rematerialise_recording(Ruleset::Rdfs, nrese_reasoner::eval::NEVER, nobody())
+            .expect("rebuilt");
+        store.rematerialise(Ruleset::Rdfs).expect("rebuilt");
+        store.clear_inferred().expect("cleared");
+    };
+    let settings = || {
+        let store = StoreService::new(StoreConfig::in_memory()).expect("store");
+        let reasoner = ReasonerService::new(ReasonerConfig::for_mode(ReasoningMode::Disabled));
+        let catalog = crate::catalog::Catalog::open(store, reasoner).expect("catalog");
+        let titled = |current: &crate::catalog::RepositorySettings| {
+            Ok(crate::catalog::RepositorySettings {
+                title: Some("New".to_owned()),
+                ..current.clone()
+            })
+        };
+        catalog
+            .patch_recording("nrese", titled, nobody())
+            .expect("changed");
+    };
+    assert_eq!(panic_text(rebuild), None, "a rebuild");
+    assert_eq!(panic_text(settings), None, "a settings change");
 }
 
 /// A write route that installs and never reads its publication record would tell a later
 /// failure as if nothing had changed. Any test that runs such a route fails, with no list of
-/// routes: here one that forgets, and the same one reading its record.
+/// routes: here one that forgets, though its client looks, and the same one reading its record.
+#[cfg(debug_assertions)]
 #[test]
 fn a_route_that_never_reads_its_record_fails_the_test_that_runs_it() {
-    let store = StoreService::new(StoreConfig::in_memory()).expect("store");
-    let install = |record: &RecordPublication| {
-        store
-            .rematerialise_noted(Ruleset::Rdfs, nrese_reasoner::eval::NEVER, Some(record))
-            .expect("rematerialise");
+    let route = |reads: bool| {
+        let store = StoreService::new(StoreConfig::in_memory()).expect("store");
+        let receipt = store.published_receipt();
+        let (answer, record) = crate::Publication::record();
+        let mut tx = store.engine().transaction();
+        let node = || nrese_rdf::NamedNode::new_unchecked("http://example.org/a");
+        let graph = nrese_rdf::GraphName::DefaultGraph;
+        tx.insert(nrese_rdf::Quad::new(node(), node(), node(), graph).as_ref());
+        tx.note_publication(record.note(receipt));
+        tx.commit().expect("commit");
+        assert_eq!(answer.effect().revision(), Some(1));
+        if reads {
+            record.told(Ok(())).expect("nothing failed");
+        }
     };
-    let forgets = catch_unwind(AssertUnwindSafe(|| {
-        install(&RecordPublication::default());
-    }));
-    assert!(forgets.is_err(), "the forgotten record went unnoticed");
-    let (answer, record) = Publication::record();
-    install(&record);
-    assert!(answer.effect().revision().is_some());
+    let forgets = panic_text(|| route(false)).unwrap_or_default();
+    assert!(forgets.contains("never read its record"), "{forgets:?}");
+    assert_eq!(panic_text(|| route(true)), None);
 }
 
 /// A store on disk that holds [`inferring`]'s data and its RDFS closure, opened again and its
