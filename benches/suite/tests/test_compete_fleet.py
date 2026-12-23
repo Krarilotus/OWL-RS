@@ -144,6 +144,7 @@ class CompeteJobs(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             scripts, pins = Path(tmp) / "scripts", Path(tmp) / "locks/pins"
             shutil.copytree(fast.ROOT / "scripts/lib", scripts / "lib")
+            (Path(tmp) / "benches/suite").mkdir(parents=True)  # a checkout's, which the library looks up
             (scripts / "release-gate.sh").write_text('[ "$1" = clean ] || { ls "$NRESE_LOCK_DIR/pins"; exit 3; }\n')
             docker = Path(tmp) / ".local/bin/docker"  # the step's cleanup calls it: never the host's
             docker.parent.mkdir(parents=True)
