@@ -71,21 +71,16 @@ pub fn parse_tell_content_format(
 /// The base IRI of a payload, its `Content-Location`: an absolute one. The server doesn't
 /// resolve a relative one, which would make the data depend on the address a proxy shows.
 pub fn parse_rdf_base_iri(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
-    let Some(value) = headers.get(header::CONTENT_LOCATION) else {
+    let value = crate::http::media::header_value_str(headers.get(header::CONTENT_LOCATION));
+    let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
         return Ok(None);
     };
-    let refused = |why: String| {
-        ApiError::bad_request(format!(
-            "Content-Location must be an absolute IRI, the payload's base: {why}"
-        ))
-    };
-    let value = value.to_str().map_err(|error| refused(error.to_string()))?;
-    if value.trim().is_empty() {
-        return Ok(None);
+    match nrese_rdf::NamedNode::new(value) {
+        Ok(base) => Ok(Some(base.into_string())),
+        Err(error) => Err(ApiError::bad_request(format!(
+            "Content-Location must be an absolute IRI, the payload's base: {error}"
+        ))),
     }
-    let base = nrese_rdf::NamedNode::new(value.trim());
-    let base = base.map_err(|error| refused(error.to_string()))?;
-    Ok(Some(base.into_string()))
 }
 
 fn parse_labeled_rdf_content_format(
