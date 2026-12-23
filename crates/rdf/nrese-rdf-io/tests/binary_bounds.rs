@@ -233,6 +233,7 @@ fn a_refused_term_copies_no_declared_value() {
     const LARGE: usize = 64 << 10;
     const SUBJECT: &str = "a subject that is no IRI or blank node";
     const PREDICATE: &str = "a predicate that is no IRI";
+    const CONTEXT: &str = "a context that is no IRI or blank node";
     // Value 0 is large, an IRI (type 1), a blank node (2) or a literal (3).
     let large = |kind| {
         let mut records = vec![3, 0, kind];
@@ -252,9 +253,13 @@ fn a_refused_term_copies_no_declared_value() {
     let mut object = subject.clone();
     iri("p", &mut object);
     let accepted = [&object[..], &[6, 0, 0]].concat();
+    let mut context = object.clone();
+    iri("o", &mut context);
     let ended = "the document ends in the middle of a record";
     for (declarations, statement, message) in [
-        (declared, vec![1, 6, 1], SUBJECT),
+        (declared.clone(), vec![1, 6, 1], SUBJECT),
+        (declared, [context.clone(), vec![6, 1]].concat(), CONTEXT),
+        (large(3), [context, vec![6, 0]].concat(), CONTEXT),
         (large(1), [vec![1], nested(&[6, 0])].concat(), SUBJECT),
         (
             large(1),
@@ -270,11 +275,11 @@ fn a_refused_term_copies_no_declared_value() {
         let mut parser = RdfParser::from_format(RdfFormat::BinaryRdf).for_slice(&bytes);
         assert!(matches!(parser.next_ref(), Some(Ok(_))), "{message}");
         let (outcome, peak) = measure::measure(|| parser.next_ref().map(|quad| quad.map(|_| ())));
+        assert!(peak < LARGE / 2, "{message}: {peak} bytes held");
         match outcome {
             Some(Err(RdfParseError::Syntax(error))) => assert_eq!(error.message(), message),
             other => panic!("{message}: {other:?}"),
         }
-        assert!(peak < LARGE / 2, "{message}: {peak} bytes held");
     }
 }
 
