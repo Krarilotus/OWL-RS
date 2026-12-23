@@ -42,6 +42,10 @@ come with. What is in is on
   stores, repeat the aggregate: `HAVING (COUNT(?x) > 1)`.
 - Integers of any size order and compare by value, but arithmetic (`+`, `-`, `*`, `/`, `SUM`,
   `AVG`) on an integer beyond signed 64 bits is an overflow error (unbound), never a wrong number.
+- A regular expression in `REGEX`, `REPLACE` or `sh:pattern` may compile to at most 1 MiB. A larger
+  one, such as `^\w{1,30}$`, is refused with an error that names the limit; for ASCII text,
+  `[A-Za-z0-9_]` in place of `\w` stays far below it. A query holding such a pattern can be refused
+  even where the answer would not have needed it.
 - A default graph merged from several graphs keeps a blank node they share as one node,
   where SPARQL's RDF merge keeps them apart ([why](ops/http-api.md#sparql)). No setting
   gives the standard merge. Where it matters, read with `GRAPH ?g { … }` and keep `?g` in
