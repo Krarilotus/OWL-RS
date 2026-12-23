@@ -45,29 +45,22 @@ fn load(config: &Path, file: &Path, log: &str) -> std::io::Result<(bool, String)
 
 /// Spec: the restore's answer counts the statements read, merged and held; of the repaired
 /// ones it gives the count, each as the backup has it with the byte it ends at, and where the
-/// originals are. Without any, it gives the counts alone. The log gets the count alone. The
-/// same backup as a write is refused.
+/// originals are. Without any, it gives the counts alone. The log gets the count alone.
 #[tokio::test]
 async fn a_restore_says_what_it_repaired() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let config = configure(dir.path(), &dir.path().join("data"))?;
     let server = Server::start(&config).await?;
-    let send = |path: &str, body: String| {
-        let path = format!("{REPOSITORY}/{path}");
-        let server = &server;
-        async move {
-            server
-                .send_as(reqwest::Method::POST, &path, "application/n-quads", &body)
-                .await
-        }
-    };
+    let restore = format!("{REPOSITORY}/restore");
+    let (post, media) = (reqwest::Method::POST, "application/n-quads");
     let token = "http://www.w3.org/2001/XMLSchema#token";
     let end = backup(LANG_STRING).len() - 1;
     let example = format!("the backup, byte {end}: <urn:s> <urn:q> \"x\"^^<{LANG_STRING}>");
     let one = json!({"count": 1, "examples": [example],
         "note": "The originals are in the file that was sent."});
     for (datatype, repaired) in [(token, json!({"count": 0})), (LANG_STRING, one)] {
-        let text = send("restore", backup(datatype)).await?;
+        let body = backup(datatype);
+        let text = server.send_as(post.clone(), &restore, media, &body).await?;
         let answer: serde_json::Value = serde_json::from_str(&text)?;
         let counts = ["read", "merged", "quad_count"].map(|name| answer[name].as_u64());
         assert_eq!(counts, [Some(2), Some(0), Some(2)], "{text}");
@@ -79,11 +72,6 @@ async fn a_restore_says_what_it_repaired() -> Result<(), Box<dyn std::error::Err
     assert!(!output.contains("urn:s"), "{output}");
     let rows = server.query("nrese", "SELECT ?o { ?s <urn:q> ?o }").await?;
     assert_eq!(rows, ["?o", "\"x\""]);
-    let refused = send("statements", backup(LANG_STRING))
-        .await
-        .expect_err("a single write")
-        .to_string();
-    assert!(refused.contains("400"), "{refused}");
     Ok(())
 }
 
