@@ -8,7 +8,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use nrese_engine::{BulkMode, DurabilityConfig, Engine, EngineConfig};
+use nrese_engine::{
+    BulkMode, DurabilityConfig, Engine, EngineConfig, RestoreReport, RestoreStop, StoreLock,
+};
 use nrese_rdf::Quad;
 
 use crate::durability_tests::{config, contents, frame_starts, label, segments};
@@ -213,6 +215,47 @@ fn a_store_whose_log_is_named_three_late_keeps_its_commits() {
 #[test]
 fn a_store_whose_older_segment_has_the_next_name_keeps_its_commits() {
     keeps_every_commit(11, &[(13, BEFORE, &[11, 12])], 12);
+}
+
+/// The store of `files`, beside an image of 10, restored with the commits made up to `until`
+/// (`None`: all): the revision reached and the report.
+fn restored(
+    history: &History,
+    files: Files<'_>,
+    until: Option<u64>,
+) -> Result<(u64, RestoreReport), String> {
+    let dir = store_of(history, 10, files);
+    let cut = DurabilityConfig {
+        recover_until_micros: until,
+        ..DurabilityConfig::default()
+    };
+    let lock = StoreLock::acquire(dir.path()).unwrap();
+    lock.recover_restore(cut, None)
+        .map(|(_, revision, report)| (revision, report))
+        .map_err(|error| error.to_string())
+}
+
+/// Spec (docs/ops/backups.md, point-in-time restore): a restore by time ends at the last
+/// commit made by then. Of `12[] 15[11,12]` beside an image of 10, cut at 10's time, the record
+/// of 11 is the next one, made later: nothing is missing, whatever 12 starts at. Where the next
+/// record is 12's, a revision is, and the restore is refused before any time is compared.
+#[test]
+fn a_restore_by_time_ends_before_the_next_record_whatever_an_empty_segment_starts_at() {
+    let history = history();
+    let (at, image) = restored(&history, &[], None).unwrap();
+    assert_eq!(at, 10);
+    let until = image.latest_commit_micros;
+    assert!(until.is_some(), "the image's last commit has a time");
+    let whole: Files<'_> = &[(12, NOW, &[]), (15, NOW, &[11, 12])];
+    let (at, report) = restored(&history, whole, until).unwrap();
+    assert_eq!((at, report.stop), (10, RestoreStop::PastTime));
+    assert_eq!(report.latest_commit_micros, until);
+    let gap: Files<'_> = &[(12, NOW, &[]), (15, NOW, &[12])];
+    let refused = restored(&history, gap, until).unwrap_err();
+    assert!(
+        refused.contains("WAL gap: expected revision 11"),
+        "{refused}"
+    );
 }
 
 /// The files of a store but for its lock file, by path, with their bytes.

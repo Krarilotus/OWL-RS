@@ -443,7 +443,7 @@ fn a_restore_whose_log_starts_after_the_next_revision_is_refused() {
             Err(error) => {
                 let why = error.to_string();
                 assert!(
-                    why.contains("holds revision 2:") && why.contains("--until-revision 1"),
+                    why.contains("revision 2 may be missing") && why.contains("--until-revision 1"),
                     "{name}: {why}"
                 );
             }
@@ -488,7 +488,7 @@ fn a_restore_over_an_archive_with_a_segment_missing_names_the_revision_it_reache
             .unwrap_err()
             .to_string();
     assert!(
-        refused.contains("holds revision 3:") && refused.contains("--until-revision 2"),
+        refused.contains("revision 3 may be missing") && refused.contains("--until-revision 2"),
         "{refused}"
     );
     let target = backups.path().join("accepted");
@@ -528,7 +528,7 @@ fn a_commit_after_a_restore_survives_a_checkpoint_that_fails() {
 
 /// Spec: a store restored over a log that starts late can be backed up and restored like any
 /// other. Its first commit after the restore, revision 2, is written into the segment named 3;
-/// an image of revision 2 with the archive and the live log reaches the last revision, before
+/// an image of revision 3 with the archive and the live log reaches the last revision, before
 /// and after the archive is pruned up to the image, and an open of the result says as much.
 #[test]
 fn a_store_restored_over_a_late_log_is_backed_up_and_restored_like_any_other() {
@@ -556,15 +556,16 @@ fn a_store_restored_over_a_late_log_is_backed_up_and_restored_like_any_other() {
             ))
             .unwrap();
         let _ = store.settle();
-        if n == 2 {
-            assert_eq!(store.backup_image(&image).unwrap().revision, 2);
+        if n == 3 {
+            assert_eq!(store.backup_image(&image).unwrap().revision, 3);
         }
     }
     drop(store);
     let logs = [target.join("wal-archive"), target.join("wal")];
     for pruned in [false, true] {
         if pruned {
-            nrese_store::prune_wal_archive(&logs[0], 3).unwrap();
+            let removed = nrese_store::prune_wal_archive(&logs[0], 4).unwrap();
+            assert_eq!(removed, 1, "revision 2's segment");
         }
         let again = backups.path().join(format!("again-{pruned}"));
         let (_, revision, _) =
