@@ -1971,7 +1971,8 @@ class SuitePython(unittest.TestCase):
                                 newline="\n")
             stand_in.chmod(0o755)
             self.path = f"{stand_in.parent}{os.pathsep}{self.path}"
-        self.command = [BASH, "-c", '. scripts/lib/suite-python.sh && suite_python "$@"', "-",
+        # HOOK, where set: a file of functions the shell takes first, to look on.
+        self.command = [BASH, "-c", '. "${HOOK:-/dev/null}" && . scripts/lib/suite-python.sh && suite_python "$@"', "-",
                         self.cache.as_posix(), requirements.as_posix(), self.host.as_posix()]
         digest = subprocess.run(["git", "hash-object", str(requirements)], capture_output=True, text=True,
                                 check=True).stdout.strip()
@@ -2014,7 +2015,7 @@ class SuitePython(unittest.TestCase):
     def test_an_entrys_mark_is_whole_at_every_moment_or_the_entry_isnt_handed_out(self):
         """Spec (23 Dec 2026: the gates' sweep reads a mark at any moment, and takes an empty or missing one for the
         folder's own date): while a job renews the mark of an environment 30 days old, it is whole before and after
-        each write and move (BASH_ENV's echo and mv look). One that can't be written gives no environment and says
+        each write and move (HOOK's echo and mv look). One that can't be written gives no environment and says
         why; an environment gone meanwhile is made again."""
         self.assertEqual(self.made().returncode, 0)
         mark, looks, hook = self.env / ".last-used", self.root / "looks", self.root / "hook.sh"
@@ -2023,7 +2024,7 @@ class SuitePython(unittest.TestCase):
         hook.write_text('look() { if [ -s "$MARK" ]; then builtin echo whole; else builtin echo torn; fi >> "$LOOKS"; }\n'
                         'echo() { look; builtin echo "$@"; }\nmv() { look; command mv "$@"; local s=$?; look; return $s; }\n',
                         newline="\n")
-        watched = {"BASH_ENV": hook.as_posix(), "MARK": mark.as_posix(), "LOOKS": looks.as_posix()}
+        watched = {"HOOK": hook.as_posix(), "MARK": mark.as_posix(), "LOOKS": looks.as_posix()}
         with self.subTest("whole while it is renewed"):
             done = self.made(**watched)
             self.assertEqual((done.returncode, set(looks.read_text().split())), (0, {"whole"}),
