@@ -318,6 +318,12 @@ impl StoreError {
         }
     }
 
+    /// A write's document has a language string without its language tag, which a load of an
+    /// earlier version's file reads as the plain string ([`crate::Repaired`]).
+    pub fn is_untagged_language_string(&self) -> bool {
+        matches!(self, Self::RdfParse(RdfParseError::Syntax(syntax)) if syntax.is_untagged_language_string())
+    }
+
     /// The query needed more memory than its limit
     /// ([`SparqlQueryRequest::memory_limit`](crate::SparqlQueryRequest::memory_limit)). Not
     /// a refusal because the process's limit couldn't be read

@@ -33,7 +33,9 @@
 #
 # A pass is a line `<key> | <the commit it ran on> <the job, its host and CPU>` in
 # <git-common-dir>/nrese-gate-passed, written by scripts/check.sh only (a push pass recorded before
-# 21 Nov 2026 names no commit; a quick pass always names it).
+# 21 Nov 2026 names no commit; a quick pass always names it). One that ran in the host's other lane
+# (scripts/lib/gate-job.sh, NRESE_GATE_BORROW) has the key `<key> borrowed`: a push that lands or goes to
+# main (NRESE_PUSH_REF, may_borrow) never takes it, nor do scripts from before the lanes.
 
 # rustc-<release>-<commit> flags=<rustflags> tools=<id>, for the toolchain, flags and tools a
 # build of COMMIT uses, independently of the caller's checkout.
@@ -118,6 +120,34 @@ gate_contracts_list() { [ -z "${NRESE_CONTRACTS:-}" ] || printf '%s\n' $NRESE_CO
 # gate_python RUNTIME: the key's name of RUNTIME (gate_runtime), `python=<id>`.
 gate_python() { printf 'python=%s\n' "$(printf '%s\n' "$1" | git hash-object --stdin | cut -c1-12)"; }
 
+# own_repository URL: whether URL is the project's own repository: the one [workspace.package] repository in HEAD's
+# Cargo.toml (never the one on disk), as it is, with .git, or an https one's ssh form, git@HOST:PATH.git. False when
+# none can be read.
+own_repository() {
+  local own
+  own=$(GIT_NO_REPLACE_OBJECTS=1 git cat-file blob HEAD:Cargo.toml 2> /dev/null | python -I -c 'import sys, tomllib
+print(tomllib.load(sys.stdin.buffer)["workspace"]["package"]["repository"])' 2> /dev/null | tr -d '\r')
+  [ -n "$own" ] || return 1
+  [ "$1" != "$own" ] && [ "$1" != "$own.git" ] || return 0
+  [[ $own == https://*/* ]] && own=${own#https://} && [ "$1" = "git@${own%%/*}:${own#*/}.git" ]
+}
+
+# engine_v2_at URL: refactor/engine-v2's commit as the repository at URL has it now. Nothing (and false)
+# when that can't be told: no URL, one Git would rewrite to another for the read, no answer within 30 s, a
+# failed read, or not exactly one row of that full name. Its output goes to a file and its errors nowhere,
+# so a transport helper it leaves behind holds no pipe this waits on; only Git's own exit counts.
+engine_v2_at() {
+  local listed answered
+  [ -n "$1" ] && [ "$(git ls-remote --get-url "$1" 2> /dev/null)" = "$1" ] || return 1
+  listed=$(mktemp) || return 1
+  timeout -k 5 30 git ls-remote "$1" refs/heads/refactor/engine-v2 < /dev/null > "$listed" 2> /dev/null &&
+    awk -F '\t' '$2 == "refs/heads/refactor/engine-v2" && $1 ~ /^[0-9a-f]+$/ { n++; sha = $1 }
+                 END { if (n != 1) exit 1; print sha }' "$listed"
+  answered=$?
+  rm -f "$listed"
+  return $answered
+}
+
 # landing_ref REF: whether a push to REF lands its commit: on the line, refactor/engine-v2, or on a
 # release branch cut from it at a freeze, release/<name>. Such a push takes the merge check's
 # Windows part besides its push tier (.githooks/pre-push), and both tiers' jobs are merge gates on
@@ -129,12 +159,19 @@ landing_ref() {
   esac
 }
 
+# may_borrow REF: whether a push to REF may use the host's other lane, its gate there and a pass from
+# there: not one that lands (landing_ref), nor one to main; one that names no ref (by hand) may.
+may_borrow() { ! landing_ref "$1" && [ "$1" != refs/heads/main ]; }
+
 gate_passed_file() { printf '%s/nrese-gate-passed\n' "$(git rev-parse --git-common-dir)"; }
 
 # gate_pass KEY: the record of a pass for KEY (where it ran), if one is recorded.
 gate_pass() {
-  [ -z "${NRESE_GATE_RERUN:-}" ] && awk -v k="$1 |" \
-    'index($0, k) == 1 { print substr($0, length(k) + 2); found = 1; exit } END { exit !found }' \
+  local lent="$1 borrowed |"
+  may_borrow "${NRESE_PUSH_REF:-}" || lent="$1 |"
+  [ -z "${NRESE_GATE_RERUN:-}" ] && awk -v k="$1 |" -v lent="$lent" \
+    'index($0, k) == 1 || index($0, lent) == 1 { print substr($0, index($0, " | ") + 3); found = 1; exit }
+     END { exit !found }' \
     "$(gate_passed_file)" 2> /dev/null
 }
 
@@ -164,6 +201,7 @@ gate_covering() {
     case $line in *" | "?*) ;; *) continue ;; esac
     key=${line%% | *}
     where=${line#* | }
+    ! may_borrow "${NRESE_PUSH_REF:-}" || key=${key% borrowed}
     case $key in "$prefix"*"$suffix") ;; *) continue ;; esac
     case $where in "$commit "?*) ;; *) continue ;; esac
     hash=${key#"$prefix"}

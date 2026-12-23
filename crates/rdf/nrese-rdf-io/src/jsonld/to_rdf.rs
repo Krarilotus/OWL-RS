@@ -25,7 +25,7 @@ use super::context::{error, has_iri_form};
 use super::items::{Item, ListObject, Node, ValueObject};
 use super::{I18N, JsonLdError, JsonLdErrorCode, RDF_DIRECTION, RDF_LANGUAGE, RdfDirection};
 use crate::blank::BlankNodes;
-use crate::ntriples::read_datatype;
+use crate::repair::{LanguageStrings, read_datatype};
 
 /// A piece of the arena's text.
 #[derive(Debug, Clone, Copy)]
@@ -192,6 +192,7 @@ pub(crate) struct Emitter<'a> {
     pub(crate) names: &'a mut BlankNames,
     pub(crate) rdf_direction: Option<RdfDirection>,
     pub(crate) unchecked: bool,
+    pub(crate) language_strings: &'a LanguageStrings,
     pub(crate) scratch: String,
     /// The first value typed with a language datatype: the items are refused with it.
     pub(crate) refused: Option<JsonLdError>,
@@ -411,7 +412,7 @@ impl Emitter<'_> {
         let tag = match datatype.filter(|d| *d != "@json") {
             Some(d) if d == xsd::STRING.as_str() => Tag::Simple,
             Some(d) => {
-                if let Err(refusal) = DatatypeRef::new(NamedNodeRef::new_unchecked(d)) {
+                if let Err(refusal) = self.language_strings.check(d) {
                     self.refused.get_or_insert_with(|| {
                         error(JsonLdErrorCode::InvalidTypedValue, refusal.to_string())
                     });

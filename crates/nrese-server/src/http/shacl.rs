@@ -106,7 +106,7 @@ pub async fn validate(
             })?;
         request.shapes = ShapesSource::Payload {
             format: shapes_format,
-            base_iri: parse_rdf_base_iri(&headers),
+            base_iri: parse_rdf_base_iri(&headers)?,
             payload: payload.to_vec(),
         };
     }

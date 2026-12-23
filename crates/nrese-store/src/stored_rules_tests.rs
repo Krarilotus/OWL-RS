@@ -6,6 +6,7 @@
 
 use std::path::Path;
 
+use nrese_engine::{EncodedQuad, TermId};
 use nrese_rdf::{Datatype, GraphName, Literal, NamedNode, Quad};
 use nrese_reasoner::{ReasonerConfig, ReasonerService};
 
@@ -68,7 +69,14 @@ fn stored(dir: &Path, value: Literal, named: &str) {
             value,
             GraphName::DefaultGraph,
         );
-        tx.insert(quad.as_ref());
+        // As an earlier version stored it: a new statement's insert takes no such literal.
+        let by_id = EncodedQuad {
+            subject: tx.intern(quad.subject.as_ref().into()),
+            predicate: tx.intern(quad.predicate.as_ref().into()),
+            object: tx.intern(quad.object.as_ref()),
+            graph: TermId::DEFAULT_GRAPH,
+        };
+        tx.insert_encoded(by_id);
     }
     tx.commit().expect("commit");
     let file = dir.join("repositories").join("r").join("repository.json");
@@ -156,7 +164,7 @@ fn a_configuration_made_from_settings_takes_no_language_datatype() {
         if let Some(rules) = &mut settings.rules {
             rules.text = format!("Axioms\n{{\n  <urn:s> <urn:p> {}\n}}\n", typed(datatype));
         }
-        settings.reasoner_config()
+        settings.reasoner_config(&ReasonerConfig::default())
     };
     for name in ["langString", "dirLangString"] {
         let datatype = format!("{RDF}{name}");

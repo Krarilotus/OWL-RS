@@ -31,6 +31,8 @@ struct Detail {
     lines: bool,
     /// A triple term nested past the reader's limit: not a recoverable syntax error.
     too_deep: Option<nrese_rdf::TermTooDeep>,
+    /// A language string without its language tag.
+    untagged: bool,
 }
 
 /// The longest text of a skipped statement a consumer keeps whole (a quarantine), and so the
@@ -40,15 +42,20 @@ pub const MAX_STATEMENT_TEXT: usize = 1 << 20;
 
 /// The statement a syntax error is in: where it is in the document, and what reading it
 /// again on its own needs. A recovering parser ([`crate::RdfParser::recovering`]) goes
-/// on after it. Known for the line formats and for Turtle and TriG; built only for an
-/// error, so input without errors costs nothing.
+/// on after it. Known for every format it goes on in; built only for an error, so input
+/// without errors costs nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SkippedStatement {
     /// Its text in the document: from its first character to where parsing resumed after
-    /// it (the line's end in N-Triples and N-Quads, past its `.` in Turtle and TriG).
+    /// it (the line's end in N-Triples and N-Quads, past its `.` in Turtle and TriG, the
+    /// end of the outermost node element in RDF/XML and of the array's element in JSON-LD).
+    /// RDF/XML and JSON-LD give the offsets only, no lines
+    /// ([`RdfSyntaxError::knows_lines`]).
     pub span: Range<TextPosition>,
-    /// The directives in effect there (Turtle, TriG), as `@base` and `@prefix` lines: with
-    /// them its text reads on its own. Empty where nothing is in effect.
+    /// What is in effect there, with which its text reads on its own: `@base` and `@prefix`
+    /// lines (Turtle, TriG), the document type, where it declares entities, on a line and the
+    /// `rdf:RDF` start tag (RDF/XML), the document's `@context` (JSON-LD). Empty where
+    /// nothing is.
     pub context: String,
     /// The graph block it is in (TriG), in N-Triples syntax (`<iri>` or `_:label`).
     pub graph: Option<String>,
@@ -64,6 +71,7 @@ impl RdfSyntaxError {
             cut: false,
             lines: true,
             too_deep: None,
+            untagged: false,
         }))
     }
 
@@ -78,6 +86,18 @@ impl RdfSyntaxError {
     /// refusal a store gives for a term past its bound, never a statement to skip.
     pub fn term_too_deep(&self) -> Option<nrese_rdf::TermTooDeep> {
         self.0.too_deep
+    }
+
+    /// The error as the refusal of a language string without its language tag.
+    pub(crate) fn untagged(mut self) -> Self {
+        self.0.untagged = true;
+        self
+    }
+
+    /// Whether it is that refusal: a repairing parser reads the input
+    /// ([`crate::RdfParser::repairing`]).
+    pub fn is_untagged_language_string(&self) -> bool {
+        self.0.untagged
     }
 
     /// The error with its location's offset only: no line or column it doesn't know.
@@ -156,6 +176,14 @@ impl RdfParseError {
     /// always): skipping it would take the document's first part for the whole.
     pub fn ends_document(&self) -> bool {
         !matches!(self, Self::Syntax(error) if !error.0.ends)
+    }
+
+    /// [`RdfSyntaxError::untagged`].
+    pub(crate) fn untagged(self) -> Self {
+        match self {
+            Self::Syntax(error) => Self::Syntax(error.untagged()),
+            other => other,
+        }
     }
 
     /// The error, as the document's last if `ends`; `cut`: the document ended inside the

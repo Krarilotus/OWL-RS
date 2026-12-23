@@ -11,7 +11,7 @@ use nrese_rdf::{BlankNode, GraphName, Literal, NamedNode, NamedNodeRef, Variable
 
 use super::{Kind, Lit, Step, Term, Token, Triple, TurtleParser};
 use crate::n3::{N3Quad, N3Term};
-use crate::ntriples::read_datatype;
+use crate::repair::read_datatype;
 
 const OWL_SAME_AS: NamedNodeRef<'static> =
     NamedNodeRef::new_unchecked("http://www.w3.org/2002/07/owl#sameAs");

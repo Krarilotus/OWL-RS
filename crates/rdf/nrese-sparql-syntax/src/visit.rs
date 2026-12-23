@@ -474,8 +474,9 @@ impl GraphPattern {
     /// How deep the algebra nests: patterns, the expressions attached to them, the
     /// patterns of `EXISTS`, and the steps of property paths, one level each. The passes
     /// over the algebra recurse this deep, so the parser refuses a query deeper than its
-    /// nesting limit ([`crate::SparqlParser::with_max_nesting`]). Measured with a stack of
-    /// its own: any tree can be measured.
+    /// nesting limit ([`crate::SparqlParser::with_max_nesting`]). A join of basic graph
+    /// patterns alone counts as one of them does: `{ A } { B }` nests no deeper than `A B`,
+    /// and nothing nests below it. Measured with a stack of its own: any tree can be measured.
     pub fn depth(&self) -> usize {
         let mut deepest = 0;
         let mut stack = vec![(Node::Pattern(self), 1)];
@@ -485,6 +486,10 @@ impl GraphPattern {
                 _ => 0,
             };
             deepest = deepest.max(level + path);
+            let flat = |p: &Self| matches!(p, Self::Bgp { .. });
+            if matches!(node, Node::Pattern(Self::Join { inputs }) if inputs.iter().all(flat)) {
+                continue;
+            }
             stack.extend(node.children().into_iter().map(|child| (child, level + 1)));
         }
         deepest
