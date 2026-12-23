@@ -232,9 +232,9 @@ gate() {
   # its summary with every step at 0; a failure needs the job failed, exit 1 and a step that
   # failed. Anything else, or a record of another job, host or attempt, or (windows) of a run under
   # another Python runtime than the declared one, is no verdict.
-  verdict=$(python - "$out" "$mode" "$tree" "$list_hash" "$identity" "${NRESE_W3C_OPTIONAL:+1}"       "$fleet_state" "$fleet_id" "$fleet_host" "$(dirname "$out")/attempt" "$runtime" << 'EOF'
+  verdict=$(python - "$out" "$mode" "$tree" "$list_hash" "$identity" "${NRESE_W3C_OPTIONAL:+1}"       "$fleet_state" "$fleet_id" "$fleet_host" "$(dirname "$out")/attempt" "$runtime" "$class" << 'EOF'
 import json, sys
-path, mode, tree, list_hash, identity, w3c, state, job, host, attempt_file, runtime = sys.argv[1:12]
+path, mode, tree, list_hash, identity, w3c, state, job, host, attempt_file, runtime, lands = sys.argv[1:13]
 r = json.load(open(path, encoding="utf-8"))
 try:
     attempt = open(attempt_file, encoding="utf-8").read().strip()
@@ -243,6 +243,8 @@ except OSError:
 want = {"tier": mode, "tree": tree, "list_hash": list_hash, "identity": identity,
         "w3c_optional": bool(w3c), "tracked_changes": "", "job": job, "fleet_host": host,
         "attempt": attempt, "summary": True, "runtime": runtime or None}
+if lands:  # never on a borrowed lane's result (gate-key.sh)
+    want["lane"] = None
 wrong = [f"{k} {r.get(k)!r}, not {v!r}" for k, v in want.items() if r.get(k) != v]
 steps = r.get("steps") or []
 failing = [s["name"] for s in steps if s.get("code") != 0]
@@ -251,7 +253,7 @@ if wrong:
 elif not steps:
     print("invalid no steps in its summary")
 elif state == "done" and r.get("code") == 0 and not failing:
-    print(f"passed {r['fleet_host']} cpu={r['cpu']}")
+    print(f"passed {r['fleet_host']} cpu={r['cpu']}" + (" lane=borrowed" if r.get("lane") else ""))
 elif state == "failed" and r.get("code") == 1 and failing:
     print(f"failed on {r['fleet_host']}: " + ", ".join(failing))
 else:
