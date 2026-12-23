@@ -1122,8 +1122,15 @@ mod gate_tests {
     const TWO: &str = "INSERT DATA { <e:a> <e:note> 1 }\nINSERT DATA { <e:a> <e:name> \"b\" }\n";
     const NAMELESS: &str = "INSERT DATA { <e:new> a <e:Person> }";
 
-    /// The report's `gate` after `commits` on a store of one person and `more`.
-    fn gate(name: &str, policy: &str, more: &str, commits: &str, probe: &str) -> serde_json::Value {
+    /// The report's `gate` after `commits` on a store of one person and `more`, asked with `probe`:
+    /// a flag and its update.
+    fn gate(
+        name: &str,
+        policy: &str,
+        more: &str,
+        commits: &str,
+        probe: (&str, &str),
+    ) -> serde_json::Value {
         let dir = std::env::temp_dir().join(format!("nrese-gate-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("a directory");
         let person = "<e:a> a <e:Person> ; <e:name> \"a\" .";
@@ -1131,7 +1138,7 @@ mod gate_tests {
             ("--load", "data.ttl", format!("{person} {more}")),
             ("--shapes", "shapes.ttl", SHAPES.to_owned()),
             ("--commits", "commits.ru", commits.to_owned()),
-            ("--gate-probe", "probe.ru", probe.to_owned()),
+            (probe.0, "probe.ru", probe.1.to_owned()),
         ];
         let mut raw = ["--runs", "1", "--shacl-gate", policy]
             .map(str::to_owned)
@@ -1149,36 +1156,57 @@ mod gate_tests {
         serde_json::from_str(&gate.expect("the gate's section").1).expect("JSON")
     }
 
+    const REFUSED: (&str, &str) = ("--gate-probe", NAMELESS);
+    const PASSES: (&str, &str) = ("--gate-passes", NAMELESS);
+    const OLD: &str = "<e:old> a <e:Person> .";
+
+    /// The commit that switches the one shape off.
+    fn switched_off() -> String {
+        let graph = nrese_store::DEFAULT_SHAPES_GRAPH;
+        let off = "<http://www.w3.org/ns/shacl#deactivated> true";
+        format!("INSERT DATA {{ GRAPH <{graph}> {{ <e:S> {off} }} }}")
+    }
+
     /// Spec: the proof holds when every commit was checked with the gate on and none with it off,
-    /// when it refuses the violating update at its node or lets it through, and when the commits
-    /// left the data conforming.
+    /// when the gate refuses an update that violates a shape at its node, or lets it through where
+    /// it is off or the commits switched the shape off, and when a validation of the whole store
+    /// finds after the commits exactly what it found before, an old violation included.
     #[test]
-    fn the_proof_holds_with_the_gate_on_and_off() {
-        for (policy, checked) in [("enforce", 2), ("off", 0)] {
-            let gate = gate(policy, policy, "", TWO, NAMELESS);
-            assert_eq!(gate["proof"], "held", "{gate}");
-            assert_eq!(
-                (&gate["commits"], &gate["checked"]),
-                (&2.into(), &checked.into())
-            );
+    fn the_proof_holds_for_what_the_gate_should_do() {
+        let touched = "INSERT DATA { <e:old> <e:note> 1 }\nINSERT DATA { <e:old> <e:note> 2 }";
+        let off = switched_off();
+        for (name, policy, more, commits, probe, seen) in [
+            ("on", "enforce", "", TWO, REFUSED, (2, 2, 0)),
+            ("off", "off", "", TWO, REFUSED, (2, 0, 0)),
+            ("old", "enforce", OLD, touched, REFUSED, (2, 2, 1)),
+            ("switched", "enforce", "", off.as_str(), PASSES, (1, 1, 0)),
+        ] {
+            let gate = gate(name, policy, more, commits, probe);
+            assert_eq!(gate["proof"], "held", "{name}: {gate}");
+            let counts = ["commits", "checked", "results"].map(|count| gate[count].as_u64());
+            assert_eq!(counts, [Some(seen.0), Some(seen.1), Some(seen.2)], "{name}");
         }
     }
 
     /// Spec: a proof that fails says which point did.
     #[test]
     fn a_proof_that_fails_names_the_point() {
+        let harmless = ("--gate-probe", "INSERT DATA { <e:a> <e:note> 2 }");
         let elsewhere = "INSERT DATA { <e:a> <e:note> 2 . <e:new> a <e:Person> }";
-        for (name, more, probe, point) in [
+        let nameless = NAMELESS.replace("new", "newer");
+        for (name, policy, commits, probe, point) in [
+            ("harmless", "enforce", TWO, harmless, "2 the update"),
             (
-                "conforming",
-                "",
-                "INSERT DATA { <e:a> <e:note> 2 }",
-                "2 the violating update",
+                "elsewhere",
+                "enforce",
+                TWO,
+                ("--gate-probe", elsewhere),
+                "2 the update",
             ),
-            ("elsewhere", "", elsewhere, "2 the violating update"),
-            ("before", "<e:old> a <e:Person> .", NAMELESS, "3 the data"),
+            ("still-on", "enforce", TWO, PASSES, "2 the update"),
+            ("violated", "off", nameless.as_str(), REFUSED, "3 the data"),
         ] {
-            let gate = gate(name, "enforce", more, TWO, probe);
+            let gate = gate(name, policy, "", commits, probe);
             let proof = gate["proof"].as_str().expect("text");
             assert!(
                 proof.starts_with(&format!("failed: {point}")),
@@ -1192,7 +1220,8 @@ mod gate_tests {
             commits: 2,
             checked: 1,
         };
-        let gate = super::gate(&pipeline, ShaclGate::Off, &receipts, None).expect("measured");
+        let gate = super::gate(&pipeline, ShaclGate::Off, &receipts, None, [None, None])
+            .expect("measured");
         assert!(gate.contains("failed: 1 the receipts"), "{gate}");
     }
 }
