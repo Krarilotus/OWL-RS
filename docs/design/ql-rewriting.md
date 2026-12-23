@@ -188,8 +188,9 @@ are neither counted nor asked again; both are sound. A question runs under the q
 options (cancellation, memory budget). The printer doesn't ask: its queries hold for any
 data. On NPD's data 9 of the 12 rewritten queries have their witness in the data and run
 as written (`benches/reasoning/queries/npd-stress/README.md`); the random cases of the
-differential test leave out 47 witnesses in 600 queries with every answer still the chase's
-(`rewritten_answers_are_the_certain_answers_of_random_ql_cases`; guard
+differential test leave out such witnesses too, with every answer still the chase's
+(`rewritten_answers_are_the_certain_answers_of_random_ql_cases`, 24 fixed cases of four
+queries by default and 150 in the nightly form; guard
 `witnesses_the_data_has_are_not_folded`).
 
 ## 4. Switching it on
@@ -262,9 +263,9 @@ Tree witnesses can be exponential in the query: k independent ones give 2^k bran
 - A differential test: random small QL ontologies, data and conjunctive queries; the
   store's answers (`owl2-ql` or `owl2-rl` closure plus rewriting, sets and bags) against
   certain answers computed by a separate bounded chase
-  (`nrese-store/tests/it/ql_rewriting_tests.rs`; 600 queries in the gate, 24,000 on two
-  more seeds on 5 October with 571 answers found only through the rewriting: no
-  difference).
+  (`nrese-store/tests/it/ql_rewriting_tests.rs`; 24 fixed cases of four queries by
+  default, 150 random ones in the nightly form, 24,000 queries on two more seeds on
+  5 October with 571 answers found only through the rewriting: no difference).
 - The W3C OWL 2 test cases of the QL profile under the Direct Semantics, query-shaped
   conclusions as `ASK` (`nrese-store/tests/w3c_owl2_ql`). With assessment off by
   default, 53 pass and 7 fail. With assessment on, 55 pass and 5 fail.
