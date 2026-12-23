@@ -97,7 +97,9 @@ impl InScope {
             return Ok(false);
         }
         let mut bound = false;
-        g.on_in_scope_variable(|v| bound |= is_candidate(v));
+        let found = &mut bound;
+        // `move`: the walk holds the test itself, not a reference to it, one read less a variable.
+        g.on_in_scope_variable(move |v| *found |= is_candidate(v));
         Ok(bound)
     }
 

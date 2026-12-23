@@ -557,9 +557,9 @@ impl<'a> Parser<'a> {
                     return Err(self.error_at(at, "SELECT * can't be used with GROUP BY"));
                 }
                 let mut seen = HashSet::new();
-                // Not a made variable (a path's inner node): no name the query writes.
+                // Not a path's inner node: no name the query writes.
                 p.on_in_scope_variable(|v| {
-                    if !crate::internal::is_variable(v) && seen.insert(v) {
+                    if seen.insert(v) && crate::internal::path_spelling(v).is_none() {
                         projection.push(v.clone());
                     }
                 });
