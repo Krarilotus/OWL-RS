@@ -1616,10 +1616,11 @@ pub async fn rules_get(
     responses((status = 200, description = "Stored; the inferences recomputed", body = RepositoryView),
         (status = 400, description = "Rules that don't compile: the first problem, with its line and column; nothing changed", body = crate::http::openapi::Problem)))]
 /// Replaces the repository's user rules (administrators). They are compiled before they are
-/// stored, and take effect at once (the inferences recomputed). The reasoning mode decides
-/// what they are, not the file's format: with `custom` the whole program, with any other mode
-/// added to its ruleset. A repository that names no reasoning has the server's mode, and its
-/// rules take the place of the server's; on a server without reasoning they run alone.
+/// stored, and take effect at once (the inferences recomputed). The mode the
+/// repository names decides what they are, not the file's format: with `custom` the whole
+/// program, with any other mode added to its ruleset. Where it names none, Notation3 rules join
+/// the server's mode, in place of the server's rules (alone on a server without reasoning), and
+/// a GraphDB ruleset, a whole program of its own, runs alone: the repository becomes `custom`.
 pub async fn rules_put(
     authenticated: crate::auth::Authenticated,
     State(state): State<AppState>,
@@ -1651,6 +1652,11 @@ pub async fn rules_put(
         .map_err(|_| ApiError::bad_request("the rules are not UTF-8"))?;
     Ok(change_repository(repository, move |current| {
         let mut settings = current.clone();
+        // A ruleset is a whole program; Notation3 rules join the server's mode, which stays
+        // the server's: it is never written here.
+        if settings.reasoning.is_none() && format == "pie" {
+            settings.reasoning = Some("custom".to_owned());
+        }
         settings.rules = Some(crate::repository_config::RepositoryRules { name, format, text });
         Ok(settings)
     })

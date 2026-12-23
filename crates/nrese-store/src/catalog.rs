@@ -209,14 +209,15 @@ impl RepositorySettings {
     }
 
     /// The mode the settings give a repository on a server that reasons as `server`; `None`:
-    /// the server's configuration as it is. Rules without a mode join the server's, in place
-    /// of the server's own rules: a configuration has one set. With no reasoning to join they
-    /// run alone.
+    /// the server's configuration as it is. Notation3 rules without a mode join the server's,
+    /// in place of the server's own rules: a configuration has one set. They run alone where
+    /// there is no reasoning to join, and a GraphDB ruleset, a whole program, always does.
     fn mode_on(&self, server: &ReasonerConfig) -> Option<ReasoningMode> {
         match (self.reasoning_mode(), &self.rules, server.mode()) {
             (Some(mode), ..) => Some(mode),
             (None, None, _) => None,
             (None, Some(_), ReasoningMode::Disabled) => Some(ReasoningMode::Custom),
+            (None, Some(rules), _) if rules.format == "pie" => Some(ReasoningMode::Custom),
             (None, Some(_), mode) => Some(mode),
         }
     }

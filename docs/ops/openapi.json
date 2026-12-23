@@ -5563,7 +5563,7 @@
             "description": "Rules that don't compile: the first problem, with its line and column; nothing changed"
           }
         },
-        "summary": "Replaces the repository's user rules (administrators). They are compiled before they are\nstored, and take effect at once (the inferences recomputed). The reasoning mode decides\nwhat they are, not the file's format: with `custom` the whole program, with any other mode\nadded to its ruleset. A repository that names no reasoning has the server's mode, and its\nrules take the place of the server's; on a server without reasoning they run alone.",
+        "summary": "Replaces the repository's user rules (administrators). They are compiled before they are\nstored, and take effect at once (the inferences recomputed). The mode the\nrepository names decides what they are, not the file's format: with `custom` the whole\nprogram, with any other mode added to its ruleset. Where it names none, Notation3 rules join\nthe server's mode, in place of the server's rules (alone on a server without reasoning), and\na GraphDB ruleset, a whole program of its own, runs alone: the repository becomes `custom`.",
         "tags": [
           "reasoning"
         ]
