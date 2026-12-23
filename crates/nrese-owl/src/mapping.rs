@@ -2972,9 +2972,20 @@ impl<'a> Reader<'a> {
                 v.owl_same_as,
                 v.owl_different_from,
             ];
+            let roles = [
+                v.owl_annotated_source,
+                v.owl_annotated_property,
+                v.owl_annotated_target,
+                v.owl_imports,
+            ];
             for &(p, o, _) in group {
                 poll.tick(1)?;
-                self.context.structural.insert([node, p, o]);
+                // A description on the node is no part of the annotation: judged as any other,
+                // by whether an axiom uses it (`Diagnostic::Unused`).
+                let describes = self.is_vocabulary(p) && !roles.contains(&Some(p));
+                if !describes && !is(p, v.owl_inverse_of) {
+                    self.context.structural.insert([node, p, o]);
+                }
                 self.annotations += 1;
                 loses |= match is(p, v.rdf_type) {
                     true => !self.types_no_individual(o),
