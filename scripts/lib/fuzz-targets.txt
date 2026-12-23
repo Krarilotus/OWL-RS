@@ -31,6 +31,7 @@ nrese-dl:tableau_fuzz:ni_pattern_answers_agree_with_the_semantics memory_mib=819
 nrese-engine:it:inferred_stack_tests::both_stacks_match_the_model_with_compaction
 nrese-engine:it:inferred_stack_tests::both_stacks_survive_checkpoints_and_reopening
 nrese-engine:lib:engine::snapshot::point_tests::a_point_read_answers_the_quads_a_pattern_read_answers
+nrese-engine:lib:index::model_tests::a_range_one_run_alone_holds_is_read_by_column
 nrese-engine:lib:index::model_tests::arbitrary_compaction_windows_preserve_contents
 nrese-engine:lib:index::model_tests::default_graph_versions_turn_into_quad_versions_at_a_named_graph
 nrese-engine:lib:index::model_tests::old_versions_are_unaffected_by_later_writes
