@@ -56,8 +56,8 @@ fn listed(dir: &Path) -> Vec<String> {
 }
 
 /// Spec: an open converts a store once. One that holds such a value again when it is opened the
-/// second time, as another program can write it meanwhile, isn't opened a third time: it stays in
-/// the earlier format, works, and the next open converts it.
+/// second time, as another program can write it meanwhile, isn't opened: that program may have
+/// begun a conversion of its own. The next open converts it.
 #[test]
 fn an_open_converts_a_store_once() {
     let dir = tempfile::tempdir().expect("dir");
@@ -69,12 +69,11 @@ fn an_open_converts_a_store_once() {
         count.set(count.get() + 1);
         write(&path, &[("s", "y")]);
     })));
-    {
-        let store = StoreService::new(StoreConfig::on_disk(dir.path())).expect("the store opens");
-        assert_eq!(opens.get(), 1);
-        assert!(store.engine().needs_conversion());
-        assert_eq!(store.untagged_language_strings(), 1);
-    }
+    let again =
+        StoreService::new(StoreConfig::on_disk(dir.path())).map(|store| store.current_revision());
+    assert_eq!(opens.get(), 1);
+    let error = again.expect_err("it holds such a value again").to_string();
+    assert!(error.contains("the next start converts it"), "{error}");
     let store = StoreService::new(StoreConfig::on_disk(dir.path())).expect("the store opens");
     assert!(!store.engine().needs_conversion());
     assert_eq!(store.untagged_language_strings(), 0);
@@ -138,4 +137,68 @@ fn a_store_of_which_a_part_is_converted_opens_only_once_the_rest_is() {
     assert_eq!(store.untagged_language_strings(), 0);
     assert_eq!(store.current_revision(), 3);
     assert_eq!(listed(dir.path()), ["<urn:s1>", "<urn:s2>", "<urn:s3>"]);
+}
+
+/// Spec: the originals of a commit that never was say nothing of a later commit that takes its
+/// revision: a store none of which is converted opens as it was where its conversion is refused,
+/// with what was written since. Here the later commit is one after a refusal, then the one of
+/// the configured ontology, whose statement is new.
+#[test]
+fn a_later_commit_does_not_make_originals_count() {
+    for ontology in [false, true] {
+        let [dir, files] = [(); 2].map(|()| tempfile::tempdir().expect("dir"));
+        write(dir.path(), &[("s", "x")]);
+        let quarantine = dir.path().join("quarantine");
+        if ontology {
+            // What a crash between the originals and their commit leaves.
+            std::fs::create_dir(&quarantine).expect("a directory");
+            let file = quarantine.join(format!("converted-{:020}-1.jsonl", 2));
+            std::fs::write(file, "{}\n").expect("a file");
+        } else {
+            let store = open(dir.path(), StoreFormat::AsFound).expect("the store opens");
+            nrese_engine::fault_points::fail_dir_sync_after(Some((&quarantine, 0)));
+            let refused = store.make_plain().expect("an answer");
+            nrese_engine::fault_points::fail_dir_sync_after(None);
+            assert!(refused.unconverted.is_some(), "{refused:?}");
+            drop(store);
+            write(dir.path(), &[("t", "x")]);
+        }
+        // A directory where the originals are written first: their file can't be made.
+        std::fs::create_dir(quarantine.join("converted.partial")).expect("a directory");
+        let file = files.path().join("ontology.nt");
+        std::fs::write(&file, "<urn:o> <urn:p> <urn:o> .\n").expect("a file");
+        let store = StoreService::new(StoreConfig {
+            ontology_path: ontology.then_some(file),
+            ..StoreConfig::on_disk(dir.path())
+        })
+        .unwrap_or_else(|error| panic!("ontology {ontology}: {error}"));
+        assert_eq!(store.current_revision(), 2, "ontology {ontology}");
+        assert_eq!(store.untagged_language_strings(), 1, "ontology {ontology}");
+        let held = store.read_snapshot(None).expect("a snapshot").len();
+        assert_eq!(held, 2, "ontology {ontology}");
+    }
+}
+
+/// Spec: an open that converts nothing, a replica's or that of a command that only reads, doesn't
+/// touch the originals, and one that couldn't be removed doesn't stop it.
+#[test]
+fn an_open_that_converts_nothing_leaves_the_originals() {
+    let dir = tempfile::tempdir().expect("dir");
+    write(dir.path(), &[("s", "x")]);
+    // A directory by the name of a file of a commit that never was: no file, so not removed.
+    let left = dir
+        .path()
+        .join("quarantine")
+        .join(format!("converted-{:020}-1.jsonl", 9));
+    std::fs::create_dir_all(&left).expect("a directory");
+    for (format, replica) in [(StoreFormat::AsFound, false), (StoreFormat::Raised, true)] {
+        let store = StoreService::new(StoreConfig {
+            format,
+            replica,
+            ..StoreConfig::on_disk(dir.path())
+        })
+        .unwrap_or_else(|error| panic!("{format:?}, replica {replica}: {error}"));
+        assert_eq!(store.untagged_language_strings(), 1);
+        assert!(left.is_dir());
+    }
 }

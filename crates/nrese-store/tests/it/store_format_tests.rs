@@ -961,3 +961,59 @@ fn the_engine_alone_as_a_replica_writes_the_old_format() {
     );
     assert_eq!(formats(replica.path()).0, NEW.0);
 }
+
+/// Spec: a restore always looks at the statements it ends with, also from an image of a raised
+/// store: its log may bring an old literal, as a replica's does, and end in an empty file of a
+/// raised copy. And whatever format its caller asks for: an old image with a raised log that it
+/// covers stays an old store.
+#[test]
+fn a_restore_always_looks_at_its_statements() {
+    use nrese_engine::{DurabilityConfig, StoreFormat, StoreLock};
+    let dirs = [(); 6].map(|()| tempfile::tempdir().expect("dir"));
+    let [source, backup, copy, target, raised, old] = &dirs;
+    {
+        let store = open(source.path());
+        write_on(&store, "a");
+        store.backup_image(backup.path()).expect("an image");
+    }
+    assert_eq!(formats(source.path()), as_text(NEW));
+    copy_dir(source.path(), copy.path());
+    {
+        let mut config = EngineConfig::default();
+        config.durability.format = StoreFormat::Earlier;
+        let engine = Engine::open(copy.path(), config).expect("the engine opens");
+        let mut tx = engine.transaction();
+        assert!(assert_by_id(&mut tx, &quad("s", untagged("x"))));
+        assert_eq!(tx.commit().expect("committed").revision, 2);
+    }
+    let log = copy.path().join("wal");
+    let empty = log.join(format!("{:020}.wal", 3));
+    std::fs::write(&empty, NEW.0).expect("a log file");
+    let later = "<urn:a> <urn:p> \"later\"".to_owned();
+    let found = restored(backup.path(), target.path(), &[&log], 2);
+    let literal = quad("s", untagged("x")).to_string();
+    assert_eq!(found, [later.clone(), literal]);
+    let made = quad("s", plain("x")).to_string();
+    goes_on(target.path(), &[later, made.clone()], "a raised image");
+
+    // The log of a new store, its one commit covered by the old image it is put beside.
+    let store = StoreService::new(StoreConfig::on_disk(raised.path())).expect("the store opens");
+    store
+        .execute_update_str("INSERT DATA { <urn:other> <urn:p> \"other\" }")
+        .expect("written");
+    drop(store);
+    older(old.path(), &[quad("s", untagged("x"))], true);
+    std::fs::remove_dir_all(old.path().join("wal")).expect("removed");
+    copy_dir(&raised.path().join("wal"), &old.path().join("wal"));
+    let lock = StoreLock::acquire(old.path()).expect("the lock");
+    let asked = DurabilityConfig {
+        format: StoreFormat::Raised,
+        recover_until: Some(1),
+        ..DurabilityConfig::default()
+    };
+    let recovered = lock.recover_restore(asked, None).expect("recovered");
+    assert_eq!(recovered.1, 1);
+    drop(recovered);
+    assert_eq!(formats(old.path()).0, OLD.0);
+    goes_on(old.path(), &[made], "asked for the new format");
+}
