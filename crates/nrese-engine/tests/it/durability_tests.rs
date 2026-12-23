@@ -1632,3 +1632,26 @@ fn an_open_its_caller_refuses_changes_nothing() {
     let engine = Engine::open(dir.path(), config()).unwrap();
     assert_eq!(contents(&engine), states[2]);
 }
+
+/// Spec (`Engine::open_locked`): an open that asks its caller doesn't cut the log back to a revision or a
+/// time, which it would do before it asks. The two together are refused, and nothing changes.
+#[test]
+fn a_question_and_a_cut_do_not_go_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let states = {
+        let engine = Engine::open(dir.path(), config()).unwrap();
+        commit_all(&engine, &batches(0..2))
+    };
+    for (revision, micros) in [(Some(1), None), (None, Some(0))] {
+        let mut config = config();
+        config.durability.recover_until = revision;
+        config.durability.recover_until_micros = micros;
+        let mut judge = |_: &nrese_engine::Snapshot| false;
+        let lock = nrese_engine::StoreLock::acquire(dir.path()).unwrap();
+        let opened = Engine::open_locked(dir.path(), lock, config, Some(&mut judge));
+        let error = opened.err().expect("not opened");
+        assert!(matches!(error, EngineError::Configuration(_)), "{error}");
+    }
+    let engine = Engine::open(dir.path(), config()).unwrap();
+    assert_eq!(contents(&engine), states[1]);
+}

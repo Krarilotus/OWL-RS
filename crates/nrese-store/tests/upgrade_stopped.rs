@@ -467,7 +467,7 @@ fn a_first_open_stopped_at_any_change_leaves_the_role_to_the_next() {
             "system" => system(data),
             _ => repository(data),
         };
-        let before = std::fs::read_dir(&dir).expect("a listing").count();
+        let before = contents(&dir);
         let (opened, seen) = watched(&dir, Watch::Copy(copies.clone()), || opens(&data));
         opened.expect("the directory opens");
         let said = format!("role {role}\n");
@@ -486,9 +486,7 @@ fn a_first_open_stopped_at_any_change_leaves_the_role_to_the_next() {
             std::fs::rename(copies.join(format!("{number:04}")), &dir).expect("moved");
             if !dir.join("store.role").exists() {
                 undecided += 1;
-                // At most the lock file, and the role's own under another name.
-                let now = std::fs::read_dir(&dir).expect("a listing").count();
-                assert!(now <= before + 2, "{after}: {now} entries, {before} before");
+                assert!(contents(&dir) == before, "{after}: changed");
             }
             opens(&stopped).unwrap_or_else(|error| panic!("{after}: {error}"));
             let file = std::fs::read_to_string(dir.join("store.role")).expect("a role");
@@ -503,4 +501,22 @@ fn a_first_open_stopped_at_any_change_leaves_the_role_to_the_next() {
             seen.len()
         );
     }
+}
+
+/// The files in `dir` with their bytes, but the lock file and the role on its way to its name.
+fn contents(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).expect("a listing") {
+        let path = entry.expect("an entry").path();
+        let name = PathBuf::from(path.file_name().expect("a name"));
+        if path.is_dir() {
+            let within = contents(&path).into_iter();
+            found.push((name.clone(), Vec::new()));
+            found.extend(within.map(|(inner, bytes)| (name.join(inner), bytes)));
+        } else if name != Path::new("LOCK") && name != Path::new("store.role.tmp") {
+            found.push((name, std::fs::read(&path).expect("a file")));
+        }
+    }
+    found.sort_unstable();
+    found
 }

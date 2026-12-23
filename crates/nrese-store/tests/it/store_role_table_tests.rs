@@ -46,7 +46,7 @@ struct Row {
     as_system: Opens,
 }
 
-const ROWS: [Row; 15] = [
+const ROWS: [Row; 17] = [
     Row {
         name: "no directory",
         graphs: None,
@@ -118,6 +118,22 @@ const ROWS: [Row; 15] = [
     Row {
         name: "a repository's settings over the server's graphs",
         graphs: Some(&[(STATE_GRAPH, true)]),
+        file: None,
+        settings: true,
+        as_repository: Unknown,
+        as_system: Other,
+    },
+    Row {
+        name: "a repository's settings, once one of the server's graphs",
+        graphs: Some(&[(STATE_GRAPH, false)]),
+        file: None,
+        settings: true,
+        as_repository: Yes,
+        as_system: Other,
+    },
+    Row {
+        name: "a repository's settings, never a commit",
+        graphs: Some(&[]),
         file: None,
         settings: true,
         as_repository: Yes,
@@ -241,11 +257,10 @@ const AS_SYSTEM: [Way; 2] = [
     ("the server's open of its own store", |data, _| {
         beside(data).map(drop)
     }),
-    (ASKED, |data, _| {
+    ("the server's question", |data, _| {
         SystemStore::check_beside(&StoreConfig::on_disk(data)).map_err(text)
     }),
 ];
-const ASKED: &str = "the server's question";
 
 fn iri(name: &str) -> NamedNode {
     NamedNode::new_unchecked(name)
@@ -348,8 +363,8 @@ fn as_expected(opened: &Result<(), String>, expected: Opens, asked: StoreRole) -
 
 /// Spec: the module's: which directory opens as what, whatever state it is in and whichever
 /// way it is opened. A refusal changes no byte but the lock file's. An open writes the role it opened
-/// the directory in, after which only that one opens it, and an open that only asks writes
-/// nothing.
+/// the directory in, after which only that one opens it. So does the server's question before it
+/// opens any, which makes no directory that isn't there.
 #[test]
 fn a_directory_opens_only_as_what_it_is() {
     let mut wrong = Vec::new();
@@ -385,7 +400,7 @@ fn a_directory_opens_only_as_what_it_is() {
                     wrong.push(format!("{case}: {opened:?}, not {expected:?}"));
                     continue;
                 }
-                if expected != Yes || *way == ASKED {
+                if expected != Yes || !dir.exists() {
                     let after = contents(&dir);
                     if after != before {
                         let names =
@@ -442,11 +457,11 @@ fn an_unknown_format_is_refused_before_a_role_is_written() {
                 let Err(error) = open(data.path(), &dir) else {
                     panic!("{name}, {way}: opened");
                 };
+                assert!(contents(&dir) == before, "{name}, {way}: changed");
                 assert!(
                     error.contains("unsupported storage format"),
                     "{name}, {way}: {error}"
                 );
-                assert!(contents(&dir) == before, "{name}, {way}: changed");
             }
         }
     }
@@ -480,9 +495,18 @@ fn the_stores_of_earlier_versions_open_in_every_way() {
                     let engine = Engine::open(dir, EngineConfig::default()).expect("the engine");
                     engine.stats().quads
                 };
-                let before = count(&dir);
+                // Counted in a copy of its own: the engine writes there.
+                let counted = tempfile::tempdir().expect("dir");
+                copy_dir(&dir, counted.path());
+                let before = count(counted.path());
                 let case = format!("{fixture}/{}, {way}", store.display());
                 open(copy.path(), &dir).unwrap_or_else(|error| panic!("{case}: {error}"));
+                let said = match store == Path::new("system") {
+                    true => SYSTEM,
+                    false => REPOSITORY,
+                };
+                let file = std::fs::read_to_string(dir.join(FILE)).expect("a role");
+                assert_eq!(file, said, "{case}");
                 assert_eq!(count(&dir), before, "{case}");
                 opened += 1;
             }
@@ -565,6 +589,7 @@ fn image(graph: &'static str) -> tempfile::TempDir {
 
 /// Both restores: of an image, and of one with a log up to a point.
 const RESTORES: [Way; 2] = [
+    // The first takes a directory with a repository's settings, the second none.
     ("of an image", |backup, dir| {
         nrese_store::image_backup::restore_image(backup, dir)
             .map(drop)
@@ -639,8 +664,58 @@ fn an_image_of_the_servers_own_graphs_is_restored() {
             error.contains("`role repository`") && error.contains(FILE),
             "{way}: {error}"
         );
-        SystemStore::check_beside(&StoreConfig::on_disk(data.path())).expect("the server's own");
+        beside(data.path()).map(drop).expect("the server's own");
         std::fs::write(dir.join(FILE), REPOSITORY).expect("a role");
         as_repository(&dir, |_| {}).expect("a repository");
+    }
+}
+
+/// Spec (`docs/ops/server-setup.md`, data directories): a repository's settings that stay in a
+/// directory don't make a repository of the server's own graphs restored beside them.
+#[test]
+fn settings_do_not_speak_for_an_image_of_the_servers_own_graphs() {
+    let backup = image(STATE_GRAPH);
+    let dir = tempfile::tempdir().expect("dir");
+    std::fs::write(dir.path().join("repository.json"), "{}").expect("settings");
+    let [(way, restore), _] = RESTORES;
+    restore(backup.path(), dir.path()).unwrap_or_else(|error| panic!("{way}: {error}"));
+    let error = as_repository(dir.path(), |_| {}).expect_err("not known");
+    assert!(error.contains("`role repository`"), "{error}");
+}
+
+/// Spec (`docs/ops/server-setup.md`, data directories): once a store is emptied, any use of one of the
+/// three names counts, also one as a term in another graph.
+#[test]
+fn a_name_once_used_as_a_term_counts_too() {
+    let dir = tempfile::tempdir().expect("dir");
+    let engine = Engine::open(dir.path(), EngineConfig::default()).expect("a new store");
+    let graph = GraphName::DefaultGraph;
+    let quad = Quad::new(iri("urn:s"), iri("urn:p"), iri(HISTORY_GRAPH), graph);
+    let mut tx = engine.transaction();
+    assert!(tx.insert(quad.as_ref()));
+    tx.commit().expect("committed");
+    let mut tx = engine.transaction();
+    assert!(tx.remove(quad.as_ref()));
+    tx.commit().expect("committed");
+    drop(engine);
+    let error = as_repository(dir.path(), |_| {}).expect_err("not known");
+    assert!(error.contains("`role repository`"), "{error}");
+}
+
+/// Spec: a restore works in a directory nobody else has open, so that no store can begin there
+/// meanwhile.
+#[test]
+fn a_restore_takes_no_directory_that_is_open() {
+    let backup = image("");
+    for (way, restore) in RESTORES {
+        let dir = tempfile::tempdir().expect("dir");
+        let lock = nrese_engine::StoreLock::acquire(dir.path()).expect("the lock");
+        let Err(error) = restore(backup.path(), dir.path()) else {
+            panic!("{way}: restored");
+        };
+        assert!(error.contains("is locked"), "{way}: {error}");
+        assert!(contents(dir.path()).is_empty(), "{way}: changed");
+        drop(lock);
+        restore(backup.path(), dir.path()).unwrap_or_else(|error| panic!("{way}: {error}"));
     }
 }
