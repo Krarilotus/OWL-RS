@@ -303,10 +303,10 @@ mod tests {
         let store = crate::StoreService::new(crate::StoreConfig::in_memory()).unwrap();
         let receipt = store.published_receipt();
         let forgets = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let ticket = MutationTicket::new();
+            let ticket = &MutationTicket::new();
             let report = super::MutationCommitReport::Applied { revision: 0 };
             let tx = store.engine().transaction();
-            super::publishing(&ticket, report, tx, receipt, |tx| tx.commit()).unwrap();
+            super::publishing(ticket, report, tx, receipt, |tx| tx.commit()).unwrap();
         }));
         assert!(forgets.is_err(), "the forgotten ticket went unnoticed");
     }

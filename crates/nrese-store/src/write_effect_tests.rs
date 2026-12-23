@@ -28,6 +28,16 @@ fn dog(name: &str) -> String {
     format!("<http://example.org/{name}> {TYPE} <http://example.org/Dog> .\n")
 }
 
+/// `fido` is a dog, and dogs are animals: a rebuild infers a statement, so it installs a
+/// revision of its own.
+fn inferring() -> String {
+    let subclass = "<http://www.w3.org/2000/01/rdf-schema#subClassOf>";
+    format!(
+        "{}<http://example.org/Dog> {subclass} <http://example.org/Animal> .\n",
+        dog("fido")
+    )
+}
+
 /// `x` is in two disjoint classes.
 fn clash() -> String {
     format!(
@@ -217,7 +227,7 @@ fn an_update_whose_later_step_fails_names_its_revision() {
 fn an_update_whose_rebuild_is_uncertain_is_told_as_unknown() {
     let dir = TempDir::new().expect("dir");
     let store = open(&dir);
-    load(&store, &dir, &dog("fido"));
+    load(&store, &dir, &inferring());
     let before = store.current_revision();
     let pipeline = pipeline(&store, ReasoningMode::Rdfs);
 
@@ -250,7 +260,7 @@ fn an_update_whose_rebuild_is_uncertain_is_told_as_unknown() {
 fn an_update_refused_after_its_rebuild_claims_no_install() {
     let dir = TempDir::new().expect("dir");
     let store = open(&dir);
-    load(&store, &dir, &dog("fido"));
+    load(&store, &dir, &inferring());
     let before = store.current_revision();
     let pipeline = pipeline(&store, ReasoningMode::Rdfs);
     let ticket = MutationTicket::new();
