@@ -236,8 +236,13 @@ impl StoreService {
                 error => MutationError::Gate(error.to_string()),
             }
         };
-        let candidate = crate::shacl::managed_shapes(tx, shapes_graph, ticket)
-            .map_err(|error| compile_error(error, true))?;
+        let candidate =
+            crate::shacl::managed_shapes(tx, shapes_graph, resources, ticket).map_err(|error| {
+                match error {
+                    error @ StoreError::SparqlEvaluation(_) => store_error(error),
+                    error => compile_error(error, true),
+                }
+            })?;
         let count = candidate
             .as_ref()
             .map(|shapes| crate::shacl::ShapesCounted(Ok((shapes.len(), shapes.is_vacuous()))));

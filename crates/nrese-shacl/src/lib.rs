@@ -32,12 +32,12 @@ mod validate;
 
 #[doc(hidden)]
 pub use compile::nesting_parameters;
-pub use compile::{ShapeError, compile, compile_until};
+pub use compile::{ShapeError, compile, compile_within};
 pub use graph::Selection;
 pub use incremental::{
     validate_changes, validate_shapes_change, validate_shapes_change_with_outcome,
 };
-pub use input::{SparqlFreeShapes, StoredRead, ValidationView, compile_change_shapes_until};
+pub use input::{SparqlFreeShapes, StoredRead, ValidationView, compile_change_shapes_within};
 pub use model::{Component, SH, Severity, ShapeRef, Shapes};
 pub use report::{PropertyPath, ValidationReport, ValidationResult};
 
@@ -60,7 +60,7 @@ pub fn applicable<V: ReadView + Sync>(view: &V, shapes: &Shapes, data: Selection
 /// error ([`QueryEvaluationError::Cancelled`], [`QueryEvaluationError::MemoryLimit`]) and
 /// no report. A stop is never one of the report's failures. So it ends, too, at a constraint
 /// that needs a regular expression past the size limit
-/// ([`QueryEvaluationError::RegexTooLarge`]).
+/// ([`QueryEvaluationError::Pattern`]).
 pub fn validate<V: ReadView + Sync>(
     view: &V,
     shapes: &Shapes,

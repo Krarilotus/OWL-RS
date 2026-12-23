@@ -9,8 +9,8 @@ use std::str::FromStr;
 
 use nrese_engine::{GraphSelector, TermId, TermKind};
 use nrese_rdf::{Term, Variable};
-use nrese_sparql::value::{Matcher, RegexError, Value, compile_regex};
-use nrese_sparql::{CancellationToken, ReadView};
+use nrese_sparql::value::{PatternError, Patterns, Value};
+use nrese_sparql::{CancellationToken, QueryEvaluationError, ReadView, Resources};
 use nrese_sparql_syntax::{Query, SparqlParser};
 
 use crate::graph::{GraphView, Selection};
@@ -87,15 +87,32 @@ impl std::error::Error for ShapeError {}
 
 /// Compiles the shapes in `shapes_graph`.
 pub fn compile<V: ReadView>(view: &V, shapes_graph: Selection) -> Result<Shapes, Vec<ShapeError>> {
-    compile_until(view, shapes_graph, None).expect("no cancellation")
+    compile_within(view, shapes_graph, &Resources::default()).expect("nothing stops it")
 }
 
-/// Compiles the shapes, returning `None` if cancelled. Incomplete shapes are discarded.
-pub fn compile_until<V: ReadView>(
+/// Compiles the shapes on `resources`: their patterns are charged there while the shapes live. A
+/// stop is the error; incomplete shapes are discarded.
+pub fn compile_within<V: ReadView>(
     view: &V,
     shapes_graph: Selection,
-    cancellation: Option<&CancellationToken>,
+    resources: &Resources,
+) -> Result<Result<Shapes, Vec<ShapeError>>, QueryEvaluationError> {
+    let mut refused = None;
+    let compiled = compile_until(view, shapes_graph, resources, &mut refused);
+    match refused {
+        Some(refused) => Err(QueryEvaluationError::MemoryLimit(refused)),
+        None => compiled.ok_or(QueryEvaluationError::Cancelled),
+    }
+}
+
+/// [`compile_within`], `None` if cancelled; `refused`: the memory a pattern didn't get.
+fn compile_until<V: ReadView>(
+    view: &V,
+    shapes_graph: Selection,
+    resources: &Resources,
+    refused: &mut Option<nrese_exec::BudgetExceeded>,
 ) -> Option<Result<Shapes, Vec<ShapeError>>> {
+    let cancellation = resources.cancellation.as_ref();
     let graph = GraphView::new(view, shapes_graph).with_cancellation(cancellation);
     let mut compiler = Compiler {
         rdf_type: graph.iri(&format!("{RDF}type")),
@@ -109,6 +126,8 @@ pub fn compile_until<V: ReadView>(
         may_have_cycles: false,
         errors: Vec::new(),
         components: Vec::new(),
+        patterns: Patterns::of(resources),
+        refused,
     };
     compiler.components = compiler.discover_components();
     let mut roots: BTreeSet<TermId> = BTreeSet::new();
@@ -214,6 +233,8 @@ struct Compiler<'a, V: ReadView> {
     errors: Vec<ShapeError>,
     /// The shapes graph's SPARQL-based constraint components.
     components: Vec<ComponentDef>,
+    patterns: Patterns,
+    refused: &'a mut Option<nrese_exec::BudgetExceeded>,
 }
 
 #[derive(Clone, Copy)]
@@ -662,10 +683,11 @@ impl<V: ReadView> Compiler<'_, V> {
         for pattern in self.values(node, "pattern") {
             let regex = self
                 .literal(pattern)
-                .ok_or(RegexError::Invalid)
-                .and_then(|pattern| compile_regex(pattern.value(), &flags));
+                .ok_or(PatternError::Invalid)
+                .and_then(|pattern| self.patterns.get(pattern.value(), &flags, false));
             match regex {
-                Ok(regex) => out.push(Constraint::Pattern(Matcher::new(regex))),
+                Ok(regex) => out.push(Constraint::Pattern(regex)),
+                Err(PatternError::Memory(refused)) => *self.refused = Some(refused),
                 Err(error) => self.error(node, format!("sh:pattern {error}")),
             }
         }

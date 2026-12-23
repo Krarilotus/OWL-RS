@@ -17,8 +17,8 @@ use nrese_exec::{Budget, BudgetExceeded, ChargedVec, Envelope, Reservation};
 use nrese_rdf::{GraphName, NamedNode, NamedNodeRef, Term};
 use nrese_shacl::{
     PropertyPath, Selection, ShapeError, Shapes, SparqlFreeShapes, StoredRead, ValidationReport,
-    ValidationResult, ValidationView, compile, compile_change_shapes_until, compile_until,
-    validate, validate_changes, validate_shapes_change_with_outcome,
+    ValidationResult, ValidationView, compile_change_shapes_within, compile_within, validate,
+    validate_changes, validate_shapes_change_with_outcome,
 };
 use nrese_sparql::{CancellationToken, QueryEvaluationError, ReadView, Resources};
 
@@ -276,10 +276,11 @@ fn validate_view<V: ReadView + Sync>(
     let Some(shapes_graph) = shapes else {
         return Ok((ValidationReport::default(), 0, false));
     };
-    let shapes: Shapes = compile(
+    let shapes: Shapes = compile_within(
         view,
         Selection::asserted(GraphSelector::Exact(shapes_graph)),
-    )
+        resources,
+    )?
     .map_err(shapes_error)?;
     let mut data = match &request.graphs {
         ValidatedGraphs::AllData => {
@@ -318,6 +319,7 @@ fn changes_graph(tx: &Transaction<'_>, graph: TermId) -> bool {
 pub(crate) fn managed_shapes(
     tx: &Transaction<'_>,
     shapes_graph: &str,
+    resources: &Resources,
     ticket: &MutationTicket,
 ) -> StoreResult<Option<Shapes>> {
     let iri = graph_iri(shapes_graph)?;
@@ -327,10 +329,11 @@ pub(crate) fn managed_shapes(
     if !changes_graph(tx, shapes_id) {
         return Ok(None);
     }
-    compile(
+    compile_within(
         &tx.pending_snapshot(),
         Selection::asserted(GraphSelector::Exact(shapes_id)),
-    )
+        resources,
+    )?
     .map(Some)
     .map_err(|errors| commit_shapes_error(ticket, errors, shapes_error))
 }
@@ -404,7 +407,6 @@ fn introduced_in<V: ValidationView>(
     };
     let data = Selection::of(GraphSelector::Any).excluding(shapes_id);
     let shapes_selection = Selection::asserted(GraphSelector::Exact(shapes_id));
-    let cancellation = resources.cancellation.as_ref();
     let shapes_changed = tx
         .inserted()
         .chain(tx.deleted())
@@ -412,8 +414,7 @@ fn introduced_in<V: ValidationView>(
         .any(|quad| quad.graph == shapes_id);
     resources.check()?;
     let compiled = |view: &V| {
-        compile_change_shapes_until(view, shapes_selection, cancellation)
-            .ok_or(QueryEvaluationError::Cancelled)
+        compile_change_shapes_within(view, shapes_selection, resources)
             .map(|result| result.map(&validated))
     };
     if shapes_changed {
@@ -421,8 +422,12 @@ fn introduced_in<V: ValidationView>(
             Some(shapes) => Some(shapes),
             None => compiled(after)?.map_err(compile_error)?,
         };
-        // Shapes that didn't compile before had no results.
-        let shapes_before = compiled(before)?.ok();
+        // Shapes that didn't compile before had no results; nor had those there is no room for
+        // beside the ones after, or no write could take them away.
+        let shapes_before = match compiled(before) {
+            Err(QueryEvaluationError::MemoryLimit(_)) => None,
+            compiled => compiled?.ok(),
+        };
         let Some(shapes_after) = shapes_after else {
             return Ok(None);
         };
@@ -892,15 +897,24 @@ impl StoreService {
                 return;
             }
             let cancel = stop.flag().map(CancellationToken::from);
-            let result = compile_until(
+            let resources = Resources {
+                cancellation: cancel,
+                memory: self.envelope(None),
+                ..Resources::default()
+            };
+            let result = compile_within(
                 view,
                 Selection::asserted(GraphSelector::Exact(graph)),
-                cancel.as_ref(),
+                &resources,
             );
             match result {
-                Some(Ok(shapes)) => Ok((shapes.len(), shapes.is_vacuous())),
-                Some(Err(errors)) => Err(not_compiled(&errors)),
-                None => {
+                Ok(Ok(shapes)) => Ok((shapes.len(), shapes.is_vacuous())),
+                Ok(Err(errors)) => Err(not_compiled(&errors)),
+                Err(QueryEvaluationError::MemoryLimit(_)) => {
+                    defer(&self.shapes_deferred.memory, cell.changed_at());
+                    return;
+                }
+                Err(_) => {
                     defer(&self.shapes_deferred.stopped, cell.changed_at());
                     return;
                 }

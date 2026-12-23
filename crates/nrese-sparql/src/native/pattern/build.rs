@@ -1,0 +1,288 @@
+//! From a pattern's text to its program, in stages that each stop at a limit, so that no text
+//! makes a build hold more than [`ceiling`] or run on for long past a stop.
+use std::collections::HashMap;
+
+use regex_automata::{meta, nfa::thompson::WhichCaptures};
+use regex_syntax::ast::{self, Ast, ClassSetItem, Flag};
+use regex_syntax::hir::{
+    self, Hir, HirKind, Look, literal::Extractor, translate::TranslatorBuilder,
+};
+
+use super::{PatternError, PatternLimit};
+
+/// The longest text, in bytes.
+pub(super) const TEXT: usize = 1 << 18;
+/// The ranges of all classes, each class counted where it stands: 4 MiB of them.
+const RANGES: usize = 1 << 17;
+/// The characters whose cases are looked up, one by one, under the flag `i`: about half a second.
+const FOLDED: usize = 1 << 27;
+/// The program, forwards; as much again backwards.
+pub(super) const PROGRAM: usize = 1 << 20;
+/// The fixed texts a search table is made of, in bytes. A table takes up to 2 KiB for each byte, and
+/// one of more texts than this is slower than the search without it.
+const TABLE: usize = 1 << 10;
+/// A longer text gets no table, unless it is a list of words: to look for its fixed texts multiplies
+/// out what is optional, up to seconds at [`TEXT`].
+const AIDED: usize = 4 << 10;
+/// A match of at most so many bytes makes no large table: the library takes 250 texts at most.
+const SHORT_MATCH: usize = 8;
+/// A text this short can't pass [`RANGES`] or [`FOLDED`], whatever its classes: none is counted.
+const SHORT: usize = 128;
+/// What the tables one search fills may hold, forwards and backwards each: with less, a counted
+/// class (`^\w{1,20}$`) is searched for without them.
+const LAZY: usize = 1 << 20;
+
+/// The most that building a text of `len` bytes holds: the classes, the programs and a table at
+/// their limits, and the syntax trees, linear in the text: 2.5 times the most found in a search for
+/// the worst text. Were that wrong, [`TEXT`] bounds what it is wrong by.
+pub(super) fn ceiling(len: usize) -> usize {
+    (12 << 20) + (len << 10)
+}
+
+pub(super) struct Built {
+    pub regex: meta::Regex,
+    pub hir: Hir,
+}
+
+/// Builds `text`, its flags written in it; `capture`: its groups are asked for.
+pub(super) fn build(
+    text: &str,
+    capture: bool,
+    stopped: &dyn Fn() -> bool,
+) -> Result<Built, PatternError> {
+    if text.len() > TEXT {
+        return Err(PatternError::Limit(PatternLimit::Text));
+    }
+    let tree = ast::parse::Parser::new()
+        .parse(text)
+        .map_err(|error| match error.kind() {
+            ast::ErrorKind::NestLimitExceeded(_) => PatternError::Limit(PatternLimit::Nesting),
+            _ => PatternError::Invalid,
+        })?;
+    let classes = Classes {
+        text,
+        folds: false,
+        ranges: 0,
+        folded: 0,
+        open: vec![0],
+        seen: HashMap::new(),
+        stopped,
+    };
+    if text.len() > SHORT {
+        ast::visit(&tree, classes)?;
+    }
+    let hir = TranslatorBuilder::new()
+        .build()
+        .translate(text, &tree)
+        .map_err(|_| PatternError::Invalid)?;
+    drop(tree);
+    if stopped() {
+        return Err(PatternError::Stopped);
+    }
+    let aided = text.len() <= AIDED || hir.properties().is_alternation_literal();
+    let captures = match capture {
+        true => WhichCaptures::All,
+        false => WhichCaptures::Implicit,
+    };
+    let config = meta::Config::new()
+        .nfa_size_limit(Some(PROGRAM))
+        .onepass_size_limit(Some(PROGRAM))
+        .hybrid_cache_capacity(LAZY)
+        // Its own pool stays unused (`super::Tables`).
+        .pool_capacity(1)
+        .auto_prefilter(aided && small_tables(&hir))
+        .which_captures(captures);
+    let regex = meta::Builder::new()
+        .configure(config)
+        .build_from_hir(&hir)
+        .map_err(|error| match error.size_limit() {
+            Some(_) => PatternError::Limit(PatternLimit::Program),
+            None => PatternError::Invalid,
+        })?;
+    Ok(Built { regex, hir })
+}
+
+/// Whether every set of fixed texts the library may make a search table of is small: those the
+/// pattern starts with, and those any part of its top level and what follows it start with.
+fn small_tables(mut hir: &Hir) -> bool {
+    // Of a pattern that only starts at a text's start it makes none, and those of a short match
+    // are short.
+    let matched = hir.properties();
+    if matched.look_set_prefix().contains(Look::Start)
+        || matched.maximum_len().is_some_and(|len| len <= SHORT_MATCH)
+    {
+        return true;
+    }
+    while let HirKind::Capture(group) = hir.kind() {
+        hir = &group.sub;
+    }
+    let small = |hir: &Hir| {
+        let texts = Extractor::new().extract(hir);
+        let bytes = |texts: &[hir::literal::Literal]| texts.iter().map(|t| t.len()).sum::<usize>();
+        texts.literals().map(|texts| bytes(texts) <= TABLE)
+    };
+    match hir.kind() {
+        HirKind::Concat(parts) => {
+            parts.len() <= 32
+                && (0..parts.len()).all(|i| {
+                    small(&parts[i]).is_none_or(|part| {
+                        part && small(&Hir::concat(parts[i..].to_vec())) != Some(false)
+                    })
+                })
+        }
+        _ => small(hir) != Some(false),
+    }
+}
+
+/// Counts what the classes of a syntax tree take once they are expanded, before they are. Each
+/// is expanded once here, by itself.
+struct Classes<'a> {
+    text: &'a str,
+    /// Whether the flag `i` has been set anywhere so far: it holds only for what follows it.
+    folds: bool,
+    ranges: usize,
+    folded: usize,
+    /// The characters in each open `[…]`.
+    open: Vec<usize>,
+    seen: HashMap<&'a str, (usize, usize)>,
+    stopped: &'a dyn Fn() -> bool,
+}
+
+const ALL: usize = 0x11_0000;
+/// The cases Unicode's simple folding knows, at most three of one character: folding a class adds
+/// a range for each.
+const CASES: usize = 3034;
+
+impl Classes<'_> {
+    fn named(&mut self, span: ast::Span, class: Ast, negated: bool) -> Result<(), PatternError> {
+        let written = &self.text[span.start.offset..span.end.offset];
+        let (ranges, characters) = match self.seen.get(written) {
+            Some(&seen) => seen,
+            None if (self.stopped)() => return Err(PatternError::Stopped),
+            None => {
+                let builder = TranslatorBuilder::new();
+                let class = builder.build().translate(self.text, &class);
+                let taken = match class.as_ref().map(Hir::kind) {
+                    Ok(HirKind::Class(hir::Class::Unicode(class))) => (
+                        class.ranges().len(),
+                        class.iter().map(hir::ClassUnicodeRange::len).sum(),
+                    ),
+                    _ => (1, 1),
+                };
+                self.seen.insert(written, taken);
+                taken
+            }
+        };
+        // The cases are looked up before a class is negated.
+        self.fold(if negated {
+            ALL - characters
+        } else {
+            characters
+        })?;
+        self.class(ranges, characters)
+    }
+
+    /// A class or an item of one, of so many ranges and characters.
+    fn class(&mut self, ranges: usize, characters: usize) -> Result<(), PatternError> {
+        *self.open.last_mut().expect("the outermost") += characters;
+        self.ranges += ranges;
+        self.within()
+    }
+
+    fn fold(&mut self, characters: usize) -> Result<(), PatternError> {
+        if self.folds {
+            self.folded += characters.min(ALL);
+            self.ranges += (3 * characters).min(CASES);
+        }
+        self.within()
+    }
+
+    fn within(&self) -> Result<(), PatternError> {
+        match self.ranges <= RANGES && self.folded <= FOLDED {
+            true => Ok(()),
+            false => Err(PatternError::Limit(PatternLimit::Classes)),
+        }
+    }
+
+    fn close(&mut self, negated: bool) -> Result<(), PatternError> {
+        let characters = self.open.pop().expect("opened").min(ALL);
+        self.fold(characters)?;
+        self.class(1, if negated { ALL } else { characters })
+    }
+}
+
+impl ast::Visitor for Classes<'_> {
+    type Output = ();
+    type Err = PatternError;
+
+    fn finish(self) -> Result<(), PatternError> {
+        Ok(())
+    }
+
+    fn visit_pre(&mut self, ast: &Ast) -> Result<(), PatternError> {
+        match ast {
+            Ast::ClassUnicode(c) => self.named(c.span, ast.clone(), c.is_negated()),
+            Ast::ClassPerl(c) => self.named(c.span, ast.clone(), false),
+            Ast::ClassBracketed(_) => {
+                self.open.push(0);
+                Ok(())
+            }
+            Ast::Flags(set) => {
+                self.folds |= set.flags.flag_state(Flag::CaseInsensitive) == Some(true);
+                Ok(())
+            }
+            Ast::Group(group) => {
+                let set = group.flags();
+                self.folds |= set.and_then(|f| f.flag_state(Flag::CaseInsensitive)) == Some(true);
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn visit_post(&mut self, ast: &Ast) -> Result<(), PatternError> {
+        match ast {
+            Ast::ClassBracketed(c) => self.close(c.negated),
+            _ => Ok(()),
+        }
+    }
+
+    fn visit_class_set_item_pre(&mut self, item: &ClassSetItem) -> Result<(), PatternError> {
+        match item {
+            ClassSetItem::Unicode(c) => {
+                self.named(c.span, Ast::class_unicode(c.clone()), c.is_negated())
+            }
+            ClassSetItem::Perl(c) => self.named(c.span, Ast::class_perl(c.clone()), false),
+            ClassSetItem::Range(r) => {
+                self.class(1, (r.end.c as usize + 1).saturating_sub(r.start.c as usize))
+            }
+            ClassSetItem::Bracketed(_) => {
+                self.open.push(0);
+                Ok(())
+            }
+            ClassSetItem::Literal(_) => {
+                *self.open.last_mut().expect("opened") += 1;
+                self.ranges += 1;
+                Ok(())
+            }
+            ClassSetItem::Ascii(_) => self.class(4, 128),
+            ClassSetItem::Empty(_) | ClassSetItem::Union(_) => Ok(()),
+        }
+    }
+
+    fn visit_class_set_item_post(&mut self, item: &ClassSetItem) -> Result<(), PatternError> {
+        match item {
+            ClassSetItem::Bracketed(c) => self.close(c.negated),
+            _ => Ok(()),
+        }
+    }
+
+    fn visit_class_set_binary_op_post(
+        &mut self,
+        _: &ast::ClassSetBinaryOp,
+    ) -> Result<(), PatternError> {
+        // Both sides are folded again, and dropped.
+        self.folded += 2 * ALL * usize::from(self.folds);
+        self.within()
+    }
+}

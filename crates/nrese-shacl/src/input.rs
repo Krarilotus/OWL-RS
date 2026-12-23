@@ -5,9 +5,9 @@ use std::borrow::Cow;
 
 use nrese_engine::{EncodedQuad, QuadPattern, ReadModel, Snapshot, TermId};
 use nrese_rdf::{Quad, Term, TermRef};
-use nrese_sparql::{CancellationToken, QueryEvaluationError, ReadView};
+use nrese_sparql::{QueryEvaluationError, ReadView, Resources};
 
-use crate::{Selection, ShapeError, Shapes, compile_until};
+use crate::{Selection, ShapeError, Shapes, compile_within};
 
 /// Compiled shapes without SHACL-SPARQL constraints, including in nested shapes.
 pub struct SparqlFreeShapes(Shapes);
@@ -165,11 +165,11 @@ pub(crate) fn reader(view: &impl ValidationView) -> &(impl ReadView + Sync) {
     view.reader(Access(()))
 }
 
-/// Compiles shapes from a change input, returning `None` if cancelled.
-pub fn compile_change_shapes_until(
+/// Compiles shapes from a change input ([`compile_within`]).
+pub fn compile_change_shapes_within(
     view: &impl ValidationView,
     shapes_graph: Selection,
-    cancellation: Option<&CancellationToken>,
-) -> Option<Result<Shapes, Vec<ShapeError>>> {
-    compile_until(reader(view), shapes_graph, cancellation)
+    resources: &Resources,
+) -> Result<Result<Shapes, Vec<ShapeError>>, QueryEvaluationError> {
+    compile_within(reader(view), shapes_graph, resources)
 }

@@ -31,7 +31,6 @@ mod geo;
 mod geo_formats;
 mod late;
 mod lateral;
-pub(crate) mod matcher;
 mod numeric;
 
 /// The reference system (an IRI) and geometry of a GeoSPARQL literal: WKT, GeoJSON or
@@ -42,6 +41,7 @@ pub fn geometry_literal(term: &nrese_rdf::Term) -> Option<(String, ::geo::Geomet
 mod output;
 mod path_joins;
 mod paths;
+pub(crate) mod pattern;
 mod plan;
 mod preparation;
 pub(crate) use preparation::prepare_ql_query;
@@ -1884,7 +1884,12 @@ impl<'a> Context<'a> {
             canonical_refused,
             reads_refused,
             model: options.read_model,
-            evaluator: Evaluator::with_base(base.cloned()),
+            evaluator: Evaluator::with_base(base.cloned()).with_patterns(
+                pattern::Patterns::within(
+                    Arc::clone(&budget),
+                    options.resources.cancellation.clone(),
+                ),
+            ),
             aliases: RefCell::default(),
             alias_mark: Cell::default(),
             aliases_refused: Cell::new(None),
@@ -5812,7 +5817,7 @@ impl<'a> Context<'a> {
         solutions: &Solutions,
         expression: &Expression,
     ) -> NativeResult<Vec<bool>> {
-        let compiled = fast::compile(expression, &self.snapshot);
+        let compiled = fast::compile(expression, &self.snapshot, &self.evaluator);
         let rows = solutions.table.len();
         let mask = FilterMask {
             snapshot: &self.snapshot,

@@ -693,6 +693,31 @@ fn a_write_that_removes_the_need_of_a_pattern_past_the_size_limit_is_accepted() 
     }
 }
 
+/// Spec: a write that takes a pattern away is accepted where the shapes it leaves have room, even
+/// if those before it have none beside them.
+#[test]
+fn a_write_that_leaves_shapes_with_room_is_accepted() {
+    let shape = |i: usize| {
+        format!(
+            r#"<http://example.com/S{i}> <http://www.w3.org/ns/shacl#targetNode> "a" .
+<http://example.com/S{i}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/ns/shacl#NodeShape> .
+<http://example.com/S{i}> <http://www.w3.org/ns/shacl#pattern> "^(\\w{{1,15}}|{i})$" ."#
+        )
+    };
+    let shapes: Vec<String> = (0..10).map(shape).collect();
+    let pipeline = pipeline_with(StoreConfig {
+        shacl_gate: ShaclGate::Enforce(GateSeverity::Violation),
+        total_query_memory_bytes: 32 << 20,
+        ..StoreConfig::in_memory()
+    });
+    load_shapes(&pipeline, &shapes.join("\n"));
+    let written = update(
+        &pipeline,
+        &format!("DELETE WHERE {{ GRAPH <{DEFAULT_SHAPES_GRAPH}> {{ ex:S9 sh:pattern ?p }} }}"),
+    );
+    assert!(written.is_ok(), "{written:?}");
+}
+
 /// Spec: a report that fits the write's envelope can still have
 /// results omitted if their refusal text cannot fit alongside it.
 #[test]

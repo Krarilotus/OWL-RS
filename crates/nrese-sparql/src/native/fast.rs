@@ -31,8 +31,8 @@ use nrese_rdf::Variable;
 use nrese_rdf::vocab::xsd;
 use nrese_sparql_syntax::algebra::{Expression, Function};
 
-use super::expr::{Evaluator, compile_regex};
-use super::matcher::Matcher;
+use super::expr::Evaluator;
+use super::pattern::Pattern;
 
 /// A three-valued result, plus "not decided here".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,7 +71,7 @@ pub(crate) enum Fast {
     LangMatches(Variable, String),
     /// Operand: the variable itself (`false`) or `STR(?v)` (`true`).
     Text(Variable, bool, TextOp, String),
-    Regex(Variable, bool, Matcher),
+    Regex(Variable, bool, std::sync::Arc<Pattern>),
     /// `?v <op> integer`: `Ordering` of the variable against the constant must be in the set.
     IntCompare(Variable, Vec<Ordering>, i64),
     /// `?v <op> date` (or dateTime), the constant's inline id: as [`Self::IntCompare`].
@@ -337,7 +337,11 @@ fn lang_of(expr: &Expression) -> Option<&Variable> {
 }
 
 /// Compiles `expr` if every node has a fast form.
-pub(crate) fn compile(expr: &Expression, snapshot: &Snapshot) -> Option<Fast> {
+pub(crate) fn compile(
+    expr: &Expression,
+    snapshot: &Snapshot,
+    evaluator: &Evaluator,
+) -> Option<Fast> {
     let comparison = |a: &Expression, b: &Expression, orderings: &[Ordering]| -> Option<Fast> {
         // ?v op constant, or constant op ?v with the ordering mirrored.
         if let (Some(v), Some(c)) = (variable(a), integer_constant(b)) {
@@ -363,7 +367,10 @@ pub(crate) fn compile(expr: &Expression, snapshot: &Snapshot) -> Option<Fast> {
         None
     };
     let operands = |a: &Expression, b: &Expression| -> Option<_> {
-        let (a, b) = (compile(a, snapshot)?, compile(b, snapshot)?);
+        let (a, b) = (
+            compile(a, snapshot, evaluator)?,
+            compile(b, snapshot, evaluator)?,
+        );
         let builds = [a.builds(), b.builds()];
         Some((Box::new(a), Box::new(b), builds))
     };
@@ -376,7 +383,7 @@ pub(crate) fn compile(expr: &Expression, snapshot: &Snapshot) -> Option<Fast> {
             let (a, b, builds) = operands(a, b)?;
             Fast::Or(a, b, builds)
         }
-        Expression::Not(a) => Fast::Not(Box::new(compile(a, snapshot)?)),
+        Expression::Not(a) => Fast::Not(Box::new(compile(a, snapshot, evaluator)?)),
         Expression::Bound(v) => Fast::Bound(v.clone()),
         Expression::Equal(a, b) | Expression::SameTerm(a, b) => {
             let iri = |x: &Expression| match x {
@@ -439,8 +446,8 @@ pub(crate) fn compile(expr: &Expression, snapshot: &Snapshot) -> Option<Fast> {
                     Some(f) => simple(f)?,
                     None => "",
                 };
-                let regex = compile_regex(simple(pattern)?, flags).ok()?;
-                Fast::Regex(v.clone(), str, Matcher::new(regex))
+                let regex = evaluator.known_pattern(simple(pattern)?, flags)?;
+                Fast::Regex(v.clone(), str, regex)
             }
             _ => return None,
         },

@@ -368,7 +368,7 @@ impl From<QueryEvaluationError> for Problem {
             QueryEvaluationError::Cancelled
             | QueryEvaluationError::MemoryLimit(_)
             | QueryEvaluationError::TermTooDeep(_)
-            | QueryEvaluationError::RegexTooLarge => Self::Stopped(error),
+            | QueryEvaluationError::Pattern(_) => Self::Stopped(error),
             other => Self::Failed(other.to_string()),
         }
     }

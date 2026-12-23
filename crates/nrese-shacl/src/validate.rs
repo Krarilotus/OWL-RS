@@ -1089,7 +1089,7 @@ impl<'a, V: ReadView> Validator<'a, V> {
     /// too: there it is a failure of its constraint.
     fn taken(&self, problem: sparql::Problem) -> sparql::Problem {
         match problem {
-            sparql::Problem::Stopped(refused @ QueryEvaluationError::RegexTooLarge)
+            sparql::Problem::Stopped(refused @ QueryEvaluationError::Pattern(_))
                 if !self.reports =>
             {
                 sparql::Problem::Failed(refused.to_string())

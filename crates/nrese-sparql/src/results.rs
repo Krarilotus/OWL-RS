@@ -58,14 +58,10 @@ pub enum QueryEvaluationError {
     /// of an update applied.
     #[error(transparent)]
     TermTooDeep(#[from] nrese_rdf::TermTooDeep),
-    /// A regular expression the request needs compiles to more than the size limit
-    /// ([`compile_regex`](crate::value::compile_regex)). The request is refused whole: no
+    /// A regular expression the request needs is past a limit. The request is refused whole: no
     /// answer, nothing of an update applied.
-    #[error(
-        "the pattern of a REGEX or REPLACE {}",
-        crate::value::RegexError::TooLarge
-    )]
-    RegexTooLarge,
+    #[error("the pattern of a REGEX or REPLACE {0}")]
+    Pattern(crate::value::PatternLimit),
 }
 
 impl From<nrese_engine::SearchRefused> for QueryEvaluationError {
