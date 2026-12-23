@@ -39,7 +39,10 @@ impl<'b> Columns<'b> {
     }
 
     /// The rows of `columns` (one per column of this table, of equal lengths) appended.
-    pub(super) fn extend(&mut self, columns: &[Vec<u64>]) -> Result<(), BudgetExceeded> {
+    pub(super) fn extend<'c>(
+        &mut self,
+        columns: impl ExactSizeIterator<Item = &'c [u64]>,
+    ) -> Result<(), BudgetExceeded> {
         debug_assert_eq!(columns.len(), self.columns.len());
         for (column, values) in self.columns.iter_mut().zip(columns) {
             column.extend_from_slice(values)?;

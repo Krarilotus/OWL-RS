@@ -3759,7 +3759,11 @@ impl<'a> Context<'a> {
             .filter(|&rows| rows <= MAX_HEAD && order.len() > 1 && order.iter().all(probes))
             .filter(|_| !self.as_written && (1..order.len()).all(linked))
             .map(|rows| rows.max(MIN_HEAD));
-        let whole = limit.is_none() || order.len() == 1 || scans[first].vars().is_empty();
+        // Whole too where equal names are expanded: an open read holds their merge.
+        let classes = || self.snapshot.equality_classes().filter(|c| !c.is_empty());
+        let expands = || !self.snapshot.reads_canonically() && classes().is_some();
+        let whole =
+            limit.is_none() || order.len() == 1 || scans[first].vars().is_empty() || expands();
         let stage = match head {
             Some(head) if !whole => head,
             None if !whole && counts[first] >= MIN_STAGED => MIN_MORSEL,
@@ -3944,52 +3948,55 @@ impl<'a> Context<'a> {
         // first table and every part are released on each way out; a table that carries its
         // own charge (the ownership change after the cut) makes these steps go.
         let sorted = result.table.sorted_by().to_vec();
+        let names = result.vars.clone();
         let mut parts: Vec<Solutions> = Vec::new();
         // `at`: where the stage in hand starts among the first pattern's rows.
-        let (mut rows, mut from, mut at, mut size) = (0, 0, 0, MIN_MORSEL);
+        let (mut rows, mut from, mut at) = (0, 0usize, 0);
+        // The head's rows are joined alone.
+        let alone = head.filter(|_| more && !result.table.is_empty());
+        let mut size = alone.map_or(MIN_MORSEL, |_| result.table.len());
         let mut applied = None;
         let mut failed = None;
         // At least one morsel, LIMIT 0 too: the parts' variables come from its joins.
-        'stages: loop {
-            // The stage is joined: the next. (A filter may leave no row of one.)
-            while more && from == at + result.table.len() && (parts.is_empty() || rows < limit) {
-                at = from;
-                self.consumed(std::mem::take(&mut result));
-                let start = Instant::now();
-                let next = next_rows(size).and_then(|(next, left)| {
-                    more = left;
+        while parts.is_empty() || rows < limit {
+            // A stage may have too few rows left (none, behind a filter): the morsel goes on in the
+            // next, so the joins get the morsels that they'd get of the whole pattern.
+            let mut fill = || {
+                let memory = QueryEvaluationError::MemoryLimit;
+                let mut morsel = scan_columns::Columns::new(&self.budget, names.len());
+                loop {
+                    let begin = from - at;
+                    let left = size - morsel.rows();
+                    let end = result.table.len().min(begin.saturating_add(left));
+                    let columns = result.table.columns().iter().map(|c| &c[begin..end]);
+                    morsel.extend(columns).map_err(memory)?;
+                    from += end - begin;
+                    if !more || morsel.rows() == size {
+                        break;
+                    }
+                    self.consumed(std::mem::take(&mut result));
+                    at = from;
+                    let start = Instant::now();
+                    let next;
+                    (next, more) = next_rows(size - morsel.rows())?;
                     if self.trace.is_some() {
                         let detail = format!("{} (next rows)", triples[first]);
                         self.note("scan", detail, estimate(0), next.table.len(), start);
                     }
-                    self.filter_bound(next, &mut given.clone())
-                });
-                match next {
-                    Ok(next) => result = next,
-                    Err(error) => {
-                        failed = Some(error);
-                        break 'stages;
-                    }
+                    result = self.filter_bound(next, &mut given.clone())?;
                 }
-            }
-            if !parts.is_empty() && (from >= at + result.table.len() || rows >= limit) {
+                let (table, held) = morsel.into_table().map_err(memory)?;
+                let morsel = Solutions {
+                    vars: names.clone(),
+                    table: table.assume_sorted_by(sorted.clone()),
+                    ordered: false,
+                };
+                self.holding(held, morsel)
+            };
+            let morsel = fill();
+            if !parts.is_empty() && matches!(&morsel, Ok(morsel) if morsel.table.is_empty()) {
                 break;
             }
-            let to = (from + size).min(at + result.table.len());
-            // The copy lives beside the first table: charged before it is made.
-            let morsel = self.made(result.table.bytes_for_rows(to - from), || {
-                let columns = result
-                    .table
-                    .columns()
-                    .iter()
-                    .map(|column| column[from - at..to - at].to_vec())
-                    .collect();
-                Ok(Solutions {
-                    vars: result.vars.clone(),
-                    table: IdTable::from_columns(columns).assume_sorted_by(sorted.clone()),
-                    ordered: false,
-                })
-            });
             // Each morsel applies the same conjuncts at the same steps.
             let mut left = filters.clone();
             let part = match morsel.and_then(|morsel| join_rest(morsel, &mut left, joined, false)) {
@@ -4005,7 +4012,6 @@ impl<'a> Context<'a> {
             part.table.slice(0, Some(limit.saturating_sub(rows)));
             rows += brought;
             parts.push(part);
-            from = to;
             // Rows still needed over the fan-out so far, with a quarter to spare.
             let wanted = match rows {
                 0 => usize::MAX,
@@ -5354,7 +5360,7 @@ impl<'a> Context<'a> {
         // One count a quad, as a second one shows in a long scan: those `left` until all rows
         // wanted may be there, or until the query is asked whether to stop.
         let (mut left, mut unasked) = (0usize, 0usize);
-        let quads = quads.get_or_insert_with(open);
+        let open = quads.get_or_insert_with(open);
         'quads: loop {
             if left == 0 {
                 let wanted = most - columns.rows();
@@ -5369,7 +5375,7 @@ impl<'a> Context<'a> {
                 left = wanted.min(unasked);
                 unasked -= left;
             }
-            let Some(quad) = quads.next() else { break };
+            let Some(quad) = open.next() else { break };
             left -= 1;
             let components = quad.components();
             if merged {
@@ -5399,6 +5405,8 @@ impl<'a> Context<'a> {
                 .map_err(QueryEvaluationError::MemoryLimit)?;
         }
         read.rows += columns.rows();
+        // At its end it goes: it may hold more than its rows.
+        *quads = quads.take().filter(|_| read.more);
         let (table, held) = columns
             .into_table()
             .map_err(QueryEvaluationError::MemoryLimit)?;
@@ -5527,7 +5535,8 @@ impl<'a> Context<'a> {
                 )
                 .map_err(part_stopped)?
             {
-                out.extend(decoded.columns()).map_err(memory)?;
+                let decoded = decoded.columns().iter().map(Vec::as_slice);
+                out.extend(decoded).map_err(memory)?;
                 continue;
             }
             let Some(quads) =

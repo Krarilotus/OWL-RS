@@ -1422,7 +1422,7 @@ impl ColumnScan<'_> {
     /// Only the rows `rows` of these.
     pub(crate) fn narrow(&mut self, rows: std::ops::Range<usize>) {
         let row = |row: usize| self.start.saturating_add(row).min(self.end);
-        (self.start, self.end) = (row(rows.start), row(rows.end));
+        (self.start, self.end) = (row(rows.start.min(rows.end)), row(rows.end));
     }
 
     /// Appends each component's values to the matching vector of `out`, which grows by
