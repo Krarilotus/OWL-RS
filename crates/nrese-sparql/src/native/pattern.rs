@@ -271,6 +271,9 @@ impl Patterns {
                 .as_ref()
                 .map_or(Err(PatternError::Invalid), |p| Ok(Arc::clone(p)));
         }
+        if text.len() > build::TEXT {
+            return Err(PatternError::Limit(PatternLimit::Text));
+        }
         let budget = match &self.budget {
             Some(budget) => Arc::clone(budget),
             None => Arc::new(Budget::unlimited()),
@@ -279,16 +282,31 @@ impl Patterns {
         let kept = 2 * (text.len() + flags.len()) + 4 * size_of::<(Written, Known)>();
         // With each flag as `(?i)` in front, and escaped under q.
         let built = text.len() * (1 + usize::from(flags.contains('q'))) + 4 * flags.len();
-        let ceiling = build::ceiling(built) + 2 * built + kept;
-        if budget.remaining() < ceiling {
-            // The others can be built again; those in use stay, and stay charged.
-            known.clear();
-            known.shrink_to_fit();
-        }
-        let mut held = Reservation::new(budget);
-        held.charge(ceiling).map_err(PatternError::Memory)?;
+        // A short text is built small first: few need more, and a small query has room for it.
+        let mut program = match built <= build::SHORT {
+            true => build::SMALL,
+            false => build::PROGRAM,
+        };
+        let compiled = loop {
+            let ceiling = build::ceiling(built, program) + 2 * built + kept;
+            if budget.remaining() < ceiling {
+                // The others can be built again; those in use stay, and stay charged.
+                known.clear();
+                known.shrink_to_fit();
+            }
+            let mut held = Reservation::new(Arc::clone(&budget));
+            held.charge(ceiling).map_err(PatternError::Memory)?;
+            match self.compile(text, flags, capture, program, held, kept) {
+                Err((PatternError::Limit(PatternLimit::Program), _))
+                    if program < build::PROGRAM =>
+                {
+                    program = build::PROGRAM;
+                }
+                compiled => break compiled,
+            }
+        };
         let written = || (text.to_owned(), flags.to_owned(), capture);
-        match compile(text, flags, capture, &|| self.stopped(), held, kept) {
+        match compiled {
             Ok(pattern) => {
                 let pattern = Arc::new(pattern);
                 known.insert(written(), Ok(Arc::clone(&pattern)));
@@ -302,61 +320,65 @@ impl Patterns {
             Err((error, _)) => Err(error),
         }
     }
-}
 
-/// Builds the pattern within what `held` covers, then holds what it takes and `beside`.
-fn compile(
-    text: &str,
-    flags: &str,
-    capture: bool,
-    stopped: &dyn Fn() -> bool,
-    mut held: Reservation,
-    beside: usize,
-) -> Result<Pattern, (PatternError, Reservation)> {
-    let literal = flags.contains('q');
-    let mut written = String::new();
-    for flag in flags.chars() {
-        match flag {
-            'i' | 's' | 'm' | 'x' if !literal || flag == 'i' => {
-                written.extend(["(?", flag.encode_utf8(&mut [0; 4]), ")"]);
+    /// Builds the pattern, its program within `program`, within what `held` covers, then holds
+    /// what it takes and `beside`.
+    fn compile(
+        &self,
+        text: &str,
+        flags: &str,
+        capture: bool,
+        program: usize,
+        mut held: Reservation,
+        beside: usize,
+    ) -> Result<Pattern, (PatternError, Reservation)> {
+        let literal = flags.contains('q');
+        let mut written = String::new();
+        for flag in flags.chars() {
+            match flag {
+                'i' | 's' | 'm' | 'x' if !literal || flag == 'i' => {
+                    written.extend(["(?", flag.encode_utf8(&mut [0; 4]), ")"]);
+                }
+                'i' | 's' | 'm' | 'x' | 'q' => {}
+                _ => return Err((PatternError::Invalid, held)),
             }
-            'i' | 's' | 'm' | 'x' | 'q' => {}
-            _ => return Err((PatternError::Invalid, held)),
         }
+        match literal {
+            true => regex_syntax::escape_into(text, &mut written),
+            false => written.push_str(text),
+        }
+        let built = build::build(&written, capture, program, &|| self.stopped());
+        let build::Built { regex, hir } = match built {
+            Ok(built) => built,
+            Err(error) => return Err((error, held)),
+        };
+        let ending = ending(&hir);
+        let fixed = match hir.kind() {
+            HirKind::Literal(text) => Some(Finder::new(&text.0).into_owned()),
+            _ => None,
+        };
+        let groups = hir.properties().explicit_captures_len();
+        drop((hir, written));
+        // The slowest search has a row for each state with a place for each group's two ends, twice; a
+        // state takes at least 48 bytes of the program, forwards and backwards.
+        let program = regex.memory_usage();
+        let slots = regex.group_info().slot_len();
+        let rows = program / 3 * slots;
+        if let Err(refused) = held.resize(program + rows + 8 * slots + beside + OUTSIDE) {
+            return Err((PatternError::Memory(refused), held));
+        }
+        static MADE: AtomicU64 = AtomicU64::new(0);
+        Ok(Pattern {
+            id: MADE.fetch_add(1, Relaxed),
+            own: (capture && rows > build::PROGRAM)
+                .then(|| Box::new(Mutex::new(regex.create_cache()))),
+            ending,
+            fixed,
+            groups,
+            regex,
+            _held: held,
+        })
     }
-    match literal {
-        true => regex_syntax::escape_into(text, &mut written),
-        false => written.push_str(text),
-    }
-    let build::Built { regex, hir } = match build::build(&written, capture, stopped) {
-        Ok(built) => built,
-        Err(error) => return Err((error, held)),
-    };
-    let ending = ending(&hir);
-    let fixed = match hir.kind() {
-        HirKind::Literal(text) => Some(Finder::new(&text.0).into_owned()),
-        _ => None,
-    };
-    let groups = hir.properties().explicit_captures_len();
-    drop((hir, written));
-    // The slowest search has a row for each state with a place for each group's two ends, twice; a
-    // state takes at least 48 bytes of the program, forwards and backwards.
-    let program = regex.memory_usage();
-    let slots = regex.group_info().slot_len();
-    let rows = program / 3 * slots;
-    if let Err(refused) = held.resize(program + rows + 8 * slots + beside + OUTSIDE) {
-        return Err((PatternError::Memory(refused), held));
-    }
-    static MADE: AtomicU64 = AtomicU64::new(0);
-    Ok(Pattern {
-        id: MADE.fetch_add(1, Relaxed),
-        own: (capture && rows > build::PROGRAM).then(|| Box::new(Mutex::new(regex.create_cache()))),
-        ending,
-        fixed,
-        groups,
-        regex,
-        _held: held,
-    })
 }
 
 /// What a pattern holds beside what the library reports: its settings, and the heads of its pool.

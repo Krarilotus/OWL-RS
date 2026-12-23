@@ -94,7 +94,7 @@ fn a_request_without_room_lets_unused_patterns_go_before_it_is_refused() {
         patterns.get(r"^\w{1,15}a", "", false).expect("compiles");
         envelope.used()
     };
-    let (envelope, patterns) = patterns(build::ceiling(64) + 2 * one);
+    let (envelope, patterns) = patterns(build::ceiling(64, build::PROGRAM) + 2 * one);
     for i in 0..8 {
         let built = patterns.get(&format!(r"^\w{{1,15}}a{i}"), "", false);
         assert!(built.is_ok(), "{i}: {built:?}");
@@ -107,7 +107,34 @@ fn a_request_without_room_lets_unused_patterns_go_before_it_is_refused() {
     assert!(matches!(refused, PatternError::Memory(_)), "{refused:?}");
     drop(used);
     assert!(patterns.get(r"^\w{1,15}c", "", false).is_ok());
-    assert!(envelope.peak() <= build::ceiling(64) + 2 * one);
+    assert!(envelope.peak() <= build::ceiling(64, build::PROGRAM) + 2 * one);
+}
+
+/// Spec: an ordinary pattern needs no more memory than a small query has.
+#[test]
+fn a_small_query_has_room_for_an_ordinary_pattern() {
+    for text in ["^a", r"\w+ing", r"^\d{4}-\d{2}-\d{2}$", r"(\w+)@(\w+)\.org"] {
+        let (_, patterns) = patterns(8 << 20);
+        let built = patterns.get(text, "i", true);
+        assert!(built.is_ok(), "{text}: {built:?}");
+    }
+}
+
+/// Spec: a text past the limit is refused for its length, whatever memory there is: it asks for
+/// none, and costs the request none of its patterns.
+#[test]
+fn a_text_past_the_limit_is_refused_before_it_takes_memory() {
+    let (envelope, patterns) = patterns(16 << 20);
+    let kept = patterns.get("^a", "", false).expect("compiles");
+    let peak = envelope.peak();
+    let refused = patterns.get(&"a".repeat(build::TEXT + 1), "", false);
+    let refused = refused.unwrap_err();
+    assert!(
+        matches!(refused, PatternError::Limit(PatternLimit::Text)),
+        "{refused:?}"
+    );
+    assert_eq!(envelope.peak(), peak);
+    assert!(Arc::ptr_eq(&kept, &patterns.get("^a", "", false).unwrap()));
 }
 
 /// Spec: a stopped request gets no more patterns, neither one it has nor a new one, for which it
@@ -204,6 +231,27 @@ fn each_limit_refuses_by_its_name() {
     }
     assert!(matches!(refused("(", ""), PatternError::Invalid));
     assert!(matches!(refused("a", "z"), PatternError::Invalid));
+}
+
+/// Spec: a list of dates or fields is no list of large classes under the flag `i` either: a digit,
+/// a space or a word character has no other case to look up.
+#[test]
+fn a_long_list_of_dates_is_accepted_whatever_the_case() {
+    let (_, patterns) = patterns(1 << 30);
+    let date = r"\d\d\d\d-\d\d-\d\d";
+    let dates = (0..12).map(|i| format!("d{i} {date}"));
+    let dates = Vec::from_iter(dates).join("|");
+    let fields = r"\S\s".repeat(80);
+    let bracketed = r"[\d.][\s,]".repeat(80);
+    for (text, yes) in [
+        (&dates, "D7 2026-12-23".to_owned()),
+        (&fields, "é ".repeat(80)),
+        (&bracketed, "1,".repeat(80)),
+    ] {
+        let built = patterns.get(text, "i", false);
+        let matches = built.as_ref().is_ok_and(|p| p.is_match(&yes));
+        assert!(matches, "{}: {built:?}", &text[..20]);
+    }
 }
 
 /// Spec: a list of codes with a hyphen in each holds no large class, however long it is.

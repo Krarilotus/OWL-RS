@@ -18,6 +18,8 @@ const RANGES: usize = 1 << 17;
 const FOLDED: usize = 1 << 27;
 /// The program, forwards; as much again backwards.
 pub(super) const PROGRAM: usize = 1 << 20;
+/// The program of a text built small first.
+pub(super) const SMALL: usize = 1 << 17;
 /// The fixed texts a search table is made of, in bytes. A table takes up to 2 KiB for each byte, and
 /// one of more texts than this is slower than the search without it.
 const TABLE: usize = 1 << 10;
@@ -27,16 +29,17 @@ const AIDED: usize = 4 << 10;
 /// A match of at most so many bytes makes no large table: the library takes 250 texts at most.
 const SHORT_MATCH: usize = 8;
 /// A text this short can't pass [`RANGES`] or [`FOLDED`], whatever its classes: none is counted.
-const SHORT: usize = 128;
+pub(super) const SHORT: usize = 128;
 /// What the tables one search fills may hold, forwards and backwards each: with less, a counted
 /// class (`^\w{1,20}$`) is searched for without them.
 const LAZY: usize = 1 << 20;
 
-/// The most that building a text of `len` bytes holds: the classes, the programs and a table at
-/// their limits, and the syntax trees, linear in the text: 2.5 times the most found in a search for
-/// the worst text. Were that wrong, [`TEXT`] bounds what it is wrong by.
-pub(super) fn ceiling(len: usize) -> usize {
-    (12 << 20) + (len << 10)
+/// The most that building a text of `len` bytes holds, its program within `program`: the classes,
+/// the programs and a table at their limits, and the syntax trees, linear in the text. A fit, with
+/// room to spare, to the most found in a search for the worst text. Were that wrong, [`TEXT`]
+/// bounds what it is wrong by.
+pub(super) fn ceiling(len: usize, program: usize) -> usize {
+    (3 << 20) + 5 * program + (len << 10)
 }
 
 pub(super) struct Built {
@@ -44,10 +47,12 @@ pub(super) struct Built {
     pub hir: Hir,
 }
 
-/// Builds `text`, its flags written in it; `capture`: its groups are asked for.
+/// Builds `text`, its flags written in it, to a program of at most `program` bytes in each
+/// direction; `capture`: its groups are asked for.
 pub(super) fn build(
     text: &str,
     capture: bool,
+    program: usize,
     stopped: &dyn Fn() -> bool,
 ) -> Result<Built, PatternError> {
     if text.len() > TEXT {
@@ -85,7 +90,7 @@ pub(super) fn build(
         false => WhichCaptures::Implicit,
     };
     let config = meta::Config::new()
-        .nfa_size_limit(Some(PROGRAM))
+        .nfa_size_limit(Some(program))
         .onepass_size_limit(Some(PROGRAM))
         .hybrid_cache_capacity(LAZY)
         // Its own pool stays unused (`super::Tables`).
@@ -142,7 +147,7 @@ struct Classes<'a> {
     folds: bool,
     ranges: usize,
     folded: usize,
-    /// The characters in each open `[…]`.
+    /// The characters in each open `[…]` that may have cases.
     open: Vec<usize>,
     seen: HashMap<&'a str, (usize, usize)>,
     stopped: &'a dyn Fn() -> bool,
@@ -154,11 +159,12 @@ const ALL: usize = 0x11_0000;
 const CASES: usize = 3034;
 
 impl Classes<'_> {
-    fn named(&mut self, span: ast::Span, class: Ast, negated: bool) -> Result<(), PatternError> {
+    /// The ranges and characters of a class with a name.
+    fn named(&mut self, span: ast::Span, class: Ast) -> Result<(usize, usize), PatternError> {
         let written = &self.text[span.start.offset..span.end.offset];
-        let (ranges, characters) = match self.seen.get(written) {
-            Some(&seen) => seen,
-            None if (self.stopped)() => return Err(PatternError::Stopped),
+        match self.seen.get(written) {
+            Some(&seen) => Ok(seen),
+            None if (self.stopped)() => Err(PatternError::Stopped),
             None => {
                 let builder = TranslatorBuilder::new();
                 let class = builder.build().translate(self.text, &class);
@@ -170,16 +176,27 @@ impl Classes<'_> {
                     _ => (1, 1),
                 };
                 self.seen.insert(written, taken);
-                taken
+                Ok(taken)
             }
-        };
+        }
+    }
+
+    fn property(&mut self, class: &ast::ClassUnicode) -> Result<(), PatternError> {
+        let (ranges, characters) = self.named(class.span, Ast::class_unicode(class.clone()))?;
         // The cases are looked up before a class is negated.
-        self.fold(if negated {
-            ALL - characters
-        } else {
-            characters
+        self.fold(match class.is_negated() {
+            true => ALL - characters,
+            false => characters,
         })?;
         self.class(ranges, characters)
+    }
+
+    /// `\d`, `\s`, `\w` or an opposite: its cases are not looked up, but those of a `[…]` it stands
+    /// in are. A digit or a space has none.
+    fn perl(&mut self, class: &ast::ClassPerl) -> Result<(), PatternError> {
+        let (ranges, characters) = self.named(class.span, Ast::class_perl(class.clone()))?;
+        let cased = class.negated || class.kind == ast::ClassPerlKind::Word;
+        self.class(ranges, if cased { characters } else { 0 })
     }
 
     /// A class or an item of one, of so many ranges and characters.
@@ -221,8 +238,8 @@ impl ast::Visitor for Classes<'_> {
 
     fn visit_pre(&mut self, ast: &Ast) -> Result<(), PatternError> {
         match ast {
-            Ast::ClassUnicode(c) => self.named(c.span, ast.clone(), c.is_negated()),
-            Ast::ClassPerl(c) => self.named(c.span, ast.clone(), false),
+            Ast::ClassUnicode(c) => self.property(c),
+            Ast::ClassPerl(c) => self.perl(c),
             Ast::ClassBracketed(_) => {
                 self.open.push(0);
                 Ok(())
@@ -249,10 +266,8 @@ impl ast::Visitor for Classes<'_> {
 
     fn visit_class_set_item_pre(&mut self, item: &ClassSetItem) -> Result<(), PatternError> {
         match item {
-            ClassSetItem::Unicode(c) => {
-                self.named(c.span, Ast::class_unicode(c.clone()), c.is_negated())
-            }
-            ClassSetItem::Perl(c) => self.named(c.span, Ast::class_perl(c.clone()), false),
+            ClassSetItem::Unicode(c) => self.property(c),
+            ClassSetItem::Perl(c) => self.perl(c),
             ClassSetItem::Range(r) => {
                 self.class(1, (r.end.c as usize + 1).saturating_sub(r.start.c as usize))
             }
