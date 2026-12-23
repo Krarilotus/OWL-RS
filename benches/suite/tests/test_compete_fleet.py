@@ -37,9 +37,10 @@ def step(job) -> list[str]:
 
 
 def stepped(tmp: str, gate: str, quota="max 100000", cpuset="0-31", nproc="32",
-            membership="0::/job.slice/step") -> subprocess.CompletedProcess:
+            membership="0::/job.slice/step", unreadable="") -> subprocess.CompletedProcess:
     """A job's step run as far as its build, for which `gate` stands, on a host that gives it these CPUs: the quota on a
-    group above the step's, the cpuset on its own; None: no such file. `membership`: its line of /proc/self/cgroup."""
+    group above the step's, the cpuset on its own; None: no such file. `membership`: its line of /proc/self/cgroup;
+    `unreadable`: a limit of its own group that is there and can't be read (a directory, for any user on any system)."""
     root = Path(tmp)
     group, bin_ = root / "cgroup/job.slice/step", root / ".local/bin"
     for directory in (group, bin_, root / "out", root / "benches/suite"):  # the last a checkout's, which the library looks up
@@ -52,6 +53,8 @@ def stepped(tmp: str, gate: str, quota="max 100000", cpuset="0-31", nproc="32",
         if text:
             path.write_text(text, encoding="utf-8", newline="\n")
             path.chmod(0o755)
+    if unreadable:
+        (group / unreadable).mkdir()
     job = made()[0][0]
     return subprocess.run([BASH, *step(job)[1:]], cwd=tmp, capture_output=True, text=True, timeout=60, env={
         **os.environ, **job["env"], "HOME": tmp, "FLEET_JOB": "this-job", "GATE_NAME": "this-job", "FLEET_OUT": (root / "out").as_posix(),
@@ -180,6 +183,8 @@ class CompeteJobs(unittest.TestCase):
                                    ("a quota above its own group", {"quota": "400000 100000"}, "4"), ("a broken quota", {"quota": "750000 100000"}, "7.5"),
                                    ("a cpuset", {"cpuset": "2-4,9"}, "4"), ("an affinity", {"nproc": "4"}, "4"),
                                    ("a millionth short", {"quota": "7999999 1000000"}, "7.999999"),
+                                   ("a quota there but unreadable", {"unreadable": "cpu.max"}, "0"),
+                                   ("a cpuset there but unreadable", {"cpuset": None, "unreadable": "cpuset.cpus.effective"}, "0"),
                                    ("no line of its own", {"membership": "12:cpu:/job.slice/step"}, "0"),
                                    ("a line to no directory", {"membership": "0::/gone.slice/step"}, "0")):
             with self.subTest(what), tempfile.TemporaryDirectory() as tmp:
