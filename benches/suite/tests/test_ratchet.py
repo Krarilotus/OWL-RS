@@ -280,9 +280,7 @@ class Ratchet(unittest.TestCase):
             self.passes("together: each by itself", tip)
         for order in ((one, two), (two, one)):
             with self.subTest(first="one" if order[0] == one else "two"):
-                out = self.passes("together", self.merge(start, *order), landing=start)
-                self.assertRegex(out, r"ratchet: the whole landing adds beyond its steps: large-file-lines \+12 \(",
-                                 "SPEC together: what no package was asked for is said, and only that")
+                self.passes("together", self.merge(start, *order), landing=start)
 
     def test_growth_without_a_reason_is_stopped_at_any_place_in_a_landing(self):
         quiet = [self.commit({f"{name}.txt": "x\n"}, self.base) for name in "ab"]
@@ -290,14 +288,12 @@ class Ratchet(unittest.TestCase):
         for place in range(3):
             with self.subTest(place=place):
                 train = self.merge(self.base, *quiet[:place], grows, *quiet[place:])
-                out = self.asks("any place", train, "lint-exceptions\t+1", landing=self.base)
-                self.assertIn("the whole landing adds nothing beyond its steps", out)
+                self.asks("any place", train, "lint-exceptions\t+1", landing=self.base)
 
     def test_a_package_that_holds_another_of_its_landing_brings_that_ones_reason_along(self):
         inner = self.commit({SRC + "x.rs": grown(1), reasons("x"): WHY}, self.base)
         outer = self.commit({SRC + "y.rs": grown(1), reasons("y"): WHY}, inner)
-        out = self.passes("holds another", self.merge(self.base, inner, outer), landing=self.base)
-        self.assertIn("nothing beyond its steps", out, "SPEC holds another: what both have is one growth")
+        self.passes("holds another", self.merge(self.base, inner, outer), landing=self.base)
         bare = self.commit({SRC + "y.rs": grown(1)}, inner)
         self.asks("holds another", self.merge(self.base, inner, bare), "lint-exceptions\t+1", landing=self.base)
 

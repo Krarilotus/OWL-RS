@@ -243,15 +243,15 @@ def judge(tip: str, base: str, landing: bool) -> int:
     if steps is None:
         print(f"ratchet: {named(base)} isn't on the first-parent chain of {named(tip)}: rebuild on the line")
         return 2
-    trees, whole = {}, (base, tip)
-    for commit in dict.fromkeys(c for step in [*steps, whole] for c in step):
+    trees = {}
+    for commit in dict.fromkeys(c for step in steps for c in step):
         rows = (row.split("\t", 1) for row in git("ls-tree", "-r", "-z", commit).decode().split("\0") if row)
         trees[commit] = {path: entry.split()[2] for entry, path in rows
                          if path.endswith(".rs") or path == SELF or path.startswith(REASONS)}
-    changed = [step for step in [*steps, whole] if trees[step[0]] != trees[step[1]]]
-    needed = {c for step in [*changed, whole] for c in step} if changed else set()
+    changed = [step for step in steps if trees[step[0]] != trees[step[1]]]
+    needed = {c for step in changed for c in step}
     texts = blobs({blob: path for c in needed for path, blob in trees[c].items()})
-    seen, files, counts, code, grew = {}, {}, {}, 0, {}
+    seen, files, counts, code = {}, {}, {}, 0
     for commit in needed:
         files[commit] = {}
         for path, blob in trees[commit].items():
@@ -275,7 +275,6 @@ def judge(tip: str, base: str, landing: bool) -> int:
             old, new = counts[start][measure], counts[end][measure]
             growth, cover = new.total() - old.total(), sides[1][0][measure] - sides[0][0][measure]
             print(f"  {measure} {old.total()} -> {new.total()}" + (f", reasons for {cover}" if cover else ""))
-            grew[end, measure] = growth
             if growth > max(cover, FREE.get(measure, 0)):
                 large = measure == "large-file-lines"  # every file is named, with its new length
                 why = SPLIT if large and growth > MUCH else WHY.get(measure, "<why>")
@@ -292,27 +291,18 @@ def judge(tip: str, base: str, landing: bool) -> int:
                   + (",\n  in the package, before its merge" if landing else "")
                   + "\n  (old reasons are deleted in a change of their own):")
             print("\n".join(asked))
-    if landing:  # for information; what a package has from another one of the landing is counted once
-        chain = git("rev-list", "--first-parent", f"{base}..{tip}").decode().split()
-        heads = {end for _, end in steps} - {*chain}
-        apart = {*chain, *(git("merge-base", "--independent", *heads).decode().split() if heads else ())}
-        more = {m: counts[tip][m].total() - counts[base][m].total() - sum(grew.get((end, m), 0) for end in apart)
-                for m in GUARDED} if changed else {}
-        said = ", ".join(f"{measure} {n:+}" for measure, n in more.items() if n)
-        print(f"ratchet: the whole landing adds {'' if said else 'nothing '}beyond its steps{said and ': ' + said}"
-              " (asked of nobody)")
-    if changed:
-        old, new = (entries("\n".join(files[c][LIST_AT].lines) if LIST_AT in files[c] else "") for c in whole)
-        if new is None and old is not None:
-            raise ValueError(f"{LIST} is gone from {LIST_AT}; an empty one stays")
-        if old is None and new is not None:
-            print(f"  {LIST} is new, starts with {len(new)} distinct entries")
-        elif new is not None:
-            print(f"  {LIST} {len(old)} -> {len(new)} distinct entries")
-            if added := new - old:
-                code = 1
-                print(f"    it may only shrink, no reason helps; new in {LIST_AT}:")
-                print("\n".join(f"      + {entry}" for entry in sorted(added)))
+    held = blobs({f"{c}:{LIST_AT}": LIST_AT for c in (base, tip)})
+    old, new = (entries("\n".join(split_tests(held.get(f"{c}:{LIST_AT}", ""))[0])) for c in (base, tip))
+    if new is None and old is not None:
+        raise ValueError(f"{LIST} is gone from {LIST_AT}; an empty one stays")
+    if old is None and new is not None:
+        print(f"  {LIST} is new, starts with {len(new)} distinct entries")
+    elif new is not None:
+        print(f"  {LIST} {len(old)} -> {len(new)} distinct entries")
+        if added := new - old:
+            code = 1
+            print(f"    it may only shrink, no reason helps; new in {LIST_AT}:")
+            print("\n".join(f"      + {entry}" for entry in sorted(added)))
     return code
 
 
