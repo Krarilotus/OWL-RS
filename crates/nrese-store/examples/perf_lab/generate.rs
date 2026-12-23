@@ -145,7 +145,10 @@ pub fn main(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "layered" => layered(&params, &mut rng, &mut nt, &commits)?,
         "entities" => entities(&params, &mut rng, &mut nt, false)?,
         "entities-turtle" => entities(&params, &mut rng, &mut nt, true)?,
-        "churn" => churn(&params, &mut nt, &commits)?,
+        "churn" => {
+            gate_shapes(&params, out)?;
+            churn(&params, &mut nt, &commits)?
+        }
         "ql-memberships" => ql_memberships(&params, &mut nt, &commits)?,
         "batches" => batches(&params, &mut nt, &commits)?,
         "geo" => geo(&params, &mut rng, &mut nt)?,
@@ -890,6 +893,42 @@ fn churn(p: &Params, nt: &mut Nt, commits: &str) -> std::io::Result<Expect> {
         json!(changes + deletes + p.get("existing", 0)),
     );
     Ok(e)
+}
+
+/// `churn active=N inactive=M`: shapes for the cases that commit to them. Each file has the shape
+/// S0 on the graduate students: one advisor, a membership, at most three nicknames. Beside it
+/// `OUT.active.ttl` has N - 1 more on classes without instances, `OUT.inactive.ttl` M more on the
+/// same students, switched off.
+fn gate_shapes(p: &Params, out: &str) -> std::io::Result<()> {
+    for (name, more) in [
+        ("active", p.get("active", 0).saturating_sub(1)),
+        ("inactive", p.get("inactive", 0)),
+    ] {
+        if more == 0 {
+            continue;
+        }
+        let mut file = BufWriter::new(File::create(format!("{out}.{name}.ttl"))?);
+        writeln!(
+            file,
+            "PREFIX sh: <http://www.w3.org/ns/shacl#>\nPREFIX e: <{EX}>"
+        )?;
+        for i in 0..=more {
+            let (class, off) = match (i, name) {
+                (0, _) => ("GraduateStudent".to_owned(), ""),
+                (_, "active") => (format!("Unused{i}"), ""),
+                _ => ("GraduateStudent".to_owned(), "sh:deactivated true ; "),
+            };
+            writeln!(
+                file,
+                "<{EX}shapes#S{i}> a sh:NodeShape ; sh:targetClass e:{class} ; {off}sh:property \
+                 [ sh:path e:advisor ; sh:minCount 1 ; sh:maxCount 1 ; sh:nodeKind sh:IRI ] , \
+                 [ sh:path e:memberOf ; sh:minCount 1 ; sh:nodeKind sh:IRI ] , \
+                 [ sh:path e:nick ; sh:maxCount 3 ; sh:datatype <{XSD}string> ] ."
+            )?;
+        }
+        file.flush()?;
+    }
+    Ok(())
 }
 
 /// Points with WKT geometries in [0, 100)², none on a query square's edge; the expected
