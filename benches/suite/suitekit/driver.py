@@ -238,6 +238,7 @@ class Suite:
         self.made_exports: list[Path] = []  # build exports (P1e), removed after each build
         self.made_images: list[str] = []
         self.written: list[Result] = []
+        self.offered: dict[str, list[bool]] = {}  # cell -> per run, whether the client that acknowledges at once was to ask it
         self.hashed: dict[str, str | None] = {}  # /data input -> its SHA-256 (data_hashes)
         self.built: dict[str, dict] = {}  # program -> the checkout it was built from in this run
         self.image_sources: dict[str, object] = {}  # image id -> where it came from (image_source)
@@ -728,6 +729,7 @@ class Suite:
                 # The suite's own queries are asked a second time by a client that acknowledges at once.
                 both = (not (self.args.dry_run or plan.external or system.answers_only) and self.prompt_library
                         and self.runtime.direct(endpoint.server, endpoint.query))
+                self.offered.setdefault(receipts.cell_key(plan.workload, plan.tier, key), []).append(bool(both) and system.persistent and not in_memory)
                 views = [(mode, prompt) for mode in modes for prompt in ((False, True) if both else (False,))]
                 for i, (mode, prompt) in enumerate(views):
                     if i > 0:
@@ -822,7 +824,7 @@ class Suite:
             command += ["--order", "shuffled", "--seed", str(seed)]
             base = {**base, "order": f"shuffled:{seed}"}
         else:
-            base = {**base, "order": "log" if plan.replay else "fixed"}
+            base = {**base, "order": "fixed"}
         try:
             # Each invocation owns a fresh report. Preserve old evidence rather
             # than allowing a failed launcher to reuse it as this run's success.
@@ -1172,9 +1174,13 @@ class Suite:
         ctx = self.context_for_images()
         pins = ns.pinned(self.root)  # the ids the containers ran (runtime.py), never a tag looked up again
         child = plan.kind in ("kit", "driver")
-        out = {}
+        out, plans = {}, {}
         for key, system in cells:
             cell = receipts.cell_key(plan.workload, plan.tier, key)
+            if plan.queries and not plan.external:  # what it was to do, by which its rows are judged whole (versus.py)
+                plans[cell] = {"queries": sorted(q.stem for q in plan.queries.glob("*.rq")), "repeats": 1 if plan.replay else self.args.query_runs,
+                               "views": ["plain", "prompt"] if self.offered.get(cell) and all(self.offered[cell]) else ["plain"],
+                               "answers": "captured" if self.answers and not plan.replay else "counts"}
             rows = [receipts.csv_row(r) for r in self.written
                     if (r.workload, r.tier, r.system) == (plan.workload, plan.tier, key)]
             pair = summarise(rows).get((plan.workload, plan.tier, key))
@@ -1197,7 +1203,7 @@ class Suite:
                 "data": mine if child else self.data_receipt(plan, key),
                 "outcome": pair.outcome() if pair else {"outcome": "skipped"},
                 "answers": "pending" if self.answers else "not captured"}
-        self.manifest.update(cells=out, data_hash_s=round(self.hash_s, 1))
+        self.manifest.update(cells=out, plans=plans, data_hash_s=round(self.hash_s, 1))
 
     def build_receipt(self, system) -> dict:
         """What the cell's compiled programs were: built in this run from a checkout (its state when

@@ -867,7 +867,9 @@ def verdicts(paths: list[Path]) -> TimingVerdicts:
     reads them (answers.TimingVerdicts)."""
     records = []
     for path in dict.fromkeys(p.resolve() for p in paths):
-        answers = path.parent / "answers.json"
+        answers = path.parent / ("prompt-answers.json" if path.name.startswith("prompt") else "answers.json")
+        if path.name.startswith("prompt") and not answers.exists():
+            raise SystemExit(f"{path}: no {answers.name} beside it: that view is compared by its own answers or not at all")
         if answers.exists():
             records += json.loads(answers.read_text(encoding="utf-8")).get("verdicts", [])
     return TimingVerdicts(records)
@@ -1051,6 +1053,8 @@ def main(argv: list[str]) -> int:
             print(f"## Inputs\n\n- {why}\n\nREFUSED: the runs didn't read the same input: no time or memory "
                   "verdict would be evidence of a code change")
             return 2
+    if any(not (path.parent / "answers.json").exists() for path in base_files + new_files):
+        print("answers: checked by counts only where a run has no answers.json")
     base = collect(base_files, systems, args.include_restricted)
     new = collect(new_files, systems, args.include_restricted)
     print(f"# {args.new} against {args.base}\n")
