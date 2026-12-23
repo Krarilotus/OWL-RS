@@ -560,10 +560,7 @@ fn older_log(dir: &Path, log: &[u8; 8], quads: &[Quad], checkpoint: bool) {
 /// checkpoints then saying both. Every statement is as before, but for the old literals.
 #[test]
 fn logs_of_every_format_and_old_integers_are_raised() {
-    let int = |value: &str| {
-        let int = nrese_rdf::vocab::xsd::INT.into_owned();
-        Term::from(Literal::new_typed_literal(value, Datatype::stored(int)))
-    };
+    let int = |value: &str| Literal::new_typed_literal(value, nrese_rdf::vocab::xsd::INT);
     for (log, raised, checkpoint) in [
         (b"NRESEWL4", "NRESEWLD", false),
         (b"NRESEWL4", "NRESEWLD", true),
