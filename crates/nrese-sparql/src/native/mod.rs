@@ -5280,26 +5280,36 @@ impl<'a> Context<'a> {
             });
         }
         // Each range a block and a column at a time where the index can, else quad by quad;
-        // what each range decodes and the table it goes into charged before they grow.
+        // The table's room is held first, for every range's rows. What a range decodes is
+        // charged beside it, on an optional part: without room, it is read quad by quad.
         let memory = QueryEvaluationError::MemoryLimit;
         let mut out = scan_columns::Columns::new(&self.budget, vars.len());
+        let count = |&(low, high): &(TermId, TermId)| {
+            let count = self
+                .snapshot
+                .count_range_in(self.model, &pattern, permutation, low, high);
+            count.unwrap_or(0) as usize
+        };
+        out.reserve(ranges.iter().map(count).sum())
+            .map_err(memory)?;
+        let beside = self.memory.optional_part();
         let mut row = vec![0u64; vars.len()];
         for &(low, high) in ranges {
             self.check()?;
-            if let Some(decoded) = self
-                .snapshot
-                .scan_range_columns_in(
-                    self.model,
-                    &pattern,
-                    permutation,
-                    low,
-                    high,
-                    &columns,
-                    &self.budget,
-                    &self.read_stop(),
-                )
-                .map_err(part_stopped)?
-            {
+            let decoded = match self.snapshot.scan_range_columns_in(
+                self.model,
+                &pattern,
+                permutation,
+                low,
+                high,
+                &columns,
+                &beside,
+                &self.read_stop(),
+            ) {
+                Err(PartStop::Refused(_)) => None,
+                decoded => decoded.map_err(part_stopped)?,
+            };
+            if let Some(decoded) = decoded {
                 out.extend(decoded.columns()).map_err(memory)?;
                 continue;
             }
