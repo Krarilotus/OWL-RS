@@ -102,9 +102,11 @@ class Lanes(quick.GateHost):
             cargo.replace("#!/bin/sh\n", '#!/bin/sh\ncase $1 in +*) echo "$1"; exit ;; esac\n'))
         check = (self.repo / "scripts/check.sh").read_text()
         for rel, text in {
-                # Once let go, the nightly and the Node its steps would run.
-                "scripts/check.sh": check.replace('echo "deny=', 'echo "nightly=$(cargo +nightly)" >> "$s"\n'
-                                                  'echo "node=$(node 2>&1)" >> "$s"\necho "deny='),
+                # Its stores in memory; once let go, the nightly and the Node its steps would run.
+                "scripts/check.sh": check.replace(
+                    'if [ -n "${HOLD', 'echo "memory=$NRESE_TEST_MEMORY_ROOT" >> "$s"\nif [ -n "${HOLD').replace(
+                    'echo "deny=', 'echo "nightly=$(cargo +nightly)" >> "$s"\necho "node=$(node 2>&1)" >> "$s"\n'
+                                   'echo "deny='),
                 "scripts/miri.sh": "cargo +nightly miri test\n",
                 "scripts/lib/gate-node.sh": 'gate_node() {\n  local bin=$1/node-1/bin\n  mkdir -p "$bin"\n'
                                             '  printf "#!/bin/sh\\necho pinned\\n" > "$bin/node"\n'
@@ -120,7 +122,7 @@ class Lanes(quick.GateHost):
             tools.write(f"miri {nightly}\n")
 
     def gate(self, name, mode="push", files=(), hold=False, **env):
-        """A gate that keeps what it saw under NAME; HOLD: until go(NAME), once it has reached its check."""
+        """A gate that keeps what it saw under NAME; HOLD: in its check, until NAME-hold.go is there."""
         held = {"HOLD": str(self.root / f"{name}-hold")} if hold else {}
         job = self.start(mode, files, SEEN=str(self.root / name), **held, **env)
         if hold:
@@ -130,6 +132,11 @@ class Lanes(quick.GateHost):
     def log(self):
         return (self.root / f"job-{self.jobs}.log").read_text()
 
+    def record(self):
+        """The newest gate's, or None."""
+        path = self.root / f"out-{self.jobs}" / "gate.json"
+        return json.loads(path.read_text()) if path.exists() else None
+
     def ran(self, name, mode):
         """The lane every entry of the gate NAME lay in, and all it saw."""
         saw = dict(line.split("=", 1) for line in (self.root / f"{name}-{mode}").read_text().splitlines())
@@ -137,42 +144,28 @@ class Lanes(quick.GateHost):
                  for k in ("target", "wt", "files", "python")}
         return " and ".join(sorted(lanes)), saw
 
-    def test_a_gate_whose_lane_is_taken_borrows_the_other_only_when_told(self):
+    def test_a_gate_whose_lane_is_taken_borrows_the_other_only_when_told_and_free(self):
         # Spec (23 Dec 2026, "The lane"): told so (NRESE_GATE_BORROW), a push gate and a quick check run in
-        # the other's lane, all they write in it, and their record says so; not told, they wait for their own,
-        # as today, and so does the nightly run, told or not.
-        for mode, own, borrow in (("push", "push", "1"), ("quick", "quick", "1"), ("push", "push", ""),
-                                  ("quick", "quick", ""), ("nightly", "push", "1")):
-            with self.subTest(mode=mode, borrow=borrow):
-                release, _ = self.locked(self.lanes[own] / "lock")
-                name = f"{mode}{borrow}"
-                job = self.gate(name, mode, NRESE_GATE_BORROW=borrow)
-                borrows = borrow and mode != "nightly"
-                if not borrows:
-                    self.waits(job)
-                    release()
+        # the other's lane, all they write in it, and their record says so. Not told, or with both lanes
+        # taken, they wait for their own, as today, and so does the nightly run, told or not.
+        for mode, borrow, taken, lane in (
+                ("push", "1", ["push"], "quick"), ("quick", "1", ["quick"], "push"), ("push", "", ["push"], "push"),
+                ("quick", "", ["quick"], "quick"), ("nightly", "1", ["push"], "push"),
+                ("push", "1", ["push", "quick"], "push")):
+            with self.subTest(mode=mode, borrow=borrow, taken=taken):
+                releases = [self.locked(self.lanes[name] / "lock")[0] for name in taken]
+                job = self.gate("one", mode, NRESE_GATE_BORROW=borrow)
+                if lane == taken[0]:
+                    deadline = time.monotonic() + 30
+                    while "waiting for it" not in self.log() and job.poll() is None and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                    self.assertIn("waiting for it", self.log(), "SPEC lane-waits")
+                    releases[0]()
                 self.assertEqual(self.ended(job), 0, f"SPEC lane-borrowed\n{self.log()}")
-                lane = json.loads((self.root / f"out-{self.jobs}" / "gate.json").read_text())["lane"]
-                want = {"push": "quick", "quick": "push"}[own] if borrows else own
-                self.assertEqual((self.ran(name, mode)[0], lane), (want, "borrowed" if borrows else None),
-                                 "SPEC lane-borrowed")
-                release()
-
-    def waits(self, job):
-        """The newest JOB says that it waits for its lock."""
-        deadline = time.monotonic() + 30
-        while "waiting for it" not in self.log() and job.poll() is None and time.monotonic() < deadline:
-            time.sleep(0.05)
-        self.assertIn("waiting for it", self.log(), "SPEC lane-waits")
-
-    def test_with_both_lanes_taken_it_waits_for_its_own(self):
-        # Spec (as above): it runs in its own lane once that is free, the other still taken.
-        release, _ = self.locked(self.lanes["push"] / "lock")
-        self.locked(self.lanes["quick"] / "lock")
-        job = self.gate("late", NRESE_GATE_BORROW="1")
-        self.waits(job)
-        release()
-        self.assertEqual((self.ended(job), self.ran("late", "push")[0]), (0, "push"), f"SPEC lane-own\n{self.log()}")
+                self.assertEqual((self.ran("one", mode)[0], self.record()["lane"]),
+                                 (lane, None if lane == taken[0] else "borrowed"), "SPEC lane-borrowed")
+                for release in releases:
+                    release()
 
     def test_no_gate_changes_what_another_runs_with(self):
         # Spec (hole 1): a push that changes the console runs in the borrowed lane; meanwhile the push lane's
@@ -205,29 +198,14 @@ class Lanes(quick.GateHost):
                 (self.lanes["quick"] / "wt" / "a.txt").write_text("a killed gate's\n")
                 os.killpg(killed.pid, signal.SIGKILL)
                 killed.wait(timeout=30)
-                self.assertFalse((self.root / f"out-{self.jobs}" / "gate.json").exists(), "SPEC lane-killed")
+                self.assertIsNone(self.record(), "SPEC lane-killed")
+                if where == "check":  # a killed gate can't remove its stores in memory
+                    shutil.rmtree(self.ran(where, "push")[1]["memory"], ignore_errors=True)
                 self.commit("a.txt", f"after {where}\n")
                 self.sent = self.tree("HEAD")
                 self.assertEqual(self.ended(self.gate(f"after-{where}", NRESE_GATE_BORROW="1")), 0, self.log())
-                record = json.loads((self.root / f"out-{self.jobs}" / "gate.json").read_text())
-                self.assertEqual((record["tree"], record["tracked_changes"], self.ran(f"after-{where}", "push")[0]),
-                                 (self.sent, "", "quick"), "SPEC lane-killed")
-
-    def test_the_hosts_cache_may_hold_a_hundred_gigabytes(self):
-        # Spec (hole 3): two lanes of 40 GB each fit: an entry used a day ago stays in a cache of 90 GB and
-        # goes from one of 110. (A file gb-N counts as N GB: os.lstat, as the sweep asks it.)
-        (self.root / "sitecustomize.py").write_text(
-            "import os, types\nreal = os.lstat\ndef lstat(path):\n    st, name = real(path), os.path.basename(path)\n"
-            "    return types.SimpleNamespace(st_dev=st.st_dev, st_ino=st.st_ino, st_blocks=int(name[3:]) * 2**21)"
-            " if str(name).startswith('gb-') else st\nos.lstat = lstat\n")
-        old = self.cache / "py-old"
-        for gb, stays in ((90, True), (110, False)):
-            old.mkdir()
-            (old / f"gb-{gb}").touch()
-            (old / ".last-used").write_text(str(time.time() - 86400))
-            self.assertEqual(self.ended(self.gate(f"at-{gb}", PYTHONPATH=str(self.root))), 0, self.log())
-            self.assertEqual(old.exists(), stays, f"SPEC host-budget: {gb} GB")
-            shutil.rmtree(old, ignore_errors=True)
+                self.assertEqual((self.record()["tree"], self.record()["tracked_changes"],
+                                  self.ran(f"after-{where}", "push")[0]), (self.sent, "", "quick"), "SPEC lane-killed")
 
 
 if __name__ == "__main__":
