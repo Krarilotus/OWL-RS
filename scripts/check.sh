@@ -898,12 +898,12 @@ if [ "$mode" = push ] && [ -z "${NRESE_ON_BUILD_HOST:-}" ]; then
   [ -n "$push_base" ] || { echo "no base for the push range: no upstream, and no origin/refactor/engine-v2" >&2; exit 2; }
   # What this push publishes, checked here on every push before the fleet's tier, whose remembered pass
   # knows neither the overlay nor the messages (private_terms): the range's commits and the branch.
-  # To main, less what the remote it goes to shows on its refactor/engine-v2 now; no answer, nothing less.
+  # To main on the project's own repository, less what its refactor/engine-v2 shows now; no answer, nothing less.
   shown=""
   if [ "${NRESE_PUSH_REF:-}" = refs/heads/main ]; then
     # shellcheck source=lib/gate-key.sh
     . scripts/lib/gate-key.sh
-    shown=$(engine_v2_at "${NRESE_PUSH_REMOTE:-}") || shown=unknown
+    shown=$(own_repository "${NRESE_PUSH_REMOTE:-}" && engine_v2_at "$NRESE_PUSH_REMOTE") || shown=unknown
   fi
   private_terms push "$push_base" "$push_commit" "${NRESE_PUSH_REF:-}" ${shown:+"$shown"} || exit $?
   # A measurement commit (refs/measure/*, benches/PROTOCOL.md §5) is a commit on an old side's tree,

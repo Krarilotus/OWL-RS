@@ -311,7 +311,8 @@ def unshown(base: str, head: str, shown: str) -> list[list[str]]:
             raise Unreadable("no full id")
         new = without(base, shown)
     except Unreadable:
-        print("private terms: what the remote's refactor/engine-v2 shows can't be told: every commit is read")
+        print("private terms: the remote isn't the project's own repository, or what its refactor/engine-v2 shows "
+              "can't be told: every commit is read")
         return commits
     print(f"private terms: {len(commits) - len(new)} commits left out: the remote's refactor/engine-v2 shows them")
     return new
