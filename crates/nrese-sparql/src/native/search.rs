@@ -553,12 +553,7 @@ impl Context<'_> {
             |rows: &Solutions, vars: &[Variable]| vars.iter().any(|v| rows.column(v).is_some());
         // Whether each lies beside the tables, not between them, its statements and variables.
         let mut patterns: Vec<_> = (triples.into_iter())
-            .map(|t| {
-                let mut vars = super::triple_variables(&t);
-                vars.sort_unstable();
-                vars.dedup();
-                ((false, 0), vars, t)
-            })
+            .map(|t| ((false, 0), super::triple_variables(&t), t))
             .collect();
         let full = |tables: &[Solutions]| tables.iter().all(|t| !t.table.is_empty());
         if tables.len() > 1 && full(&tables) {
@@ -568,22 +563,37 @@ impl Context<'_> {
                 });
             }
             // Beside them: at most one variable is a table's or another pattern's between them.
-            let mut held: HashMap<Variable, usize> = HashMap::new();
-            for v in tables.iter().flat_map(|t| &t.vars) {
-                *held.entry(v.clone()).or_default() += 2;
+            // Each variable with how many hold it, a table as two, a pattern once; and the places
+            // of each pattern's own, three at most.
+            let mut held: Vec<(&Variable, usize)> = Vec::with_capacity(4 * patterns.len());
+            held.extend(tables.iter().flat_map(|t| &t.vars).map(|v| (v, 2)));
+            let mut own = Vec::with_capacity(patterns.len());
+            for (_, vars, _) in &patterns {
+                let (mut count, mut places) = (0, [0; 3]);
+                for v in vars {
+                    let known = held.iter().position(|(other, _)| *other == v);
+                    let at = known.unwrap_or(held.len());
+                    if known.is_none() {
+                        held.push((v, 0));
+                    }
+                    if !places[..count].contains(&at) {
+                        places[count] = at;
+                        count += 1;
+                        held[at].1 += 1;
+                    }
+                }
+                own.push((count, places));
             }
-            for v in patterns.iter().flat_map(|(_, vars, _)| vars) {
-                *held.entry(v.clone()).or_default() += 1;
-            }
+            let mut held: Vec<usize> = held.into_iter().map(|(_, holders)| holders).collect();
             let mut left = usize::MAX;
             while left != patterns.iter().filter(|p| !p.0.0).count() {
                 self.check()?;
                 left = patterns.iter().filter(|p| !p.0.0).count();
-                for (order, vars, _) in patterns.iter_mut().filter(|p| !p.0.0) {
-                    if vars.iter().filter(|v| held[*v] > 1).count() < 2 {
+                for ((order, _, _), (count, places)) in patterns.iter_mut().zip(&own) {
+                    let places = &places[..*count];
+                    if !order.0 && places.iter().filter(|&&at| held[at] > 1).count() < 2 {
                         order.0 = true;
-                        vars.iter()
-                            .for_each(|v| *held.entry(v.clone()).or_default() -= 1);
+                        places.iter().for_each(|&at| held[at] -= 1);
                     }
                 }
             }
