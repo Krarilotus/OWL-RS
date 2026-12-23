@@ -223,6 +223,15 @@ impl SharedBudget {
         self.known_limit().unwrap_or(0)
     }
 
+    /// The first finite limit of this level and those above, as configured (a lazy one's
+    /// as found), never their balances; `None` if none has one, or one can't be read.
+    pub fn configured_limit(&self) -> Option<usize> {
+        match self.known_limit().ok()? {
+            usize::MAX => self.parent.as_ref()?.configured_limit(),
+            limit => Some(limit),
+        }
+    }
+
     /// The limit, a lazy budget's found at this first need: one load of an atomic once known.
     fn known_limit(&self) -> Result<usize, Unread> {
         let limit = self.limit.load(Ordering::Relaxed);
@@ -1216,6 +1225,22 @@ impl Budget {
     /// The highest amount in use at any time.
     pub fn peak(&self) -> usize {
         self.taken.peak.load(Ordering::Relaxed)
+    }
+
+    /// The one limit a refusal within this budget may be told by, from configuration
+    /// alone, whatever refused it and whatever else is held: the first finite limit of
+    /// this budget and the envelopes it is a part of, else of the shared levels above
+    /// ([`SharedBudget::configured_limit`]); with whether it is a shared one. `None` where
+    /// no level has one that can be told.
+    pub fn configured_limit(&self) -> (Option<usize>, bool) {
+        if self.limit != usize::MAX {
+            return (Some(self.limit), false);
+        }
+        match &self.parent {
+            Some(Parent::Envelope(envelope)) => envelope.configured_limit(),
+            Some(Parent::Server(shared)) => (shared.configured_limit(), true),
+            None => (None, false),
+        }
     }
 
     /// Whether the rest is the server's and not the request's own (for the error message).

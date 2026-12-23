@@ -67,6 +67,7 @@ mod shacl_equality_tests;
 mod shacl_gate_tests;
 mod shacl_request_shapes_tests;
 mod speculative_tests;
+mod store_role_tests;
 mod store_service_tests;
 mod support_cap_tests;
 mod support_round_tests;

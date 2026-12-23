@@ -136,6 +136,13 @@ pub enum StoreError {
     /// the server's own state is opened only beside its repository.
     #[error("a scratch store is in memory only; nothing was opened")]
     ScratchOnDisk,
+    /// The store directory `dir` holds a store of another role, `role`: it opens only in the
+    /// role it was made for, and nothing was written there.
+    #[error("{} holds {role} and opens as nothing else; nothing was opened", dir.display())]
+    OtherRole {
+        dir: PathBuf,
+        role: crate::StoreRole,
+    },
     /// Under `owl2-dl` with exact answers asked for (`dl.answers = exact`), or for an OWL 2
     /// DL explanation that wasn't decided, or for a statement the rules' search found no
     /// derivation of within its limit: the store can't prove the answers complete, for the
@@ -212,7 +219,11 @@ impl From<nrese_engine::SearchRefused> for StoreError {
 impl StoreError {
     /// This error with a memory refusal's bytes held and asked for left out (for a reader
     /// of some graphs: a scan of graphs it may not read can size them); any other as it is.
-    pub(crate) fn without_amounts(self) -> Self {
+    /// A refusal is told `told`, the request's limit from configuration and whether it is
+    /// shared ([`nrese_exec::Budget::configured_limit`]), whichever level refused it and
+    /// whatever else was held: which level binds, and what its balance was, depend on
+    /// memory held for what the reader may not see.
+    pub(crate) fn without_amounts(self, told: (Option<usize>, bool)) -> Self {
         let refused = match self.evaluation() {
             // Its cause, without the amounts.
             Some(QueryEvaluationError::MemoryLimit(exceeded)) if exceeded.unread => {
@@ -224,9 +235,7 @@ impl StoreError {
                 })
                 .into();
             }
-            Some(QueryEvaluationError::MemoryLimit(exceeded)) => {
-                Some((Some(exceeded.limit), exceeded.shared))
-            }
+            Some(QueryEvaluationError::MemoryLimit(_)) => Some(told),
             // A view's refusal, which an update's `WHERE` carries as its dataset's failure
             // (`crate::support::as_evaluation`): told as it is.
             Some(QueryEvaluationError::Dataset(error)) => match error.downcast_ref::<Self>() {
@@ -387,6 +396,7 @@ impl StoreError {
             | Self::CompactPrimary
             | Self::NotAReplica
             | Self::ScratchOnDisk
+            | Self::OtherRole { .. }
             // Answered by the transport as what it is (the query is fine; its answers
             // can't be proven complete).
             | Self::Incomplete(_) => false,
@@ -493,7 +503,7 @@ mod unread_tests {
         assert!(!unread.is_memory_limit());
         assert!(!unread.is_server_memory_limit());
         assert!(!unread.is_request_error());
-        let told = unread.without_amounts();
+        let told = unread.without_amounts((Some(1 << 20), true));
         assert!(
             matches!(
                 told.evaluation(),

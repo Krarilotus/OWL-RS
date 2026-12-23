@@ -18,6 +18,8 @@ hashbrown = { workspace = true }
 nrese-owl = { path = "../nrese-owl" }
 nrese-xsd = { path = "../rdf/nrese-xsd" }
 regex = { workspace = true }
+memchr = { workspace = true }
+regex-syntax = { workspace = true }
 # RDF terms and their XSD values.
 nrese-rdf = { path = "../rdf/nrese-rdf" }
 # SPARQL functions (RAND, UUID, the hashes, IRI against BASE).

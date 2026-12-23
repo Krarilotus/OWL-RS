@@ -28,7 +28,7 @@ export MSYS_NO_PATHCONV=1
 export DOCKER_BUILDKIT=1
 native() { cygpath -m "$1" 2>/dev/null || echo "$1"; }
 HERE=$(native "$(cd "$(dirname "$0")" && pwd)")
-JENA_IMAGE=${JENA_IMAGE:-nrese-bench/jena:6.2.0}
+JENA_IMAGE=${JENA_IMAGE:-nrese-bench/jena:6.3.0}
 # The pinned Jena image (benches/competitors/jena), built here if missing.
 docker image inspect "$JENA_IMAGE" >/dev/null 2>&1 ||
   docker build -q -t "$JENA_IMAGE" "$HERE/../competitors/jena" >/dev/null
@@ -47,7 +47,7 @@ for spec in ${*:-RL:1 RL:10 EL:1 QL:1 DL:1}; do
     "mkdir -p /data/owl2bench-gen && cd /work && java -jar OWL2Bench.jar $n $profile 1 >/dev/null &&
      mv OWL2$profile-$n.owl /data/owl2bench-gen/"
   docker run --rm "${NS_ARGS[@]}" -v "$DATA_VOLUME":/data --entrypoint sh "$JENA_IMAGE" -c \
-    "/opt/apache-jena-6.2.0/bin/riot --quiet --output=nt /data/owl2bench-gen/OWL2$profile-$n.owl > /data/$name.nt &&
+    "/opt/apache-jena-6.3.0/bin/riot --quiet --output=nt /data/owl2bench-gen/OWL2$profile-$n.owl > /data/$name.nt &&
      rm /data/owl2bench-gen/OWL2$profile-$n.owl && echo $name: \$(wc -l < /data/$name.nt) triples"
 done
 docker run --rm "${NS_ARGS[@]}" -v "$DATA_VOLUME":/data alpine sh -c 'rmdir /data/owl2bench-gen 2>/dev/null || true'

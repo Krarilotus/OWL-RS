@@ -14,7 +14,7 @@ fn parse(format: RdfFormat, text: &str) -> Result<Vec<Quad>, RdfParseError> {
 }
 
 /// A reader that gives one byte per call.
-pub(crate) struct Trickle<'a>(pub(crate) &'a [u8]);
+pub struct Trickle<'a>(pub &'a [u8]);
 
 impl Read for Trickle<'_> {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
