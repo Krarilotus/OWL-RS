@@ -2,11 +2,11 @@
 //! stops following, says why in its status (`diverged`), and answers not ready at
 //! `/readyz` and `/api/v1/health`, where the counts of the primary's latest version differ
 //! from its own at that revision, where the primary's latest revision is before its own,
-//! where its primary's records don't continue its dictionary, and where the primary's log no
-//! longer holds its next revision. An answer that contradicts itself, or sends some of the
-//! counts, is an error of the round, retried, as any other error of the primary's is. A
-//! primary that sends no counts is followed as before. A restarted replica is ready, not yet
-//! checked, until its first round.
+//! where its primary's records don't continue its dictionary. Where the primary's log no
+//! longer holds its next revision it says so and isn't ready either, but goes on asking. An
+//! answer that contradicts itself, or sends some of the counts, is an error of the round,
+//! retried, as any other error of the primary's is. A primary that sends no counts is followed
+//! as before. A restarted replica is ready, not yet checked, until its first round.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -122,6 +122,16 @@ fn set(headers: &mut HeaderMap, name: &'static str, value: u64) {
 /// A relay of `primary`'s answers, each log answer changed by `edit`: its URL, and how many
 /// log answers it relayed.
 async fn relay(primary: String, edit: Edit) -> (String, Arc<AtomicUsize>) {
+    relay_after(primary, &[], edit).await
+}
+
+/// [`relay`], its first log answers a bare status each (`first`), as a proxy before the primary
+/// gives.
+async fn relay_after(
+    primary: String,
+    first: &'static [StatusCode],
+    edit: Edit,
+) -> (String, Arc<AtomicUsize>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
@@ -134,6 +144,11 @@ async fn relay(primary: String, edit: Edit) -> (String, Arc<AtomicUsize>) {
             let (client, primary, counted) =
                 (client.clone(), primary.clone(), Arc::clone(&counted));
             async move {
+                let log = uri.path() == "/api/v1/replication/log";
+                if log && let Some(&status) = first.get(counted.load(Ordering::Acquire)) {
+                    counted.fetch_add(1, Ordering::AcqRel);
+                    return status.into_response();
+                }
                 let answer = client
                     .get(format!("{primary}{uri}"))
                     .send()
@@ -148,7 +163,7 @@ async fn relay(primary: String, edit: Edit) -> (String, Arc<AtomicUsize>) {
                 }
                 headers.remove("content-length");
                 let mut body = answer.bytes().await.expect("body").to_vec();
-                if uri.path() == "/api/v1/replication/log" {
+                if log {
                     counted.fetch_add(1, Ordering::AcqRel);
                     let after = uri
                         .query()
@@ -401,10 +416,11 @@ async fn a_replica_whose_primarys_records_do_not_continue_its_dictionary_stops_f
 
 /// Spec (docs/ops/replication.md, falling behind): a replica whose primary checkpointed
 /// without an archive (`store.wal_archive` off) past the replica's next revision, so that its
-/// log answers 410, stops following: `/readyz` answers 503, `diverged`, and its status says
-/// which revision the log no longer holds and to start again from an empty data directory.
+/// log answers 410, isn't ready: `/readyz` answers 503, `diverged`, and its status says which
+/// revision the log no longer holds and to start again from an empty data directory. It goes
+/// on asking, and stays so while the log stays gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_replica_whose_primarys_log_no_longer_holds_its_next_revision_stops_following() {
+async fn a_replica_whose_primarys_log_no_longer_holds_its_next_revision_isnt_ready() {
     let dirs = [(); 2].map(|()| tempfile::tempdir().expect("dir"));
     let (_primary, base) = primary_with(StoreConfig {
         checkpoint_after_wal_bytes: 1,
@@ -437,6 +453,100 @@ async fn a_replica_whose_primarys_log_no_longer_holds_its_next_revision_stops_fo
             && why.contains("from an empty data directory"),
         "{seen}"
     );
+    let (follows, asked) = relay(base, |_, _, _| {}).await;
+    let replica = started_again(replica, &follows, dirs[1].path());
+    let follower = replication::follow(replica.clone()).expect("follow");
+    let asked_on = reached(|| async { asked.load(Ordering::Acquire) >= 3 }).await;
+    assert!(asked_on, "asked {asked:?} times, not again");
+    assert_stopped(&replica, "after three rounds").await;
+    follower.stop().await;
+}
+
+/// `replica`'s server stopped and started over its data directory `dir`, following `follows`.
+fn started_again(replica: AppState, follows: &str, dir: &std::path::Path) -> AppState {
+    drop(replica);
+    started(follows, dir)
+}
+
+/// Whether `met` holds within [`HANG`].
+async fn reached<F: Future<Output = bool>>(met: impl Fn() -> F) -> bool {
+    let waited = tokio::time::timeout(HANG, async {
+        while !met().await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    waited.await.is_ok()
+}
+
+/// Spec (docs/ops/replication.md, falling behind): a 410 needn't last (a proxy gave it, or the
+/// primary moved the segment as it was asked). The replica isn't ready after it, and is again,
+/// with no restart, once a round succeeds: a bare 410, then the primary's records.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replica_told_once_that_the_log_is_gone_is_ready_after_the_next_answer() {
+    const GONE: &[StatusCode] = &[StatusCode::GONE];
+    let dirs = [(); 2].map(|()| tempfile::tempdir().expect("dir"));
+    let (primary, base) = primary(dirs[0].path()).await;
+    update(&base, "INSERT DATA { ex:a ex:p ex:b }").await;
+    let (follows, _) = relay_after(base.clone(), GONE, |_, _, _| {}).await;
+    let replica = replica(&base, &follows, dirs[1].path()).await;
+    update(&base, "INSERT DATA { ex:c ex:p ex:d }").await;
+    let client = reqwest::Client::new();
+    let gone = replication::pull_once(&client, &follows, &replica).await;
+    assert!(gone.is_err(), "the 410: {gone:?}");
+    assert_stopped(&replica, "after the 410").await;
+    let next = replication::pull_once(&client, &follows, &replica).await;
+    assert_eq!(next.map_err(|error| error.to_string()), Ok(1));
+    let seen = status(&replica).await;
+    assert!(
+        seen["diverged"].is_null() && seen["last_error"].is_null(),
+        "{seen}"
+    );
+    assert_eq!(seen["checked"], true, "{seen}");
+    assert_eq!(ready(&replica).await, [true, true], "ready: {seen}");
+    assert_eq!(
+        metric(&replica, "nrese_replication_healthy")
+            .await
+            .as_deref(),
+        Some("1")
+    );
+    assert_eq!(
+        replica.store().current_revision(),
+        primary.store().current_revision()
+    );
+}
+
+/// Spec: the follower goes on by itself after a 410, and `last_error` is the last round's: a
+/// 500, two 410s, then the primary's records.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_follower_goes_on_after_a_410_and_its_last_error_is_the_last_rounds() {
+    const FIRST: &[StatusCode] = &[
+        StatusCode::INTERNAL_SERVER_ERROR,
+        StatusCode::GONE,
+        StatusCode::GONE,
+    ];
+    let dirs = [(); 2].map(|()| tempfile::tempdir().expect("dir"));
+    let (primary, base) = primary(dirs[0].path()).await;
+    update(&base, "INSERT DATA { ex:a ex:p ex:b }").await;
+    let (follows, _) = relay_after(base.clone(), FIRST, |_, _, _| {}).await;
+    let replica = replica(&base, &follows, dirs[1].path()).await;
+    update(&base, "INSERT DATA { ex:c ex:p ex:d }").await;
+    let follower = replication::follow(replica.clone()).expect("follow");
+    let told = reached(|| async {
+        let seen = status(&replica).await;
+        seen["diverged"].is_string() && seen["last_error"] == seen["diverged"]
+    });
+    assert!(told.await, "{}", status(&replica).await);
+    let caught_up = reached(|| async {
+        replica.store().current_revision() == primary.store().current_revision()
+            && ready(&replica).await == [true, true]
+    });
+    assert!(caught_up.await, "{}", status(&replica).await);
+    let seen = status(&replica).await;
+    assert!(
+        seen["diverged"].is_null() && seen["last_error"].is_null(),
+        "{seen}"
+    );
+    follower.stop().await;
 }
 
 /// Spec (docs/ops/replication.md): an error of the primary's other than a log that is gone
