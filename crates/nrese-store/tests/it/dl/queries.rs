@@ -542,3 +542,58 @@ fn cached_answers_carry_the_status_of_fresh_ones() {
     assert_eq!(ask(union, Some(DlAnswers::Exact)), exact);
     assert_eq!(ask(union, None), sound);
 }
+
+/// `w`, a B or a C, is a D in every model; `v`, a B or an E, is one only in some. `y` is a D by
+/// its assertion. All three have a `:p` and a `:n`.
+const SPLIT: &str = ":B rdfs:subClassOf :D . :C rdfs:subClassOf :D . :y a :B . \
+     :w a [ owl:unionOf ( :B :C ) ] . :v a [ owl:unionOf ( :B :E ) ] . \
+     :y :p :o ; :n 2 . :w :p :o ; :n 2 . :v :p :o ; :n 2 .";
+
+/// Spec: SPARQL 1.1 §18.5 Join under OWL 2 Direct Semantics: every variable names an
+/// individual, so two groups that are entailed are entailed together, and
+/// `{ ?x a :D } { ?x :p ?y }` has the certain answers of the two triples in one group: `y` by
+/// the lower bound, `w` proved and `v` refuted by the exact services, and nothing left open.
+#[test]
+fn two_groups_have_the_certain_answers_of_one() {
+    let dl = pipeline();
+    insert(&dl, SPLIT).expect("data");
+    let mut wrong = Vec::new();
+    for q in [
+        "SELECT ?x ?y { ?x a :D . ?x :p ?y }",
+        "SELECT ?x ?y { { ?x a :D } { ?x :p ?y } }",
+        "SELECT ?x ?y { { ?x :p ?y } { ?x a :D } }",
+    ] {
+        let (rows, status) = query(&dl, q);
+        let decided = status.bounds.map(|b| (b.lower, b.proved, b.refuted));
+        if rows != ["w", "y"] || !status.is_complete() || decided != Some((1, 1, 1)) {
+            wrong.push(format!(
+                "{q}: {rows:?}, complete={}, {:?}, {:?}, open {:?}",
+                status.is_complete(),
+                status.bounds,
+                status.reasons(),
+                status.unresolved
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec: SPARQL 1.1 §18.2.2.7: a filter reads its own group, where the other group's `?y` is
+/// unbound: `?y > 1` is an error there and keeps no row, though every `:n` is 2, and
+/// `COALESCE(?y < 1, true)` keeps every row, though no `:n` is below 1. Such groups are not one
+/// pattern under a filter, so the exact services don't decide the second query: its answer is
+/// the lower bound's `y`, and it says that it is not complete.
+#[test]
+fn a_filter_that_reads_the_other_group_keeps_two_groups_apart() {
+    let dl = pipeline();
+    insert(&dl, SPLIT).expect("data");
+    let (rows, status) = query(
+        &dl,
+        "SELECT ?x ?y { { ?x a :D FILTER(?y > 1) } { ?x :n ?y } }",
+    );
+    assert!(rows.is_empty(), "{rows:?}, {:?}", status.reasons());
+    let kept = "SELECT ?x ?y { { ?x a :D FILTER(COALESCE(?y < 1, true)) } { ?x :n ?y } }";
+    let (rows, status) = query(&dl, kept);
+    assert_eq!(rows, ["y"], "{:?}", status.reasons());
+    assert!(!status.is_complete(), "{:?}", status.bounds);
+}

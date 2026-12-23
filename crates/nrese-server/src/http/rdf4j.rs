@@ -124,7 +124,7 @@ pub(crate) fn payload(headers: &HeaderMap, body: &Bytes) -> Result<RdfPayload, A
     Ok(RdfPayload {
         payload: body.clone(),
         format: parse_graph_content_format(header_value_str(headers.get(header::CONTENT_TYPE)))?,
-        base_iri: parse_rdf_base_iri(headers),
+        base_iri: parse_rdf_base_iri(headers)?,
     })
 }
 

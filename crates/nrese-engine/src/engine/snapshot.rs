@@ -16,6 +16,7 @@ use crate::quad::{AccessPlan, EncodedQuad, GraphSelector, Permutation, QuadPatte
 use crate::term::resolve::Vocabulary;
 use crate::term::{Dictionary, TermId};
 use crate::visit::Account;
+use nrese_exec::PartStop;
 
 /// A pattern's heavy groups as the engine keeps them ([`Snapshot::heavy_groups_in`]): values
 /// with their match counts, in id order, charged for as long as any holder keeps them.
@@ -213,6 +214,8 @@ mod reference {
     }
 }
 
+#[cfg(test)]
+mod column_stop_tests;
 #[cfg(test)]
 mod pending_bound_tests;
 #[cfg(test)]
@@ -1973,11 +1976,12 @@ impl Snapshot {
         high: TermId,
         components: &[usize],
         budget: &'b nrese_exec::Budget,
-    ) -> Result<Option<ScanColumns<'b>>, nrese_exec::BudgetExceeded> {
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Option<ScanColumns<'b>>, PartStop> {
         let Some(plan) = self.range_plan(model, pattern, permutation, low, high) else {
             return Ok(None);
         };
-        self.columns_of_stacks(model, &plan, permutation, components, budget)
+        self.columns_of_stacks(model, &plan, permutation, components, budget, stop)
     }
 
     /// Whether a statement read in `model` in a graph `graph` admits has a triple term (RDF
@@ -2070,8 +2074,9 @@ impl Snapshot {
         if bound >= 4 || plan.exclude_default_graph || !supported {
             return None;
         }
-        plan.low[bound] = low.raw();
-        plan.high[bound] = high.raw();
+        // Within the pattern's own range there: `AnyNamed` starts past the default graph.
+        plan.low[bound] = plan.low[bound].max(low.raw());
+        plan.high[bound] = plan.high[bound].min(high.raw());
         Some(plan)
     }
 
@@ -2334,14 +2339,15 @@ impl Snapshot {
     /// matching `pattern` in `model`, as columns in `permutation`'s order: what
     /// [`scan_sorted_in`](Self::scan_sorted_in) yields, decoded a block and a column at a
     /// time instead of a quad at a time. `None` where that can't answer: the matches lie
-    /// in several runs or a run with deletions, which must be merged quad by quad, or in
+    /// in several runs or have deletions among them, and must be merged quad by quad, or in
     /// both stacks with columns that can't order them (`Self::columns_of_stacks`); or
     /// the plan needs a post-filter. Decided before anything is charged.
     ///
     /// The columns are charged to `budget` before they are decoded (each stack's rows are
     /// known from its index first), and the result holds exactly their charge: a query's
     /// scan can't decode past its budget (D16-039 F1, F2). Refused, nothing is decoded
-    /// beyond what was charged, and the budget is as it was.
+    /// beyond what was charged, and the budget is as it was. The same where `stop` turns true:
+    /// [`PartStop::Cancelled`], never the columns read so far.
     pub fn scan_columns_in<'b>(
         &self,
         model: ReadModel,
@@ -2349,7 +2355,8 @@ impl Snapshot {
         permutation: Permutation,
         components: &[usize],
         budget: &'b nrese_exec::Budget,
-    ) -> Result<Option<ScanColumns<'b>>, nrese_exec::BudgetExceeded> {
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Option<ScanColumns<'b>>, PartStop> {
         let pattern = self.read_pattern(model, pattern);
         let pattern = &*pattern;
         if self.expanding(model, pattern).is_some() {
@@ -2366,14 +2373,14 @@ impl Snapshot {
         }) {
             return Ok(None);
         }
-        self.columns_of_stacks(model, &plan, permutation, components, budget)
+        self.columns_of_stacks(model, &plan, permutation, components, budget, stop)
     }
 
     /// The columns `components` of the quads matching `plan` in each stack of `model`, each
     /// decoded a block and a column at a time, and merged in `permutation`'s order where
     /// both stacks have matches (they hold no quad twice): asserted and inferred
     /// statements of one pattern, as reasoning gives them. `None` where a stack can't be
-    /// decoded so (several runs, deletions), or where both have matches and the columns
+    /// decoded so (runs to merge), or where both have matches and the columns
     /// can't order them: rows compare on the columns alone, so every column the plan lets
     /// vary must be among them up to the last of them in `permutation`'s order. Every
     /// "can't" is decided before anything is charged.
@@ -2388,7 +2395,11 @@ impl Snapshot {
         permutation: Permutation,
         components: &[usize],
         budget: &'b nrese_exec::Budget,
-    ) -> Result<Option<ScanColumns<'b>>, nrese_exec::BudgetExceeded> {
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Option<ScanColumns<'b>>, PartStop> {
+        if stop() {
+            return Err(PartStop::Cancelled);
+        }
         let matching = Stack::ALL
             .map(|stack| model.includes(stack) && self.data(model).stack(stack).any_plan(plan));
         let order = permutation.order();
@@ -2421,21 +2432,19 @@ impl Snapshot {
         let mut held = nrese_exec::Reservation::new(budget);
         held.charge(bytes(rows).saturating_add(merged))?;
         // Declared after `held`: freed before their charge is released.
-        let mut parts: Vec<Vec<Vec<u64>>> = scans
-            .iter()
-            .map(|scan| {
-                let mut out = vec![Vec::new(); width];
-                scan.decode(&mut out);
-                out
-            })
-            .collect();
+        let mut parts: Vec<Vec<Vec<u64>>> = Vec::with_capacity(scans.len());
+        for scan in &scans {
+            let mut out = vec![Vec::new(); width];
+            scan.decode(&mut out, stop)?;
+            parts.push(out);
+        }
         let columns = match parts.len() {
             0 => vec![Vec::new(); width],
             1 => parts.pop().expect("one part"),
             _ => {
                 let right = parts.pop().expect("two parts");
                 let left = parts.pop().expect("two parts");
-                merge_columns(left, right, permutation, components)
+                merge_columns(left, right, permutation, components, stop)?
             }
         };
         held.resize(columns_bytes(&columns))?;
@@ -3128,12 +3137,14 @@ fn columns_bytes(columns: &[Vec<u64>]) -> usize {
 
 /// Two column sets (`components` of quads), each sorted in `permutation`'s order, merged
 /// into one in that order: rows compared on the components by their place in the order.
+/// `stop` is asked every `POLL_UNITS` rows.
 fn merge_columns(
     left: Vec<Vec<u64>>,
     right: Vec<Vec<u64>>,
     permutation: Permutation,
     components: &[usize],
-) -> Vec<Vec<u64>> {
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Result<Vec<Vec<u64>>, PartStop> {
     let order = permutation.order();
     let mut keys: Vec<usize> = (0..components.len()).collect();
     keys.sort_by_key(|&c| order.iter().position(|&o| o == components[c]));
@@ -3150,7 +3161,12 @@ fn merge_columns(
     };
     let (mut i, mut j) = (0, 0);
     while i < n || j < m {
+        if (i + j).is_multiple_of(nrese_exec::POLL_UNITS as usize) && stop() {
+            return Err(PartStop::Cancelled);
+        }
         let from_left = j == m || (i < n && less(i, j));
+        #[cfg(any(test, all(feature = "witness", debug_assertions)))]
+        crate::witness::add(crate::witness::Site::ColumnRows, 1);
         for (c, column) in out.iter_mut().enumerate() {
             column.push(if from_left { left[c][i] } else { right[c][j] });
         }
@@ -3160,7 +3176,7 @@ fn merge_columns(
             j += 1;
         }
     }
-    out
+    Ok(out)
 }
 
 /// The stored scan's work an upper bound reads before it bounds the stored matches by their

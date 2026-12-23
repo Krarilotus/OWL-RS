@@ -47,6 +47,7 @@ mod replication_apply_tests;
 mod replication_checks_tests;
 mod replication_rounds_tests;
 mod replication_tests;
+mod repository_rules_tests;
 mod rest_repositories_tests;
 mod restart_tests;
 mod retired_rules_tests;

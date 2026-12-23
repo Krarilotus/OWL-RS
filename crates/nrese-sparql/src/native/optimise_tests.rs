@@ -75,9 +75,9 @@ fn each_pass_still_changes_the_shapes_it_applies_to() {
         "SELECT ?x (COUNT(*) AS ?n) WHERE { ?x <http://e/p> ?y . ?y <http://e/q> ?z } GROUP BY ?x";
     type Case = (&'static str, fn(&mut GraphPattern), &'static [&'static str]);
     let cases: [Case; 6] = [
-        // The parser's join of a path and a triple; join-groups puts the scans first.
+        // A path's group joined with a triple after it; join-groups puts the scans first.
         (
-            "SELECT * WHERE { ?a <http://e/p>+ ?b . ?b <http://e/q> ?c }",
+            "SELECT * WHERE { { ?a <http://e/p>+ ?b } ?b <http://e/q> ?c }",
             |_| {},
             &["join-groups"],
         ),

@@ -42,8 +42,6 @@ enum State {
         parser: JsonParserState,
         active: Arc<Context>,
         property: Option<&'static str>,
-        /// Where the document's `@context` stands in the text (empty: it has none).
-        context: Range<usize>,
     },
     Done,
 }
@@ -57,6 +55,8 @@ pub(crate) struct JsonLdParser<'a> {
 /// Everything but the text, so that the text can be borrowed while the rest changes.
 struct Core {
     state: State,
+    /// Where the document's `@context` stands in the text (empty: it has none).
+    context: Range<usize>,
     processor: Processor,
     names: BlankNames,
     base: Option<Arc<Iri<String>>>,
@@ -118,6 +118,7 @@ impl<'a> JsonLdParser<'a> {
             text: text.map_err(|e| Some(syntax(e))),
             core: Core {
                 state: State::Start,
+                context: 0..0,
                 processor: Processor::new(settings.options),
                 names: BlankNames::new(settings.blank_nodes),
                 base: settings.base.map(Arc::new),
@@ -188,7 +189,6 @@ impl Core {
                             parser: parser.state(),
                             active,
                             property: None,
-                            context: 0..0,
                         };
                     }
                     JsonEvent::StartObject => {
@@ -205,7 +205,6 @@ impl Core {
                 parser,
                 active,
                 property,
-                context,
             } => {
                 let mut parser = SliceJsonParser::resume(text, parser);
                 let before = parser.offset();
@@ -227,7 +226,7 @@ impl Core {
                                 let start = value_start(text, before, after, ',');
                                 processing(error).with_statement(SkippedStatement {
                                     span: at(start)..at(after),
-                                    context: text[context.clone()].to_owned(),
+                                    context: text[self.context.clone()].to_owned(),
                                     graph: None,
                                 })
                             });
@@ -238,7 +237,6 @@ impl Core {
                                 parser: parser.state(),
                                 active,
                                 property,
-                                context,
                             };
                         }
                         self.emit(&expanded?);
@@ -257,7 +255,6 @@ impl Core {
         start: usize,
     ) -> Result<(), RdfParseError> {
         let mut context = None;
-        let mut context_at = 0..0;
         let mut others: Vec<(Cow<'_, str>, Range<usize>)> = Vec::new();
         loop {
             match parser.next_event().map_err(syntax)? {
@@ -265,7 +262,7 @@ impl Core {
                     let before = parser.offset();
                     context = parser.next_value().map_err(syntax)?;
                     let after = parser.offset();
-                    context_at = value_start(text, before, after, ':')..after;
+                    self.context = value_start(text, before, after, ':')..after;
                 }
                 JsonEvent::ObjectKey(key) => {
                     let range = parser
@@ -310,7 +307,6 @@ impl Core {
                     parser: graph.state(),
                     active,
                     property: Some("@graph"),
-                    context: context_at,
                 };
                 return Ok(());
             }

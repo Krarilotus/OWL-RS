@@ -395,3 +395,209 @@ fn a_restore_names_every_directory_it_creates() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// A store that archives no log, its backup of revision 1, and one more commit, checkpointed:
+/// its live log is one empty segment that starts at revision 3. Returns the directories of the
+/// store and of its backup.
+fn backup_and_a_later_log() -> (tempfile::TempDir, tempfile::TempDir) {
+    let (data, backups) = (tempdir().unwrap(), tempdir().unwrap());
+    let store = StoreService::new(StoreConfig {
+        checkpoint_after_wal_bytes: 1,
+        ..StoreConfig::on_disk(data.path())
+    })
+    .unwrap();
+    store
+        .execute_update_str("INSERT DATA { <http://example.com/a> <http://example.com/p> 1 }")
+        .unwrap();
+    let _ = store.settle();
+    let dir = backups.path().join("image");
+    assert_eq!(store.backup_image(&dir).unwrap().revision, 1);
+    store
+        .execute_update_str("INSERT DATA { <http://example.com/b> <http://example.com/p> 2 }")
+        .unwrap();
+    let _ = store.settle();
+    drop(store);
+    let log: Vec<_> = fs::read_dir(data.path().join("wal"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(log, [format!("{:020}.wal", 3)], "the live log");
+    (data, backups)
+}
+
+/// A time after every commit of these tests, microseconds since 1970 (the year 2100).
+const LATER: u64 = 4_102_444_800_000_000;
+
+/// Spec (docs/ops/backups.md, point-in-time restore): a restore whose log starts again after
+/// revisions that neither the image nor the log holds is refused, with no limit and with one by
+/// time. It names the missing revisions, and the revision reached as the one to restore up to;
+/// a restore up to that is taken and ends there.
+#[test]
+fn a_restore_whose_log_starts_after_the_next_revision_is_refused() {
+    let (data, backups) = backup_and_a_later_log();
+    let (image, logs) = (backups.path().join("image"), [data.path().join("wal")]);
+    for (name, until_micros) in [("whole", None), ("by-time", Some(LATER))] {
+        let target = backups.path().join(name);
+        match nrese_store::restore_until(&image, &target, &logs, None, until_micros) {
+            Ok((_, revision, _)) => panic!("{name}: restored at revision {revision}"),
+            Err(error) => {
+                let why = error.to_string();
+                assert!(
+                    why.contains("revision 2 may be missing") && why.contains("--until-revision 1"),
+                    "{name}: {why}"
+                );
+            }
+        }
+    }
+    let target = backups.path().join("accepted");
+    let (_, revision, _) =
+        nrese_store::restore_until(&image, &target, &logs, Some(1), None).unwrap();
+    assert_eq!(revision, 1);
+    let store = StoreService::new(StoreConfig::on_disk(&target)).unwrap();
+    assert_eq!((store.current_revision(), count(&store)), (1, 1));
+}
+
+/// Spec (docs/spec/02-storage-and-transactions.md, recovery): a store whose log starts again
+/// after revisions that may be missing opens with the statements it has, and warns of them once.
+/// A restore from the same log is refused.
+#[test]
+fn a_store_whose_log_starts_late_opens_with_a_warning_where_a_restore_is_refused() {
+    let (data, backups) = backup_and_a_later_log();
+    let image = backups.path().join("image");
+    let target = backups.path().join("late");
+    nrese_store::restore_until(&image, &target, &[data.path().join("wal")], Some(1), None).unwrap();
+    let (store, warnings) = nrese_engine::fault_points::warnings_from("revision", || {
+        StoreService::new(StoreConfig::on_disk(&target)).unwrap()
+    });
+    assert_eq!((store.current_revision(), count(&store)), (1, 1));
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].starts_with("revision 2 may be missing"),
+        "{warnings:?}"
+    );
+    drop(store);
+    let (again, logs) = (backups.path().join("again"), [target.join("wal")]);
+    let refused = nrese_store::restore_until(&image, &again, &logs, None, None)
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("revision 2 may be missing"), "{refused}");
+}
+
+/// Spec: the revision to restore up to is the last one reached, which can be after the image's.
+/// Here the archive lacks the segment of revision 3, and the live log starts at 4.
+#[test]
+fn a_restore_over_an_archive_with_a_segment_missing_names_the_revision_it_reached() {
+    let (data, backups) = (tempdir().unwrap(), tempdir().unwrap());
+    let store = StoreService::new(StoreConfig {
+        checkpoint_after_wal_bytes: 1,
+        wal_archive: true,
+        ..StoreConfig::on_disk(data.path())
+    })
+    .unwrap();
+    let image = backups.path().join("image");
+    for n in 1..=3 {
+        store
+            .execute_update_str(&format!(
+                "INSERT DATA {{ <http://example.com/s{n}> <http://example.com/p> {n} }}"
+            ))
+            .unwrap();
+        let _ = store.settle();
+        if n == 1 {
+            assert_eq!(store.backup_image(&image).unwrap().revision, 1);
+        }
+    }
+    drop(store);
+    let logs = [data.path().join("wal-archive"), data.path().join("wal")];
+    fs::remove_file(logs[0].join(format!("{:020}.wal", 3))).unwrap();
+    let refused =
+        nrese_store::restore_until(&image, &backups.path().join("whole"), &logs, None, None)
+            .unwrap_err()
+            .to_string();
+    assert!(
+        refused.contains("revision 3 may be missing") && refused.contains("--until-revision 2"),
+        "{refused}"
+    );
+    let target = backups.path().join("accepted");
+    let (_, revision, _) =
+        nrese_store::restore_until(&image, &target, &logs, Some(2), None).unwrap();
+    assert_eq!(revision, 2);
+}
+
+/// Spec: a commit acknowledged after a restore is there after a checkpoint that couldn't write
+/// its image and a restart. Restored up to its backup's revision, 1, with the store's live log,
+/// which starts at revision 3.
+#[test]
+fn a_commit_after_a_restore_survives_a_checkpoint_that_fails() {
+    let (data, backups) = backup_and_a_later_log();
+    let target = backups.path().join("restored");
+    let logs = [data.path().join("wal")];
+    let image = backups.path().join("image");
+    nrese_store::restore_until(&image, &target, &logs, Some(1), None).unwrap();
+    let store = StoreService::new(StoreConfig {
+        checkpoint_after_wal_bytes: 1,
+        ..StoreConfig::on_disk(&target)
+    })
+    .unwrap();
+    // The next image can't be written: a directory holds the name it is written under.
+    let held = target.join(format!("checkpoint-{:020}.tmp", 2));
+    fs::create_dir(&held).unwrap();
+    store
+        .execute_update_str("INSERT DATA { <http://example.com/c> <http://example.com/p> 3 }")
+        .unwrap();
+    let made = (store.current_revision(), count(&store));
+    let _ = store.settle();
+    drop(store);
+    fs::remove_dir(&held).unwrap();
+    let store = StoreService::new(StoreConfig::on_disk(&target)).unwrap();
+    assert_eq!((store.current_revision(), count(&store)), made);
+}
+
+/// Spec: a store restored over a log that starts late can be backed up and restored like any
+/// other. Its first commit after the restore, revision 2, is written into the segment named 3;
+/// an image of revision 3 with the archive and the live log reaches the last revision, before
+/// and after the archive is pruned up to the image, and an open of the result says as much.
+#[test]
+fn a_store_restored_over_a_late_log_is_backed_up_and_restored_like_any_other() {
+    let (data, backups) = backup_and_a_later_log();
+    let target = backups.path().join("restored");
+    nrese_store::restore_until(
+        &backups.path().join("image"),
+        &target,
+        &[data.path().join("wal")],
+        Some(1),
+        None,
+    )
+    .unwrap();
+    let store = StoreService::new(StoreConfig {
+        checkpoint_after_wal_bytes: 1,
+        wal_archive: true,
+        ..StoreConfig::on_disk(&target)
+    })
+    .unwrap();
+    let image = backups.path().join("second");
+    for n in 2..=5 {
+        store
+            .execute_update_str(&format!(
+                "INSERT DATA {{ <http://example.com/s{n}> <http://example.com/p> {n} }}"
+            ))
+            .unwrap();
+        let _ = store.settle();
+        if n == 3 {
+            assert_eq!(store.backup_image(&image).unwrap().revision, 3);
+        }
+    }
+    drop(store);
+    let logs = [target.join("wal-archive"), target.join("wal")];
+    for pruned in [false, true] {
+        if pruned {
+            let removed = nrese_store::prune_wal_archive(&logs[0], 4).unwrap();
+            assert_eq!(removed, 1, "revision 2's segment");
+        }
+        let again = backups.path().join(format!("again-{pruned}"));
+        let (_, revision, _) =
+            nrese_store::restore_until(&image, &again, &logs, None, None).unwrap();
+        assert_eq!(revision, 5, "pruned: {pruned}");
+        let store = StoreService::new(StoreConfig::on_disk(&again)).unwrap();
+        assert_eq!((store.current_revision(), count(&store)), (5, 5));
+    }
+}

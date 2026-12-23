@@ -8,8 +8,7 @@
 //! - A component needs distinct values where variables are unequal. A variable with at
 //!   least as many values as the component has variables always finds one; the others
 //!   (few values, listed) are searched, smallest first. Before the search, a set of
-//!   pairwise unequal variables (`min_cardinality`) whose values together are fewer is a
-//!   clash at once.
+//!   pairwise unequal variables whose values together are fewer is a clash at once.
 //! - **A clash carries the dependency sets of the constraints it used**: for one
 //!   variable, a minimal subset of its constraints (by deletion); for a component, those
 //!   of the searched variables and the inequalities between them. Backjumping over a
@@ -47,15 +46,9 @@ pub enum Verdict {
     Stopped,
 }
 
-#[derive(Debug, Clone)]
-enum Of {
-    Range(nrese_owl::RangeId),
-    Value(Value),
-}
-
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct Constraint {
-    of: Of,
+    range: nrese_owl::RangeId,
     positive: bool,
     dep: DepSetId,
 }
@@ -88,9 +81,6 @@ const STOP_EVERY: u64 = 4096;
 #[derive(Debug, Clone, Default)]
 pub struct DatatypeTheory {
     constraints: Vec<Vec<Constraint>>,
-    /// Per variable: the variable it was merged into (itself if none), and the merge's
-    /// dependency set.
-    merged: Vec<(u32, DepSetId)>,
     unequal: Vec<(u32, u32, DepSetId)>,
 }
 
@@ -105,32 +95,13 @@ struct Values {
 impl DatatypeTheory {
     pub fn clear(&mut self) {
         self.constraints.clear();
-        self.merged.clear();
         self.unequal.clear();
     }
 
     pub fn var(&mut self) -> DataVar {
         let id = self.constraints.len() as u32;
         self.constraints.push(Vec::new());
-        self.merged.push((id, DepSetId::EMPTY));
         DataVar(id)
-    }
-
-    pub fn len(&self) -> usize {
-        self.constraints.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.constraints.is_empty()
-    }
-
-    /// `var` is the value (a literal's).
-    pub fn add_literal(&mut self, var: DataVar, value: Value, dep: DepSetId) {
-        self.constraints[var.0 as usize].push(Constraint {
-            of: Of::Value(value),
-            positive: true,
-            dep,
-        });
     }
 
     /// `var` is in `range` (`positive`) or not.
@@ -142,78 +113,20 @@ impl DatatypeTheory {
         dep: DepSetId,
     ) {
         self.constraints[var.0 as usize].push(Constraint {
-            of: Of::Range(range),
+            range,
             positive,
             dep,
         });
     }
 
+    /// `a` and `b`, two variables, differ (the tableau clashes on a value unequal to itself).
     pub fn add_not_equal(&mut self, a: DataVar, b: DataVar, dep: DepSetId) {
+        debug_assert_ne!(a, b, "two variables");
         self.unequal.push((a.0, b.0, dep));
     }
 
-    /// `a` and `b` are one value, by `dep`.
-    pub fn merge(&mut self, a: DataVar, b: DataVar, dep: DepSetId, deps: &mut DepSets) {
-        let (ra, da) = self.find(a.0, deps);
-        let (rb, db) = self.find(b.0, deps);
-        if ra != rb {
-            let d = deps.union(dep, da);
-            let d = deps.union(d, db);
-            self.merged[rb as usize] = (ra, d);
-        }
-    }
-
-    /// The variable `v` stands for, with what the merges on the way depend on.
-    fn find(&self, mut v: u32, deps: &mut DepSets) -> (u32, DepSetId) {
-        let mut dep = DepSetId::EMPTY;
-        while self.merged[v as usize].0 != v {
-            let (to, d) = self.merged[v as usize];
-            dep = deps.union(dep, d);
-            v = to;
-        }
-        (v, dep)
-    }
-
-    /// The connected components of the inequalities, over the variables merges leave.
-    pub fn components(&self, deps: &mut DepSets) -> Vec<Vec<DataVar>> {
-        let n = self.constraints.len();
-        let mut parent: Vec<u32> = (0..n as u32).map(|v| self.find(v, deps).0).collect();
-        fn root(parent: &mut [u32], mut v: u32) -> u32 {
-            while parent[v as usize] != v {
-                let p = parent[v as usize];
-                parent[v as usize] = parent[p as usize];
-                v = p;
-            }
-            v
-        }
-        for &(a, b, _) in &self.unequal {
-            let (ra, rb) = (root(&mut parent, a), root(&mut parent, b));
-            if ra != rb {
-                parent[ra.max(rb) as usize] = ra.min(rb);
-            }
-        }
-        let mut groups: std::collections::BTreeMap<u32, Vec<DataVar>> = Default::default();
-        for v in 0..n as u32 {
-            if self.find(v, deps).0 == v {
-                groups
-                    .entry(root(&mut parent, v))
-                    .or_default()
-                    .push(DataVar(v));
-            }
-        }
-        groups.into_values().collect()
-    }
-
-    /// The fewest distinct values `component` needs: the size of a set of pairwise
-    /// unequal variables in it (found greedily, so a lower bound of the largest).
-    pub fn min_cardinality(&self, component: &[DataVar], deps: &mut DepSets) -> u64 {
-        let local = self.local(component, deps);
-        local.clique().len() as u64
-    }
-
-    /// The inequalities within `component`, between representatives, over the
-    /// component's indexes.
-    fn local(&self, component: &[DataVar], deps: &mut DepSets) -> Local {
+    /// The inequalities within `component`, over the component's indexes.
+    fn local(&self, component: &[DataVar]) -> Local {
         let index: HashMap<u32, usize> = component
             .iter()
             .enumerate()
@@ -224,40 +137,13 @@ impl DatatypeTheory {
             adjacent: vec![HashSet::new(); component.len()],
         };
         for &(a, b, d) in &self.unequal {
-            let (ra, da) = self.find(a, deps);
-            let (rb, db) = self.find(b, deps);
-            if let (Some(&i), Some(&j)) = (index.get(&ra), index.get(&rb)) {
-                let d = deps.union(d, da);
-                local.edges.push((i, j, deps.union(d, db)));
+            if let (Some(&i), Some(&j)) = (index.get(&a), index.get(&b)) {
+                local.edges.push((i, j, d));
                 local.adjacent[i].insert(j);
                 local.adjacent[j].insert(i);
             }
         }
         local
-    }
-
-    /// Per representative, the variables merged into it with the merges' dependencies.
-    fn members(&self, deps: &mut DepSets) -> HashMap<u32, Vec<(u32, DepSetId)>> {
-        let mut out: HashMap<u32, Vec<(u32, DepSetId)>> = HashMap::new();
-        for w in 0..self.constraints.len() as u32 {
-            let (r, d) = self.find(w, deps);
-            out.entry(r).or_default().push((w, d));
-        }
-        out
-    }
-
-    /// The constraints of a representative: its own and its merged variables', with the
-    /// merges' dependencies.
-    fn constraints_of(&self, members: &[(u32, DepSetId)], deps: &mut DepSets) -> Vec<Constraint> {
-        let mut out = Vec::new();
-        for &(w, d) in members {
-            for c in &self.constraints[w as usize] {
-                let mut c = c.clone();
-                c.dep = deps.union(c.dep, d);
-                out.push(c);
-            }
-        }
-        out
     }
 
     fn values(constraints: &[Constraint], ranges: &Ranges) -> Values {
@@ -268,20 +154,7 @@ impl DatatypeTheory {
             limited: None,
         };
         for c in constraints {
-            let eval: Eval = match &c.of {
-                Of::Value(value) => {
-                    let s = ValueSet::single(value);
-                    Eval {
-                        over: s.clone(),
-                        under: s,
-                        approximate: None,
-                        limited: None,
-                        foreign_over: false,
-                        foreign_under: false,
-                    }
-                }
-                Of::Range(r) => ranges.eval(*r).clone(),
-            };
+            let eval: Eval = ranges.eval(c.range).clone();
             let eval = if c.positive { eval } else { eval.not() };
             if v.over.combines(&eval.over) {
                 v.over = v.over.intersection(&eval.over);
@@ -327,11 +200,6 @@ impl DatatypeTheory {
             .fold(DepSetId::EMPTY, |acc, c| deps.union(acc, c.dep))
     }
 
-    /// Whether the variables of `component` can take values (never stopped).
-    pub fn check(&self, component: &[DataVar], ranges: &Ranges, deps: &mut DepSets) -> Verdict {
-        self.check_until(component, ranges, deps, &|| false)
-    }
-
     /// Whether the variables of `component` can take values; the search for distinct
     /// values asks `stop` from time to time whether to give up.
     pub fn check_until(
@@ -344,24 +212,16 @@ impl DatatypeTheory {
         let n = component.len() as u64;
         let mut approximate: Option<String> = None;
         let mut limited: Option<String> = None;
-        let members = self.members(deps);
-        let mut vars: Vec<(Vec<Constraint>, Values)> = Vec::with_capacity(component.len());
+        let mut vars: Vec<(&[Constraint], Values)> = Vec::with_capacity(component.len());
         for &DataVar(v) in component {
-            let constraints =
-                self.constraints_of(members.get(&v).map_or(&[][..], Vec::as_slice), deps);
-            let values = Self::values(&constraints, ranges);
+            let constraints = self.constraints[v as usize].as_slice();
+            let values = Self::values(constraints, ranges);
             if values.over.is_empty() {
-                return Verdict::Clash(Self::empty_core(&constraints, ranges, deps));
+                return Verdict::Clash(Self::empty_core(constraints, ranges, deps));
             }
             vars.push((constraints, values));
         }
-        let local = self.local(component, deps);
-        for &(a, b, d) in &local.edges {
-            if a == b {
-                // Merged into one and unequal.
-                return Verdict::Clash(d);
-            }
-        }
+        let local = self.local(component);
         // A variable is certain if its subset has a value for everyone, uncertain
         // otherwise where it is approximated.
         for (_, values) in &vars {
@@ -385,7 +245,7 @@ impl DatatypeTheory {
             let mut d = DepSetId::EMPTY;
             for (i, (constraints, _)) in vars.iter().enumerate() {
                 if within(i) {
-                    for c in constraints {
+                    for c in *constraints {
                         d = deps.union(d, c.dep);
                     }
                 }
@@ -397,13 +257,15 @@ impl DatatypeTheory {
             }
             d
         };
-        // Pairwise unequal variables with fewer values among them than they are.
+        // Pairwise unequal variables with fewer values among them than they are. Past the patterns
+        // one set holds the search below finds that: each of them has fewer values than that.
         let clique = local.clique();
         if clique.len() > 1 {
-            let union = clique
-                .iter()
-                .fold(ValueSet::empty(), |u, &i| u.union(&vars[i].1.over));
-            if union.count().below(clique.len() as u64) {
+            let union = clique.iter().try_fold(ValueSet::empty(), |u, &i| {
+                let over = &vars[i].1.over;
+                u.combines(over).then(|| u.union(over))
+            });
+            if union.is_some_and(|u| u.count().below(clique.len() as u64)) {
                 let set: HashSet<usize> = clique.into_iter().collect();
                 return Verdict::Clash(core(&|i| set.contains(&i), deps));
             }
@@ -468,19 +330,12 @@ impl DatatypeTheory {
         &self,
         component: &[DataVar],
         ranges: &Ranges,
-        deps: &mut DepSets,
         stop: &dyn Fn() -> bool,
     ) -> Option<Vec<Value>> {
-        let members = self.members(deps);
-        let local = self.local(component, deps);
-        if local.edges.iter().any(|&(a, b, _)| a == b) {
-            return None;
-        }
+        let local = self.local(component);
         let mut lists: Vec<(usize, Vec<Value>)> = Vec::with_capacity(component.len());
         for (i, &DataVar(v)) in component.iter().enumerate() {
-            let constraints =
-                self.constraints_of(members.get(&v).map_or(&[][..], Vec::as_slice), deps);
-            let values = Self::values(&constraints, ranges);
+            let values = Self::values(&self.constraints[v as usize], ranges);
             let list = values.under.sample(local.adjacent[i].len() + 1);
             if list.is_empty() {
                 return None;
