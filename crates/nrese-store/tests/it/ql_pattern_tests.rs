@@ -1348,6 +1348,30 @@ fn two_searches_nodes_with_one_anonymous_successor_are_one_node() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Spec (docs/design/ql-rewriting.md §2, docs/ops/http-api.md, Full-text search): a score belongs to
+/// the node it is written on. `?z` has no search and `:s` no stored score, so there is no row, also
+/// where the rewriting makes `?z` and the search's node one.
+const SCORE_OF_ANOTHER: &str = "?x luc:idx \"alpha\" ; :p _:m . ?z :p _:m ; luc:score ?r";
+
+#[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+fn a_score_of_another_node_stays_its_own_where_a_lateral_gives_the_word() {
+    let pattern = SCORE_OF_ANOTHER.replace("\"alpha\"", "?w");
+    let text =
+        format!("SELECT ?x ?z ?r WHERE {{ VALUES ?w {{ \"alpha\" }} LATERAL {{ {pattern} }} }}");
+    assert_eq!(told(":s a :C .", &text).0, 0);
+}
+
+#[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+fn a_score_of_another_node_stays_its_own_where_a_lateral_repeats_its_text() {
+    let text = format!(
+        "SELECT ?x ?z ?r WHERE {{ {{ {SCORE_OF_ANOTHER} }} UNION {{ VALUES ?z {{ :none }}
+        LATERAL {{ ?q luc:idx \"none\" . ?z luc:score ?r }} }} }}"
+    );
+    assert_eq!(told(":s a :C .", &text).0, 0);
+}
+
 /// Spec (docs/design/ql-rewriting.md §2): a label on both sides of a `BIND` is one existential, also
 /// where the `BIND` draws a value, which neither side reads.
 #[test]
