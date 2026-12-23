@@ -420,6 +420,27 @@ fn a_conclusion_that_defines_a_datatype_once_more_is_not_excused_by_the_premise(
     ]);
 }
 
+/// `owl:topDataProperty` may only be a superproperty (§11.2, Table 5). A conclusion that uses it
+/// in a restriction is not well-formed itself, also where the premise states the same one, which
+/// the two then share. Beside such a premise nothing is told.
+#[test]
+fn a_misplaced_top_data_property_is_not_excused_by_the_premise() {
+    let states = |class: &str| {
+        format!(
+            "owl:topDataProperty a owl:DatatypeProperty . {class} rdfs:subClassOf
+             [ a owl:Restriction ; owl:onProperty owl:topDataProperty ;
+               owl:someValuesFrom xsd:integer ] ."
+        )
+    };
+    let premise = format!("{INCONSISTENT} {}", states(":P"));
+    answers(&[
+        (&premise, &states(":N"), "unknown", "inconsistent"),
+        (&premise, ":y a :Q .", "unknown", "inconsistent"),
+        (INCONSISTENT, &states(":N"), "unknown", "inconsistent"),
+        (INCONSISTENT, ":y a :Q .", "entailed", "inconsistent"),
+    ]);
+}
+
 /// Structural Specification §§5.6.2 and 11.2: conclusion blanks are fresh
 /// individuals and repeats within a document name the same individual. Two
 /// named attachments on one conclusion blank fail admission, whereas two
