@@ -265,6 +265,175 @@ fn limits_stop_the_joins_early() {
     );
 }
 
+/// A LIMIT without ORDER BY computes an expression, and reads a pattern under an OPTIONAL, for
+/// the rows it gives alone.
+#[test]
+fn limits_stop_an_expression_and_the_pattern_under_an_optional() {
+    let engine = engine();
+    // The rows given, and those read and computed for them.
+    for (query, given, made, binds) in [
+        (
+            "SELECT ?s (STR(?l) AS ?t) WHERE { ?s e:label ?l } LIMIT 1",
+            1,
+            1,
+            true,
+        ),
+        (
+            "SELECT * WHERE { ?s e:label ?l BIND(STR(?l) AS ?t) } LIMIT 2 OFFSET 3",
+            2,
+            5,
+            true,
+        ),
+        ("ASK { ?s e:label ?l BIND(STR(?l) AS ?t) }", 1, 1, true),
+        (
+            "SELECT * WHERE { ?s e:label ?l OPTIONAL { ?s e:kind ?k } } LIMIT 1",
+            1,
+            1,
+            false,
+        ),
+    ] {
+        let text = format!("PREFIX e: <{EX}> {query}");
+        let parsed = SparqlParser::new().parse_query(&text).unwrap();
+        let explained =
+            explain_query(&engine.snapshot(), &parsed, &QueryOptions::default()).unwrap();
+        let steps = &explained.steps;
+        assert_eq!(explained.rows, given, "{query}: {steps:#?}");
+        let made_by = |operator: &str| {
+            let step = steps.iter().find(|s| s.operator == operator);
+            step.map(|s| s.rows)
+        };
+        assert_eq!(made_by("limit pushdown"), Some(made), "{query}: {steps:#?}");
+        assert_eq!(
+            made_by("bind"),
+            binds.then_some(made),
+            "{query}: {steps:#?}"
+        );
+        assert!(steps.iter().all(|s| s.rows <= made), "{query}: {steps:#?}");
+    }
+}
+
+/// A LIMIT, and an ASK, read of a UNION no more than the arms that bring enough rows, and of the
+/// first no more rows than they need.
+#[test]
+fn a_limit_reads_the_arms_of_a_union_that_bring_enough() {
+    let engine = engine();
+    let arms = "{ ?s e:label ?o } UNION { ?s e:kind ?k }";
+    for (query, given, made) in [
+        (format!("SELECT * WHERE {{ {arms} }} LIMIT 1"), 1, 1),
+        (
+            format!("SELECT * WHERE {{ {arms} }} LIMIT 2 OFFSET 3"),
+            2,
+            5,
+        ),
+        (
+            format!("SELECT * WHERE {{ {arms} BIND(STR(?o) AS ?t) }} LIMIT 1"),
+            1,
+            1,
+        ),
+        (format!("ASK {{ {arms} }}"), 1, 1),
+    ] {
+        let steps = steps(&engine, &query);
+        let answer = steps.first().map(|s| s.rows);
+        assert_eq!(answer, Some(given), "{query}: {steps:#?}");
+        let read = steps.iter().filter(|s| s.operator == "limit pushdown");
+        let read: Vec<u64> = read.map(|s| s.rows).collect();
+        assert_eq!(read, [made], "{query}: {steps:#?}");
+        let second = steps
+            .iter()
+            .any(|s| s.operator != "union" && s.detail.contains("kind"));
+        assert!(!second, "{query}: {steps:#?}");
+        assert!(steps.iter().all(|s| s.rows <= made), "{query}: {steps:#?}");
+    }
+}
+
+/// Spec: SPARQL 1.1 §16.1: SELECT returns the variables it names, `*` all in scope; one a solution
+/// leaves unbound is in the results' header, and not in its row (Results JSON §3.2.1, §3.2.2).
+/// Whoever reads the answer sees the same under a LIMIT that needs one arm of a UNION alone.
+#[test]
+fn the_answer_names_the_variables_of_every_arm_of_a_union_under_a_limit() {
+    let engine = engine();
+    let arms = "{ ?s e:label ?o } UNION { ?s e:kind ?k }";
+    for (query, names, bound) in [
+        (
+            format!("SELECT * {{ {arms} }} LIMIT 1"),
+            vec!["k", "o", "s"],
+            vec!["o", "s"],
+        ),
+        (format!("SELECT ?k {{ {arms} }} LIMIT 1"), vec!["k"], vec![]),
+        (
+            format!("SELECT ?k ?s {{ {arms} }} LIMIT 1"),
+            vec!["k", "s"],
+            vec!["s"],
+        ),
+    ] {
+        let text = format!("PREFIX e: <{EX}> {query}");
+        let parsed = SparqlParser::new().parse_query(&text).unwrap();
+        let mut out = Vec::new();
+        nrese_sparql::write_results(
+            &engine.snapshot(),
+            &parsed,
+            &QueryOptions::default(),
+            nrese_sparql::ResultsFormat::Json,
+            None,
+            &mut out,
+        )
+        .unwrap()
+        .unwrap();
+        let answer: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        // In what order `*` names them is open.
+        let mut head: Vec<&str> = (answer["head"]["vars"].as_array().unwrap().iter())
+            .map(|name| name.as_str().unwrap())
+            .collect();
+        head.sort_unstable();
+        assert_eq!(head, names, "{query}");
+        let rows = answer["results"]["bindings"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{query}");
+        let mut given: Vec<&String> = rows[0].as_object().unwrap().keys().collect();
+        given.sort();
+        assert_eq!(given, bound, "{query}");
+    }
+}
+
+/// docs/ops/config-reference.md, The result cache: a query that shares a part with an earlier one
+/// is answered from memory. So is a page far down, and one of a join, where making its rows anew
+/// would cost more.
+#[test]
+fn a_page_far_down_or_of_a_join_reuses_the_expressions_of_the_page_before() {
+    let engine = engine();
+    for (body, offset) in [
+        ("?s e:label ?l", 1000),
+        ("?s e:knows ?o . ?o e:label ?l", 0),
+        ("{ ?s e:label ?l } UNION { ?s e:kind ?l }", 1000),
+        (
+            "{ ?s e:knows ?o . ?o e:label ?l } UNION { ?s e:label ?l }",
+            0,
+        ),
+    ] {
+        let cache = std::sync::Arc::new(nrese_sparql::ResultCache::new(16 << 20).admitting_all());
+        let options = QueryOptions {
+            result_cache: Some(cache),
+            ..QueryOptions::default()
+        };
+        let page = |offset: usize| {
+            let text = format!(
+                "PREFIX e: <{EX}> SELECT ?s (STR(?l) AS ?t) WHERE {{ {body} }} LIMIT 10 OFFSET {offset}"
+            );
+            let query = SparqlParser::new().parse_query(&text).unwrap();
+            explain_query(&engine.snapshot(), &query, &options).unwrap()
+        };
+        page(offset);
+        let next = page(offset + 10);
+        assert_eq!(next.rows, 10);
+        assert!(
+            next.steps
+                .iter()
+                .any(|s| s.operator == "bind" && s.cache == Some("hit")),
+            "{body}: {:#?}",
+            next.steps
+        );
+    }
+}
+
 /// Closures by components: `p+` and `p*` through strongly connected components; `COUNT`
 /// of a closure from the components' sizes (YAGO q08: 11,432 -> 24 ms).
 #[test]

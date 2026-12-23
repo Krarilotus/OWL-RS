@@ -1154,14 +1154,14 @@
         "description": "`GET /api/v1/replication/status`.",
         "properties": {
           "checked": {
-            "description": "A replica's: whether a round has come to its verdict since this server started,\napplied or stopped following. Until one has, the checks that stop it following\nhaven't run since the start: a replica that had stopped following is ready again\nafter a restart, and its first round, run at once, checks it again.",
+            "description": "A replica's: whether a round has come to its verdict since this server started:\napplied, or found it out of line (`diverged`). Until one has, the checks of that\nhaven't run since the start: a replica that had stopped following is ready again\nafter a restart, and its first round, run at once, checks it again.",
             "type": [
               "boolean",
               "null"
             ]
           },
           "diverged": {
-            "description": "Set when this replica stopped following: at its primary's latest revision its counts\ndiffer from the primary's, the primary's latest revision is before its own, or the\nprimary's records don't continue its dictionary. It isn't ready, and starts again from\nan empty data directory.",
+            "description": "Set when this replica stopped following: at its primary's latest revision its counts\ndiffer from the primary's, the primary's latest revision is before its own, or the\nprimary's records don't continue its dictionary. It isn't ready, and starts again from\nan empty data directory. Set too while the primary's log doesn't hold its next revision:\nit isn't ready, but goes on asking, and the next round that succeeds clears it.",
             "type": [
               "string",
               "null"
@@ -1371,6 +1371,13 @@
           "reasoning": {
             "description": "The reasoning mode in effect.",
             "type": "string"
+          },
+          "reasons_with": {
+            "description": "In words, what a repository with rules of its own reasons with: whose mode, and whether\nthe server's rules apply. Absent without such rules.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "settings": {
             "oneOf": [
@@ -5447,7 +5454,7 @@
             "description": "No user rules"
           }
         },
-        "summary": "Removes the repository's user rules (administrators); its reasoning stays, but a\n`custom` repository (the rules alone) returns to the server's.",
+        "summary": "Removes the repository's user rules (administrators). A mode it names stays, but for\n`custom` (the rules alone); without one it reasons as the server does, with the server's\nrules.",
         "tags": [
           "reasoning"
         ]
@@ -5556,7 +5563,7 @@
             "description": "Rules that don't compile: the first problem, with its line and column; nothing changed"
           }
         },
-        "summary": "Replaces the repository's user rules (administrators). They are compiled before they are\nstored, and take effect at once (the inferences recomputed). A GraphDB ruleset is the\nwhole program; Notation3 rules add to the repository's ruleset. A repository without\nreasoning of its own gets what the rules need: `custom` for a ruleset, else the\nreasoning it has now.",
+        "summary": "Replaces the repository's user rules (administrators). They are compiled before they are\nstored, and take effect at once (the inferences recomputed). The mode the\nrepository names decides what they are, not the file's format: with `custom` the whole\nprogram, with any other mode added to its ruleset. Where it names none, Notation3 rules join\nthe server's mode, in place of the server's rules (alone on a server without reasoning), and\na GraphDB ruleset, a whole program of its own, runs alone: the repository becomes `custom`.",
         "tags": [
           "reasoning"
         ]

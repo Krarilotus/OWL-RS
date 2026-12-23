@@ -121,6 +121,9 @@ pub enum SemanticPart {
     /// 2026): the equality module stands in for the rules that say what those say, whatever
     /// their names (`equality_rules`), not for the rules so named.
     EqualityRules,
+    /// Consistency rules of one name. 1 (22 Dec 2026): each counts its own clashes, where one
+    /// binding of two was one clash.
+    DenialsOfOneName,
     /// OWL 2 QL's closure checks (prp-asyp, prp-irp, prp-pdw, cls-nothing2, cax-dw), which
     /// a store adds to `owl2-ql`'s rules with either consistency setting.
     ClosureDenials,
@@ -132,6 +135,7 @@ impl SemanticPart {
         match self {
             Self::GuardsOverClasses => ("guards-over-classes", 1),
             Self::EqualityRules => ("equality-rules", 1),
+            Self::DenialsOfOneName => ("denials-of-one-name", 1),
             Self::ClosureDenials => ("closure-denials", 1),
         }
     }
@@ -466,7 +470,7 @@ pub const OWL_HORST: &[&str] = &[
 /// Under the Direct Semantics that is every element; materialised, every term used as
 /// an individual: a class's member, either end of an object property, a data property's
 /// subject, a declared named individual. Without them OWL2Bench QL's q01 (`?x :knows ?y`)
-/// missed the 3,677 pairs `a :knows a` (GraphDB's 5,104 rows; office batch B, 5 October
+/// missed the 3,677 pairs `a :knows a`, each individual with itself (5 October
 /// 2026).
 pub const OWL2_QL_OWN: &str = r#"
 prp-refl-c: (?p rdf:type owl:ReflexiveProperty), (?x rdf:type ?c), (?c rdf:type owl:Class)
