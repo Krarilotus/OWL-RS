@@ -310,6 +310,10 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   datatype map, so where an ontology's data ranges leave out every datatype of the map, neither
   `complete` nor `sound-only` can be relied on: an answer or a report can hold what doesn't
   follow, and a write that is consistent can be refused.
+- <a id="unnamed-unions-changed"></a>With `reasoner.unnamed_classes = "skip"`, a write that changes which
+  unnamed unions are left out is judged with the memberships from before it: a write that
+  contradicts the data can be accepted, and the store says so only after the inferences are
+  rebuilt.
 - Under `reasoner.equality = "compact"`, three cases are checked less than under the default
   (`representatives`) and `replicate`. Where they matter, use the default
   ([`reasoner.equality`](ops/config-reference.md#reasoner.equality)).
