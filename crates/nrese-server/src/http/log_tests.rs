@@ -56,13 +56,18 @@ impl Log {
 
 /// Spec (docs/ops/http-api.md, the 500 row): a server's fault is logged once, with its cause,
 /// under the id its answer carries: with `HEAD` too, where an answer stays as written, and for
-/// what the framework answers on its own, whose text is cut short. A line break in a cause
-/// starts no line. A refusal that is expected isn't logged.
+/// what the framework answers on its own, whose text is cut short; where that text isn't read,
+/// the line says so. A line break in a cause starts no line, and a long cause is cut. A refusal
+/// that is expected isn't logged.
 #[tokio::test]
 async fn a_500_is_logged_once_under_its_answers_id() {
     let long = format!("first\nsecond {}", "x".repeat(10_000));
     let app = Router::new()
         .route("/fault", get(|| async { ApiError::internal("disk\nfull") }))
+        .route(
+            "/long-fault",
+            get(|| async { ApiError::internal("y".repeat(100_000)) }),
+        )
         .route(
             "/framework",
             get(|| async { (StatusCode::INTERNAL_SERVER_ERROR, long) }),
@@ -81,9 +86,10 @@ async fn a_500_is_logged_once_under_its_answers_id() {
     for (method, uri, cause) in [
         (Method::GET, "/fault", Some(r"disk\nfull")),
         (Method::HEAD, "/fault", Some(r"disk\nfull")),
+        (Method::GET, "/long-fault", Some("yyy")),
         (Method::GET, "/framework", Some(r"first\nsecond xxx")),
-        (Method::HEAD, "/framework", Some("")),
-        (Method::GET, "/verbatim", Some("")),
+        (Method::HEAD, "/framework", Some("no cause told")),
+        (Method::GET, "/verbatim", Some("no cause told")),
         (Method::GET, "/busy", None),
     ] {
         let request = Request::builder()
@@ -102,8 +108,9 @@ async fn a_500_is_logged_once_under_its_answers_id() {
         let line = &lines[0];
         assert!(line.contains("ERROR"), "{method} {uri}: {line}");
         assert!(line.contains("\"req-1\""), "{method} {uri}: {line}");
-        assert!(line.contains(cause), "{method} {uri}: {line}");
-        assert!(line.len() < 1_000, "{method} {uri}: {} bytes", line.len());
+        let detail = format!("detail=\"{cause}");
+        assert!(line.contains(&detail), "{method} {uri}: {line}");
+        assert!(line.len() < 1_300, "{method} {uri}: {} bytes", line.len());
     }
 }
 
@@ -122,7 +129,8 @@ enum Then {
 }
 
 /// Spec: an answer that the server's fault breaks off after its head went out is logged once,
-/// with the cause: its client sees a cut connection alone, and no status can tell it any more.
+/// with the cause, cut if long: its client sees a cut connection alone, and no status can tell
+/// it any more.
 /// One that ends, one that a limit stops, and one whose client stops reading or leaves log
 /// nothing.
 #[tokio::test]
@@ -161,7 +169,10 @@ async fn an_answer_a_fault_breaks_off_is_logged_with_its_cause() {
                 write(b"a row")?;
                 match then {
                     Then::Ends => Ok(()),
-                    Then::Fails => Err(ApiError::internal("a page is gone")),
+                    Then::Fails => Err(ApiError::internal(format!(
+                        "a page is gone: {}",
+                        "y".repeat(100_000)
+                    ))),
                     Then::Limited => Err(ApiError::timeout("too slow")),
                     // More than the channel holds.
                     Then::Stalls => (0..64).try_for_each(|_| write(&[b'x'; 1 << 16])),
@@ -201,10 +212,11 @@ async fn an_answer_a_fault_breaks_off_is_logged_with_its_cause() {
             "{then:?}: {lines:?}"
         );
         assert!(
-            lines
-                .iter()
-                .all(|line| line.contains("ERROR") && line.contains("a page is gone")),
-            "{then:?}: {lines:?}"
+            lines.iter().all(|line| line.contains("ERROR")
+                && line.contains("a page is gone")
+                && line.len() < 1_300),
+            "{then:?}: {} bytes",
+            lines.concat().len()
         );
     }
 }

@@ -35,7 +35,7 @@ const UNDECIDED: &str = "PREFIX : <urn:ex:> PREFIX owl: <http://www.w3.org/2002/
 
 /// What this thread logs at `ERROR`, on which the test's runtime runs every task.
 #[derive(Clone, Default)]
-struct Log(Arc<Mutex<Vec<u8>>>);
+pub(crate) struct Log(Arc<Mutex<Vec<u8>>>);
 
 impl std::io::Write for Log {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -49,20 +49,25 @@ impl std::io::Write for Log {
 }
 
 impl Log {
-    fn start() -> (Self, tracing::subscriber::DefaultGuard) {
-        let log = Self::default();
-        let writer = log.clone();
+    /// What writes the threads' lines to this log whose default it is.
+    pub(crate) fn dispatch(&self) -> tracing::Dispatch {
+        let writer = self.clone();
         let subscriber = tracing_subscriber::fmt()
             .with_max_level(tracing::Level::ERROR)
             .with_ansi(false)
             .with_writer(move || writer.clone())
             .finish();
-        let guard = tracing::subscriber::set_default(subscriber);
+        tracing::Dispatch::new(subscriber)
+    }
+
+    fn start() -> (Self, tracing::dispatcher::DefaultGuard) {
+        let log = Self::default();
+        let guard = tracing::dispatcher::set_default(&log.dispatch());
         (log, guard)
     }
 
     /// The lines since the last call.
-    fn lines(&self) -> Vec<String> {
+    pub(crate) fn lines(&self) -> Vec<String> {
         let bytes = std::mem::take(&mut *self.0.lock().expect("the log"));
         let text = String::from_utf8(bytes).expect("the log is text");
         text.lines().map(str::to_owned).collect()
@@ -170,6 +175,75 @@ async fn a_quarantined_servers_probes_leave_a_fault_alone_in_the_log() -> TestRe
     Ok(())
 }
 
+/// An ill-typed literal in a ranged property: the rules find a violation, and the OWL 2 QL
+/// assessment, which decides, can't tell.
+const ILL_TYPED: &str = "INSERT DATA {
+    <urn:d> a <http://www.w3.org/2002/07/owl#DatatypeProperty> ;
+        <http://www.w3.org/2000/01/rdf-schema#range> <http://www.w3.org/2001/XMLSchema#integer> .
+    <urn:x> <urn:d> \"abc\"^^<http://www.w3.org/2001/XMLSchema#integer> }";
+
+/// Spec (docs/spec/reasoning-semantics.md, consistency): with the OWL 2 QL assessment on, its
+/// verdict decides whether a store is in quarantine, not the violations the rules find. A
+/// rebuild tells a quarantine where there is one: not where an undecided verdict is only
+/// marked, and with the violations where it is refused.
+#[tokio::test]
+async fn a_rebuild_tells_no_quarantine_where_the_store_stays_ready() -> TestResult {
+    for policy in [UndecidedPolicy::Mark, UndecidedPolicy::Refuse] {
+        let refused = policy == UndecidedPolicy::Refuse;
+        let config = StoreConfig {
+            gates_undecided: policy,
+            ..StoreConfig::in_memory()
+        };
+        let store = Arc::new(StoreService::new(
+            config.with_ql_consistency(QlConsistency::On),
+        )?);
+        unreasoned(Arc::clone(&store), ILL_TYPED);
+        let ql = ReasonerService::new(ReasonerConfig::for_mode(ReasoningMode::Owl2Ql));
+        let _pipeline = MutationPipeline::new(Arc::clone(&store), Arc::new(ql));
+        let (log, _guard) = Log::start();
+        let report = store.rematerialise(nrese_reasoner::rulesets::Ruleset::Owl2Ql)?;
+        assert_eq!(report.violations, 1, "setup");
+        assert_eq!(store.is_quarantined(), refused, "setup");
+        let lines = log.lines();
+        assert_eq!(lines.len(), usize::from(refused), "{lines:?}");
+        for line in lines {
+            for told in ["in quarantine", "violations=1", "owl2-ql"] {
+                assert!(line.contains(told), "{told}: {line}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Spec: a repository whose rules change to ones under which it is in quarantine is told so
+/// once, by the change.
+#[tokio::test]
+async fn a_change_of_rules_that_ends_in_quarantine_tells_it_once() -> TestResult {
+    let config = StoreConfig {
+        gates_undecided: UndecidedPolicy::Refuse,
+        ..StoreConfig::in_memory()
+    };
+    for (data, reasoning) in [(CLASH, "owl2-rl"), (UNDECIDED, "owl2-ql")] {
+        let state = test_state_with_store_config(
+            config.clone().with_ql_consistency(QlConsistency::On),
+            PolicyConfig::default(),
+            ReasonerConfig::for_mode(ReasoningMode::Rdfs),
+        )?;
+        unreasoned(state.store(), data);
+        let (log, _guard) = Log::start();
+        let settings = RepositorySettings {
+            reasoning: Some(reasoning.to_owned()),
+            ..RepositorySettings::default()
+        };
+        state.repositories().change("nrese", settings)?;
+        assert!(state.store().is_quarantined(), "setup: {reasoning}");
+        let lines = log.lines();
+        assert_eq!(lines.len(), 1, "{reasoning}: {lines:?}");
+        assert!(lines[0].contains("in quarantine"), "{lines:?}");
+    }
+    Ok(())
+}
+
 /// Spec: a repository in quarantine is told in the log once, with the cause, by the rebuild
 /// that finds it and by each later start, which rebuilds nothing: for a clash of the rules and
 /// for an OWL 2 QL assessment that stays undecided where that is refused, for the default
@@ -186,7 +260,7 @@ async fn a_quarantine_is_told_once_by_the_rebuild_and_once_by_a_later_start() ->
             "nrese",
             ReasoningMode::Owl2Ql,
             UNDECIDED,
-            "undecided",
+            "do not establish a consistency verdict",
         ),
     ] {
         let dir = tempfile::tempdir()?;
@@ -222,7 +296,9 @@ async fn a_quarantine_is_told_once_by_the_rebuild_and_once_by_a_later_start() ->
             let lines = log.lines();
             let told = lines.len() == 1
                 && lines[0].contains("in quarantine")
-                && lines[0].to_lowercase().contains(cause)
+                && lines[0].contains(cause)
+                && lines[0].contains("ruleset=")
+                && lines[0].contains("violations=")
                 && (rebuilds || lines[0].contains(id));
             if !told {
                 wrong.push(format!("{what}, {when}: {lines:?}"));
