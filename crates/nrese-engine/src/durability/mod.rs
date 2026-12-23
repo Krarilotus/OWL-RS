@@ -340,6 +340,8 @@ impl Durable {
         let mut integers_in_dictionary = loaded.as_ref().map(|l| l.integers_in_dictionary);
         // Whether the store is raised: what its checkpoint says, then each segment kept.
         let mut raised = loaded.as_ref().map(|l| l.raised);
+        // A restore's log may be another copy's: what that says is asked of these statements.
+        let of_log = restoring && raised == Some(false);
         let before_9 = loaded.as_ref().is_some_and(|l| l.before_9);
         // The store's commit clock: the checkpoint's, then every logged time, covered or not.
         let mut store_clock = loaded.as_ref().map_or(0, |l| l.clock_micros);
@@ -653,11 +655,7 @@ impl Durable {
             if kept {
                 newest = Some(path);
                 let empty = contents.records.is_empty();
-                // An empty segment given to a restore may be another copy's: it says nothing
-                // of the statements here.
-                if !(restoring && empty) {
-                    raised = contents.raised.or(raised);
-                }
+                raised = contents.raised.or(raised);
                 let next = version.revision.max(follows).saturating_add(1);
                 late = (empty && *first > next).then_some(*first);
                 follows = if empty { 0 } else { *first };
@@ -696,21 +694,21 @@ impl Durable {
                 tracing::warn!("{why}");
             }
         }
-        // The format from here on, chosen before anything is written.
+        // The format from here on, chosen before a commit or a checkpoint is written.
         version.dictionary_len = dictionary.len();
         let mut needs_conversion = false;
         let raise = match (config.format, raised) {
-            (StoreFormat::Earlier, _) => false,
-            (StoreFormat::AsFound, found) => found == Some(true),
-            (StoreFormat::Raised, Some(false)) if before_9 => {
+            (StoreFormat::Earlier, _) | (StoreFormat::AsFound, None | Some(false)) => false,
+            (StoreFormat::AsFound, _) if !of_log => true,
+            (StoreFormat::Raised, None | Some(true)) => true,
+            _ if before_9 => {
                 tracing::warn!(dir = %root.display(), "the store has a checkpoint of a format before 9: it is opened as it is, and brought to the new format by the first open after its next checkpoint");
                 false
             }
-            (StoreFormat::Raised, Some(false)) => {
+            _ => {
                 (version, needs_conversion) = holds_convertible(version, dictionary)?;
                 !needs_conversion
             }
-            (StoreFormat::Raised, _) => true,
         };
         dictionary.set_raised(raise);
         // What was recovered is durable before a new commit is acknowledged (F5): replayed
