@@ -5,10 +5,11 @@ use nrese_exec::{Envelope, IdTable};
 use nrese_rdf::{GraphName, Literal, NamedNode, Quad, Variable};
 use nrese_sparql_syntax::algebra::{Expression, Function};
 
-use super::super::expr::{Evaluator, Refused};
+use super::super::expr::Evaluator;
 use super::super::{FilterMask, Solutions, fast};
 use super::*;
 use crate::QueryEvaluationError;
+use crate::results::Refused;
 
 fn patterns(limit: usize) -> (Envelope, Patterns) {
     let envelope = Envelope::new(Some(limit), None);

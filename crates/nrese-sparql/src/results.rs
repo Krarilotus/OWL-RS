@@ -75,6 +75,36 @@ impl From<nrese_engine::SearchRefused> for QueryEvaluationError {
     }
 }
 
+/// What a request would build past a limit of this engine.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Refused {
+    /// A triple term past the ceiling.
+    TermTooDeep(nrese_rdf::TermTooDeep),
+    /// A pattern past one of its limits.
+    Pattern(crate::value::PatternLimit),
+    /// The memory a pattern needs.
+    Memory(nrese_exec::BudgetExceeded),
+    /// Nothing: the request was stopped before a pattern it needs, so values are missing.
+    Stopped,
+}
+
+impl From<nrese_rdf::TermTooDeep> for Refused {
+    fn from(refused: nrese_rdf::TermTooDeep) -> Self {
+        Self::TermTooDeep(refused)
+    }
+}
+
+impl From<Refused> for QueryEvaluationError {
+    fn from(refused: Refused) -> Self {
+        match refused {
+            Refused::TermTooDeep(refused) => Self::TermTooDeep(refused),
+            Refused::Pattern(limit) => Self::Pattern(limit),
+            Refused::Memory(refused) => Self::MemoryLimit(refused),
+            Refused::Stopped => Self::Cancelled,
+        }
+    }
+}
+
 /// A flag a running query checks; cancelling it stops the query at its next check.
 #[derive(Debug, Clone, Default)]
 pub struct CancellationToken(Arc<AtomicBool>);

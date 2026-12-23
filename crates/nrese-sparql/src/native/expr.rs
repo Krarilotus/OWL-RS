@@ -24,11 +24,12 @@ use nrese_xsd::{
 
 use super::calendar;
 use super::numeric::{Numeric, Operator};
-use super::pattern::{Pattern, PatternError, PatternLimit, Patterns};
+use super::pattern::{Pattern, PatternError, Patterns};
 use super::value::{
     Value, boolean_term, canonical, compare_rel, effective_boolean, equals, is_lang_string,
     parse_integer,
 };
+use crate::results::Refused;
 
 /// True if the native evaluator implements every node of `expr`.
 pub(crate) fn supported(expr: &Expression) -> bool {
@@ -141,36 +142,6 @@ pub struct Evaluator {
     /// The first thing past a limit the request would build ([`Refused`]): it fails the
     /// request whole.
     refused: OnceLock<Refused>,
-}
-
-/// What a request would build past a limit of this engine.
-#[derive(Debug, Clone, Copy)]
-pub(super) enum Refused {
-    /// A triple term past the ceiling ([`Evaluator::triple`]).
-    TermTooDeep(nrese_rdf::TermTooDeep),
-    /// A pattern past one of its limits.
-    Pattern(PatternLimit),
-    /// The memory a pattern needs.
-    Memory(nrese_exec::BudgetExceeded),
-    /// Nothing: the request was stopped before a pattern it needs, so values are missing.
-    Stopped,
-}
-
-impl From<nrese_rdf::TermTooDeep> for Refused {
-    fn from(refused: nrese_rdf::TermTooDeep) -> Self {
-        Self::TermTooDeep(refused)
-    }
-}
-
-impl From<Refused> for crate::QueryEvaluationError {
-    fn from(refused: Refused) -> Self {
-        match refused {
-            Refused::TermTooDeep(refused) => Self::TermTooDeep(refused),
-            Refused::Pattern(limit) => Self::Pattern(limit),
-            Refused::Memory(refused) => Self::MemoryLimit(refused),
-            Refused::Stopped => Self::Cancelled,
-        }
-    }
 }
 
 /// A triple term of `subject`, `predicate` and `object`, or the refusal where it would nest

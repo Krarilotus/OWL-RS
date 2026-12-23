@@ -2434,7 +2434,7 @@ impl<'a> Context<'a> {
     /// `error`, or the stop that came before it: the values missing since may have led to it.
     fn cause(&self, error: NativeError) -> NativeError {
         match self.evaluator.refusal() {
-            Some(expr::Refused::Stopped) => QueryEvaluationError::Cancelled.into(),
+            Some(crate::results::Refused::Stopped) => QueryEvaluationError::Cancelled.into(),
             _ => error,
         }
     }
