@@ -121,6 +121,9 @@ pub enum SemanticPart {
     /// 2026): the equality module stands in for the rules that say what those say, whatever
     /// their names (`equality_rules`), not for the rules so named.
     EqualityRules,
+    /// Consistency rules of one name. 1 (22 Dec 2026): each counts its own clashes, where one
+    /// binding of two was one clash.
+    DenialsOfOneName,
     /// OWL 2 QL's closure checks (prp-asyp, prp-irp, prp-pdw, cls-nothing2, cax-dw), which
     /// a store adds to `owl2-ql`'s rules with either consistency setting.
     ClosureDenials,
@@ -132,6 +135,7 @@ impl SemanticPart {
         match self {
             Self::GuardsOverClasses => ("guards-over-classes", 1),
             Self::EqualityRules => ("equality-rules", 1),
+            Self::DenialsOfOneName => ("denials-of-one-name", 1),
             Self::ClosureDenials => ("closure-denials", 1),
         }
     }
