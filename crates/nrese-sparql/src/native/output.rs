@@ -31,6 +31,13 @@ const BLOCKS_PER_THREAD: usize = 4;
 const SMALL_BUFFER_ROWS: usize = 64;
 /// Cell count up to which rows are written directly without allocating a per-block `IdMap`.
 const SMALL_UNCACHED_CELLS: usize = 32;
+
+/// Whether `rows` rows of `width` cells are written with an `IdMap` and a list of their keys:
+/// one row alone asks for each key once, and hardly for a value again.
+fn cached(rows: usize, width: usize) -> bool {
+    rows > 1 && rows.saturating_mul(width) > SMALL_UNCACHED_CELLS
+}
+
 /// Maximum number of variables whose JSON object keys fit inline on the stack.
 const INLINE_KEY_VARS: usize = 16;
 /// Stack byte budget for packed JSON object keys (`"var":`).
@@ -238,7 +245,7 @@ impl DirectResults<'_> {
     }
 
     /// Appends the rows `rows` of `table` (`keys`: each column's JSON object key when
-    /// `self.format == ResultsFormat::Json`; `found`: the same as a list, or empty).
+    /// `self.format == ResultsFormat::Json`; `found`: the same as a list, where [`cached`]).
     fn rows(
         &self,
         table: &IdTable,
@@ -269,7 +276,7 @@ impl DirectResults<'_> {
             }
             return;
         }
-        if rows.len().saturating_mul(width) > SMALL_UNCACHED_CELLS {
+        if cached(rows.len(), width) {
             self.write_rows::<true>(table, rows, width, keys, found, buffer);
         } else {
             self.write_rows::<false>(table, rows, width, keys, found, buffer);
@@ -324,9 +331,9 @@ impl DirectResults<'_> {
                         continue;
                     }
                     if json {
-                        buffer.extend_from_slice(match found.get(column) {
-                            Some(&key) if CACHED => key,
-                            _ => keys.key(column),
+                        buffer.extend_from_slice(match CACHED {
+                            true => found[column],
+                            false => keys.key(column),
                         });
                     }
                     if CACHED {
@@ -415,9 +422,7 @@ impl DirectResults<'_> {
             } else {
                 JsonKeys::Empty
             };
-            // The keys of an answer that asks for each many times are found once.
-            let many = rows > 1 && rows.saturating_mul(vars.len()) > SMALL_UNCACHED_CELLS;
-            let found: Vec<&[u8]> = match json && many {
+            let found: Vec<&[u8]> = match json && cached(rows, vars.len()) {
                 true => (0..vars.len()).map(|column| keys.key(column)).collect(),
                 false => Vec::new(),
             };
