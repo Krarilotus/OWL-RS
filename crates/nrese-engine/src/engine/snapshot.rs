@@ -2397,6 +2397,9 @@ impl Snapshot {
         budget: &'b nrese_exec::Budget,
         stop: &(dyn Fn() -> bool + Sync),
     ) -> Result<Option<ScanColumns<'b>>, PartStop> {
+        if stop() {
+            return Err(PartStop::Cancelled);
+        }
         let matching = Stack::ALL
             .map(|stack| model.includes(stack) && self.data(model).stack(stack).any_plan(plan));
         let order = permutation.order();
@@ -2429,14 +2432,12 @@ impl Snapshot {
         let mut held = nrese_exec::Reservation::new(budget);
         held.charge(bytes(rows).saturating_add(merged))?;
         // Declared after `held`: freed before their charge is released.
-        let mut parts: Vec<Vec<Vec<u64>>> = scans
-            .iter()
-            .map(|scan| {
-                let mut out = vec![Vec::new(); width];
-                scan.decode(&mut out, stop)?;
-                Ok(out)
-            })
-            .collect::<Result<_, PartStop>>()?;
+        let mut parts: Vec<Vec<Vec<u64>>> = Vec::with_capacity(scans.len());
+        for scan in &scans {
+            let mut out = vec![Vec::new(); width];
+            scan.decode(&mut out, stop)?;
+            parts.push(out);
+        }
         let columns = match parts.len() {
             0 => vec![Vec::new(); width],
             1 => parts.pop().expect("one part"),
