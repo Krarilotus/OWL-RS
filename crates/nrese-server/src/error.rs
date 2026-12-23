@@ -178,11 +178,6 @@ impl IntoResponse for ApiError {
 
 impl ApiError {
     pub(crate) fn render(self, publications: Option<PublicationEffect>) -> Response {
-        // Server faults are logged once, here; the request span carries the request id,
-        // which the response returns in `x-request-id` and the problem in `request_id`.
-        if let Self::Internal(detail) = &self {
-            tracing::error!(%detail, "request failed on the server side");
-        }
         if let Self::Rejected {
             kind,
             detail,
@@ -300,6 +295,7 @@ impl ApiError {
         } else {
             kind(status)
         };
+        let fault = (status == StatusCode::INTERNAL_SERVER_ERROR).then(|| Fault(detail.clone()));
         let mut response = problem(
             status,
             &ProblemJson {
@@ -320,6 +316,9 @@ impl ApiError {
                 header::WWW_AUTHENTICATE,
                 HeaderValue::from_static(challenge),
             );
+        }
+        if let Some(fault) = fault {
+            response.extensions_mut().insert(fault);
         }
         if rights_changed {
             let retry = HeaderValue::from_static("1");
@@ -375,6 +374,10 @@ fn incomplete_answer(answer: &nrese_store::IncompleteAnswer) -> Response {
     );
     response
 }
+
+/// The cause of the 500 that carries it, for the log (`http::problems`).
+#[derive(Debug, Clone)]
+pub(crate) struct Fault(pub(crate) String);
 
 /// Marks an error status whose body must stay as written: the plain-text profile for
 /// SPARQL parse errors, for clients that show the message as text, and the readiness

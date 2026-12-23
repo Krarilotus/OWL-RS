@@ -549,6 +549,11 @@ impl Catalog {
             MutationPipeline::new(Arc::new(store), Arc::new(effective.reasoner(&reasoner))),
             default_settings,
         );
+        default
+            .pipeline
+            .read()
+            .store()
+            .log_quarantine(DEFAULT_REPOSITORY);
         let root = matches!(template.mode, StoreMode::OnDisk)
             .then(|| template.data_dir.join("repositories"));
         let repositories = Self {
@@ -697,10 +702,9 @@ impl Catalog {
             }
         }
         store.log_shacl_gate_state(id);
-        Ok(Repository::new(
-            MutationPipeline::new(Arc::new(store), Arc::new(reasoner)),
-            settings,
-        ))
+        let pipeline = MutationPipeline::new(Arc::new(store), Arc::new(reasoner));
+        pipeline.store().log_quarantine(id);
+        Ok(Repository::new(pipeline, settings))
     }
 
     /// Where repository `id`'s settings are kept (`None` in memory).

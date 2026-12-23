@@ -1660,6 +1660,17 @@ impl StoreService {
         (claim.consistency(), report, quarantined)
     }
 
+    /// Logs at the start of `repository` that it is in quarantine, and why, unless a rebuild
+    /// since the store's open has.
+    pub(crate) fn log_quarantine(&self, repository: &str) {
+        let (consistency, undecided, quarantined) = self.undecided_report();
+        if quarantined && self.last_materialisation().is_none() {
+            let causes = undecided.map(|report| report.reason.causes);
+            let told = "the store is in quarantine until it is repaired";
+            tracing::error!(repository, ?consistency, ?causes, "{told}");
+        }
+    }
+
     fn disposition_at(
         &self,
         snapshot: &Snapshot,
@@ -1688,7 +1699,6 @@ impl StoreService {
     }
 
     fn quarantined_at(&self, snapshot: &Snapshot, claim: &Claim) -> bool {
-        use crate::ConsistencyStatus::{Inconsistent, Undecided};
         let held = Certificate::assessment(snapshot, self.config.replica).held;
         if claim.ql_report().is_none() {
             return held;
@@ -1698,11 +1708,17 @@ impl StoreService {
                 .is_some_and(|record| record.state.ruleset.contains("+custom:"));
         rule_held
             || PublicationBasis::of(snapshot).is_some_and(|basis| basis.ql_held)
-            || match claim.consistency() {
-                Inconsistent { .. } => true,
-                Undecided { .. } => self.dispose(Route::Published) == Disposition::Quarantined,
-                _ => false,
-            }
+            || self.ql_quarantines(claim.consistency())
+    }
+
+    /// Whether an OWL 2 QL assessment that ends in `status` quarantines what it is of.
+    fn ql_quarantines(&self, status: crate::ConsistencyStatus) -> bool {
+        use crate::ConsistencyStatus::{Inconsistent, Undecided};
+        match status {
+            Inconsistent { .. } => true,
+            Undecided { .. } => self.dispose(Route::Published) == Disposition::Quarantined,
+            _ => false,
+        }
     }
 
     fn ql_constructs(snapshot: &Snapshot) -> Option<Vec<UndecidedConstruct>> {
@@ -4349,6 +4365,7 @@ impl StoreService {
         let generation = self.supports.generation();
         // A new stack starts the rewriting anew.
         let certificate = self.certificate(state.clone(), facts, &generation, None);
+        let ql_quarantine = ql.clone().filter(|ql| self.ql_quarantines(ql.status()));
         let ql = ql.map(|ql| (ql, base.asserted_identity()));
         let receipt = self.rebuild_receipt();
         let record = self.read_basis(Some(certificate), generation, ql, None, receipt);
@@ -4383,6 +4400,9 @@ impl StoreService {
                 violations_at_least,
                 "the data is inconsistent: the store is in quarantine until it is repaired"
             );
+        } else if let Some(ql) = ql_quarantine {
+            let ruleset = rules.name();
+            tracing::error!(%ruleset, report = ?ql.report(), "the store is in quarantine until it is repaired");
         }
         tracing::info!(
             ruleset = %rules.name(),

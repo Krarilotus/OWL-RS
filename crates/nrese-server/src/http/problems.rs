@@ -2,33 +2,37 @@
 //! as `ApiError`, which writes the document; what the framework answers on its own (no
 //! route, a method the route doesn't take, a body its extractors reject) comes as plain
 //! text and is wrapped here the same way. Every document gets the request's id, the one
-//! the response carries in `x-request-id` and the logs in the request span, so a client
-//! (the console, its CLI) can show it and an operator can find the request.
+//! the response carries in `x-request-id`, so a client (the console, its CLI) can show it. A
+//! 500 is logged here, once, under that id, so an operator can find its cause.
 
-use axum::http::{HeaderValue, Method, header};
+use axum::http::{HeaderValue, Method, StatusCode, header, response::Parts};
 use axum::response::Response;
 use serde_json::{Map, Value};
 use tower_http::request_id::{MakeRequestId, MakeRequestUuid};
 
-use crate::error::{Own, PROBLEM_JSON, Verbatim, kind, problem};
+use crate::error::{Fault, Own, PROBLEM_JSON, Verbatim, kind, problem};
 
 /// The framework's messages are short: a body beyond this isn't a message, and only its
 /// status is reported. The server's own documents ([`Own`]) are read whole: what one holds
 /// (a refusal's values, a justification) is what it wrote, at any size.
 const MAX_BODY: usize = 64 * 1024;
 
+/// The bytes logged of an id, which can be a client's text, and of a framework's message.
+const MAX_LOGGED: usize = 128;
+
 /// A response mapped on its way out (`map_response`, outside the request id's propagation):
 /// an answer that isn't an error passes untouched, and an error reads the id its response
 /// carries, so no request pays for the id but the errors.
 pub(crate) async fn problems(method: Method, response: Response) -> Response {
     let status = response.status();
-    if !(status.is_client_error() || status.is_server_error())
-        || method == Method::HEAD
-        || response.extensions().get::<Verbatim>().is_some()
-    {
+    if !(status.is_client_error() || status.is_server_error()) {
         return response;
     }
     let (mut parts, body) = response.into_parts();
+    if method == Method::HEAD || parts.extensions.get::<Verbatim>().is_some() {
+        log_fault(&parts, b"");
+        return Response::from_parts(parts, body);
+    }
     let id = request_id(&mut parts);
     let documented = parts
         .headers
@@ -37,6 +41,7 @@ pub(crate) async fn problems(method: Method, response: Response) -> Response {
     let own = parts.extensions.get::<Own>().is_some();
     let limit = if own { usize::MAX } else { MAX_BODY };
     let bytes = axum::body::to_bytes(body, limit).await.ok();
+    log_fault(&parts, bytes.as_deref().unwrap_or_default());
     // The server's own document passes as it was written, its request id appended: never
     // decoded and written again, which would hold two more copies of it, uncharged.
     if own
@@ -70,6 +75,21 @@ pub(crate) async fn problems(method: Method, response: Response) -> Response {
         .insert(header::CONTENT_TYPE, HeaderValue::from_static(PROBLEM_JSON));
     let (_, body) = problem(status, &document).into_parts();
     Response::from_parts(parts, body)
+}
+
+/// Logs a 500 under the id its answer carries: with its [`Fault`], or for one the framework
+/// answered on its own with its message, `text`. Both escaped, so that neither starts a line.
+fn log_fault(parts: &Parts, text: &[u8]) {
+    if parts.status != StatusCode::INTERNAL_SERVER_ERROR {
+        return;
+    }
+    let cut =
+        |text: &[u8]| String::from_utf8_lossy(&text[..text.len().min(MAX_LOGGED)]).into_owned();
+    let id = parts.headers.get("x-request-id");
+    let request_id = cut(id.map_or(b"", HeaderValue::as_bytes));
+    let fault = parts.extensions.get::<Fault>();
+    let detail = fault.map_or_else(|| cut(text), |fault| fault.0.clone());
+    tracing::error!(?request_id, ?detail, "request failed on the server side");
 }
 
 /// The id an error answer carries, in its `x-request-id` and its document alike. A client's id
@@ -134,7 +154,7 @@ fn framework(status: axum::http::StatusCode, text: &str) -> Map<String, Value> {
 mod tests {
     use axum::Router;
     use axum::body::Body;
-    use axum::http::{Request, StatusCode};
+    use axum::http::Request;
     use axum::response::IntoResponse;
     use axum::routing::get;
     use tower::util::ServiceExt;
