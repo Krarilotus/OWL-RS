@@ -110,7 +110,8 @@ impl StoreService {
         let aside = self.config().data_dir.join(DIR).join("converted.partial");
         let written = self
             .rewrite(&mut tx, &base, &aside, &mut done)
-            .and_then(|()| Ok(done.shacl = self.violations(&tx)?));
+            .and_then(|()| self.violations(&tx))
+            .map(|shacl| done.shacl = shacl);
         if written.is_err() || done.converted == 0 {
             // Never the originals of anything: a full disk gets its room back.
             let _ = fs::remove_file(&aside);

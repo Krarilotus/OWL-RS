@@ -38,8 +38,14 @@ fn settings(literal: &str) -> RepositorySettings {
     }
 }
 
+/// The catalogue in `dir`, its stores holding what they held: what a rule's constant matches is
+/// asked of the literal as it was stored, not of the plain string an open makes of it.
 fn open(dir: &Path) -> Result<Catalog, CatalogError> {
-    let store = StoreService::new(StoreConfig::on_disk(dir)).expect("store");
+    let config = StoreConfig {
+        convert_language_strings: false,
+        ..StoreConfig::on_disk(dir)
+    };
+    let store = StoreService::new(config).expect("store");
     Catalog::open(store, ReasonerService::new(ReasonerConfig::default()))
 }
 
