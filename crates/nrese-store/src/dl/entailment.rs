@@ -844,6 +844,12 @@ pub(crate) fn admit_and_prepare(
                 .and_then(|mut poll| nrese_owl::membership_within(o, terms, &mut poll))
                 .map_err(|_| Entailed::from(Stopped::Time))?;
             js.release(memo_bytes);
+            let defines = (o.axioms.iter().zip(&origin)).any(|(axiom, from)| {
+                matches!(
+                    (axiom, from),
+                    (Axiom::DatatypeDefinition(..), Origin::Conclusion)
+                )
+            });
             let blocks_j = |d: &Diagnostic| match *d {
                 Diagnostic::AnonymousIndividual { node, axioms, .. } => {
                     // Fresh blank identities make a witnessless finding on a conclusion blank its own.
@@ -855,10 +861,11 @@ pub(crate) fn admit_and_prepare(
                             && conclusion.anonymous.contains(&node))
                 }
                 // The premise's own, which its check has weighed. An undefined datatype's axiom is
-                // only the first to name it.
+                // only the first to name it. Any other finding may be a definition's of the
+                // conclusion, whichever axiom it gives.
                 Diagnostic::GlobalRestriction { term, axiom, what } => {
                     let named = [UNDEFINED, UNJUDGED].contains(&what);
-                    !named && matches!(origin[axiom], Origin::Conclusion)
+                    !named && (defines || matches!(origin[axiom], Origin::Conclusion))
                         || !premise.diagnostics.iter().any(|p| {
                             matches!(*p, Diagnostic::GlobalRestriction { term: t, what: w, .. }
                                 if (t, w) == (term, what))
