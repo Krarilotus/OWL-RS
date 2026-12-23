@@ -1013,8 +1013,8 @@ if [[ $mode =~ ^(windows|stack|push|quick|nightly)$ ]] && [ -z "${NRESE_ON_BUILD
   fi
   bash scripts/lib/fleet-gate.sh "$mode" "$list" "$tree" "$list_hash" "$identity" "$where" "$push_commit" "${push_base:-}"
   case $? in
-    0) ran=$(cat "$where")
-       [ -n "$ran" ] || { echo "where the gate ran can't be read: no $mode pass" >&2; exit 75; }
+    0) IFS= read -r ran < "$where" && [ -n "$ran" ] \
+         || { echo "where the gate ran can't be read whole: no $mode pass" >&2; exit 75; }
        [ "$mode" != push ] || gate_list_keep "$list" "$list_hash"
        [[ $ran != *" lane=borrowed"* ]] || key="$key borrowed"  # marked (scripts/lib/gate-key.sh)
        gate_record "$key" "$on$ran"; exit 0 ;;
