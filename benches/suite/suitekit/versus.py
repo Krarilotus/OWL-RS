@@ -12,11 +12,11 @@ what it was to do (manifest `plans`: queries, timed executions, views, how answe
 4. both sides seen by the client that acknowledges at once (prompt.csv);
 5. answers captured, and that view's own prompt-answers.json has a verdict for every planned query on both sides;
 6. the side that leads has a usable time for each planned execution and a right answer to every planned query; the other may
-   have failed on a query, on record;
+   have answered a query wrong, or have failed on it in every run, on record in its rows;
 7. no answer of either side that deviates, is unqualified, unchecked or missing.
 
-A pair without any plan whose attempts all ran whole (a record from before them, a rule engine's own times, a benchmark's own driver) is judged by its
-rows alone, says "no receipt" and never leads.
+A pair without any plan whose attempts all ran whole (a record from before them, a rule engine's own times, a benchmark's
+own driver) is judged by its rows alone, says "no receipt" and never leads.
 
     versus(directory)   the entries of one suite run (results.csv, answers.json beside it), or
                         of a batch: the runs in it pooled (a queue job's chunks, one
@@ -212,20 +212,23 @@ def planned(run: Path) -> dict[str, dict]:
             for i in invocations for cell, plan in (i.get("plans") or {}).items() for r in [(i.get("cells") or {}).get(cell) or {}]}
 
 
-def gaps(rows: list[dict], plan: dict, runs: int, leads: bool) -> set[str]:
-    """The queries of a side without exactly one usable time for each planned execution; one that failed on record passes,
-    unless the side leads."""
-    had, failed = Counter(), set()
+def performed(rows: list[dict], plan: dict, runs: int) -> tuple[set[str], set[str], set[str]]:
+    """A side's queries: those with exactly one usable time for each planned execution and no failure; those that failed on
+    record in every run and never succeeded; and those no plan names."""
+    had, ok, failed = Counter(), set(), set()
     for r in rows:
         if r["task"] == "query" and not r["item"].startswith("clients-") and (r.get("cache") or "-") in ("off", "-"):
-            key = str(r["run"]), r["item"], str(r["repeat"])
             if r["status"] != "ok":
-                failed.add(key[:2])
-            elif key[2] != "0":
-                had[key] += 0 <= float(r["ms"] or "nan") < float("inf")
-    due = {(str(run + 1), q, str(n + 1)) for run in range(runs) for q in plan["queries"] for n in range(plan["repeats"])}
-    return ({key[1] for key in due | set(had) if had[key] != (key in due) and (leads or key[:2] not in failed)}
-            | ({q for _, q in failed} if leads else set()))
+                failed.add((r["item"], str(r["run"])))
+                continue
+            ok.add(r["item"])
+            if str(r["repeat"]) != "0":
+                had[r["item"], str(r["run"]), str(r["repeat"])] += 0 <= float(r["ms"] or "nan") < float("inf")
+    each = [str(run + 1) for run in range(runs)]
+    whole = {q for q in plan["queries"] if not any((q, run) in failed for run in each) and {k: n for k, n in had.items() if k[0] == q}
+             == {(q, run, str(n + 1)): 1 for run in each for n in range(plan["repeats"])}}
+    lost = {q for q in plan["queries"] if q not in ok and all((q, run) in failed for run in each)}
+    return whole, lost, (ok | {q for q, _ in failed}) - set(plan["queries"])
 
 
 def missed(runs: list[Path], cells: dict[str, dict | None], rows: dict[str, list[dict]], answered: dict[str, dict[str, set]],
@@ -247,18 +250,21 @@ def missed(runs: list[Path], cells: dict[str, dict | None], rows: dict[str, list
     if plan["answers"] != "captured":
         return "answers checked by counts only"
     for who, own in rows.items():
-        # The leader is right on every query; the other may be wrong, or have failed, where that is what its verdict says.
-        known = {"ok", "reference"} | (set() if who == leader else {"wrong", "incomplete", "unsupported"})
-        short = sorted({q for q in plan["queries"] if not answered[who][q] or answered[who][q] - known}
-                       | gaps(own, plan, runs_asked, who == leader))
+        # The leader is right on every query; the other may be wrong, or have failed where its rows say so.
+        whole, lost, strange = performed(own, plan, runs_asked)
+        right, failed = {"ok", "reference"} | (set() if who == leader else {"wrong"}), {"incomplete", "unsupported"}
+        short = sorted(strange | {q for q in plan["queries"] if not (found := answered[who][q]) or not (
+            q in whole and found <= right or who != leader and q in lost and found <= failed)})
         if short:
             return f"no lead without a checked answer and every time: {', '.join(short[:6])} ({who})"
     return ""
 
 
 def seen(entry: dict) -> str:
-    """What stands beside the entry's verdict wherever it is shown (an entry from before the views: a plain client's)."""
-    return {"prompt": "", "-": " (no receipt)"}.get(entry.get("client"), " (plain client, no receipt)")
+    """What stands beside the entry's verdict wherever it is shown: nothing but a lead goes unmarked."""
+    if entry.get("lead") is True or entry.get("client") == "prompt" and entry["verdict"] not in ("win", "loss"):
+        return ""
+    return {"prompt": " (no lead)", "-": " (no receipt)"}.get(entry.get("client"), " (plain client, no receipt)")
 
 
 def versus(directory: Path, home_turfs: dict[str, str] | None = None) -> list[dict]:
