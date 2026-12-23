@@ -1648,6 +1648,8 @@ struct Context<'a> {
     /// where its mode is decided: every fold of a join's inputs then keeps their written order
     /// ([`Context::fold_inputs`]), so that no reordered rows leave such a call unmade.
     calls_required: bool,
+    /// Whether an `EXISTS` pattern is being evaluated ([`Context::exists_eval`]).
+    in_exists: Cell<bool>,
     /// [`QueryOptions::cross_chunk_rows`].
     cross_chunk_rows: usize,
     /// [`QueryOptions::stream_rows`].
@@ -1870,6 +1872,7 @@ impl<'a> Context<'a> {
             as_written,
             draws: true,
             calls_required: false,
+            in_exists: Cell::new(false),
             spatial_rewrite: !options.geosparql_stated_only,
             cross_chunk_rows: options.cross_chunk_rows.unwrap_or(CROSS_CHUNK_ROWS).max(1),
             stream_rows: options.stream_rows,
@@ -2487,8 +2490,8 @@ impl<'a> Context<'a> {
     /// at least `limit` rows if there are as many, else all. The limit goes down to where
     /// rows are made: a basic graph pattern stops joining once it has enough
     /// ([`Context::bgp`]), an OPTIONAL needs only `limit` rows of its left side (a left join
-    /// keeps every left row), a projection passes it through. Anything else is evaluated
-    /// whole.
+    /// keeps every left row; not of a vector search, which ranks them all), a projection
+    /// passes it through. Anything else is evaluated whole.
     fn eval_limited(&self, pattern: &GraphPattern, limit: usize) -> NativeResult<Solutions> {
         match pattern {
             GraphPattern::Project { inner, variables } => {
@@ -2499,8 +2502,21 @@ impl<'a> Context<'a> {
                 left,
                 right,
                 expression,
-            } if !self.as_written => {
-                let left = self.eval_limited(left, limit)?;
+            } if !self.as_written
+                && !matches!(&**right, GraphPattern::Service { name, .. } if vectors::is_search(name)) =>
+            {
+                let mut left = self.eval_limited(left, limit)?;
+                // A call is given the rows it is asked for, and no more.
+                if let GraphPattern::Service {
+                    name,
+                    inner,
+                    silent,
+                } = &**right
+                {
+                    left.table.slice(0, Some(limit));
+                    let attach = federation::Attach::Optional(expression.as_ref());
+                    return self.service_attached(name, inner, *silent, left, attach);
+                }
                 self.optional(left, right, expression.as_ref())
             }
             GraphPattern::Bgp { .. } => {
