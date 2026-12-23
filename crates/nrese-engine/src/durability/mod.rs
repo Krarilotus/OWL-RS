@@ -25,6 +25,8 @@ pub(crate) mod fault;
 #[cfg(test)]
 mod first_use_tests;
 #[cfg(test)]
+mod late_log_tests;
+#[cfg(test)]
 mod link_tests;
 mod lock;
 #[cfg(test)]
