@@ -892,8 +892,7 @@ impl StoreService {
         service.dl.bounds.set_kept(dl_kept);
         // Under the writer slot, as every change of the certificate (Q06 remainder, invariant C).
         #[allow(clippy::disallowed_methods)] // the record and its marker, a replica's too
-        let tx = service.engine.transaction_for_record();
-        service.engine.check_writable()?;
+        let tx = service.engine.transaction_for_marker()?;
         let writer = tx.writer().expect("a transaction holds the writer slot");
         if service.engine.snapshot().revision() != before {
             service.forget_marker(writer)?;
@@ -1842,12 +1841,10 @@ impl StoreService {
 
     /// Forgets what the inferred stack is exact for, taking the writer slot to do so: no
     /// rematerialisation certifies it meanwhile. Never call it under the slot (it isn't
-    /// reentrant): a holder calls `Self::invalidate_held`. On a Rayon pool thread that finds
-    /// the slot held it panics, as [`nrese_engine::Engine::transaction`] does.
+    /// reentrant): a holder calls `Self::invalidate_held`.
     pub fn invalidate_reasoning(&self) -> StoreResult<()> {
         #[allow(clippy::disallowed_methods)] // the record and its marker, a replica's too
-        let tx = self.engine.transaction_for_record();
-        self.engine.check_writable()?;
+        let tx = self.engine.transaction_for_marker()?;
         let writer = tx.writer().expect("a transaction holds the writer slot");
         // The stack stays, read as it was; the version vouches for nothing, its hold kept.
         let reading = Certificate::record(tx.base())

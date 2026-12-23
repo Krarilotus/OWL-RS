@@ -1385,6 +1385,15 @@ impl Engine {
         Ok(Transaction::new(&self.inner, Some(slot)))
     }
 
+    /// [`Self::try_transaction`] for a change of the served version's record and of the
+    /// marker file that keeps it, on a read replica's engine too: refused there only as
+    /// elsewhere. The caller inserts nothing ([`Self::transaction_for_record`]) and is named in
+    /// the workspace `clippy.toml`.
+    pub fn transaction_for_marker(&self) -> EngineResult<Transaction<'_>> {
+        let slot = self.admit_writer()?;
+        Ok(Transaction::new(&self.inner, Some(slot)))
+    }
+
     /// The writer slot for a change of the served version's record alone
     /// ([`Transaction::install`]): the rules registered, a query setting. It reaches no file, so
     /// a poisoned log doesn't refuse it, and a store that takes no more writes is still read
