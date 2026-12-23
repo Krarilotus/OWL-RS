@@ -31,6 +31,13 @@ pub(crate) fn gathered(
         return None;
     }
     let read = read(pattern, returned);
+    // A call in a `BIND` is made for the solutions before it: no triple crosses one then.
+    let calls = pattern.find(&mut |n| {
+        matches!(n, Node::Pattern(GraphPattern::Service { name, .. })
+            if !crate::native::vectors::is_search(name))
+    });
+    // What is evaluated anew for each solution, a copy too.
+    let mut anew = |n: Node<'_>| calls || super::pushdown::draw(n);
     let mut copy = pattern.clone();
     // Each with whether it is asked for a set, in which nothing tells copies apart.
     let mut stack = vec![(NodeMut::Pattern(&mut copy), false)];
@@ -43,8 +50,10 @@ pub(crate) fn gathered(
             }
             NodeMut::Pattern(p) => {
                 if let GraphPattern::Join { inputs } = p {
-                    drop_paths(inputs, &labels, &read, open, set);
-                    across_bind(inputs, &labels, &read, open);
+                    drop_paths(inputs, &labels, &read, open, (set, calls));
+                    if !calls {
+                        across_bind(inputs, &labels, &read, open);
+                    }
                     gather(inputs, &labels, open);
                     *p = GraphPattern::join_all(std::mem::take(inputs));
                 }
@@ -83,21 +92,6 @@ fn read(pattern: &GraphPattern, returned: Option<&[Variable]>) -> HashSet<Variab
     read
 }
 
-/// Whether `node` calls an endpoint.
-fn calls(node: Node<'_>) -> bool {
-    matches!(node, Node::Pattern(GraphPattern::Service { .. }))
-}
-
-/// Whether `node` is evaluated anew for each solution, a copy too: it draws, or calls an endpoint.
-fn anew(node: Node<'_>) -> bool {
-    calls(node) || super::pushdown::draw(node)
-}
-
-/// Whether somebody sees what a `BIND` does: its variable is `read`, or it calls an endpoint.
-fn seen((v, e): &(Variable, Expression), read: &HashSet<Variable>) -> bool {
-    read.contains(v) || e.find(&mut calls)
-}
-
 /// Whether the rewriting reads what `pattern` holds: not a `SERVICE`'s, nor a named graph's.
 /// Another store's name for the default graph is read as the default graph is.
 pub(super) fn entered(pattern: &GraphPattern) -> bool {
@@ -112,13 +106,14 @@ pub(super) fn entered(pattern: &GraphPattern) -> bool {
 /// Leaves out each path that says nothing of a blank node a triple of the group holds, for it may
 /// take no step (SPARQL 1.1 §18.4: `*` and `?` pair every node of the graph with itself, once): one
 /// from the node to itself; in a `set` also one to an end nobody reads, or with an alternative,
-/// which may count twice. Not across a `BIND` that is [`seen`] and draws: each copy does.
+/// which may count twice. One before a draw that somebody reads stays, for each copy draws; and one
+/// before any draw in a query that `calls` an endpoint, for each copy may call.
 fn drop_paths(
     inputs: &mut Vec<GraphPattern>,
     labels: &HashSet<Variable>,
     read: &HashSet<Variable>,
     open: &HashSet<TriplePattern>,
-    set: bool,
+    (set, calls): (bool, bool),
 ) {
     use nrese_sparql_syntax::algebra::PropertyPathExpression as Path;
     let mut held: Vec<TermPattern> = Vec::new();
@@ -148,7 +143,8 @@ fn drop_paths(
         };
         (idle(path) || set && one) && (says_nothing(s, o) || says_nothing(o, s))
     };
-    let each = |b: &(Variable, Expression)| seen(b, read) && b.1.find(&mut super::pushdown::draw);
+    let draws = |e: &Expression| e.find(&mut super::pushdown::draw);
+    let each = |(v, e): &(Variable, Expression)| (calls || read.contains(v)) && draws(e);
     let mut stack: Vec<&mut GraphPattern> = inputs.iter_mut().collect();
     while let Some(p) = stack.pop() {
         match p {
@@ -169,8 +165,8 @@ fn drop_paths(
 /// Brings the triples connected with a label on both sides of the group's `BIND`s to one side:
 /// those after them before, unless they name a variable the `BIND`s bind or may read unbound;
 /// else those before them after, unless the `BIND`s read a variable of theirs. Not across an
-/// expression that draws, which has a value for each solution before it. A `BIND` that isn't
-/// [`seen`] stops nothing, but stays: an `EXISTS` that draws has values put into it.
+/// expression that draws, which has a value for each solution before it. A `BIND` nobody reads
+/// (`read`) stops nothing, but stays: an `EXISTS` that draws has values put into it.
 fn across_bind(
     inputs: &mut Vec<GraphPattern>,
     labels: &HashSet<Variable>,
@@ -196,7 +192,7 @@ fn across_bind(
         .cloned()
         .collect();
     let draws = |e: &Expression| e.find(&mut super::pushdown::draw);
-    let is_read = |b: &&(Variable, Expression)| seen(b, read);
+    let is_read = |(v, _): &&(Variable, Expression)| read.contains(v);
     let binds = || bindings.iter().filter(is_read);
     if both.is_empty() || binds().any(|(_, e)| draws(e)) {
         return;

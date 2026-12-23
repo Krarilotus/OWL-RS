@@ -361,17 +361,22 @@ fn a_bind_that_calls_an_endpoint_nobody_reads_stays_in_its_place() {
     }
 }
 
-/// Spec (docs/design/ql-rewriting.md §2): what such a `BIND` doesn't mention may cross it, so the
-/// label is one existential, and the endpoint is asked once.
+/// Spec (SPARQL 1.1 §10.1, Federated Query §3): the solutions before a `BIND` make its calls, and one
+/// that fails without `SILENT` fails the query, also with a `BIND` nobody reads beside it, which keeps
+/// nothing apart in a query without a call.
 #[test]
-fn a_bind_that_calls_an_endpoint_is_crossed_by_what_it_does_not_mention() {
-    let endpoint = Arc::new(Endpoint(Mutex::new(Vec::new())));
-    let text = "SELECT ?i WHERE { :a :p _:m . _:m :t? _:m .
-        BIND(EXISTS { SERVICE <http://r/> { :b :check ?z } } AS ?u) :a :p _:m . VALUES ?i { 1 } }";
-    let got = asked(text, endpoint.clone()).unwrap();
-    assert_eq!(got.rows.len(), 1, "{got:?}");
-    let sent = endpoint.0.lock().unwrap().clone();
-    assert_eq!(sent.len(), 1, "{sent:?}");
+fn a_call_is_made_beside_a_bind_nobody_reads() {
+    let call = "BIND(EXISTS { SERVICE <http://r/> { :b :check ?z } } AS ?hit)";
+    for binds in [
+        format!("BIND(RAND() AS ?unread) {call}"),
+        format!("{call} BIND(RAND() AS ?unread)"),
+        format!("BIND(BOUND(?w) AS ?unread) {call}"),
+    ] {
+        let text =
+            format!("SELECT ?x ?hit WHERE {{ ?x :t _:m . {binds} _:m :nothing ?w . {REWRITTEN} }}");
+        let got = asked(&text, Arc::new(Down));
+        assert!(got.is_err(), "{binds}: {got:?}");
+    }
 }
 
 /// Spec (SPARQL 1.1 §18.5): a `BIND` is evaluated for each solution before it, here one for each of
