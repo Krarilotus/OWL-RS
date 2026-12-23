@@ -298,7 +298,9 @@ class PushGate(Repo):
 
     def line_then(self, *texts):
         """refactor/engine-v2, here and on origin, with an old commit that names zznamezz and a clean one after it;
-        then a commit of a.txt with each of TEXTS here alone. The ids of the old one, the line's head and those."""
+        then a commit of a.txt with each of TEXTS here alone. The ids of the old one, the line's head and those.
+        origin is the project's own repository (Cargo.toml)."""
+        (self.repo / "Cargo.toml").write_text(f'[workspace.package]\nrepository = "{self.origin.as_posix()}"\n')
         ids = [self.commit("b.txt", "runs on zznamezz\n"), self.commit("b.txt", "runs on a host\n")]
         self.git(self.repo, "push", "-q", "origin", "HEAD:refs/heads/refactor/engine-v2")
         return ids + [self.commit("a.txt", text) for text in texts]
@@ -312,6 +314,7 @@ class PushGate(Repo):
         said = done.stdout + done.stderr
         self.assertNotIn("zznamezz", said, "SPEC names-range: the name itself is printed")
         self.assertEqual("private terms: refused" in said, len(self.jobs()) == before, said)
+        self.assertNotEqual(done.returncode, 0, f"SPEC names-range: the push isn't stopped\n{said}")  # no verdict here
         return (self.jobs()[before][2] if len(self.jobs()) > before else None), said
 
     def test_a_push_to_main_is_read_for_what_the_remotes_line_doesnt_show_yet(self):
@@ -344,11 +347,12 @@ class PushGate(Repo):
     def test_only_the_remotes_own_answer_leaves_commits_out(self):
         # Spec (as above): no local branch, remote-tracking ref or replace ref stands for it, and with no answer every
         # commit is read, and the check says so: no remote named, a URL Git rewrites for the read, a commit that isn't
-        # here, no such branch there.
+        # here, no such branch there. Nor does another repository's answer count, whatever its line holds: only the
+        # project's own is known to be read and written at one address, with its whole history.
         self.private_name()
         old, line, clean = self.line_then("a changed\n")
-        by_hand = lambda: subprocess.run([BASH, "scripts/check.sh", "push"], cwd=self.repo, capture_output=True, text=True,
-                                         env={**self.env, "NRESE_PUSH_REF": "refs/heads/main", "NRESE_PUSH_BASE": self.base},
+        by_hand = lambda **env: subprocess.run([BASH, "scripts/check.sh", "push"], cwd=self.repo, capture_output=True, text=True,
+                                         env={**self.env, "NRESE_PUSH_REF": "refs/heads/main", "NRESE_PUSH_BASE": self.base, **env},
                                          timeout=120, stdin=subprocess.DEVNULL)
         other = self.root / "other.git"
         self.git(self.root, "init", "-q", "--bare", str(other))
@@ -357,6 +361,7 @@ class PushGate(Repo):
         rewrite = f"url.{other.as_posix()}.insteadOf"
         for name, spoil, push, known in (
                 ("no remote named", lambda: None, by_hand, False),
+                ("another repository", lambda: None, lambda: by_hand(NRESE_PUSH_REMOTE=other.as_posix()), False),
                 ("a commit that isn't here", lambda: self.git(self.origin, "update-ref", "refs/heads/refactor/engine-v2", hidden), None, False),
                 ("a rewritten URL", lambda: self.git(self.repo, "config", rewrite, self.origin.as_posix()), None, False),
                 ("no such branch there", lambda: (self.git(self.repo, "config", "--unset", rewrite),
@@ -370,6 +375,22 @@ class PushGate(Repo):
                 files, said = self.names_check(clean, push=push)
                 self.assertEqual((files, old[:9] in said, "every commit is read" in said), (None, True, not known),
                                  f"SPEC names-range: {name}\n{said}")
+
+    def test_which_address_is_the_projects_own(self):
+        # Spec (as above): the one Cargo.toml's [workspace.package] repository names, as it is, with .git, or an https
+        # one's ssh form; compared whole. None named, two named or no file: no address is.
+        named = '[workspace.package]\nrepository = "https://forge.example/team/thing"\n'
+        own = ("https://forge.example/team/thing", "https://forge.example/team/thing.git", "git@forge.example:team/thing.git")
+        others = ("https://forge.example/team/thing/", "https://forge.example/Team/thing", "http://forge.example/team/thing",
+                  "git@forge.example:team/thing", "ssh://git@forge.example/team/thing.git", "git@other.example:team/thing.git",
+                  "https://forge.example/team/thing.git.git", "x https://forge.example/team/thing", "")
+        cargo = self.repo / "Cargo.toml"
+        for text, wanted in ((named, own), (named + named.split("\n", 1)[1], ()), ("[workspace.package]\n", ()),
+                             (named.replace("workspace.", ""), ()), (None, ())):
+            cargo.unlink(missing_ok=True) if text is None else cargo.write_text(text, newline="\n")
+            done = subprocess.run([BASH, "-c", '. scripts/lib/gate-key.sh; for url; do own_repository "$url" && echo "$url"; done; exit 0',
+                                   "-", *own, *others], cwd=self.repo, capture_output=True, text=True, env=self.env, timeout=60)
+            self.assertEqual((tuple(done.stdout.splitlines()), done.returncode), (wanted, 0), f"SPEC own-address: {text!r}\n{done.stderr}")
 
     def test_growth_without_a_reason_stops_the_push_before_the_fleet(self):
         # Spec (scripts/ratchet.py, its own contract test_ratchet.py): asked on the pusher's machine, before any job.
