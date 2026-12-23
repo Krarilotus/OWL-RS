@@ -568,6 +568,16 @@ class FastPageCache(unittest.TestCase):
         self.assertEqual(observation["cgroup_peak_mib"], 32)
         self.assertEqual(observation["phase_peaks"], {"query": 16})
 
+    def test_the_headline_of_repeated_processes_is_their_median(self):
+        """Spec: a case run in several fresh processes (`repeat`) has the median of their metrics as its headline,
+        in milliseconds as in seconds; a sweep's or a page-cache mode's processes are not mixed with another's."""
+        def headline(metric, *runs):
+            return fast.metric_value({"metric": metric}, {**runs[-1], "_repeats": list(runs)})
+        self.assertEqual(headline("load_s", *({"load_s": s} for s in (1.0, 2.0, 9.0))), 2000.0)
+        self.assertEqual(headline("commits.p50_ms", *({"commits": {"p50_ms": ms}} for ms in (1.0, 2.0, 9.0))), 2.0)
+        off, on = ({"_sweep": entry, "_page_cache": "warm"} for entry in ("off", "on"))
+        self.assertEqual(headline("sum_p50_ms", {**off, "sum_p50_ms": 90.0}, {**on, "sum_p50_ms": 5.0}), 5.0)
+
     def test_the_cold_ms_headline_stays_warm_plus_cold_with_store_cold_beside_it(self):
         """A case's headline (metric) sums the warm and cold medians only, so it stays comparable
         with heads before store-cold; store-cold's times are its own series."""
