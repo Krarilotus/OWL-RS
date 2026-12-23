@@ -731,8 +731,8 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   header already sent, and its body is cut: on HTTP/1.1 the chunked body never gets its last chunk. Treat a body without its end as no answer, whatever its status and header say.
   Over HTTP/1.0, SPARQL query, EXPLAIN, Graph Store and RDF4J statements reads return `426 Upgrade Required` for readers without access to every graph, so set the proxy's upstream protocol to HTTP/1.1 if it defaults to HTTP/1.0 (as nginx does before 1.29.7).
 - Some phases run to their end after a stop: the executor's selection and sorting (seconds at 10 M rows on a term
-  key), one call of a regular expression (seconds for adversarial megabyte literals), the compilation of one (up to
-  half a second at the default of `budgets.pattern_text`, by measurement; longer for a longer text), and the graph
+  key), one call of a regular expression (seconds for adversarial megabyte literals), the compilation of one (under
+  a second at the default of `budgets.pattern_text`, by measurement; longer for a longer text), and the graph
   kernel's sorts and set-up arrays.
 - A regular expression (`REGEX`, `REPLACE`, `sh:pattern`) is refused by name where its text is longer than
   [`budgets.pattern_text`](ops/config-reference.md#budgets.pattern_text) (by default 256 KiB, a list of about

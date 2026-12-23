@@ -16,7 +16,7 @@ use super::{PatternError, PatternLimit};
 const COVERED: usize = 1 << 17;
 const RANGES: usize = 1 << 20;
 const SPARE: usize = 16;
-/// The characters whose cases are looked up, one by one, under the flag `i`: about half a second.
+/// The characters whose cases are looked up, one by one, under the flag `i`: under a second.
 const FOLDED: usize = 1 << 27;
 /// The program, forwards; as much again backwards.
 pub(super) const PROGRAM: usize = 1 << 20;

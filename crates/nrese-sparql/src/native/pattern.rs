@@ -360,7 +360,7 @@ impl Default for Patterns {
 
 impl Patterns {
     /// The longest text where a request doesn't say ([`Resources::pattern_text`]): a list of some
-    /// 29,000 words. A build at this length reserves 265 MiB; the longest measured took 0.44 s.
+    /// 29,000 words. A build at this length reserves 265 MiB; the longest measured of any took 0.8 s.
     pub const TEXT: usize = 1 << 18;
 
     pub fn of(resources: &Resources) -> Self {
