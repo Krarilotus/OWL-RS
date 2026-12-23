@@ -148,6 +148,38 @@ fn tables_are_charged_for_the_names_of_groups_they_keep() {
     assert_eq!(uncharged, 0);
 }
 
+/// Spec: tables that the library empties and fills again within a text are charged for the memory
+/// they keep, whether the text is read once, or by a replacement many times over.
+#[test]
+fn tables_emptied_within_a_text_are_charged_for_what_they_keep() {
+    if !alone() {
+        return;
+    }
+    let mut seed = 1_u32;
+    let mut letter = || {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        char::from(b'a' + (seed >> 16) as u8 % 26)
+    };
+    let text: String = (0..1000).map(|_| letter()).collect();
+    // It tells every byte of ASCII from the next, so that each state is large.
+    let every: String = (0..64).map(|i| format!(r"\x{:02X}", 2 * i)).collect();
+    let uncharged = [(20, "", 1000), (100, "|[a-z]", 67)].map(|(states, other, length)| {
+        let (envelope, patterns) = patterns(1 << 30);
+        let written = |i| format!(r"[a-z]*[a-m][a-z]{{{i}}}[{every}][\x00-\x1F]{other}");
+        let written: Vec<String> = (states..states + 40).map(written).collect();
+        let ((), uncharged) = measure_within(&envelope, || {
+            for written in &written {
+                let pattern = patterns.get(written, "", false).expect("compiles");
+                assert!(!pattern.is_match("0"));
+                let left = pattern.replace_all(&text[..length], "").len();
+                assert_eq!(left, if other.is_empty() { length } else { 0 });
+            }
+        });
+        uncharged
+    });
+    assert_eq!(uncharged, [0, 0]);
+}
+
 /// Spec: the room for what searches add is reserved for each thread, not for each pattern: a
 /// request keeps hundreds of patterns, and their tables, within little memory.
 #[test]
@@ -209,24 +241,33 @@ fn long_matches_of_one_request_do_not_hold_up_another() {
     let (_, quick) = patterns(1 << 30);
     // Beside a character outside ASCII `\b` leaves the slowest search, over some thousand states.
     let slow = slow.get(r"\b\w{1,15}[xy]\b", "", false).unwrap();
+    let quick = quick.get(r"^\w+k$", "", false).unwrap();
     let text = "é".repeat(60_000);
-    let threads = 1 + std::thread::available_parallelism().map_or(1, usize::from);
-    let (started, ended) = (AtomicUsize::new(0), AtomicUsize::new(0));
-    std::thread::scope(|scope| {
+    let threads = 2 * std::thread::available_parallelism().map_or(1, usize::from);
+    let (ended, searched) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let waited = std::thread::scope(|scope| {
         for _ in 0..threads {
             scope.spawn(|| {
-                started.fetch_add(1, Relaxed);
-                assert!(!slow.is_match(&text));
-                ended.fetch_add(1, Relaxed);
+                while searched.load(Relaxed) < 50 {
+                    slow.is_match(&text);
+                    ended.fetch_add(1, Relaxed);
+                }
             });
         }
-        while started.load(Relaxed) < threads {
+        while ended.load(Relaxed) == 0 {
             std::thread::yield_now();
         }
-        let quick = quick.get(r"^\w+k$", "", false).expect("compiles");
-        assert!(quick.is_match("ék"));
-        assert_eq!(ended.load(Relaxed), 0, "the long matches ended first");
+        // A quick one that has to wait, waits for a long one to end.
+        let waits = |_: &i32| {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            let before = ended.load(Relaxed);
+            quick.is_match("ék");
+            searched.fetch_add(1, Relaxed);
+            ended.load(Relaxed) > before
+        };
+        (0..50).filter(waits).count()
     });
+    assert!(waited < 25, "{waited} of 50 quick searches waited");
 }
 
 /// Spec: where a request has no room for one more pattern it lets go those nobody uses, and

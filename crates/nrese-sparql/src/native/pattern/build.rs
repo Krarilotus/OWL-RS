@@ -34,7 +34,7 @@ const SHORT_MATCH: usize = 8;
 pub(super) const SHORT: usize = 128;
 /// What the tables one search fills may hold, forwards and backwards each: with less, a counted
 /// class (`^\w{1,20}$`) is searched for without them.
-const LAZY: usize = 1 << 20;
+pub(super) const LAZY: usize = 1 << 20;
 
 /// The most that building a text of `len` bytes holds, its program within `program`: the classes,
 /// the programs and a table at their limits, and the syntax trees, linear in the text. A fit, with

@@ -6022,6 +6022,10 @@ impl<'a> Context<'a> {
         let parts = parts.run(|part| {
             let (start, end) = (bounds[part.index()], bounds[part.index() + 1]);
             let budget = part.shared_budget(shared);
+            // One at a time, after a refusal: with the room the threads searched in.
+            if Arc::ptr_eq(&budget, shared) {
+                evaluator.rest();
+            }
             let decoder = Decoder::sharing(snapshot, computed, decodes, &budget, part.shares());
             let term = |id: u64| decoder.term(id);
             let kept = aggregate::Kept::new(&budget, part.shares());

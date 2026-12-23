@@ -89,7 +89,8 @@ impl Pattern {
             }
         }
         let input = Input::new(text).earliest(true);
-        Tables::lend(self, text.len(), |cache| {
+        Tables::lend(self, |cache, read| {
+            *read += text.len();
             self.regex.search_half_with(cache, &input).is_some()
         })
     }
@@ -101,12 +102,14 @@ impl Pattern {
 
     /// `text` with every match replaced: `replacement` as `Captures::interpolate_string` reads it.
     pub(super) fn replace_all(&self, text: &str, replacement: &str) -> String {
-        Tables::lend(self, text.len(), |cache| {
+        Tables::lend(self, |cache, read| {
             // Without a `$` only the places are asked for.
             let mut found = (replacement.contains('$')).then(|| self.regex.create_captures());
             let mut searcher = Searcher::new(Input::new(text));
             let (mut out, mut last) = (String::with_capacity(text.len()), 0);
             while let Some(at) = searcher.advance(|input| {
+                // Each may read on to the end of the text.
+                *read += text.len() - input.start();
                 Ok(match &mut found {
                     Some(found) => {
                         self.regex.search_captures_with(cache, input, found);
@@ -155,7 +158,7 @@ struct Taken {
     sets: Vec<Set>,
     /// The last searched with.
     last: usize,
-    /// The bytes searched since its tables were looked at.
+    /// The bytes its searches may have read since its tables were looked at.
     unseen: usize,
     /// What the sets are charged, and [`Tables::ALLOWANCE`] for what a search adds to them. `None`:
     /// nobody searches here. Dropped last.
@@ -166,8 +169,8 @@ struct Taken {
 struct Set {
     id: u64,
     cache: Box<meta::Cache>,
-    /// Whether its pattern is past [`Tables::LARGE`].
-    large: bool,
+    /// What a byte read may add to them.
+    row: usize,
     /// What its report leaves out: heads, and the names of the groups, shared with the pattern.
     beside: usize,
     charged: usize,
@@ -179,10 +182,6 @@ impl Tables {
     const ALLOWANCE: usize = 5 << 20;
     /// How many bytes are searched between two looks.
     const LOOK: usize = 1 << 8;
-    /// Tables the library has emptied and filled again hold more than it reports: that takes a text
-    /// of so many bytes, or a program of more than [`Self::LARGE`].
-    const LONG: usize = 1 << 10;
-    const LARGE: usize = 1 << 16;
 
     fn new(budget: Arc<Budget>) -> Self {
         let spare = budget.unrecorded_beside().map(Arc::new);
@@ -204,45 +203,40 @@ impl Tables {
             held.charge(Self::ALLOWANCE)?;
         }
         self.seats.get_or_init(|| {
-            let threads = 1 + std::thread::available_parallelism().map_or(1, usize::from);
-            let mut seats: Box<[Seat]> = (0..threads).map(|_| Seat::default()).collect();
+            let threads = 0..=rayon::current_num_threads();
+            let mut seats: Box<[Seat]> = threads.map(|_| Seat::default()).collect();
             seats[0].0.get_mut().held = Some(held);
             (THREAD.with(|own| *own), seats)
         });
         Ok(())
     }
 
-    /// The thread's own seat; where another has it or there is no room for one more, any that is
-    /// paid for and free; else the first, once the request's search there has ended.
+    /// The thread's own seat; where another has it, or there is no room to pay for it, the next that
+    /// is free and paid for or can be; else the first, once the request's search there has ended.
     #[inline]
     fn take(&self) -> parking_lot::MutexGuard<'_, Taken> {
         let (first, seats) = self.seats.get().expect("made with the pattern");
-        let own = THREAD.with(|own| own.wrapping_sub(*first)) % seats.len();
-        let own = seats[own].0.try_lock();
-        if let Some(mut own) = own
-            && own.paid(&self.spare)
-        {
-            return own;
-        }
-        let free = seats.iter().filter_map(|seat| seat.0.try_lock());
-        let mut paid = free.filter(|taken| taken.held.is_some());
-        paid.next().unwrap_or_else(|| seats[0].0.lock())
+        let own = THREAD.with(|own| own.wrapping_sub(*first));
+        let from_own = |i| &seats[own.wrapping_add(i) % seats.len()].0;
+        let mut free = (0..seats.len()).filter_map(|i| from_own(i).try_lock());
+        let paid = free.find_map(|mut taken| taken.paid(&self.spare).then_some(taken));
+        paid.unwrap_or_else(|| seats[0].0.lock())
     }
 
-    /// Runs `search`, over `bytes` of text, on `pattern`'s tables.
+    /// Runs `search` on `pattern`'s tables; it adds the bytes it may read to what it is given.
     #[inline]
-    fn lend<T>(pattern: &Pattern, bytes: usize, search: impl FnOnce(&mut meta::Cache) -> T) -> T {
+    fn lend<T>(pattern: &Pattern, search: impl FnOnce(&mut meta::Cache, &mut usize) -> T) -> T {
         if let Some(own) = &pattern.own {
-            return search(&mut own.lock().unwrap_or_else(PoisonError::into_inner));
+            let mut own = own.lock().unwrap_or_else(PoisonError::into_inner);
+            return search(&mut own, &mut 0);
         }
         let mut taken = pattern.tables.take();
         if (taken.sets.get(taken.last)).is_none_or(|set| set.id != pattern.id) {
             taken.turn(pattern);
         }
-        let last = taken.last;
-        let found = search(&mut taken.sets[last].cache);
-        taken.unseen += bytes;
-        if taken.unseen >= Self::LOOK {
+        let taken = &mut *taken;
+        let found = search(&mut taken.sets[taken.last].cache, &mut taken.unseen);
+        if taken.unseen >= Self::LOOK || taken.sets[taken.last].charged == 0 {
             taken.look();
         }
         found
@@ -278,29 +272,33 @@ impl Taken {
         self.last = at.unwrap_or_else(|at| {
             let cache = Box::new(pattern.regex.create_cache());
             let heads = size_of::<meta::Cache>() + size_of::<Set>();
+            // A place for each kind of byte, 256 at most, and two bytes for each state of the
+            // program, of 24 bytes at least.
+            let row = 1200 + pattern.regex.memory_usage() / 12;
             let set = Set {
                 id: pattern.id,
                 cache,
-                large: pattern.regex.memory_usage() > Tables::LARGE,
+                row,
                 beside: 4 * heads + pattern.regex.group_info().memory_usage(),
                 charged: 0,
             };
             self.sets.insert(at, set);
-            self.unseen = Tables::LOOK;
             at
         });
     }
 
-    /// Charges what the last tables hold: up to four times what the library reports, or all they
-    /// can, and what it leaves out. Without room for it all tables go; the next search makes its
-    /// own again.
+    /// Charges what the last tables hold: up to four times what the library reports, and what it
+    /// leaves out; or all they can, once they may have been full: the library empties them then, and
+    /// reports what they are filled with again, not what they keep. Without room for it all tables
+    /// go; the next search makes its own again.
     fn look(&mut self) {
         let bytes = std::mem::take(&mut self.unseen);
         let (Some(set), Some(held)) = (self.sets.get_mut(self.last), &mut self.held) else {
             return;
         };
+        let before = set.charged.saturating_sub(set.beside) / 4;
         let now = set.beside
-            + match set.large || bytes >= Tables::LONG {
+            + match before + bytes.saturating_mul(set.row) >= build::LAZY {
                 true => Tables::ALLOWANCE,
                 false => 4 * set.cache.memory_usage(),
             };
