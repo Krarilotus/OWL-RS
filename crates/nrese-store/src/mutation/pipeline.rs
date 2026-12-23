@@ -17,7 +17,7 @@ use super::record::ReasoningRunRecord;
 use super::ticket::{MutationTicket, publishing};
 use crate::config::ShaclGate;
 use crate::delta::MutationDeltaPreview;
-use crate::error::StoreError;
+use crate::error::{StoreError, StoreResult};
 use crate::graph_store::{GraphDeleteReport, GraphTarget, GraphWriteReport, GraphWriteRequest};
 use crate::service::{ConsistencyReport, PublicationBasis, StoreService, severity};
 use crate::update::{SparqlUpdateRequest, UpdateExecutionReport};
@@ -79,6 +79,11 @@ impl MutationPipeline {
             #[cfg(any(test, feature = "fault-points"))]
             holds: Arc::default(),
         }
+    }
+
+    /// The write path of `store` under `reasoner`'s rules, for a program that embeds the store.
+    pub fn open(store: Arc<StoreService>, reasoner: Arc<ReasonerService>) -> StoreResult<Self> {
+        Ok(Self::new(store, reasoner))
     }
 
     pub(crate) fn prepare_from_start(self) -> Arc<Self> {
