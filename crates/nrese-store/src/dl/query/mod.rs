@@ -877,7 +877,7 @@ pub(crate) fn left_out_within(
 }
 
 /// [`reads_differently`] of `snapshot`'s whole `ontology`, `equal` its [`equal_terms`]; `None`
-/// where `stop`, asked by its walks of the descriptions and the names, ended it.
+/// where `stop`, asked by its walks, ended it.
 fn by_ontology_within(
     snapshot: &Snapshot,
     ontology: &Ontology,
@@ -913,9 +913,12 @@ fn by_ontology_within(
             }
         }
     }
-    // Every name, whether the ontology calls it an individual or only the rules do.
+    // Every name, declared or built in: the rules alone may call one an individual.
     let names = nrese_owl::profile::signature_within(ontology, &mut poll).ok()?;
-    let mut names: Vec<u64> = names.names.into_iter().collect();
+    let id = |iri: &&str| snapshot.lookup(NamedNodeRef::new_unchecked(iri).into());
+    let builtin = nrese_owl::BUILTIN_ANNOTATIONS.iter().filter_map(id);
+    let names = names.names.into_iter().chain(builtin.map(TermId::raw));
+    let mut names: Vec<u64> = poll.collect(names).ok()?;
     poll.sort(&mut names).ok()?;
     for name in names {
         poll.tick(1).ok()?;
@@ -931,9 +934,8 @@ fn by_ontology_within(
     Some(None)
 }
 
-/// The predicates `snapshot` has that make a blank node describe a class, a data range or an
-/// inverse property (*Mapping to RDF* Tables 11 to 13), or a list's cell. The rules read and
-/// equate one whether an axiom uses it or not (cls-oo), so the store is asked, not the ontology.
+/// The predicates `snapshot` has that make a blank node describe a class, a data range, an
+/// inverse (*Mapping to RDF* Tables 11 to 13) or a list. The rules read one no axiom uses too.
 fn describing(snapshot: &Snapshot) -> impl Iterator<Item = TermId> {
     let id = |iri: &str| snapshot.lookup(NamedNodeRef::new_unchecked(iri).into());
     let v = nrese_owl::Vocabulary::new(&|iri| id(iri).map(TermId::raw));

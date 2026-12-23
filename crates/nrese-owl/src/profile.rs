@@ -1239,8 +1239,10 @@ pub fn signature_within(o: &ReadView, poll: &mut Poll<'_>) -> Result<Signature, 
     // A property declared and never used is a name too, and so is a SHACL term read as SHACL
     // content: its use as an individual puns.
     let declared = [&s.classes, &s.annotations, &s.objects, &s.data];
-    s.names
-        .extend(declared.into_iter().flatten().chain(&o.shacl));
+    for &name in declared.into_iter().flatten().chain(&o.shacl) {
+        poll.tick(1)?;
+        s.names.insert(name);
+    }
     Ok(s)
 }
 
@@ -1286,7 +1288,7 @@ impl Premise {
 /// by [`crate::Diagnostic::is_fatal`] and [`crate::Diagnostic::reads_otherwise`], with no
 /// catch-all arm) and every part of `o`, each given its verdict below, so that a part added
 /// to [`crate::Ontology`] doesn't compile here until it has one. Otherwise: annotation-property axioms
-/// or puns ([`punned_within`]), which PR1 excludes; an empty intersection or union, where a rule
+/// or puns (`punned_within`), which PR1 excludes; an empty intersection or union, where a rule
 /// naming `owl:Thing` sees a blank node; a list's cell used outside its list, which the rules
 /// may equate with another and so read sequences the graph doesn't write. Less: a cardinality
 /// spelled otherwise than the rules name it, a statement the rules don't read that was read as
