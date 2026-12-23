@@ -2591,7 +2591,7 @@ fn searches_need_memory_in_proportion_to_their_matches_and_answers() {
 #[test]
 fn a_search_without_a_match_holds_no_value_put_in() {
     let (engine, rank) = (engine(), "x".repeat(1 << 20));
-    let search = format!("?l bds:search "nowhere" ; bds:rank "{rank}"");
+    let search = format!(r#"?l bds:search "nowhere" ; bds:rank "{rank}""#);
     for group in [search.clone(), format!("GRAPH ?g {{ {search} }}")] {
         let found = rows_within(&engine, 1 << 20, &format!("SELECT * {{ {group} }}"));
         assert_eq!(found, Ok(Vec::new()));
