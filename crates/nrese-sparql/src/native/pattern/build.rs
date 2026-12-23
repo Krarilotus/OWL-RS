@@ -11,10 +11,10 @@ use regex_syntax::hir::{
 
 use super::{PatternError, PatternLimit};
 
-/// The ranges of all classes, each class counted where it stands: 4 MiB of them, and for each byte
-/// of the text [`SPARE`], which its part of the reserve covers: a list of classes of ASCII letters,
-/// digits and signs stays within them.
-const RANGES: usize = 1 << 17;
+/// The ranges of all classes that [`ceiling`] covers, 32 bytes for each, and for each byte of the
+/// text [`SPARE`] more. What is past them is reserved once it is counted, up to [`RANGES`].
+const COVERED: usize = 1 << 17;
+const RANGES: usize = 1 << 20;
 const SPARE: usize = 16;
 /// The characters whose cases are looked up, one by one, under the flag `i`: about half a second.
 const FOLDED: usize = 1 << 27;
@@ -30,7 +30,7 @@ const TABLE: usize = 1 << 10;
 const AIDED: usize = 4 << 10;
 /// A match of at most so many bytes makes no large table: the library takes 250 texts at most.
 const SHORT_MATCH: usize = 8;
-/// A text this short can't pass [`RANGES`] or [`FOLDED`], whatever its classes: none is counted.
+/// A text this short can't pass [`COVERED`] or [`FOLDED`], whatever its classes: none is counted.
 pub(super) const SHORT: usize = 128;
 /// What the tables one search fills may hold, forwards and backwards each: with less, a counted
 /// class (`^\w{1,20}$`) is searched for without them.
@@ -50,11 +50,12 @@ pub(super) struct Built {
 }
 
 /// Builds `text`, its flags written in it, to a program of at most `program` bytes in each
-/// direction; `capture`: its groups are asked for.
+/// direction, within [`ceiling`] and what it asks of `room`; `capture`: its groups are asked for.
 pub(super) fn build(
     text: &str,
     capture: bool,
     program: usize,
+    room: &mut dyn FnMut(usize) -> Result<(), PatternError>,
     stopped: &dyn Fn() -> bool,
 ) -> Result<Built, PatternError> {
     let tree = ast::parse::Parser::new()
@@ -73,7 +74,8 @@ pub(super) fn build(
         stopped,
     };
     if text.len() > SHORT {
-        ast::visit(&tree, classes)?;
+        let ranges = ast::visit(&tree, classes)?;
+        room(ranges.saturating_sub(COVERED + SPARE * text.len()) << 5)?;
     }
     let hir = TranslatorBuilder::new()
         .build()
@@ -168,9 +170,8 @@ struct Classes<'a> {
 
 const ALL: usize = 0x11_0000;
 /// The cases Unicode's simple folding knows, at most three of one character: folding a class adds
-/// a range for each. Those of ASCII: one for each letter, one more for `k`, `K`, `s` and `S`.
+/// a range for each.
 const CASES: usize = 3034;
-const ASCII: usize = 56;
 
 impl Classes<'_> {
     fn flags(&mut self) -> &mut (bool, bool) {
@@ -264,11 +265,11 @@ impl Classes<'_> {
 }
 
 impl ast::Visitor for Classes<'_> {
-    type Output = ();
+    type Output = usize;
     type Err = PatternError;
 
-    fn finish(self) -> Result<(), PatternError> {
-        Ok(())
+    fn finish(self) -> Result<usize, PatternError> {
+        Ok(self.ranges)
     }
 
     fn visit_pre(&mut self, ast: &Ast) -> Result<(), PatternError> {
@@ -310,11 +311,7 @@ impl ast::Visitor for Classes<'_> {
             ClassSetItem::Perl(c) => self.perl(c),
             ClassSetItem::Range(r) => {
                 let characters = (r.end.c as usize + 1).saturating_sub(r.start.c as usize);
-                let cases = match r.end.c.is_ascii() {
-                    true => (characters + 4).min(ASCII),
-                    false => 3 * characters,
-                };
-                self.class(1, characters, cases)
+                self.class(1, characters, 3 * characters)
             }
             ClassSetItem::Bracketed(_) => {
                 self.open.push((0, 0));
@@ -322,7 +319,7 @@ impl ast::Visitor for Classes<'_> {
             }
             ClassSetItem::Literal(_) => self.class(1, 1, 3),
             ClassSetItem::Ascii(c) if c.negated && self.flags().1 => self.class(5, ALL, CASES),
-            ClassSetItem::Ascii(_) => self.class(4, 128, ASCII),
+            ClassSetItem::Ascii(_) => self.class(4, 128, 3 * 128),
             ClassSetItem::Empty(_) | ClassSetItem::Union(_) => Ok(()),
         }
     }

@@ -504,7 +504,8 @@ impl Patterns {
             true => regex_syntax::escape_into(text, &mut written),
             false => written.push_str(text),
         }
-        let built = build::build(&written, capture, program, &|| self.stopped());
+        let mut room = |bytes| held.charge(bytes).map_err(PatternError::Memory);
+        let built = build::build(&written, capture, program, &mut room, &|| self.stopped());
         let build::Built { regex, hir } = match built {
             Ok(built) => built,
             Err(error) => return Err((error, held)),

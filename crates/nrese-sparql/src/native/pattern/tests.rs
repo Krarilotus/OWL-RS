@@ -47,6 +47,8 @@ fn a_pattern_holds_no_more_than_its_charge_while_built_and_after() {
         (r"^\w{1,20}$".to_owned(), ""),
         (r"\W|".repeat(150), ""),
         (r"\p{L}".repeat(24), "i"),
+        (r"[\p{L}\d]|".repeat(100), "i"),
+        (r"\W|".repeat(1000), ""),
         (r"\.".repeat(8192), ""),
         ("|a(".repeat(5000), ""),
         ("(a)".repeat(5000), ""),
@@ -406,7 +408,7 @@ fn each_limit_refuses_by_its_name() {
             "",
             PatternLimit::Nesting,
         ),
-        (r"\W".repeat(1000), "", PatternLimit::Classes),
+        (r"\W".repeat(2000), "", PatternLimit::Classes),
         (r"\p{Any}".repeat(200), "i", PatternLimit::Classes),
         ("[[:^digit:]0&&0]".repeat(256), "i", PatternLimit::Classes),
         (r"\w{1,30}".to_owned(), "", PatternLimit::Program),
@@ -473,6 +475,30 @@ fn many_small_classes_are_no_large_ones() {
         let matches = built.as_ref().is_ok_and(|p| p.is_match(&yes));
         assert!(matches, "{}: {built:?}", &text[..12]);
     }
+}
+
+/// Spec: a record of some dozens of fields compiles under the flag `i` whatever its script: large
+/// classes cost their request more room while they are built, and are refused where it has none.
+#[test]
+fn large_classes_cost_room_and_are_no_limit() {
+    let fields = |value: &str, n| Vec::from_iter((0..n).map(|i| format!("f{i}={value}"))).join(",");
+    for (class, value, n) in [
+        (r"[\p{L}\p{N}_-]+", "é", 20),
+        ("[一-龥]", "東", 48),
+        ("[가-힣]", "한", 48),
+        (r"[\S]", "a", 48),
+    ] {
+        let (_, patterns) = patterns(64 << 20);
+        let built = patterns.get(&fields(class, n), "i", false);
+        let matches = built.as_ref().is_ok_and(|p| p.is_match(&fields(value, n)));
+        assert!(matches, "{class}: {built:?}");
+    }
+    let (_, patterns) = patterns(24 << 20);
+    let refused = patterns.get(&r"\W|".repeat(1000), "", false);
+    assert!(
+        matches!(refused, Err(PatternError::Memory(_))),
+        "{refused:?}"
+    );
 }
 
 /// Spec: a list of codes with a hyphen in each holds no large class, however long it is.
