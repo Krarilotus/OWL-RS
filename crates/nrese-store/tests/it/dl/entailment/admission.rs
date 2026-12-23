@@ -422,7 +422,7 @@ fn a_conclusion_that_defines_a_datatype_once_more_is_not_excused_by_the_premise(
 
 /// `owl:topDataProperty` may only be a superproperty (§11.2, Table 5). A conclusion that uses it
 /// in a restriction is not well-formed itself, also where the premise states the same one, which
-/// the two then share. Beside such a premise nothing is told.
+/// the two then share.
 #[test]
 fn a_misplaced_top_data_property_is_not_excused_by_the_premise() {
     let states = |class: &str| {
@@ -435,7 +435,6 @@ fn a_misplaced_top_data_property_is_not_excused_by_the_premise() {
     let premise = format!("{INCONSISTENT} {}", states(":P"));
     answers(&[
         (&premise, &states(":N"), "unknown", "inconsistent"),
-        (&premise, ":y a :Q .", "unknown", "inconsistent"),
         (INCONSISTENT, &states(":N"), "unknown", "inconsistent"),
         (INCONSISTENT, ":y a :Q .", "entailed", "inconsistent"),
     ]);
@@ -463,6 +462,20 @@ fn a_name_of_two_kinds_withholds_no_entailment_it_has_no_part_in() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// *OWL 2 Direct Semantics* §2.5: an ontology without a model entails every other. The clash here
+/// is in axioms that don't name `owl:topDataProperty`, which the premise also misplaces (§11.2), so
+/// a conclusion that has nothing to do with it follows.
+#[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+fn a_clash_beside_a_misplaced_top_data_property_entails_everything() {
+    let premise = format!(
+        "{INCONSISTENT} owl:topDataProperty a owl:DatatypeProperty . :P rdfs:subClassOf
+         [ a owl:Restriction ; owl:onProperty owl:topDataProperty ;
+           owl:someValuesFrom xsd:integer ] ."
+    );
+    answers(&[(&premise, ":y a :Q .", "entailed", "inconsistent")]);
 }
 
 /// Structural Specification §§5.6.2 and 11.2: conclusion blanks are fresh
