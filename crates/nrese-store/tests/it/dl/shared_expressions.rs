@@ -63,8 +63,8 @@ fn timed<T>(request: impl FnOnce() -> T) -> (T, Duration) {
     (answer, started.elapsed())
 }
 
-/// Admission of a conclusion holding the DAG answers within twice the `dl.timeout`,
-/// decided or unknown for its time limit.
+/// Admission of a conclusion holding the DAG answers within twice the `dl.timeout`:
+/// not entailed, or unknown for its time limit.
 #[test]
 fn admitting_a_shared_class_expression_dag_stays_within_the_deadline() {
     let answer = within_watchdog(|| {
@@ -86,6 +86,9 @@ fn admitting_a_shared_class_expression_dag_stays_within_the_deadline() {
         !matches!(&answer, Entailed::Unknown(why) if !why.contains("time") && !why.contains("dl.timeout")),
         "{answer:?}"
     );
+    // Every `_:bi` is within `_:b0`, `¬:D`. The premise says nothing of `:C` and `:D`: with
+    // `:a` in both, it holds and `:C` is not within `_:b40`.
+    assert!(!matches!(answer, Entailed::Yes), "{answer:?}");
 }
 
 /// A write of the DAG under `owl2-dl` reaches the commit's consistency check, which
@@ -254,7 +257,7 @@ fn a_mixed_union_and_intersection_dag_is_decided_within_the_deadline() {
 }
 
 /// Admission of a conclusion holding the shared union answers within twice the
-/// `dl.timeout`, decided or unknown for its time limit.
+/// `dl.timeout`: not entailed, or unknown for its time limit.
 #[test]
 fn admitting_a_shared_union_dag_stays_within_the_deadline() {
     let answer = within_watchdog(|| {
@@ -276,4 +279,7 @@ fn admitting_a_shared_union_dag_stays_within_the_deadline() {
         !matches!(&answer, Entailed::Unknown(why) if !why.contains("time") && !why.contains("dl.timeout")),
         "{answer:?}"
     );
+    // `_:b40` is `¬:D ⊔ :A1 ⊔ … ⊔ :A40`. The premise says nothing of these classes: with
+    // `:a` in `:C` and `:D` and in no `:Ai`, it holds and `:C` is not within `_:b40`.
+    assert!(!matches!(answer, Entailed::Yes), "{answer:?}");
 }

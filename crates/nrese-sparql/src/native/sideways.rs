@@ -325,7 +325,14 @@ impl Context<'_> {
             // Joined to no rows, `pattern` adds none, but a call to a named endpoint in it is
             // made, for its error alone: the columns are the ones below.
             if calls_required_service(pattern, false) {
-                let alone = self.eval(pattern)?;
+                let alone = match pattern {
+                    GraphPattern::Service {
+                        name,
+                        inner,
+                        silent,
+                    } => self.service(name, &super::federation::one_row(inner), *silent)?,
+                    _ => self.eval(pattern)?,
+                };
                 self.consumed(alone);
             }
             let mut vars = seed.vars.clone();

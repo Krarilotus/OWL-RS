@@ -18,8 +18,6 @@ use crate::model::ObjProp;
 /// A tree witness of a query.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TreeWitness {
-    /// `tᵢ`: the variables mapped to anonymous elements.
-    pub interior: Vec<u32>,
     /// `tᵣ`: the terms mapped to the individual (empty: anywhere).
     pub roots: Vec<QTerm>,
     /// `q_t`: indices of the atoms it covers, sorted.
@@ -337,7 +335,6 @@ impl Search<'_> {
             .filter(|&g| types.contains(&tbox.generators[g].ty))
             .collect();
         Some(TreeWitness {
-            interior,
             roots,
             atoms,
             generators,

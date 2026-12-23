@@ -65,8 +65,6 @@ pub struct HotNode {
     /// The individual's index for a named root, else [`NONE`].
     pub named: u32,
     pub flags: u32,
-    /// The hash of the node's blocking signature, from the last blocking pass.
-    pub blocking_hash: u128,
 }
 
 const _: () = assert!(std::mem::size_of::<HotNode>() == 64);
@@ -277,7 +275,6 @@ impl Graph {
             depth,
             named,
             flags,
-            blocking_hash: 0,
         });
         self.merge_deps.push(DepSetId::EMPTY);
         self.born.push(DepSetId::EMPTY);

@@ -31,6 +31,7 @@ mod geo;
 mod geo_formats;
 mod late;
 mod lateral;
+pub(crate) mod matcher;
 mod numeric;
 
 /// The reference system (an IRI) and geometry of a GeoSPARQL literal: WKT, GeoJSON or
@@ -1437,12 +1438,12 @@ fn scans_everywhere(pattern: &GraphPattern, graph: &Variable, spatial: bool) -> 
 
 /// True if `expression` holds an `EXISTS` at any depth.
 fn contains_any_exists(expression: &Expression) -> bool {
-    expression.find(&mut |node| {
-        matches!(
-            node,
-            nrese_sparql_syntax::visit::Node::Expression(Expression::Exists(_))
-        )
-    })
+    expression.find(&mut is_exists)
+}
+
+fn is_exists(node: nrese_sparql_syntax::visit::Node<'_>) -> bool {
+    use nrese_sparql_syntax::visit::Node;
+    matches!(node, Node::Expression(Expression::Exists(_)))
 }
 
 fn supported_term(term: &TermPattern) -> bool {
@@ -1633,7 +1634,7 @@ struct Context<'a> {
     depth: Cell<usize>,
     /// The seeks of the last index nested-loop join, for EXPLAIN ([`Probe`]).
     probed: Cell<nrese_engine::SeekStats>,
-    /// A LIMIT for the next basic graph pattern: any this many of its rows will do
+    /// A LIMIT for the next basic graph pattern or BIND: any this many of its rows will do
     /// ([`Context::eval_limited`]). Taken by the pattern, so nothing nested sees it.
     limit: Cell<Option<usize>>,
     /// The graph that triple patterns match in (`GRAPH`).
@@ -1648,6 +1649,8 @@ struct Context<'a> {
     /// where its mode is decided: every fold of a join's inputs then keeps their written order
     /// ([`Context::fold_inputs`]), so that no reordered rows leave such a call unmade.
     calls_required: bool,
+    /// Whether an `EXISTS` pattern is being evaluated ([`Context::exists_eval`]).
+    in_exists: Cell<bool>,
     /// [`QueryOptions::cross_chunk_rows`].
     cross_chunk_rows: usize,
     /// [`QueryOptions::stream_rows`].
@@ -1870,6 +1873,7 @@ impl<'a> Context<'a> {
             as_written,
             draws: true,
             calls_required: false,
+            in_exists: Cell::new(false),
             spatial_rewrite: !options.geosparql_stated_only,
             cross_chunk_rows: options.cross_chunk_rows.unwrap_or(CROSS_CHUNK_ROWS).max(1),
             stream_rows: options.stream_rows,
@@ -2487,8 +2491,10 @@ impl<'a> Context<'a> {
     /// at least `limit` rows if there are as many, else all. The limit goes down to where
     /// rows are made: a basic graph pattern stops joining once it has enough
     /// ([`Context::bgp`]), an OPTIONAL needs only `limit` rows of its left side (a left join
-    /// keeps every left row), a projection passes it through. Anything else is evaluated
-    /// whole.
+    /// keeps every left row; not of a vector search, which ranks them all), a projection
+    /// passes it through, and an expression over one pattern is evaluated for the rows kept, if
+    /// they are few ([`Context::few_of`]). Anything else is evaluated whole: so is an OPTIONAL
+    /// with an `EXISTS` that may hold a call, which a row cut off may be the one to need.
     fn eval_limited(&self, pattern: &GraphPattern, limit: usize) -> NativeResult<Solutions> {
         match pattern {
             GraphPattern::Project { inner, variables } => {
@@ -2499,11 +2505,41 @@ impl<'a> Context<'a> {
                 left,
                 right,
                 expression,
-            } if !self.as_written => {
-                let left = self.eval_limited(left, limit)?;
+            } if !self.as_written
+                && !(self.calls_required
+                    && (expression.as_ref().is_some_and(contains_any_exists)
+                        || right.find(&mut is_exists)))
+                && !matches!(&**right, GraphPattern::Service { name, .. } if vectors::is_search(name)) =>
+            {
+                let mut left = self.eval_limited(left, limit)?;
+                // A call is given the rows it is asked for, and no more.
+                if let GraphPattern::Service {
+                    name,
+                    inner,
+                    silent,
+                } = &**right
+                {
+                    left.table.slice(0, Some(limit));
+                    let attach = federation::Attach::Optional(expression.as_ref());
+                    return self.service_attached(name, inner, *silent, left, attach);
+                }
                 self.optional(left, right, expression.as_ref())
             }
-            GraphPattern::Bgp { .. } => {
+            GraphPattern::Bgp { .. }
+                if !self.as_written
+                    && self.few_of(limit, pattern)
+                    && let Some(solutions) = self.limited_scan(pattern, limit)? =>
+            {
+                Ok(solutions)
+            }
+            GraphPattern::Extend { bindings, .. }
+                if self.as_written
+                    || !self.few_of(limit, pattern)
+                    || bindings.iter().any(|(_, e)| contains_any_exists(e)) =>
+            {
+                self.eval(pattern)
+            }
+            GraphPattern::Bgp { .. } | GraphPattern::Extend { .. } => {
                 self.limit.set(Some(limit));
                 let solutions = self.eval(pattern);
                 self.limit.set(None);
@@ -2522,6 +2558,23 @@ impl<'a> Context<'a> {
                 solutions
             }
             _ => self.eval(pattern),
+        }
+    }
+
+    /// Whether `limit` rows, its OFFSET's included, are few of those of `pattern`, one triple
+    /// pattern or expressions over one: no more than the root of its count. What is evaluated
+    /// whole is kept in the result cache for the next page, what stops is evaluated anew for
+    /// each: up to there, pages of ten evaluate about a twentieth of the pattern's rows between
+    /// them (550 of 10,000). That bounds the rows evaluated, not the scan: where a variable
+    /// repeats in the pattern, each page reads until it has its rows. What a page of a join
+    /// costs isn't known before.
+    fn few_of(&self, limit: usize, pattern: &GraphPattern) -> bool {
+        match pattern {
+            GraphPattern::Extend { inner, .. } => self.few_of(limit, inner),
+            GraphPattern::Bgp { patterns } if patterns.len() == 1 => {
+                (limit as f64).powi(2) <= self.estimate(pattern)
+            }
+            _ => false,
         }
     }
 
@@ -2722,14 +2775,25 @@ impl<'a> Context<'a> {
                 united.map_or_else(|| self.unit(), Ok)
             }
             GraphPattern::Extend { inner, bindings } => {
-                let mut solutions = self.eval(inner)?;
+                let mut solutions = match self.limit.take() {
+                    Some(limit) => {
+                        let mut kept = self.eval_limited(inner, limit)?;
+                        kept.table.slice(0, Some(limit));
+                        kept
+                    }
+                    None => self.eval(inner)?,
+                };
                 for (variable, expression) in bindings {
                     solutions = self.extend(solutions, variable, expression)?;
                 }
                 Ok(solutions)
             }
             GraphPattern::Minus { left, right } => {
-                let (left, right) = (self.eval(left)?, self.eval(right)?);
+                let left = self.eval(left)?;
+                let right = match self.looked_up(&left, right)? {
+                    Some(found) => found,
+                    None => self.eval(right)?,
+                };
                 let (lk, rk) = shared_columns(&left, &right);
                 if lk.is_empty() {
                     return Ok(left);
@@ -2836,23 +2900,23 @@ impl<'a> Context<'a> {
                 start,
                 length,
             } => {
+                // The rows up to the slice's end; all, where the sum is past 64 bits.
+                let wanted = length.map(|length| start.saturating_add(length));
                 // LIMIT over one (filtered, projected) pattern: stream the scan, stop early.
-                if let Some(length) = length
-                    && let Some(solutions) = self.limited_scan(inner, start + length)?
+                if let Some(wanted) = wanted
+                    && let Some(mut solutions) = self.limited_scan(inner, wanted)?
                 {
-                    let mut solutions = solutions;
-                    solutions.table.slice(*start, Some(*length));
+                    solutions.table.slice(*start, *length);
                     return Ok(solutions);
                 }
-                // ORDER BY + LIMIT: only the first start + length rows need a full order.
+                // ORDER BY + LIMIT: only the first `wanted` rows need a full order.
                 if let GraphPattern::OrderBy {
                     inner: sorted,
                     expression,
                 } = &**inner
                 {
                     let solutions = self.eval(sorted)?;
-                    let mut solutions =
-                        self.order_by(solutions, expression, length.map(|l| start + l))?;
+                    let mut solutions = self.order_by(solutions, expression, wanted)?;
                     solutions.table.slice(*start, *length);
                     return Ok(solutions);
                 }
@@ -2866,14 +2930,13 @@ impl<'a> Context<'a> {
                     } = &**projected
                 {
                     let solutions = self.eval(sorted)?;
-                    let solutions =
-                        self.order_by(solutions, expression, length.map(|l| start + l))?;
+                    let solutions = self.order_by(solutions, expression, wanted)?;
                     let mut solutions = self.project(solutions, variables)?;
                     solutions.table.slice(*start, *length);
                     return Ok(solutions);
                 }
-                let mut solutions = match length {
-                    Some(length) => self.eval_limited(inner, start + length)?,
+                let mut solutions = match wanted {
+                    Some(wanted) => self.eval_limited(inner, wanted)?,
                     None => self.eval(inner)?,
                 };
                 solutions.table.slice(*start, *length);
@@ -5716,25 +5779,35 @@ impl<'a> Context<'a> {
         };
         reserve_rows(&mut chunk, &mut chunk_held, chunk_rows, chunk_rows).map_err(memory)?;
         let mut row = vec![0u64; width];
+        // The query's stop is asked with each chunk of rows kept, and by the quads dropped.
+        let mut dropped = 0usize;
         // The merged default graph is read in a graph-last order, where the copies of a
         // statement are adjacent, and all but the first are skipped (of a merge of listed
         // graphs, those in other graphs first). One of the two reads, unboxed.
         let merged = scan.merged().then(|| {
-            let sorted = self
+            let mut sorted = self
                 .snapshot
                 .scan_sorted_in(self.model, &scan.quad_pattern(), scan.permutation_for(None))
                 .expect("permutation_for returns a usable permutation");
             let mut previous: Option<[u64; 3]> = None;
             let graphs = self.merge_set.as_ref();
-            sorted.filter(move |quad| {
-                if graphs.is_some_and(|graphs| !graphs.contains(&self.snapshot, self.model, quad)) {
-                    return false;
+            let mut dropped = 0usize;
+            std::iter::from_fn(move || {
+                loop {
+                    let quad = sorted.next()?;
+                    if graphs.is_none_or(|g| g.contains(&self.snapshot, self.model, &quad)) {
+                        let components = quad.components();
+                        let statement = [components[0], components[1], components[2]];
+                        if previous != Some(statement) {
+                            previous = Some(statement);
+                            return Some(quad);
+                        }
+                    }
+                    dropped += 1;
+                    if dropped.is_multiple_of(1 << 16) && self.check().is_err() {
+                        return None;
+                    }
                 }
-                let components = quad.components();
-                let statement = [components[0], components[1], components[2]];
-                let first = previous != Some(statement);
-                previous = Some(statement);
-                first
             })
         });
         let own = (!scan.merged()).then(|| {
@@ -5755,6 +5828,11 @@ impl<'a> Context<'a> {
                 });
                 if consistent {
                     chunk.push_row(&row);
+                } else {
+                    dropped += 1;
+                    if dropped.is_multiple_of(1 << 16) {
+                        self.check()?;
+                    }
                 }
             }
             if chunk.len() >= chunk_rows || (more.is_none() && !chunk.is_empty()) {
@@ -5778,6 +5856,7 @@ impl<'a> Context<'a> {
                 }
             }
             if more.is_none() {
+                self.check()?;
                 break;
             }
         }

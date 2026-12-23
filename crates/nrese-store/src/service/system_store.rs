@@ -7,7 +7,7 @@ use crate::update::{SparqlUpdateRequest, UpdateExecutionReport};
 use crate::{
     CancellationToken, ClassificationReport, GraphWriteReport, GraphWriteRequest, PreparedQuery,
     ReadContext, ReadScope, Runtime, ShaclValidation, ShaclValidationRequest, SparqlQueryRequest,
-    StatementPattern, StoreConfig, StoreMode,
+    StatementPattern, StoreConfig, StoreMode, StoreRole,
 };
 
 use super::StoreService;
@@ -62,7 +62,7 @@ impl SystemStore {
     /// `runtime`: in memory beside a repository in memory, else in the directory reserved
     /// for it, `system` in the repository's data directory.
     pub fn beside(repository: &StoreConfig, runtime: Arc<Runtime>) -> StoreResult<Self> {
-        StoreService::with_runtime(config_beside(repository), runtime).map(Self)
+        StoreService::open_as(config_beside(repository), runtime, StoreRole::System).map(Self)
     }
 
     /// Applies an update with no gate, every graph.
@@ -139,7 +139,9 @@ impl SystemStore {
 /// that no setting reaches.
 pub(crate) fn config_beside(repository: &StoreConfig) -> StoreConfig {
     let config = match repository.mode {
-        StoreMode::OnDisk => StoreConfig::on_disk(repository.data_dir.join("system")),
+        StoreMode::OnDisk => {
+            StoreConfig::on_disk(repository.data_dir.join(crate::store_role::SYSTEM_DIR))
+        }
         StoreMode::InMemory => StoreConfig::in_memory(),
     };
     StoreConfig {
