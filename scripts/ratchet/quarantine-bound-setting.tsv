@@ -1,0 +1,1 @@
+large-file-lines	+52	two settings, each where every setting of its kind stands: its declaration in config/settings.rs, its field with its default in the store's config.rs, and what it bounds in quarantine.rs, with the one place that ends a text before a character
