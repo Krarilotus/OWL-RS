@@ -1,8 +1,9 @@
 //! The reasoning scopes: which graphs are reasoned together, and which inferences a read
-//! sees. One function decides it ([`resolve`]), from the reader's rights and the request:
-//! for every read of a revision or of a transaction's pending state, and every update's
-//! `WHERE`. The sizes per graph and the list of graphs don't ask it: they read asserted
-//! statements by the reader's rights and select no inferences.
+//! sees. One function decides it ([`resolve`]), from the reader's rights and the request: for
+//! queries, statements, a graph's content and an update's `WHERE`, on a revision or on a
+//! transaction's pending state. Others don't ask it: the sizes per graph and the list of graphs
+//! read asserted statements by the reader's rights, and autocompletion, for a reader of every
+//! graph alone, selects its statements itself.
 //!
 //! - **[`Resolved`]** is the answer: the statements a read may see at most, and the layer of
 //!   inferences it reads, if any. It is made without the store, so no graph a reader can't
