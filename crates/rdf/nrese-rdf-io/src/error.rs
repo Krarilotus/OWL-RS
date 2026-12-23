@@ -59,8 +59,6 @@ pub struct SkippedStatement {
     pub context: String,
     /// The graph block it is in (TriG), in N-Triples syntax (`<iri>` or `_:label`).
     pub graph: Option<String>,
-    /// In JSON-LD the statements its corrected text would give, and whether there may be more.
-    pub holds: Option<(u64, bool)>,
 }
 
 impl RdfSyntaxError {

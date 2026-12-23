@@ -580,7 +580,6 @@ impl<'a, R: Read> TurtleParser<'a, R> {
             span: start..end,
             context,
             graph,
-            holds: None,
         })
     }
 

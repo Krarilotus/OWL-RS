@@ -788,6 +788,8 @@ fn bulk_load(store: &StoreService, load: LoadCommand, progress: &LoadProgress) -
         seconds,
         quads_per_second = (report.parsed as f64 / seconds) as u64,
         quarantined = report.quarantined,
+        quarantined_at_least = report.quarantined_at_least,
+        quarantined_records = report.quarantined_records,
         "bulk load complete"
     );
     if report.repaired.count > 0 {
@@ -800,17 +802,7 @@ fn bulk_load(store: &StoreService, load: LoadCommand, progress: &LoadProgress) -
         }
     }
     if report.quarantined_records > 0 {
-        eprintln!(
-            "warning: {}{} statements could not be read, in {} quarantined records (load {}), the first:",
-            if report.quarantined_at_least {
-                "at least "
-            } else {
-                ""
-            },
-            report.quarantined,
-            report.quarantined_records,
-            report.load.as_deref().unwrap_or_default()
-        );
+        eprintln!("warning: {}, the first:", report.lost());
         for example in &report.examples {
             match example.line {
                 0 => eprintln!("  {}: {}", example.file, example.reason),

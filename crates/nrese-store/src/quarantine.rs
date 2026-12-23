@@ -27,7 +27,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use nrese_rdf::{GraphName, GraphNameRef, NamedNode, NamedOrBlankNodeRef, TermRef};
-use nrese_rdf_io::{RdfFormat, RdfParseError, RdfParser, RdfSyntaxError, TextPosition};
+use nrese_rdf_io::{RdfFormat, RdfSyntaxError, TextPosition};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{StoreError, StoreResult};
@@ -37,6 +37,8 @@ use crate::mutation::{
 };
 use crate::query::GraphResultFormat;
 use crate::statements::{RdfPayload, StatementOp, StatementsRequest};
+
+mod lost;
 
 const DIR: &str = "quarantine";
 const RESOLUTIONS: &str = "resolutions.jsonl";
@@ -1018,47 +1020,6 @@ fn rdf_end_tag(context: &str) -> String {
     }
 }
 
-/// The statements a load lost with what `error` skipped, and whether there may be more. The skipped
-/// text is read once more, its IRIs and language tags unchecked: it gives what its corrected text
-/// would, in RDF/XML with what stands before the error, which was loaded. Where more than a term
-/// is wrong, that reading fails too.
-fn lost(source: &LoadFile, error: &RdfSyntaxError) -> StoreResult<(u64, bool)> {
-    use RdfFormat::{NQuads, NTriples, RdfXml};
-    let Some(skipped) = error
-        .statement()
-        .filter(|_| !matches!(source.format, NQuads | NTriples))
-    else {
-        return Ok((1, false));
-    };
-    if let Some(holds) = skipped.holds {
-        return Ok(holds);
-    }
-    let (from, context) = (skipped.span.start.offset, &skipped.context);
-    let mut file = File::open(&source.path)?;
-    file.seek(SeekFrom::Start(from))?;
-    let mut text: Box<dyn Read> = Box::new(file.take(skipped.span.end.offset - from));
-    let mut before = (context.len() as u64 + error.location().start.offset).saturating_sub(from);
-    if source.format != RdfXml {
-        let mut kept = Vec::new();
-        text.take(MAX_TEXT).read_to_end(&mut kept)?;
-        let kept = percent_encode_iris(&String::from_utf8_lossy(&kept));
-        (text, before) = (Box::new(io::Cursor::new(kept)), 0);
-    }
-    let end = rdf_end_tag(context);
-    let text = context.as_bytes().chain(text).chain(end.as_bytes());
-    let parser = RdfParser::from_format(source.format).unchecked();
-    let mut quads = parser.repairing(|_, _| ()).for_reader(text);
-    let mut lost = 0;
-    loop {
-        match quads.next_ref() {
-            Some(Ok(_)) => lost += u64::from(quads.reached() >= Some(before)),
-            Some(Err(RdfParseError::Io(error))) => return Err(error.into()),
-            Some(Err(_)) => return Ok((lost.max(1), true)),
-            None => return Ok((lost, false)),
-        }
-    }
-}
-
 /// Moves `at`, a position in `file`, to the byte `offset`, counting the lines and characters
 /// between. A file's errors come in its order, so all of a load's read it once.
 fn move_to(file: &mut File, at: &mut TextPosition, offset: u64) -> io::Result<()> {
@@ -1288,7 +1249,7 @@ struct Collecting {
     sources: HashMap<usize, (File, TextPosition)>,
     /// The bytes of the contexts kept.
     contexts: u64,
-    /// The sum of [`lost`].
+    /// The sum of [`lost::count`].
     lost: (u64, bool),
     /// The first statements in the files' order, by file and offset.
     examples: Vec<((usize, u64), QuarantinedStatement)>,
@@ -1317,9 +1278,8 @@ impl Collector<'_> {
         } else if n == LOGGED {
             tracing::warn!(file = %source.path.display(), "more statements quarantined; only counted from here");
         }
-        let (lost, more) = lost(source, error)?;
+        let counted = lost::count(source, error)?;
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        inner.lost = (inner.lost.0 + lost, inner.lost.1 || more);
         let (text, mut truncated, not_utf8) = match skipped {
             None => (None, false, false),
             Some(skipped) => {
@@ -1344,6 +1304,9 @@ impl Collector<'_> {
                 (Some(text), length > MAX_TEXT, not_utf8)
             }
         };
+        if !text.as_deref().is_some_and(lost::is_directive) {
+            inner.lost = (inner.lost.0 + counted.0, inner.lost.1 || counted.1);
+        }
         let mut context = skipped.map_or("", |s| s.context.as_str());
         let length = context.len() as u64;
         // Left out whole: part of an RDF/XML or JSON-LD one reads as nothing.

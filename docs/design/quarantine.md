@@ -50,10 +50,14 @@ store whose asserted data is inconsistent. This one holds statements that are no
 The statements lost are the ones that the corrected file would add: what is skipped is counted, not
 only what is wrong in it. The text of a skipped RDF/XML element or Turtle or TriG statement is read
 once more, its IRIs and language tags unchecked and a Turtle one's IRIs percent-encoded; RDF/XML's
-statements before the error were loaded and don't count. A skipped JSON-LD element is read once
-more with an IRI in place of each term that is refused. Where more than a term is wrong (an
-undeclared prefix, a missing `;`, a bad `@context`), this gives a lower bound, at least 1, and the
-report says "at least".
+statements before the error were loaded and don't count. A refused directive holds none. The
+report says "at least" where the count may be too low:
+
+- more than a term is wrong (an undeclared prefix, a missing `;`), so that this reading fails too:
+  what it gave, or one;
+- a Turtle or TriG statement has a `<` inside an IRI, whose missing `>` may hide another object, or
+  is longer than 1 MiB;
+- a JSON-LD element, always: it counts as one.
 
 ## 2. What is kept
 

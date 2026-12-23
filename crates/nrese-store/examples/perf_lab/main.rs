@@ -1357,12 +1357,7 @@ fn all_read(loaded: &nrese_store::BulkLoadReport) -> Result<(), Box<dyn std::err
         .iter()
         .map(|example| format!("\n  {}:{}: {}", example.file, example.line, example.reason))
         .collect();
-    Err(format!(
-        "the load quarantined {} statements it could not read (load {}), the first:{first}",
-        loaded.quarantined,
-        loaded.load.as_deref().unwrap_or_default()
-    )
-    .into())
+    Err(format!("{}, the first:{first}", loaded.lost()).into())
 }
 
 fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error>> {

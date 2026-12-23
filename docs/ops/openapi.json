@@ -641,7 +641,7 @@
             "type": "integer"
           },
           "skipped": {
-            "description": "The same count, by its older name.",
+            "description": "`quarantined`, by its older name.",
             "format": "int64",
             "minimum": 0,
             "type": "integer"

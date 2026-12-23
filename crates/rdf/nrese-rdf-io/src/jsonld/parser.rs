@@ -11,7 +11,7 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
 
-use nrese_json::{JsonEvent, JsonParserState, JsonSyntaxError, Object, SliceJsonParser, Value};
+use nrese_json::{JsonEvent, JsonParserState, JsonSyntaxError, SliceJsonParser, Value};
 use nrese_rdf::{Iri, QuadRef};
 
 use super::context::{Context, Processor};
@@ -224,8 +224,6 @@ impl Core {
                         let expanded = expanded.map_err(processing);
                         let emitted = expanded.and_then(|items| self.emit(&items));
                         let emitted = emitted.map_err(|error| {
-                            let corrected = self.corrected(&active, "@graph", &element);
-                            let holds = self.gives(&active, &corrected);
                             let after = parser.offset();
                             let at = |offset: usize| TextPosition {
                                 offset: offset as u64,
@@ -236,7 +234,6 @@ impl Core {
                                 span: at(start)..at(after),
                                 context: text[self.context.clone()].to_owned(),
                                 graph: None,
-                                holds: Some((holds.unwrap_or(1), holds.is_none())),
                             })
                         });
                         // The element was read whole: a recovering parser skips it and
@@ -337,41 +334,6 @@ impl Core {
             .expand_document(&initial, &document)
             .map_err(processing)?;
         self.emit(&items).map_err(RdfParseError::from)
-    }
-
-    /// The statements `element` gives; `None` if it is refused.
-    fn gives(&mut self, active: &Arc<Context>, element: &Value<'_>) -> Option<u64> {
-        let items = Expander::new(&mut self.processor)
-            .with_base_url(self.base.clone())
-            .expand(active, None, element, false);
-        self.emit(&items.ok()?.into_vec()).ok()?;
-        let given = self.arena.len() as u64;
-        self.arena.clear();
-        Some(given)
-    }
-
-    /// `value`, a member `key`'s, with an IRI in place of each term in it that is refused. Only the
-    /// terms are read, each on its own: once, however deep it is.
-    #[cold]
-    fn corrected(&mut self, active: &Arc<Context>, key: &str, value: &Value<'_>) -> Value<'static> {
-        match value {
-            Value::Array(items) => {
-                let items = items.iter().map(|item| self.corrected(active, key, item));
-                Value::Array(items.collect())
-            }
-            Value::Object(object) if key != "@context" => {
-                let members = object.iter();
-                let members = members.map(|(k, v)| (k.to_owned(), self.corrected(active, k, v)));
-                Value::Object(members.collect())
-            }
-            term => {
-                let alone = Object::from_iter([(key, term.clone())]);
-                match self.gives(active, &alone.into()) {
-                    Some(_) => term.clone().into_owned(),
-                    None => Value::from("urn:x"),
-                }
-            }
-        }
     }
 
     /// The items' quads into the arena, or none of them and why they are refused.

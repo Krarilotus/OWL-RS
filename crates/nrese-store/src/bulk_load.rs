@@ -344,7 +344,9 @@ pub(crate) fn bulk_load(
         .unwrap_or_default();
     if quarantined.count > 0 {
         tracing::warn!(
-            count = quarantined.count,
+            records = quarantined.count,
+            statements = quarantined.lost.0,
+            at_least = quarantined.lost.1,
             load = quarantined.load.as_deref().unwrap_or_default(),
             "the load quarantined statements it couldn't read"
         );
@@ -368,6 +370,23 @@ pub(crate) fn bulk_load(
         examples: quarantined.examples,
         elapsed: started.elapsed(),
     })
+}
+
+impl BulkLoadReport {
+    /// What the load lost, in words.
+    pub fn lost(&self) -> String {
+        let at_least = if self.quarantined_at_least {
+            "at least "
+        } else {
+            ""
+        };
+        format!(
+            "{at_least}{} statements could not be read, in {} quarantined records (load {})",
+            self.quarantined,
+            self.quarantined_records,
+            self.load.as_deref().unwrap_or_default()
+        )
+    }
 }
 
 struct Source<'a> {

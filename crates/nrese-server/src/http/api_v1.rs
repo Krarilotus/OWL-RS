@@ -818,7 +818,7 @@ struct ImportReport {
     quarantined_at_least: bool,
     /// The quarantine's records that hold them.
     quarantined_records: u64,
-    /// The same count, by its older name.
+    /// `quarantined`, by its older name.
     skipped: u64,
     /// The load's id in the quarantine, if it quarantined any.
     #[serde(skip_serializing_if = "Option::is_none")]
