@@ -1681,6 +1681,7 @@ impl Universe {
             bottom_object: Some(self.bottom_object),
             top_data: Some(self.top_data),
             bottom_data: Some(self.bottom_data),
+            ..BuiltinProperties::default()
         };
         o
     }

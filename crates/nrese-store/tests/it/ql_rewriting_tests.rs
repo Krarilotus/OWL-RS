@@ -1598,6 +1598,9 @@ fn existentials_bounded_restrictions_force_are_answered_or_reported() {
 /// - D16-492: `A ⊑ ∃R.C` and `A ⊑ ∀R.B` with `a : A`: `a`'s anonymous
 ///   `R`-successor is a `B`, so some individual is.
 ///
+/// - `∃d.xsd:integer ⊑ A`, `A ⊑ B` and `A ≡ ∃d.xsd:integer`, each with `d(a, 1)`: `a : B`,
+///   `a : A`.
+///
 /// Answered false, or reported `unsound`: under DL44's schema, `NOT EXISTS` of the loop.
 ///
 /// Guards, each with its specified answer, compared first. A guard can still
@@ -1791,6 +1794,42 @@ fn axioms_outside_the_profile_are_answered_or_reported() {
                  :a a :A ."
             ),
             format!("ASK {{ ?x a <{E}B> }}"),
+        ),
+        // A value in the range puts `a` in the class: OWL 2 QL's grammar takes any of its
+        // ranges on the left, and neither its rules nor the rewriting reads one.
+        (
+            format!(
+                "{head}:d a owl:DatatypeProperty . [ a owl:Restriction ; owl:onProperty :d ;
+                     owl:someValuesFrom <http://www.w3.org/2001/XMLSchema#integer> ]
+                     rdfs:subClassOf :A . :A rdfs:subClassOf :B .
+                 :a :d 1 ."
+            ),
+            format!("ASK {{ <{E}a> a <{E}B> }}"),
+        ),
+        (
+            format!(
+                "{head}:d a owl:DatatypeProperty . :A owl:equivalentClass
+                     [ a owl:Restriction ; owl:onProperty :d ;
+                       owl:someValuesFrom <http://www.w3.org/2001/XMLSchema#integer> ] .
+                 :a :d 1 ."
+            ),
+            format!("ASK {{ <{E}a> a <{E}A> }}"),
+        ),
+        // An intersection that names one class twice is that class (OWL 2 Direct Semantics,
+        // Table 4), on the left of an inclusion and in that direction of an equivalence.
+        (
+            format!(
+                "{head}[ a owl:Class ; owl:intersectionOf ( :A :A ) ] rdfs:subClassOf :B .
+                 :a a :A ."
+            ),
+            format!("ASK {{ <{E}a> a <{E}B> }}"),
+        ),
+        (
+            format!(
+                "{head}:B owl:equivalentClass [ a owl:Class ; owl:intersectionOf ( :A :A ) ] .
+                 :a a :A ."
+            ),
+            format!("ASK {{ <{E}a> a <{E}B> }}"),
         ),
     ];
     // Not entailed: a missed loop must not certify `true` (sound-only is no cover).

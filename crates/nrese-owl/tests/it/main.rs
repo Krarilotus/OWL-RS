@@ -8,6 +8,7 @@ mod list_cells;
 mod membership;
 mod order;
 mod premise;
+mod profile_grammar;
 mod ql_status;
 mod role_regularity;
 mod typing;
