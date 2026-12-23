@@ -24,6 +24,8 @@ class TestsRan(unittest.TestCase):
         for name, output, code, allow, want, said in (
                 ("two programs", LIBTEST.format(2, 0, 0, 1) + LIBTEST.format(1, 0, 1, 0), 0, "", 0, "TESTS RUN: 3 (2 left out)"),
                 ("nextest", NEXTEST.format(5240, 5240, 70), 0, "", 0, "TESTS RUN: 5240 (70 left out)"),
+                ("nextest, coloured", "\x1b[32;1m     Summary\x1b[0m [   0.004s] \x1b[1m1\x1b[0m test run: \x1b[1m1\x1b[0m \x1b[32;1mpassed\x1b[0m, "
+                 "\x1b[1m1\x1b[0m \x1b[33;1mskipped\x1b[0m\n", 0, "", 0, "TESTS RUN: 1 (1 left out)"),
                 ("one failed", LIBTEST.format(1, 1, 0, 0), 101, "", 101, "TESTS RUN: 2 (0 left out)"),
                 ("a wrong name", LIBTEST.format(0, 0, 0, 2), 0, "", 4, FAILS.format("0 (2")),
                 ("only ignored", LIBTEST.format(0, 0, 1, 0), 0, "none-there", 4, FAILS.format("0 (1")),

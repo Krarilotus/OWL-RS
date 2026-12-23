@@ -9,9 +9,9 @@ set -u
 allow=${NRESE_NO_TESTS:-}
 unset NRESE_NO_TESTS
 exec 3>&1
-# sed passes each line on as it comes; the counts alone (ran, failed, ignored, filtered out) go into `counts`.
+# sed passes each line on as it comes, its colours too; the counts alone (ran, failed, ignored, filtered out) go into `counts`.
 # It ends with its input: a stop signal is CMD's to answer, and CMD's last words still arrive.
-counts=$("$@" 2>&1 3>&- | (trap '' HUP INT TERM; LC_ALL=C exec stdbuf -oL sed -nE -e p \
+counts=$("$@" 2>&1 3>&- | (trap '' HUP INT TERM; LC_ALL=C exec stdbuf -oL sed -nE -e p -e 's/\x1b\[[0-9;]*m//g' \
   -e 's/^test result: [A-Za-z]+\. ([0-9]+) passed; ([0-9]+) failed; ([0-9]+) ignored; [0-9]+ measured; ([0-9]+) filtered out(; finished in [0-9.]+s)?\r?$/\1 \2 \3 \4/w /dev/stderr' \
   -e 's/^ +Summary \[ *[0-9.]+s\] ([0-9]+)(\/[0-9]+)? tests? run: .*, ([0-9]+) skipped\r?$/\1 0 0 \3/w /dev/stderr' 2>&1 >&3 3>&-)
   exit "${PIPESTATUS[0]}")
