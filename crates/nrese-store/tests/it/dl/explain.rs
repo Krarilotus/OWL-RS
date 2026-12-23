@@ -168,6 +168,56 @@ fn an_explanation_beside_a_datatype_in_doubt_names_what_proves_it() {
     }
 }
 
+/// A date stored under its range, or an impossible one no axiom reads, takes away no class pair
+/// and leaves an explanation what proves the statement, no axiom more.
+#[test]
+fn a_stored_date_costs_no_pair_and_no_explanation() {
+    const HIERARCHY: &str = ":A rdfs:subClassOf :B . :B rdfs:subClassOf :C ,
+         [ owl:unionOf ( :D :E ) ] . :D rdfs:subClassOf :F . :E rdfs:subClassOf :F . :a a :A .
+         :p a owl:DatatypeProperty ; rdfs:range xsd:date . :q a owl:DatatypeProperty .";
+    let rdf_type = NamedNode::new_unchecked("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
+    let mut wrong = Vec::new();
+    for value in [
+        r#":a :p "2001-01-01"^^xsd:date ."#,
+        r#":a :q "2001-02-29"^^xsd:date ."#,
+    ] {
+        let dl = pipeline();
+        insert(&dl, &format!("{HIERARCHY} {value}")).expect("data");
+        let report = dl
+            .store()
+            .classify(&ReadScope::All)
+            .expect("classification");
+        let pairs = ["AB", "AC", "AF", "BC", "BF", "DF", "EF"]
+            .map(|p| (format!("{EX}{}", &p[..1]), format!("{EX}{}", &p[1..])));
+        if report.subsumptions != pairs {
+            wrong.push(format!("{value} pairs {:?}", report.subsumptions));
+        }
+        let (a, f) = (named("a"), named("F"));
+        let statement = [
+            a.as_ref().into(),
+            rdf_type.as_ref().into(),
+            f.as_ref().into(),
+        ];
+        let explained = dl.store().explain_dl(&ReadScope::All, statement);
+        let explained = explained.expect("decided").expect("a F holds");
+        let mut axioms: Vec<String> = (explained.axioms.iter())
+            .map(|axiom| axiom.axiom.replace(EX, ":"))
+            .collect();
+        axioms.sort();
+        let five = [
+            "ClassAssertion(<:A> <:a>)",
+            "SubClassOf(<:A> <:B>)",
+            "SubClassOf(<:B> ObjectUnionOf(<:D> <:E>))",
+            "SubClassOf(<:D> <:F>)",
+            "SubClassOf(<:E> <:F>)",
+        ];
+        if axioms != five {
+            wrong.push(format!("{value} explained by {axioms:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Spec (C-501): a budget that stops the first entailment test leaves the explanation
 /// undecided, an incomplete answer naming the budget, never "doesn't hold" (w a D holds:
 /// the test above).
