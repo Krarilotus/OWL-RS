@@ -241,7 +241,9 @@ impl Engine {
     /// was. Then the first record this engine doesn't have must start the dictionary where
     /// its published version ends: an answer that doesn't is refused
     /// ([`EngineError::LogMismatch`]) with the engine as it was, and the replica starts again
-    /// from an image. Then the batch's dictionary entries are restored at once, all or none,
+    /// from an image. Then no record this engine doesn't have may delete more statements than
+    /// its stack then holds (refused as corruption, the engine as it was). Then the batch's
+    /// dictionary entries are restored at once, all or none,
     /// each checked as `Dictionary::restore_key` takes one (an entry this dictionary holds
     /// must be the same key; refused as corruption, the engine as it was). Then the records
     /// are published one by one. `stop` is checked before each:
@@ -304,6 +306,17 @@ impl Engine {
                  ends at {published}",
                 next.revision, next.dictionary_start
             )));
+        }
+        // A primary's record deletes only what is there: checked before anything is logged.
+        let counts = LogCounts::of(&shared.versions.load());
+        let mut held = [counts.quads, counts.inferred];
+        for record in records.iter().filter(|record| record.revision > reached) {
+            held = record.counts_after(held).ok_or_else(|| {
+                EngineError::Corruption(format!(
+                    "a replicated batch has record {} deleting more statements than there are",
+                    record.revision
+                ))
+            })?;
         }
         shared
             .dictionary
