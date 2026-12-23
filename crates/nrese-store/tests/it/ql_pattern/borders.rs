@@ -242,6 +242,13 @@ fn the_copies_a_path_gives_stay_where_they_count() {
             ),
             "(1)",
         ),
+        (
+            format!(
+                "SELECT ?y WHERE {{ VALUES ?y {{ 1 }} {REWRITTEN} FILTER EXISTS {{
+                {{ SELECT ?x WHERE {{ {some} }} ORDER BY ?x LIMIT 2 }} FILTER(?x = :d) }} }}"
+            ),
+            "",
+        ),
     ];
     let wrong = wrong(&cases);
     assert!(wrong.is_empty(), "{wrong:#?}");
@@ -391,6 +398,43 @@ fn a_path_before_a_bind_that_calls_an_endpoint_each_time_stays() {
     let _ = asked(&text, endpoint.clone()).unwrap();
     let sent = endpoint.0.lock().unwrap().len();
     assert_eq!(sent, 2);
+}
+
+/// Spec (SPARQL 1.1 §18.5; docs/ops/http-api.md, vector search): an `EXISTS` in a `BIND` is given the
+/// values of the solutions before it, and a search in it refuses one that is no vector, or a subject
+/// that is given. That nobody reads what the `BIND` gives doesn't change which values it is given.
+#[test]
+fn a_bind_with_an_exists_nobody_reads_is_given_what_stands_before_it() {
+    let vector = "\"[1,0]\"^^<urn:nrese:vector:vector>";
+    let data = format!(
+        "{}:a a :C . :b :p :n . :n :q :o . :d :vec {vector} ; :keep 1 . :bad :vec :notVector .",
+        restrictions(AXIOMS)
+    );
+    let world = World::new(&data, AXIOMS);
+    let unread = |near: &str| {
+        format!(
+            "BIND(EXISTS {{ SERVICE <urn:nrese:vector:search> {{ ?v <urn:nrese:vector:near> {near} }}
+            FILTER(RAND() < 2) }} AS ?unread)"
+        )
+    };
+    let refused = format!(
+        "SELECT ?q WHERE {{ _:m :vec ?q . {} _:m :keep 1 . {REWRITTEN} }}",
+        unread("?q")
+    );
+    let found = format!(
+        "SELECT ?v WHERE {{ :b :p _:m . {} _:m :q ?v . {REWRITTEN} }}",
+        unread(vector)
+    );
+    let mut wrong = Vec::new();
+    for (route, got) in world.routes(&refused, true) {
+        wrong.extend(got.is_ok().then(|| format!("{route}: {got:?}: {refused}")));
+    }
+    for (route, got) in world.routes(&found, true) {
+        let got = got.map(|got| got.short());
+        let right = got.as_ref().is_ok_and(|got| got.ends_with("rows: (:o)"));
+        wrong.extend((!right).then(|| format!("{route}: {got:?}: {found}")));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// An endpoint that answers one row to every call but the first, which gets none.
