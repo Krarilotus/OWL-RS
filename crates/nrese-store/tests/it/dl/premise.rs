@@ -223,6 +223,92 @@ fn unused_structures_equated_as_individuals_leave_the_rules_route() {
     true_never_sound(&dl, ":y a :D");
 }
 
+/// Blank nodes that describe a class or an inverse property, in axioms, and are individuals
+/// too: under the Direct Semantics an equality of the two individuals says nothing of what
+/// their nodes describe. The rules copy a node's description along it (eq-rep-s, eq-rep-o) and
+/// derive `ASK`'s answer, which isn't entailed. Unequal, the two are read right.
+#[test]
+fn descriptions_equated_as_individuals_are_never_told_sound() {
+    let classes = ":A a owl:Class . :B a owl:Class . \
+         _:u a owl:Class ; owl:intersectionOf ( :A ) ; rdfs:subClassOf _:v . \
+         _:v a owl:Class ; owl:intersectionOf ( :B ) . :x a :B .";
+    let inverses = ":p a owl:ObjectProperty . :q a owl:ObjectProperty . \
+         _:u owl:inverseOf :p ; rdfs:subPropertyOf _:v . _:v owl:inverseOf :q . :x :q :x .";
+    for (data, pattern) in [(classes, ":x a :A"), (inverses, ":x :p :x")] {
+        let data = format!("{data} :f a owl:ObjectProperty . :x :f _:u , _:v .");
+        let (unequal, _, _) = committed(&data);
+        exact(&unequal, pattern, false);
+        let (equal, route, _) = committed(&format!("{data} :f a owl:FunctionalProperty ."));
+        true_never_sound(&equal, pattern);
+        assert_ne!(route, "rules", "{pattern}");
+    }
+}
+
+/// The same where only an enumeration no axiom uses names the two nodes: the rules type its
+/// members (cls-oo), so both have the value `:x` everything has, and the inverse-functional
+/// property equates them. The data have a model with `:p` empty: with the two inverses used by
+/// an axiom, with neither used, and with the enumeration on a node that annotates another
+/// statement.
+#[test]
+fn descriptions_an_unused_enumeration_equates_are_never_told_sound() {
+    let inverses = "_:u owl:inverseOf :p . _:v owl:inverseOf :q .";
+    let used = "_:u rdfs:subPropertyOf _:v .";
+    let members = "a owl:Class ; owl:oneOf ( _:u _:v )";
+    let annotates = "a owl:Axiom ; owl:annotatedSource :x ; owl:annotatedProperty :q ; \
+                     owl:annotatedTarget :x";
+    for (what, enumeration) in [
+        ("used", format!("{used} [] {members} .")),
+        ("unused", format!("[] {members} .")),
+        ("annotating", format!("{used} [] {members} ; {annotates} .")),
+    ] {
+        eprintln!("ENUMERATION {what}");
+        let (dl, _, _) = committed(&format!(
+            ":p a owl:ObjectProperty . :q a owl:ObjectProperty , owl:InverseFunctionalProperty . \
+             {inverses} {enumeration} :x :q :x . owl:Thing rdfs:subClassOf \
+             [ a owl:Restriction ; owl:onProperty :q ; owl:hasValue :x ] ."
+        ));
+        true_never_sound(&dl, ":x :p :x");
+    }
+}
+
+/// The same for data ranges: the rules type `:d`'s value by the range of `:e` and clash
+/// (dt-not-type), where the data have a model (`:e` empty). The clash is the rules' alone: the
+/// commit is refused as undecided, never as inconsistent.
+#[test]
+fn a_clash_through_data_ranges_equated_as_individuals_is_undecided() {
+    let data = ":d a owl:DatatypeProperty ; rdfs:range _:u . \
+         :e a owl:DatatypeProperty ; rdfs:range _:v . \
+         _:u a rdfs:Datatype ; owl:intersectionOf ( xsd:integer xsd:decimal ) . \
+         _:v a rdfs:Datatype ; owl:intersectionOf ( xsd:string xsd:token ) . \
+         :f a owl:ObjectProperty . :x :f _:u , _:v ; :d 1 .";
+    committed(data);
+    match insert(
+        &pipeline(),
+        &format!("{data} :f a owl:FunctionalProperty ."),
+    ) {
+        Err(MutationError::Rejected(reject)) => assert_eq!(
+            reject.kind,
+            RejectKind::Undecided(nrese_store::UndecidedCause::ReadsDifferently),
+            "{}",
+            reject.detail
+        ),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+/// Anonymous individuals beside anonymous descriptions, each node one of the two, as files are
+/// written: the ontology stays on the rules route, sound and complete.
+#[test]
+fn anonymous_individuals_beside_descriptions_keep_the_rules_route() {
+    let (dl, route, _) = committed(
+        ":f a owl:ObjectProperty , owl:FunctionalProperty . :A a owl:Class . :B a owl:Class . \
+         :x :f _:i , _:j . _:i a [ a owl:Class ; owl:intersectionOf ( :A :B ) ] . \
+         :C rdfs:subClassOf [ a owl:Class ; owl:intersectionOf ( :A :B ) ] .",
+    );
+    assert_eq!(route, "rules");
+    exact(&dl, "_:j a :A", true);
+}
+
 /// An off-route property used as two kinds makes U1 inconclusive. An assertion with a
 /// known kind uses the delta, so the exact gate's read supplies the new revision's record.
 #[test]
