@@ -2,21 +2,25 @@
 //! record fails after the load, and a refusal in the first write after a load.
 
 use std::collections::BTreeSet;
+use std::io::ErrorKind;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
+use nrese_engine::fault_points::fail_dir_sync_of;
 use nrese_reasoner::{ReasonerConfig, ReasoningMode};
 use nrese_server::policy::PolicyConfig;
 use nrese_store::{
     BulkLoadRequest, GateSeverity, GraphTarget, InvalidStatements, ShaclGate, StoreConfig,
     UndecidedPolicy,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::time::{Instant, sleep};
 use tower::util::ServiceExt;
 
+use crate::access_api_tests::{ADMIN, get, policy, put};
 use crate::access_control_tests::{policy_of, token};
 use crate::engine_api_tests::send;
 use crate::support::{body_text, test_state_with_store_config};
@@ -224,4 +228,196 @@ async fn a_refusal_in_the_first_write_after_a_load_is_just_that_refusal() {
         assert_eq!(first.0, expected, "{case}: {}", first.1);
         assert_eq!(first, second, "{case}");
     }
+}
+
+const UNKNOWN: &str = "whether it was applied is unknown: read the data before sending it again";
+
+/// Runs `test` where every write runs on one thread, so that [`fail_syncs_of`] reaches it.
+fn on_one_writing_thread(test: impl Future<Output = ()>) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(test);
+}
+
+/// The writing thread's syncs of the directory `dir` fail from now on; `None` ends it.
+async fn fail_syncs_of(dir: Option<PathBuf>) {
+    let arm = move || fail_dir_sync_of(dir.as_deref().map(|dir| (dir, ErrorKind::Other)));
+    tokio::task::spawn_blocking(arm).await.unwrap();
+}
+
+/// A change of a workspace or of a saved query that is cut off in the system store's log: the
+/// client is told that its outcome is unknown, the server goes on with what it served, the
+/// next change is refused, and a restart finds the change.
+#[test]
+fn a_change_of_access_cut_off_in_the_log_is_told_as_unknown() {
+    on_one_writing_thread(async {
+        let workspace = "/api/v1/access/workspaces/alpha";
+        let query = "/api/v1/saved-queries/alpha/mine";
+        for uri in [workspace, query] {
+            let titled =
+                |title: &str| json!({ "title": title, "query": "ASK {}", "reason": "a test" });
+            let body = |title: &str| {
+                let mut body = titled(title);
+                let unread = if uri == workspace { "query" } else { "reason" };
+                body.as_object_mut().unwrap().remove(unread);
+                body
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let open = || {
+                let config = StoreConfig::on_disk(dir.path());
+                let reasoner = ReasonerConfig::for_mode(ReasoningMode::Disabled);
+                let state = test_state_with_store_config(config, policy(), reasoner).unwrap();
+                nrese_server::build_app(state)
+            };
+            {
+                let app = open();
+                let made = json!({ "title": "Before", "reason": "a test" });
+                let (status, told) = put(&app, ADMIN, workspace, made).await;
+                assert_eq!(status, StatusCode::OK, "{told}");
+                let (status, told) = put(&app, ADMIN, uri, body("Before")).await;
+                assert_eq!(status, StatusCode::OK, "{told}");
+            }
+            {
+                let app = open();
+                // The names an open leaves pending are synced by its first commit, after the
+                // record.
+                fail_syncs_of(Some(dir.path().join("system").join("wal"))).await;
+                let (status, told) = put(&app, ADMIN, uri, body("After")).await;
+                fail_syncs_of(None).await;
+                let (_, served) = get(&app, ADMIN, uri).await;
+                assert_eq!(served["title"], "Before", "{uri}: {served}");
+                assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{told}");
+                assert_eq!(told["detail"], UNKNOWN, "{uri}");
+                let (status, told) = put(&app, ADMIN, uri, body("Later")).await;
+                assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{told}");
+                assert_ne!(told["detail"], UNKNOWN, "{uri}: nothing of it was written");
+            }
+            let (_, recovered) = get(&open(), ADMIN, uri).await;
+            assert_eq!(recovered["title"], "After", "{uri}: {recovered}");
+        }
+    });
+}
+
+/// A settings change whose file is in place but may not last, and a rebuild whose checkpoint
+/// may not: each is told as unknown, not as a failure that changed nothing.
+#[test]
+fn an_unknown_outcome_of_the_catalogue_is_told_as_unknown() {
+    on_one_writing_thread(async {
+        let settings = "/api/v1/repositories/nrese";
+        let rebuild = "/api/v1/repositories/nrese/reasoning/rematerialise";
+        for (method, uri, body) in [
+            (Method::PATCH, settings, r#"{"title":"After"}"#),
+            (Method::POST, rebuild, ""),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = test_state_with_store_config(
+                StoreConfig::on_disk(dir.path().join("store")),
+                PolicyConfig::default(),
+                ReasonerConfig::for_mode(ReasoningMode::Rdfs),
+            )
+            .unwrap();
+            // The load leaves the inferences to rebuild.
+            let seed = dir.path().join("seed.nt");
+            std::fs::write(&seed, BASELINE).unwrap();
+            state
+                .store()
+                .bulk_load(&BulkLoadRequest {
+                    files: vec![seed],
+                    replace: false,
+                    graph: GraphTarget::DefaultGraph,
+                    invalid: Some(InvalidStatements::Strict),
+                })
+                .unwrap();
+            let app = nrese_server::build_app(state);
+            fail_syncs_of(Some(dir.path().join("store"))).await;
+            let (status, told) = send(&app, method, uri, Some("application/json"), body).await;
+            fail_syncs_of(None).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{told}");
+            let told: Value = serde_json::from_str(&told).unwrap();
+            assert_eq!(told["detail"], UNKNOWN, "{uri}");
+        }
+    });
+}
+
+/// An import whose quarantine record and whose rebuild both fail names both, with the load it
+/// installed and the quarantine's load id; as a job it ends failed, not done.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_import_names_its_quarantine_failure_and_its_rebuilds() {
+    for asynchronous in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state_with_store_config(
+            StoreConfig::on_disk(dir.path()),
+            PolicyConfig::default(),
+            ReasonerConfig::for_mode(ReasoningMode::Rdfs),
+        )
+        .unwrap();
+        let store = state.store();
+        let app = nrese_server::build_app(state);
+        let revision = store.current_revision() + 1;
+        store.quarantine().fail_next_placement_sync();
+        // The rebuild can't record its inferences: their file's name is taken.
+        std::fs::create_dir(dir.path().join("reasoning.state.tmp")).unwrap();
+        let addition = format!("{BASELINE}{MIXED_ADDITION}");
+        let uri = format!("{IMPORT}?async={asynchronous}");
+        let ntriples = Some("application/n-triples");
+        let (status, body) = send(&app, Method::POST, &uri, ntriples, &addition).await;
+        let (effect, told) = if asynchronous {
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+            let job = ended_job(&app, &body).await;
+            assert_eq!(job["state"], "failed", "{job}");
+            (job["report"]["load_effect"].clone(), job["error"].clone())
+        } else {
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+            let problem: Value = serde_json::from_str(&body).unwrap();
+            (problem["load_effect"].clone(), problem["detail"].clone())
+        };
+        assert_eq!(effect["revision"], revision, "{effect}");
+        let listed = store.quarantine().list(&Default::default()).unwrap();
+        let told = told.as_str().unwrap();
+        for part in [
+            format!("published revision {revision}"),
+            "quarantine record couldn't be kept".to_owned(),
+            format!("load ID {}", listed[0].statement.load),
+            "Reasoning failed".to_owned(),
+            "Don't send it again".to_owned(),
+        ] {
+            assert!(
+                told.contains(&part),
+                "async={asynchronous}: no {part:?} in {told}"
+            );
+        }
+    }
+}
+
+/// An update cut off in the log is told as unknown; the next one, of which nothing was
+/// written, as refused, with what to do about it.
+#[test]
+fn a_write_after_an_unknown_outcome_is_told_as_refused() {
+    on_one_writing_thread(async {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || {
+            let config = StoreConfig::on_disk(dir.path());
+            let reasoner = ReasonerConfig::for_mode(ReasoningMode::Rdfs);
+            test_state_with_store_config(config, PolicyConfig::default(), reasoner).unwrap()
+        };
+        drop(open());
+        let app = nrese_server::build_app(open());
+        let insert = |app: Router, name: &'static str| async move {
+            let update = format!("INSERT DATA {{ <http://example.org/{name}> a <urn:C> }}");
+            let kind = Some("application/sparql-update");
+            let (status, body) = send(&app, Method::POST, "/dataset/update", kind, &update).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{name}: {body}");
+            let problem: Value = serde_json::from_str(&body).unwrap();
+            problem["detail"].as_str().unwrap().to_owned()
+        };
+        fail_syncs_of(Some(dir.path().join("wal"))).await;
+        let first = insert(app.clone(), "first").await;
+        fail_syncs_of(None).await;
+        assert_eq!(first, UNKNOWN);
+        let second = insert(app, "second").await;
+        assert!(second.contains("reopen the engine to recover"), "{second}");
+    });
 }

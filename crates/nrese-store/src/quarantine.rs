@@ -2642,6 +2642,65 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
+    /// An on-disk store in `dir` whose quarantine holds two statements, and their ids.
+    fn two_open(dir: &Path) -> (crate::StoreService, Vec<String>) {
+        let store_dir = dir.join("store");
+        fs::create_dir_all(&store_dir).unwrap();
+        let ids = quarantined(&store_dir, dir).to_vec();
+        let store = crate::StoreService::new(crate::StoreConfig::on_disk(&store_dir)).unwrap();
+        (store, ids)
+    }
+
+    /// A discard whose record may or may not be in the log (its append failed, and taking it
+    /// back failed too) is told as unknown until the store opens again, not as an I/O error,
+    /// which would read as nothing recorded.
+    #[test]
+    fn a_discard_that_may_be_recorded_is_told_as_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, ids) = two_open(dir.path());
+        FAIL_LOG_DIR_SYNC.set(true);
+        FAIL_TAKE_BACK.set(true);
+        let told = store.quarantine().discard(&ids[..1], None);
+        FAIL_TAKE_BACK.set(false);
+        FAIL_LOG_DIR_SYNC.set(false);
+        let told = told.unwrap_err().to_string();
+        assert!(
+            told.contains("unknown until the store is opened again"),
+            "{told}"
+        );
+    }
+
+    /// A discard of several statements is recorded for all of them or for none, wherever a
+    /// sync of its log's directory fails.
+    #[test]
+    fn a_discard_that_fails_discards_none_of_its_statements() {
+        use nrese_engine::fault_points::fail_dir_sync_after;
+        let mut failed = 0;
+        for passes in 0..12 {
+            let dir = tempfile::tempdir().unwrap();
+            let (store, ids) = two_open(dir.path());
+            let log_dir = dir.path().join("store").join(DIR);
+            fail_dir_sync_after(Some((&log_dir, passes)));
+            let discarded = store.quarantine().discard(&ids, None);
+            fail_dir_sync_after(None);
+            let left = if discarded.is_ok() { 0 } else { 2 };
+            failed += usize::from(discarded.is_err());
+            assert_eq!(
+                store.quarantine().open_count(),
+                left,
+                "{passes}: {discarded:?}"
+            );
+            drop(store);
+            let store_dir = dir.path().join("store");
+            let store = crate::StoreService::new(crate::StoreConfig::on_disk(&store_dir)).unwrap();
+            assert_eq!(store.quarantine().open_count(), left, "{passes}, reopened");
+        }
+        assert!(
+            failed > 0,
+            "the setup: no sync of the log's directory failed"
+        );
+    }
+
     /// A resolution appended through a log that is a link to a file elsewhere is acknowledged
     /// only once the names its target's resolution reads are durable.
     /// The first discard makes the log; the store closed, the log moved to

@@ -438,3 +438,34 @@ fn a_rules_change_after_an_unknown_outcome_is_refused_and_reads_go_on() {
         "<http://example.org/fido> a <http://example.org/Animal>"
     ));
 }
+
+/// A change of a query setting needs no commit: a repository whose log takes no more writes
+/// saves it and serves by it, and a reopen agrees.
+#[test]
+fn a_query_setting_saved_after_an_unknown_outcome_is_the_one_served() {
+    let dir = TempDir::new().expect("dir");
+    let (store, _) = cut_off(&dir);
+    let catalog = |store: &StoreService| {
+        let reasoner = ReasonerService::new(ReasonerConfig::for_mode(ReasoningMode::Rdfs));
+        crate::catalog::Catalog::open(store.clone(), reasoner).expect("catalog")
+    };
+    let served = |catalog: &crate::catalog::Catalog| {
+        let (settings, pipeline) = catalog.observe("nrese").expect("the repository");
+        (settings.ql_rewriting, pipeline.store().ql_rewriting())
+    };
+    let on = (Some("on".to_owned()), crate::QlRewritingMode::On);
+    {
+        let catalog = catalog(&store);
+        catalog
+            .patch("nrese", |current| {
+                Ok(crate::catalog::RepositorySettings {
+                    ql_rewriting: Some("on".to_owned()),
+                    ..current.clone()
+                })
+            })
+            .expect("the setting is changed");
+        assert_eq!(served(&catalog), on);
+    }
+    drop(store);
+    assert_eq!(served(&catalog(&open(&dir))), on, "after a reopen");
+}
