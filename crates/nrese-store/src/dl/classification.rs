@@ -26,7 +26,7 @@ use nrese_rdf::{LiteralRef, NamedNodeRef, TermRef};
 use nrese_reasoner::classify::Classification;
 use nrese_reasoner::eval::Stop;
 
-use super::source;
+use super::{consistency, source};
 use crate::StoreService;
 
 /// The latest complete results, by revision. Kept, not charged to any envelope: each is
@@ -96,7 +96,8 @@ pub(crate) fn taxonomy(
         || match latest(&cache.realisation, revision) {
             Some(realisation) => realisation.taxonomy.clone(),
             None => {
-                let taxonomy = run(store, snapshot, classify::classify, Taxonomy::refused, stop);
+                let (classify, refused) = (classify::classify, Taxonomy::refused);
+                let taxonomy = run(store, snapshot, classify, refused, |t| t, stop);
                 // What the shared workers freed is offered back before the answer is built
                 // from the taxonomy ([`nrese_engine::memory::release_idle`]).
                 nrese_engine::memory::release_idle();
@@ -125,6 +126,7 @@ pub(crate) fn realisation(
                 snapshot,
                 classify::realise,
                 Realisation::refused,
+                |r| &mut r.taxonomy,
                 stop,
             )
         },
@@ -201,8 +203,21 @@ fn latest<T>(slot: &Slot<T>, revision: u64) -> Option<Arc<T>> {
     }
 }
 
+/// What `taxonomy` lists is proved, but the model behind it settles nothing, for the reason `why`.
+/// A clash stands, except beside a name of two kinds, whose reports say every reason.
+fn in_doubt(taxonomy: &mut Taxonomy, why: String) {
+    let consistency = &mut taxonomy.classification.consistency;
+    if *consistency != Verdict::Inconsistent {
+        *consistency = Verdict::Unknown(why.clone());
+    } else if taxonomy.left_out.joined_kinds.is_none() {
+        return;
+    }
+    taxonomy.incomplete.push(why);
+}
+
 /// `engine` over `snapshot`'s asserted ontology, within one timeout that includes
-/// reading the ontology.
+/// reading the ontology; what it finds is marked in its `taxonomy` where the source breaks a
+/// restriction the engines can work beside ([`consistency::set_aside`], [`consistency::join_kinds`]).
 /// A stopped reading leaves the consistency unknown and the classification incomplete.
 /// It offers back nothing the shared workers freed: only a classification does, once this
 /// returns ([`taxonomy`]): its peak is the one the release fixes; whether the other
@@ -212,6 +227,7 @@ fn run<T>(
     snapshot: &Snapshot,
     engine: fn(&nrese_owl::Ontology, &classify::Options) -> T,
     refused: fn(String) -> T,
+    taxonomy: fn(&mut T) -> &mut Taxonomy,
     cancelled: Stop<'_>,
 ) -> T {
     let started = Instant::now();
@@ -230,10 +246,20 @@ fn run<T>(
         .timeout
         .map(|limit| limit.saturating_sub(started.elapsed()));
     match read {
-        Ok(ontology) => super::gate::cancellable(&stop, |cancel| {
-            options.tableau.cancel = Some(cancel);
-            engine(&ontology, &options)
-        }),
+        Ok(mut ontology) => {
+            let joined = consistency::join_kinds(&mut ontology, snapshot);
+            let why = consistency::set_aside(&mut ontology, snapshot);
+            let mut found = super::gate::cancellable(&stop, |cancel| {
+                options.tableau.cancel = Some(cancel);
+                engine(&ontology, &options)
+            });
+            let taxonomy = taxonomy(&mut found);
+            taxonomy.left_out.joined_kinds.clone_from(&joined);
+            for why in why.into_iter().chain(joined) {
+                in_doubt(taxonomy, why);
+            }
+            found
+        }
         Err(_) => refused(source::stopped("the revision", &task)),
     }
 }
@@ -349,8 +375,8 @@ impl nrese_reasoner::ir::Vocabulary for Lookup<'_> {
 pub(crate) struct El {
     pub classification: Classification,
     pub consistency: Verdict,
-    /// Why subsumptions may be missing: an object-property range, whose completeness the
-    /// cited proof doesn't cover ([`el_outside`]).
+    /// Why subsumptions may be missing: a restriction set aside ([`consistency::set_aside`]), or
+    /// an object-property range, whose completeness the cited proof doesn't cover ([`el_outside`]).
     pub unproven: Option<String>,
     /// What the answer says about itself ([`el_outside`]).
     pub outside: nrese_sparql::Outside,
@@ -383,9 +409,9 @@ pub(crate) fn el_outside(left_out: &Omissions) -> nrese_sparql::Outside {
         what,
         by: "el",
         guaranteed: "Every subsumption listed holds under the OWL 2 Direct Semantics. Where \
-             the input states no object-property range, none is missing (the EL++ completion \
-             rules, Baader, Brandt and Lutz 2005, Lemma 3). These rules need no regular role \
-             hierarchy.",
+             the input states no object-property range and no datatype is in doubt, none is \
+             missing (the EL++ completion rules, Baader, Brandt and Lutz 2005, Lemma 3). These \
+             rules need no regular role hierarchy.",
         not_guaranteed: match irregular {
             true => {
                 "That other OWL 2 DL reasoners give this answer: the input breaks OWL 2 DL's \
@@ -474,7 +500,7 @@ pub(crate) fn el_answer(
             None if task.deadline.passed() => ElRoute::Stopped(None),
             None => ElRoute::Cancelled,
         };
-    let ontology = match source::read_snapshot(snapshot, treatments, &stop) {
+    let mut ontology = match source::read_snapshot(snapshot, treatments, &stop) {
         Ok(ontology) => ontology,
         Err(_) => {
             return Some(stopped(nrese_reasoner::delta::Interrupted::default()));
@@ -495,6 +521,8 @@ pub(crate) fn el_answer(
         }
         _ => None,
     });
+    let doubt = consistency::set_aside(&mut ontology, snapshot);
+    let unproven = doubt.clone().or(unproven);
     drop(ontology);
     let room = || memory_stop.room();
     if stop() {
@@ -555,7 +583,7 @@ pub(crate) fn el_answer(
     }
     let consistency = match classification.unsatisfiable.contains(&probe) {
         true => Verdict::Inconsistent,
-        false => Verdict::Consistent,
+        false => doubt.map_or(Verdict::Consistent, Verdict::Unknown),
     };
     classification.unsatisfiable.retain(|&c| c != probe);
     classification.top.retain(|&c| c != probe);
@@ -759,10 +787,23 @@ mod tests {
         fn no_engine<T>(_: &nrese_owl::Ontology, _: &classify::Options) -> T {
             panic!("an engine ran after the limit couldn't be found")
         }
-        run(&store, &snapshot, no_engine, Taxonomy::refused, &|| false);
-        run(&store, &snapshot, no_engine, Realisation::refused, &|| {
-            false
-        });
+        let never = || false;
+        run(
+            &store,
+            &snapshot,
+            no_engine,
+            Taxonomy::refused,
+            |t| t,
+            &never,
+        );
+        run(
+            &store,
+            &snapshot,
+            no_engine,
+            Realisation::refused,
+            |r| &mut r.taxonomy,
+            &never,
+        );
         let taxonomy = taxonomy(&store, &snapshot);
         let realisation = realisation(&store, &snapshot);
         for (consistency, incomplete) in [

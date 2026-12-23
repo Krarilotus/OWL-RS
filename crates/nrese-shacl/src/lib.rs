@@ -58,14 +58,16 @@ pub fn applicable<V: ReadView + Sync>(view: &V, shapes: &Shapes, data: Selection
 /// The validation runs on the caller's `resources`, its nested SPARQL queries included:
 /// when their cancellation fires or their envelope refuses a charge, it stops with that
 /// error ([`QueryEvaluationError::Cancelled`], [`QueryEvaluationError::MemoryLimit`]) and
-/// no report. A stop is never one of the report's failures.
+/// no report. A stop is never one of the report's failures. So it ends, too, at a constraint
+/// that needs a regular expression past the size limit
+/// ([`QueryEvaluationError::RegexTooLarge`]).
 pub fn validate<V: ReadView + Sync>(
     view: &V,
     shapes: &Shapes,
     data: Selection,
     resources: &Resources,
 ) -> Result<ValidationReport, QueryEvaluationError> {
-    let (raw, failures, held) = validate::validate_raw(view, shapes, data, resources, false)?;
+    let (raw, failures, held) = validate::validate_raw(view, shapes, data, resources, false, true)?;
     // The raw results are freed as they are decoded, then their charge returned.
     let report = report::decode(view, shapes, raw, failures, resources);
     drop(held);

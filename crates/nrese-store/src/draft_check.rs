@@ -511,6 +511,8 @@ fn check_reasoning(
         // RL clash leave a class list that would describe a consistent one.
         unsatisfiable_classes: match consistent {
             Some(false) => Vec::new(),
+            // A class of an unsound list may have instances, which a draft has no word for.
+            _ if !classification.claim.sound => Vec::new(),
             _ => classification.unsatisfiable,
         },
         ..DraftOutcome::terminal(

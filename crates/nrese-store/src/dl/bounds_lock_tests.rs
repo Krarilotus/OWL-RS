@@ -1891,8 +1891,8 @@ fn a_merge_prepared_for_a_displaced_compilation_is_not_spliced_into_the_next() {
         committed
             .upper
             .expect("the commit's U1")
-            .proves_consistency(),
-        fresh.version.proves_consistency(),
+            .proves_consistency(&snapshot),
+        fresh.version.proves_consistency(&snapshot),
         "the verdict of U1 after the commit against U1 afresh"
     );
 }

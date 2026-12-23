@@ -45,6 +45,22 @@ pub(crate) const DL_DATATYPES: &[&str] = datatype_map![
     RDFS => "Literal"; // §11.2, line 4884
 ];
 
+/// Datatypes outside the map with at least one value under every reading: XML Schema 1.1 or RDF
+/// fixes their values, and an impossible literal of theirs is noticed ([`literals_judged`]).
+pub const VALUED_DATATYPES: &[&str] = datatype_map![
+    XSD => "date", "time", "gYearMonth", "gYear", "gMonthDay", "gDay", "gMonth", "QName";
+    XSD => "duration", "yearMonthDuration", "dayTimeDuration", "ID", "IDREF", "IDREFS", "NMTOKENS";
+    RDF => "HTML", "langString";
+];
+
+/// Whether an impossible literal of the datatype `iri` outside the map is noticed, or there is
+/// none: any text may be a form of a user's own, not of another name of `xsd:` or `rdf:`.
+pub(crate) fn literals_judged(iri: &str) -> bool {
+    !(iri.starts_with(XSD) || iri.starts_with(RDF))
+        || iri == concat!(namespace!(XSD), "error")
+        || VALUED_DATATYPES.contains(&iri)
+}
+
 /// The IRIs of the OWL 2 datatype map's datatypes and facets, `rdfs:Literal` and
 /// `rdf:langString`: those a source's ids are looked up by when it can't give an IRI's
 /// text. Joined at compile time, so a caller that looks them up pays no allocation for

@@ -439,7 +439,7 @@ pub(crate) fn compile(expr: &Expression, snapshot: &Snapshot) -> Option<Fast> {
                     Some(f) => simple(f)?,
                     None => "",
                 };
-                let regex = compile_regex(simple(pattern)?, flags)?;
+                let regex = compile_regex(simple(pattern)?, flags).ok()?;
                 Fast::Regex(v.clone(), str, Matcher::new(regex))
             }
             _ => return None,

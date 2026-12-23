@@ -1140,7 +1140,13 @@ pub(super) fn closed(analysis: &Analysis, view: &View, snapshot: &Snapshot) -> b
         return true;
     }
     // U1 that doesn't cover every axiom bounds nothing: its gap may miss predicates.
-    if !view.has_upper() || view.unavailable.is_some() {
+    view.unavailable.is_none() && no_gap(analysis, view, snapshot)
+}
+
+/// Whether U1 has no fact beyond L on what `analysis` reads: no candidate, whether or not U1
+/// bounds the answers ([`closed`] says where it does).
+pub(super) fn no_gap(analysis: &Analysis, view: &View, snapshot: &Snapshot) -> bool {
+    if !view.has_upper() {
         return false;
     }
     let id = |iri: &str| snapshot.lookup(NamedNodeRef::new_unchecked(iri).into());
@@ -1165,7 +1171,13 @@ pub(super) fn closed(analysis: &Analysis, view: &View, snapshot: &Snapshot) -> b
 /// ones (U1 contains them all where the data is consistent). The predicates are open,
 /// but only through individuals no answer names (LUBM's existentials).
 pub(super) fn closed_for_answers(analysis: &Analysis, view: &View, snapshot: &Snapshot) -> bool {
-    if !view.has_upper() || view.unavailable.is_some() || analysis.not_monotone.is_some() {
+    view.unavailable.is_none() && no_named_gap(analysis, view, snapshot)
+}
+
+/// Whether every answer over U1 that L lacks has a Skolem constant in it: no candidate,
+/// whether or not U1 bounds the answers ([`closed_for_answers`] says where it does).
+pub(super) fn no_named_gap(analysis: &Analysis, view: &View, snapshot: &Snapshot) -> bool {
+    if !view.has_upper() || analysis.not_monotone.is_some() {
         return false;
     }
     let Some(answers) = &analysis.answers else {

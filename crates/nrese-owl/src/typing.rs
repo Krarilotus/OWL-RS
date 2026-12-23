@@ -184,7 +184,7 @@ impl Check<'_> {
         if Some(p) == self.o.builtin.top_data
             && let Some(membership) = &mut self.membership
         {
-            membership.report(p, "owl:topDataProperty outside the superproperty position");
+            membership.report(p, crate::diagnostics::MISPLACED_TOP);
         }
         self.mark(p, EntityKind::DataProperty, by_axiom);
     }
