@@ -1279,13 +1279,13 @@ mod tests {
     }
 
     /// Spec: a read replica's engine (`EngineConfig::replica`) refuses local content
-    /// (`EngineError::ReplicaWrite`): a commit with no change and one with a change, a bulk
+    /// (`EngineError::ReplicaWrite`): a writer, a bulk
     /// load adding or replacing, a rematerialisation, and new system vocabulary. After each
     /// refusal the same engine holds its revision, statements and dictionary entries as
     /// before, and then applies its primary's next records.
     #[test]
     fn a_replica_refuses_local_content_and_applies_its_primarys_next_records() {
-        use crate::{BulkMode, QuadPattern, ReadModel};
+        use crate::BulkMode;
         let (primary, image) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let batch = primary_and_image(primary.path(), image.path());
         let config = EngineConfig {
@@ -1316,19 +1316,6 @@ mod tests {
             assert_eq!(held(&replica), before, "{what}: the replica as it was");
         };
         refused("a writer", replica.try_transaction().map(drop));
-        // The handle for the served record alone commits nothing either.
-        #[allow(clippy::disallowed_methods)] // asked for its refusal
-        let record = || replica.transaction_for_record();
-        refused("a commit with no change", record().commit().map(drop));
-        // A change: the replica's own statement removed.
-        let statement = replica
-            .snapshot()
-            .quads_for_pattern_in(ReadModel::Asserted, &QuadPattern::all())
-            .next()
-            .expect("the image's statement");
-        let mut tx = record();
-        assert!(tx.remove_encoded(statement));
-        refused("a commit", tx.commit().map(drop));
         for mode in [BulkMode::Append, BulkMode::Replace] {
             refused(
                 &format!("a bulk load, {mode:?}"),

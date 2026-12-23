@@ -51,8 +51,8 @@ pub use engine::{
     Engine, EngineConfig, EngineStats, EqualityClasses, Finished, GroupCounts, HeavyGroups,
     ImageInfo, InferredMask, InferredSubset, LogBatch, LogCounts, LogExpectation, NoteError,
     OwnState, PendingView, PendingWrite, Prepared, PrivateTransaction, ProbeCursor, ReadModel,
-    Rematerialisation, ScanColumns, SearchRefused, Seek, SharedState, Snapshot, SnapshotIdentity,
-    TextCorpusStats, TextScope, Transaction, WatchedRef, WriterHeld,
+    RecordWriter, Rematerialisation, ScanColumns, SearchRefused, Seek, SharedState, Snapshot,
+    SnapshotIdentity, TextCorpusStats, TextScope, Transaction, WatchedRef, WriterHeld,
 };
 pub use error::{EngineError, EngineResult};
 pub use index::cursor::SeekStats;

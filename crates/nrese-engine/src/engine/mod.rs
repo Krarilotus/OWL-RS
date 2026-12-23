@@ -85,7 +85,7 @@ pub use snapshot::{
 pub use transaction::{CommitSummary, Transaction};
 pub use watched::WatchedRef;
 pub(crate) use watched::{Version, Watch};
-pub use writer::{CommitNote, CommitPublication, Finished, NoteError, WriterHeld};
+pub use writer::{CommitNote, CommitPublication, Finished, NoteError, RecordWriter, WriterHeld};
 
 /// `slot` (the writer or checkpoint slot, `name`d), taken if free; otherwise waited for off
 /// the Rayon pool, and refused on a pool thread ([`EngineError::SlotBusy`]). Its holder runs
@@ -1385,26 +1385,22 @@ impl Engine {
         Ok(Transaction::new(&self.inner, Some(slot)))
     }
 
-    /// [`Self::try_transaction`] for a change of the served version's record and of the
-    /// marker file that keeps it, on a read replica's engine too: refused there only as
-    /// elsewhere. The caller inserts nothing ([`Self::transaction_for_record`]) and is named in
-    /// the workspace `clippy.toml`.
-    pub fn transaction_for_marker(&self) -> EngineResult<Transaction<'_>> {
+    /// [`Self::transaction_for_record`] where the marker file that keeps the record changes
+    /// too: refused as [`Self::try_transaction`] is, but not for being a read replica's.
+    pub fn transaction_for_marker(&self) -> EngineResult<RecordWriter<'_>> {
         let slot = self.admit_writer()?;
-        Ok(Transaction::new(&self.inner, Some(slot)))
+        Ok(RecordWriter(Transaction::new(&self.inner, Some(slot))))
     }
 
     /// The writer slot for a change of the served version's record alone
     /// ([`Transaction::install`]): the rules registered, a query setting. It reaches no file, so
     /// a poisoned log doesn't refuse it, and a store that takes no more writes is still read
-    /// under its settings. A commit is refused there all the same, and on a read replica's
-    /// engine, which gives this handle too: an insert through it on a replica stays in the
-    /// dictionary though its commit is refused. Every caller is named in the
+    /// under its settings. Every caller is named in the
     /// workspace `clippy.toml`; on a Rayon pool thread, the contract of [`Self::transaction`].
-    pub fn transaction_for_record(&self) -> Transaction<'_> {
+    pub fn transaction_for_record(&self) -> RecordWriter<'_> {
         let slot =
             admit(&self.inner.writer, "writer").unwrap_or_else(|_| on_the_pool("try_transaction"));
-        Transaction::new(&self.inner, Some(slot))
+        RecordWriter(Transaction::new(&self.inner, Some(slot)))
     }
 
     /// Opens a writer only if its slot is free and the log takes writes, including outside the
