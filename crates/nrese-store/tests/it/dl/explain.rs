@@ -7,7 +7,9 @@ use std::sync::Arc;
 use nrese_rdf::{NamedNode, TermRef};
 use nrese_rdf_io::{RdfFormat, RdfParser};
 use nrese_sparql::GraphAccess;
-use nrese_store::{DatasetBackupFormat, DlConfig, MutationError, ReadScope, StoreError};
+use nrese_store::{
+    DatasetBackupFormat, DlConfig, DlConsistency, MutationError, ReadScope, StoreError,
+};
 
 use super::{insert, pipeline, pipeline_with};
 
@@ -251,6 +253,42 @@ fn a_statement_beside_a_name_of_two_kinds_is_explained() {
         "SubClassOf(<:E> <:F>)",
     ] {
         assert!(axioms.iter().any(|a| a == axiom), "{axiom} in {axioms:#?}");
+    }
+}
+
+/// A definition of a built-in datatype (§11.2 allows none) that empties it leaves the source no
+/// model: it alone gives every statement, though the engines need the axiom beside it that uses
+/// the datatype. What they name proves the statement, but nobody showed that all of it is needed.
+/// Without the definition the smallest set is told minimal.
+#[test]
+fn an_explanation_beside_a_datatype_in_doubt_is_not_called_minimal() {
+    const USES: &str = ":B a owl:Class . :p a owl:DatatypeProperty .
+         :x a [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom xsd:integer ] .";
+    let emptied = "xsd:integer a rdfs:Datatype ; owl:equivalentClass
+         [ a rdfs:Datatype ; owl:datatypeComplementOf rdfs:Literal ] .";
+    let reaches = "[ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom xsd:integer ]
+         rdfs:subClassOf [ owl:unionOf ( :C :D ) ] . :C rdfs:subClassOf :B . :D rdfs:subClassOf :B .";
+    let rdf_type = NamedNode::new_unchecked("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
+    for (more, axioms, minimal) in [(emptied, 2, false), (reaches, 4, true)] {
+        let dl = pipeline_with(DlConfig {
+            consistency: DlConsistency::Off,
+            ..DlConfig::default()
+        });
+        insert(&dl, &format!("{USES} {more}")).expect("data");
+        let (x, b) = (named("x"), named("B"));
+        let statement = [
+            x.as_ref().into(),
+            rdf_type.as_ref().into(),
+            b.as_ref().into(),
+        ];
+        let explained = dl.store().explain_dl(&ReadScope::All, statement);
+        let explained = explained.expect("decided").expect("x a B follows");
+        let told = (
+            explained.axioms.len(),
+            explained.verified,
+            explained.minimal,
+        );
+        assert_eq!(told, (axioms, true, minimal), "{explained:?}");
     }
 }
 
