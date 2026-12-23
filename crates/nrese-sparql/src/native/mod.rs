@@ -5774,37 +5774,40 @@ impl<'a> Context<'a> {
         };
         reserve_rows(&mut chunk, &mut chunk_held, chunk_rows, chunk_rows).map_err(memory)?;
         let mut row = vec![0u64; width];
-        // The query's stop is asked by the quads read, kept or not; it ends the read.
-        let read = Cell::new(0usize);
-        let goes_on = |_: &nrese_engine::EncodedQuad| {
-            read.set(read.get() + 1);
-            !read.get().is_multiple_of(1 << 16) || self.check().is_ok()
-        };
+        // The query's stop is asked with each chunk of rows kept, and by the quads dropped.
+        let mut dropped = 0usize;
         // The merged default graph is read in a graph-last order, where the copies of a
         // statement are adjacent, and all but the first are skipped (of a merge of listed
         // graphs, those in other graphs first). One of the two reads, unboxed.
         let merged = scan.merged().then(|| {
-            let sorted = self
+            let mut sorted = self
                 .snapshot
                 .scan_sorted_in(self.model, &scan.quad_pattern(), scan.permutation_for(None))
                 .expect("permutation_for returns a usable permutation");
             let mut previous: Option<[u64; 3]> = None;
             let graphs = self.merge_set.as_ref();
-            sorted.take_while(&goes_on).filter(move |quad| {
-                if graphs.is_some_and(|graphs| !graphs.contains(&self.snapshot, self.model, quad)) {
-                    return false;
+            let mut dropped = 0usize;
+            std::iter::from_fn(move || {
+                loop {
+                    let quad = sorted.next()?;
+                    if graphs.is_none_or(|g| g.contains(&self.snapshot, self.model, &quad)) {
+                        let components = quad.components();
+                        let statement = [components[0], components[1], components[2]];
+                        if previous != Some(statement) {
+                            previous = Some(statement);
+                            return Some(quad);
+                        }
+                    }
+                    dropped += 1;
+                    if dropped.is_multiple_of(1 << 16) && self.check().is_err() {
+                        return None;
+                    }
                 }
-                let components = quad.components();
-                let statement = [components[0], components[1], components[2]];
-                let first = previous != Some(statement);
-                previous = Some(statement);
-                first
             })
         });
         let own = (!scan.merged()).then(|| {
             self.snapshot
                 .quads_for_pattern_in(self.model, &scan.quad_pattern())
-                .take_while(&goes_on)
         });
         let mut quads = merged
             .into_iter()
@@ -5820,6 +5823,11 @@ impl<'a> Context<'a> {
                 });
                 if consistent {
                     chunk.push_row(&row);
+                } else {
+                    dropped += 1;
+                    if dropped.is_multiple_of(1 << 16) {
+                        self.check()?;
+                    }
                 }
             }
             if chunk.len() >= chunk_rows || (more.is_none() && !chunk.is_empty()) {

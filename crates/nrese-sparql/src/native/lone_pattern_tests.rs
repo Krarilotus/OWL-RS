@@ -64,8 +64,8 @@ fn a_lone_pattern_is_read_once() {
 }
 
 /// Spec: docs/architecture/contracts.md: a long read asks its query's stop as it reads. Under a
-/// LIMIT a lone pattern asks by the quads it reads, not by the rows it keeps: here it keeps none,
-/// of one graph or of the merge of all.
+/// LIMIT a lone pattern asks by the quads it drops too, not by the rows it keeps alone: here it
+/// keeps none, of one graph, of the merge of all, and of a merge of graphs that hold none of it.
 #[test]
 fn a_limited_scan_that_keeps_nothing_stops_when_its_query_does() {
     use nrese_engine::witness::{self, Site};
@@ -78,10 +78,22 @@ fn a_limited_scan_that_keeps_nothing_stops_when_its_query_does() {
         let (s, o) = (iri(format!("s{i}")), iri(format!("o{}", i % 10)));
         tx.insert(Quad::new(s, iri("p".to_owned()), o, GraphName::DefaultGraph).as_ref());
     }
+    for graph in ["a", "b"] {
+        let one = |name: &str| iri(name.to_owned());
+        tx.insert(Quad::new(one("s"), one("q"), one("o"), one(graph)).as_ref());
+    }
     tx.commit().unwrap();
     let snapshot = engine.snapshot();
-    let query = Query::parse("SELECT * WHERE { ?x <http://e/p> ?x }", None).unwrap();
-    for union_default_graph in [false, true] {
+    let mut wrong = Vec::new();
+    for (text, union_default_graph) in [
+        ("SELECT * WHERE { ?x <http://e/p> ?x }", false),
+        ("SELECT * WHERE { ?x <http://e/p> ?x }", true),
+        (
+            "SELECT * FROM <http://e/a> FROM <http://e/b> WHERE { ?x <http://e/p> ?y }",
+            false,
+        ),
+    ] {
+        let query = Query::parse(text, None).unwrap();
         let token = CancellationToken::new();
         let options = QueryOptions {
             union_default_graph,
@@ -91,21 +103,22 @@ fn a_limited_scan_that_keeps_nothing_stops_when_its_query_does() {
             },
             ..QueryOptions::default()
         };
-        let ctx = Context::new(&snapshot, &options, None, None);
+        let ctx = Context::new(&snapshot, &options, query_dataset(&query), None);
         let (pattern, ..) = native_pattern(&query, &options, &ctx).unwrap();
         token.cancel();
         let before = witness::get(Site::ScanSteps);
-        let stopped = ctx.limited_scan(&pattern, 1);
-        let read = witness::get(Site::ScanSteps) - before;
-        assert!(
-            matches!(
-                stopped,
-                Err(NativeError::Evaluation(QueryEvaluationError::Cancelled))
-            ),
-            "of all graphs: {union_default_graph}: not stopped, {read} quads read"
+        let stopped = matches!(
+            ctx.limited_scan(&pattern, 1),
+            Err(NativeError::Evaluation(QueryEvaluationError::Cancelled))
         );
-        assert!((1..quads).contains(&read), "{read} quads read");
+        let read = witness::get(Site::ScanSteps) - before;
+        if !stopped || !(1 << 16..quads).contains(&read) {
+            wrong.push(format!(
+                "{text}, of all graphs: {union_default_graph}: stopped: {stopped}, {read} quads read"
+            ));
+        }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// Whether `a` is `b` itself, not a copy.
