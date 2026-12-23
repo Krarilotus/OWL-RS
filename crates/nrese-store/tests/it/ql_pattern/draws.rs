@@ -164,11 +164,13 @@ impl Group {
         texts.join(" ")
     }
 
-    /// Whether the `BIND`s keep what stands before them from what stands after (design §3): one
-    /// draws a value; or one reads a variable of the triples before it, and one binds a variable
-    /// of those after it, or reads one that is bound for certain only there. `open`: values are put
-    /// in for a search after the rewriting, which knows of nothing the search binds.
-    fn apart(&self, open: bool) -> bool {
+    /// Whether the `BIND`s somebody reads (`read`, by variable) keep what stands before them from
+    /// what stands after (design §3): one draws a value; or one reads a variable of the triples
+    /// before it, and one binds a variable of those after it, or reads one that is bound for certain
+    /// only there. `open`: values are put in for a search after the rewriting, which knows of nothing
+    /// the search binds.
+    fn apart(&self, open: bool, read: impl Fn(&str) -> bool) -> bool {
+        let binds: Vec<&Bind> = (self.binds.iter()).filter(|b| read(&b.target)).collect();
         let named = |parts: &[(Kind, String)]| -> BTreeSet<String> {
             let parts = parts.iter().filter(|(_, text)| !text.starts_with("BIND"));
             let names = parts.flat_map(|(_, text)| variables(text));
@@ -176,13 +178,13 @@ impl Group {
         };
         let after = |bind: &Bind| named(&self.parts[bind.at..]);
         let before = |bind: &Bind| named(&self.parts[..bind.at]);
-        let up = self.binds.iter().any(|bind| {
+        let up = binds.iter().any(|bind| {
             let (before, after) = (before(bind), after(bind));
             let sure = |v: &String| self.sure(&self.parts[..bind.at], v, open);
             let late = |v: &String| after.contains(v) && !(before.contains(v) && sure(v));
             after.contains(&bind.target) || bind.reads.iter().any(late)
         });
-        let down = (self.binds.iter()).any(|bind| {
+        let down = binds.iter().any(|bind| {
             let before = before(bind);
             bind.reads.iter().any(|v| before.contains(v))
         });
@@ -200,7 +202,7 @@ impl Group {
                 .find(|&bind| bind > at);
             next.is_some_and(|next| up || !self.parts[..next].iter().any(holds))
         };
-        self.binds.iter().any(|bind| bind.draws) || up && down || self.loops.iter().any(alone)
+        binds.iter().any(|bind| bind.draws) || up && down || self.loops.iter().any(alone)
     }
 
     /// Whether `v` is bound in every row, by what the rewriting knows ([`Self::apart`]).
@@ -953,7 +955,13 @@ fn query(r: &mut Rng) -> Option<Query> {
     unsure |= filtered && (searches(&before) || before.contains("UNDEF"));
     // Nor does it read a variable predicate, whichever a LATERAL puts in.
     let predicate = given.iter().any(|v| v == "?op");
-    let named = group.named || predicate || group.apart(open);
+    let read = |v: &str| {
+        let texts = parts
+            .iter()
+            .filter(|(_, text)| variables(text).contains(&v));
+        shown.contains(&v) || texts.count() > 1
+    };
+    let named = group.named || predicate || group.apart(open, read);
     let named = named || open && label(&group.text());
     let stated = predicate || plain.contains("; text:query");
     let floor = |labels: bool, exists: bool| {

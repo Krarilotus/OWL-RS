@@ -152,7 +152,6 @@ fn a_bind_a_service_reads_sends_the_value_of_its_place() {
 /// Spec (docs/design/ql-rewriting.md §2): a `BIND` nobody reads keeps nothing apart, also behind one
 /// that is read: what stands before both goes after them. `?y` is unbound where it is read first.
 #[test]
-#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
 fn a_bind_nobody_reads_stops_nothing_behind_one_that_is_read() {
     let of = |unread: &str| {
         format!(

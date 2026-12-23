@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use nrese_rdf::{BlankNode, Variable, vocab::rdf};
-use nrese_sparql_syntax::algebra::{Expression, GraphPattern};
+use nrese_sparql_syntax::algebra::{AggregateExpression, Expression, GraphPattern};
 use nrese_sparql_syntax::internal;
 use nrese_sparql_syntax::term::{NamedNodePattern, TermPattern, TriplePattern};
 use nrese_sparql_syntax::visit::{Node, NodeMut};
@@ -17,8 +17,12 @@ use super::{mentioned, used};
 /// `pattern` as the rewriting reads it where patterns of one group share a blank node (`None` if
 /// none do): a label on both sides of a path, a `VALUES` or a `BIND` is one existential (SPARQL
 /// 1.1 Query's erratum query-17: a label may be reused across property paths), so the triples
-/// connected with it are brought into one basic graph pattern, one conjunctive query.
-pub(crate) fn gathered(pattern: &GraphPattern) -> Option<GraphPattern> {
+/// connected with it are brought into one basic graph pattern, one conjunctive query. The query
+/// returns `returned`, or what `pattern` binds.
+pub(crate) fn gathered(
+    pattern: &GraphPattern,
+    returned: Option<&[Variable]>,
+) -> Option<GraphPattern> {
     let open = &opened(pattern);
     let labels: HashSet<Variable> = (shared_blanks(pattern, open).0.iter())
         .map(internal::blank_variable)
@@ -26,6 +30,7 @@ pub(crate) fn gathered(pattern: &GraphPattern) -> Option<GraphPattern> {
     if labels.is_empty() {
         return None;
     }
+    let read = read(pattern, returned);
     let mut copy = pattern.clone();
     let mut stack = vec![NodeMut::Pattern(&mut copy)];
     while let Some(node) = stack.pop() {
@@ -38,7 +43,7 @@ pub(crate) fn gathered(pattern: &GraphPattern) -> Option<GraphPattern> {
             NodeMut::Pattern(p) => {
                 if let GraphPattern::Join { inputs } = p {
                     drop_loops(inputs, open);
-                    across_bind(inputs, &labels, open);
+                    across_bind(inputs, &labels, &read, open);
                     gather(inputs, &labels, open);
                     *p = GraphPattern::join_all(std::mem::take(inputs));
                 }
@@ -48,6 +53,26 @@ pub(crate) fn gathered(pattern: &GraphPattern) -> Option<GraphPattern> {
         }
     }
     Some(copy)
+}
+
+/// The variables of `pattern` that somebody may read: `returned` ([`gathered`]) or mentioned twice.
+/// `COUNT(DISTINCT *)` reads all of them, and names none.
+fn read(pattern: &GraphPattern, returned: Option<&[Variable]>) -> HashSet<Variable> {
+    let (mut seen, mut read) = (HashSet::new(), HashSet::new());
+    match returned {
+        Some(returned) => read.extend(returned.iter().cloned()),
+        None => pattern.on_in_scope_variable(|v| read.extend([v.clone()])),
+    }
+    pattern.on_used_variable(&mut |v| read.extend(seen.replace(v.clone())));
+    let all = AggregateExpression::CountSolutions { distinct: true };
+    let counts = |n: Node<'_>| {
+        matches!(n, Node::Pattern(GraphPattern::Group { aggregates, .. })
+        if aggregates.iter().any(|(_, a)| *a == all))
+    };
+    if pattern.find(&mut { counts }) {
+        read.extend(seen);
+    }
+    read
 }
 
 /// Whether the rewriting reads what `pattern` holds: not a `SERVICE`'s, nor a named graph's.
@@ -90,10 +115,12 @@ fn drop_loops(inputs: &mut Vec<GraphPattern>, open: &HashSet<TriplePattern>) {
 /// Brings the triples connected with a label on both sides of the group's `BIND`s to one side:
 /// those after them before, unless they name a variable the `BIND`s bind or may read unbound;
 /// else those before them after, unless the `BIND`s read a variable of theirs. Not across an
-/// expression that draws, which has a value for each solution before it.
+/// expression that draws, which has a value for each solution before it. A `BIND` nobody reads
+/// (`read`) stops nothing, but stays: an `EXISTS` that draws has values put into it.
 fn across_bind(
     inputs: &mut Vec<GraphPattern>,
     labels: &HashSet<Variable>,
+    read: &HashSet<Variable>,
     open: &HashSet<TriplePattern>,
 ) {
     let [GraphPattern::Extend { inner, bindings }, after @ ..] = &mut inputs[..] else {
@@ -115,12 +142,14 @@ fn across_bind(
         .cloned()
         .collect();
     let draws = |e: &Expression| e.find(&mut super::pushdown::draw);
-    if both.is_empty() || bindings.iter().any(|(_, e)| draws(e)) {
+    let is_read = |(v, _): &&(Variable, Expression)| read.contains(v);
+    let binds = || bindings.iter().filter(is_read);
+    if both.is_empty() || binds().any(|(_, e)| draws(e)) {
         return;
     }
     let certain = super::pushdown::certain(&as_bound(inner, open));
-    let mut late: HashSet<Variable> = bindings.iter().map(|(v, _)| v.clone()).collect();
-    late.extend(bindings.iter().flat_map(|(_, e)| used(e)));
+    let mut late: HashSet<Variable> = binds().map(|(v, _)| v.clone()).collect();
+    late.extend(binds().flat_map(|(_, e)| used(e)));
     late.retain(|v| !certain.contains(v));
     let after = after.iter_mut().map(|p| (p, late.clone())).collect();
     if let Some(mut up) = taken(after, &both, open) {
@@ -136,8 +165,9 @@ fn across_bind(
                 stack.extend(inputs.iter_mut().map(|p| (p, read.clone())));
             }
             GraphPattern::Extend { inner, bindings } => {
-                if !bindings.iter().any(|(_, e)| draws(e)) {
-                    read.extend(bindings.iter().flat_map(|(_, e)| used(e)));
+                if !bindings.iter().filter(is_read).any(|(_, e)| draws(e)) {
+                    let binds = bindings.iter().filter(is_read);
+                    read.extend(binds.flat_map(|(_, e)| used(e)));
                     stack.push((&mut **inner, read));
                 }
             }
