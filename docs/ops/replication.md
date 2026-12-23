@@ -14,7 +14,9 @@ data must still fit one machine; partitioning across machines is a later step.
 - **A replica** (`replication.mode = "replica"`) starts from the primary's image when its
   data directory holds no store, so start one from an empty data directory. (One whose
   [`store.role`](server-setup.md#store-role) says that it is the server's own store is refused before the
-  primary is asked.) Over a directory
+  primary is asked. Where the primary's repository holds only the server's own graphs, or was emptied
+  and once knew one of their names, the replica's first open refuses the image: write the line `role repository` into
+  `store.role` then, and start it again. One written before is removed when the image comes.) Over a directory
   that holds a store (a copy of another server's, say) it takes no image and logs no warning,
   and serves what that directory holds. It then follows the log: it asks for the records after its
   revision, applies them, and asks again at once while records come, and after

@@ -30,17 +30,19 @@ with your data loaded, and how to stop and upgrade it. Every setting is in the
   `store.role` says which, in one line, `role repository` or `role system`. The first open writes
   it. A directory without it, from an earlier version, is judged by what it holds:
   - One that never had a commit is what it is opened as.
-  - One with a `repository.json`, or with any statement outside the server's own three graphs
-    (`urn:nrese:system:access`, `:history` and `:queries`), is a repository. So is one without
-    statements that never had these graphs.
-  - One with statements in these graphs alone, or emptied of them, isn't opened as a repository,
-    since it may be the server's own store.
+  - One with any statement outside the server's own three graphs (`urn:nrese:system:access`,
+    `:history` and `:queries`) is a repository. So is one without statements that has a
+    `repository.json`, or that never knew one of these three names.
+  - One with statements in these graphs alone isn't opened as a repository, since it may be the
+    server's own store. Nor is one without statements and `repository.json` that ever knew one of
+    the names. Any use of a name counts then, also as a term in another graph.
 
   A refusal changes nothing in the directory but its lock file, and its message names the line to
   write into `store.role` if the directory is the other after all. A server judges its own store
   before it changes the default repository or, as a replica, asks for an image: if one of the two is
-  refused, it doesn't start, and both are as they were. Another repository that is refused is
-  listed as unavailable with the message, and the server runs on.
+  refused, it doesn't start, and what was refused is as it was. (Its own store may have its
+  `store.role` by then.) Another repository that is refused is listed as unavailable with the
+  message, or left out where its file says `role system`, and the server runs on.
 - The same process serves the SPARQL endpoints, the console at `/console` (`/` redirects there)
   and the operator page at `/ops` (also at `/ui`).
 - For more queries, [read replicas](replication.md) follow a primary's log. Nothing partitions

@@ -358,6 +358,10 @@ pub fn place_image(
 ) -> StoreResult<ImageManifest> {
     let name = manifest.image_name()?;
     check_image(image, &manifest)?;
+    // Every new level durably named, as the placement owns it. Locked to the end: no store
+    // begins there meanwhile.
+    place::create_dir_all(data_dir).map_err(|e| io(e, data_dir))?;
+    let _lock = StoreLock::acquire(data_dir)?;
     check_unfinished_restore(data_dir)?;
     let holds_store = |dir: &Path| -> bool {
         fs::read_dir(dir).is_ok_and(|entries| {
@@ -377,8 +381,6 @@ pub fn place_image(
         )));
     }
     check_target(data_dir)?;
-    // Every new level durably named, as the placement owns it.
-    place::create_dir_all(data_dir).map_err(|e| io(e, data_dir))?;
     forget_role(data_dir)?;
     let target = data_dir.join(name);
     // Synced and durably named (F3): a power loss after the restore returned must not

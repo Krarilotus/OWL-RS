@@ -91,7 +91,10 @@ pub(crate) fn recorded(dir: &Path) -> StoreResult<Option<StoreRole>> {
         Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             return Ok(None);
         }
-        Err(error) => return Err(error.into()),
+        Err(error) => {
+            let why = format!("{}: {error}", file.display());
+            return Err(StoreError::Configuration(why));
+        }
     };
     [StoreRole::Repository, StoreRole::System]
         .into_iter()
@@ -102,18 +105,27 @@ pub(crate) fn recorded(dir: &Path) -> StoreResult<Option<StoreRole>> {
         })
         .map(Some)
         .ok_or_else(|| {
-            StoreError::Configuration(format!("{} says no role known here", file.display()))
+            StoreError::Configuration(format!(
+                "{} says no role known here: it is a plain text file with one line, `{}` or `{}`",
+                file.display(),
+                line(StoreRole::Repository),
+                line(StoreRole::System)
+            ))
         })
 }
 
 /// Refuses `dir`, whose file says nothing, for an open as `role` by what it holds, `snapshot`.
 /// - One without a commit is what it is opened as.
-/// - One with a repository's settings, or a statement outside the server's own three graphs, is
-///   a repository; so is an emptied one that never had one of those graphs.
-/// - One with statements in those graphs alone, or emptied of them, may be either: it opens as
-///   the system store, and not as a repository.
+/// - One with a statement outside the server's own three graphs is a repository; so is an emptied
+///   one that never knew the name of one of them.
+/// - One with statements in those graphs alone, or emptied, may be either: it opens as the system
+///   store, and not as a repository.
+/// - A repository's settings keep any from being the system store, and make an emptied one a
+///   repository. They don't speak for statements in those graphs alone: an image can have
+///   been restored beside them.
 pub(crate) fn judge(dir: &Path, role: StoreRole, snapshot: &Snapshot) -> StoreResult<()> {
-    if dir.join(crate::catalog::SETTINGS_FILE).is_file() {
+    let settings = dir.join(crate::catalog::SETTINGS_FILE).is_file();
+    if settings && role == StoreRole::System {
         return only(dir, StoreRole::Repository, role);
     }
     if snapshot.revision() == 0 {
@@ -125,8 +137,11 @@ pub(crate) fn judge(dir: &Path, role: StoreRole, snapshot: &Snapshot) -> StoreRe
         .quads_for_pattern_in(ReadModel::Asserted, &QuadPattern::all())
         .map(|quad| own.contains(&Some(quad.graph)))
         .peekable();
-    let emptied = held.peek().is_none();
-    if held.any(|own| !own) || (emptied && own == [None; 3]) {
+    let repository = match held.peek().is_none() {
+        true => settings || own == [None; 3],
+        false => held.any(|own| !own),
+    };
+    if repository {
         return only(dir, StoreRole::Repository, role);
     }
     match role {
@@ -149,9 +164,8 @@ mod tests {
     use super::*;
 
     /// Spec: the role is known before anything but the lock file is written. A record this
-    /// version can't read
-    /// (a later version's, or damaged) names no role, so the directory opens in neither, and
-    /// stays as it is.
+    /// version can't read (a later version's, or damaged) names no role, so the directory opens
+    /// in neither, and stays as it is.
     #[test]
     fn a_role_that_cant_be_read_opens_in_no_role() {
         let dir = tempfile::tempdir().unwrap();

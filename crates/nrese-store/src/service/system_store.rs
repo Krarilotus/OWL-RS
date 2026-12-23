@@ -69,8 +69,10 @@ impl SystemStore {
     }
 
     /// Refuses, as [`Self::beside`] would, a directory beside `repository` that isn't the system
-    /// store's or can't be opened, and writes nothing but its lock file: a server asks before it
-    /// changes the repository, which an upgrade does for good.
+    /// store's or can't be opened, with nothing but its lock file written: a server asks before it
+    /// changes the repository, which an upgrade does for good. One that is it gets its role
+    /// written here, so that no other open can make it a repository meanwhile; one that isn't
+    /// there isn't made.
     pub fn check_beside(repository: &StoreConfig) -> StoreResult<()> {
         let config = config_beside(repository);
         let dir = &config.data_dir;
@@ -83,7 +85,8 @@ impl SystemStore {
         }
         let mut judged = Ok(());
         let mut judge = |held: &Snapshot| {
-            judged = crate::store_role::judge(dir, StoreRole::System, held);
+            judged = crate::store_role::judge(dir, StoreRole::System, held)
+                .and_then(|()| crate::store_role::record(dir, StoreRole::System));
             false // asked only: the open ends here
         };
         match Engine::open_locked(dir, lock, EngineConfig::default(), Some(&mut judge)) {

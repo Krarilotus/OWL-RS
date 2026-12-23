@@ -336,7 +336,8 @@ async fn run() -> Result<()> {
         return Ok(());
     }
     if cli.command == CliCommand::Serve {
-        // First of all: neither directory is changed before both are known to open.
+        // First of all: the repository isn't changed before the server's own store is known to
+        // be that, which its directory then says.
         nrese_store::SystemStore::check_beside(&config.store)?;
     }
     let replica = config.store.replica;
