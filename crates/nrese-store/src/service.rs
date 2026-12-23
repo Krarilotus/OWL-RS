@@ -736,14 +736,16 @@ impl StoreService {
         config: StoreConfig,
         runtime: std::sync::Arc<crate::Runtime>,
     ) -> StoreResult<Self> {
-        Self::open_as(config, runtime, crate::StoreRole::Repository)
+        Self::open_as(config, runtime, crate::StoreRole::Repository, false)
     }
 
-    /// [`Self::with_runtime`], a store on disk in the directory of a store of `role`.
+    /// [`Self::with_runtime`], a store on disk in the directory of a store of `role`; `again`
+    /// after a conversion, which one open makes once.
     fn open_as(
         config: StoreConfig,
         runtime: std::sync::Arc<crate::Runtime>,
         role: crate::StoreRole,
+        again: bool,
     ) -> StoreResult<Self> {
         config.validate()?;
         let process_memory = config.process_memory_bytes;
@@ -768,6 +770,7 @@ impl StoreService {
             Some(lock) => {
                 let engine_config = EngineConfig {
                     durability: nrese_engine::DurabilityConfig {
+                        format: config.format,
                         verify_on_open: config.verify_on_open,
                         map_checkpoints: config.map_checkpoints,
                         checkpoint_after_wal_bytes: config.checkpoint_after_wal_bytes,
@@ -807,6 +810,10 @@ impl StoreService {
             (config.mode == StoreMode::OnDisk).then_some(config.data_dir.as_path()),
             before,
         )?;
+        let raises = config.format == nrese_engine::StoreFormat::Raised && !config.replica;
+        if raises && config.mode == StoreMode::OnDisk {
+            crate::language_strings::settle_originals(&config.data_dir, before)?;
+        }
         let preloaded_ontology = preload_ontology(&engine, &config)?;
         let ql_mode = config.ql_rewriting;
         let outside_profile = config.dl.outside_profile;
@@ -890,6 +897,28 @@ impl StoreService {
         }
         // So are the owl2-dl bounds' U1 and read views (SYN-61), the same way.
         service.dl.bounds.set_kept(dl_kept);
+        if service.engine.needs_conversion() && again {
+            // That program may have begun a conversion of its own: half of one isn't served.
+            return Err(StoreError::Configuration(format!(
+                "the store in {} holds language strings without a language again, after they were made plain strings: another program wrote it meanwhile, and the next start converts it",
+                service.config.data_dir.display()
+            )));
+        } else if service.engine.needs_conversion() {
+            // Its shapes parse as deep as the kept ones, below.
+            let width = rayon::current_num_threads();
+            let done = on_stack(width, || service.make_plain())??;
+            tracing::warn!("{done}");
+            if done.converted > 0 {
+                // Closed and opened again, which raises it. The new open asks for itself: between
+                // the two the directory is anyone's.
+                let config = service.config.clone();
+                let runtime = std::sync::Arc::clone(service.runtime());
+                drop(service);
+                #[cfg(test)]
+                hooks::run(&hooks::BETWEEN_OPENS);
+                return Self::open_as(config, runtime, role, true);
+            }
+        }
         // Under the writer slot, as every change of the certificate (Q06 remainder, invariant C).
         let tx = service.engine.transaction_for_marker()?;
         let writer = tx.writer();
@@ -4821,6 +4850,8 @@ pub(crate) mod hooks {
         pub(crate) static OPEN_POOL_WIDTH: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
         /// Supply a withheld view for a test after the committed base has been pinned.
         pub(crate) static QUERY_VIEW: RefCell<Option<QueryView>> = const { RefCell::new(None) };
+        /// An open has converted the store and closed it, and is about to open it again.
+        pub(crate) static BETWEEN_OPENS: Hook = const { RefCell::new(None) };
         /// A bulk load holds the writer slot and is about to read its files.
         pub(crate) static BEFORE_LOAD_READS: Hook = const { RefCell::new(None) };
         /// A bulk load has cleared the reasoning certificate and is about to publish.
@@ -6340,6 +6371,10 @@ mod certificate_lifecycle_tests;
 #[cfg(test)]
 #[path = "retired_rules_tests.rs"]
 mod retired_rules_tests;
+
+#[cfg(test)]
+#[path = "stored_rules_tests.rs"]
+mod stored_rules_tests;
 
 #[cfg(test)]
 #[path = "open_stack_tests.rs"]

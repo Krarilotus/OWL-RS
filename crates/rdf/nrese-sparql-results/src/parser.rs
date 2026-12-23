@@ -50,7 +50,8 @@ impl QueryResultsParser {
             QueryResultsFormat::Json => {
                 // The head first, wherever it is: bindings before it stream too.
                 let head = json::slice_head(bytes).map_err(syntax_only)?;
-                let events = SliceJsonParser::from_bytes(bytes)?;
+                let events =
+                    SliceJsonParser::from_bytes(bytes)?.with_max_depth(json::MAX_JSON_DEPTH);
                 match JsonSolutions::start(events, head).map_err(syntax_only)? {
                     (json::Start::Boolean(value), _) => {
                         return Ok(SliceQueryResultsParserOutput::Boolean(value));
@@ -96,7 +97,8 @@ impl QueryResultsParser {
     ) -> Result<ReaderQueryResultsParserOutput<R>, QueryResultsParseError> {
         let inner = match self.format {
             QueryResultsFormat::Json => {
-                match JsonSolutions::start(ReaderJsonParser::new(reader), None)? {
+                let events = ReaderJsonParser::new(reader).with_max_depth(json::MAX_JSON_DEPTH);
+                match JsonSolutions::start(events, None)? {
                     (json::Start::Boolean(value), _) => {
                         return Ok(ReaderQueryResultsParserOutput::Boolean(value));
                     }

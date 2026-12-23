@@ -257,13 +257,7 @@ fn canned(answer: impl Fn(&str) -> ServiceResults + Send + Sync + 'static) -> Qu
 }
 
 fn count(n: u64) -> Vec<String> {
-    vec![
-        Literal::new_typed_literal(
-            n.to_string(),
-            NamedNode::new_unchecked("http://www.w3.org/2001/XMLSchema#integer"),
-        )
-        .to_string(),
-    ]
+    vec![Literal::new_typed_literal(n.to_string(), nrese_rdf::vocab::xsd::INTEGER).to_string()]
 }
 
 /// A blank node label in an endpoint's answer names a node of that answer only (SPARQL 1.1

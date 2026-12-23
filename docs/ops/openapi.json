@@ -587,8 +587,20 @@
           "load_effect": {
             "$ref": "#/components/schemas/ImportEffect"
           },
+          "merged": {
+            "description": "Of those parsed, the same as another one, in the files or held before.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "parsed": {
             "description": "Statements parsed, duplicates included.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "quad_count": {
+            "description": "All the repository asserts after the load, what it held before included.",
             "format": "int64",
             "minimum": 0,
             "type": "integer"
@@ -610,6 +622,9 @@
               }
             ]
           },
+          "repaired": {
+            "$ref": "#/components/schemas/Repaired"
+          },
           "revision": {
             "format": "int64",
             "minimum": 0,
@@ -628,6 +643,9 @@
           "parsed",
           "inserted",
           "deleted",
+          "merged",
+          "quad_count",
+          "repaired",
           "quarantined",
           "skipped",
           "elapsed_ms"
@@ -1147,6 +1165,31 @@
           "violations",
           "violations_at_least",
           "elapsed_ms"
+        ],
+        "type": "object"
+      },
+      "Repaired": {
+        "description": "Statements of the input that were read repaired.",
+        "properties": {
+          "count": {
+            "description": "Language strings without a language tag, which are no literals: read as plain strings.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "examples": {
+            "description": "The first of them in the files' order, at most five: the file, the byte the reader had\nreached after the statement (JSON-LD: none), then up to 100 characters each of its subject\nand its predicate as N-Triples writes them (a long IRI loses its `>`) and of the literal's\ntext, and the datatype; not its graph nor the triple terms around the literal.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "note": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "count"
         ],
         "type": "object"
       },

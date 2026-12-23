@@ -252,8 +252,9 @@ impl ReasoningState {
         text
     }
 
-    /// Parses [`to_text`](Self::to_text); `None` for anything else, including the older
-    /// marker that held only the ruleset name (the store then rematerialises once).
+    /// Parses [`to_text`](Self::to_text); `None` for anything else, a line or a value a later
+    /// version may add and the older marker that held only the ruleset name included (the store
+    /// then rematerialises once).
     pub(crate) fn from_text(text: &str) -> Option<Self> {
         let (mut ruleset, mut fingerprint, mut violations) = (None, None, None);
         let (mut compact_equality, mut nil_lists) = (false, false);
@@ -263,9 +264,9 @@ impl ReasoningState {
                 "ruleset" => ruleset = Some(value.to_owned()),
                 "fingerprint" => fingerprint = u64::from_str_radix(value, 16).ok(),
                 "violations" => violations = value.parse().ok(),
-                "equality" => compact_equality = value == "compact",
-                "lists" => nil_lists = value == "nil-class",
-                _ => {}
+                "equality" if value == "compact" => compact_equality = true,
+                "lists" if value == "nil-class" => nil_lists = true,
+                _ => return None,
             }
         }
         Some(Self {
@@ -317,6 +318,12 @@ mod tests {
         );
         // The marker before semantic fingerprints: just the name.
         assert_eq!(ReasoningState::from_text("owl2-rl"), None);
+        // A line or a value this version doesn't know may change what the rest says: the store
+        // rebuilds rather than trust it.
+        for unknown in ["equality other\n", "lists other\n", "later yes\n"] {
+            let text = format!("{}{unknown}", state.to_text());
+            assert_eq!(ReasoningState::from_text(&text), None, "{unknown}");
+        }
         // Another fingerprint (changed semantics) is not current.
         let stale = ReasoningState {
             fingerprint: state.fingerprint ^ 1,

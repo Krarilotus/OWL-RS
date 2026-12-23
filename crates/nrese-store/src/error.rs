@@ -238,8 +238,7 @@ impl StoreError {
         )
     }
 
-    /// For a load that is installed but whose quarantine record couldn't be kept: its
-    /// revision and why.
+    /// The revision of an installed load whose quarantine record couldn't be kept, and why.
     pub fn unkept_quarantine(&self) -> Option<(u64, &crate::quarantine::QuarantineCommitError)> {
         match self {
             Self::Installed { revision, cause } => match &**cause {
@@ -344,6 +343,12 @@ impl StoreError {
                 Some(QueryEvaluationError::TermTooDeep(_))
             ),
         }
+    }
+
+    /// A write's document has a language string without its language tag, which a load of an
+    /// earlier version's file reads as the plain string ([`crate::Repaired`]).
+    pub fn is_untagged_language_string(&self) -> bool {
+        matches!(self, Self::RdfParse(RdfParseError::Syntax(syntax)) if syntax.is_untagged_language_string())
     }
 
     /// The query needed more memory than its limit

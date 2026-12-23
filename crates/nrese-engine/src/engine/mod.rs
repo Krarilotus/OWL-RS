@@ -273,6 +273,19 @@ impl CommitRecord {
         ]
     }
 
+    /// The statements the asserted and the inferred stack hold after this record, where they
+    /// held `held` before; `None` where it deletes more than there is.
+    pub(crate) fn counts_after(&self, [asserted, inferred]: [u64; 2]) -> Option<[u64; 2]> {
+        Some([
+            asserted
+                .checked_add(self.inserts.len() as u64)?
+                .checked_sub(self.deletes.len() as u64)?,
+            inferred
+                .checked_add(self.inferred_inserts.len() as u64)?
+                .checked_sub(self.inferred_deletes.len() as u64)?,
+        ])
+    }
+
     /// Whether the record puts a quad in a named graph: then a default-graph asserted stack
     /// turns into a quad stack ([`IndexVersion::with_quads_layout`]).
     pub(crate) fn names_a_graph(&self) -> bool {
@@ -1148,6 +1161,17 @@ impl std::fmt::Debug for Engine {
     }
 }
 
+/// A snapshot of a version recovered and not yet an engine's, for what its open asks of it.
+pub(crate) fn recovered_snapshot(version: &Arc<Version>, dictionary: &Arc<Dictionary>) -> Snapshot {
+    Snapshot::new(
+        Arc::clone(version),
+        Arc::clone(dictionary),
+        Arc::new(statistics::Statistics::for_engine()),
+        None,
+        Arc::new(nrese_exec::Budget::unlimited()),
+    )
+}
+
 impl Engine {
     /// An in-memory engine.
     pub fn new(config: EngineConfig) -> EngineResult<Self> {
@@ -1173,8 +1197,11 @@ impl Engine {
     fn open_under(
         dir: &Path,
         lock: Option<crate::StoreLock>,
-        config: EngineConfig,
+        mut config: EngineConfig,
     ) -> EngineResult<Self> {
+        if config.replica {
+            config.durability.format = crate::StoreFormat::Earlier;
+        }
         let dictionary = Arc::new(Dictionary::default());
         let recovered = Durable::open(
             dir,
@@ -1204,6 +1231,13 @@ impl Engine {
         )?;
         engine.inner.shared.statistics.set_dir(derived);
         Ok(engine)
+    }
+
+    /// Whether the store holds language strings without a language that keep it from being raised
+    /// ([`crate::StoreFormat::Raised`]): once they are plain strings, the next open raises it.
+    pub fn needs_conversion(&self) -> bool {
+        let durable = self.inner.shared.durable.as_ref();
+        durable.is_some_and(|durable| durable.needs_conversion)
     }
 
     /// `version.dictionary_len` is replaced by the dictionary's actual length; `clock` is

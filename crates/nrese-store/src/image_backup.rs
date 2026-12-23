@@ -344,6 +344,15 @@ pub fn place_image(
             marker.display()
         )));
     }
+    // Nor another store's originals for this one's.
+    let left = crate::language_strings::settle_originals(data_dir, u64::MAX);
+    if left.map_err(|e| io(e, data_dir))? {
+        return Err(StoreError::Configuration(format!(
+            "{} keeps the originals of a removed store's conversion (quarantine/converted-*): \
+             move them away, or restore into an empty data directory",
+            data_dir.display()
+        )));
+    }
     // Every new level durably named, as the placement owns it.
     place::create_dir_all(data_dir).map_err(|e| io(e, data_dir))?;
     let target = data_dir.join(name);
@@ -368,7 +377,8 @@ fn check_image(image: &Path, manifest: &ImageManifest) -> StoreResult<()> {
             image.display()
         )));
     }
-    Ok(())
+    // Refused now, not by the store's next start.
+    Ok(nrese_engine::check_checkpoint_format(image)?)
 }
 
 /// Removes from `archive` (a store's `wal-archive/`) the segments whose records all come

@@ -806,6 +806,11 @@ struct ImportReport {
     parsed: u64,
     inserted: u64,
     deleted: u64,
+    /// Of those parsed, the same as another one, in the files or held before.
+    merged: u64,
+    /// All the repository asserts after the load, what it held before included.
+    quad_count: u64,
+    repaired: nrese_store::Repaired,
     /// Statements quarantined for syntax errors (the repository's quarantine).
     quarantined: u64,
     /// The same count, by its older name.
@@ -1000,7 +1005,7 @@ pub async fn import(
                     )
                 }
                 ImportIssue::Load(error) if error.unkept_quarantine().is_some() => {
-                    ApiError::internal(error.to_string())
+                    ApiError::internal(format!("{error}{}", progress.repaired_note()))
                 }
                 ImportIssue::Load(error) if error.is_term_too_deep() => {
                     ApiError::bad_request(format!("{error} (rdf.max_triple_term_depth)"))
@@ -1008,19 +1013,25 @@ pub async fn import(
                 ImportIssue::Load(error) if error.is_request_error() => {
                     ApiError::bad_request(error.to_string())
                 }
-                ImportIssue::Load(_) => after_load(load, "send", None)
-                    .map_or_else(super::effect::unknown, ApiError::internal),
-                ImportIssue::Both(load, reasoning) => {
-                    ApiError::internal(both_failed(load, reasoning, "send"))
-                }
+                ImportIssue::Load(error) => match after_load(&progress, "send", None) {
+                    Some(told) => ApiError::internal(told),
+                    None if error.is_unsettled() => crate::access::unsettled(&error.to_string()),
+                    // Nothing of it is in: why, as a job says it.
+                    None => ApiError::internal(error.to_string()),
+                },
+                ImportIssue::Both(failed, reasoning) => ApiError::internal(
+                    both_failed(failed, reasoning, "send") + &progress.repaired_note(),
+                ),
                 ImportIssue::Settle { quarantined, error } => {
-                    rebuild_failed(load, quarantined.as_deref(), error, "send")
-                        .map_or_else(|| error.clone().into(), ApiError::internal)
+                    match rebuild_failed(load, quarantined.as_deref(), error, "send") {
+                        Some(told) => ApiError::internal(told + &progress.repaired_note()),
+                        None => ApiError::from(error.clone()).noted(&progress.repaired_note()),
+                    }
                 }
             };
             error.render(Some(PublicationEffect::Import(load)))
         }
-        Err(error) => after_load(load, "send", None)
+        Err(error) => after_load(&progress, "send", None)
             .map_or(error, ApiError::internal)
             .render(Some(PublicationEffect::Import(load))),
     };
@@ -1028,22 +1039,22 @@ pub async fn import(
 }
 
 fn after_load(
-    load: WriteEffect,
+    progress: &LoadProgress,
     retry: &str,
     issue: Option<&nrese_store::StoreError>,
 ) -> Option<String> {
-    let revision = load.revision()?;
+    let revision = progress.load_effect().revision()?;
     let detail = match issue {
         Some(nrese_store::StoreError::Installed { cause, .. }) => format!("{cause}. "),
         _ => String::new(),
     };
     Some(format!(
-        "the load was published at revision {revision}, then the import stopped. {detail}Don't {retry} it again."
+        "the load was published at revision {revision}, then the import stopped. {detail}Don't {retry} it again.{}",
+        progress.repaired_note()
     ))
 }
 
-/// What a client is told of an installed `load` that failed later, and of its `reasoning`,
-/// which failed too.
+/// What a client is told of an installed `load` and of its `reasoning`, which both failed later.
 fn both_failed(
     load: &nrese_store::StoreError,
     reasoning: &crate::repositories::CatalogError,
@@ -1065,15 +1076,17 @@ fn rebuild_failed(
     error: &crate::repositories::CatalogError,
     retry: &str,
 ) -> Option<String> {
-    let done = match (load.revision(), quarantined) {
-        (Some(revision), _) => format!("the load completed at published revision {revision}."),
-        (None, Some(id)) => format!(
-            "the load changed no data. The statements it couldn't read are listed under load ID {id}."
-        ),
-        (None, None) => return None,
+    let done = match load.revision() {
+        Some(revision) => format!("the load completed at published revision {revision}."),
+        None => "the load changed no data.".to_owned(),
+    };
+    let listed = match quarantined {
+        Some(id) => format!(" The statements it couldn't read are listed under load ID {id}."),
+        None if load.revision().is_none() => return None,
+        None => String::new(),
     };
     Some(format!(
-        "{done} Reasoning failed: {error}. Don't {retry} it again."
+        "{done}{listed} Reasoning failed: {error}. Don't {retry} it again."
     ))
 }
 
@@ -1138,6 +1151,9 @@ fn import_report(
         parsed: loaded.parsed,
         inserted: loaded.inserted,
         deleted: loaded.deleted,
+        merged: loaded.merged,
+        quad_count: loaded.quad_count,
+        repaired: loaded.repaired.clone(),
         quarantined: loaded.quarantined,
         skipped: loaded.quarantined,
         load: loaded.load.clone(),
@@ -1190,7 +1206,8 @@ fn start_import(
         let outcome = import_worker(&state, &request, job.progress(), remove, || {
             job.phase("reasoning")
         });
-        let load = job.progress().load_effect();
+        let progress = job.progress();
+        let load = progress.load_effect();
         let outcome = match outcome {
             Ok((loaded, reasoning)) => {
                 serde_json::to_value(import_report(&loaded, reasoning.as_ref(), load))
@@ -1203,10 +1220,10 @@ fn start_import(
                         reason.published_note()
                     );
                     Ok(
-                        serde_json::json!({ "revision": revision, "warning": warning, "load_effect": load }),
+                        serde_json::json!({ "revision": revision, "warning": warning, "load_effect": load, "repaired": { "count": progress.repaired() } }),
                     )
                 }
-                None => Err(match after_load(load, retry, Some(&error)) {
+                None => Err(match after_load(progress, retry, Some(&error)) {
                     Some(detail) => JobFailure::Failed(detail),
                     None => {
                         JobFailure::of_load(error, retry, Some(state.repositories().data_dir()))
