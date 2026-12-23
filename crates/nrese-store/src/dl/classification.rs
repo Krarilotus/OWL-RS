@@ -204,12 +204,15 @@ fn latest<T>(slot: &Slot<T>, revision: u64) -> Option<Arc<T>> {
 }
 
 /// What `taxonomy` lists is proved, but the model behind it settles nothing, for the reason `why`.
+/// A clash stands, except beside a name of two kinds, whose reports say every reason.
 fn in_doubt(taxonomy: &mut Taxonomy, why: String) {
     let consistency = &mut taxonomy.classification.consistency;
     if *consistency != Verdict::Inconsistent {
         *consistency = Verdict::Unknown(why.clone());
-        taxonomy.incomplete.push(why);
+    } else if taxonomy.left_out.joined_kinds.is_none() {
+        return;
     }
+    taxonomy.incomplete.push(why);
 }
 
 /// `engine` over `snapshot`'s asserted ontology, within one timeout that includes
@@ -251,10 +254,10 @@ fn run<T>(
                 engine(&ontology, &options)
             });
             let taxonomy = taxonomy(&mut found);
-            for why in why.into_iter().chain(joined.clone()) {
+            taxonomy.left_out.joined_kinds.clone_from(&joined);
+            for why in why.into_iter().chain(joined) {
                 in_doubt(taxonomy, why);
             }
-            taxonomy.left_out.joined_kinds = joined;
             found
         }
         Err(_) => refused(source::stopped("the revision", &task)),

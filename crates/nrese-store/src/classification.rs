@@ -26,7 +26,8 @@ pub struct ClassificationReport {
     pub unsatisfiable: Vec<String>,
     /// Classes equivalent to `owl:Thing`.
     pub equivalent_to_thing: Vec<String>,
-    /// Whether the ontology has a model; `Unknown`: what is listed holds either way.
+    /// Whether the ontology has a model; `Unknown`: what is listed holds either way, where the
+    /// claim is sound.
     pub consistency: Verdict,
     /// The engine that classified: `context-core` (the Horn stage took the ontology),
     /// `tableau` (the hypertableau driver) or `el` (the EL classifier, where role automata
