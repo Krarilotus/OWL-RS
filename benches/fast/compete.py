@@ -625,42 +625,6 @@ def nemo_run(case: dict, runs: int) -> dict:
             "nrese_pairs": nrese["answer"], "nrese_runs": nrese["runs"]}
 
 
-def merged_queries(cases: list[dict], key: str) -> Path | None:
-    """The queries of `cases` in one directory, each named CASE--QUERY.rq; None if a case
-    has none."""
-    directory = fast.SCRATCH / "queries" / "merged" / key
-    if directory.exists():
-        for old in directory.glob("*.rq"):
-            old.unlink()
-    directory.mkdir(parents=True, exist_ok=True)
-    for case in cases:
-        name = case.get("queries", "")
-        if not name or name.startswith("@"):
-            return None
-        source = (fast.ROOT / "benches/reasoning/queries" / name if name in ("lubm", "owl2bench")
-                  else fast.HERE / "queries" / name)
-        for query in sorted(source.glob("*.rq")):
-            (directory / f"{case['name']}--{query.name}").write_text(query.read_text(encoding="utf-8"),
-                                                                      encoding="utf-8")
-    return directory
-
-
-def merges(case: dict) -> bool:
-    """Whether a case can share a run with others on its data: not one with client levels, tracks, settings or a
-    generated query set of its own."""
-    return not ("--clients" in case.get("args", []) or case.get("tracks") or case.get("settings")
-                or case.get("queries", "").startswith("@"))
-
-
-def split(summary: dict[str, dict], case: str) -> dict[str, dict]:
-    """A merged run's summary restricted to one case's queries (renamed back)."""
-    out = {}
-    for system, s in summary.items():
-        queries = {q.split("--", 1)[1]: v for q, v in s["queries"].items() if q.startswith(f"{case}--")}
-        out[system] = {**s, "queries": queries}
-    return out
-
-
 def timed_build() -> dict:
     """The NRESE build being timed: the revision a job names (NRESE_FAST_REVISION, beside its NRESE_TARGET_VOLUME) and
     its tree. Where nobody names one, the record says so: the harness's own revision may be another."""
@@ -697,8 +661,8 @@ def compete(args) -> int:
                 wanted.append(fast.hosts.image("nrese-bench/nemo"))
     fast.pin_images(wanted)
 
-    # Suite jobs, grouped: the cases on the same data and semantics load it once per system.
-    groups: dict[tuple, dict] = {}
+    # Suite jobs: one per case and semantics, over all its systems.
+    jobs: dict[tuple, tuple[dict, set]] = {}
     expects: dict[str, dict] = {}
     for case in cases:
         entries = comparators(case, only)
@@ -734,15 +698,7 @@ def compete(args) -> int:
                 if not args.counts_only:
                     result["comparisons"]["nemo:custom"] = nemo_run(case, args.runs)
             elif not args.counts_only:
-                clients = "--clients" in case.get("args", [])
-                data = (case["name"],) if semantics == "closure" else (case["data"], *case.get("extra", []))
-                # Per case unless merged: each suite run holds the quiet slot for one case.
-                if not (args.merge and merges(case)):
-                    data = (*data, case["name"])
-                group = groups.setdefault((data, semantics, clients), {"cases": [], "systems": set()})
-                if case not in group["cases"]:
-                    group["cases"].append(case)
-                group["systems"].add(system)
+                jobs.setdefault((case["name"], semantics), (case, set()))[1].add(system)
         if dl:
             result["comparisons"]["dl"] = dl_run(case, dl, args.runs)
         if rewritten:
@@ -767,34 +723,24 @@ def compete(args) -> int:
                                                                "verdicts": with_prompt(verdicts(summary, ran), rows, prompt, prompt_answered, ran)}
         print_case(case["name"], result)
         save()
-    for (data, semantics, clients), group in groups.items():
-        first = group["cases"][0]
-        copy_volume_files(first)
-        if semantics == "closure" and export_closure(first) is None:
-            for case in group["cases"]:
-                report["cases"][case["name"]]["no_runner"].append("closure export failed")
+    for (name, semantics), (case, systems) in jobs.items():
+        copy_volume_files(case)
+        if semantics == "closure" and export_closure(case) is None:
+            report["cases"][name]["no_runner"].append("closure export failed")
             continue
-        key = f"{first['name']}-{semantics}" + ("-clients" if clients else "")
-        merged = len(group["cases"]) > 1  # a merged run keeps the plain view alone
-        queries = merged_queries(group["cases"], key) if merged else None
-        if first.get("queries") == "@cache-log":
-            queries = fast.cache_log()
+        queries = fast.cache_log() if case.get("queries") == "@cache-log" else None
         # A case's tracks (defaults, best configuration) each run with their own settings.
-        tracks = first.get("tracks") or {"": {}}
-        for track, settings in tracks.items():
-            settings = {**first.get("settings", {}), **settings, **({"PLAIN_CLIENT_ONLY": "1"} if merged else {})}
-            rows, answered, ran, prompt, prompt_answered = suite_run(first, semantics, sorted(group["systems"]), args.runs, stamp, queries,
-                                            track, {k: str(v) for k, v in settings.items()},
-                                            expect=expects.get(first["name"]))
+        for track, settings in (case.get("tracks") or {"": {}}).items():
+            rows, answered, ran, prompt, prompt_answered = suite_run(
+                case, semantics, sorted(systems), args.runs, stamp, queries, track,
+                {k: str(v) for k, v in {**case.get("settings", {}), **settings}.items()}, expect=expects.get(name))
             summary = summarise_suite(rows, answered)
             label = f"{semantics}@{track}" if track else semantics
-            for case in group["cases"]:
-                mine = split(summary, case["name"]) if merged else summary
-                report["cases"][case["name"]]["comparisons"][label] = {"run": ran, "summary": mine, "verdicts": with_prompt(
-                    verdicts(mine, ran), rows, prompt, prompt_answered, ran)}
-                print(f"\n{case['name']} ({label})")
-                print_case(case["name"], {"comparisons": {label: report["cases"][case["name"]]["comparisons"][label]},
-                                          "no_runner": []})
+            found = {"run": ran, "summary": summary,
+                     "verdicts": with_prompt(verdicts(summary, ran), rows, prompt, prompt_answered, ran)}
+            report["cases"][name]["comparisons"][label] = found
+            print(f"\n{name} ({label})")
+            print_case(name, {"comparisons": {label: found}, "no_runner": []})
         save()
     save()
     remove_kept_images(batch)

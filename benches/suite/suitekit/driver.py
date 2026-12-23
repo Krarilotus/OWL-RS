@@ -726,8 +726,8 @@ class Suite:
                           note=error or ("the rules run at this first query" if system.lazy(regime) else ""))
             if plan.queries or plan.external:
                 # The suite's own queries are asked a second time by a client that acknowledges at once.
-                both = (not (self.args.dry_run or plan.external or system.answers_only or self.settings.get("PLAIN_CLIENT_ONLY"))
-                        and self.prompt_library and self.runtime.direct(endpoint.server, endpoint.query))
+                both = (not (self.args.dry_run or plan.external or system.answers_only) and self.prompt_library
+                        and self.runtime.direct(endpoint.server, endpoint.query))
                 views = [(mode, prompt) for mode in modes for prompt in ((False, True) if both else (False,))]
                 for i, (mode, prompt) in enumerate(views):
                     if i > 0:

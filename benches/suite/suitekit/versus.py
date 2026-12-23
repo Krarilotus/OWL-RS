@@ -18,7 +18,7 @@ An entry, per case (or workload tier) and comparator:
 | `client` | whose times `time` and `verdict` hold: `prompt`, the client that acknowledges at once (prompt.csv), wherever both sides have that view; else `plain`, for either system, and then the verdict claims no lead; `-` where no query is timed |
 | `plain_client` | beside a `prompt` verdict: both sides' times as a plain client saw them, waits of its connection included; no ratio |
 | `verdict` | `win` (NRESE faster beyond max(10 %, spread) and 2 ms, the interval below 1), `loss` (the other way round), `tie`, or `no-verdict` (nothing timed both answered right, or `why`) |
-| `why` | why a system has no verdict whatever it answered: it reasons when it is first asked (Jena's rules), or the rows' origin isn't certain (two attempts in one directory, a batch of tracks, a merged run) |
+| `why` | why a system has no verdict whatever it answered: it reasons when it is first asked (Jena's rules), or the rows' origin isn't certain (two attempts in one directory, a batch of tracks) |
 | `load` | NRESE / comparator: the median load time, only where both sides' rows declare that it holds the same (`load time: ...` in their notes, adapters.py); else both times and what each holds, no ratio |
 | `memory` | NRESE / comparator: the median serve peak, with its kind, only where both sides' peaks are `anon-kernel` (memory in use, never cache: the owner's kind across systems, 13 Oct 2026); otherwise `refused`, naming the kinds, and no ratio (11 Nov 2026: `docker stats` counts active page cache, charged to whichever container touched a page first, and ranked engines differently on two hosts) |
 
@@ -134,7 +134,8 @@ def lacking(sides: dict[str, list[dict]], cache: str, query_runs: int) -> list[s
             asked = {"log": 1, "-": 0}.get(r.get("order") or "-", query_runs)
             planned |= {(item, repeat), *((item, str(n)) for n in range(1, asked + 1))}
     missing = {of: sum(1 for p in planned - had[of] if p[0] not in failed[of]) for of in {*had, *failed}}
-    return [f"run {run} lacks {n} of {len(planned)} timed executions ({who})" for (who, run), n in sorted(missing.items()) if n]
+    why = f", each query asked for {query_runs} times unless its order says a replayed log" if query_runs else ""
+    return [f"run {run} lacks {n} of {len(planned)} timed executions ({who}){why}" for (who, run), n in sorted(missing.items()) if n]
 
 
 def attempted_twice(rows: list[dict]) -> bool:
@@ -312,8 +313,8 @@ def versus(directory: Path, home_turfs: dict[str, str] | None = None) -> list[di
                 bad.add(REASON)
         why = (NO_COMPARABLE_TIME if reasons_when_asked(system, mine[0]["regime"])
                else "more than one attempt in one results directory" if repeated
-               else "tracks of other settings, each a run of its own" if any(len(settings[(workload, tier, who)]) > 1 for who in ("nrese", system))
-               else "a merged run: its queries are several cases'" if workload == "fast" and any("--" in q for q in both) else "")
+               else "tracks of different settings: give each track's folder by itself"
+               if any(len(settings[(workload, tier, who)]) > 1 for who in ("nrese", system)) else "")
         timed = [q for q in both if q not in bad and not why]
         verdict, time = judge(nrese, other, timed)
         entry = {"case": name, "semantics": semantics or "-", "system": system, "run": directory.name,

@@ -48,7 +48,7 @@ def competed(case: dict, runs: int, run_case=None, docker=None, suite=None, fail
                 suite(options)
         return subprocess.CompletedProcess(command, failing[0], "", "") if failing else done
 
-    args = SimpleNamespace(cases=case["name"], areas=None, systems=None, runs=runs, licensed=False, merge=False,
+    args = SimpleNamespace(cases=case["name"], areas=None, systems=None, runs=runs, licensed=False,
                            counts_only=False)
     with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as patched:
         root = Path(tmp).resolve()
@@ -156,7 +156,7 @@ class BothViews(unittest.TestCase):
     """Every query is asked by a plain client and by the same client acknowledging at once, each view from the same
     start: a server of its own, its caches empty. The second would else time what the first left in them."""
 
-    def cycle(self, received="9", clients=(), settings=None, wrong="", **system):
+    def cycle(self, received="9", clients=(), wrong="", **system):
         """The servers' life, results.csv, prompt.csv and the prompt view's answer verdicts of NRESE and QLever, each in
         both cache modes; `received`: how often the library says it acknowledged a receipt; `wrong`: whose server
         answers otherwise at its own address."""
@@ -167,7 +167,6 @@ class BothViews(unittest.TestCase):
             suite = driver.Suite(driver.arguments(["--runtime", "process", "--data", tmp, "--results", str(root / "r"),
                                                    "--query-runs", "1", "--cache", "off,on", "--answers", "full",
                                                    "--answers-reference", "qlever"]), {}, {}, root)
-            suite.settings |= settings or {}
             life = []
 
             def client(command, log, environ=None):
@@ -236,9 +235,6 @@ class BothViews(unittest.TestCase):
     def test_the_timed_server_s_own_answers_are_the_ones_checked(self):
         self.assertEqual(self.cycle(wrong="nrese")[3], {"nrese": "wrong", "qlever": "reference"})
 
-    def test_a_merged_run_keeps_the_plain_view_alone(self):
-        self.assertEqual(self.cycle(settings={"PLAIN_CLIENT_ONLY": "1"})[2], [])
-
     def test_a_client_that_acknowledged_nothing_at_once_is_refused(self):
         # Two queries are sent one after the other; one, then 40 under 32 clients: fewer receipts acknowledged are no such view.
         for received in (None, "", "0", "1"):
@@ -250,9 +246,9 @@ class BothViews(unittest.TestCase):
         self.assertEqual((level("40"), level("41")), ({"failed"}, {"ok"}))
 
 
-class Merged(unittest.TestCase):
-    def test_only_a_merged_run_s_queries_are_split_by_case(self):
-        # A replayed log is one case's: its 1,000 queries carry no case's name, and splitting left none of them.
+class ReplayedLog(unittest.TestCase):
+    def test_its_queries_are_in_the_record(self):
+        # They were taken for several cases' and split by a name they don't carry: none was left.
         case = {"name": "log", "semantics": "none", "data": "social people=10", "queries": "@cache-log", "cap_gb": 4,
                 "systems": ["qlever:plain"]}
 
@@ -266,11 +262,6 @@ class Merged(unittest.TestCase):
 
         found, _ = competed(case, 1, suite=suite)
         self.assertEqual(found["comparisons"]["plain"]["verdicts"]["qlever"]["queries_compared"], 1)
-
-    def test_a_case_with_clients_tracks_or_settings_of_its_own_is_never_merged(self):
-        self.assertTrue(compete.merges({"queries": "q-star", "args": ["--runs", "3"]}))
-        for own in ({"args": ["--clients", "32"]}, {"tracks": {"best": {}}}, {"settings": {"SKIP_COUNT": "1"}}, {"queries": "@cache-log"}):
-            self.assertFalse(compete.merges({"queries": "lookups", **own}))
 
 
 class CountOfEverything(unittest.TestCase):

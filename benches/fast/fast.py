@@ -3086,9 +3086,6 @@ def main() -> int:
             s.add_argument("--runs", type=int, default=1)
             s.add_argument("--licensed", action="store_true",
                            help="also the licensed systems (results stay in benches/fast/results)")
-            s.add_argument("--merge", action="store_true",
-                           help="cases on the same data in one suite run per system (fewer loads, one long "
-                                "quiet slot: for a night batch); default one run and slot per case")
             s.add_argument("--counts-only", action="store_true",
                            help="the printer's verdicts for the rewritten comparators only: rows against "
                                 "NRESE's, no timings, no slot")

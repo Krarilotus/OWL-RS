@@ -123,9 +123,7 @@ class Versus(unittest.TestCase):
                  rewrite("prompt.csv", lambda r: None if last(r) and int(r["repeat"]) > 1 else r)),
                 ("a run stopped before a query", "run 3 lacks 5 of 10 timed executions (nrese)", False,
                  rewrite("results.csv", lambda r: None if last(r) else r)),
-                ("a second attempt beside the first one's prompt view", "more than one attempt", True, lambda d: run(d, times)),
-                ("several cases' queries in one run", "a merged run", False,
-                 rewrite("results.csv", lambda r: {**r, "item": f"other--{r['item']}"} if r["item"] else r))):
+                ("a second attempt beside the first one's prompt view", "more than one attempt", True, lambda d: run(d, times))):
             with self.subTest(what), tempfile.TemporaryDirectory() as tmp:
                 run(Path(tmp), times, prompt=times if both else None)
                 self.assertEqual(versus.versus(Path(tmp))[0]["verdict"], "win")
