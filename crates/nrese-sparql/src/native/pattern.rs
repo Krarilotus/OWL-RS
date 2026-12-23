@@ -9,6 +9,7 @@ mod build;
 #[cfg(test)]
 mod tests;
 
+use std::cell::RefCell;
 use std::hash::{Hash, RandomState};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -66,18 +67,27 @@ pub struct Pattern {
     /// The fixed text that is the whole pattern.
     fixed: Option<Finder<'static>>,
     groups: usize,
-    /// The most that a byte its searches read adds to one of its tables.
-    row: usize,
     tables: Arc<Tables>,
-    /// Its own tables, one for all threads in turn, where its groups make them large.
-    own: Option<Box<Mutex<meta::Cache>>>,
+    /// Its own tables, for all threads in turn: where its groups make them large, and for a
+    /// thread that has no room for one more set.
+    own: OnceLock<Box<(Mutex<meta::Cache>, Reservation)>>,
+    /// Whether its groups make its tables large: they are then its own only.
+    large: bool,
+    /// Its place in the seat where it was last looked for: other seats have it there too, mostly.
+    /// `usize::MAX`: it found none.
+    place: AtomicUsize,
     /// Dropped last.
     _held: Reservation,
 }
 
 impl Pattern {
-    #[inline]
     pub fn is_match(&self, text: &str) -> bool {
+        self.is_match_by(text, &Hand::default())
+    }
+
+    /// [`Self::is_match`], on the seat that `hand` holds.
+    #[inline]
+    pub(super) fn is_match_by<'a>(&'a self, text: &str, hand: &Hand<'a>) -> bool {
         if let Some(fixed) = &self.fixed {
             return fixed.find(text.as_bytes()).is_some();
         }
@@ -91,10 +101,20 @@ impl Pattern {
             }
         }
         let input = Input::new(text).earliest(true);
-        Tables::lend(self, |cache, read| {
-            *read += text.len();
+        Tables::lend(self, hand, |cache| {
             self.regex.search_half_with(cache, &input).is_some()
         })
+    }
+
+    /// Its own tables, made and paid for when they are first asked for; `None` without room.
+    fn own(&self) -> Option<&Mutex<meta::Cache>> {
+        if self.own.get().is_none() {
+            let mut held = Reservation::new(Arc::clone(&self.tables.spare));
+            held.charge(Tables::PATTERN).ok()?;
+            let made = (Mutex::new(self.regex.create_cache()), held);
+            let _ = self.own.set(Box::new(made));
+        }
+        self.own.get().map(|own| &own.0)
     }
 
     /// The groups of the pattern as it is written.
@@ -104,14 +124,12 @@ impl Pattern {
 
     /// `text` with every match replaced: `replacement` as `Captures::interpolate_string` reads it.
     pub(super) fn replace_all(&self, text: &str, replacement: &str) -> String {
-        Tables::lend(self, |cache, read| {
+        Tables::lend(self, &Hand::default(), |cache| {
             // Without a `$` only the places are asked for.
             let mut found = (replacement.contains('$')).then(|| self.regex.create_captures());
             let mut searcher = Searcher::new(Input::new(text));
             let (mut out, mut last) = (String::with_capacity(text.len()), 0);
             while let Some(at) = searcher.advance(|input| {
-                // Each may read on to the end of the text.
-                *read += text.len() - input.start();
                 Ok(match &mut found {
                     Some(found) => {
                         self.regex.search_captures_with(cache, input, found);
@@ -157,15 +175,11 @@ struct Seat(parking_lot::Mutex<Taken>);
 
 /// What a thread searches with.
 #[derive(Debug, Default)]
-struct Taken {
-    /// The tables of each pattern it has searched with, by [`Pattern::id`].
+pub(super) struct Taken {
+    /// The tables of each pattern it has searched with, up to [`Tables::KEPT`].
     sets: Vec<Set>,
-    /// The last searched with.
-    last: usize,
-    /// The bytes its searches may have read since its tables were looked at.
-    unseen: usize,
-    /// What the sets are charged, and [`Tables::ALLOWANCE`] for what a search adds to them. `None`:
-    /// nobody searches here. Dropped last.
+    /// [`Tables::PATTERN`] for each set, and for one where there is none yet. `None`: nobody
+    /// searches here. Dropped last.
     held: Option<Reservation>,
 }
 
@@ -173,19 +187,25 @@ struct Taken {
 struct Set {
     id: u64,
     cache: Box<meta::Cache>,
-    /// What a byte read may add to them.
-    row: usize,
-    /// What its report leaves out: heads, and the names of the groups, shared with the pattern.
-    beside: usize,
-    charged: usize,
 }
 
+/// The seat a thread holds while it works through a block of rows, taken with its first search.
+/// It has to be let go before anything that may search by another hand: that would wait for it.
+#[derive(Default)]
+pub(super) struct Hand<'a>(pub(super) RefCell<Option<parking_lot::MutexGuard<'a, Taken>>>);
+
 impl Tables {
-    /// The most the tables of a pattern hold, and so the most a search adds to them: three tables,
-    /// each held to 1 MiB of what is in use and keeping about 2 MB, and what groups add.
-    const ALLOWANCE: usize = 7 << 20;
-    /// How many bytes are searched between two looks.
-    const LOOK: usize = 1 << 8;
+    /// What the tables of one pattern are charged, from its first search on: the most they hold.
+    /// The library reports less than it keeps. It has three tables at most, each held to 1 MiB of
+    /// what is in use and keeping up to 2.9 MB, and what groups add ([`LARGE_GROUPS`]): 9 MB. The
+    /// most measured is 7.1 MB, in a search for it over the lengths of a text and the counts of a
+    /// pattern; a new version of the library needs that search again.
+    const PATTERN: usize = 9 << 20;
+    /// The patterns a thread keeps tables for; one more has its own, which serve all threads in
+    /// turn. Were [`Self::PATTERN`] too little, a thread holds that much more so many times, not
+    /// once for each pattern of its request. A filter with 10 patterns is as fast as with tables
+    /// for all; with 30, on eight threads, the turns take up to a third more.
+    const KEPT: usize = 8;
 
     fn new(budget: Arc<Budget>) -> Self {
         let spare = budget.unrecorded_beside().map(Arc::new);
@@ -203,9 +223,9 @@ impl Tables {
             return Ok(());
         }
         let mut held = Reservation::new(Arc::clone(&self.spare));
-        if held.charge(Self::ALLOWANCE).is_err() {
+        if held.charge(Self::PATTERN).is_err() {
             held = Reservation::new(Arc::clone(&self.budget));
-            held.charge(Self::ALLOWANCE)?;
+            held.charge(Self::PATTERN)?;
         }
         self.seats.get_or_init(|| {
             let threads = 0..=rayon::current_num_threads();
@@ -228,23 +248,30 @@ impl Tables {
         paid.unwrap_or_else(|| seats[0].0.lock())
     }
 
-    /// Runs `search` on `pattern`'s tables; it adds the bytes it may read to what it is given.
+    /// Runs `search` on `pattern`'s tables.
     #[inline]
-    fn lend<T>(pattern: &Pattern, search: impl FnOnce(&mut meta::Cache, &mut usize) -> T) -> T {
-        if let Some(own) = &pattern.own {
-            let mut own = own.lock().unwrap_or_else(PoisonError::into_inner);
-            return search(&mut own, &mut 0);
+    fn lend<'a, T>(
+        pattern: &'a Pattern,
+        hand: &Hand<'a>,
+        search: impl FnOnce(&mut meta::Cache) -> T,
+    ) -> T {
+        let place = pattern.place.load(Relaxed);
+        // Another thread has its own just now: then a place may have come free.
+        if place == usize::MAX
+            && let Some(Ok(mut own)) = pattern.own.get().map(|own| own.0.try_lock())
+        {
+            return search(&mut own);
         }
-        let mut taken = pattern.tables.take();
-        if (taken.sets.get(taken.last)).is_none_or(|set| set.id != pattern.id) {
-            taken.turn(pattern);
+        if !pattern.large {
+            let mut hand = hand.0.borrow_mut();
+            let taken = hand.get_or_insert_with(|| pattern.tables.take());
+            let known = (taken.sets.get(place)).is_some_and(|set| set.id == pattern.id);
+            if let Some(place) = known.then_some(place).or_else(|| taken.find(pattern)) {
+                return search(&mut taken.sets[place].cache);
+            }
         }
-        let taken = &mut *taken;
-        let found = search(&mut taken.sets[taken.last].cache, &mut taken.unseen);
-        if taken.unseen >= Self::LOOK || taken.sets[taken.last].charged == 0 {
-            taken.look();
-        }
-        found
+        let own = pattern.own().expect("made");
+        search(&mut own.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// Gives back every seat but the first where nobody searches; `all`: the first's tables too.
@@ -264,57 +291,42 @@ impl Taken {
     fn paid(&mut self, spare: &Arc<Budget>) -> bool {
         self.held.is_some() || {
             let mut held = Reservation::new(Arc::clone(spare));
-            self.held = held.charge(Tables::ALLOWANCE).is_ok().then_some(held);
+            self.held = held.charge(Tables::PATTERN).is_ok().then_some(held);
             self.held.is_some()
         }
     }
 
-    /// Makes `pattern`'s tables the last. Its first search with them is looked at.
-    fn turn(&mut self, pattern: &Pattern) {
-        self.look();
-        let at = self.sets.binary_search_by_key(&pattern.id, |set| set.id);
-        self.last = at.unwrap_or_else(|at| {
-            let cache = Box::new(pattern.regex.create_cache());
-            let heads = size_of::<meta::Cache>() + size_of::<Set>();
-            let set = Set {
-                id: pattern.id,
-                cache,
-                row: pattern.row,
-                beside: 4 * heads + pattern.regex.group_info().memory_usage(),
-                charged: 0,
-            };
-            self.sets.insert(at, set);
-            at
-        });
+    /// The place of `pattern`'s tables, made where they aren't here yet. `None`: there is no room
+    /// for them, but the pattern has its own.
+    fn find(&mut self, pattern: &Pattern) -> Option<usize> {
+        let place = self.sets.iter().position(|set| set.id == pattern.id);
+        let place = place.or_else(|| self.make(pattern));
+        pattern.place.store(place.unwrap_or(usize::MAX), Relaxed);
+        place
     }
 
-    /// Charges what the last tables hold: up to four times what the library reports, and what it
-    /// leaves out; or all they can, once they may have been full: the library empties them then, and
-    /// reports what they are filled with again, not what they keep. Without room for it all tables
-    /// go; the next search makes its own again.
-    fn look(&mut self) {
-        let bytes = std::mem::take(&mut self.unseen);
-        let (Some(set), Some(held)) = (self.sets.get_mut(self.last), &mut self.held) else {
-            return;
-        };
-        let before = set.charged.saturating_sub(set.beside) / 4;
-        let now = set.beside
-            + match bytes.saturating_mul(set.row) >= build::LAZY - before.min(build::LAZY) {
-                true => Tables::ALLOWANCE,
-                false => 4 * set.cache.memory_usage(),
-            };
-        if now > set.charged {
-            match held.charge(now - set.charged) {
-                Ok(()) => set.charged = now,
-                Err(_) => self.clear(),
+    /// [`Self::find`] where they aren't here. Without room for the pattern's own either all here go;
+    /// a later search makes them again.
+    fn make(&mut self, pattern: &Pattern) -> Option<usize> {
+        // The names of its groups live as long as its tables.
+        let names = pattern.regex.group_info().memory_usage();
+        let more = names + Tables::PATTERN * usize::from(!self.sets.is_empty());
+        let held = self.held.as_mut().expect("paid for");
+        if self.sets.len() == Tables::KEPT || held.charge(more).is_err() {
+            if pattern.own().is_some() {
+                return None;
             }
+            self.clear();
         }
+        let (id, cache) = (pattern.id, Box::new(pattern.regex.create_cache()));
+        self.sets.push(Set { id, cache });
+        Some(self.sets.len() - 1)
     }
 
     fn clear(&mut self) {
         self.sets = Vec::new();
         if let Some(held) = &mut self.held {
-            held.release(held.bytes() - Tables::ALLOWANCE);
+            held.release(held.bytes() - Tables::PATTERN);
         }
     }
 }
@@ -440,35 +452,19 @@ impl Patterns {
         let budget = Arc::clone(&self.tables.budget);
         // Its key, its fixed text and its place in the map, which grows to twice its size.
         let kept = 2 * (text.len() + flags.len()) + 4 * size_of::<(Written, Known)>();
-        // A short text is built small first: few need more, and a small query has room for it.
-        let mut program = match built <= build::SHORT {
-            true => build::SMALL,
-            false => build::PROGRAM,
-        };
-        let compiled = loop {
-            if self.stopped() {
-                return Err(PatternError::Stopped);
-            }
-            let ceiling = build::ceiling(built, program) + 2 * built + kept;
-            if budget.remaining() < ceiling {
-                forget_unused(&mut known);
-                self.tables.give_back(true);
-            }
-            let mut held = Reservation::new(Arc::clone(&budget));
-            held.charge(ceiling).map_err(PatternError::Memory)?;
-            match self.compile(text, flags, capture, program, held, kept) {
-                Err((PatternError::Limit(PatternLimit::Program), _))
-                    if program < build::PROGRAM =>
-                {
-                    program = build::PROGRAM;
-                }
-                compiled => break compiled,
-            }
-        };
+        let ceiling = build::ceiling(built) + 2 * built + kept;
+        if budget.remaining() < ceiling {
+            self.tables.give_back(true);
+        }
+        if budget.remaining() < ceiling {
+            forget_unused(&mut known);
+        }
+        let mut held = Reservation::new(Arc::clone(&budget));
+        held.charge(ceiling).map_err(PatternError::Memory)?;
         let written = || (text.to_owned(), flags.to_owned(), capture);
-        match compiled {
+        match self.compile(text, flags, capture, held, kept) {
             Ok(pattern) => {
-                if pattern.own.is_none() {
+                if !pattern.large {
                     self.tables.open().map_err(PatternError::Memory)?;
                 }
                 let pattern = Arc::new(pattern);
@@ -484,14 +480,12 @@ impl Patterns {
         }
     }
 
-    /// Builds the pattern, its program within `program`, within what `held` covers, then holds
-    /// what it takes and `beside`.
+    /// Builds the pattern within what `held` covers, then holds what it takes and `beside`.
     fn compile(
         &self,
         text: &str,
         flags: &str,
         capture: bool,
-        program: usize,
         mut held: Reservation,
         beside: usize,
     ) -> Result<Pattern, (PatternError, Reservation)> {
@@ -505,7 +499,7 @@ impl Patterns {
             false => written.push_str(text),
         }
         let mut room = |bytes| held.charge(bytes).map_err(PatternError::Memory);
-        let built = build::build(&written, capture, program, &mut room, &|| self.stopped());
+        let built = build::build(&written, capture, &mut room, &|| self.stopped());
         let build::Built { regex, hir } = match built {
             Ok(built) => built,
             Err(error) => return Err((error, held)),
@@ -516,37 +510,37 @@ impl Patterns {
             _ => None,
         };
         let groups = hir.properties().explicit_captures_len();
-        // `None` where a branch can never match, whatever the others do.
-        let empty = hir.properties().minimum_len().is_none_or(|len| len == 0);
         drop(written);
         // The slowest search has a row for each state with a place for each group's two ends, twice.
         // They are counted where they may be many: a state takes 24 bytes of the program at least.
         let program = regex.memory_usage();
-        // A state for each byte: a place for each kind of byte, 256 at most, and two bytes for each
-        // state of the program, of 24 bytes at least. Where the library gives up on a fixed text or
-        // an ending it reads a byte up to three times into one table; where the pattern matches the
-        // empty text, any number of times: a table may be full at once.
-        let row = 3 * (1200 + program / 12) + build::LAZY * usize::from(empty);
         let slots = regex.group_info().slot_len();
         let mut rows = program * 2 / 3 * slots;
-        if capture && rows > build::PROGRAM {
+        if capture && rows > LARGE_GROUPS {
             rows = 16 * slots * build::states(&hir);
         }
-        let own = capture && rows > build::PROGRAM;
+        let large = capture && rows > LARGE_GROUPS;
         drop(hir);
-        let taken = if own { rows + Tables::ALLOWANCE } else { 0 };
+        let taken = if large { rows + Tables::PATTERN } else { 0 };
         if let Err(refused) = held.resize(program + taken + 8 * slots + beside + OUTSIDE) {
             return Err((PatternError::Memory(refused), held));
         }
         static MADE: AtomicU64 = AtomicU64::new(0);
+        let own = OnceLock::new();
+        if large {
+            // Paid for with the pattern.
+            let paid = Reservation::new(Arc::clone(&self.tables.spare));
+            let _ = own.set(Box::new((Mutex::new(regex.create_cache()), paid)));
+        }
         Ok(Pattern {
             id: MADE.fetch_add(1, Relaxed),
-            own: own.then(|| Box::new(Mutex::new(regex.create_cache()))),
+            own,
+            large,
+            place: AtomicUsize::new(0),
             tables: Arc::clone(&self.tables),
             ending,
             fixed,
             groups,
-            row,
             regex,
             _held: held,
         })
@@ -559,6 +553,9 @@ fn applied(flags: &str) -> impl Iterator<Item = char> {
     (flags.chars()).filter(move |&flag| flag == 'i' || (flag != 'q' && !literal))
 }
 
+/// Groups that need more have tables of their own only ([`Pattern::large`]): with less a pattern's
+/// tables stay within [`Tables::PATTERN`].
+const LARGE_GROUPS: usize = build::PROGRAM / 4;
 /// What a pattern holds beside what the library reports: its settings, and the heads of its pool.
 const OUTSIDE: usize = 16 << 10;
 

@@ -237,11 +237,79 @@ fn a_request_on_one_thread_pays_for_one_seat() {
         let pattern = patterns.get("^a+k$", "", false).expect("compiles");
         assert!(pattern.is_match("aak"));
         let used = envelope.used();
-        assert!(used < 2 * Tables::ALLOWANCE, "{used}");
+        assert!(used < 2 * Tables::PATTERN, "{used}");
     };
     for _ in 0..2 {
         std::thread::spawn(search).join().unwrap();
     }
+}
+
+/// Spec: a thread with more patterns than it keeps tables for throws none away: each pattern has
+/// its tables, and a second round over all of them makes no more.
+#[test]
+fn patterns_past_a_threads_own_tables_keep_theirs() {
+    let (envelope, patterns) = patterns(1 << 30);
+    let get = |i: usize| patterns.get(&format!("^{i}k[ab]+$"), "", false).unwrap();
+    let all: Vec<_> = (0..3 * Tables::KEPT).map(get).collect();
+    let used = [(); 2].map(|()| {
+        let mut found = all.iter().enumerate();
+        assert!(found.all(|(i, pattern)| pattern.is_match(&format!("{i}kabba"))));
+        envelope.used()
+    });
+    assert!(used[0] >= all.len() * Tables::PATTERN, "{used:?}");
+    assert_eq!(used[0], used[1]);
+}
+
+/// Spec: a filter whose rows are decided partly on ids and partly by the general evaluator is
+/// answered with room for one thread's tables: a block of rows never waits for itself.
+#[test]
+fn a_block_of_mixed_rows_is_answered_on_one_seat() {
+    let (sent, answer) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let engine = Engine::new(EngineConfig::default()).unwrap();
+        let name = NamedNode::new_unchecked("http://example.org/a");
+        let values = [Literal::new_simple_literal("ab"), Literal::from(7)];
+        let mut tx = engine.transaction();
+        for value in &values {
+            let quad = Quad::new(
+                name.clone(),
+                name.clone(),
+                value.clone(),
+                GraphName::DefaultGraph,
+            );
+            tx.insert(quad.as_ref());
+        }
+        tx.commit().unwrap();
+        let snapshot = engine.snapshot();
+        let ids = values.map(|value| snapshot.lookup(value.as_ref().into()).unwrap().raw());
+        let variable = Variable::new_unchecked("v");
+        let text =
+            Expression::FunctionCall(Function::Str, vec![Expression::Variable(variable.clone())]);
+        let pattern = Expression::Literal(Literal::new_simple_literal("^[a-z]+b$|^[0-9]$"));
+        let expression = Expression::FunctionCall(Function::Regex, vec![text, pattern]);
+        let solutions = Solutions {
+            vars: vec![variable],
+            table: IdTable::from_columns(vec![ids.repeat(50)]),
+            ordered: false,
+        };
+        let (_, patterns) = patterns(10 << 20);
+        let evaluator = Evaluator::with_base(None).with_patterns(Arc::new(patterns));
+        let compiled = fast::compile(&expression, &snapshot, &evaluator);
+        let mask = FilterMask {
+            snapshot: &snapshot,
+            evaluator: &evaluator,
+            compiled: Some(&compiled.expect("compiles")),
+            expression: &expression,
+            solutions: &solutions,
+        };
+        let rows = mask.rows(0..100, &|id| snapshot.decode(TermId::from_raw(id)));
+        sent.send((rows, evaluator.refusal().is_none())).unwrap();
+    });
+    let answer = answer.recv_timeout(std::time::Duration::from_secs(60));
+    assert_eq!(
+        answer.expect("no thread waits for itself"),
+        (vec![true; 100], true)
+    );
 }
 
 /// Spec: where a request has room for one searching thread only, the others take turns with it:
@@ -316,7 +384,7 @@ fn a_request_without_room_lets_unused_patterns_go_before_it_is_refused() {
         patterns.get(r"^\w{1,15}b", "", false).expect("compiles");
         (first, envelope.used() - first)
     };
-    let limit = build::ceiling(64, build::PROGRAM) + first + second;
+    let limit = build::ceiling(64) + first + second;
     let (envelope, patterns) = patterns(limit);
     for i in 0..8 {
         let built = patterns.get(&format!(r"^\w{{1,15}}a{i}"), "", false);
@@ -333,7 +401,7 @@ fn a_request_without_room_lets_unused_patterns_go_before_it_is_refused() {
     assert!(envelope.peak() <= limit);
 }
 
-/// Spec: an ordinary pattern needs no more memory than a small query has.
+/// Spec (`docs/limits.md`): a query limited to 10 MiB has room for an ordinary pattern and its tables.
 #[test]
 fn a_small_query_has_room_for_an_ordinary_pattern() {
     let literal = "a".repeat(63);
@@ -344,7 +412,7 @@ fn a_small_query_has_room_for_an_ordinary_pattern() {
         (r"(\w+)@(\w+)\.org", "i"),
         (&literal, "q"),
     ] {
-        let (_, patterns) = patterns(8 << 20);
+        let (_, patterns) = patterns(10 << 20);
         let built = patterns.get(text, flags, true);
         assert!(built.is_ok(), "{text}: {built:?}");
     }

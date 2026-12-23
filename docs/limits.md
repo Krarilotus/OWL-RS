@@ -743,9 +743,10 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   `[\S&&[^,]]` under `i`. Classes in nested brackets are counted again at each bracket: 6,000 times `\d` in 180 of
   them are refused under `i`. No setting changes these two.
 - Compiled patterns and the tables of their searches count toward the memory of their request. While it compiles
-  one, a request needs about 5 MiB free, 10 MiB for a text of more than 128 bytes or one that compiles to more than
-  128 KiB, and about 1 KiB for each byte of its text; many large classes take up to 30 MiB more. For each thread
-  that searches it sets 7 MiB aside, beside what the tables hold.
+  one, a request needs about 9 MiB free, and about 1 KiB for each byte of its text; many large classes take up to
+  30 MiB more. The tables of a pattern are charged 9 MiB, the most they can hold, for each thread that searches with
+  it, up to 8 patterns a thread; of further ones, and without room, one set serves all threads in turn. So a request
+  that uses a pattern needs about 10 MiB; with less it ends with the memory error of its limit.
 
 ## Storage and transactions
 

@@ -32,7 +32,7 @@ use nrese_rdf::vocab::xsd;
 use nrese_sparql_syntax::algebra::{Expression, Function};
 
 use super::expr::Evaluator;
-use super::pattern::Pattern;
+use super::pattern::{Hand, Pattern};
 
 /// A three-valued result, plus "not decided here".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -471,14 +471,15 @@ impl Fast {
     /// Evaluates for one row; `value(v)` is the row's id for `v` (UNDEF if unbound), `view`
     /// and `components` look up dictionary terms and triple-term parts under one read lock
     /// ([`Snapshot::with_views_and_components`]), `evaluator` records a triple term built past
-    /// the ceiling ([`IdTerm::value`]).
-    pub(crate) fn eval<'v>(
-        &self,
+    /// the ceiling ([`IdTerm::value`]), `hand` holds the seat its patterns are searched on.
+    pub(crate) fn eval<'v, 'h>(
+        &'h self,
         value: &dyn Fn(&Variable) -> u64,
         view: &'v dyn Fn(TermId) -> Option<TermView<'v>>,
         components: &dyn Fn(TermId) -> Option<[TermId; 3]>,
         snapshot: &Snapshot,
         evaluator: &Evaluator,
+        hand: &Hand<'h>,
     ) -> Tri {
         // The stored id of `v` in this row. `Err` is the answer without one: an error for
         // an unbound variable, and "not decided here" for a term the query computed.
@@ -513,8 +514,8 @@ impl Fast {
         };
         match self {
             Self::And(a, b, builds) => match (
-                a.eval(value, view, components, snapshot, evaluator),
-                b.eval(value, view, components, snapshot, evaluator),
+                a.eval(value, view, components, snapshot, evaluator, hand),
+                b.eval(value, view, components, snapshot, evaluator, hand),
             ) {
                 (x, y) if built(*builds, x, y) => Tri::Unknown,
                 (Tri::False, _) | (_, Tri::False) => Tri::False,
@@ -524,8 +525,8 @@ impl Fast {
             },
             Self::Or(a, b, builds) => {
                 match (
-                    a.eval(value, view, components, snapshot, evaluator),
-                    b.eval(value, view, components, snapshot, evaluator),
+                    a.eval(value, view, components, snapshot, evaluator, hand),
+                    b.eval(value, view, components, snapshot, evaluator, hand),
                 ) {
                     (x, y) if built(*builds, x, y) => Tri::Unknown,
                     (Tri::True, _) | (_, Tri::True) => Tri::True,
@@ -534,7 +535,7 @@ impl Fast {
                     _ => Tri::Error,
                 }
             }
-            Self::Not(a) => match a.eval(value, view, components, snapshot, evaluator) {
+            Self::Not(a) => match a.eval(value, view, components, snapshot, evaluator, hand) {
                 Tri::True => Tri::False,
                 Tri::False => Tri::True,
                 other => other,
@@ -565,7 +566,7 @@ impl Fast {
             },
             Self::Regex(v, str, regex) => match stored(v) {
                 Ok(_) if evaluator.stopped() => Tri::Error,
-                Ok(id) => on_text(id, *str, view, |text| regex.is_match(text)),
+                Ok(id) => on_text(id, *str, view, |text| regex.is_match_by(text, hand)),
                 Err(undecided) => undecided,
             },
             Self::IntCompare(v, orderings, constant) => match stored(v) {

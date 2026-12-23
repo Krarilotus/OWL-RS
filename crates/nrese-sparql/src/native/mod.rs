@@ -7474,6 +7474,7 @@ impl FilterMask<'_> {
     /// read lock for all the rows ([`Snapshot::with_views_and_components`]), not one per row.
     fn rows(&self, rows: Range<usize>, term: &dyn Fn(u64) -> Option<Term>) -> Vec<bool> {
         let table = &self.solutions.table;
+        let hand = pattern::Hand::default();
         self.snapshot.with_views_and_components(|view, components| {
             rows.map(|row| {
                 let decided = self.compiled.map(|fast| {
@@ -7482,12 +7483,14 @@ impl FilterMask<'_> {
                             .column(v)
                             .map_or(UNDEF, |c| table.get(row, c))
                     };
-                    fast.eval(&value, view, components, self.snapshot, self.evaluator)
+                    let (snapshot, evaluator) = (self.snapshot, self.evaluator);
+                    fast.eval(&value, view, components, snapshot, evaluator, &hand)
                 });
                 match decided {
                     Some(fast::Tri::True) => true,
                     Some(fast::Tri::False | fast::Tri::Error) => false,
                     Some(fast::Tri::Unknown) | None => {
+                        hand.0.take();
                         let binding =
                             |v: &Variable| term(table.get(row, self.solutions.column(v)?));
                         self.evaluator.filter(self.expression, &binding)

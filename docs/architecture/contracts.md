@@ -99,10 +99,11 @@ request reserves the most a build can hold, builds it in stages that each stop a
 its classes, its program), then holds what the library reports for as long as anything holds the pattern. That
 reserve is a fit to a search for the worst text, not a bound by construction: a new version of the library needs
 that search again, and the one for the tables. The tables of its searches are the request's too: each searching
-thread has a seat, with room reserved for the most one search adds, and moves what its tables hold to its charge as
-it goes. No request waits for another's search. Where a request has no room for a seat more, its threads take
-turns; where it has none for a new pattern, those nobody uses and the tables of free seats go first. A stop is
-asked for before each text; one build and one match run to their end.
+thread has a seat, where it keeps those of a few patterns, each charged the most that a pattern's tables can hold,
+not what the library reports of them. A pattern that a thread has no room for has tables of its own, which serve all
+threads in turn. No request waits for another's search. A filter holds its seat for a block of rows. Where a request
+has no room for a new pattern, the tables of free seats go first, then the patterns nobody uses. A stop is asked for
+before each text; one build and one match run to their end.
 
 Known bypasses:
 
