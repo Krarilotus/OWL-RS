@@ -361,6 +361,33 @@ fn a_bind_that_calls_an_endpoint_nobody_reads_stays_in_its_place() {
     }
 }
 
+/// Spec (docs/design/ql-rewriting.md §2): what such a `BIND` doesn't mention may cross it, so the
+/// label is one existential, and the endpoint is asked once.
+#[test]
+fn a_bind_that_calls_an_endpoint_is_crossed_by_what_it_does_not_mention() {
+    let endpoint = Arc::new(Endpoint(Mutex::new(Vec::new())));
+    let text = "SELECT ?i WHERE { :a :p _:m . _:m :t? _:m .
+        BIND(EXISTS { SERVICE <http://r/> { :b :check ?z } } AS ?u) :a :p _:m . VALUES ?i { 1 } }";
+    let got = asked(text, endpoint.clone()).unwrap();
+    assert_eq!(got.rows.len(), 1, "{got:?}");
+    let sent = endpoint.0.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+}
+
+/// Spec (SPARQL 1.1 §18.5): a `BIND` is evaluated for each solution before it, here one for each of
+/// `:o1` and `:o2`. An `EXISTS` that draws calls its endpoint each time, so the path before it stays.
+#[test]
+fn a_path_before_a_bind_that_calls_an_endpoint_each_time_stays() {
+    let endpoint = Arc::new(Endpoint(Mutex::new(Vec::new())));
+    let text = format!(
+        "SELECT ?x WHERE {{ _:m :t? _:m . BIND(EXISTS {{ SERVICE <http://r/> {{ :b :check ?z }}
+        FILTER(RAND() < 2) }} AS ?u) ?x :q _:m . {REWRITTEN} }}"
+    );
+    let _ = asked(&text, endpoint.clone()).unwrap();
+    let sent = endpoint.0.lock().unwrap().len();
+    assert_eq!(sent, 2);
+}
+
 /// An endpoint that answers one row to every call but the first, which gets none.
 struct SecondCall(Mutex<usize>);
 
