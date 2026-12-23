@@ -1290,6 +1290,34 @@ mod tests {
         );
     }
 
+    /// `xsd:integer`'s values between two ends are as many as they are, or `u64::MAX` for more,
+    /// however far apart the ends are and wherever they lie; past the largest end this crate
+    /// holds there are more without bound.
+    #[test]
+    fn integers_between_ends_far_apart_are_counted() {
+        let int = |lexical: &str| lit(lexical, Datatype::Integer);
+        let far = "100000000000000000000000000000000000000";
+        let largest = i128::MAX.to_string();
+        let between = [
+            (Facet::MinInclusive, int(&format!("-{far}"))),
+            (Facet::MaxInclusive, int(far)),
+        ];
+        assert_eq!(
+            restricted(Datatype::Integer, &between).count(),
+            Count::exact(u64::MAX)
+        );
+        let last = [
+            (Facet::MinInclusive, int(&largest)),
+            (Facet::MaxInclusive, int(&largest)),
+        ];
+        assert_eq!(
+            restricted(Datatype::Integer, &last).count(),
+            Count::exact(1)
+        );
+        let past = [(Facet::MinExclusive, int(&largest))];
+        assert_eq!(restricted(Datatype::Integer, &past).count(), Count::MANY);
+    }
+
     #[test]
     fn floats_are_discrete_with_two_zeros_and_nan() {
         let between = restricted(

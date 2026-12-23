@@ -1205,3 +1205,48 @@ fn a_key_compares_every_subproperty_in_any_order_and_no_other_property() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// Spec ([`nrese_dl::bounds::Program::leaves_room`]): the exact engines count the map's values
+/// alone, so their proofs hold beside values outside it while the ranges, and their complements,
+/// leave plenty of the map untouched together. Two unrelated tails of `xsd:integer` do, however
+/// far apart they end; every datatype of the map doesn't, nor does its complement.
+#[test]
+fn the_ranges_leave_room_unless_they_take_the_whole_map() {
+    let tail = |facet: &str, end: &str| {
+        format!(
+            "[ a rdfs:Datatype ; owl:onDatatype xsd:integer ; \
+             owl:withRestrictions ( [ xsd:{facet} \"{end}\"^^xsd:integer ] ) ]"
+        )
+    };
+    let far = "100000000000000000000000000000000000000";
+    let largest = i128::MAX.to_string();
+    let outside =
+        format!("[ a rdfs:Datatype ; owl:datatypeComplementOf {EVERY_DATATYPE_OF_THE_MAP} ]");
+    let mut wrong = Vec::new();
+    for (ranges, room) in [
+        (
+            vec!["xsd:integer".to_owned(), "xsd:string".to_owned()],
+            true,
+        ),
+        (
+            vec![
+                tail("maxExclusive", &format!("-{far}")),
+                tail("minExclusive", far),
+            ],
+            true,
+        ),
+        (vec![tail("minExclusive", &largest)], true),
+        (vec![EVERY_DATATYPE_OF_THE_MAP.to_owned()], false),
+        (vec![outside], false),
+    ] {
+        let axioms = ranges
+            .iter()
+            .enumerate()
+            .map(|(i, range)| format!(":p{i} a owl:DatatypeProperty ; rdfs:range {range} . "));
+        let e = with_prefixes(&axioms.collect::<String>());
+        if e.program.leaves_room != room {
+            wrong.push(format!("{ranges:?}: {}", e.program.leaves_room));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
