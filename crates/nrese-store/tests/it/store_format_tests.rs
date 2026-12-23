@@ -895,7 +895,7 @@ fn a_log_of_another_copy_does_not_say_a_restored_store_is_raised() {
         1,
     );
     assert_eq!(found, [old.as_str()]);
-    goes_on(first.path(), &[made.clone()], "a covered log");
+    goes_on(first.path(), std::slice::from_ref(&made), "a covered log");
 
     copy_dir(source.path(), added.path());
     let known = Quad::new(iri("p"), iri("p"), iri("s"), GraphName::DefaultGraph);
