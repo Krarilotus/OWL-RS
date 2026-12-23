@@ -141,6 +141,8 @@ fn by_column(version: &IndexVersion, plan: &AccessPlan) -> Option<Vec<EncodedQua
     let mut columns = vec![Vec::new(); 4];
     scan.decode(&mut columns, nrese_exec::NEVER_CANCELLED)
         .expect("never stopped");
+    let lengths = columns.iter().map(Vec::len);
+    assert!(lengths.eq([scan.rows(); 4]), "other rows than announced");
     let quad = |row: usize| {
         let [s, p, o, g] = [0, 1, 2, 3].map(|c: usize| TermId::from_raw(columns[c][row]));
         EncodedQuad::new(s, p, o, g)
