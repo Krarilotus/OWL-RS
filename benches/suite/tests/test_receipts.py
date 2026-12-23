@@ -1442,6 +1442,18 @@ class Driver(unittest.TestCase):
         # D2's own name was on disk before any of its attempts (its Manifest): it can't vanish.
         self.assertIn(self.root / "batch", synced)
 
+    def test_each_folder_of_a_batch_with_a_plan_is_judged_by_itself(self):
+        """All entries in one record, each naming its folder; a batch from before the plans is judged as one."""
+        subprocess.run(["git", "init", "-q", str(self.root)], capture_output=True, check=True)
+        (self.root / "q").mkdir()
+        (self.root / "q" / "a.rq").write_text("ASK {}", encoding="utf-8")
+        for batch, queries, judged in (("new", self.root / "q", ["d1", "d2"]), ("old", None, ["old"])):
+            for name in ("d1", "d2"):
+                self.run_tiers(self.suite(runs=1, results=f"{batch}/{name}"), [Plan("w", "1", queries=queries)], self.system())
+            with patch("suitekit.versus.versus", side_effect=lambda d, turfs: [{"run": d.name, "publish": "free"}]), \
+                    patch("suitekit.cases.load", return_value=[]):
+                self.assertEqual(ledger.from_results(self.root / batch, self.root)["versus"], [{"run": name} for name in judged])
+
     def test_two_starters_at_once_never_truncate_the_winner_s_rows(self):
         """Two runs started at once into one
         directory. The loser is paused after deciding its results.csv is missing and before
