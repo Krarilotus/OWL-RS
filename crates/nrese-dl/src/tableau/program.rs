@@ -267,6 +267,8 @@ pub struct Omissions {
     causes: Vec<Unsupported>,
     fatal: usize,
     role_regularity: usize,
+    /// Its caller's: why what is found may not hold, names of two kinds read as one.
+    pub joined_kinds: Option<String>,
 }
 
 impl Omissions {
@@ -296,7 +298,8 @@ impl Omissions {
     pub fn only_role_automata_and_regularity(&self) -> bool {
         use Unsupported::{IrregularRoleHierarchy, RoleAutomatonOutsideRegularClass};
         // EL completion needs no regularity.
-        self.fatal == self.role_regularity
+        self.joined_kinds.is_none()
+            && self.fatal == self.role_regularity
             && (self.role_regularity > 0 || !self.causes.is_empty())
             && self
                 .causes
@@ -359,6 +362,7 @@ pub fn left_out_within(
         causes,
         fatal,
         role_regularity,
+        joined_kinds: None,
     })
 }
 

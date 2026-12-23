@@ -181,6 +181,8 @@ impl StoreService {
             true => sorted_iris(&snapshot, ids),
             false => Vec::new(),
         };
+        let joined = (answer.as_ref().err()).and_then(|(t, _)| t.left_out.joined_kinds.clone());
+        let consistency = &joined.clone().map_or(consistency.clone(), Verdict::Unknown);
         let incomplete = reasons(consistency, incomplete);
         let outside = answer.as_ref().ok().map(|el| el.outside.clone());
         let claim = self.assess(
@@ -189,6 +191,7 @@ impl StoreService {
                 incomplete: &incomplete,
                 verdict: consistency.clone(),
                 outside: outside.clone(),
+                joined_kinds: joined,
             },
         );
         Ok(ClassificationReport {
@@ -233,6 +236,8 @@ impl StoreService {
         types.sort();
         let mut incomplete = r.taxonomy.incomplete.clone();
         incomplete.extend(r.incomplete.iter().cloned());
+        let joined = r.taxonomy.left_out.joined_kinds.clone();
+        let consistency = joined.clone().map_or(consistency, Verdict::Unknown);
         let incomplete = reasons(&consistency, incomplete);
         let claim = self.assess(
             crate::dl::query::Revision::Committed(&snapshot),
@@ -240,6 +245,7 @@ impl StoreService {
                 incomplete: &incomplete,
                 verdict: consistency.clone(),
                 outside: None,
+                joined_kinds: joined,
             },
         );
         Ok(RealisationReport {

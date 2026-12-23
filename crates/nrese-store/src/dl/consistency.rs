@@ -219,11 +219,22 @@ pub(crate) fn aside(d: &nrese_owl::Diagnostic) -> bool {
 /// Takes the findings [`aside`] out of `ontology`, so that the engines start. That they find a
 /// model says nothing for the source then, for the reason returned, its terms as `at` has them.
 pub(crate) fn set_aside(ontology: &mut Ontology, at: &nrese_engine::Snapshot) -> Option<String> {
-    let written = |t| as_written(at.decode(TermId::from_raw(t))?);
-    let name = |t| written(t).unwrap_or_else(|| nameless(t));
-    let why = left_out_by(ontology, aside, &name, &mut Poll::unstopped()).expect("never stops");
+    let mut unpolled = Poll::unstopped();
+    let why = left_out_by(ontology, aside, &naming(at), &mut unpolled).expect("never stops");
     ontology.diagnostics.retain(|d| !aside(d));
     why
+}
+
+/// [`set_aside`] for names of two kinds, which the engines then read as one: what they find may
+/// not hold for the source, for the reason returned.
+pub(crate) fn join_kinds(ontology: &mut Ontology, at: &nrese_engine::Snapshot) -> Option<String> {
+    let why = joined_kinds(ontology, &naming(at));
+    ontology.diagnostics.retain(|d| !d.joins_kinds());
+    why
+}
+
+fn naming(at: &nrese_engine::Snapshot) -> impl Fn(u64) -> String + '_ {
+    move |t| (at.decode(TermId::from_raw(t)).and_then(as_written)).unwrap_or_else(|| nameless(t))
 }
 
 /// Why no verdict of the engines on `ontology` speaks of the source, whatever the

@@ -97,7 +97,7 @@ pub(crate) fn taxonomy(
             Some(realisation) => realisation.taxonomy.clone(),
             None => {
                 let (classify, refused) = (classify::classify, Taxonomy::refused);
-                let taxonomy = run(store, snapshot, classify, refused, in_doubt, stop);
+                let taxonomy = run(store, snapshot, classify, refused, |t| t, stop);
                 // What the shared workers freed is offered back before the answer is built
                 // from the taxonomy ([`nrese_engine::memory::release_idle`]).
                 nrese_engine::memory::release_idle();
@@ -126,7 +126,7 @@ pub(crate) fn realisation(
                 snapshot,
                 classify::realise,
                 Realisation::refused,
-                |r, why| in_doubt(&mut r.taxonomy, why),
+                |r| &mut r.taxonomy,
                 stop,
             )
         },
@@ -213,8 +213,8 @@ fn in_doubt(taxonomy: &mut Taxonomy, why: String) {
 }
 
 /// `engine` over `snapshot`'s asserted ontology, within one timeout that includes
-/// reading the ontology; `doubt` marks what it finds where the source breaks a restriction the
-/// engines can work beside ([`consistency::set_aside`]).
+/// reading the ontology; what it finds is marked in its `taxonomy` where the source breaks a
+/// restriction the engines can work beside ([`consistency::set_aside`], [`consistency::join_kinds`]).
 /// A stopped reading leaves the consistency unknown and the classification incomplete.
 /// It offers back nothing the shared workers freed: only a classification does, once this
 /// returns ([`taxonomy`]): its peak is the one the release fixes; whether the other
@@ -224,7 +224,7 @@ fn run<T>(
     snapshot: &Snapshot,
     engine: fn(&nrese_owl::Ontology, &classify::Options) -> T,
     refused: fn(String) -> T,
-    doubt: fn(&mut T, String),
+    taxonomy: fn(&mut T) -> &mut Taxonomy,
     cancelled: Stop<'_>,
 ) -> T {
     let started = Instant::now();
@@ -244,14 +244,17 @@ fn run<T>(
         .map(|limit| limit.saturating_sub(started.elapsed()));
     match read {
         Ok(mut ontology) => {
+            let joined = consistency::join_kinds(&mut ontology, snapshot);
             let why = consistency::set_aside(&mut ontology, snapshot);
             let mut found = super::gate::cancellable(&stop, |cancel| {
                 options.tableau.cancel = Some(cancel);
                 engine(&ontology, &options)
             });
-            if let Some(why) = why {
-                doubt(&mut found, why);
+            let taxonomy = taxonomy(&mut found);
+            for why in why.into_iter().chain(joined.clone()) {
+                in_doubt(taxonomy, why);
             }
+            taxonomy.left_out.joined_kinds = joined;
             found
         }
         Err(_) => refused(source::stopped("the revision", &task)),
@@ -787,7 +790,7 @@ mod tests {
             &snapshot,
             no_engine,
             Taxonomy::refused,
-            in_doubt,
+            |t| t,
             &never,
         );
         run(
@@ -795,7 +798,7 @@ mod tests {
             &snapshot,
             no_engine,
             Realisation::refused,
-            |_, _| (),
+            |r| &mut r.taxonomy,
             &never,
         );
         let taxonomy = taxonomy(&store, &snapshot);
