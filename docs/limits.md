@@ -502,7 +502,8 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   the other disjointness axioms: the repeated operand is empty. Under the Direct Semantics the
   operands are a set, so an ontology consistent under that reading can be refused here; the
   reader's report names the repeat. Under `owl2-dl` the operands are read as a set, and a repeat
-  counts once. A list with only one distinct operand is still refused once it has a member
+  counts once, except where the EL classifier answers (the report's `engine` says `el`): it still
+  reads a repeat by position. A list with only one distinct operand is still refused once it has a member
   (`owl:AllDisjointClasses ( :A :A )` with `:x a :A`, or `owl:AllDifferent ( :a :a )`), and
   `owl:disjointUnionOf ( :A :A )` makes its class empty.
 - A negative property assertion through an inverse property, committed after the statement it
