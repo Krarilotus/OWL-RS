@@ -4,19 +4,19 @@ How many instructions a change adds to or takes from seven store cases, counted 
 in one fleet job. **It reports and decides nothing.** A merge page quotes it only as a count. It can't see time
 (the same instructions can take longer: cache and TLB misses, layout), memory, input and output, or waiting.
 It counts the whole process with a thread pool of one: no thread's work is lost, but a change that only takes
-effect with more threads doesn't show (grouped sums over an expression, the context classification, the
-tableau's race). Such a change needs a count with four threads besides, or a timed run.
+effect with more threads doesn't show. Such a change needs a run with several threads that reaches the changed
+path, or a timed run.
 
     export FLEET_OWNER=t3:<your own thread>
     bash benches/count/count.sh BEFORE AFTER     # the line's tip before and after; prints "no count yet"
-    bash benches/count/count.sh report JOB       # the report, once the job has ended
+    bash benches/count/count.sh report JOB       # once the job has ended, from AFTER's version of the tool
 
-BEFORE is an ancestor of AFTER. The job is shareable, never timed, and runs on one host only: `COUNT_HOST`, or
-the list `count` in the private overlay's `[fleet]`. The report's last line names it, so leave that line out of a
-public text. A run costs about 35 host-minutes, about 18 on the clock with the runner's own checks. Put the first
-command's line on the merge page and replace it with the report: a count that never came stays visible there. The
-job goes to the fleet as `background`, behind everything somebody waits for, and gives up after a day;
-`COUNT_PURPOSE=builder` before the command names another purpose.
+BEFORE is an ancestor of AFTER. The job is shareable, never timed, and runs on one host only: `COUNT_HOST`, or the
+list `count` in the private overlay's `[fleet]`. The report's last line names it where it is known: leave that
+line out of a public text. A run costs about 35 host-minutes, about 18 on the clock with the runner's own checks.
+Put the first command's line on the merge page and replace it with the report: a count that never came stays
+visible there. The job goes to the fleet as `background`, behind everything somebody waits for, and gives up after
+a day; `COUNT_PURPOSE=builder` before the command names another purpose.
 
 ## The cases
 
@@ -30,14 +30,14 @@ job goes to the fleet as `background`, behind everything somebody waits for, and
 | classify-horn | the classification of 1,500 Horn classes (the suite's timed case has 3,000) | context-core, 284,399 subsumptions |
 | classify-tableau | the classification of number restrictions over a union | tableau, 2 subsumptions |
 
-HTTP is outside all of them, and so is loading. **Reads that no case shows:** the counted count and the reads
-under compact equality. A landing that changes them gets a hand-made count; the first loss found that way
-brings its case in.
+HTTP and loading are outside all of them. Of a query's answers the first and the last are checked row by row, those
+between by their length. **Reads that no case shows:** the counted count and the reads under compact equality. A
+landing that changes them gets a hand-made count; the first loss found that way brings its case in.
 
 ## What a row says
 
 - **no count**: a run failed or answered wrongly, the runner fails its own tests or clippy, the job didn't
-  end well, or one of its files is missing or damaged (then all seven).
+  end well, or a file the report needs is missing or fails its check (then all seven).
 - **not comparable**: the runner doesn't build on a side, the sides' tools, release settings or answers
   differ, or a side's runner and server turn on different features of our crates.
 - **not compared**: both sides are one program.
