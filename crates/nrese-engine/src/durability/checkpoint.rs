@@ -6,7 +6,8 @@
 //! (`DurabilityConfig::recover_until_micros`); with its top bit ([`UNKNOWN_TIME`]) set, the
 //! revision also holds commits of unknown time, and the rest is only the store's commit
 //! clock, which new commits never go before; 0 knows neither. Format 13 is format 12 of a raised
-//! store ([`super::StoreFormat`]), the same bytes under another magic. Format 11 is format 12
+//! store ([`super::StoreFormat`]), the same bytes under another magic, and can have a section
+//! before the time (flag bit 2, [`SECTION`]). Format 11 is format 12
 //! without the time. Flag bit 1 ([`COMPRESSED_KEYS`], format 11 on):
 //! the dictionary's keys are FSST-compressed ([`crate::term::vocabulary`]); its two symbol
 //! tables follow the dictionary's header. Flag bit 0 ([`INTEGERS_IN_DICTIONARY`]):
@@ -99,6 +100,9 @@ const UNKNOWN_TIME: u64 = 1 << 63;
 const INTEGERS_IN_DICTIONARY: u64 = 1;
 /// Flags bit: the dictionary's keys are compressed (format 11).
 const COMPRESSED_KEYS: u64 = 2;
+/// Flags bit (format 13): a section stands before the commit time, `bytes | their count u64`. No
+/// version writes one yet. It may hold only what a reader can do without: this one skips it.
+const SECTION: u64 = 4;
 const MAGIC_V5: &[u8; 8] = b"NRESECK5";
 const MAGIC_V4: &[u8; 8] = b"NRESECK4";
 /// Magic prefix shared by every checkpoint format version.
@@ -1117,9 +1121,19 @@ pub(crate) fn load_latest(
     let (integers_in_dictionary, compressed) = match with_flags {
         true => {
             let flags = reader.u64().ok_or_else(|| corrupt("truncated header"))?;
-            let known = INTEGERS_IN_DICTIONARY | if blocks { COMPRESSED_KEYS } else { 0 };
+            let known = INTEGERS_IN_DICTIONARY
+                | if blocks { COMPRESSED_KEYS } else { 0 }
+                | if raised { SECTION } else { 0 };
             if flags & !known != 0 {
-                return Err(corrupt("unknown flags"));
+                return Err(EngineError::UnsupportedFormat(path));
+            }
+            if flags & SECTION != 0 {
+                let rest = reader.bytes(reader.remaining()).expect("remaining bytes");
+                let without = rest.split_last_chunk().and_then(|(rest, count)| {
+                    let count = usize::try_from(u64::from_le_bytes(*count)).ok()?;
+                    rest.get(..rest.len().checked_sub(count)?)
+                });
+                reader = Reader::new(without.ok_or_else(|| corrupt("truncated section"))?);
             }
             (
                 flags & INTEGERS_IN_DICTIONARY != 0,
