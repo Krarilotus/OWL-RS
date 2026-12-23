@@ -298,6 +298,76 @@ fn a_datatype_in_doubt_of_the_premise_leaves_what_is_proved() {
     assert!(named(why) && named(result.premise.reason()), "{result:?}");
 }
 
+/// Spec (OWL 2 Structural Specification §5.7: a literal's form is in its datatype's lexical
+/// space): a premise with a literal that denotes nothing isn't known consistent, whether an axiom
+/// reaches the literal or not, so nothing is told not to follow from it. What is proved stands,
+/// an inconsistency too. A valid literal in its place changes nothing.
+#[test]
+fn a_literal_of_no_value_in_the_premise_leaves_only_what_is_proved() {
+    let label = |form: &str| format!(r#":a rdfs:label "{form}"^^xsd:integer ."#);
+    let range = |form: &str| {
+        format!(
+            r#":born a owl:DatatypeProperty ; rdfs:range xsd:date ,
+             [ a rdfs:Datatype ; owl:oneOf ( "{form}"^^xsd:date ) ] ."#
+        )
+    };
+    let stated = ":a a :A . :B a owl:Class .";
+    let mut wrong = Vec::new();
+    for (data, literal, conclusion, answer, premise) in [
+        (
+            stated,
+            range("2001-02-29"),
+            ":a a :B .",
+            "unknown",
+            "unknown",
+        ),
+        (
+            stated,
+            range("2001-02-29"),
+            ":a a :A .",
+            "entailed",
+            "unknown",
+        ),
+        (
+            stated,
+            range("2000-02-29"),
+            ":a a :B .",
+            "not-entailed",
+            "consistent",
+        ),
+        (stated, label("x"), ":a a :B .", "unknown", "unknown"),
+        (stated, label("x"), ":a a :A .", "entailed", "unknown"),
+        (
+            stated,
+            label("1"),
+            ":a a :B .",
+            "not-entailed",
+            "consistent",
+        ),
+        (
+            INCONSISTENT,
+            label("x"),
+            ":y a :Q .",
+            "entailed",
+            "inconsistent",
+        ),
+    ] {
+        let dl = unchecked(&format!("{data} {literal}"));
+        let told = dl
+            .store()
+            .entails_dl(&turtle(conclusion))
+            .expect("entails_dl");
+        let named = match &told.answer {
+            Entailed::Unknown(why) => why.contains("ill-typed"),
+            _ => true,
+        };
+        if (told.answer.as_str(), told.premise.as_str(), named) != (answer, premise, true) {
+            wrong.push(format!("{conclusion} beside {literal}: {told:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Structural Specification §§5.6.2 and 11.2: conclusion blanks are fresh
 /// individuals and repeats within a document name the same individual. Two
 /// named attachments on one conclusion blank fail admission, whereas two
