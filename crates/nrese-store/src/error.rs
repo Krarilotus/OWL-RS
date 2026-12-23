@@ -36,6 +36,10 @@ pub enum StoreError {
     Configuration(String),
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
+    /// The format the request asks for can't hold the answer (RDF/XML a predicate that is no
+    /// XML name, XML a control character, JSON-LD a triple term): the writer's sentence.
+    #[error("{0}")]
+    Unwritable(#[source] std::io::Error),
     /// An engine error other than a refusal for memory, which is the request's memory error
     /// (`From<EngineError>`).
     #[error("storage engine error: {0}")]
@@ -216,6 +220,34 @@ impl From<nrese_engine::SearchRefused> for StoreError {
     }
 }
 
+/// Whether `error` is of the kinds a document's writer refuses with (`nrese-rdf-io`,
+/// `nrese-sparql-results`).
+fn refuses(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{InvalidData, InvalidInput};
+    matches!(error.kind(), InvalidInput | InvalidData)
+}
+
+/// Where a document is written: an error of its own never has a kind the document's writer
+/// refuses with, so [`StoreError::of_writer`] tells the two apart.
+pub(crate) struct Output<W>(pub(crate) W);
+
+fn of_output(error: std::io::Error) -> std::io::Error {
+    match refuses(&error) {
+        true => std::io::Error::other(error),
+        false => error,
+    }
+}
+
+impl<W: std::io::Write> std::io::Write for Output<W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.write(bytes).map_err(of_output)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush().map_err(of_output)
+    }
+}
+
 impl StoreError {
     /// This error with a memory refusal's bytes held and asked for left out (for a reader
     /// of some graphs: a scan of graphs it may not read can size them); any other as it is.
@@ -347,6 +379,15 @@ impl StoreError {
         }
     }
 
+    /// The error of a document's writer over an [`Output`]: the writer's refusal, or the
+    /// output's own.
+    pub(crate) fn of_writer(error: std::io::Error) -> Self {
+        match refuses(&error) {
+            true => Self::Unwritable(error),
+            false => Self::Io(error),
+        }
+    }
+
     /// True if the request is at fault (syntax, invalid IRIs or payloads, unsupported query
     /// features) rather than the store. Transports map these to client errors. A cancelled
     /// evaluation is neither: the transport decides what cancelled it.
@@ -364,6 +405,7 @@ impl StoreError {
         match self {
             Self::SparqlUpdate(nrese_sparql::UpdateError::Cancelled) => false,
             Self::SparqlSyntax(_)
+            | Self::Unwritable(_)
             | Self::SparqlUpdate(_)
             | Self::InvalidGraphIri(_)
             | Self::InvalidNamespace(_)

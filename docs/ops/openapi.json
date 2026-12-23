@@ -7146,7 +7146,7 @@
                 }
               }
             },
-            "description": "A syntax error (as `text/plain` where the server is set so); an empty or repeated query, or one in the URL beside one that is the body; a parameter value it doesn't take; `inference-scope` with `infer=false`, a pseudo-graph or no graph in the dataset, a `FROM NAMED` graph that isn't also a `FROM` graph, or inside a transaction with operations pending"
+            "description": "A syntax error (as `text/plain` where the server is set so); an empty or repeated query, or one in the URL beside one that is the body; a parameter value it doesn't take; `inference-scope` with `infer=false`, a pseudo-graph or no graph in the dataset, a `FROM NAMED` graph that isn't also a `FROM` graph, or inside a transaction with operations pending; or a result the asked format can't write (RDF/XML: a predicate that doesn't end in an XML name)"
           },
           "401": {
             "$ref": "#/components/responses/NotAuthenticated"
@@ -7368,7 +7368,7 @@
                 }
               }
             },
-            "description": "A syntax error (as `text/plain` where the server is set so); an empty or repeated query, or one in the URL beside one that is the body; a parameter value it doesn't take; `inference-scope` with `infer=false`, a pseudo-graph or no graph in the dataset, a `FROM NAMED` graph that isn't also a `FROM` graph, or inside a transaction with operations pending"
+            "description": "A syntax error (as `text/plain` where the server is set so); an empty or repeated query, or one in the URL beside one that is the body; a parameter value it doesn't take; `inference-scope` with `infer=false`, a pseudo-graph or no graph in the dataset, a `FROM NAMED` graph that isn't also a `FROM` graph, or inside a transaction with operations pending; or a result the asked format can't write (RDF/XML: a predicate that doesn't end in an XML name)"
           },
           "401": {
             "$ref": "#/components/responses/NotAuthenticated"
@@ -8532,7 +8532,7 @@
                 }
               }
             },
-            "description": "A syntax error (as `text/plain` where the server is set so); an empty or repeated query, or one in the URL beside one that is the body; a parameter value it doesn't take; `inference-scope` with `infer=false`, a pseudo-graph or no graph in the dataset, a `FROM NAMED` graph that isn't also a `FROM` graph, or inside a transaction with operations pending"
+            "description": "A syntax error (as `text/plain` where the server is set so); an empty or repeated query, or one in the URL beside one that is the body; a parameter value it doesn't take; `inference-scope` with `infer=false`, a pseudo-graph or no graph in the dataset, a `FROM NAMED` graph that isn't also a `FROM` graph, or inside a transaction with operations pending; or a result the asked format can't write (RDF/XML: a predicate that doesn't end in an XML name)"
           },
           "401": {
             "$ref": "#/components/responses/NotAuthenticated"
@@ -8754,7 +8754,7 @@
                 }
               }
             },
-            "description": "A syntax error (as `text/plain` where the server is set so); an empty or repeated query, or one in the URL beside one that is the body; a parameter value it doesn't take; `inference-scope` with `infer=false`, a pseudo-graph or no graph in the dataset, a `FROM NAMED` graph that isn't also a `FROM` graph, or inside a transaction with operations pending"
+            "description": "A syntax error (as `text/plain` where the server is set so); an empty or repeated query, or one in the URL beside one that is the body; a parameter value it doesn't take; `inference-scope` with `infer=false`, a pseudo-graph or no graph in the dataset, a `FROM NAMED` graph that isn't also a `FROM` graph, or inside a transaction with operations pending; or a result the asked format can't write (RDF/XML: a predicate that doesn't end in an XML name)"
           },
           "401": {
             "$ref": "#/components/responses/NotAuthenticated"
@@ -9057,7 +9057,7 @@
                 }
               }
             },
-            "description": "Ill-formed shapes, or a parameter value it doesn't take"
+            "description": "Ill-formed shapes, a parameter value it doesn't take, or a report the asked format can't write"
           },
           "401": {
             "$ref": "#/components/responses/NotAuthenticated"
@@ -9169,7 +9169,7 @@
                 }
               }
             },
-            "description": "Ill-formed shapes, or a parameter value it doesn't take"
+            "description": "Ill-formed shapes, a parameter value it doesn't take, or a report the asked format can't write"
           },
           "401": {
             "$ref": "#/components/responses/NotAuthenticated"
@@ -9567,7 +9567,7 @@
                 }
               }
             },
-            "description": "A syntax error (as `text/plain` where the server is set so); an empty or repeated query, or one in the URL beside one that is the body; a parameter value it doesn't take; `inference-scope` with `infer=false`, a pseudo-graph or no graph in the dataset, a `FROM NAMED` graph that isn't also a `FROM` graph, or inside a transaction with operations pending"
+            "description": "A syntax error (as `text/plain` where the server is set so); an empty or repeated query, or one in the URL beside one that is the body; a parameter value it doesn't take; `inference-scope` with `infer=false`, a pseudo-graph or no graph in the dataset, a `FROM NAMED` graph that isn't also a `FROM` graph, or inside a transaction with operations pending; or a result the asked format can't write (RDF/XML: a predicate that doesn't end in an XML name)"
           },
           "401": {
             "$ref": "#/components/responses/NotAuthenticated"

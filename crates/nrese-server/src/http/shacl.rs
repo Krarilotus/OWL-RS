@@ -148,7 +148,7 @@ pub async fn validate(
             format.media_type(),
             validation
                 .serialize(format)
-                .map_err(|error| ApiError::internal(error.to_string()))?,
+                .map_err(super::rdf4j::store_error)?,
         ),
     };
     let mut response = (StatusCode::OK, body).into_response();

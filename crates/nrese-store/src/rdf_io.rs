@@ -17,7 +17,7 @@ use nrese_rdf::{
 use nrese_rdf_io::{QuadParser, RdfFormat, RdfParser, RdfSerializer};
 use url::Url;
 
-use crate::error::{StoreError, StoreResult};
+use crate::error::{Output, StoreError, StoreResult};
 use crate::query::GraphResultFormat;
 
 impl GraphResultFormat {
@@ -260,9 +260,10 @@ pub(crate) fn serialize_triples(
 ) -> StoreResult<Vec<u8>> {
     let mut writer = RdfSerializer::from_format(format.rdf_format()).for_writer(Vec::new());
     for triple in triples {
-        writer.serialize_triple(&triple)?;
+        let written = writer.serialize_triple(&triple);
+        written.map_err(StoreError::of_writer)?;
     }
-    Ok(writer.finish()?)
+    writer.finish().map_err(StoreError::of_writer)
 }
 
 /// The quads of `patterns` in `view` under `model`, written to `out` in `format` as they
@@ -278,24 +279,24 @@ pub(crate) fn write_quads<W: std::io::Write>(
     cancel: &nrese_sparql::CancellationToken,
     out: W,
 ) -> StoreResult<(u64, W)> {
-    let mut writer = RdfSerializer::from_format(format).for_writer(out);
+    let mut writer = RdfSerializer::from_format(format).for_writer(Output(out));
     let mut written = 0;
     for pattern in patterns {
         for quad in crate::view::decoded_quads(view, model, pattern) {
             cancel.check()?;
             let quad = quad?;
-            match graphs {
-                true => writer.serialize_quad(&quad)?,
-                false => writer.serialize_triple(&Triple::new(
-                    quad.subject,
-                    quad.predicate,
-                    quad.object,
-                ))?,
-            }
+            let result = match graphs {
+                true => writer.serialize_quad(&quad),
+                false => {
+                    writer.serialize_triple(&Triple::new(quad.subject, quad.predicate, quad.object))
+                }
+            };
+            result.map_err(StoreError::of_writer)?;
             written += 1;
         }
     }
-    Ok((written, writer.finish()?))
+    let Output(out) = writer.finish().map_err(StoreError::of_writer)?;
+    Ok((written, out))
 }
 
 pub(crate) fn file_base_iri(path: &Path) -> StoreResult<String> {

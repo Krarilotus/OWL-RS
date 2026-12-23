@@ -589,7 +589,7 @@ protocol!(
 const QUERY_400: &str = "A syntax error (as `text/plain` where the server is set so); an empty or \
     repeated query, or one in the URL beside one that is the body; a parameter value it doesn't take; `inference-scope` with `infer=false`, a \
     pseudo-graph or no graph in the dataset, a `FROM NAMED` graph that isn't also a `FROM` \
-    graph, or inside a transaction with operations pending";
+    graph, or inside a transaction with operations pending; or a result the asked format can't write (RDF/XML: a predicate that doesn't end in an XML name)";
 const UPDATE_400: &str = "A syntax error (as `text/plain` where the server is set so); an empty or \
     repeated update, or one in the URL beside one that is the body; a commit a consistency check or the SHACL gate rejects";
 const DENIED: &str =
@@ -814,7 +814,7 @@ protocol!(session_data_delete, delete, path = "/api/v1/repositories/{id}/session
 const VALIDATED: &str = "Validate this graph only; every graph but those of shapes without";
 const VALIDATED_DEFAULT: &str = "Validate the default graph only; not together with `graph`";
 const ASSERTED: &str = "`false`: asserted statements only (default true)";
-const SHACL_400: &str = "Ill-formed shapes, or a parameter value it doesn't take";
+const SHACL_400: &str = "Ill-formed shapes, a parameter value it doesn't take, or a report the asked format can't write";
 protocol!(shacl_get, get, path = "/api/v1/repositories/{id}/shacl", tag = "shacl",
     description = "Validates the data against the repository's stored shapes.",
     params(("id" = String, Path, description = ID), ("graph" = Option<String>, Query, description = VALIDATED), ("default" = Option<String>, Query, description = VALIDATED_DEFAULT),
