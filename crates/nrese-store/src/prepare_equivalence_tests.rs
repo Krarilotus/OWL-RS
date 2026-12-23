@@ -1,13 +1,11 @@
 use super::*;
+use crate::ontology_generator as generator;
 use crate::{DeltaPlanner, ReadScope, SparqlQueryRequest, UpdateContext};
 use nrese_engine::{QuadPattern, ReadModel, TermId, Transaction};
 use nrese_rdf::{GraphName, Quad};
 use nrese_rdf_io::{RdfFormat, RdfParser};
 use nrese_sparql::{GraphAccess, GraphPatterns};
 use std::collections::{BTreeMap, BTreeSet};
-
-#[path = "../../nrese-reasoner/src/tests/ontology_generator.rs"]
-mod generator;
 
 #[path = "prepare_fixed_edits.rs"]
 mod fixed;
