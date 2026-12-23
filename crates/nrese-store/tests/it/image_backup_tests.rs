@@ -457,6 +457,32 @@ fn a_restore_whose_log_starts_after_the_next_revision_is_refused() {
     assert_eq!((store.current_revision(), count(&store)), (1, 1));
 }
 
+/// Spec (docs/spec/02-storage-and-transactions.md, recovery): a store whose log starts again
+/// after revisions that may be missing opens with the statements it has, and warns of them once.
+/// A restore from the same log is refused.
+#[test]
+fn a_store_whose_log_starts_late_opens_with_a_warning_where_a_restore_is_refused() {
+    let (data, backups) = backup_and_a_later_log();
+    let image = backups.path().join("image");
+    let target = backups.path().join("late");
+    nrese_store::restore_until(&image, &target, &[data.path().join("wal")], Some(1), None).unwrap();
+    let (store, warnings) = nrese_engine::fault_points::warnings_from("revision", || {
+        StoreService::new(StoreConfig::on_disk(&target)).unwrap()
+    });
+    assert_eq!((store.current_revision(), count(&store)), (1, 1));
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].starts_with("revision 2 may be missing"),
+        "{warnings:?}"
+    );
+    drop(store);
+    let (again, logs) = (backups.path().join("again"), [target.join("wal")]);
+    let refused = nrese_store::restore_until(&image, &again, &logs, None, None)
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("revision 2 may be missing"), "{refused}");
+}
+
 /// Spec: the revision to restore up to is the last one reached, which can be after the image's.
 /// Here the archive lacks the segment of revision 3, and the live log starts at 4.
 #[test]
