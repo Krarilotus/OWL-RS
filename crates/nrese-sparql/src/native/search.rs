@@ -549,6 +549,11 @@ impl Context<'_> {
             triples.extend(search.lookup.clone());
         }
         tables.extend(seed);
+        // One table meets no other: its triples are read as they stand.
+        let mut rest = Vec::new();
+        if tables.len() == 1 {
+            std::mem::swap(&mut rest, &mut triples);
+        }
         let touches =
             |rows: &Solutions, vars: &[Variable]| vars.iter().any(|v| rows.column(v).is_some());
         // Whether each lies beside the tables, not between them, its statements and variables.
@@ -641,7 +646,7 @@ impl Context<'_> {
             times = if met { 1 } else { times.saturating_mul(2) };
         }
         let last = tables.pop().expect("a search's table");
-        let rest: Vec<_> = patterns.into_iter().map(|(_, _, triple)| triple).collect();
+        rest.extend(patterns.into_iter().map(|(_, _, triple)| triple));
         let result = self.stated_from(last, &rest, filters)?;
         if private.is_empty() {
             return Ok(result);
