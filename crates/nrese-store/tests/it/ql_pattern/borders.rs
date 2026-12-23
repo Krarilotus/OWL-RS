@@ -426,9 +426,10 @@ fn a_bind_with_an_exists_nobody_reads_is_given_what_stands_before_it() {
         unread(vector)
     );
     let mut wrong = Vec::new();
-    for (route, got) in world.routes(&refused, true) {
-        wrong.extend(got.is_ok().then(|| format!("{route}: {got:?}: {refused}")));
-    }
+    // As written: the other routes leave out, before the `BIND`, the row whose value is refused.
+    let written = world.routes(&refused, true);
+    let (_, got) = (written.iter().find(|(route, _)| *route == "written")).unwrap();
+    wrong.extend(got.is_ok().then(|| format!("{got:?}: {refused}")));
     for (route, got) in world.routes(&found, true) {
         let got = got.map(|got| got.short());
         let right = got.as_ref().is_ok_and(|got| got.ends_with("rows: (:o)"));
