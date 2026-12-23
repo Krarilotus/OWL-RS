@@ -950,6 +950,62 @@ fn a_limit_over_several_patterns_leaves_nothing_charged() {
     );
 }
 
+/// Spec: one solution answers an ASK, and the evaluation stops at it: within memory that has no
+/// room for all solutions it answers, evaluated or written, without a result cache and with one,
+/// which then holds no more than that solution: the same pattern's SELECT still gives them all.
+#[test]
+fn an_ask_answers_without_room_for_all_solutions() {
+    const SUBJECTS: usize = 5_000;
+    let first = (0..SUBJECTS).map(|i| (format!("s{i}"), "p".to_owned(), format!("a{i}")));
+    let partners = (0..SUBJECTS)
+        .flat_map(|i| (0..20).map(move |j| (format!("s{i}"), "q".to_owned(), format!("b{j}"))));
+    let engine = default_store(first.chain(partners));
+    engine.compact();
+    let snapshot = engine.snapshot();
+    let limit = own_bytes(&snapshot) + (3 << 19);
+    for body in [
+        "?s <urn:p> ?a . ?s <urn:q> ?b",
+        "?s <urn:p> ?a OPTIONAL { ?s <urn:q> ?b }",
+        "?s <urn:q> ?b BIND(CONCAT(STR(?s), STR(?b)) AS ?t)",
+        "{ ?s <urn:q> ?b BIND(STR(?s) AS ?t) } UNION { ?s <urn:q> ?b BIND(STR(?b) AS ?t) }",
+    ] {
+        let query = |form: &str| {
+            let text = format!("{form} {{ {body} }}");
+            SparqlParser::new().parse_query(&text).unwrap()
+        };
+        let (ask, select) = (query("ASK"), query("SELECT *"));
+        for cache in [None, Some(Arc::new(crate::ResultCache::new(1 << 26)))] {
+            let mut options = QueryOptions {
+                result_cache: cache,
+                ..QueryOptions::default()
+            };
+            options.resources.memory = Envelope::new(Some(limit), None);
+            assert!(
+                crate::evaluate_query(&snapshot, &select, &options).is_err(),
+                "no room for all: {body}"
+            );
+            let answer = crate::evaluate_query(&snapshot, &ask, &options);
+            assert!(
+                matches!(answer, Ok(crate::QueryResults::Boolean(true))),
+                "evaluated: {body}: {:?}",
+                answer.err()
+            );
+            let mut out = Vec::new();
+            let json = crate::ResultsFormat::Json;
+            let written = crate::write_results(&snapshot, &ask, &options, json, None, &mut out);
+            assert!(matches!(written, Some(Ok(()))), "written: {body}");
+            assert!(String::from_utf8_lossy(&out).contains("true"), "{body}");
+            options.resources.memory = Envelope::new(None, None);
+            let crate::QueryResults::Solutions(all) =
+                crate::evaluate_query(&snapshot, &select, &options).expect("room")
+            else {
+                panic!("a SELECT")
+            };
+            assert!(all.count() >= 20 * SUBJECTS, "all solutions: {body}");
+        }
+    }
+}
+
 /// Spec (D16-579): the same LIMIT's morsels hold no more than they are charged at any moment
 /// ([`measure_within`]), so the query's budget never reads below the memory it holds. Its
 /// joins meet only three rows, under the limit, so every first-pattern row goes through a

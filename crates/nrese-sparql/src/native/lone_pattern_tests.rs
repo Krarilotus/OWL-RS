@@ -127,13 +127,13 @@ fn same(a: &GraphPattern, b: &GraphPattern) -> bool {
 }
 
 /// Spec: a query that nothing rewrites (no open triple term, QL rewriting, canonical
-/// answers, rewrite pass that changes it, ASK limit or pre-bound values) is prepared
+/// answers, rewrite pass that changes it or pre-bound values), an ASK too, is prepared
 /// without copying its pattern: the executor runs the query's own.
 #[test]
 fn a_query_nothing_rewrites_is_prepared_without_a_copy() {
     let engine = engine();
     let snapshot = engine.snapshot();
-    for text in [ONE, TWO] {
+    for text in [ONE, TWO, "ASK { ?s <http://e/p> ?m . ?m <http://e/q> ?o }"] {
         let query = Query::parse(text, None).unwrap();
         let options = QueryOptions::default();
         let ctx = Context::new(
