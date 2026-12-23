@@ -1,4 +1,4 @@
-"""The report of an instruction count (benches/count/README.md): five rows, whatever the job brought.
+"""The report of an instruction count (benches/count/README.md): a row for each case, whatever the job brought.
 
     python benches/count/report.py plan           RUN CASE CALLS, one process a line (job.sh)
     fleet results JOB --json | python benches/count/report.py report JOB
@@ -17,7 +17,8 @@ import sys
 from pathlib import Path
 
 # Each case's two numbers of calls. A classification is kept by the store, so it is one call or none.
-CASES = {"commit": (30, 60), "request": (60, 120), "rebuild": (50, 100), "classify-horn": (0, 1), "classify-tableau": (0, 1)}
+CASES = {"commit": (30, 60), "request": (60, 120), "lookup": (2000, 4000), "lateral": (30, 60), "rebuild": (50, 100),
+         "classify-horn": (0, 1), "classify-tableau": (0, 1)}
 RUNS = 5
 THRESHOLD = 0.0025
 # Both classifications search, and equal runs of them differ more: how far, over 15 runs, their rows say.
@@ -25,7 +26,7 @@ SEARCH_THRESHOLD = 0.01
 SEARCH = {"classify-horn": "15 equal runs differed by up to 0.8 %", "classify-tableau": "15 equal runs differed by up to 1.3 %"}
 HEAD = """\
 **Instruction counts. This report decides nothing.** It can't see time, memory, input and output, or waiting; a quiet report is
-no "no loss". It counts instructions of five store cases, one thread each, and nothing outside them."""
+no "no loss". It counts instructions of seven store cases, one thread each, and nothing outside them."""
 
 
 def plan() -> list[str]:

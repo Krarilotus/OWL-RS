@@ -1,6 +1,6 @@
 # Instruction counts of a landing
 
-How many instructions a change adds to or takes from five store cases, counted under callgrind for
+How many instructions a change adds to or takes from seven store cases, counted under callgrind for
 two commits in one fleet job. **It reports and decides nothing.** A merge page quotes it only as a
 count. It can't see time (the same instructions can take longer: cache and TLB misses, layout),
 memory, input and output, or waiting.
@@ -23,21 +23,21 @@ up after a day; `COUNT_PURPOSE=builder` before the command names another purpose
 |---|---|---|
 | commit | two SPARQL updates that move a member's type and back, under OWL 2 RL | the inferred types moved |
 | request | a three-pattern SELECT, parsed, run and written as JSON, without the result cache | all 300 rows |
+| lookup | whom one node knows, under a filter of two conditions, asked as the request is | both rows |
+| lateral | whom each known node knows, by `LATERAL`: the right side runs for each of 300 nodes | all 1,600 rows |
 | rebuild | a full OWL 2 RL closure over a chain of 32 classes with 64 members | the same number inferred on both sides |
 | classify-horn | the classification of 1,500 Horn classes (the suite's timed case has 3,000) | context-core, 284,399 subsumptions |
 | classify-tableau | the classification of number restrictions over a union | tableau, 2 subsumptions |
 
 HTTP is outside all of them, and so is loading.
 
-**Reads that no case shows.** The point read gets its own case the first time a step in it is shown to
-stay under the 0.25 % line inside a commit, with that landing as proof. The counted count and the reads
-under compact equality are in none of the cases. A landing that changes them gets a hand-made count; the
-first loss found that way brings its case in.
+**Reads that no case shows:** the counted count and the reads under compact equality. A landing that
+changes them gets a hand-made count; the first loss found that way brings its case in.
 
 ## What a row says
 
 - **no count**: a run failed or answered wrongly, the runner fails its own tests or clippy, the job didn't
-  end well, or one of its files is missing or damaged (then all five).
+  end well, or one of its files is missing or damaged (then all seven).
 - **not comparable**: the runner doesn't build on a side, the sides' tools, release settings or answers
   differ, or a side's runner and server turn on different features of our crates.
 - **not compared**: both sides are one program.
