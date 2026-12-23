@@ -457,7 +457,10 @@ fn a_long_list_of_dates_is_accepted_whatever_the_case() {
 #[test]
 fn many_small_classes_are_no_large_ones() {
     let (_, patterns) = patterns(1 << 30);
+    let fields =
+        |value: &str| Vec::from_iter((1..=48).map(|i| format!("f{i:02}={value}"))).join(",");
     for (text, yes) in [
+        (format!("(?-u)^{}$", fields(r"[\w-]+")), fields("a")),
         (vec!["[0-9]"; 4097].join("|"), "7".to_owned()),
         (vec!["[a-z]"; 4097].join("|"), "K".to_owned()),
         (vec!["[!-~]"; 1000].join("|"), "7".to_owned()),

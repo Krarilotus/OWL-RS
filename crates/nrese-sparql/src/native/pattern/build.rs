@@ -227,7 +227,7 @@ impl Classes<'_> {
     fn perl(&mut self, class: &ast::ClassPerl) -> Result<(), PatternError> {
         let (ranges, characters) = self.named(class.span, Ast::class_perl(class.clone()))?;
         let cased = class.negated || class.kind == ast::ClassPerlKind::Word;
-        self.class(ranges, characters, if cased { CASES } else { 0 })
+        self.class(ranges, characters, 3 * characters * usize::from(cased))
     }
 
     /// A class or an item of one: its ranges, its characters and their cases.
