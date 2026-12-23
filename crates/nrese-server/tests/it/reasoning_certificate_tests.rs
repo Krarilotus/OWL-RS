@@ -55,8 +55,13 @@ fn reasoner(mode: ReasoningMode) -> TestResult<ReasonerConfig> {
 
 /// A store under `mode` with `config`, as the server builds it.
 fn state_with(mode: ReasoningMode, config: StoreConfig) -> TestResult<AppState> {
+    state_over(mode, StoreService::new(config)?)
+}
+
+/// [`state_with`] over a store opened already.
+fn state_over(mode: ReasoningMode, store: StoreService) -> TestResult<AppState> {
     let state = AppState::new(
-        StoreService::new(config)?,
+        store,
         ReasonerService::new(reasoner(mode)?),
         PolicyConfig::default(),
         AiSuggestionService::disabled(),
@@ -256,12 +261,13 @@ async fn cut_cell(
         wal_damage: policy,
         ..StoreConfig::on_disk(dir)
     };
-    let state = state_with(mode, config)?;
+    let store = StoreService::new(config)?;
     assert_eq!(
-        state.store().current_revision(),
+        store.current_revision(),
         before_cut,
         "{cell}: recovery cut one record"
     );
+    let state = state_over(mode, store)?;
     start(&state)?;
     wrong_about(cell, "y", &state).await
 }

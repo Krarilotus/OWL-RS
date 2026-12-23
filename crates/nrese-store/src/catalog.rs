@@ -1766,13 +1766,25 @@ mod tests {
         catalog
             .create("probe", RepositorySettings::default())
             .unwrap();
+        // A start, the repositories' directory unsyncable, the default store's not: as in the
+        // server, that store's inferences are in line before the catalogue opens.
+        let start = || {
+            crate::metadata::tests::FAIL_DIR_SYNC.set(false);
+            let store = crate::StoreService::new(crate::StoreConfig::on_disk(dir.path())).unwrap();
+            let rules = nrese_reasoner::ReasonerConfig::default();
+            store
+                .settle_inferences(rules.materialised_program().as_ref())
+                .unwrap();
+            crate::metadata::tests::FAIL_DIR_SYNC.set(true);
+            super::Catalog::open(store, nrese_reasoner::ReasonerService::new(rules)).unwrap()
+        };
         crate::metadata::tests::FAIL_DIR_SYNC.set(true);
         let removal = catalog.delete("probe");
         drop(catalog);
         // Two starts with the directory unsyncable: by the second, no tombstone is visible and
         // nothing in memory remembers the removal.
-        drop(on_disk(dir.path()));
-        let catalog = on_disk(dir.path());
+        drop(start());
+        let catalog = start();
         let recreated = catalog.create("probe", RepositorySettings::default());
         crate::metadata::tests::FAIL_DIR_SYNC.set(false);
         assert!(removal.is_ok(), "{removal:?}");
