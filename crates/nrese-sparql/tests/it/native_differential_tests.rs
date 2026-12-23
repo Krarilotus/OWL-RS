@@ -6898,7 +6898,7 @@ fn joins_over_graph_sets_by_probes_and_by_scans_equal_the_reference() {
 fn exists_pattern(rng: &mut Rng) -> String {
     let p = |rng: &mut Rng| format!("<{EX}p{}>", rng.below(4));
     let outer = |rng: &mut Rng| rng.pick(&["?a", "?b", "?c"]).to_string();
-    match rng.below(17) {
+    match rng.below(24) {
         0 => format!("?b {} ?x", p(rng)),
         1 => format!("?x {} {}", p(rng), outer(rng)),
         // Correlated filters at the top.
@@ -6940,18 +6940,29 @@ fn exists_pattern(rng: &mut Rng) -> String {
             p(rng),
             outer(rng)
         ),
-        _ => format!("{{ SELECT ?b WHERE {{ ?b {} ?y }} LIMIT 1 }}", p(rng)),
+        16 => format!("{{ SELECT ?b WHERE {{ ?b {} ?y }} LIMIT 1 }}", p(rng)),
+        // Triple patterns alone: over two values of the row, meeting in one value, linked
+        // through a variable of their own, with one twice, and sharing nothing with the row.
+        17 => format!("?a {} {}", p(rng), outer(rng)),
+        18 => format!("?a ?x {}", outer(rng)),
+        19 => format!("?b {} ?x ; {} ?y", p(rng), p(rng)),
+        20 => format!("?x {} ?b . ?b {} ?y", p(rng), p(rng)),
+        21 => format!("?b {} ?x . ?x {} ?y", p(rng), p(rng)),
+        22 => format!("?x {} ?x . ?x {} {}", p(rng), p(rng), outer(rng)),
+        _ => format!("?x {} ?y", p(rng)),
     }
 }
 
 /// `EXISTS` over any pattern and anywhere an expression may stand (FILTER, inside `||`
 /// and `!`, BIND, an OPTIONAL's condition, under GRAPH), correlated with the outer
 /// solution in every way, on outer solutions with unbound variables: equal to the reference evaluator,
-/// and on the native executor wherever the correlation allows.
+/// and on the native executor wherever the correlation allows. MINUS of the same patterns
+/// too. Each query runs by the estimates, and with index joins forced and switched off, so
+/// that the pattern is looked up at the rows' values wherever it can be.
 #[test]
 fn exists_equal_the_reference() {
     let mut rng = Rng::seeded(20_260_937);
-    let (mut checked, mut native_runs, mut with_solutions) = (0, 0, 0);
+    let (mut checked, mut native_runs, mut with_solutions, mut looked) = (0, 0, 0, 0);
     let covered = |checked: usize, native_runs: usize, with_solutions: usize| {
         native_runs * 10 > checked * 7 && with_solutions * 2 > checked
     };
@@ -6963,18 +6974,29 @@ fn exists_equal_the_reference() {
         load_spread_over_graphs(&engine, &mut rng);
         let snapshot = engine.snapshot();
         for query_case in 0..50 {
-            let outer = format!(
-                "?a <{EX}p{}> ?b . {}",
-                rng.below(4),
-                if rng.below(2) == 0 {
-                    format!("OPTIONAL {{ ?b <{EX}p{}> ?c }}", rng.below(4))
-                } else {
-                    format!("?b <{EX}p{}> ?c", rng.below(4))
-                }
-            );
+            let outer = match rng.below(8) {
+                // Rows given: a term no statement has, a literal, one unbound, one twice.
+                0 => format!(
+                    "VALUES (?a ?b) {{ (<{EX}e1> 3) (<{EX}e2> UNDEF) (<{EX}none> <{EX}e1>) (<{EX}e1> 3) (\"s1\"@en <{EX}e2>) }}"
+                ),
+                1 => format!("VALUES ?b {{ <{EX}e1> <{EX}e2> 3 <{EX}e1> }}"),
+                // No rows.
+                2 => format!("?a <{EX}none> ?b"),
+                _ => format!(
+                    "?a <{EX}p{}> ?b . {}",
+                    rng.below(4),
+                    if rng.below(2) == 0 {
+                        format!("OPTIONAL {{ ?b <{EX}p{}> ?c }}", rng.below(4))
+                    } else {
+                        format!("?b <{EX}p{}> ?c", rng.below(4))
+                    }
+                ),
+            };
             let exists = exists_pattern(&mut rng);
+            // Outside an EXISTS, which puts the row's value in, a LIMIT may give any row.
+            let whole = exists.replace(" LIMIT 1", "");
             let not = if rng.below(3) == 0 { "NOT " } else { "" };
-            let text = match rng.below(7) {
+            let text = match rng.below(10) {
                 0 | 1 => format!("SELECT * WHERE {{ {outer} FILTER {not}EXISTS {{ {exists} }} }}"),
                 2 => format!(
                     "SELECT * WHERE {{ {outer} FILTER(BOUND(?c) || {not}EXISTS {{ {exists} }}) }}"
@@ -6987,6 +7009,14 @@ fn exists_equal_the_reference() {
                 ),
                 5 => format!(
                     "SELECT * WHERE {{ GRAPH ?g {{ {outer} FILTER {not}EXISTS {{ {exists} }} }} }}"
+                ),
+                6 => format!(
+                    "SELECT * WHERE {{ GRAPH <{EX}g0> {{ {outer} FILTER {not}EXISTS {{ {exists} }} }} }}"
+                ),
+                7 => format!("SELECT * WHERE {{ {outer} MINUS {{ {whole} }} }}"),
+                8 => format!(
+                    "SELECT * WHERE {{ GRAPH {} {{ {outer} MINUS {{ {whole} }} }} }}",
+                    rng.pick(&["?g", "<http://example.com/g1>"])
                 ),
                 _ => format!(
                     "SELECT ?a (COUNT(*) AS ?n) WHERE {{ {outer} FILTER {not}EXISTS {{ {exists} }} }} GROUP BY ?a"
@@ -7012,14 +7042,30 @@ fn exists_equal_the_reference() {
                 );
                 native_runs += 1;
             }
-            let native = rows(evaluate_query(&snapshot, &query, &options).unwrap(), false);
             let oracle = QueryOptions { ..options.clone() };
             let expected = rows(reference(&snapshot, &query, &oracle).unwrap(), false);
-            assert_same_rows(&native, &expected, &context);
+            for index_joins in [None, Some(true), Some(false)] {
+                let options = QueryOptions {
+                    index_joins,
+                    ..options.clone()
+                };
+                let native = rows(evaluate_query(&snapshot, &query, &options).unwrap(), false);
+                assert_same_rows(&native, &expected, &format!("{context}, {index_joins:?}"));
+            }
+            let forced = QueryOptions {
+                index_joins: Some(true),
+                ..options
+            };
+            let plan = explain_query(&snapshot, &query, &forced).unwrap();
+            looked += usize::from(plan.steps.iter().any(|s| s.operator == "index look"));
             checked += 1;
-            with_solutions += usize::from(!native.is_empty());
+            with_solutions += usize::from(!expected.is_empty());
         }
     }
+    assert!(
+        looked * 20 > checked,
+        "{checked} checked, {looked} looked up at the rows' values"
+    );
     assert!(
         covered(checked, native_runs, with_solutions),
         "{checked} checked, {native_runs} native (a quarter of the EXISTS patterns are correlated deeper than the native executor takes), {with_solutions} with solutions"

@@ -31,6 +31,7 @@ mod geo;
 mod geo_formats;
 mod late;
 mod lateral;
+pub(crate) mod matcher;
 mod numeric;
 
 /// The reference system (an IRI) and geometry of a GeoSPARQL literal: WKT, GeoJSON or
@@ -2818,7 +2819,11 @@ impl<'a> Context<'a> {
                 Ok(solutions)
             }
             GraphPattern::Minus { left, right } => {
-                let (left, right) = (self.eval(left)?, self.eval(right)?);
+                let left = self.eval(left)?;
+                let right = match self.looked_up(&left, right)? {
+                    Some(found) => found,
+                    None => self.eval(right)?,
+                };
                 let (lk, rk) = shared_columns(&left, &right);
                 if lk.is_empty() {
                     return Ok(left);
