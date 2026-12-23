@@ -378,6 +378,52 @@ mod tests {
         }
     }
 
+    /// Spec: whether `owl2-dl` decides the rules' clash is read from the ontology once for a
+    /// state, however often the mode is registered again as it is: where the open rebuilds the
+    /// inferences, and where it finds them current. The clash is undecided throughout.
+    #[test]
+    fn an_open_reads_once_whether_owl2_dl_decides_a_clash() {
+        use crate::witness::{Site, get};
+        use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let store = || {
+            let config = crate::StoreConfig::on_disk(dir.path());
+            Arc::new(crate::StoreService::new(config).unwrap())
+        };
+        // The rules read the annotation property's domain, OWL 2 DL doesn't.
+        store()
+            .update_str_ungated(
+                "PREFIX : <http://example.org/> PREFIX owl: <http://www.w3.org/2002/07/owl#>
+                 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+                 INSERT DATA { :note a owl:AnnotationProperty ; rdfs:domain :C .
+                               :C owl:disjointWith :D . :x a :D ; :note 1 }",
+            )
+            .unwrap();
+        let config = ReasonerConfig::for_mode(ReasoningMode::Owl2Dl);
+        let reasoner = Arc::new(ReasonerService::new(config));
+        for (open, rebuilds) in [("without inferences", true), ("with current ones", false)] {
+            let store = store();
+            let before = get(Site::ClashRead);
+            crate::MutationPipeline::open(Arc::clone(&store), Arc::clone(&reasoner)).unwrap();
+            crate::MutationPipeline::new(Arc::clone(&store), Arc::clone(&reasoner));
+            let reads = get(Site::ClashRead) - before;
+            let rebuilt = store.last_materialisation().is_some();
+            let said = store.consistency();
+            assert_eq!((rebuilt, reads), (rebuilds, 1), "{open}: {said:?}");
+            assert!(
+                matches!(
+                    said,
+                    ConsistencyStatus::Undecided {
+                        why: WhyUndecided::ReadsDifferently,
+                        ..
+                    }
+                ),
+                "{open}: {said:?}"
+            );
+        }
+    }
+
     /// A closure semantics version 2 wrote is recomputed by a build of another version, at
     /// the first write after opening (PR #58): version 2's maintenance could
     /// recompute an `owl:sameAs` split without what schema statements alone derive, here

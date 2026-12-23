@@ -136,6 +136,8 @@ impl Dl {
         treatments: &nrese_owl::Treatments,
         stop: &dyn Fn() -> bool,
     ) -> Option<WhyUndecided> {
+        #[cfg(test)]
+        crate::witness::add(crate::witness::Site::ClashRead, 1);
         why(source::fold_snapshot(snapshot, treatments, None, stop).map(|read| read.ontology))
     }
 
