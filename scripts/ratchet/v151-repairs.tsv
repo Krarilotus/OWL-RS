@@ -1,1 +1,1 @@
-file-steps	+2	dl/classification.rs and native/expr.rs pass 1,200 lines by the repairs of v1.5.1, which stand where a report and a compiled pattern are decided; a split inside a merge would hide what the merge changes, so it is a change of its own
+file-steps	+3	dl/classification.rs and native/expr.rs pass 1,200 lines and binary.rs 600 by the repairs of v1.5.1, which stand where a report, a compiled pattern and a byte of Binary RDF are decided; a split inside a merge would hide what the merge changes, so it is a change of its own
