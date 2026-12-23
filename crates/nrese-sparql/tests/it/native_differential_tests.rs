@@ -1637,7 +1637,6 @@ fn limits_stop_early_with_rows_of_the_full_result() {
         format!("?s <{EX}value> ?v BIND(?v + 1 AS ?w) BIND(STR(?w) AS ?t)"),
         format!("{{ ?s <{EX}value> ?v }} UNION {{ ?s <{EX}link> ?t }}"),
         format!("{{ ?s <{EX}none> ?v }} UNION {{ ?s <{EX}value> ?v }}"),
-        format!("{{ ?s <{EX}extra> ?t }} UNION {{ ?s <{EX}extra> ?t }}"),
         format!(
             "{{ ?s <{EX}link> ?s }} UNION {{ ?s <{EX}extra> ?t }} OPTIONAL {{ ?s <{EX}type> ?t }}"
         ),
@@ -1662,6 +1661,34 @@ fn limits_stop_early_with_rows_of_the_full_result() {
             }
         }
     }
+}
+
+/// Spec: SPARQL 1.1 §18.5: a UNION holds the solutions of both arms, each as often as the arms
+/// do. A LIMIT that the first arm seems to fill, by the statements it may match, and doesn't, is
+/// filled from the next: of four statements one is a loop, once in each arm.
+#[test]
+fn a_limit_goes_on_in_the_next_arm_of_a_union_and_keeps_copies() {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let mut tx = engine.transaction();
+    for (s, o) in [("a", "a"), ("a", "b"), ("b", "c"), ("c", "a")] {
+        tx.insert(Quad::new(ex(s), ex("p"), ex(o), GraphName::DefaultGraph).as_ref());
+    }
+    tx.commit().unwrap();
+    let arm = format!("{{ ?x <{EX}p> ?x }}");
+    let snapshot = engine.snapshot();
+    let given = |end: &str| {
+        let text = format!("SELECT * WHERE {{ {arm} UNION {arm} }} {end}");
+        let query = SparqlParser::new().parse_query(&text).unwrap();
+        rows(
+            evaluate_query(&snapshot, &query, &QueryOptions::default()).unwrap(),
+            false,
+        )
+    };
+    let twice = vec![format!("<{EX}a>"); 2];
+    assert_eq!(given(""), twice);
+    assert_eq!(given("LIMIT 2"), twice);
+    assert_eq!(given("LIMIT 1"), twice[..1]);
+    assert_eq!(given("LIMIT 1 OFFSET 1"), twice[..1]);
 }
 
 /// String tests on a pattern's object (`CONTAINS`, `STRSTARTS`, `STRENDS`, on `?v` or

@@ -377,10 +377,10 @@ fn a_limit_reads_the_arms_of_a_union_that_bring_enough() {
 }
 
 /// Spec: SPARQL 1.1 §16.1: SELECT returns the variables it names, `*` all in scope; one a solution
-/// leaves unbound is in the results' header, and not in its row (Results JSON §3.2.1, §3.2.2). So
-/// is one that only an arm binds which a LIMIT doesn't read.
+/// leaves unbound is in the results' header, and not in its row (Results JSON §3.2.1, §3.2.2).
+/// Whoever reads the answer sees the same under a LIMIT that needs one arm of a UNION alone.
 #[test]
-fn a_variable_of_an_arm_a_limit_does_not_read_is_named_and_unbound() {
+fn the_answer_names_the_variables_of_every_arm_of_a_union_under_a_limit() {
     let engine = engine();
     let arms = "{ ?s e:label ?o } UNION { ?s e:kind ?k }";
     for (query, names, bound) in [
