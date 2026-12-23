@@ -543,13 +543,7 @@ impl Evaluator {
                     String::new()
                 };
                 let literal = flags.contains('q');
-                // `$1`, or `$01`; `$0` is the match itself.
-                let names_a_group = |after: &str| {
-                    let number = after.trim_start_matches('0');
-                    number.starts_with(|c: char| c.is_ascii_digit())
-                };
-                let unescaped = replacement.replace(r"\\", "").replace(r"\$", "");
-                let capture = !literal && unescaped.split('$').skip(1).any(names_a_group);
+                let capture = !literal && names_a_group(&replacement);
                 let regex = self.pattern(&pattern, &flags, capture, [args.get(1), args.get(3)])?;
                 // A pattern that matches the empty string is an error (FORX0003).
                 if regex.is_match("") {
@@ -925,12 +919,29 @@ fn uuid() -> String {
     )
 }
 
+/// Whether a replacement names a group, as [`xpath_replacement`] reads it: `$1`, or `$01`. `$0` is
+/// the match itself, and an escaped `$` a character.
+pub(super) fn names_a_group(mut replacement: &str) -> bool {
+    while let Some(at) = replacement.find(['\\', '$']) {
+        let escape = replacement[at..].starts_with('\\');
+        replacement = &replacement[at + 1..];
+        if escape {
+            let mut chars = replacement.chars();
+            chars.next();
+            replacement = chars.as_str();
+        } else if (replacement.trim_start_matches('0')).starts_with(|c: char| c.is_ascii_digit()) {
+            return true;
+        }
+    }
+    false
+}
+
 /// XPath's replacement string (F&O 3.1 `fn:replace`) for a pattern with `groups` capturing
 /// groups, in the `regex` crate's syntax: `\$` and `\\` are a literal `$` and `\`; `$` and
 /// the digits after it are the number N of a group: N at most `groups` (0: the whole
 /// match) that group, N above `groups` but at most 9 the empty string, else the last digit
 /// literal and the rest read again. Any other `$` or `\` is an error (FORX0004): `None`.
-fn xpath_replacement(replacement: &str, groups: usize) -> Option<String> {
+pub(super) fn xpath_replacement(replacement: &str, groups: usize) -> Option<String> {
     let mut out = String::with_capacity(replacement.len() + 8);
     let mut chars = replacement.chars().peekable();
     while let Some(c) = chars.next() {

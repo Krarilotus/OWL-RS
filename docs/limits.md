@@ -746,8 +746,9 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   free, 10 MiB for a text of more than 128 bytes or one that compiles to more than 128 KiB, and about 1 KiB for each
   byte of its text; many large classes take up to 30 MiB more. The tables that searches fill don't count: some 20 to
   100 KiB for an ordinary pattern and at most about 9 MiB, for each pattern and each thread that has searched with it.
-  They go with the filter or the shape that searched. In other expressions at most 16 patterns with a constant text
-  keep theirs until the query ends, and any other lets them go. Only where a replacement names a group (`$1`) and
+  Those of `sh:pattern` go with the shape, and those of a filter that tests a variable or its `STR()` with the filter.
+  In other expressions at most 16 patterns keep theirs until the query ends, those with a constant text or one that
+  `LATERAL` or `EXISTS` puts in from a row, and any other lets them go. Only where a replacement names a group (`$1`) and
   the places for the groups of its pattern take more than 1 MiB (hundreds of groups, or a few in a pattern of
   thousands of characters) are the tables charged, and serve one thread at a time.
 

@@ -5,7 +5,7 @@ use nrese_exec::{Envelope, IdTable};
 use nrese_rdf::{GraphName, Literal, NamedNode, Quad, Variable};
 use nrese_sparql_syntax::algebra::{Expression, Function};
 
-use super::super::expr::Evaluator;
+use super::super::expr::{Evaluator, names_a_group, xpath_replacement};
 use super::super::{FilterMask, Solutions, fast};
 use super::*;
 use crate::QueryEvaluationError;
@@ -193,6 +193,35 @@ fn an_escaped_dollar_names_no_group() {
     assert_eq!(replaced(r"\\\$1").as_deref(), Some(r#""\\$1""#));
     // They pay, and there is no room.
     assert_eq!([replaced("$1"), replaced(r"\\$1")], [None, None]);
+}
+
+/// Spec: whether a replacement names a group is read as the replacement itself is, for each string of
+/// up to seven of the characters that matter.
+#[test]
+fn a_replacement_names_a_group_where_one_is_put_in() {
+    let mut all = vec![String::new()];
+    let mut from = 0;
+    for _ in 0..7 {
+        let longer = all[from..].iter();
+        let longer: Vec<_> = longer
+            .flat_map(|s| ['\\', '$', '0', '1', 'é'].map(|c| format!("{s}{c}")))
+            .collect();
+        from = all.len();
+        all.extend(longer);
+    }
+    let mut named = 0;
+    for replacement in &all {
+        if let Some(read) = xpath_replacement(replacement, 9) {
+            let names = read.contains("${1}");
+            assert_eq!(
+                names_a_group(replacement),
+                names,
+                "{replacement:?}: {read:?}"
+            );
+            named += usize::from(names);
+        }
+    }
+    assert!(named > 1000, "{named} of {}", all.len());
 }
 
 /// Spec: one client's long matches keep no other client waiting, however many run at once.
