@@ -18,7 +18,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from suitekit import compare, report, standings, versus  # noqa: E402
+from suitekit import answers, compare, report, standings, versus  # noqa: E402
 from suitekit.schema import Result, Writer, read  # noqa: E402
 
 READS = ("benches/",)
@@ -220,8 +220,6 @@ class Lead(unittest.TestCase):
             of = lambda **plan: {behind: plan}
             for what, change, plans, why in (
                     ("nothing", None, None, None),
-                    ("the other side timed out on a query", rows(behind, timed_out), None, None),
-                    ("the other side's answer is wrong", answer(behind, "wrong"), None, None),
                     ("1: a batch", lambda d: shutil.copytree(shutil.copytree(d, d / "batch" / "one"), d / "batch" / "two").parent, None, "each folder by itself"),
                     ("2: a second attempt, stopped", lambda d: receipt(d, [behind], complete=False), None, "attempt"),
                     ("2: a second attempt, whole", lambda d: receipt(d, [ahead]), None, "attempt"),
@@ -233,28 +231,35 @@ class Lead(unittest.TestCase):
                     ("4: one side seen by the plain client alone", None, of(views=["plain"]), "acknowledges at once"),
                     ("5: counts only", None, both(answers="counts"), "counts only"),
                     ("5: no answer file", lambda d: (d / "prompt-answers.json").unlink(), None, "q1, q2"),
-                    ("5: no verdict on the leader's", answer(ahead, None), None, "q2"),
-                    ("5: no verdict on the other's", answer(behind, None), None, "q2"),
-                    ("6: the leader timed out", rows(ahead, timed_out), None, "q2"),
                     ("6: a planned query nobody asked", None, both(queries=["q1", "q2", "q3"]), "q3"),
                     ("6: an execution missing", rows(ahead, lambda r: None if r["repeat"] == "3" else r), None, "q2"),
                     ("6: an execution twice", rows(ahead, lambda r: {**r, "repeat": "1"} if r["repeat"] == "2" else r), None, "q2"),
                     ("6: ok without a time", rows(ahead, lambda r: {**r, "ms": ""} if r["repeat"] == "3" else r), None, "q2"),
                     ("6: the other side's gap isn't on record", rows(behind, lambda r: None if r["run"] == "3" else r), None, "q2"),
+                    ("6: the other side timed out in one run of three", rows(behind, lambda r: timed_out(r) if r["run"] == "3" else r), None, "q2"),
                     ("6: the other side's server didn't start once", rows(
                         behind, lambda r: r if r["run"] != "1" else {**r, "item": "*", "status": "failed", "ms": "", "rows": ""}, "q1"), None, "q1"),
                     ("a time-out that hides a missing count", lambda d: (rows(ahead, lambda r: {**r, "rows": ""})(d), rows(behind, timed_out)(d))[0],
                      both(answers="counts"), "counts only"),
-                    ("6: the leader's answer is wrong", answer(ahead, "wrong"), None, "q2"),
-                    ("6: the leader's answer is cut short", answer(ahead, "incomplete"), None, "q2"),
-                    *((f"7: {verdict} ({who})", answer(who, verdict), None, "q2") for who in (ahead, behind)
-                      for verdict in ("deviates", "unqualified", "unchecked", "missing", "no verdict known here"))):
+                    ("7: an answer deviates", answer(behind, "deviates"), None, "q2")):
                 with self.subTest(what, ahead=ahead):
                     found = self.entry(ahead_by(ahead), change, plans)
                     verdict = {"nrese": "win", "qlever": "loss"}[ahead]
                     self.assertEqual((found.get("lead"), found["verdict"]), (False, "no-verdict") if why else (True, verdict))
                     self.assertEqual("time" in found, not why)
                     self.assertIn(why or "", found.get("why", ""))
+
+    def test_a_lead_by_every_verdict_and_outcome_of_a_query(self):
+        """A failure is on record in the rows, never in the verdict alone: an answer that is `incomplete` where every
+        execution succeeded was never captured."""
+        right = {("ok", True), ("reference", True)}
+        for ahead, behind in (("nrese", "qlever"), ("qlever", "nrese")):
+            for who, leads in ((ahead, right), (behind, right | {("wrong", True), ("incomplete", False), ("unsupported", False)})):
+                for verdict in (*answers.PRECEDENCE, "a verdict of no name here", None):
+                    for succeeded in (True, False):
+                        with self.subTest(ahead=ahead, of=who, verdict=verdict, succeeded=succeeded):
+                            found = self.entry(ahead_by(ahead), lambda d: (answer(who, verdict)(d), succeeded or rows(who, timed_out)(d))[2:])
+                            self.assertEqual(found["lead"], (verdict, succeeded) in leads)
 
     def test_a_tie_leads_nowhere_and_hides_no_missing_check(self):
         for change, verdict in ((None, "tie"), (answer("qlever", None), "no-verdict")):
@@ -312,7 +317,7 @@ class Lead(unittest.TestCase):
         whole = self.entry(ahead_by("nrese"))
         stored = {k: v for k, v in whole.items() if k != "lead"}
         for entry, cell, summary in ((whole, "| **win** |", "| 1 / 0 / 0 |"), (old, "| **win** (plain client, no receipt) |", "| 0 / 0 / 1 |"),
-                                     (rules, "| **win** (no receipt) |", "| 0 / 0 / 1 |"), (stored, "| **win** |", "| 0 / 0 / 1 |")):
+                                     (rules, "| **win** (no receipt) |", "| 0 / 0 / 1 |"), (stored, "| **win** (no lead) |", "| 0 / 0 / 1 |")):
             with self.subTest(entry=entry):
                 self.assertEqual(entry["verdict"], "win")
                 text = standings.render([{"id": "r", "started": "2026-12-23", "versus": [entry]}], {"nrese": {}, "qlever": {"runs": ["docker"]}}, Path("."))
@@ -357,7 +362,7 @@ class Standings(unittest.TestCase):
         """The owner's bar, "Beat each competitor on its home turf": per contender its home-turf cases,
         whether they can run here, its newest verdict (marked before the reset); none is a gap, named."""
         entry = {"case": "c", "semantics": "plain", "system": "qlever", "answers": "ok", "timed": "2/2",
-                 "client": "prompt", "verdict": "win", "time": {"ratio": 0.25, "ci": [0.2, 0.3]}}
+                 "client": "prompt", "verdict": "win", "lead": True, "time": {"ratio": 0.25, "ci": [0.2, 0.3]}}
         systems = {"nrese": {}, "qlever": {"publish": "free", "runs": ["docker"]},
                    "graphdb": {"publish": "permission", "runs": ["docker"]},
                    "rdfox": {"publish": "permission", "refused": "no licence"}, "jena": {"publish": "free", "runs": ["docker"]}}
