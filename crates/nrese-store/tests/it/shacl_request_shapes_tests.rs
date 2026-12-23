@@ -120,6 +120,52 @@ fn request_shapes_read_stored_default_rows_under_compact_equality() {
     assert_eq!(findings, [expected.clone(), expected]);
 }
 
+/// Spec (docs/ops/http-api.md, "SHACL validation"): `urn:x-arq:DefaultGraph` and
+/// `urn:x-rdflib:default` name the default graph, as in every request: its data is validated,
+/// against stored shapes and the request's alike. No shapes stand there, so as the shapes'
+/// graph the names are refused.
+#[test]
+fn a_name_of_the_default_graph_is_that_graph() {
+    // The default graph's person has no age.
+    const AGED: &str = "ex:Aged a sh:NodeShape ; sh:targetClass ex:Person ; sh:property [ sh:path ex:age ; sh:minCount 1 ] .";
+    let pipeline = store(&[&StoreConfig::in_memory().shapes_graph], AGED);
+    let validated = |shapes: &ShapesSource, graphs: ValidatedGraphs| {
+        let request = ShaclValidationRequest {
+            shapes: shapes.clone(),
+            graphs,
+            ..ShaclValidationRequest::default()
+        };
+        let token = CancellationToken::new();
+        pipeline
+            .store()
+            .validate_shacl(&ReadScope::All, &request, &token)
+    };
+    let sent = ShapesSource::Payload {
+        format: GraphResultFormat::Turtle,
+        base_iri: None,
+        payload: format!("{PREFIXES}{AGED}").into_bytes(),
+    };
+    for alias in ["urn:x-arq:DefaultGraph", "urn:x-rdflib:default"] {
+        for shapes in [&ShapesSource::Stored, &sent] {
+            for graphs in [
+                ValidatedGraphs::Default,
+                ValidatedGraphs::Named(alias.to_owned()),
+            ] {
+                let name = format!("{graphs:?} against {shapes:?}");
+                let validation = validated(shapes, graphs).expect(&name);
+                assert_eq!(validation.report.results.len(), 1, "{name}");
+            }
+        }
+        let refused = validated(
+            &ShapesSource::Graph(alias.to_owned()),
+            ValidatedGraphs::AllData,
+        );
+        let refused = refused.expect_err(alias);
+        assert!(refused.is_request_error(), "{refused:?}");
+        assert!(refused.to_string().contains(alias), "{refused}");
+    }
+}
+
 fn validate_with(
     pipeline: &MutationPipeline,
     payload: &str,
