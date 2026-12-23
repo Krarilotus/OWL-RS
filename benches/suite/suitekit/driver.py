@@ -310,8 +310,8 @@ class Suite:
     def client(self, command: list[str], log: Path, prompt: bool):
         """Runs the harness's client, for the prompt view acknowledging at once: refused where it never did."""
         told = log.with_suffix(".acks")
-        preload = {"LD_PRELOAD": str(self.prompt_library), "PROMPT_ACK_COUNT": str(told)}
-        self.host_command(command, log, **({"environ": {**os.environ, **preload}} if prompt else {}))
+        self.host_command(command, log, **({"environ": {
+            **os.environ, "LD_PRELOAD": str(self.prompt_library), "PROMPT_ACK_COUNT": str(told)}} if prompt else {}))
         if prompt and not told.exists():
             raise ValueError("the client acknowledged nothing at once")
 

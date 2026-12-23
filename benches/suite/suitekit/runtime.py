@@ -707,14 +707,13 @@ class DockerRuntime(Runtime):
         return out.stdout.strip() == "true"
 
     def direct(self, server, url):
-        spec = server.spec
-        found = run_quiet(["docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{println .IPAddress}}{{end}}", spec.name])
+        found = run_quiet(["docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{println .IPAddress}}{{end}}", server.spec.name])
         try:
-            address = found.stdout.split()[0]
-            socket.create_connection((address, spec.port), 5).close()
+            address, port = found.stdout.split()[0], server.spec.port
+            socket.create_connection((address, port), 5).close()
         except (IndexError, OSError):
             return None
-        return url.replace(self.url(spec), f"http://{address}:{spec.port}", 1)
+        return url.replace(self.url(server.spec), f"http://{address}:{port}", 1)
 
     def logs(self, server) -> str:
         out = run_quiet(["docker", "logs", server.spec.name])
