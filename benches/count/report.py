@@ -5,8 +5,8 @@
 
 A case's work is the median of its runs at the larger number of calls less the median at the
 smaller, each run a process of its own. Its spread is the two sizes' ranges without their highest
-and lowest run, over that work: some of the engine's hash tables are seeded per process, and an
-unlucky seed costs a run up to 2 %.
+and lowest run, over that work: some of the engine's hash tables are seeded per process, and single
+runs were seen up to 4.6 % above their equals.
 """
 from __future__ import annotations
 
@@ -128,7 +128,7 @@ def main(argv: list[str]) -> int:
     elif len(argv) == 2 and argv[0] == "report":
         try:
             given = json.load(sys.stdin)
-        except ValueError:
+        except (OSError, ValueError):
             given = None
         sys.stdout.write(report(argv[1], given))
     else:

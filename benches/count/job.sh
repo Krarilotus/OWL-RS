@@ -35,7 +35,7 @@ dpkg -x "$work"/deb/*.deb "$work/valgrind"
 # files, so that a cargo tree that fails stops the job.
 features() {
   cargo tree --locked -e normal,features --prefix none -p "$1" > "$work/tree"
-  grep -oE '^nrese-[a-z-]+ (v|feature "[^"]+")' "$work/tree" | sort -u > "$work/features-$1"
+  grep -oE '^nrese-[a-z0-9-]+ (v|feature "[^"]+")' "$work/tree" | sort -u > "$work/features-$1"
 }
 # The features that only the runner or only the server turns on, of the crates both have.
 apart() {
