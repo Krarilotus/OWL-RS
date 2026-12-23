@@ -6,6 +6,7 @@
 
 use std::path::Path;
 
+use nrese_engine::{EncodedQuad, TermId};
 use nrese_rdf::{Datatype, GraphName, Literal, NamedNode, Quad};
 use nrese_reasoner::{ReasonerConfig, ReasonerService};
 
@@ -62,7 +63,14 @@ fn stored(dir: &Path, value: Literal, named: &str) {
             value,
             GraphName::DefaultGraph,
         );
-        tx.insert(quad.as_ref());
+        // As an earlier version stored it: a new statement's insert takes no such literal.
+        let by_id = EncodedQuad {
+            subject: tx.intern(quad.subject.as_ref().into()),
+            predicate: tx.intern(quad.predicate.as_ref().into()),
+            object: tx.intern(quad.object.as_ref()),
+            graph: TermId::DEFAULT_GRAPH,
+        };
+        tx.insert_encoded(by_id);
     }
     tx.commit().expect("commit");
     let file = dir.join("repositories").join("r").join("repository.json");

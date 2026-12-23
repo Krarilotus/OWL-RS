@@ -4,7 +4,7 @@
 //! every results format, can be deleted by a pattern, and is written by an update as the plain
 //! string.
 
-use nrese_engine::{Engine, EngineConfig, QuadPattern, ReadModel};
+use nrese_engine::{EncodedQuad, Engine, EngineConfig, QuadPattern, ReadModel, TermId};
 use nrese_rdf::vocab::rdf;
 use nrese_rdf::{Datatype, GraphName, Literal, NamedNode, NamedNodeRef, Quad, Term};
 use nrese_sparql::{
@@ -37,7 +37,15 @@ fn engine() -> Engine {
     for (i, value) in values.into_iter().enumerate() {
         let subject = NamedNode::new_unchecked(format!("urn:s{i}"));
         let property = NamedNode::new_unchecked("urn:p");
-        tx.insert(Quad::new(subject, property, value, GraphName::DefaultGraph).as_ref());
+        let quad = Quad::new(subject, property, value, GraphName::DefaultGraph);
+        // As an earlier version stored it: a new statement's insert takes no such literal.
+        let by_id = EncodedQuad {
+            subject: tx.intern(quad.subject.as_ref().into()),
+            predicate: tx.intern(quad.predicate.as_ref().into()),
+            object: tx.intern(quad.object.as_ref()),
+            graph: TermId::DEFAULT_GRAPH,
+        };
+        tx.insert_encoded(by_id);
     }
     tx.commit().unwrap();
     engine

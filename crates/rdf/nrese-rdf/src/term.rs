@@ -369,15 +369,26 @@ impl TermRef<'_> {
     /// This term with the plain string `"x"` for `"x"^^rdf:langString` or
     /// `"x"^^rdf:dirLangString` without its language tag, itself or inside triple terms at any
     /// depth: no literals, but earlier versions stored and exported them. `None`: it holds
-    /// none, and stays as it is. Asked of every new statement, so that answer allocates
-    /// nothing.
+    /// none ([`Self::holds_untagged`]), and stays as it is.
     #[inline]
     pub fn untagged_as_plain(self) -> Option<Term> {
+        self.untagged().map(|value| self.around(value))
+    }
+
+    /// Whether this term is or holds such a literal. Asked of every new statement.
+    #[inline]
+    pub fn holds_untagged(&self) -> bool {
+        self.untagged().is_some()
+    }
+
+    /// The text of the literal without its tag that this term is or holds.
+    #[inline]
+    fn untagged(&self) -> Option<&str> {
         match self {
             TermRef::Literal(LiteralRef {
                 value,
                 kind: KindRef::Typed(datatype),
-            }) if needs_tag(datatype) => Some(self.around(value)),
+            }) if needs_tag(*datatype) => Some(value),
             TermRef::Triple(triple) => {
                 let mut object = &triple.object;
                 while let Term::Triple(triple) = object {
@@ -387,7 +398,7 @@ impl TermRef<'_> {
                     Term::Literal(Literal {
                         value,
                         kind: Kind::Typed(datatype),
-                    }) if needs_tag(datatype.as_ref()) => Some(self.around(value)),
+                    }) if needs_tag(datatype.as_ref()) => Some(value),
                     _ => None,
                 }
             }
@@ -1606,6 +1617,7 @@ mod tests {
                 for depth in depths {
                     let repaired = within(&untagged, depth).as_ref().untagged_as_plain();
                     assert_eq!(repaired, Some(within(&plain, depth)), "{value:?}, {depth}");
+                    assert!(within(&untagged, depth).as_ref().holds_untagged());
                 }
             }
         }
@@ -1625,6 +1637,7 @@ mod tests {
             for depth in depths {
                 let term = within(&other, depth);
                 assert_eq!(term.as_ref().untagged_as_plain(), None, "{other}, {depth}");
+                assert!(!term.as_ref().holds_untagged(), "{other}, {depth}");
             }
         }
     }

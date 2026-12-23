@@ -80,9 +80,17 @@ pub enum EngineError {
 /// ([`EngineError::UntaggedLanguageString`]).
 #[inline]
 pub(crate) fn check_tagged(object: nrese_rdf::TermRef<'_>) -> EngineResult<()> {
-    match object.untagged_as_plain() {
-        None => Ok(()),
-        Some(_) => Err(untagged(object)),
+    match object.holds_untagged() {
+        false => Ok(()),
+        true => Err(untagged(object)),
+    }
+}
+
+/// [`check_tagged`] for the infallible inserts, whose callers hand in none: a panic.
+#[inline]
+pub(crate) fn assert_tagged(object: nrese_rdf::TermRef<'_>) {
+    if object.holds_untagged() {
+        panic!("{}", untagged(object));
     }
 }
 

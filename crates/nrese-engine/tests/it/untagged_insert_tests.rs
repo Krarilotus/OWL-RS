@@ -1,11 +1,15 @@
 //! `"x"^^rdf:langString` and `"x"^^rdf:dirLangString` are no literals: those datatypes need a
 //! language tag (RDF 1.2 Concepts §3.3). A store that earlier versions filled may hold one; no
-//! transaction's fallible insert takes a new one, whatever made the term.
+//! insert takes a new one, whatever made the term: a fallible one refuses it, and for an
+//! infallible one it is the caller's error, a panic.
 #![allow(clippy::disallowed_methods)] // the unchecked constructor is what is tested
 
 use std::sync::Arc;
 
-use nrese_engine::{Engine, EngineConfig, EngineError, EngineResult, QuadPattern, ReadModel};
+use nrese_engine::{
+    BulkMode, EncodedQuad, Engine, EngineConfig, EngineError, EngineResult, QuadPattern, ReadModel,
+    TermId,
+};
 use nrese_exec::Budget;
 use nrese_rdf::vocab::{rdf, xsd};
 use nrese_rdf::{
@@ -127,10 +131,64 @@ fn a_stored_untagged_language_string_can_be_removed() {
     let ([literal, _], _) = literals();
     let stored = quad(&literal, 1);
     let mut tx = engine.transaction();
-    assert!(tx.insert(stored.as_ref()), "the unchecked insert takes it");
+    let by_id = EncodedQuad {
+        subject: tx.intern(stored.subject.as_ref().into()),
+        predicate: tx.intern(stored.predicate.as_ref().into()),
+        object: tx.intern(stored.object.as_ref()),
+        graph: TermId::DEFAULT_GRAPH,
+    };
+    assert!(tx.insert_encoded(by_id));
     tx.commit().expect("commit");
     let mut tx = engine.transaction();
     assert!(tx.try_remove(stored.as_ref()).expect("removed"));
     tx.commit().expect("commit");
     assert_eq!(engine.snapshot().len_in(ReadModel::Asserted), 0);
+}
+
+/// Spec: `insert`, `add` and `add_at` panic on one, naming the rule, before anything of its
+/// statement, or of its batch, is interned.
+#[test]
+fn an_infallible_insert_of_an_untagged_language_string_is_a_callers_error() {
+    type Insert = fn(&Engine, &Quad);
+    let inserts: [(&str, Insert); 3] = [
+        ("insert", |engine, quad| {
+            engine.transaction().insert(quad.as_ref());
+        }),
+        ("add", |engine, quad| {
+            engine.bulk_load(BulkMode::Append).add(&batch(quad));
+        }),
+        ("add_at", |engine, quad| {
+            engine
+                .bulk_load(BulkMode::Append)
+                .add_at(1, 0, &batch(quad));
+        }),
+    ];
+    let (untagged, others) = literals();
+    for (name, insert) in inserts {
+        for depth in DEPTHS {
+            for literal in &untagged {
+                let engine = Engine::new(EngineConfig::default()).expect("engine");
+                let quad = quad(literal, depth);
+                let run = std::panic::AssertUnwindSafe(|| insert(&engine, &quad));
+                let panic = std::panic::catch_unwind(run).expect_err(name);
+                let text = panic.downcast_ref::<String>().expect("a message");
+                assert!(text.contains("needs a language tag"), "{name}: {text}");
+                let snapshot = engine.snapshot();
+                for term in ["first", "r"] {
+                    let known = snapshot.lookup(iri(term).as_ref().into());
+                    assert_eq!(known, None, "{name}, {depth}: {term}");
+                }
+            }
+            let engine = Engine::new(EngineConfig::default()).expect("engine");
+            for literal in &others {
+                insert(&engine, &quad(literal, depth));
+            }
+        }
+    }
+}
+
+/// `quad` after another of its batch.
+fn batch(quad: &Quad) -> [Quad; 2] {
+    let first = Quad::new(iri("first"), iri("q"), iri("o"), GraphName::DefaultGraph);
+    [first, quad.clone()]
 }

@@ -12,7 +12,7 @@ mod pending;
 pub(super) use self::pending::{Pending, SnapshotChanges};
 use super::{Inner, ReadModel, Snapshot, Version, VersionData, Watch};
 use crate::durability::codec::CommitRecord;
-use crate::error::{EngineResult, check_tagged};
+use crate::error::{EngineResult, assert_tagged, check_tagged};
 use crate::index::Layout;
 use crate::quad::{EncodedQuad, EncodedTriple, QuadPattern};
 use crate::term::TermId;
@@ -603,11 +603,11 @@ impl<'e> Transaction<'e> {
     /// ([`Self::try_insert`] charges it).
     ///
     /// Invariant: its object nests within the engine's triple-term limit
-    /// ([`crate::EngineConfig::max_triple_term_depth`]); past it is the caller's error, a panic
-    /// before anything is interned. So is one that is or holds a literal of `rdf:langString` or
-    /// `rdf:dirLangString` without a language tag, which is stored unchecked. A request's quads
-    /// go through [`Self::try_insert`].
+    /// ([`crate::EngineConfig::max_triple_term_depth`]) and holds no literal of `rdf:langString`
+    /// or `rdf:dirLangString` without a language tag; another is the caller's error, a panic
+    /// before anything is interned. A request's quads go through [`Self::try_insert`].
     pub fn insert(&mut self, quad: QuadRef<'_>) -> bool {
+        assert_tagged(quad.object);
         let encoded = self.engine.shared.dictionary.intern_quad(quad);
         self.insert_encoded(encoded)
     }
