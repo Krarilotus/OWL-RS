@@ -350,24 +350,27 @@ impl Core {
         Some(given)
     }
 
-    /// `value`, a member `key`'s, with an IRI in place of each term in it that is refused.
+    /// `value`, a member `key`'s, with an IRI in place of each term in it that is refused. Only the
+    /// terms are read, each on its own: once, however deep it is.
     #[cold]
     fn corrected(&mut self, active: &Arc<Context>, key: &str, value: &Value<'_>) -> Value<'static> {
-        let alone = Object::from_iter([(key, value.clone())]);
-        if self.gives(active, &alone.into()).is_some() {
-            return value.clone().into_owned();
-        }
         match value {
             Value::Array(items) => {
                 let items = items.iter().map(|item| self.corrected(active, key, item));
                 Value::Array(items.collect())
             }
-            Value::Object(object) => {
+            Value::Object(object) if key != "@context" => {
                 let members = object.iter();
                 let members = members.map(|(k, v)| (k.to_owned(), self.corrected(active, k, v)));
                 Value::Object(members.collect())
             }
-            _ => Value::from("urn:x"),
+            term => {
+                let alone = Object::from_iter([(key, term.clone())]);
+                match self.gives(active, &alone.into()) {
+                    Some(_) => term.clone().into_owned(),
+                    None => Value::from("urn:x"),
+                }
+            }
         }
     }
 

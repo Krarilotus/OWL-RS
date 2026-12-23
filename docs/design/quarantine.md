@@ -47,7 +47,7 @@ store whose asserted data is inconsistent. This one holds statements that are no
    and in any load of RDF/XML, JSON-LD and Binary RDF ([older
    exports](../ops/backups.md#older-exports)). An adding load of the other formats quarantines it.
 
-The statements lost are those the corrected file would load more: what is skipped is counted, not
+The statements lost are the ones that the corrected file would add: what is skipped is counted, not
 only what is wrong in it. The text of a skipped RDF/XML element or Turtle or TriG statement is read
 once more, its IRIs and language tags unchecked and a Turtle one's IRIs percent-encoded; RDF/XML's
 statements before the error were loaded and don't count. A skipped JSON-LD element is read once

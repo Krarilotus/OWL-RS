@@ -1037,7 +1037,7 @@ fn lost(source: &LoadFile, error: &RdfSyntaxError) -> StoreResult<(u64, bool)> {
     let mut file = File::open(&source.path)?;
     file.seek(SeekFrom::Start(from))?;
     let mut text: Box<dyn Read> = Box::new(file.take(skipped.span.end.offset - from));
-    let mut before = context.len() as u64 + error.location().start.offset - from;
+    let mut before = (context.len() as u64 + error.location().start.offset).saturating_sub(from);
     if source.format != RdfXml {
         let mut kept = Vec::new();
         text.take(MAX_TEXT).read_to_end(&mut kept)?;
