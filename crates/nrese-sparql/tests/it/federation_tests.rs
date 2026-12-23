@@ -802,17 +802,46 @@ fn a_limit_makes_the_calls_that_must_be_made_in_arms_it_does_not_read() {
         ),
     ] {
         let group = format!("{{ ?x :in :list }} UNION {{ {arm} }}");
-        for (query, rows) in [
-            (format!("SELECT * {{ {group} }} LIMIT 0"), 0),
-            (format!("SELECT * {{ {group} }} LIMIT 1"), 1),
-            (format!("ASK {{ {group} }}"), 1),
+        for (query, given) in [
+            (format!("SELECT ?x {{ {group} }} LIMIT 0"), vec![]),
+            (format!("SELECT ?x {{ {group} }} LIMIT 1"), vec!["<item0>"]),
+            (format!("ASK {{ {group} }}"), vec!["true"]),
         ] {
             let (answer, calls) = asked(&local, &endpoints, &query);
             let right = match &answer {
                 Err(error) => fails && error.contains("down"),
-                Ok(given) => !fails && given.len() == rows,
+                Ok(answer) => !fails && *answer == given,
             };
             if !right || calls != requests {
+                wrong.push(format!("{query}: {answer:?}, asked for {calls:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec: SPARQL 1.1 §18.5: a LIMIT gives solutions of the whole answer. A call in a group of an
+/// OPTIONAL gets its endpoint, and the values it is sent, from the group's rows; so it does where
+/// the LIMIT needs only the first arm of a UNION before the OPTIONAL, which binds what they share.
+#[test]
+fn a_call_in_an_optionals_group_keeps_its_rows_above_a_union_under_a_limit() {
+    let quad = |s: &str, p: &str, o: Term| Quad::new(ex(s), ex(p), o, GraphName::DefaultGraph);
+    let number = |n: i32| Term::from(Literal::from(n));
+    let up = NamedNode::new_unchecked("http://up.example/");
+    let local = engine(&[quad("a", "p", number(1)), quad("a", "ep", up.into())]);
+    let endpoints = Arc::new(Asked {
+        data: engine(&[quad("a", "q", number(7)), quad("b", "q", number(8))]),
+        calls: Mutex::default(),
+    });
+    let seven = format!("<a> {}", number(7));
+    let mut wrong = Vec::new();
+    for name in ["?e", "SILENT ?e", "<http://up.example/>"] {
+        for between in ["", "BIND(1 AS ?k)", "OPTIONAL { ?x :none ?n }"] {
+            let query = format!(
+                "SELECT ?x ?z {{ {{ ?x :p 1 }} UNION {{ VALUES ?y {{ 2 }} }} {between} OPTIONAL {{ ?x :ep ?e . SERVICE {name} {{ ?x :q ?z }} }} }} LIMIT 1"
+            );
+            let (answer, calls) = asked(&local, &endpoints, &query);
+            if answer != Ok(vec![seven.clone()]) || calls != [1] {
                 wrong.push(format!("{query}: {answer:?}, asked for {calls:?}"));
             }
         }
