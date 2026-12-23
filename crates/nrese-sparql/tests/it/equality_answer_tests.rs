@@ -289,6 +289,9 @@ fn every_way_of_naming_a_term_answers_by_its_class_in_every_mode() {
         ("MINUS", "SELECT ?x { ?x ex:p ex:o MINUS { VALUES ?x { ex:Alias } } }", None, PLAIN, Quotient),
         ("EXISTS", "SELECT ?x { ?x ex:p ex:o FILTER EXISTS { ex:s ex:q ?x FILTER(?x = ex:Alias) } }", None, PLAIN, Quotient),
         ("NOT EXISTS", "SELECT ?x { ?x ex:p ex:o FILTER NOT EXISTS { ex:s ex:q ?x FILTER(?x = ex:Alias) } }", None, PLAIN, Quotient),
+        ("EXISTS at an alias", "SELECT ?x { VALUES ?x { ex:Alias ex:s ex:none } FILTER EXISTS { ?x ex:p ?o } }", None, PLAIN, Quotient),
+        ("EXISTS at a made alias", "SELECT ?x { BIND(IRI(CONCAT(\"http://example.com/\", \"Alias\")) AS ?x) FILTER EXISTS { ?s ex:q ?x } }", None, PLAIN, Query("SELECT ?x { BIND(IRI(CONCAT(\"http://example.com/\", \"Rep\")) AS ?x) FILTER EXISTS { ?s ex:q ?x } }")),
+        ("MINUS at an alias", "SELECT ?x { VALUES ?x { ex:Alias ex:s ex:none } MINUS { ?x ex:p ?o } }", None, PLAIN, Quotient),
         ("path, subject", "SELECT ?o { ex:Alias ex:p+ ?o }", None, PLAIN, Quotient),
         ("path, object", "SELECT ?s { ?s ex:q+ ex:Alias }", None, PLAIN, Quotient),
         ("path, zero length", "SELECT ?s { ex:Alias ex:p* ?s }", None, PLAIN, Quotient),
@@ -362,11 +365,13 @@ fn every_way_of_naming_a_term_answers_by_its_class_in_every_mode() {
         let ordered = query.contains("ORDER BY");
         assert_eq!(representative_of(&snapshot, "Alias"), ex("Rep").into());
         for (mode, early, canonical) in modes {
-            for as_written in [false, true] {
+            // By the estimates, as written, and with index joins forced.
+            for (as_written, index_joins) in [(false, None), (true, None), (false, Some(true))] {
                 let options = QueryOptions {
                     equality_early_expansion: early,
                     equality_canonical: canonical,
                     as_written,
+                    index_joins,
                     union_default_graph: case == "union default graph",
                     services: Some(services.clone()),
                     ..QueryOptions::default()
@@ -395,7 +400,7 @@ fn every_way_of_naming_a_term_answers_by_its_class_in_every_mode() {
                 };
                 if !agrees {
                     wrong.push(format!(
-                        "{mode:9} as_written={as_written:5} {case}: {got:?}, expected {expected:?}"
+                        "{mode:9} as_written={as_written:5} index_joins={index_joins:?} {case}: {got:?}, expected {expected:?}"
                     ));
                 }
             }

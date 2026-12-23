@@ -1160,3 +1160,57 @@ fn a_drawing_lateral_holds_nothing_per_row_beyond_its_charge() {
         "refused before any right side runs"
     );
 }
+
+/// Spec: rows are numbered up to the row index's largest: one row more isn't sorted, so its
+/// `EXISTS` or `MINUS` is evaluated instead of looked up.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn more_rows_than_row_numbers_are_not_looked_up() {
+    let most = u32::MAX as usize;
+    assert!(exists::sortable(0) && exists::sortable(most));
+    assert!(!exists::sortable(most + 1));
+}
+
+/// Spec: under any budget a `MINUS` or an `EXISTS` that looks its rows' values up gives its
+/// whole answer or refuses for memory, and holds nothing after either.
+#[test]
+fn looks_answer_whole_or_refuse_for_memory() {
+    let engine = store([]);
+    let mut tx = engine.transaction();
+    for i in 0..2000 {
+        let quad = Quad::new(
+            node(&format!("s{i}")),
+            node("p"),
+            node("o"),
+            GraphName::DefaultGraph,
+        );
+        tx.insert(quad.as_ref());
+    }
+    tx.commit().unwrap();
+    let snapshot = engine.snapshot();
+    let values: String = (0..20).map(|i| format!("<urn:s{}> ", i * 200)).collect();
+    for (form, rows) in [("MINUS", 10), ("FILTER EXISTS", 10)] {
+        let text = format!("SELECT ?x {{ VALUES ?x {{ {values} }} {form} {{ ?x <urn:p> ?o }} }}");
+        let query = SparqlParser::new().parse_query(&text).unwrap();
+        let (mut refused, mut answered) = (0, 0);
+        for bytes in (0..16_384).step_by(64) {
+            let shared = SharedBudget::new(1 << 20);
+            let mut options = QueryOptions::default();
+            options.resources.memory = Envelope::new(Some(bytes), Some(shared.clone()));
+            match typed_results::evaluate(snapshot.clone(), &query, &options) {
+                Ok(typed_results::TypedResults::Solutions(table)) => {
+                    assert_eq!(table.len(), rows, "{bytes} bytes: {text}");
+                    answered += 1;
+                }
+                Ok(_) => panic!("a SELECT: {text}"),
+                Err(QueryEvaluationError::MemoryLimit(_)) => refused += 1,
+                Err(other) => panic!("{bytes} bytes: {other}: {text}"),
+            }
+            assert_eq!(shared.used(), 0, "{bytes} bytes: {text}");
+        }
+        assert!(
+            refused > 0 && answered > 0,
+            "{refused} refused, {answered} answered: {text}"
+        );
+    }
+}

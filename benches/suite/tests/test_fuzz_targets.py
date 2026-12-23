@@ -125,7 +125,8 @@ class Planted(unittest.TestCase):
         shutil.copyfile(ROOT / "crates" / "nrese-reasoner" / "Cargo.toml", crate / "Cargo.toml")
         self.crate = crate
         self.list = "\n".join(line for line in (ROOT / "scripts" / "lib" / "fuzz-targets.txt")
-                              .read_text(encoding="utf-8").splitlines() if line.startswith("nrese-reasoner:"))
+                              .read_text(encoding="utf-8").splitlines()
+                              if line.removeprefix("# not run: ").startswith("nrese-reasoner:"))
 
     def test_a_new_seeded_test_in_a_listed_target_is_refused_until_it_has_a_line(self):
         """The list's gap of 2 Dec: a target with lines took any new seeded test as covered."""

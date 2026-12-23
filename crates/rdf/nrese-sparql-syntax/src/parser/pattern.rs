@@ -405,7 +405,7 @@ impl<'a> Parser<'a> {
             b'?' | b'$' => self.at_variable(),
             b'<' | b'"' | b'\'' | b'[' | b'(' | b':' => true,
             b'_' => self.byte_at(self.pos + 1) == Some(b':'),
-            b'0'..=b'9' | b'.' | b'+' | b'-' => self.at_number(true),
+            b'0'..=b'9' | b'.' | b'+' | b'-' => self.at_number(),
             _ => {
                 self.at_prefixed_name()
                     || self.looking_at_keyword("true")
@@ -704,7 +704,7 @@ impl<'a> Parser<'a> {
         if let Some(literal) = self.try_rdf_literal()? {
             return Ok(Some(literal.into()));
         }
-        if self.at_number(true) {
+        if self.at_number() {
             return Ok(Some(self.numeric_literal(true)?.into()));
         }
         if let Some(literal) = self.try_boolean() {
@@ -1104,7 +1104,7 @@ impl<'a> Parser<'a> {
         if let Some(literal) = self.try_rdf_literal()? {
             return Ok(literal.into());
         }
-        if self.at_number(true) {
+        if self.at_number() {
             return Ok(self.numeric_literal(true)?.into());
         }
         if let Some(literal) = self.try_boolean() {
