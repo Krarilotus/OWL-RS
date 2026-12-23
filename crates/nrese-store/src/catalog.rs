@@ -674,15 +674,8 @@ impl Catalog {
             },
             ..self.template.clone()
         };
-        let store =
-            StoreService::with_runtime(config, Arc::clone(&self.runtime)).map_err(|error| {
-                match error {
-                    StoreError::Engine(nrese_engine::EngineError::Locked(_)) => {
-                        CatalogError::Conflict(error.to_string())
-                    }
-                    error => CatalogError::Store(error.to_string()),
-                }
-            })?;
+        let store = StoreService::with_runtime(config, Arc::clone(&self.runtime))
+            .map_err(|error| CatalogError::Store(error.to_string()))?;
         // Its SERVICE calls go where the default repository's may: the server's client.
         let services = self.default.pipeline.read().store().services();
         if let Some(services) = services {
@@ -1410,6 +1403,12 @@ impl Catalog {
         }
         if let Some(root) = &self.root {
             let dir = root.join(id);
+            // The directory is gone, its store not yet: the last request that holds it ends it.
+            if !dir.exists() && nrese_engine::StoreLock::held_here(&dir) {
+                return Err(CatalogError::Conflict(format!(
+                    "repository '{id}' is still being removed (a request holds its store); try again later"
+                )));
+            }
             // An earlier removal of the id may have unlinked its tombstone without making that
             // durable, in this run or one before it (a restart doesn't make it durable): a crash
             // could bring it back, and the next start would reclaim the new repository. A sync
@@ -1442,13 +1441,6 @@ impl Catalog {
         let repository = match self.start(id, settings) {
             Ok(repository) => repository,
             Err(error) => {
-                let error = match error {
-                    // The directory is new: only the id's removed store can have its lock.
-                    CatalogError::Conflict(_) => CatalogError::Conflict(format!(
-                        "repository '{id}' is still being removed (a request holds its store); try again later"
-                    )),
-                    error => error,
-                };
                 let removed = match &self.root {
                     Some(root) => self.remove_files(root, id),
                     None => Ok(()),
