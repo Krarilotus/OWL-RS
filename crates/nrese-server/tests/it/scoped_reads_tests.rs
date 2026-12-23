@@ -1456,10 +1456,8 @@ async fn scoped_preparation_preserves_an_ordinary_text_predicate() -> TestResult
 
 #[tokio::test]
 async fn scoped_requests_refuse_a_text_search_in_a_group_of_its_own() -> TestResult {
-    // Spec (http-api.md, "Full-text search" and `inference-scope`): a group is a basic graph
-    // pattern of its own, so the first of these is a search as written, side by side with the
-    // other as with a one-row VALUES between them. An unscoped read finds its match, a scoped
-    // request refuses it as every text search, wherever it stands.
+    // Spec (http-api.md, `inference-scope`): a scoped request refuses a text search in a group of
+    // its own, whatever stands beside the group. An unscoped read finds the search's match.
     let app = app(StoreConfig::default(), false)?;
     insert(
         &app,
