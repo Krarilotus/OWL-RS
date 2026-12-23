@@ -638,6 +638,38 @@ pub fn parse_turtle(file: &Path, runs: usize) -> Result<String, Box<dyn std::err
     ))
 }
 
+/// The file read `runs` times on this thread as a bulk load reads a format that it doesn't split
+/// (its format by its ending, from a reader, recovering), nothing stored: the reader's own cost.
+/// A statement that can't be read fails the run.
+pub fn read(file: &Path, runs: usize) -> Result<String, Box<dyn std::error::Error>> {
+    use nrese_rdf_io::{RdfFormat, RdfParser};
+    let ending = file
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default();
+    let format = RdfFormat::from_extension(ending).ok_or(format!("no format: .{ending}"))?;
+    let (mut times, mut quads) = (Vec::new(), 0u64);
+    for _ in 0..runs {
+        let at = Instant::now();
+        let mut parser = RdfParser::from_format(format)
+            .with_base_iri("file:///data")?
+            .recovering()
+            .for_reader(std::io::BufReader::new(std::fs::File::open(file)?));
+        quads = 0;
+        while let Some(quad) = parser.next_ref() {
+            quad?;
+            quads += 1;
+        }
+        times.push(at.elapsed());
+    }
+    let samples = samples_ms(&times);
+    let (p50, _, max) = percentiles(&mut times);
+    eprintln!("read {quads} quads × {runs}: p50 {p50:.2} ms, max {max:.2} ms");
+    Ok(format!(
+        "{{\"quads\": {quads}, \"runs\": {runs}, \"p50_ms\": {p50:.4}, \"max_ms\": {max:.4}, \"samples_ms\": [{samples}]}}"
+    ))
+}
+
 /// A Turtle file cut into up to `parts` chunks for parallel parsing `runs` times from
 /// memory, recovering as bulk load does (`RdfParser::split_slice_for_parallel_parsing`):
 /// the skim alone, nothing parsed.
@@ -1178,6 +1210,26 @@ mod parse_only_tests {
         let query: serde_json::Value = serde_json::from_str(&json).expect("a JSON object");
         assert_eq!(query.get("rows"), None, "rows of a query that never ran");
         assert!(query["steps"].as_u64().is_some(), "the plan's steps");
+    }
+}
+
+#[cfg(test)]
+mod read_tests {
+    /// Spec: `--read` reads the whole file by its ending, `runs` times, and a statement it can't
+    /// read fails the run instead of being passed over.
+    #[test]
+    fn a_file_is_read_whole_or_not_measured() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let read = |name: &str, text: &str| {
+            let file = dir.path().join(name);
+            std::fs::write(&file, text).expect("written");
+            super::read(&file, 3).map_err(|e| e.to_string())
+        };
+        let two = read("two.nt", "<e:a> <e:p> <e:b> .\n<e:b> <e:p> <e:c> .\n").expect("read");
+        let two: serde_json::Value = serde_json::from_str(&two).expect("a JSON object");
+        assert_eq!((&two["quads"], &two["runs"]), (&2.into(), &3.into()));
+        assert!(read("bad.nt", "<e:a> <e:p> <e:b> .\n<e:b> nonsense\n").is_err());
+        assert!(read("two.unknown", "").is_err());
     }
 }
 
