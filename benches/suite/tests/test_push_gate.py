@@ -273,13 +273,17 @@ class PushGate(Repo):
                 self.git(self.repo, "checkout", "-q", "--detach", tip)
                 previous = own
 
-    def test_a_private_host_name_stops_the_push_before_the_fleet(self):
-        # Spec (22 Nov: the private-terms rule, scripts/check.sh private_terms, read on the pusher's machine
-        # before the fleet's tier): a private host name in a pushed commit's message stops the push, no job sent.
+    def private_name(self):
+        """An overlay whose one private name is zznamezz."""
         overlay = self.root / "overlay"
         overlay.mkdir()
         (overlay / "hosts.toml").write_text('[host.zzkeyzz]\nhostname = "zznamezz"\n', newline="\n")
         self.env["NRESE_BENCH_PRIVATE"] = overlay.as_posix()
+
+    def test_a_private_host_name_stops_the_push_before_the_fleet(self):
+        # Spec (22 Nov: the private-terms rule, scripts/check.sh private_terms, read on the pusher's machine
+        # before the fleet's tier): a private host name in a pushed commit's message stops the push, no job sent.
+        self.private_name()
         (self.repo / "a.txt").write_text("changed\n", newline="\n")
         self.git(self.repo, "commit", "-q", "-am", "runs on zznamezz")
         tip = self.git(self.repo, "rev-parse", "HEAD")
@@ -290,6 +294,81 @@ class PushGate(Repo):
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("message matches", done.stdout)
         self.assertNotIn("zznamezz", done.stdout + done.stderr)
+
+    def line_then(self, *texts):
+        """refactor/engine-v2, here and on origin, with an old commit that names zznamezz and a clean one after it;
+        then a commit of a.txt with each of TEXTS here alone. The ids of the old one, the line's head and those."""
+        ids = [self.commit("b.txt", "runs on zznamezz\n"), self.commit("b.txt", "runs on a host\n")]
+        self.git(self.repo, "push", "-q", "origin", "HEAD:refs/heads/refactor/engine-v2")
+        return ids + [self.commit("a.txt", text) for text in texts]
+
+    def names_check(self, tip, ref="refs/heads/main", push=None):
+        """A push of TIP to REF from the base (PUSH: made otherwise): the files of the gate the names check let it
+        go on to, or None where it was refused; and what it said, which is never the name."""
+        self.fleet("pending")
+        before = len(self.jobs())
+        done = push() if push else self.push(("refs/heads/x", tip, ref, self.base))
+        said = done.stdout + done.stderr
+        self.assertNotIn("zznamezz", said, "SPEC names-range: the name itself is printed")
+        self.assertEqual("private terms: refused" in said, len(self.jobs()) == before, said)
+        return (self.jobs()[before][2] if len(self.jobs()) > before else None), said
+
+    def test_a_push_to_main_is_read_for_what_the_remotes_line_doesnt_show_yet(self):
+        # Spec (23 Dec 2026: the check for private names reads what a push newly publishes): a push to main leaves
+        # out the commits the remote it goes to holds on its refactor/engine-v2 now. The gate's files stay the whole
+        # range's. A new commit's lines and message are read, and a merge's own line though both its parents are
+        # there. A package's branch is read as ever, whatever the line holds.
+        self.private_name()
+        old, line, clean, named = self.line_then("a changed\n", "on zznamezz\n")
+        files, said = self.names_check(clean)
+        self.assertEqual(files, ["a.txt", "b.txt"], f"SPEC names-range: what the line shows refuses the push\n{said}")
+        files, said = self.names_check(named)
+        self.assertEqual((files, named[:9] in said, old[:9] in said), (None, True, False), f"SPEC names-range: new\n{said}")
+        self.git(self.repo, "checkout", "-q", "--detach", clean)
+        self.git(self.repo, "commit", "-q", "--allow-empty", "-m", "for zznamezz")
+        self.assertIsNone(self.names_check(self.git(self.repo, "rev-parse", "HEAD"))[0], "SPEC names-range: a new message")
+        self.git(self.repo, "checkout", "-q", "--detach", old)
+        side = self.commit("c.txt", "c changed\n")
+        self.git(self.repo, "checkout", "-q", "--detach", line)
+        self.git(self.repo, "merge", "-q", "--no-ff", "--no-commit", side)
+        (self.repo / "c.txt").write_text("c on zznamezz\n", newline="\n")
+        self.git(self.repo, "commit", "-q", "-am", "a merge")
+        merge = self.git(self.repo, "rev-parse", "HEAD")
+        both = self.git(self.repo, "commit-tree", f"{line}^{{tree}}", "-p", line, "-p", side, "-m", "the line")
+        self.git(self.repo, "push", "-q", "origin", f"{both}:refs/heads/refactor/engine-v2")
+        files, said = self.names_check(merge)
+        self.assertEqual((files, merge[:9] in said, old[:9] in said), (None, True, False), f"SPEC names-range: a merge\n{said}")
+        self.assertIsNone(self.names_check(clean, "refs/heads/pkg/x")[0], "SPEC names-range: a package's branch")
+
+    def test_only_the_remotes_own_answer_leaves_commits_out(self):
+        # Spec (as above): no local branch, remote-tracking ref or replace ref stands for it, and with no answer every
+        # commit is read, and the check says so: no remote named, a URL Git rewrites for the read, a commit that isn't
+        # here, no such branch there.
+        self.private_name()
+        old, line, clean = self.line_then("a changed\n")
+        by_hand = lambda: subprocess.run([BASH, "scripts/check.sh", "push"], cwd=self.repo, capture_output=True, text=True,
+                                         env={**self.env, "NRESE_PUSH_REF": "refs/heads/main", "NRESE_PUSH_BASE": self.base},
+                                         timeout=120, stdin=subprocess.DEVNULL)
+        other = self.root / "other.git"
+        self.git(self.root, "init", "-q", "--bare", str(other))
+        self.git(self.repo, "push", "-q", str(other), f"{line}:refs/heads/refactor/engine-v2")
+        hidden = self.git(self.origin, "-c", "user.name=t", "-c", "user.email=t@t", "commit-tree", f"{line}^{{tree}}", "-p", line, "-m", "x")
+        rewrite = f"url.{other.as_posix()}.insteadOf"
+        for name, spoil, push, known in (
+                ("no remote named", lambda: None, by_hand, False),
+                ("a commit that isn't here", lambda: self.git(self.origin, "update-ref", "refs/heads/refactor/engine-v2", hidden), None, False),
+                ("a rewritten URL", lambda: self.git(self.repo, "config", rewrite, self.origin.as_posix()), None, False),
+                ("no such branch there", lambda: (self.git(self.repo, "config", "--unset", rewrite),
+                                                  self.git(self.origin, "update-ref", "-d", "refs/heads/refactor/engine-v2")), None, False),
+                ("only refs here hold it", lambda: (self.git(self.origin, "update-ref", "refs/heads/refactor/engine-v2", self.base),
+                                                    self.git(self.repo, "update-ref", "refs/remotes/origin/refactor/engine-v2", clean),
+                                                    self.git(self.repo, "update-ref", "refs/heads/refactor/engine-v2", clean)), None, True),
+                ("a replace ref", lambda: self.git(self.repo, "replace", "--graft", self.base, clean), None, True)):
+            with self.subTest(name):
+                spoil()
+                files, said = self.names_check(clean, push=push)
+                self.assertEqual((files, old[:9] in said, "every commit is read" in said), (None, True, not known),
+                                 f"SPEC names-range: {name}\n{said}")
 
     def test_growth_without_a_reason_stops_the_push_before_the_fleet(self):
         # Spec (scripts/ratchet.py, its own contract test_ratchet.py): asked on the pusher's machine, before any job.
