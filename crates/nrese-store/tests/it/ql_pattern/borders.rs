@@ -278,3 +278,53 @@ fn a_loop_before_a_bind_leaves_the_label_one_existential() {
     let wrong = wrong(&[(text.to_owned(), "(:a) (:b) (:d)")]);
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// Spec (docs/design/ql-rewriting.md §2): the same before a `BIND` somebody reads, which reads a
+/// variable of the triple itself, so that neither side can cross it.
+#[test]
+fn a_path_that_says_nothing_goes_before_a_bind_that_is_read() {
+    let bind = "BIND(STR(?x) AS ?j) ?x :p _:m";
+    let cases = [
+        (
+            format!("SELECT ?x ?j WHERE {{ _:m :t? _:m . {bind} }}"),
+            "(UNDEF :a) (UNDEF :b) (UNDEF :d)",
+        ),
+        (
+            format!(
+                "SELECT ?y WHERE {{ VALUES ?y {{ :a :n }} FILTER NOT EXISTS {{ _:m :q* _:o . {bind} . FILTER(?x = ?y && !BOUND(?j)) }} }}"
+            ),
+            "(:n)",
+        ),
+    ];
+    let wrong = wrong(&cases);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec (docs/design/ql-rewriting.md §2): a label that only one side of a `BIND` has keeps no
+/// other label's triples from crossing it.
+#[test]
+fn a_label_after_a_bind_holds_no_other_label() {
+    let text = "SELECT DISTINCT ?y WHERE { ?y :p _:m . BIND(IF(BOUND(?x), :b, ?y) AS ?k)
+        ?y :p _:m . ?x :p _:n . _:n :t? _:z . FILTER(?k = ?y) }";
+    let wrong = wrong(&[(text.to_owned(), "(:a) (:b) (:d)")]);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec (SPARQL 1.1 §17.4.5.1, §18.5: `RAND()` is evaluated for each solution before its `BIND`): a
+/// path gives as many draws as nodes, though each node leads back to itself only.
+#[test]
+fn a_path_before_a_draw_that_is_read_stays() {
+    let text = "SELECT (COUNT(DISTINCT ?k) AS ?n) WHERE { _:m :q* _:m . BIND(RAND() AS ?k)
+        ?x :p _:m . FILTER EXISTS { ?any :p [] } FILTER(?x = :b || ?x = :s) }";
+    let world = World::new(
+        &format!("{}{DATA} :s :p :o1 .", restrictions(AXIOMS)),
+        AXIOMS,
+    );
+    for (route, got) in world.routes(text, true) {
+        let got = got.map(|got| got.short());
+        assert!(
+            got.as_ref().is_ok_and(|got| got.ends_with("rows: (2)")),
+            "{route}: {got:?}"
+        );
+    }
+}
