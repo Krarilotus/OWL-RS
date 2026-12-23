@@ -119,24 +119,28 @@ Every operator EXPLAIN reports carries the planner's estimate beside its actual 
 ## 1. Where NRESE stands (host A, batches A and B, 3-5 October 2026)
 
 Ryzen 9 5950X, 31 GiB, Docker; 3 runs, 3 measured repetitions each, cache off and on,
-shuffled order, 300 s per query, 3,600 s per load.
+shuffled order, 300 s per query, 3,600 s per load. NRESE was the version of 3 October 2026.
+The five datasets and materialised LUBM 100 were measured again on 15 and 16 November: NRESE
+had the lowest median on all 69 queries. Both were development versions from before v1.5.0.
 
 - **Queries without reasoning** (five datasets of 1.8 M to 67 M statements, materialised
-  LUBM 1 to 100; QLever, Oxigraph, Virtuoso, Jena, RDF4J): NRESE has the lowest median on
-  all 133 queries that it and at least one other free system answered (repeated executions, cache off). Two examples:
-  - DBpedia core (67 M statements, 13 queries): 148 ms summed, against QLever's 1.5 s;
-  - YAGO tiny (16.5 M, 10 queries): 229 ms, against QLever's 28.8 s.
-- **OWL 2 RL materialisation** against Nemo (the same closure, plus 32 axiomatic triples):
+  LUBM 1 to 100; QLever, Oxigraph, Virtuoso, Jena, RDF4J): NRESE had the lowest median on
+  all 97 queries (repeated executions, cache off). Two examples:
+  - DBpedia core (67 M statements, the 12 queries both answered): 111 ms summed, against
+    QLever's 1.5 s;
+  - YAGO tiny (16.5 M, 10 queries): 230 ms, against QLever's 28.8 s.
+- **OWL 2 RL materialisation** against Nemo (the same closure but for 32 more facts in NRESE's):
   - LUBM 100 (13.4 M asserted, 8.7 M inferred): 6.5 s for load and reasoning, against
-    Nemo's 411 s, and 127 s for nemo-sparq's LUBM-tailored rules;
+    Nemo's 411 s, and 127 s for nemo-sparq's LUBM-tailored rules, which infer 6.5 M;
   - OWL2Bench RL-1 (1.4 M inferred, mostly a symmetric-transitive clique):
     0.9 s, against Nemo's 31 min;
-  - LUBM 1000 (133.6 M asserted, 87.0 M inferred): NRESE is the only system that
-    completed (82 s, 14 of 14 queries). nemo-sparq ran out of memory at 28.6 GiB.
-- **Where others are ahead:** store size and resident memory.
-  - QLever's store is smaller (DBpedia core 2.7 GB against 3.6 GB; materialised LUBM 100
-    251 MB against 536 MB), and it serves with less memory (294 MB against 498 MB).
-  - NRESE's LUBM 1000 materialisation peaked at 21.7 GiB of the 31 GiB machine.
+  - LUBM 1000 (133.6 M asserted, 87.0 M inferred): NRESE completed its 3 runs (82 s, 14 of
+    14 queries). nemo-sparq, the one other free system tried, ran out of memory at 27.9 GiB
+    in its one run.
+- **Where others were ahead:** store size and resident memory.
+  - QLever's store was smaller (DBpedia core 2.6 GiB against 3.5 GiB; materialised LUBM 100
+    251 MiB against 536 MiB), and it served with less memory (294 MiB against 498 MiB).
+  - NRESE's LUBM 1000 materialisation peaked at 21.2 GiB of the 31 GiB machine.
 
 ## 2. Storage and loading
 
@@ -209,8 +213,8 @@ inputs' identities, every sample and the run's limits.
 
 | # | Target | At the start | Goal |
 |---|---|---|---|
-| P1 | Materialisation memory at scale | LUBM 1000 peak 21.7 GiB (about 100 B per final statement) | half, at no more than 10 % more time |
-| P2 | Serving memory and store size | QLever smaller (DBpedia 2.7 against 3.6 GB; LUBM-mat 100 251 against 536 MB); OWL2Bench RL-1 serves at 1.0 GiB on a 16 MiB store | the store within 1.2× of QLever's; serving memory explained and bounded |
+| P1 | Materialisation memory at scale | LUBM 1000 peak 21.2 GiB (about 100 B per final statement) | half, at no more than 10 % more time |
+| P2 | Serving memory and store size | QLever smaller (DBpedia 2.6 against 3.5 GiB; LUBM-mat 100 251 against 536 MiB); OWL2Bench RL-1 serves at 1.0 GiB on a 16 MiB store | the store within 1.2× of QLever's; serving memory explained and bounded |
 | P3 | The DL pipeline outside the engine | ore_ont_1066: 982 ms whole, 258 ms engine; the Horn context core 9× slower than the EL classifier | the pipeline below the engine's time; the context core within 2× of EL |
 | P4 | The heaviest queries | LUBM 1000 q06 1.7 s, q14 1.4 s, q09 0.6 s; OWL2Bench RL-1 q20 0.39 s | each cost explained by a profile; serialisation at memory bandwidth |
 | P5 | Load throughput | 3.3 M quads/s overall at LUBM 1000 | parse and index build each scaling with cores |

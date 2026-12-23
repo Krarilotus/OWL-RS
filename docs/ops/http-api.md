@@ -461,13 +461,13 @@ Nothing of a request refused with a `4xx` status is applied, except that a refus
 | 422 | Under `owl2-dl`, exact answers asked for (`dl-answers=exact`, `dl.answers = "exact"`) that can't be proven complete; an explanation (`/explain`) not found within its limits: type `incomplete-answer`, with the reasons, the bounds and the unresolved candidates | Ask without `exact` (`dl-answers=certain-where-complete`, the default, or `sound`) and read `NRESE-Completeness`; the `reasons` say what wasn't decided |
 | 426 | An HTTP/1.0 request for SPARQL results, EXPLAIN, a Graph Store read or RDF4J statements from a reader whose grant doesn't cover every graph. Type `upgrade-required` | Use HTTP/1.1 or HTTP/2. Set any reverse proxy to speak HTTP/1.1 upstream |
 | 429 | Rate limit | Wait for the [rate-limit window](config-reference.md#policy-rate-limits) (`policy.rate_limits.window_secs`, 60 s by default) to pass, then send again |
-| 500 | The server's fault; logged with the request id | Report it with `request_id`: the server's log has the error under that id |
+| 500 | The server's fault | Report it with `request_id` and the time: the server's log has the error, but not under that id |
 | 503 | Starting; on `/readyz` and `/api/v1/health` only, in quarantine or, on a read replica, out of line with its primary (`diverged`); or the memory queries and client transactions share is taken, so try again later; or a request stopped at the process's memory limit (`budgets.process_memory`): a write, nothing committed, or a read whose view of the data is built at the read, or a repository's creation or the change of its reasoning or rules (`PUT`/`PATCH …/repositories/{id}`, `PUT`/`DELETE …/repositories/{id}/rules`, RDF4J's `PUT /repositories/{id}`), nothing published and the earlier settings in effect (stopped because the process's memory couldn't be read: `500`); or, to a reader of only some graphs who sees inferred statements, the stored inferences aren't known to be the closure of the rules in place (a read, a query's EXPLAIN (`explain=plan` or `explain=true`) or a transaction's read: while a repository's reasoning is changed or an import's inferences are recomputed, after that recomputation failed, and always on a read replica; a statement explanation is refused with `403` first); or (type `rights-changed`) the requester's rights changed while its write waited, and nothing was written | Starting: wait for `/readyz` to answer 200. Diverged: the replica's status says why, to operators ([replication](replication.md#watching)). Memory taken: send again (after `Retry-After`, where sent); if it recurs, raise `budgets.total_query_memory` ([budgets](config-reference.md#budgets)). The process's memory limit: send the request again after `Retry-After`; if it recurs, raise `budgets.process_memory`, or send a smaller write. Inferences not known to be the closure: send again; after a failed recomputation an administrator rebuilds them (`POST …/reasoning/rematerialise`, named in the answer); on a read replica, read from the primary ([replication](replication.md#limits-of-this-first-step)). Rights changed: send it again; it is judged under the new rights |
 
 Errors use `application/problem+json` ([RFC 9457](https://www.rfc-editor.org/rfc/rfc9457)),
 including framework errors such as a missing route or an unsupported method. The body has
 `type`, `title`, `status`, `detail` and `request_id`. The response's `x-request-id`
-header and the server's log carry the same id. In an answer with a problem document, a
+header carries the same id. In an answer with a problem document, a
 client's own `x-request-id` holding a byte from 0x80 up, which the document can't carry, is
 replaced in the header and in `request_id` alike by an id the server makes; an answer
 without one (a `HEAD` request's, or one the route answers as plain text) keeps the client's.
@@ -538,7 +538,7 @@ x-request-id: <id>
 (The body is shown formatted; the server sends it on one line, its fields possibly in another order.)
 
 - It means the server couldn't parse the query. Nothing ran and nothing changed. `detail` gives the place (line 1, column 24 is the `}`) and what the parser expected there: the pattern `?x a` has no object.
-- To fix it, complete the triple pattern, for example `SELECT ?x WHERE { ?x a ?type }`. Other 400s name their cause in `detail` the same way; `request_id` finds the request in the server's log.
+- To fix it, complete the triple pattern, for example `SELECT ?x WHERE { ?x a ?type }`. Other 400s name their cause in `detail` the same way.
 - To check the fix, send the corrected query; it answers `200` (on an empty store `{"head":{"vars":["x"]},"results":{"bindings":[]}}`):
 
   ```bash
