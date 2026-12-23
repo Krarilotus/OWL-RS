@@ -93,3 +93,89 @@ async fn graph_put_honors_content_location_as_base_iri() -> Result<(), Box<dyn s
 
     Ok(())
 }
+
+/// Spec (docs/ops/http-api.md, the Graph Store): `Content-Location` gives the base IRI of a
+/// payload, an absolute one. Another is the client's error, told at the request that sends it,
+/// on every route that reads one and in every format; an absolute one is taken.
+#[tokio::test]
+async fn a_content_location_that_is_no_absolute_iri_is_refused_on_every_route()
+-> Result<(), Box<dyn std::error::Error>> {
+    async fn send(
+        app: &axum::Router,
+        (method, uri): (Method, &str),
+        (media, body): (&str, &str),
+        base: Option<&str>,
+    ) -> Result<axum::response::Response, Box<dyn std::error::Error>> {
+        let mut request = Request::builder()
+            .uri(uri)
+            .method(method)
+            .header("content-type", media);
+        if let Some(base) = base {
+            request = request.header("content-location", base);
+        }
+        let request = request.body(Body::from(body.to_owned()))?;
+        Ok(app.clone().oneshot(request).await?)
+    }
+    let app = test_app()?;
+    let none = ("text/plain", "");
+    let begun = send(
+        &app,
+        (Method::POST, "/repositories/nrese/transactions"),
+        none,
+        None,
+    )
+    .await?;
+    let transaction = begun.headers()["location"].to_str()?.to_owned();
+    let transaction = &transaction[transaction.find("/repositories").expect("a path")..];
+    let sessions = (Method::POST, "/api/v1/repositories/nrese/sessions");
+    let begun = send(&app, sessions, none, None).await?;
+    let begun: serde_json::Value = serde_json::from_str(&body_text(begun).await?)?;
+    let session = begun["path"].as_str().expect("a session's path");
+    let routes = [
+        (Method::PUT, "/dataset/data?default".to_owned()),
+        (Method::POST, "/dataset/data?default".to_owned()),
+        (Method::POST, "/dataset/tell".to_owned()),
+        (Method::POST, "/dataset/shacl".to_owned()),
+        (Method::POST, "/repositories/nrese/statements".to_owned()),
+        (Method::PUT, "/repositories/nrese/statements".to_owned()),
+        (Method::PUT, format!("{transaction}?action=ADD")),
+        (Method::PUT, format!("{transaction}?action=DELETE")),
+        (Method::POST, format!("{session}/data")),
+        (Method::DELETE, format!("{session}/data")),
+    ];
+    let payloads = [
+        ("text/turtle", "<#a> <http://example.com/p> <#b> ."),
+        (
+            "application/n-triples",
+            "<http://example.com/a> <http://example.com/p> <http://example.com/b> .\n",
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (method, uri) in &routes {
+        for payload in payloads {
+            for base in ["data/file.ttl", "/data/file.ttl", "http://[bad"] {
+                let response = send(&app, (method.clone(), uri), payload, Some(base)).await?;
+                let status = response.status();
+                let text = body_text(response).await?;
+                if status != StatusCode::BAD_REQUEST || !text.contains("Content-Location") {
+                    wrong.push(format!(
+                        "{method} {uri} {} {base}: {status} {text}",
+                        payload.0
+                    ));
+                }
+            }
+            let absolute = Some("http://example.com/data/file.ttl");
+            let response = send(&app, (method.clone(), uri), payload, absolute).await?;
+            if !response.status().is_success() {
+                let status = response.status();
+                let text = body_text(response).await?;
+                wrong.push(format!(
+                    "{method} {uri} {} absolute: {status} {text}",
+                    payload.0
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
