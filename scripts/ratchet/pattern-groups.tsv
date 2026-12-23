@@ -1,1 +1,2 @@
 large-file-lines	+209	What the QL rewriting asks of a whole group stands in a new file, native/ql/groups.rs, split out of native/ql.rs. The rest extends code where it stands: how a branch is written out in native/ql.rs, what a text search takes in native/search.rs, where a basic graph pattern ends in parser/pattern.rs, and groups side by side in dl/query/analysis.rs.
+file-steps	+1	native/sideways.rs passes 600 lines by eleven: it joins the groups of a pattern, and that some of them hold a text search is asked there.
