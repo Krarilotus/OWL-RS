@@ -974,6 +974,38 @@ mod tests {
         assert_eq!(found.unsatisfiable, [5], "{found:?}");
     }
 
+    /// The same stop where the Horn part gave nothing, as where the time ends in it: what the
+    /// ontology states, and what follows from that by transitivity alone, is at hand without any
+    /// engine. The answer lists it and says that it isn't complete.
+    #[test]
+    #[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+    fn a_stop_compiling_the_program_keeps_what_the_ontology_states() {
+        use nrese_owl::{Axiom, ClassExpr, ExprId};
+        let mut o = Ontology::default();
+        let [a, b, c, x] = [1, 2, 3, 4].map(|t| ExprId(o.classes.intern(ClassExpr::Class(t))));
+        let either = ExprId(o.classes.intern(ClassExpr::Or(vec![b, c])));
+        for (sub, sup) in [(a, b), (b, c), (x, either)] {
+            o.axioms.push(Axiom::SubClassOf(sub, sup));
+            o.sources.push(Vec::new());
+        }
+        // No time for a test or its program, and no Horn part.
+        let options = Options {
+            tableau: crate::tableau::Config {
+                timeout: Some(Duration::ZERO),
+                ..crate::tableau::Config::default()
+            },
+            timeout: None,
+            horn_lower_bound: false,
+            ..Options::default()
+        };
+        let taxonomy = crate::classify::classify(&o, &options);
+        assert!(!taxonomy.complete(), "premise: the program is stopped");
+        let found = &taxonomy.classification.subsumptions;
+        for pair in [(1, 2), (2, 3), (1, 3)] {
+            assert!(found.contains(&pair), "{pair:?}: {found:?}");
+        }
+    }
+
     /// The same where the program without the individuals is what a stop cuts short: the
     /// classes the Horn part proved equivalent to `owl:Thing` stay.
     #[test]
