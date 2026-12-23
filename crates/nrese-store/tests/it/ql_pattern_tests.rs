@@ -39,6 +39,8 @@ use nrese_store::{BulkLoadRequest, GraphTarget, SparqlQueryRequest, StoreConfig,
 
 use crate::ql_rewriting_tests::{Basic, Chase, Extras, QAtom, Query, Role, T, Tbox};
 
+#[path = "ql_pattern/borders.rs"]
+mod borders;
 #[path = "ql_pattern/draws.rs"]
 mod draws;
 

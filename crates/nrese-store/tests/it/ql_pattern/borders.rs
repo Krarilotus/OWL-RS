@@ -1,0 +1,214 @@
+//! What keeps the two sides of a blank-node label apart (docs/design/ql-rewriting.md §2): a `BIND`
+//! that somebody reads stays where the query writes it. Each
+//! query here answers otherwise if it is moved or left out, and holds a pattern that is rewritten: one
+//! the rewriting adds nothing to runs as it is written.
+//!
+//! An update isn't rewritten; what its templates read is held by the witnesses' read-back.
+
+use super::*;
+
+/// `:a` has an anonymous `:p`; `:b` and `:d` share a named one, which has two `:q`.
+const DATA: &str = ":a a :C . :b :p :n ; :t :n1 . :d :p :n . :n :q :o1, :o2 . :n1 :q :o1 .
+    :none :mark 1 .";
+
+/// A pattern the rewriting adds to, and no solution.
+const REWRITTEN: &str = "FILTER EXISTS { ?any :p [] }";
+
+/// Two patterns with one label around a `BIND` that gives `:none`, since `?v` is bound only after
+/// it: moved before it, `_:m :q ?v` would give `?k` its value.
+const READ: &str =
+    ":b :p _:m . BIND(COALESCE(?v, :none) AS ?k) _:m :q ?v . FILTER EXISTS { ?any :p [] }";
+
+fn world() -> World {
+    World::new(&format!("{}{DATA}", restrictions(AXIOMS)), AXIOMS)
+}
+
+/// The queries of `cases` that don't answer their rows by every route, with the rewriting on.
+fn wrong(cases: &[(String, &str)]) -> Vec<String> {
+    let world = world();
+    let mut wrong = Vec::new();
+    for (text, rows) in cases {
+        for (route, got) in world.routes(text, true) {
+            let got = got.map(|got| got.short());
+            if !matches!(&got, Ok(got) if got.split_once("rows: ").is_some_and(|got| got.1 == *rows))
+            {
+                wrong.push(format!("{route}: {got:?}, right {rows}: {text}"));
+            }
+        }
+    }
+    wrong
+}
+
+/// Spec (SPARQL 1.1 §18.2.2.6, §10.1): `BIND` gives its value to the solutions of the elements
+/// before it. So it does wherever its variable is read, and by whom.
+#[test]
+fn a_bind_somebody_reads_gives_the_value_of_its_place() {
+    let read =
+        |head: &str, more: &str, end: &str| format!("{head} WHERE {{ {READ} {more} }} {end}");
+    let named = format!("SELECT ?k WHERE {{ {READ} }}");
+    let cases = [
+        (named.clone(), "(:none) (:none)"),
+        (read("SELECT DISTINCT ?k", "", ""), "(:none)"),
+        (read("SELECT *", "", ""), "(:none :o1) (:none :o2)"),
+        (
+            read("SELECT ?v", "", "ORDER BY ?k DESC(?v) LIMIT 1"),
+            "(:o2)",
+        ),
+        (read("SELECT (COUNT(*) AS ?n)", "", "GROUP BY ?k"), "(2)"),
+        (
+            read("SELECT ?v", "", "GROUP BY ?v HAVING(SAMPLE(?k) = :none)"),
+            "(:o1) (:o2)",
+        ),
+        (read("SELECT (COUNT(DISTINCT ?k) AS ?n)", "", ""), "(1)"),
+        (
+            read("SELECT ?v", "FILTER EXISTS { ?k :mark 1 }", ""),
+            "(:o1) (:o2)",
+        ),
+        (
+            read(
+                "SELECT ?v",
+                "FILTER EXISTS { :b :t ?z FILTER(?k = :none) }",
+                "",
+            ),
+            "(:o1) (:o2)",
+        ),
+        (read("SELECT ?v", "FILTER(?k = :none)", ""), "(:o1) (:o2)"),
+        (read("SELECT ?j", "BIND(?k AS ?j)", ""), "(:none) (:none)"),
+        (read("SELECT ?v", "?k :mark 1 .", ""), "(:o1) (:o2)"),
+        (read("SELECT ?v", "VALUES ?k { :none }", ""), "(:o1) (:o2)"),
+        (read("SELECT ?v", "MINUS { ?k :mark 1 }", ""), ""),
+        (
+            read(
+                "SELECT ?v ?t",
+                "OPTIONAL { :b :t ?t FILTER(?k = :none) }",
+                "",
+            ),
+            "(:n1 :o1) (:n1 :o2)",
+        ),
+        (
+            read(
+                "SELECT ?v ?t",
+                "LATERAL { :b :t ?t FILTER(?k = :none) }",
+                "",
+            ),
+            "(:n1 :o1) (:n1 :o2)",
+        ),
+        (
+            format!("SELECT ?k WHERE {{ {{ {named} }} }}"),
+            "(:none) (:none)",
+        ),
+        (
+            format!("SELECT ?k WHERE {{ {{ SELECT * WHERE {{ {READ} }} }} }}"),
+            "(:none) (:none)",
+        ),
+        (read("SELECT ?v", "", "VALUES ?k { :none }"), "(:o1) (:o2)"),
+        (
+            format!(
+                "SELECT ?v WHERE {{ {{ SELECT ?v (STR(?k) AS ?s) WHERE {{ {READ} }} }}
+                FILTER(?s = \"http://e/none\") }}"
+            ),
+            "(:o1) (:o2)",
+        ),
+    ];
+    let wrong = wrong(&cases);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec (SPARQL 1.1 §8.1, §8.2): a negation and an `EXISTS` read, by its name, a variable they share
+/// with what is around them, also where a `BIND` inside them gives it.
+#[test]
+fn a_bind_whose_variable_is_shared_gives_the_value_of_its_place() {
+    let of = |filter: &str| {
+        format!(
+            "SELECT ?k WHERE {{ VALUES ?k {{ :none :o1 }} {REWRITTEN}
+            {filter} {{ :b :p _:m . BIND(COALESCE(?v, :none) AS ?k) _:m :q ?v }} }}"
+        )
+    };
+    let cases = [
+        (of("MINUS"), "(:o1)"),
+        (of("FILTER EXISTS"), "(:none)"),
+        (of("FILTER NOT EXISTS"), "(:o1)"),
+    ];
+    let wrong = wrong(&cases);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec (SPARQL 1.1 Federated Query §2.4): a call is sent the values its variables have.
+#[test]
+fn a_bind_a_service_reads_sends_the_value_of_its_place() {
+    let endpoint = Arc::new(Endpoint(Mutex::new(Vec::new())));
+    let options = QueryOptions {
+        ql: ql(true),
+        services: Some(Services(endpoint.clone() as Arc<dyn ServiceClient>)),
+        ..QueryOptions::default()
+    };
+    let text = format!("SELECT ?v WHERE {{ {READ} SERVICE <http://r/> {{ ?k :mark ?z }} }}");
+    let _ = evaluate(&world().data.snapshot(), &parse(&text).unwrap(), &options);
+    let sent = endpoint.0.lock().unwrap().join(" | ");
+    assert!(sent.contains("<http://e/none>"), "{sent}");
+    assert!(!sent.contains("<http://e/o"), "{sent}");
+}
+
+/// Spec (docs/design/ql-rewriting.md §2): a `BIND` nobody reads keeps nothing apart, also behind one
+/// that is read: what stands before both goes after them. `?y` is unbound where it is read first.
+#[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+fn a_bind_nobody_reads_stops_nothing_behind_one_that_is_read() {
+    let of = |unread: &str| {
+        format!(
+            "SELECT ?x ?y WHERE {{ ?x :p _:m . {unread} BIND(STR(?y) AS ?y) ?y :p _:m
+            FILTER(?x = :a) }}"
+        )
+    };
+    let cases = [
+        "",
+        "BIND(RAND() AS ?k)",
+        "BIND(STR(?x) AS ?k)",
+        "BIND(RAND() AS ?k) VALUES ?j { 1 }",
+    ]
+    .map(|unread| (of(unread), "(:a :a)"));
+    let wrong = wrong(&cases);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec (SPARQL 1.1 §16.2, §16.4): a template and a `DESCRIBE` read the variables they name.
+#[test]
+fn a_bind_a_template_or_a_describe_reads_gives_the_value_of_its_place() {
+    let world = world();
+    let graph = |text: String| {
+        let request = SparqlQueryRequest::all(format!("{PREFIXES}{text}"));
+        String::from_utf8(world.on.execute_query(&request).unwrap().payload).unwrap()
+    };
+    let built = graph(format!("CONSTRUCT {{ :b :got ?k }} WHERE {{ {READ} }}"));
+    assert_eq!(built.matches("http://e/got").count(), 1, "{built}");
+    assert!(built.contains("http://e/none"), "{built}");
+    for what in ["?k", "*"] {
+        let described = graph(format!("DESCRIBE {what} WHERE {{ {READ} }}"));
+        assert!(described.contains("http://e/mark"), "{what}: {described}");
+    }
+}
+
+/// Spec (SPARQL 1.1 §18.5.1.2): `COUNT(DISTINCT *)` reads every variable of a solution, and names
+/// none. The two solutions here differ in nothing but a node without a name: one value was drawn.
+#[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+fn a_bind_that_a_count_of_distinct_solutions_reads_draws_once() {
+    let text = format!(
+        "SELECT (COUNT(DISTINCT *) AS ?n) WHERE {{
+        :b :p _:m . BIND(RAND() AS ?k) _:m :q _:z . {REWRITTEN} }}"
+    );
+    let wrong = wrong(&[(text, "(1)")]);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec (SPARQL 1.1 §10.1, §18.5): a `BIND` of a variable that is unbound binds nothing, so what is
+/// after it is no longer held to that variable.
+#[test]
+fn a_bind_of_an_unbound_variable_gives_no_other_name() {
+    let text = format!(
+        "SELECT DISTINCT ?x ?y WHERE {{ VALUES ?y {{ :b UNDEF }} :b :p _:m .
+        BIND(?y AS ?x) ?x :p _:m . {REWRITTEN} }}"
+    );
+    let wrong = wrong(&[(text, "(:b :b) (:b UNDEF) (:d UNDEF)")]);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
