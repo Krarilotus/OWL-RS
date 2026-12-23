@@ -16,7 +16,8 @@
 //!   (`nrc:rules`, Notation3 unless `nrc:rulesFormat "pie"`, with `nrc:` =
 //!   `https://nrese.dev/ns/config#`). A `.pie` file is the whole program (mode `custom`);
 //!   inline rules add to the ruleset named beside them, or are the whole program without
-//!   one. They are checked when the repository is created and kept with its settings;
+//!   one. A configuration with both is refused: a repository has one set of rules. They are
+//!   checked when the repository is created and kept with its settings;
 //! - what a classification answers outside OWL 2 DL: `nrc:outsideProfile` (`proven`,
 //!   `dl-part`), else the server's `dl.outside_profile`.
 //!
@@ -139,6 +140,12 @@ pub fn from_config(
         // couldn't be read, is never told.
         if files == RulesetFile::Refuse {
             return Err("this route reads no ruleset file".to_owned());
+        }
+        if inline_rules.is_some() {
+            return Err(format!(
+                "the configuration gives two sets of rules, the ruleset file '{}' and nrc:rules, and a repository has one: put them into one, or name a ruleset (such as owl2-rl) for nrc:rules to join",
+                path.trim()
+            ));
         }
         let path = std::path::Path::new(path.trim());
         let text = std::fs::read_to_string(path)
