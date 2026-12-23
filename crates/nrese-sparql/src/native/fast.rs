@@ -32,7 +32,7 @@ use nrese_rdf::vocab::xsd;
 use nrese_sparql_syntax::algebra::{Expression, Function};
 
 use super::expr::Evaluator;
-use super::pattern::Pattern;
+use super::pattern::Matcher;
 
 /// A three-valued result, plus "not decided here".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,7 +71,7 @@ pub(crate) enum Fast {
     LangMatches(Variable, String),
     /// Operand: the variable itself (`false`) or `STR(?v)` (`true`).
     Text(Variable, bool, TextOp, String),
-    Regex(Variable, bool, std::sync::Arc<Pattern>),
+    Regex(Variable, bool, Matcher),
     /// `?v <op> integer`: `Ordering` of the variable against the constant must be in the set.
     IntCompare(Variable, Vec<Ordering>, i64),
     /// `?v <op> date` (or dateTime), the constant's inline id: as [`Self::IntCompare`].

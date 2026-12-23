@@ -24,7 +24,7 @@ use nrese_xsd::{
 
 use super::calendar;
 use super::numeric::{Numeric, Operator};
-use super::pattern::{Pattern, PatternError, Patterns};
+use super::pattern::{Matcher, Pattern, PatternError, Patterns};
 use super::value::{
     Value, boolean_term, canonical, compare_rel, effective_boolean, equals, is_lang_string,
     parse_integer,
@@ -300,8 +300,8 @@ impl Evaluator {
 
     /// [`Self::pattern`] for a filter compiled ahead of its rows: a pattern it can't have refuses
     /// nothing yet, since no row may need it.
-    pub(super) fn known_pattern(&self, pattern: &str, flags: &str) -> Option<Arc<Pattern>> {
-        self.patterns.get(pattern, flags, false).ok()
+    pub(super) fn known_pattern(&self, pattern: &str, flags: &str) -> Option<Matcher> {
+        self.patterns.matcher(pattern, flags).ok()
     }
 
     /// Whether the request is stopped before a text is matched, which is then recorded: the rows
@@ -548,7 +548,8 @@ impl Evaluator {
                     let number = after.trim_start_matches('0');
                     number.starts_with(|c: char| c.is_ascii_digit())
                 };
-                let capture = !literal && replacement.split('$').skip(1).any(names_a_group);
+                let unescaped = replacement.replace(r"\\", "").replace(r"\$", "");
+                let capture = !literal && unescaped.split('$').skip(1).any(names_a_group);
                 let regex = self.pattern(&pattern, &flags, capture, [args.get(1), args.get(3)])?;
                 // A pattern that matches the empty string is an error (FORX0003).
                 if regex.is_match("") {

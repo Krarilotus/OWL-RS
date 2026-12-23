@@ -39,7 +39,7 @@ pub mod view;
 /// the layers that are defined through them (SHACL's value-range and property-pair
 /// constraints).
 pub mod value {
-    pub use crate::native::pattern::{Pattern, PatternError, PatternLimit, Patterns};
+    pub use crate::native::pattern::{Matcher, PatternError, PatternLimit, Patterns};
     pub use crate::native::value::{Value, canonical, compare, equals, lang_matches, order};
     /// The values of `SUM`, `AVG` and `GROUP_CONCAT` over a group's values.
     pub use crate::native::{average, group_concat, sum};

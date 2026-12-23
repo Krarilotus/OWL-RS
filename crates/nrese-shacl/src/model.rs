@@ -7,7 +7,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use nrese_engine::TermId;
-use nrese_sparql::value::{Pattern, Patterns, Value};
+use nrese_sparql::value::{Matcher, Patterns, Value};
 
 /// The namespace of the SHACL vocabulary.
 pub const SH: &str = "http://www.w3.org/ns/shacl#";
@@ -154,7 +154,7 @@ pub(crate) enum Constraint {
     Range(Bound, Value),
     MinLength(u64),
     MaxLength(u64),
-    Pattern(Arc<Pattern>),
+    Pattern(Matcher),
     /// Language ranges, for `langMatches`.
     LanguageIn(Vec<String>),
     UniqueLang,

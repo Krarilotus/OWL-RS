@@ -105,8 +105,9 @@ fn hundreds_of_patterns_are_kept_within_little_memory() {
     assert_eq!(known, 500, "{} bytes", envelope.used());
 }
 
-/// Spec: a pattern that a row supplies keeps no tables once its row is done: patterns from many
-/// rows hold no more of them, uncharged, than one.
+/// Spec: a pattern that a row supplies keeps no tables once its row is done, and neither does one of
+/// a filter that is made for each row: patterns from many rows hold no more of them, uncharged, than
+/// one.
 #[test]
 fn patterns_from_rows_keep_no_tables() {
     if !alone() {
@@ -119,22 +120,79 @@ fn patterns_from_rows_keep_no_tables() {
     };
     let text: String = (0..20_000).map(letter).collect();
     let [t, p] = ["t", "p"].map(Variable::new_unchecked);
-    let arguments = [&t, &p].map(|v| Expression::Variable(v.clone()));
-    let regex = Expression::FunctionCall(Function::Regex, arguments.to_vec());
+    let regex = |pattern| {
+        let arguments = vec![Expression::Variable(t.clone()), pattern];
+        Expression::FunctionCall(Function::Regex, arguments)
+    };
+    let written = |i: i32| format!("[a-z]*[a-m][a-z]{{{}}}[0-9]", 20 + i);
+    let from_row = regex(Expression::Variable(p));
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let (name, value) = (
+        NamedNode::new_unchecked("http://example.org/a"),
+        Literal::new_simple_literal(&text),
+    );
+    let mut tx = engine.transaction();
+    let quad = Quad::new(name.clone(), name, value.clone(), GraphName::DefaultGraph);
+    tx.insert(quad.as_ref());
+    tx.commit().unwrap();
+    let snapshot = engine.snapshot();
+    let id = snapshot.lookup(value.as_ref().into()).unwrap().raw();
+    let solutions = Solutions {
+        vars: vec![t.clone()],
+        table: IdTable::from_columns(vec![vec![id]]),
+        ordered: false,
+    };
     let (envelope, patterns) = patterns(1 << 30);
     let evaluator = Evaluator::with_base(None).with_patterns(Arc::new(patterns));
     let ((), uncharged) = measure_within(&envelope, || {
         for i in 0..40 {
-            let pattern = format!("[a-z]*[a-m][a-z]{{{}}}[0-9]", 20 + i);
+            let pattern = written(i);
             let value = |v: &Variable| {
                 let value = if *v == t { &text } else { &pattern };
                 Some(Literal::new_simple_literal(value).into())
             };
-            assert!(!evaluator.filter(&regex, &value));
+            assert!(!evaluator.filter(&from_row, &value));
+        }
+    });
+    let ((), filters) = measure_within(&envelope, || {
+        for i in 40..80 {
+            let expression = regex(Expression::Literal(Literal::new_simple_literal(written(i))));
+            let compiled = fast::compile(&expression, &snapshot, &evaluator).expect("compiles");
+            let mask = FilterMask {
+                snapshot: &snapshot,
+                evaluator: &evaluator,
+                compiled: Some(&compiled),
+                expression: &expression,
+                solutions: &solutions,
+            };
+            let rows = mask.rows(0..1, &|id| snapshot.decode(TermId::from_raw(id)));
+            assert_eq!(rows, [false]);
         }
     });
     assert!(evaluator.refusal().is_none());
-    assert!(uncharged < 9 << 20, "{uncharged}");
+    assert!(uncharged.max(filters) < 9 << 20, "{uncharged}, {filters}");
+}
+
+/// Spec: only a replacement that names a group pays for the places of the groups: an escaped `$` is a
+/// character.
+#[test]
+fn an_escaped_dollar_names_no_group() {
+    let replaced = |replacement: &str| {
+        let (_, patterns) = patterns(10 << 20);
+        let evaluator = Evaluator::with_base(None).with_patterns(Arc::new(patterns));
+        let text = format!("{}bcdefgh", "a".repeat(4000));
+        let pattern = "^(a{4000})(b)(c)(d)(e)(f)(g)(h)$";
+        let arguments = [&text, pattern, replacement];
+        let arguments = arguments.map(|s| Expression::Literal(Literal::new_simple_literal(s)));
+        let replace = Expression::FunctionCall(Function::Replace, arguments.to_vec());
+        evaluator
+            .eval(&replace, &|_| None)
+            .map(|term| term.to_string())
+    };
+    assert_eq!(replaced(r"\$1").as_deref(), Some(r#""$1""#));
+    assert_eq!(replaced(r"\\\$1").as_deref(), Some(r#""\\$1""#));
+    // They pay, and there is no room.
+    assert_eq!([replaced("$1"), replaced(r"\\$1")], [None, None]);
 }
 
 /// Spec: one client's long matches keep no other client waiting, however many run at once.

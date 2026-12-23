@@ -691,7 +691,7 @@ impl<V: ReadView> Compiler<'_, V> {
             let regex = self
                 .literal(pattern)
                 .ok_or(PatternError::Invalid)
-                .and_then(|pattern| self.patterns.get(pattern.value(), &flags, false));
+                .and_then(|pattern| self.patterns.matcher(pattern.value(), &flags));
             match regex {
                 Ok(regex) => out.push(Constraint::Pattern(regex)),
                 Err(PatternError::Memory(refused)) => {

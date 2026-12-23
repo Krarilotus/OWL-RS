@@ -54,11 +54,25 @@ pub enum PatternError {
     Stopped,
 }
 
-type MakeCache = Box<dyn Fn() -> meta::Cache + Send + Sync + UnwindSafe + RefUnwindSafe>;
+/// The tables of searches, one set for each thread that searches at once: uncharged.
+type Tables =
+    Pool<meta::Cache, Box<dyn Fn() -> meta::Cache + Send + Sync + UnwindSafe + RefUnwindSafe>>;
+
+/// A pattern with the tables of whoever searches with it many times, a filter or a shape: they go
+/// when it does.
+#[derive(Debug)]
+pub struct Matcher(Arc<Pattern>, Tables);
+
+impl Matcher {
+    #[inline]
+    pub fn is_match(&self, text: &str) -> bool {
+        self.0.is_match_on(Some(&self.1), text)
+    }
+}
 
 /// A compiled pattern, charged while it lives.
 #[derive(Debug)]
-pub struct Pattern {
+pub(super) struct Pattern {
     regex: meta::Regex,
     /// Its ending where the characters before it could also be it (`\w+ing`): there the library,
     /// which looks for the first start, reads all of a text. With the ASCII characters, as bits,
@@ -67,9 +81,8 @@ pub struct Pattern {
     /// The fixed text that is the whole pattern.
     fixed: Option<Finder<'static>>,
     groups: usize,
-    /// The tables of its searches, one set for each thread that searches at once: uncharged. `None`:
-    /// each search makes them and lets them go.
-    tables: Option<Pool<meta::Cache, MakeCache>>,
+    /// Those of its searches outside a [`Matcher`]; `None`: each makes them and lets them go.
+    tables: Option<Tables>,
     /// Its own tables, one for all threads in turn, where its groups make them large.
     own: Option<Box<Mutex<meta::Cache>>>,
     /// Dropped last.
@@ -77,8 +90,12 @@ pub struct Pattern {
 }
 
 impl Pattern {
+    pub(super) fn is_match(&self, text: &str) -> bool {
+        self.is_match_on(self.tables.as_ref(), text)
+    }
+
     #[inline]
-    pub fn is_match(&self, text: &str) -> bool {
+    fn is_match_on(&self, tables: Option<&Tables>, text: &str) -> bool {
         if let Some(fixed) = &self.fixed {
             return fixed.find(text.as_bytes()).is_some();
         }
@@ -92,16 +109,23 @@ impl Pattern {
             }
         }
         let input = Input::new(text).earliest(true);
-        self.lend(|cache| self.regex.search_half_with(cache, &input).is_some())
+        self.lend(tables, |cache| {
+            self.regex.search_half_with(cache, &input).is_some()
+        })
     }
 
     #[inline]
-    fn lend<T>(&self, search: impl FnOnce(&mut meta::Cache) -> T) -> T {
-        match (&self.own, &self.tables) {
+    fn lend<T>(&self, tables: Option<&Tables>, search: impl FnOnce(&mut meta::Cache) -> T) -> T {
+        match (&self.own, tables) {
             (Some(own), _) => search(&mut own.lock().unwrap_or_else(PoisonError::into_inner)),
             (None, Some(tables)) => search(&mut tables.get()),
             (None, None) => search(&mut self.regex.create_cache()),
         }
+    }
+
+    fn tables(&self) -> Tables {
+        let regex = self.regex.clone();
+        Pool::new(Box::new(move || regex.create_cache()))
     }
 
     /// The groups of the pattern as it is written.
@@ -111,7 +135,7 @@ impl Pattern {
 
     /// `text` with every match replaced: `replacement` as `Captures::interpolate_string` reads it.
     pub(super) fn replace_all(&self, text: &str, replacement: &str) -> String {
-        self.lend(|cache| {
+        self.lend(self.tables.as_ref(), |cache| {
             // Without a `$` only the places are asked for.
             let mut found = (replacement.contains('$')).then(|| self.regex.create_captures());
             let mut searcher = Searcher::new(Input::new(text));
@@ -221,16 +245,23 @@ impl Patterns {
         token.is_some_and(CancellationToken::is_cancelled)
     }
 
+    /// [`Self::get`], with tables for many searches.
+    pub fn matcher(&self, text: &str, flags: &str) -> Result<Matcher, PatternError> {
+        let pattern = self.get(text, flags, false)?;
+        let tables = pattern.tables();
+        Ok(Matcher(pattern, tables))
+    }
+
     /// The pattern `text` with `flags` (XPath's: i, s, m, x, and q, the text is a literal
     /// string: with it only i still applies, F&O 3.1 §5.6.1); `capture`: its groups are asked
     /// for. One is built at a time, and a request that is stopped gets none.
-    pub fn get(
+    pub(super) fn get(
         &self,
         text: &str,
         flags: &str,
         capture: bool,
     ) -> Result<Arc<Pattern>, PatternError> {
-        self.find(text, flags, capture, usize::MAX)
+        self.find(text, flags, capture, 0)
     }
 
     /// [`Self::get`], of a pattern that keeps its tables where the request has fewer than `sharing`.
@@ -297,8 +328,7 @@ impl Patterns {
         match compiled {
             Ok(mut pattern) => {
                 if shared && pattern.own.is_none() {
-                    let regex = pattern.regex.clone();
-                    pattern.tables = Some(Pool::new(Box::new(move || regex.create_cache())));
+                    pattern.tables = Some(pattern.tables());
                 }
                 let pattern = Arc::new(pattern);
                 known.insert(written(), Ok(Arc::clone(&pattern)));
