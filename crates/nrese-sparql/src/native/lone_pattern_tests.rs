@@ -121,6 +121,125 @@ fn a_limited_scan_that_keeps_nothing_stops_when_its_query_does() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// A scan cut short gives the first rows of the whole one, in its order: a join under a LIMIT
+/// goes on in the whole pattern behind the rows it joined first, and would lose rows or join some
+/// twice if the two differed. Here over one run (read by columns) and over runs with deletions,
+/// pending changes and `sameAs` (read quad by quad), one graph, the merge of all, and a merge of
+/// listed graphs, a variable that repeats too.
+#[test]
+fn a_scan_cut_short_gives_the_first_rows_of_the_whole() {
+    use nrese_rdf::{GraphName, NamedNode, Quad};
+    let iri = |name: String| NamedNode::new_unchecked(format!("http://e/{name}"));
+    let same_as = NamedNode::new_unchecked("http://www.w3.org/2002/07/owl#sameAs");
+    let quad = |i: usize, graph: GraphName| {
+        // Every fifth is a loop.
+        let o = if i.is_multiple_of(5) { i } else { i * 7 % 500 };
+        Quad::new(
+            iri(format!("n{i}")),
+            iri("p".to_owned()),
+            iri(format!("n{o}")),
+            graph,
+        )
+    };
+    let graph = |name: &str| GraphName::from(iri(name.to_owned()));
+    let engine = Engine::new(EngineConfig {
+        background_maintenance: false,
+        ..EngineConfig::default()
+    })
+    .unwrap();
+    let mut tx = engine.transaction();
+    for i in 0..500 {
+        // Shared by the graphs in part, so that a merge has copies to drop.
+        tx.insert(quad(i, GraphName::DefaultGraph).as_ref());
+        tx.insert(quad(i / 2, graph("a")).as_ref());
+        tx.insert(quad(i / 3, graph("b")).as_ref());
+        tx.insert(quad(i, graph("c")).as_ref());
+    }
+    // Twenty have an alias, which names them in the inferred statements.
+    let link = tx.intern(same_as.as_ref().into());
+    for i in (0..60).step_by(3) {
+        let [alias, own] = ["m", "n"].map(|n| tx.intern(iri(format!("{n}{i}")).as_ref().into()));
+        assert!(tx.insert_inferred(nrese_engine::EncodedTriple::new(alias, link, own)));
+    }
+    tx.commit().unwrap();
+    engine.compact();
+    let one_run = engine.snapshot();
+    let mut tx = engine.transaction();
+    for i in (0..500).step_by(4) {
+        tx.remove(quad(i, GraphName::DefaultGraph).as_ref());
+        tx.remove(quad(i, graph("a")).as_ref());
+        tx.insert(quad(500 + i, GraphName::DefaultGraph).as_ref());
+    }
+    let pending = tx.pending_snapshot();
+    tx.commit().unwrap();
+    let deleted = engine.snapshot();
+    let equal = one_run.with_equality(Some(link));
+    let (mut compared, mut wrong) = (0, Vec::new());
+    let mut sizes = std::collections::HashMap::new();
+    for (view, snapshot) in [
+        ("one run", &one_run),
+        ("pending", &pending),
+        ("deletions", &deleted),
+        ("sameAs", &equal),
+    ] {
+        for (from, union_default_graph) in [
+            ("", false),
+            ("", true),
+            ("FROM <http://e/a> FROM <http://e/b>", false),
+        ] {
+            for pattern in [
+                "?x <http://e/p> ?y",
+                "?x <http://e/p> ?x",
+                "?x ?y <http://e/n7>",
+            ] {
+                let text = format!("SELECT * {from} WHERE {{ {pattern} }}");
+                let query = Query::parse(&text, None).unwrap();
+                let options = QueryOptions {
+                    union_default_graph,
+                    ..QueryOptions::default()
+                };
+                let ctx = Context::new(snapshot, &options, query_dataset(&query), None);
+                let (parsed, ..) = native_pattern(&query, &options, &ctx).unwrap();
+                let GraphPattern::Project { inner, .. } = &*parsed else {
+                    panic!("a projection: {text}");
+                };
+                let GraphPattern::Bgp { patterns } = &**inner else {
+                    panic!("one pattern: {text}");
+                };
+                let scan = ctx.scan_pattern(&patterns[0]).expect("terms in the store");
+                for sort in ["x", "y"] {
+                    let sort = Variable::new_unchecked(sort);
+                    let rows = |most: Option<usize>| {
+                        let found = ctx.scan_most(&scan, Some(&sort), most).ok().expect("room");
+                        let rows: Vec<Vec<u64>> = (0..found.table.len())
+                            .map(|r| {
+                                (0..found.vars.len())
+                                    .map(|c| found.table.get(r, c))
+                                    .collect()
+                            })
+                            .collect();
+                        (found.vars, found.table.sorted_by().to_vec(), rows)
+                    };
+                    let (vars, sorted, whole) = rows(None);
+                    sizes.insert((view, text.clone(), union_default_graph), whole.len());
+                    for most in [1, 2, 64, 100, 5000] {
+                        let first = whole[..most.min(whole.len())].to_vec();
+                        compared += usize::from(whole.len() > most);
+                        if rows(Some(most)) != (vars.clone(), sorted.clone(), first) {
+                            wrong.push(format!("{view}, merged: {union_default_graph}, {text}, by {sort}: the first {most}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert!(compared > 100, "only {compared} scans were cut");
+    let all = "SELECT *  WHERE { ?x <http://e/p> ?y }";
+    let size = |view| sizes[&(view, all.to_owned(), false)];
+    assert!(size("sameAs") > size("one run"), "read over the aliases");
+}
+
 /// Whether `a` is `b` itself, not a copy.
 fn same(a: &GraphPattern, b: &GraphPattern) -> bool {
     std::ptr::eq(a, b)

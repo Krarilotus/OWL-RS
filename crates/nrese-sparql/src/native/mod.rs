@@ -165,8 +165,16 @@ type Planning<'p> =
 const NOT_COUNTED: u64 = u64::MAX;
 
 /// Rows of the first pattern in the first (and smallest) morsel of a basic graph pattern
-/// under LIMIT.
+/// under LIMIT, where the pattern is read whole.
 const MIN_MORSEL: usize = 1024;
+
+/// Under a small LIMIT the first morsel's first rows are read alone ([`Context::scan_most`]) and
+/// joined first: this many for each one wanted, at least [`MIN_HEAD`], and none where that is
+/// more than [`MAX_HEAD`]. Read row by row, they cost up to a hundredth of a page they don't
+/// fill, whose first pattern is then read whole.
+const HEAD_ROWS: usize = 2;
+const MIN_HEAD: usize = 64;
+const MAX_HEAD: usize = 256;
 
 /// Rows a streamed LIMIT of one pattern reads at a time ([`Context::limited_scan`]).
 const LIMIT_CHUNK: usize = 4096;
@@ -3700,6 +3708,19 @@ impl<'a> Context<'a> {
                 .into_iter()
                 .find(|v| scans[i].vars().contains(v))
         });
+        // Under a small LIMIT the first pattern's first rows may do: read alone, and the whole
+        // pattern only where they don't. Only where the first morsel probes the other patterns:
+        // its first rows then cost what they cost in it, and none is joined twice; where it
+        // would scan them, they would cost that and the probes. (By three morsels, so that the
+        // patterns are large enough beside a head read for nothing.)
+        let probes = |i: &usize| self.index_join(3 * MIN_MORSEL, counts[*i]);
+        let head = limit
+            .and_then(|limit| limit.checked_mul(HEAD_ROWS))
+            .filter(|&rows| rows <= MAX_HEAD && order.len() > 1 && order.iter().all(probes))
+            .filter(|_| !self.as_written && ranged[first].is_none())
+            .filter(|_| !scans[first].vars().is_empty())
+            .map(|rows| rows.max(MIN_HEAD));
+        let mut partial = false;
         // The buffer, if kept: the first two steps' result (their join on their one variable
         // is the intersection of their lists).
         let buffer = if reused.is_none() {
@@ -3733,7 +3754,11 @@ impl<'a> Context<'a> {
                     (None, Some(List { values, held, .. })) => {
                         self.read_solutions(&scans[first], values, held)?
                     }
-                    (None, None) => self.scan(&scans[first], join_var.as_ref())?,
+                    (None, None) => {
+                        let rows = self.scan_most(&scans[first], join_var.as_ref(), head)?;
+                        partial = head.is_some_and(|head| rows.table.len() >= head);
+                        rows
+                    }
                 };
                 if self.trace.is_some() {
                     let operator = if ranged[first].is_some() {
@@ -3858,7 +3883,7 @@ impl<'a> Context<'a> {
             limited(detail, result.table.len(), start);
             return Ok(result);
         }
-        if result.table.len() <= MIN_MORSEL {
+        if result.table.len() <= MIN_MORSEL && !partial {
             return join_rest(result, filters, joined, false);
         }
         // Caller-side steps (D16-579): each morsel is charged before it is copied, and the
@@ -3870,7 +3895,30 @@ impl<'a> Context<'a> {
         let mut applied = None;
         let mut failed = None;
         // At least one morsel, LIMIT 0 too: the parts' variables come from its joins.
-        while from < result.table.len() && (parts.is_empty() || rows < limit) {
+        loop {
+            // The head brought too few: the whole pattern, whose first rows it is.
+            if partial && from == result.table.len() && (parts.is_empty() || rows < limit) {
+                partial = false;
+                let whole = self
+                    .scan(&scans[first], join_var.as_ref())
+                    .and_then(|whole| self.filter_bound(whole, &mut given.clone()));
+                match whole {
+                    Ok(whole) => {
+                        if self.trace.is_some() {
+                            let detail = format!("{} (whole)", triples[first]);
+                            self.note("scan", detail, estimate(0), whole.table.len(), start);
+                        }
+                        self.consumed(std::mem::replace(&mut result, whole));
+                    }
+                    Err(error) => {
+                        failed = Some(error);
+                        break;
+                    }
+                }
+            }
+            if !parts.is_empty() && (from >= result.table.len() || rows >= limit) {
+                break;
+            }
             let to = (from + size).min(result.table.len());
             // The copy lives beside the first table: charged before it is made.
             let morsel = self.made(result.table.bytes_for_rows(to - from), || {
@@ -3905,9 +3953,16 @@ impl<'a> Context<'a> {
                 rows => (limit.saturating_sub(rows) as f64 * from as f64 / rows as f64 * 1.25)
                     .ceil() as usize,
             };
-            size = wanted.clamp(MIN_MORSEL, size.saturating_mul(8));
+            // After a head, the rest of the first morsel.
+            size = match MIN_MORSEL.checked_sub(from) {
+                Some(rest) if rest > 0 => rest,
+                _ => wanted.clamp(MIN_MORSEL, size.max(MIN_MORSEL).saturating_mul(8)),
+            };
         }
-        let first_rows = result.table.len();
+        let first_rows = match partial {
+            true => counts[first] as usize,
+            false => result.table.len(),
+        };
         // Its rows are in the morsels or not wanted: the first table goes, and its charge.
         self.consumed(result);
         if let Some(error) = failed {
@@ -5128,12 +5183,23 @@ impl<'a> Context<'a> {
 
     /// Scans one pattern into a table, sorted on `sort_var` first when some permutation can.
     fn scan(&self, scan: &ScanPattern, sort_var: Option<&Variable>) -> NativeResult<Solutions> {
+        self.scan_most(scan, sort_var, None)
+    }
+
+    /// [`Self::scan`], or only its first `most` rows: the same rows in the same order, which the
+    /// permutation gives both ways.
+    fn scan_most(
+        &self,
+        scan: &ScanPattern,
+        sort_var: Option<&Variable>,
+        most: Option<usize>,
+    ) -> NativeResult<Solutions> {
         let pattern = scan.quad_pattern();
         let permutation = scan.permutation_for(sort_var);
         let vars = scan.vars();
         let merged = scan.merged();
         // One run, no deletions, nothing to merge: whole columns, decoded a block at a time.
-        if !merged && !scan.repeats_variable() {
+        if most.is_none() && !merged && !scan.repeats_variable() {
             let mut components = [0usize; 4];
             let mut n_components = 0usize;
             for i in 0..4 {
@@ -5193,6 +5259,7 @@ impl<'a> Context<'a> {
             .scan_sorted_in(self.model, &pattern, permutation)
             .expect("permutation_for returns a usable permutation");
         let mut previous: Option<[u64; 3]> = None;
+        let mut kept = 0usize;
         'quads: for (n, quad) in quads.enumerate() {
             if n % (1 << 16) == 0 {
                 self.check()?;
@@ -5223,6 +5290,10 @@ impl<'a> Context<'a> {
             columns
                 .push_row(&row)
                 .map_err(QueryEvaluationError::MemoryLimit)?;
+            kept += 1;
+            if most == Some(kept) {
+                break;
+            }
         }
         let (table, held) = columns
             .into_table()
