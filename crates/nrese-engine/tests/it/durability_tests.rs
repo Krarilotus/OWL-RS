@@ -794,6 +794,7 @@ fn background_checkpoints_bound_the_wal() {
     let config = EngineConfig {
         background_maintenance: true,
         durability: DurabilityConfig {
+            format: nrese_engine::StoreFormat::AsFound,
             wal_segment_bytes: 512,
             checkpoint_after_wal_bytes: 2048,
             sync: SyncPolicy::OsBuffered,

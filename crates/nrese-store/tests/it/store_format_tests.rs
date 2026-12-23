@@ -139,6 +139,7 @@ fn an_older_store_is_raised_once() {
             let mut seen = Vec::new();
             for _ in 0..2 {
                 let store = open(dir.path());
+                store.settle().expect("settled");
                 let files = std::fs::read_dir(dir.path().join("wal")).expect("a log");
                 seen.push((
                     formats(dir.path()).0,
