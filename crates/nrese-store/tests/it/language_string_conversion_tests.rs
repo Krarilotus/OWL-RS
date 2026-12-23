@@ -23,6 +23,8 @@ use nrese_store::{
     ShaclValidationRequest, StoreConfig, StoreService,
 };
 
+use crate::support::Writes as _;
+
 const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 
 fn iri(name: &str) -> NamedNode {
@@ -155,11 +157,7 @@ fn every_statement_holds_the_plain_string_after_a_writable_open() {
             Literal::new_language_tagged_literal_unchecked("x", "en"),
         ),
         quad("s5", "p", directional),
-        quad(
-            "s6",
-            "p",
-            Literal::new_typed_literal("x", Datatype::new(xsd::TOKEN.into_owned()).unwrap()),
-        ),
+        quad("s6", "p", Literal::new_typed_literal("x", xsd::TOKEN)),
         blank,
     ];
     written(dir.path(), &quads);
@@ -328,7 +326,7 @@ fn a_shape_that_refuses_the_plain_string_does_not_keep_the_store_shut() {
             &CancellationToken::new(),
         )
         .expect("a validation");
-    let results = validation.report.results_text();
+    let results = validation.results_text();
     assert_eq!(results.len(), 1, "{results:#?}");
     assert_eq!(results[0].value.as_deref(), Some("\"x\""));
     let done = StoreService::new(StoreConfig {
