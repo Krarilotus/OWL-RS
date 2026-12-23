@@ -450,7 +450,7 @@ Nothing of a request refused with a `4xx` status is applied, except that a refus
 Errors use `application/problem+json` ([RFC 9457](https://www.rfc-editor.org/rfc/rfc9457)),
 including framework errors such as a missing route or an unsupported method. The body has
 `type`, `title`, `status`, `detail` and `request_id`. The response's `x-request-id`
-header and the server's log carry the same id. In an answer with a problem document, a
+header carries the same id. In an answer with a problem document, a
 client's own `x-request-id` holding a byte from 0x80 up, which the document can't carry, is
 replaced in the header and in `request_id` alike by an id the server makes; an answer
 without one (a `HEAD` request's, or one the route answers as plain text) keeps the client's.
@@ -521,7 +521,7 @@ x-request-id: <id>
 (The body is shown formatted; the server sends it on one line, its fields possibly in another order.)
 
 - It means the server couldn't parse the query. Nothing ran and nothing changed. `detail` gives the place (line 1, column 24 is the `}`) and what the parser expected there: the pattern `?x a` has no object.
-- To fix it, complete the triple pattern, for example `SELECT ?x WHERE { ?x a ?type }`. Other 400s name their cause in `detail` the same way; `request_id` finds the request in the server's log.
+- To fix it, complete the triple pattern, for example `SELECT ?x WHERE { ?x a ?type }`. Other 400s name their cause in `detail` the same way.
 - To check the fix, send the corrected query; it answers `200` (on an empty store `{"head":{"vars":["x"]},"results":{"bindings":[]}}`):
 
   ```bash
