@@ -148,3 +148,110 @@ pub(crate) fn ontology_with(
     }
     lines
 }
+
+/// Which graphs a dataset's schema stands in ([`random_dataset`]).
+#[allow(dead_code, reason = "each crate that includes this file uses its part")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SchemaIn {
+    /// The default graph, all of it; only statements about individuals stand elsewhere.
+    DefaultGraph,
+    /// Any graph, each statement of its own, a list's cells apart.
+    AnyGraph,
+}
+
+/// A statement as [`random_ontology`] writes it, and its graph: `ex:g1`, `ex:g2` or the default.
+#[allow(dead_code, reason = "each crate that includes this file uses its part")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Placed {
+    pub graph: Option<&'static str>,
+    pub statement: String,
+}
+
+impl std::fmt::Display for Placed {
+    /// TriG, given the prefixes; blank nodes of one document are the same in every graph.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.graph {
+            Some(graph) => write!(f, "{graph} {{ {} }}", self.statement),
+            None => write!(f, "{} .", self.statement),
+        }
+    }
+}
+
+/// A [`random_ontology`] with [`equivalence_cycles`] among its statements, each statement in the
+/// default graph, in one of two named ones, or in two graphs at once.
+#[allow(dead_code, reason = "each crate that includes this file uses its part")]
+pub(crate) fn random_dataset(
+    next: &mut dyn FnMut(usize) -> usize,
+    schema: SchemaIn,
+) -> Vec<Placed> {
+    let mut statements = random_ontology(next);
+    for statement in equivalence_cycles(next) {
+        statements.insert(next(statements.len() + 1), statement);
+    }
+    let mut placed = Vec::new();
+    for statement in statements {
+        let data = statement.starts_with("ex:i");
+        let graphs: &[Option<&'static str>] = match data || schema == SchemaIn::AnyGraph {
+            false => &[None],
+            true => match next(6) {
+                0 | 1 => &[None],
+                2 => &[Some("ex:g1")],
+                3 => &[Some("ex:g2")],
+                4 => &[Some("ex:g1"), Some("ex:g2")],
+                _ => &[None, Some("ex:g1")],
+            },
+        };
+        placed.extend(graphs.iter().map(|&graph| Placed {
+            graph,
+            statement: statement.clone(),
+        }));
+    }
+    placed
+}
+
+/// One or two cycles that make two or three of [`random_ontology`]'s classes, or of its
+/// properties, equivalent: each stated equivalent to the next, or included in the next and the
+/// last in the first.
+#[allow(dead_code, reason = "each crate that includes this file uses its part")]
+pub(crate) fn equivalence_cycles(next: &mut dyn FnMut(usize) -> usize) -> Vec<String> {
+    let mut statements = Vec::new();
+    for _ in 0..1 + next(2) {
+        let (name, count, axioms) = [
+            ("C", 5, ["owl:equivalentClass", "rdfs:subClassOf"]),
+            ("p", 4, ["owl:equivalentProperty", "rdfs:subPropertyOf"]),
+        ][next(2)];
+        let mut names: Vec<String> = (0..count).map(|n| format!("ex:{name}{n}")).collect();
+        let members: Vec<String> = (0..2 + next(2))
+            .map(|_| names.swap_remove(next(names.len())))
+            .collect();
+        let inclusions = next(2);
+        // Inclusions need the one that closes the cycle; equivalences are symmetric without it.
+        let open = usize::from(inclusions == 0 && next(2) == 0);
+        for n in 0..members.len() - open {
+            let (one, other) = (&members[n], &members[(n + 1) % members.len()]);
+            statements.push(format!("{one} {} {other}", axioms[inclusions]));
+        }
+    }
+    statements
+}
+
+/// `names`, each once, in an order drawn from `seed`: to be interned before the first statement, so
+/// that ids don't follow the order in which the statements name their terms. A name's place depends
+/// on the seed and the name alone, so fewer names keep their order.
+#[allow(dead_code, reason = "each crate that includes this file uses its part")]
+pub(crate) fn drawn_order<T: ToString>(names: impl IntoIterator<Item = T>, seed: u64) -> Vec<T> {
+    let mut placed = std::collections::BTreeMap::new();
+    for name in names {
+        let text = name.to_string();
+        let mut key = text
+            .bytes()
+            .fold(seed ^ 0xcbf2_9ce4_8422_2325, |key, byte| {
+                (key ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+            });
+        // Names that differ in their last letter alone would stand together otherwise.
+        key = (key ^ (key >> 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        key ^= key >> 29;
+        placed.entry((key, text)).or_insert(name);
+    }
+    placed.into_values().collect()
+}
