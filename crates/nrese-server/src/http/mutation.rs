@@ -80,6 +80,11 @@ pub(super) fn publication_headers(
     headers
 }
 
+/// What a write refused for an untagged language string can do instead.
+const OLDER_FILE: &str = "If an earlier version exported this document, `nrese-server load` \
+     and `POST …/import` read it from RDF/XML, JSON-LD and Binary RDF, and `POST …/restore` from \
+     an N-Quads backup, with the plain string in this literal's place.";
+
 /// The HTTP status of a failed mutation, including conflicts with the repository's state.
 /// The store classifies its errors ([`StoreError::is_request_error`]); the transport only
 /// maps the classes, so every mutation kind reports a storage failure the same way.
@@ -111,6 +116,8 @@ fn map_error(policy: &PolicyConfig, error: MutationError, timeout_message: &str)
                 ApiError::internal(format!("{} failed: {source}", kind_name(kind)))
             } else if matches!(source, StoreError::SparqlSyntax(_)) {
                 policy.bad_request_for_sparql_parse_error(source.to_string())
+            } else if source.is_untagged_language_string() {
+                ApiError::bad_request(format!("{source}. {OLDER_FILE}"))
             } else {
                 ApiError::bad_request(source.to_string())
             }

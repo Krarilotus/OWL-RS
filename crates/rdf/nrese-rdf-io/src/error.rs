@@ -80,6 +80,12 @@ impl RdfSyntaxError {
         self.0.too_deep
     }
 
+    /// Whether the input has a language string without its language tag, which a repairing parser
+    /// reads ([`crate::RdfParser::repairing`]). Every reader's message says so in these words.
+    pub fn is_untagged_language_string(&self) -> bool {
+        self.0.message.contains("without a language tag")
+    }
+
     /// The error with its location's offset only: no line or column it doesn't know.
     pub(crate) fn without_lines(mut self) -> Self {
         self.0.lines = false;

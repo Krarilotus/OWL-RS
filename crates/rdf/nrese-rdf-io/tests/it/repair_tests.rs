@@ -85,6 +85,28 @@ fn every_format_gives_the_plain_string_and_reports_the_statement() {
     }
 }
 
+/// Spec: without the option every format refuses the literal, and the error says that this is
+/// why; another syntax error doesn't.
+#[test]
+fn a_refusal_says_that_the_language_tag_is_missing() {
+    let refusal = |format: RdfFormat, document: &[u8]| {
+        let read = RdfParser::from_format(format).for_slice(document);
+        match read.map(Result::err).find_map(|error| error) {
+            Some(RdfParseError::Syntax(error)) => error,
+            other => panic!("{format}: {other:?}"),
+        }
+    };
+    for format in RdfFormat::ALL {
+        for datatype in [rdf::LANG_STRING, rdf::DIR_LANG_STRING] {
+            let literal = Literal::new_typed_literal("x", Datatype::stored(datatype.into_owned()));
+            let error = refusal(format, &written(format, &quads(literal.into())));
+            assert!(error.is_untagged_language_string(), "{format}: {error}");
+        }
+        let error = refusal(format, b"<not a document");
+        assert!(!error.is_untagged_language_string(), "{format}: {error}");
+    }
+}
+
 /// Spec: the literal is found inside triple terms.
 #[test]
 fn a_literal_inside_a_triple_term_is_repaired() {

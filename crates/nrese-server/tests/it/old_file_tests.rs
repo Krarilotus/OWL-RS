@@ -5,6 +5,10 @@
 use std::path::Path;
 use std::process::Command;
 
+use axum::body::{Body, to_bytes};
+use axum::http::{Request, StatusCode, header};
+use tower::util::ServiceExt;
+
 use super::upgrade_tests::{Server, configure};
 
 const LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString";
@@ -127,5 +131,78 @@ async fn a_server_starts_with_the_ontology_file_it_had() -> Result<(), Box<dyn s
     let output = server.output();
     let warned = |line: &&str| line.contains("WARN") && line.contains(LANG_STRING);
     assert_eq!(output.lines().filter(warned).count(), 1, "{output}");
+    Ok(())
+}
+
+/// Spec: every route of an ordinary write refuses the document with 400, and says how a file an
+/// earlier version exported is read instead; another syntax error's answer doesn't. Nor does the
+/// quarantine record of a load that kept such a statement: it was such a load.
+#[tokio::test]
+async fn a_refused_write_names_the_way_to_load_an_older_file()
+-> Result<(), Box<dyn std::error::Error>> {
+    let app = super::support::test_app()?;
+    let send = |method: &str, uri: &str, media: &str, body: String| {
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, media)
+            .body(Body::from(body));
+        let app = app.clone();
+        async move {
+            let response = app
+                .oneshot(request.expect("a request"))
+                .await
+                .expect("an answer");
+            let location = response.headers().get(header::LOCATION).cloned();
+            let location = location.map(|at| at.to_str().expect("a path").to_owned());
+            let status = response.status();
+            let body = to_bytes(response.into_body(), 1 << 20)
+                .await
+                .expect("a body");
+            let text = String::from_utf8(body.to_vec()).expect("UTF-8");
+            (status, text, location)
+        }
+    };
+    let xml = "application/rdf+xml";
+    let malformed = || "<rdf:RDF".to_owned();
+    for (method, uri) in [
+        ("POST", "/repositories/nrese/statements"),
+        ("PUT", "/repositories/nrese/statements"),
+        ("PUT", "/dataset/data?default"),
+        ("POST", "/dataset/data?default"),
+        ("POST", "/dataset/tell"),
+    ] {
+        for (document, names) in [(rdf_xml(LANG_STRING), true), (malformed(), false)] {
+            let (status, text, _) = send(method, uri, xml, document).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {uri}: {text}");
+            assert_eq!(text.contains("/import"), names, "{method} {uri}: {text}");
+        }
+    }
+    let (status, text, location) = send(
+        "POST",
+        "/repositories/nrese/transactions",
+        xml,
+        String::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{text}");
+    let transaction = location.ok_or("a transaction")?;
+    let transaction = &transaction[transaction.find("/repositories").ok_or("its path")?..];
+    let add = format!("{transaction}?action=ADD");
+    let (status, text, _) = send("PUT", &add, xml, rdf_xml(LANG_STRING)).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let commit = format!("{transaction}?action=COMMIT");
+    let (status, text, _) = send("PUT", &commit, xml, String::new()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+    assert!(text.contains("/import"), "{text}");
+
+    let import = format!("{REPOSITORY}/import");
+    let lines = backup(LANG_STRING);
+    let (status, text, _) = send("POST", &import, "application/n-quads", lines).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let report: serde_json::Value = serde_json::from_str(&text)?;
+    let reason = report["examples"][0]["reason"].as_str().ok_or("a record")?;
+    assert!(reason.contains("without a language tag"), "{reason}");
+    assert!(!reason.contains("/import"), "{reason}");
     Ok(())
 }
