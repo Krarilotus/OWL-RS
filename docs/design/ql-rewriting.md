@@ -137,8 +137,9 @@ variable predicate, a call without its word) or where a list beside a call has a
 tail: its search triples and list cells stay, and none of their variables counts as bound. In a
 pattern without a search every triple is an ordinary one, a stored score too. Where a branch makes
 a search's variable one with another, the search's stands for both; where it makes it one with a
-constant, or with a variable of a search too, the search is a pattern of its own there, joined with
-the rest: it may leave the variable unbound.
+constant, or with a variable of a search too, the triples connected with that term are a pattern of
+their own there, joined with the search, which may leave the variable unbound; the others stay with
+the search, whose hits restrict them.
 
 **Tree witnesses** (Kikot et al.), per basic graph pattern: a connected set `tᵢ` of the
 pattern's existential variables (blank nodes, and variables nothing outside the pattern

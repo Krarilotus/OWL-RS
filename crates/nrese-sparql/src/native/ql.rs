@@ -344,18 +344,8 @@ fn taken(
         let GraphPattern::Bgp { patterns } = &**input else {
             continue;
         };
-        let (mut stay, mut left) = parted(patterns.clone());
-        let (mut reached, mut out) = (labels.clone(), Vec::new());
-        loop {
-            let near = |t: &TriplePattern| touched(t).iter().any(|v| reached.contains(v));
-            let (now, far): (Vec<_>, Vec<_>) = left.into_iter().partition(near);
-            left = far;
-            if now.is_empty() {
-                break;
-            }
-            reached.extend(now.iter().flat_map(touched));
-            out.extend(now);
-        }
+        let (mut stay, left) = parted(patterns.clone());
+        let (out, left) = connected(left, labels.clone());
         if out.iter().flat_map(touched).any(|v| not.contains(&v)) {
             return None;
         }
@@ -367,6 +357,24 @@ fn taken(
         GraphPattern::Bgp { patterns: out }
     };
     Some(parts.into_iter().map(take).collect())
+}
+
+/// `triples` that shared variables connect with one of `reached`, and the others.
+fn connected(
+    mut triples: Vec<TriplePattern>,
+    mut reached: HashSet<Variable>,
+) -> (Vec<TriplePattern>, Vec<TriplePattern>) {
+    let mut out = Vec::new();
+    loop {
+        let near = |t: &TriplePattern| touched(t).iter().any(|v| reached.contains(v));
+        let (now, far): (Vec<_>, Vec<_>) = triples.into_iter().partition(near);
+        triples = far;
+        if now.is_empty() {
+            return (out, triples);
+        }
+        reached.extend(now.iter().flat_map(touched));
+        out.extend(now);
+    }
 }
 
 /// The triples of a group's `inputs` that are connected with one of `labels` made one basic
@@ -1697,11 +1705,33 @@ impl Rewriter<'_> {
                 }
             }
         }
+        let (own, other): (Vec<_>, Vec<_>) =
+            branch.merged.iter().copied().partition(|(v, _)| ours(*v));
+        if apart {
+            // What nothing connects with those terms stays with the search, which may restrict it.
+            let equal: Vec<_> = own.iter().map(|(_, to)| self.term(*to, names)).collect();
+            let near = |t: &TriplePattern| equal.contains(&t.subject) || equal.contains(&t.object);
+            let (first, others): (Vec<_>, Vec<_>) = triples.into_iter().partition(near);
+            let (rest, far) = connected(others, first.iter().flat_map(touched).collect());
+            triples = [first, rest].concat();
+            searches.extend(far);
+        }
         let mut pattern = GraphPattern::join_all(
             std::iter::once(GraphPattern::Bgp { patterns: triples })
                 .chain(unions)
                 .collect(),
         );
+        let bind = |pattern: GraphPattern, (v, to): (u32, QTerm)| match (
+            &names.terms[v as usize],
+            value(to),
+        ) {
+            (TermPattern::Variable(v), Some(to)) => pattern.extend(v.clone(), to),
+            _ => pattern,
+        };
+        if apart {
+            let rest = own.into_iter().fold(pattern, bind);
+            pattern = GraphPattern::join_all(vec![GraphPattern::Bgp { patterns: searches }, rest]);
+        }
         for expr in individuals {
             pattern = GraphPattern::Filter {
                 expr,
@@ -1709,18 +1739,10 @@ impl Rewriter<'_> {
             };
         }
         // The variables the context reads that this branch made one with another term.
-        for &(v, to) in &branch.merged {
-            if cq.existential[v as usize] && !ours(v) {
-                continue;
-            }
-            let TermPattern::Variable(variable) = &names.terms[v as usize] else {
-                continue;
-            };
-            if let Some(expression) = value(to) {
-                pattern = pattern.extend(variable.clone(), expression);
-            }
-        }
-        GraphPattern::join_all(vec![GraphPattern::Bgp { patterns: searches }, pattern])
+        let read = other
+            .into_iter()
+            .filter(|(v, _)| !cq.existential[*v as usize]);
+        read.fold(pattern, bind)
     }
 
     fn triple(&self, atom: &Atom, names: &Names<'_>) -> TriplePattern {
