@@ -342,7 +342,7 @@ pub(super) fn is_written(pattern: &GraphPattern) -> bool {
 }
 
 /// Whether `t` is no statement in a search's vocabulary.
-fn plain(t: &TriplePattern) -> bool {
+pub(super) fn plain(t: &TriplePattern) -> bool {
     !matches!(&t.predicate, NamedNodePattern::NamedNode(p)
         if super::search::names_search(p.as_str()))
 }

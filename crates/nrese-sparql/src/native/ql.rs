@@ -30,7 +30,7 @@ use nrese_sparql_syntax::term::{NamedNodePattern, TermPattern, TriplePattern};
 use nrese_sparql_syntax::visit::Node;
 
 use self::groups::{
-    as_bound, as_variables, ends, entered, free, holds, is_written, opened, shared_blanks,
+    as_bound, as_variables, ends, entered, free, holds, is_written, opened, plain, shared_blanks,
 };
 use super::{exists, pushdown, search};
 use crate::GraphAccess;
@@ -1072,13 +1072,20 @@ impl Rewriter<'_> {
     fn query(&self, patterns: &[TriplePattern], needed: &Needed) -> (Cq, Vec<TermPattern>) {
         // What a search takes, or could, stays as written, its blank nodes too: the rest of the
         // pattern names them as the variables they stand for.
-        let (free, ends) = match self.searches {
-            true => (free(patterns, &self.open), ends(patterns, &self.open)),
-            false => (vec![true; patterns.len()], Vec::new()),
-        };
         let stands = |t: &TermPattern| match t {
             TermPattern::BlankNode(b) => Some(internal::blank_variable(b)),
             _ => None,
+        };
+        let searched = |t: &TriplePattern| !plain(t) || self.open.contains(t);
+        let searches = self.searches && patterns.iter().any(searched);
+        let free = match searches {
+            true => free(patterns, &self.open),
+            false => vec![true; patterns.len()],
+        };
+        let blank = |t: &TriplePattern| stands(&t.subject).or(stands(&t.object)).is_some();
+        let ends = match searches && patterns.iter().any(blank) {
+            true => ends(patterns, &self.open),
+            false => Vec::new(),
         };
         let kept: HashSet<Variable> = (ends.into_iter())
             .filter_map(|(free, end)| stands(end).filter(|_| !free))
