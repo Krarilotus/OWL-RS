@@ -371,6 +371,12 @@ query: SELECT ?l WHERE { ?l <http://www.bigdata.com/rdf/search#search> "alpha", 
 kept: ?l
 hand: none
 
+name: a score of a variable the rewriting makes one with a search's
+data: :a a :C ; :label "alpha" . :s :label "alpha" ; a :C .
+query: SELECT ?x ?z ?r WHERE { ?x <http://www.ontotext.com/owlim/lucene#idx> "alpha" ; :p _:m . ?z :p _:m ; <http://www.ontotext.com/owlim/lucene#score> ?r }
+kept: ?x ?z ?r
+hand: none
+
 name: a label on both sides of a BIND that reads what a search certainly binds, in an OPTIONAL
 data: :a a :C ; :label "alpha" .
 query: SELECT ?s ?hit WHERE { VALUES ?s { :a } OPTIONAL { { ?s <http://jena.apache.org/text#query> "alpha" } UNION { VALUES ?s { :a } } ?x :p _:m . BIND(sameTerm(?s, ?x) AS ?z) ?s :p _:m } BIND(IF(BOUND(?z), :yes, :no) AS ?hit) }

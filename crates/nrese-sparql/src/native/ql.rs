@@ -1575,7 +1575,14 @@ impl Rewriter<'_> {
         cq: &Cq,
     ) -> GraphPattern {
         let merged = |v: u32| branch.merged.iter().find(|(m, _)| *m == v).map(|(_, t)| *t);
+        let value = |t: QTerm| match self.term(t, names) {
+            TermPattern::Variable(w) => Some(Expression::Variable(w)),
+            TermPattern::NamedNode(n) => Some(Expression::NamedNode(n)),
+            TermPattern::Literal(l) => Some(Expression::Literal(l)),
+            _ => None,
+        };
         let free = free(patterns);
+        let (own, bound) = super::search::taken(patterns);
         let mut triples = Vec::new();
         let mut unions = Vec::new();
         // Terms that must be individuals: no literal (`Part::Top`); and the predicates kept
@@ -1604,13 +1611,25 @@ impl Rewriter<'_> {
                     }
                     _ => {}
                 },
+                // A search's triple stays as written: a variable it binds that this branch made one
+                // with another term is compared with it.
+                Part::Atom(Atom::Other(n, _)) if !free[*n] => {
+                    for variable in super::triple_variables(&patterns[*n]) {
+                        let term = TermPattern::Variable(variable.clone());
+                        let at = names.terms.iter().position(|t| *t == term);
+                        let to = at.and_then(|at| merged(at as u32)).and_then(value);
+                        if let Some(to) = to.filter(|_| !own[*n] || bound.contains(&variable)) {
+                            let same = Expression::Variable(variable.clone());
+                            individuals.push(Expression::SameTerm(Box::new(same), Box::new(to)));
+                            kept.push(variable);
+                        }
+                    }
+                    triples.push(patterns[*n].clone());
+                }
                 Part::Atom(Atom::Other(n, _)) => {
-                    // Kept as written, with the variables this branch made one replaced; but no
-                    // blank node a search reads.
-                    let read = !free[*n];
+                    // Kept as written, with the variables this branch made one replaced.
                     let replace = |t: &TermPattern| -> TermPattern {
-                        let blank = read && matches!(t, TermPattern::BlankNode(_));
-                        match names.terms.iter().position(|x| x == t && !blank) {
+                        match names.terms.iter().position(|x| x == t) {
                             Some(v) => match merged(v as u32) {
                                 Some(to) => self.term(to, names),
                                 None => names.term(v as u32),
@@ -1619,34 +1638,11 @@ impl Rewriter<'_> {
                         }
                     };
                     let triple = &patterns[*n];
-                    let written = triple.predicate.clone();
-                    let triple = TriplePattern {
+                    triples.push(TriplePattern {
                         subject: replace(&triple.subject),
-                        predicate: match &triple.predicate {
-                            NamedNodePattern::Variable(v) => {
-                                match replace(&TermPattern::Variable(v.clone())) {
-                                    TermPattern::Variable(v) => NamedNodePattern::Variable(v),
-                                    TermPattern::NamedNode(n) => NamedNodePattern::NamedNode(n),
-                                    _ => triple.predicate.clone(),
-                                }
-                            }
-                            p => p.clone(),
-                        },
+                        predicate: triple.predicate.clone(),
                         object: replace(&triple.object),
-                    };
-                    // Only a predicate the rewriting put in: one the query writes stays.
-                    match written {
-                        NamedNodePattern::Variable(v) => match stored(triple, || v.clone()) {
-                            (triple, Some(bound)) => {
-                                // The query's own variable, kept: bound here, not after.
-                                individuals.push(bound);
-                                kept.push(v);
-                                triples.push(triple);
-                            }
-                            (triple, None) => triples.push(triple),
-                        },
-                        _ => triples.push(triple),
-                    }
+                    });
                 }
                 Part::Atom(atom) => {
                     let (triple, bound) = stored(self.triple(atom, names), made);
@@ -1698,13 +1694,9 @@ impl Rewriter<'_> {
             if kept.contains(variable) {
                 continue;
             }
-            let expression = match self.term(to, names) {
-                TermPattern::Variable(w) => Expression::Variable(w),
-                TermPattern::NamedNode(n) => Expression::NamedNode(n),
-                TermPattern::Literal(l) => Expression::Literal(l),
-                _ => continue,
-            };
-            pattern = pattern.extend(variable.clone(), expression);
+            if let Some(expression) = value(to) {
+                pattern = pattern.extend(variable.clone(), expression);
+            }
         }
         pattern
     }
