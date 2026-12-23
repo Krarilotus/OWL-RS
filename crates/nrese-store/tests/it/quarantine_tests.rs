@@ -843,3 +843,49 @@ fn rdf_xml_broken_inside_a_bad_element_stops_the_load() {
     assert_eq!(store.stats().unwrap().quad_count, 0);
     assert_eq!(store.quarantine().open_count(), 0);
 }
+
+/// The count a load reports is the count it lost: what the corrected file loads more. An element
+/// or statement skipped for one bad term takes its other statements with it. A table, a case a
+/// line: the file's name, the document around a statement, the statement, what is wrong in it and
+/// what is right.
+#[rustfmt::skip]
+#[test]
+fn a_load_reports_as_many_statements_as_it_lost() {
+    let xml = |s: &str| format!(r#"<r:RDF xml:base="urn:x:" xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:e="urn:e:"><r:Description r:about="urn:a" e:p="1"/>{s}<e:C r:about="urn:z"/></r:RDF>"#);
+    let turtle = |s: &str| format!("@prefix e: <urn:e:> .\ne:a e:p 1 .\n{s}\ne:z a e:C .\n");
+    let trig = |s: &str| format!("@prefix e: <urn:e:> .\ne:g {{ e:a e:p 1 . {s} e:z a e:C . }}\n");
+    let json = |s: &str| format!(r#"[{{"@id": "urn:a", "urn:p": 1}}, {s}, {{"@id": "urn:z", "@type": "urn:C"}}]"#);
+    let context = |s: &str| format!(r#"{{"@context": {{"id": "@id", "p": "urn:p", "l": {{"@id": "urn:l", "@container": "@set"}}}}, "@graph": [{s}, {{"id": "urn:z", "p": 1}}]}}"#);
+    let quads = |s: &str| format!("<urn:a> <urn:p> \"1\" .\n{s}\n<urn:z> <urn:p> \"1\" .\n");
+    let long = format!(r#"<r:Description r:about="urn:s"><e:p r:resource="@@"/><e:q>{}</e:q><e:r>3</e:r></r:Description>"#, "long ".repeat(300_000));
+    let mut wrong = Vec::new();
+    for (name, document, statement, bad, good) in [
+        ("a.rdf", &xml as &dyn Fn(&str) -> String, r#"<r:Description r:about="urn:s"><e:p>1</e:p><e:q r:resource="@@"/><e:r>3</e:r><e:t>4</e:t></r:Description>"#, "bad iri", "urn:o"),
+        ("a.rdf", &xml, r#"<e:C r:about="@@"><e:p>1</e:p><e:q>2</e:q><e:r><e:D r:about="urn:d"/></e:r></e:C>"#, "bad iri", "urn:s"),
+        ("a.rdf", &xml, r#"<r:Description r:about="@@"/>"#, "bad iri", "urn:s"),
+        ("a.rdf", &xml, &long, "bad iri", "urn:o"),
+        ("a.ttl", &turtle, "e:s e:p 1 ; e:q 2 ; e:r <@@> .", "bad iri", "urn:o"),
+        ("a.ttl", &turtle, "e:s e:p 1, 2 ; e:q ( <@@> 3 ) ; e:r [ e:p 3 ] .", "a%&b", "urn:o"),
+        ("a.trig", &trig, "e:s e:p 1 ; e:r <@@> .", "bad iri", "urn:o"),
+        ("a.jsonld", &json, r#"{"@id": @@, "urn:p": 1, "urn:q": [2, 3]}"#, "42", r#""urn:s""#),
+        ("a.jsonld", &json, r#"{"@id": "urn:s", "urn:p": 1, "urn:q": {"@value": "2", "@type": @@}, "urn:r": 3, "urn:t": 4}"#, "5", r#""urn:D""#),
+        ("a.jsonld", &json, r#"{"@id": "urn:s", "@type": ["urn:C", @@], "urn:p": [{"@id": "urn:t", "urn:q": 1}, 2]}"#, "5", r#""urn:D""#),
+        ("a.jsonld", &context, r#"{"id": "urn:s", "p": 1, "l": [{"id": @@, "p": [1, 2]}, "3"]}"#, "42", r#""urn:t""#),
+        ("a.nt", &quads, "<urn:s> <urn:p> <@@> .", "bad iri", "urn:o"),
+    ] {
+        let inserted = |text: &str| {
+            let dir = tempdir().unwrap();
+            let file = dir.path().join(name);
+            fs::write(&file, document(&statement.replace("@@", text))).unwrap();
+            let store = StoreService::new(StoreConfig::in_memory()).unwrap();
+            load(&store, &[&file], GraphTarget::DefaultGraph)
+        };
+        let (report, corrected) = (inserted(bad), inserted(good));
+        assert_eq!(corrected.quarantined, 0, "{statement:.200}");
+        let lost = corrected.inserted - report.inserted;
+        if report.quarantined != lost {
+            wrong.push(format!("{name} {statement:.120}: {} for {lost}", report.quarantined));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
