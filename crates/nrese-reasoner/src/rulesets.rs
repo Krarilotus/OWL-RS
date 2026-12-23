@@ -466,7 +466,7 @@ pub const OWL_HORST: &[&str] = &[
 /// Under the Direct Semantics that is every element; materialised, every term used as
 /// an individual: a class's member, either end of an object property, a data property's
 /// subject, a declared named individual. Without them OWL2Bench QL's q01 (`?x :knows ?y`)
-/// missed the 3,677 pairs `a :knows a` (GraphDB's 5,104 rows; office batch B, 5 October
+/// missed the 3,677 pairs `a :knows a`, each individual with itself (5 October
 /// 2026).
 pub const OWL2_QL_OWN: &str = r#"
 prp-refl-c: (?p rdf:type owl:ReflexiveProperty), (?x rdf:type ?c), (?c rdf:type owl:Class)
