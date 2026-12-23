@@ -3,7 +3,9 @@
 
 use crate::support::Writes;
 use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode, UserRules};
-use nrese_store::catalog::{Catalog, CatalogError, DEFAULT_REPOSITORY, RepositorySettings};
+use nrese_store::catalog::{
+    Catalog, CatalogError, DEFAULT_REPOSITORY, Effective, RepositorySettings,
+};
 use nrese_store::{StoreConfig, StoreService};
 use std::sync::Arc;
 
@@ -518,6 +520,54 @@ fn rules_without_a_mode_join_the_servers_mode() {
             expected,
             "opened again"
         );
+    }
+}
+
+/// A reasoning mode that doesn't exist is refused, with rules beside it too: it isn't read
+/// as no mode, which would run the rules under the server's. The default repository's stored
+/// settings are refused where a start and the commands that open no catalogue resolve them,
+/// naming the file; settings that name no mode are taken there.
+#[test]
+fn a_mode_that_does_not_exist_is_not_read_as_none() {
+    let text = "@prefix : <urn:> . { ?x :p ?y } => { ?y :q ?x } .";
+    let rules = serde_json::json!({"name": "own.n3", "format": "n3", "text": text});
+    let dir = tempfile::tempdir().expect("temp dir");
+    let config = StoreConfig::on_disk(dir.path());
+    let own = Arc::new(UserRules::n3("own.n3", text).expect("rules"));
+    for (mode, joined) in [
+        (ReasoningMode::Disabled, ReasoningMode::Custom),
+        (ReasoningMode::Rdfs, ReasoningMode::Rdfs),
+    ] {
+        let server = ReasonerConfig::for_mode(mode);
+        let store = StoreService::new(StoreConfig::in_memory()).expect("store");
+        let catalog =
+            Catalog::open(store, ReasonerService::new(server.clone())).expect("catalogue");
+        let stored = |settings: &serde_json::Value| {
+            std::fs::write(dir.path().join("repository.json"), settings.to_string())
+                .expect("written");
+            Effective::of_default(&config, &server)
+        };
+        for misspelt in [
+            serde_json::json!({"reasoning": "rdfz", "rules": rules}),
+            serde_json::json!({"reasoning": "rdfz"}),
+        ] {
+            let refused = stored(&misspelt).expect_err("refused").to_string();
+            assert!(
+                refused.contains("no reasoning mode 'rdfz'") && refused.contains("repository.json"),
+                "{mode:?}: {refused}"
+            );
+            let settings = serde_json::from_value(misspelt).expect("settings");
+            let created = catalog.create("r", settings);
+            assert!(
+                matches!(&created, Err(CatalogError::Invalid(why)) if why.contains("'rdfz'")),
+                "{mode:?}: {created:?}"
+            );
+        }
+        let absent = stored(&serde_json::json!({ "rules": rules })).expect("taken");
+        let expected = ReasonerConfig::for_mode(joined)
+            .with_rules(Some(Arc::clone(&own)))
+            .expect("a configuration");
+        assert_eq!(absent.reasoning, Some(expected), "{mode:?}");
     }
 }
 
