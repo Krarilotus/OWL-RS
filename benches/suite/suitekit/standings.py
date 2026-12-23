@@ -144,7 +144,7 @@ def render(records: list[dict], systems: dict, root: Path) -> str:
         "| Contender | Home turf: win / loss / no lead | All cases: win / loss / no lead | Answers not ok | Newest |",
         "|---|---|---|---|---|",
     ]
-    sections = []
+    sections, converted = [], []
     from . import reported as published
     by_system: dict[str, list[dict]] = defaultdict(list)
     for entry in published.load():
@@ -185,6 +185,9 @@ def render(records: list[dict], systems: dict, root: Path) -> str:
         wrong = sum(1 for e, _ in rows if e["answers"] != "ok")
         latest = max(str(r.get("started", ""))[:10] for _, r in rows)
         old = all(pre_reset(r) for _, r in rows)
+        led = [e for e, _ in rows if e.get("lead") is True]
+        if typed := sum(1 for e in led if e.get("types")):
+            converted.append(f"{system} {typed} of {len(led)}")
         lines.append(f"| {system} | {counts(turf) if turf else '-'} | {counts(rows)} | {wrong} | {latest}{PRE_RESET if old else ''} |")
         sections += ["", f"## {system}", "",
                      "| Case | Semantics | Answers | Timed | Time NRESE/them [95 %] | Verdict | Load | Memory | Run |",
@@ -203,6 +206,8 @@ def render(records: list[dict], systems: dict, root: Path) -> str:
                             f"{cell_time(e)} | **{e['verdict']}**{seen(e)} | {cell_load(e)} | {memory} | "
                             f"[{r['id']}](runs/{r['id']}.toml) ({r.get('host', '?')}, {str(r.get('commit', '?'))[:7]})"
                             f"{' ' + PRE_RESET if pre_reset(r) else ''} |")
+    if converted:
+        lines += ["", f"Wins and losses above that rest on answers with converted integers: {', '.join(converted)}."]
     catalog = registry.load(root / "benches" / "cases") if (root / "benches" / "cases").is_dir() else []
     turf = ["", "## Home turf, per contender", "",
             "The owner's bar: beat each competitor on its home turf. Per contender of "

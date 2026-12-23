@@ -72,9 +72,9 @@ Answers are compared by [suite/suitekit/answers.py](suite/suitekit/answers.py)
 one reference, never by majority. The reference is the first listed system with a complete,
 stable answer, confirmed by the next one or by a known answer (an adjudicated count, a fast
 case's own check); two references that disagree leave the query to adjudication.
-Terms compare at the contract's levels (the same datatype and value counts; the same integer in
-another integer type, a `COUNT` in `xsd:int` too, is `integer-type`: timed, the types named; the
-same number across other datatypes `deviates`: reported, not timed, not disqualifying; a decimal division needs an exact oracle, else it is `unqualified`, or `wrong`
+Terms compare at the contract's levels (the same datatype and value counts; an answer's `xsd:int` or
+`xsd:long` for an `xsd:integer`, a `COUNT` too, is `integer-type`: timed, the types named; the
+same number across datatypes otherwise `deviates`: reported, not timed, not disqualifying; a decimal division needs an exact oracle, else it is `unqualified`, or `wrong`
 where the two results' own digits rule out one quotient); the
 shared cases are [suite/fixtures/answer-levels.json](suite/fixtures/answer-levels.json). An
 unordered final `LIMIT` is checked as a legal subset of the reference's unlimited answer.

@@ -41,7 +41,7 @@ the DL performance plan ([docs/design/owl2-dl-performance.md](../docs/design/owl
   Each system is compared with one reference, never by majority, and the strict and
   the value comparison are recorded apart: an integer typed `xsd:int` where the
   reference has `xsd:integer` is a value match, timed, with its datatype difference
-  kept and named beside every verdict; a decimal, float or double for an integer isn't timed
+  kept and named beside every verdict; no other type for an integer is timed
   ([suite/suitekit/answers.py](suite/suitekit/answers.py)). Don't add an ordering to
   the measured query, or treat equal counts as complete validation. An approximate
   task declares its quality target before timing.

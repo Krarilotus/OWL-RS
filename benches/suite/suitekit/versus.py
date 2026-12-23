@@ -35,7 +35,7 @@ An entry, per case (or workload tier) and comparator:
 | `plain_client` | beside a `prompt` time: both sides' times as a plain client saw them, waits of its connection included; no ratio |
 | `verdict` | `win` (NRESE faster beyond max(10 %, spread) and 2 ms, the interval below 1), `loss` (the other way round), `tie`, or `no-verdict` (nothing timed both answered right, or `why`) |
 | `lead` | whether the win or loss may be claimed: all seven conditions hold. The standings count nothing else; an entry without the field claims nothing |
-| `types` | integers one side gives in another integer type than the reference (`xsd:int for xsd:integer: SYSTEM`): the same integers, timed, and named beside the verdict wherever it is shown |
+| `types` | integers one side writes as `xsd:int` or `xsd:long` (`xsd:int for xsd:integer: SYSTEM`): the same integers, timed, and named beside the verdict wherever it is shown |
 | `why` | why a system has no verdict whatever it answered: it reasons when it is first asked (Jena's rules), an attempt of either side was stopped, or the first condition the pair misses |
 | `load` | NRESE / comparator: the median load time, only where both sides' rows declare that it holds the same (`load time: ...` in their notes, adapters.py); else both times and what each holds, no ratio |
 | `memory` | NRESE / comparator: the median serve peak, with its kind, only where both sides' peaks are `anon-kernel` (memory in use, never cache: the owner's kind across systems, 13 Oct 2026); otherwise `refused`, naming the kinds, and no ratio (11 Nov 2026: `docker stats` counts active page cache, charged to whichever container touched a page first, and ranked engines differently on two hosts) |
@@ -51,7 +51,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 from .adapters import adapter
-from .answers import INTEGER_TYPE, TimingVerdicts, timed as answer_timed
+from .answers import TIMED, TimingVerdicts, timed as answer_timed
 from .compare import CROSS_SYSTEM_KIND, bootstrap_ratio, thin
 from .manifest import read_journal
 from .receipts import cell_key
@@ -250,7 +250,7 @@ def missed(runs: list[Path], cells: dict[str, dict | None], rows: dict[str, list
     for who, own in rows.items():
         # The leader is right on every query; the other may be wrong, or have failed where its rows say so.
         whole, lost, strange = performed(own, plan, runs_asked)
-        right, failed = {"ok", "reference", INTEGER_TYPE} | (set() if who == leader else {"wrong"}), {"incomplete", "unsupported"}
+        right, failed = {*TIMED} | (set() if who == leader else {"wrong"}), {"incomplete", "unsupported"}
         short = sorted(strange | {q for q in plan["queries"] if not (found := answered[who][q]) or not (
             q in whole and found <= right or who != leader and q in lost and found <= failed)})
         if short:

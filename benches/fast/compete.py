@@ -291,7 +291,7 @@ def summarise_suite(rows: list[dict], answered: TimingVerdicts | None = None) ->
     (`qlever (cache on)`)."""
     # Completed client counts measure throughput, not equal query answers.
     pairs = summarise([r for r in rows if not (r["task"] == "query" and r["item"].startswith("clients-"))])
-    out: dict[str, dict] = {}
+    out, judged = {}, answered or TimingVerdicts()
     for r in rows:
         system = r["system"] + (" (cache on)" if r.get("cache") == "on" else "")
         s = out.setdefault(system, {"queries": {}, "status": "ok", "notes": [], "publish": r["publish"]})
@@ -318,8 +318,8 @@ def summarise_suite(rows: list[dict], answered: TimingVerdicts | None = None) ->
         # by Oxigraph over its closure) are compared, though not timed.
         if r["task"] == "query" and r["repeat"] not in ("0", ""):
             asked = r["workload"], r["tier"], r["regime"], r["item"], r["system"]
-            q = s["queries"].setdefault(r["item"], {"ms": [], "rows": r["rows"], "executions": [], "answer": (
-                answered or TimingVerdicts()).of(*asked), "types": (answered or TimingVerdicts()).types(*asked)})
+            q = s["queries"].setdefault(r["item"], {"ms": [], "rows": r["rows"], "executions": [], "answer": judged.of(*asked),
+                                                     "types": judged.types(*asked)})
             q["executions"].append((r["run"], r["repeat"]))
             q["_cache"] = r.get("cache") or "-"
             if r["ms"]:

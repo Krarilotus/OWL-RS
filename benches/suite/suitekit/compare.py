@@ -1020,7 +1020,7 @@ def compare_pairs(base: dict[tuple, Pair], new: dict[tuple, Pair], threshold: fl
     for k in sorted(set(recorded[0]) & set(recorded[1])):
         before, after = recorded[0][k], recorded[1][k]
         if before != after:
-            worse = before == "ok" and after != "ok"
+            worse = before in ("ok", INTEGER_TYPE) and after not in ("ok", INTEGER_TYPE)
             out.add("Answers and completeness", f"- {k[4]} {k[0]} {k[1]} {k[3]}: answer verdict {before} -> {after}"
                     + ("  WORSE" if worse else ""), worse)
     return totals
