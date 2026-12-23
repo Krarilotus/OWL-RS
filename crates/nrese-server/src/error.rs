@@ -295,7 +295,8 @@ impl ApiError {
         } else {
             kind(status)
         };
-        let fault = (status == StatusCode::INTERNAL_SERVER_ERROR).then(|| Fault(detail.clone()));
+        let fault = (status == StatusCode::INTERNAL_SERVER_ERROR)
+            .then(|| Fault(logged(&detail).to_owned()));
         let mut response = problem(
             status,
             &ProblemJson {
@@ -378,6 +379,11 @@ fn incomplete_answer(answer: &nrese_store::IncompleteAnswer) -> Response {
 /// The cause of the 500 that carries it, for the log (`http::problems`).
 #[derive(Debug, Clone)]
 pub(crate) struct Fault(pub(crate) String);
+
+/// As much of a fault's `cause` as is logged: it can quote a request or the data.
+pub(crate) fn logged(cause: &str) -> &str {
+    &cause[..cause.floor_char_boundary(1024)]
+}
 
 /// Marks an error status whose body must stay as written: the plain-text profile for
 /// SPARQL parse errors, for clients that show the message as text, and the readiness

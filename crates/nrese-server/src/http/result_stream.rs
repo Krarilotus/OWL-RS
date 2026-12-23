@@ -285,9 +285,9 @@ impl ChannelWriter {
         let room = self
             .runtime
             .block_on(tokio::time::timeout_at(until, self.sender.reserve()));
-        self.start
-            .unread
-            .store(!matches!(room, Ok(Ok(_))), Ordering::Release);
+        if !matches!(room, Ok(Ok(_))) {
+            self.start.unread.store(true, Ordering::Release);
+        }
         match room {
             Ok(Ok(permit)) => {
                 if !started && !self.start.begin() {
@@ -471,6 +471,7 @@ pub async fn stream_blocking(
                     if let ApiError::Internal(detail) = &error
                         && !state.start.unread.load(Ordering::Acquire)
                     {
+                        let detail = crate::error::logged(detail);
                         tracing::error!(?detail, "an answer broke off after its head was sent");
                     }
                     Some((Err(io::Error::other(error.to_string())), None))

@@ -122,6 +122,7 @@ pub struct StoreService {
     /// What a classification answers outside OWL 2 DL ([`crate::DlConfig::outside_profile`],
     /// or the repository's own, [`Self::set_outside_profile`]).
     outside_profile: std::sync::Arc<std::sync::RwLock<crate::OutsideProfile>>,
+    role: crate::StoreRole,
     /// The latest full materialisation's report (startup, load, ruleset change).
     last_materialisation:
         std::sync::Arc<std::sync::Mutex<Option<crate::reasoning::MaterialisationReport>>>,
@@ -852,6 +853,7 @@ impl StoreService {
             lists: Default::default(),
             ql_mode: std::sync::Arc::new(std::sync::RwLock::new(ql_mode)),
             outside_profile: std::sync::Arc::new(std::sync::RwLock::new(outside_profile)),
+            role,
             last_materialisation: std::sync::Arc::default(),
             shapes_deferred: Default::default(),
             #[cfg(feature = "fault-points")]
@@ -1660,15 +1662,37 @@ impl StoreService {
         (claim.consistency(), report, quarantined)
     }
 
-    /// Logs at the start of `repository` that it is in quarantine, and why, unless a rebuild
-    /// since the store's open has.
-    pub(crate) fn log_quarantine(&self, repository: &str) {
-        let (consistency, undecided, quarantined) = self.undecided_report();
-        if quarantined && self.last_materialisation().is_none() {
-            let causes = undecided.map(|report| report.reason.causes);
-            let told = "the store is in quarantine until it is repaired";
-            tracing::error!(repository, ?consistency, ?causes, "{told}");
-        }
+    /// The one line that tells a quarantine, and why: at the end of the rebuild that finds it,
+    /// or at the start of `repository` where no rebuild since the store's open has. By the
+    /// assessment itself, as [`Self::quarantined_at`] once the rules are registered, which a
+    /// change of them does only after its rebuild. A scratch store's clash is no repository's.
+    pub(crate) fn tell_quarantine(&self, repository: Option<&str>) {
+        let rebuilt = self.last_materialisation();
+        let snapshot = self.engine.snapshot();
+        let state = Self::reasoning_state_at(&snapshot)
+            .filter(|_| self.role == crate::StoreRole::Repository)
+            .filter(|_| repository.is_none() || rebuilt.is_none());
+        let Some(state) = state else { return };
+        let (ruleset, violations) = (&state.ruleset, state.violations);
+        let (status, causes) = match PublicationBasis::ql_at(&snapshot) {
+            Some(ql) if self.ql_quarantines(ql.status()) => (ql.status(), &ql.report().causes[..]),
+            Some(_) if !ruleset.contains("+custom:") => return,
+            _ if violations == 0 => return,
+            _ => (state.consistency(), &[][..]),
+        };
+        let text = match status {
+            crate::ConsistencyStatus::Undecided { why, .. } => why.text(violations),
+            _ => "the data is inconsistent".to_owned(),
+        };
+        let violations_at_least = rebuilt.map(|report| report.violations_at_least);
+        tracing::error!(
+            repository,
+            ruleset,
+            violations,
+            violations_at_least,
+            ?causes,
+            "{text}; the store is in quarantine until it is repaired"
+        );
     }
 
     fn disposition_at(
@@ -1713,12 +1737,9 @@ impl StoreService {
 
     /// Whether an OWL 2 QL assessment that ends in `status` quarantines what it is of.
     fn ql_quarantines(&self, status: crate::ConsistencyStatus) -> bool {
-        use crate::ConsistencyStatus::{Inconsistent, Undecided};
-        match status {
-            Inconsistent { .. } => true,
-            Undecided { .. } => self.dispose(Route::Published) == Disposition::Quarantined,
-            _ => false,
-        }
+        let undecided = matches!(status, crate::ConsistencyStatus::Undecided { .. });
+        matches!(status, crate::ConsistencyStatus::Inconsistent { .. })
+            || undecided && self.dispose(Route::Published) == Disposition::Quarantined
     }
 
     fn ql_constructs(snapshot: &Snapshot) -> Option<Vec<UndecidedConstruct>> {
@@ -4365,7 +4386,6 @@ impl StoreService {
         let generation = self.supports.generation();
         // A new stack starts the rewriting anew.
         let certificate = self.certificate(state.clone(), facts, &generation, None);
-        let ql_quarantine = ql.clone().filter(|ql| self.ql_quarantines(ql.status()));
         let ql = ql.map(|ql| (ql, base.asserted_identity()));
         let receipt = self.rebuild_receipt();
         let record = self.read_basis(Some(certificate), generation, ql, None, receipt);
@@ -4390,20 +4410,6 @@ impl StoreService {
             .map_err(|source| crate::StoreError::InferencesNotRecorded(Box::new(source)))?;
         self.engine.notify_publication();
         drop(finished);
-        if let Some(why) = undecided {
-            let text = why.text(violations);
-            tracing::error!(ruleset = %rules.name(), violations_at_least, "{text}; the store is in quarantine until it is repaired");
-        } else if violations > 0 {
-            tracing::error!(
-                ruleset = %rules.name(),
-                violations,
-                violations_at_least,
-                "the data is inconsistent: the store is in quarantine until it is repaired"
-            );
-        } else if let Some(ql) = ql_quarantine {
-            let ruleset = rules.name();
-            tracing::error!(%ruleset, report = ?ql.report(), "the store is in quarantine until it is repaired");
-        }
         tracing::info!(
             ruleset = %rules.name(),
             revision = summary.revision,
@@ -4436,6 +4442,7 @@ impl StoreService {
             .last_materialisation
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = Some(report.clone());
+        self.tell_quarantine(None);
         // A rematerialisation isn't reported to the sets as commits are: readers that
         // use them would wait for a computation.
         if self.supports.in_use() {

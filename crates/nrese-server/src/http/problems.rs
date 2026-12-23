@@ -78,7 +78,8 @@ pub(crate) async fn problems(method: Method, response: Response) -> Response {
 }
 
 /// Logs a 500 under the id its answer carries: with its [`Fault`], or for one the framework
-/// answered on its own with its message, `text`. Both escaped, so that neither starts a line.
+/// answered on its own with its message, `text`, where that was read. Both escaped, so that
+/// neither starts a line.
 fn log_fault(parts: &Parts, text: &[u8]) {
     if parts.status != StatusCode::INTERNAL_SERVER_ERROR {
         return;
@@ -87,8 +88,11 @@ fn log_fault(parts: &Parts, text: &[u8]) {
         |text: &[u8]| String::from_utf8_lossy(&text[..text.len().min(MAX_LOGGED)]).into_owned();
     let id = parts.headers.get("x-request-id");
     let request_id = cut(id.map_or(b"", HeaderValue::as_bytes));
-    let fault = parts.extensions.get::<Fault>();
-    let detail = fault.map_or_else(|| cut(text), |fault| fault.0.clone());
+    let detail = match parts.extensions.get::<Fault>() {
+        Some(fault) => fault.0.clone(),
+        None if text.is_empty() => "no cause told: the answer's text isn't read".to_owned(),
+        None => cut(text),
+    };
     tracing::error!(?request_id, ?detail, "request failed on the server side");
 }
 
