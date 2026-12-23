@@ -175,6 +175,12 @@ async fn a_quarantined_servers_probes_leave_a_fault_alone_in_the_log() -> TestRe
     Ok(())
 }
 
+/// A clash of the rules by an annotation property's domain, which OWL 2 DL gives no meaning.
+const UNDECIDED_CLASH: &str = "PREFIX : <urn:ex:> PREFIX owl: <http://www.w3.org/2002/07/owl#>
+    INSERT DATA {
+        :note a owl:AnnotationProperty ; <http://www.w3.org/2000/01/rdf-schema#domain> :C .
+        :C owl:disjointWith :D . :x a :D ; :note 1 }";
+
 /// An ill-typed literal in a ranged property: the rules find a violation, and the OWL 2 QL
 /// assessment, which decides, can't tell.
 const ILL_TYPED: &str = "INSERT DATA {
@@ -282,6 +288,13 @@ async fn a_quarantine_is_told_once_by_the_rebuild_and_once_by_a_later_start() ->
     for (what, id, mode, data, cause) in [
         ("a clash", "nrese", rl, CLASH, "inconsistent"),
         ("another's clash", "other", rl, CLASH, "inconsistent"),
+        (
+            "a clash OWL 2 DL doesn't decide",
+            "nrese",
+            ReasoningMode::Owl2Dl,
+            UNDECIDED_CLASH,
+            "doesn't decide whether the data is consistent under OWL 2 DL",
+        ),
         (
             "an undecided assessment",
             "nrese",

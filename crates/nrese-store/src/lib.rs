@@ -36,6 +36,12 @@ mod loader;
 mod metadata;
 pub mod mutation;
 pub mod namespaces;
+/// The reasoner's random ontologies, for the unit tests here.
+#[cfg(test)]
+#[path = "../../nrese-reasoner/src/tests/ontology_generator.rs"]
+mod ontology_generator;
+#[cfg(test)]
+mod order_of_names_tests;
 mod process_settings;
 #[cfg(test)]
 mod process_settings_tests;
@@ -138,8 +144,8 @@ pub use scope::{EntryPoint, ReadContext, ReadScope, Requester, WriteScope};
 #[cfg(feature = "fault-points")]
 pub use service::LoadPanic;
 pub use service::{
-    Publication, QueryRun, Receipt, ReceiptKind, RecordPublication, ShaclCause, StoreService,
-    SystemStore, WriteEffect,
+    Publication, QueryRun, Receipt, ReceiptKind, RecordPublication, SettledInferences, ShaclCause,
+    StoreService, SystemStore, WriteEffect,
 };
 pub use sessions::{SESSION_IDLE, Sessions};
 pub use shacl::{

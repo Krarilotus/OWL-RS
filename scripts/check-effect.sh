@@ -94,14 +94,12 @@ BEGIN {
 END { exit failed }
 '
 
-methods='bulk_load(_with)?|rematerialise(_until|_recording)?|rebuild_registered|execute_update(_str)?|execute_graph_(write|delete)|execute_statements|apply_replication_log|patch_repository_settings|pin_query|unpin_query|clear_query_cache|clear_inferred|use_dl(_recording)?|use_reasoning_rules'
+methods='bulk_load(_with)?|rematerialise(_until|_recording)?|rebuild_registered|execute_update(_str)?|execute_graph_(write|delete)|execute_statements|apply_replication_log|patch_repository_settings|pin_query|unpin_query|clear_query_cache|clear_inferred|settle_inferences|use_dl(_recording)?|use_reasoning_rules'
 sites "(\.|\bStoreService${separator})[[:space:]]*(r#)?($methods)[[:space:]]*\(" -- "$server" "$effect" |
 awk '
 BEGIN {
-    allow["main.rs|store.use_dl("] = "CLI store startup"
-    allow["main.rs|store.use_dl(reasoner.mode().is_dl(), reasoner.rules.is_some());"] = "CLI import"
-    allow["main.rs|.clear_inferred()"] = "CLI store startup"
-    allow["main.rs|store.rematerialise(program)"] = "CLI rematerialisation"
+    allow["main.rs|let settled = rebuilding(store, || store.settle_inferences(reasoning));"] = "CLI store startup"
+    allow["main.rs|let report = rebuilding(store, || store.rematerialise(program))"] = "CLI import"
     allow["main.rs|let report = store.bulk_load_with(&request, progress).map_err(|error| match error {"] = "CLI import"
     allow["replication.rs|let applied = store.apply_replication_log(&frames, &expected, &stop);"] = "v1.6 replication apply"
     allow["http/api_v1.rs|.bulk_load_with(request, progress)"] = "import worker"

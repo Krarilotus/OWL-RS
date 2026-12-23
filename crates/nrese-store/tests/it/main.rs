@@ -33,6 +33,7 @@ mod inferred_access_tests;
 mod literal_equality_status_tests;
 mod mutation_pipeline_tests;
 mod mutation_safety_tests;
+mod open_settles_tests;
 mod ql_assertion_tests;
 mod ql_consistency_cases_tests;
 mod ql_consistency_setting_tests;
