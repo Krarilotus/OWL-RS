@@ -311,10 +311,185 @@ fn conv_below_9() {
         .map(|statement| statement.replace(&old, "\"x\""))
         .collect();
     expected.sort_unstable();
-    let store = open(dir.path());
+    let store = StoreService::new(StoreConfig::on_disk(dir.path())).expect("the store opens");
     assert_eq!(held(&store), expected, "after its next checkpoint");
     assert_eq!(converted_files(dir.path()), 1);
     assert_eq!(formats(dir.path()).0, NEW.0);
+}
+
+/// Five statements with three old literals: `"x"` in three of them, `"y"` and `"z"` in one each.
+fn five() -> Vec<Quad> {
+    [
+        ("s1", "x"),
+        ("s2", "x"),
+        ("s3", "x"),
+        ("s4", "y"),
+        ("s5", "z"),
+    ]
+    .map(|(subject, value)| quad(subject, untagged(value)))
+    .into()
+}
+
+/// A store whose log is due for a checkpoint after 150 bytes, room for two changed statements.
+fn small(dir: &Path) -> StoreConfig {
+    StoreConfig {
+        checkpoint_after_wal_bytes: 150,
+        ..StoreConfig::on_disk(dir)
+    }
+}
+
+/// Spec: a conversion larger than the log a store writes between two checkpoints
+/// (`store.checkpoint_after_wal`) is made in several commits, each with its own file of originals,
+/// before the store is raised. One value's statements may fall into two of them. Every original
+/// is kept once, and the message counts all.
+#[test]
+fn a_large_conversion_is_made_in_pieces() {
+    let dirs = [(); 2].map(|()| tempfile::tempdir().expect("dir"));
+    let [opened, called] = &dirs;
+    for dir in [opened, called] {
+        older(dir.path(), &five(), false);
+    }
+    let plain = five()
+        .iter()
+        .map(|quad| {
+            quad.to_string()
+                .replace(&format!("^^{}", rdf::LANG_STRING), "")
+        })
+        .collect::<Vec<_>>();
+    let store = StoreService::new(small(opened.path())).expect("the store opens");
+    assert_eq!(held(&store), plain);
+    assert_eq!(store.current_revision(), 4, "three commits after the first");
+    assert_eq!(formats(opened.path()).0, NEW.0);
+    assert_eq!(converted_files(opened.path()), 3);
+    let mut was = Vec::new();
+    for file in std::fs::read_dir(opened.path().join("quarantine")).expect("originals") {
+        let text = std::fs::read_to_string(file.expect("a file").path()).expect("a text");
+        was.extend(text.lines().map(|line| {
+            let line: serde_json::Value = serde_json::from_str(line).expect("JSON");
+            line["was"].as_str().expect("a statement").to_owned()
+        }));
+    }
+    was.sort_unstable();
+    let originals: Vec<String> = five().iter().map(|quad| format!("{quad} .")).collect();
+    assert_eq!(was, originals);
+
+    let store = StoreService::new(StoreConfig {
+        format: nrese_store::StoreFormat::AsFound,
+        ..small(called.path())
+    })
+    .expect("the store opens");
+    let done = store.convert_language_strings().expect("converted");
+    assert_eq!(done.converted, 3, "{done}");
+    assert_eq!(store.current_revision(), 4);
+}
+
+/// Spec: once a piece is committed, a refusal of the next is an error: half the values would
+/// be plain strings and half not. It says that the next start goes on, and that start does.
+#[test]
+fn a_refusal_after_the_first_piece_is_an_error_and_the_next_open_goes_on() {
+    let dir = tempfile::tempdir().expect("dir");
+    older(dir.path(), &five(), false);
+    {
+        let store = StoreService::new(StoreConfig {
+            format: nrese_store::StoreFormat::AsFound,
+            ..small(dir.path())
+        })
+        .expect("the store opens");
+        // The first piece's originals are made durable, the second's aren't.
+        let quarantine = dir.path().join("quarantine");
+        nrese_engine::fault_points::fail_dir_sync_after(Some((&quarantine, 1)));
+        let stopped = store.convert_language_strings();
+        nrese_engine::fault_points::fail_dir_sync_after(None);
+        let error = stopped
+            .expect_err("the second piece is refused")
+            .to_string();
+        assert!(error.contains("next start goes on"), "{error}");
+        assert_eq!(store.current_revision(), 2, "the first piece stays");
+    }
+    let store = StoreService::new(small(dir.path())).expect("the store opens");
+    assert!(
+        held(&store)
+            .iter()
+            .all(|statement| !statement.contains("langString"))
+    );
+    assert_eq!(held(&store).len(), 5);
+    assert_eq!(formats(dir.path()).0, NEW.0);
+}
+
+/// Spec: a raised store serves no record of its log from before it was raised, so that a replica
+/// never holds part of a conversion: one that needs such a record is told to start again from an
+/// image. One that is level goes on, and gets what is committed after.
+#[test]
+fn a_raised_store_serves_no_log_from_before() {
+    let dir = tempfile::tempdir().expect("dir");
+    older(dir.path(), &[quad("s", untagged("x"))], false);
+    let store = StoreService::new(StoreConfig::on_disk(dir.path())).expect("the store opens");
+    assert_eq!(store.current_revision(), 2);
+    for after in [0, 1] {
+        let answer = store.replication_log(after, 1 << 20);
+        assert!(
+            matches!(
+                answer,
+                Err(nrese_store::StoreError::Engine(
+                    nrese_store::EngineError::LogTruncated { .. }
+                ))
+            ),
+            "after {after}: {answer:?}"
+        );
+    }
+    assert_eq!(store.replication_log(2, 1 << 20).expect("level").records, 0);
+    write_on(&store, "later");
+    let batch = store.replication_log(2, 1 << 20).expect("the next record");
+    assert_eq!((batch.records, batch.last), (1, 3));
+}
+
+/// Spec: a restore refuses an image this version can't open, one of a format it doesn't know, and
+/// writes nothing.
+#[test]
+fn an_image_of_an_unknown_format_is_refused_before_anything_is_written() {
+    use sha2::{Digest as _, Sha256};
+    let dirs = [(); 3].map(|()| tempfile::tempdir().expect("dir"));
+    let [source, backup, target] = &dirs;
+    let store = open(source.path());
+    write_on(&store, "a");
+    let mut manifest = store.backup_image(backup.path()).expect("an image");
+    let image = backup.path().join(&manifest.file);
+    let mut bytes = std::fs::read(&image).expect("the image");
+    bytes[..8].copy_from_slice(b"NRESECKZ");
+    std::fs::write(&image, &bytes).expect("written");
+    manifest.sha256 = format!("{:x}", Sha256::digest(&bytes));
+    let json = serde_json::to_vec(&manifest).expect("JSON");
+    std::fs::write(backup.path().join("manifest.json"), json).expect("written");
+    let data = target.path().join("data");
+    let placed = nrese_store::image_backup::place_image(&image, manifest, &data);
+    let restored =
+        nrese_store::restore_until_within(backup.path(), &data, &[], None, None, None).map(drop);
+    for refused in [placed.map(drop), restored] {
+        let error = refused.expect_err("an unknown format").to_string();
+        assert!(error.contains("unsupported storage format"), "{error}");
+    }
+    assert!(!data.exists(), "something was written");
+}
+
+/// Spec: an image isn't placed beside the originals another store left in the directory: they
+/// would pass for this store's.
+#[test]
+fn an_image_is_not_placed_beside_another_stores_originals() {
+    let dirs = [(); 3].map(|()| tempfile::tempdir().expect("dir"));
+    let [source, backup, target] = &dirs;
+    let store = open(source.path());
+    write_on(&store, "a");
+    let manifest = store.backup_image(backup.path()).expect("an image");
+    let image = backup.path().join(&manifest.file);
+    let left = target.path().join("quarantine");
+    std::fs::create_dir(&left).expect("a directory");
+    let place = || nrese_store::image_backup::place_image(&image, manifest.clone(), target.path());
+    let file = left.join(format!("converted-{:020}-1.jsonl", 2));
+    std::fs::write(&file, "{}\n").expect("a file");
+    let error = place().expect_err("originals are there").to_string();
+    assert!(error.contains("quarantine"), "{error}");
+    std::fs::remove_file(&file).expect("removed");
+    place().expect("placed");
 }
 
 /// Spec: a store is converted, closed and opened again while a snapshot of it is read whose

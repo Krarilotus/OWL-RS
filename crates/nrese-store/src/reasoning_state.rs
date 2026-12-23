@@ -317,6 +317,12 @@ mod tests {
         );
         // The marker before semantic fingerprints: just the name.
         assert_eq!(ReasoningState::from_text("owl2-rl"), None);
+        // A line or a value this version doesn't know may change what the rest says: the store
+        // rebuilds rather than trust it.
+        for unknown in ["equality other\n", "lists other\n", "later yes\n"] {
+            let text = format!("{}{unknown}", state.to_text());
+            assert_eq!(ReasoningState::from_text(&text), None, "{unknown}");
+        }
         // Another fingerprint (changed semantics) is not current.
         let stale = ReasoningState {
             fingerprint: state.fingerprint ^ 1,
