@@ -1306,8 +1306,12 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
         # The vector cases' recall is read from the written answers too.
         whole = any(path.startswith("answers.") for path in case.get("check", {}))
         vectors = case.get("queries", "").startswith("@vectors")
+        clear = ""
         if whole or vectors:
             command += ["--results", f"/out/results/{case['name']}"]
+            # An earlier process's answers are never this one's. The container clears them: under Docker they are
+            # its user's, not the host's to remove. Where it can't, the perf lab doesn't run and the case fails.
+            clear = f"rm -rf /out/results/{case['name']} && "
         samples_runs = []
         code = 0
         err = ""
@@ -1343,10 +1347,8 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
                 reporting = ["--shacl-report", f"/out/{report_nt.name}"] if shapes else []
                 if shapes:
                     made.append(report_nt)
-                for old in (SCRATCH / "results" / case["name"]).glob("*.out") if whole or vectors else ():
-                    old.unlink()  # an earlier process's answers are never this one's
                 # The setup (a store on disk) runs once; each repeat is a fresh process opening it.
-                shell = fresh + (script if index == 0 else "") + " ".join(f"'{c}'" for c in [*command, *reporting, *entry])
+                shell = clear + fresh + (script if index == 0 else "") + " ".join(f"'{c}'" for c in [*command, *reporting, *entry])
                 code, _, err, w = container(name, case["cap_gb"], ["bash", "-c", shell], case.get("env"), timeout=timeout_s)
                 wall += w
                 path = SCRATCH / f"{case['name']}.json"
