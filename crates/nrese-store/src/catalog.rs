@@ -208,55 +208,22 @@ impl RepositorySettings {
         self.reasoning.as_deref().and_then(ReasoningMode::from_name)
     }
 
-    /// The mode the settings give a repository on a server that reasons as `server`; `None`:
-    /// the server's configuration as it is. Notation3 rules without a mode join the server's,
-    /// in place of the server's own rules: a configuration has one set. They run alone where
-    /// there is no reasoning to join, and a GraphDB ruleset, a whole program, always does. A
-    /// name that is no mode is refused, never read as none.
-    fn mode_on(&self, server: &ReasonerConfig) -> Result<Option<ReasoningMode>, String> {
-        if let Some(name) = &self.reasoning {
-            return match ReasoningMode::from_name(name) {
-                Some(mode) => Ok(Some(mode)),
-                None => Err(format!("no reasoning mode '{name}'")),
-            };
-        }
-        Ok(match (&self.rules, server.mode()) {
-            (None, _) => None,
-            (Some(_), ReasoningMode::Disabled) => Some(ReasoningMode::Custom),
-            (Some(rules), _) if rules.format == "pie" => Some(ReasoningMode::Custom),
-            (Some(_), mode) => Some(mode),
-        })
-    }
-
-    /// What a repository with rules of its own reasons with on a server that reasons as
-    /// `server`, in words; `None` without rules.
-    pub fn reasons_with(&self, server: &ReasonerConfig) -> Option<String> {
-        let own = format!("this repository's rules '{}'", self.rules.as_ref()?.name);
-        let whose = match self.reasoning_mode() {
-            Some(_) => "this repository's",
-            None => "the server's",
-        };
-        let mut words = match self.mode_on(server).ok()?? {
-            ReasoningMode::Custom => format!("{own} alone"),
-            mode => format!("{whose} mode {} with {own}", mode.as_str()),
-        };
-        if let Some(rules) = &server.rules {
-            words.push_str(&format!(
-                "; the server's rules '{}' don't apply",
-                rules.name()
-            ));
-        }
-        Some(words)
-    }
-
-    /// The repository's reasoner configuration, if the settings choose one (else
-    /// `server`'s applies).
+    /// The repository's reasoner configuration on a server that reasons as `server`; `None`:
+    /// the server's as it is. Notation3 rules without a mode join the server's, in place of
+    /// the server's own rules: a configuration has one set. They run alone where there is no
+    /// reasoning to join, and a GraphDB ruleset, a whole program, always does. A name that is
+    /// no mode is refused, never read as none.
     pub fn reasoner_config(
         &self,
         server: &ReasonerConfig,
     ) -> Result<Option<ReasonerConfig>, String> {
-        let Some(mode) = self.mode_on(server)? else {
-            return Ok(None);
+        let mode = match (&self.reasoning, &self.rules, server.mode()) {
+            (Some(name), ..) => ReasoningMode::from_name(name)
+                .ok_or_else(|| format!("no reasoning mode '{name}'"))?,
+            (None, None, _) => return Ok(None),
+            (None, Some(_), ReasoningMode::Disabled) => ReasoningMode::Custom,
+            (None, Some(rules), _) if rules.format == "pie" => ReasoningMode::Custom,
+            (None, Some(_), mode) => mode,
         };
         let rules = self
             .rules

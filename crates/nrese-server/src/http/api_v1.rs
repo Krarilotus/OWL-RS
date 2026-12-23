@@ -125,7 +125,7 @@ fn repository_view(
     reasoning: &'static str,
     server: &nrese_reasoner::ReasonerConfig,
 ) -> RepositoryView {
-    let reasons_with = settings.reasons_with(server);
+    let reasons_with = reasons_with(&settings, reasoning, server);
     let settings = Some(settings)
         .filter(|settings| *settings != crate::repository_config::RepositorySettings::default());
     RepositoryView {
@@ -140,6 +140,31 @@ fn repository_view(
         settings,
         id,
     }
+}
+
+/// What a repository with rules of its own reasons with, in words: `reasoning` is the mode in
+/// effect for its `settings`, `server` the server's configuration. `None` without rules.
+fn reasons_with(
+    settings: &crate::repository_config::RepositorySettings,
+    reasoning: &str,
+    server: &nrese_reasoner::ReasonerConfig,
+) -> Option<String> {
+    let own = format!(
+        "this repository's rules '{}'",
+        settings.rules.as_ref()?.name
+    );
+    let mut words = match (reasoning, &settings.reasoning) {
+        ("custom", _) => format!("{own} alone"),
+        (mode, Some(_)) => format!("this repository's mode {mode} with {own}"),
+        (mode, None) => format!("the server's mode {mode} with {own}"),
+    };
+    if let Some(unused) = &server.rules {
+        words.push_str(&format!(
+            "; the server's rules '{}' don't apply",
+            unused.name()
+        ));
+    }
+    Some(words)
 }
 
 #[utoipa::path(put, path = "/api/v1/repositories/{id}", tag = "repositories", params(("id" = String, Path, description = "The repository's id (`nrese` is the default one)")),
