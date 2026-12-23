@@ -306,9 +306,10 @@ fn descriptions_only_the_rules_equate_are_never_told_sound() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// The same for the names of two classes and of two properties, which an enumeration no axiom
-/// uses lists: the reader calls neither an individual, the rules equate them. The data have a
-/// model without the pattern, and without the enumeration the answer is `false` and complete.
+/// The same for the names of two classes, of two properties, and of a built-in annotation
+/// property and an undeclared one, which an enumeration no axiom uses lists: the reader calls
+/// neither an individual, the rules equate them. The data have a model without the pattern,
+/// and without the enumeration the answer is `false` and complete.
 #[test]
 fn names_only_the_rules_equate_are_never_told_sound() {
     let all = ":f a owl:ObjectProperty , owl:InverseFunctionalProperty . owl:Thing \
@@ -325,6 +326,7 @@ fn names_only_the_rules_equate_are_never_told_sound() {
             ":p :q",
             ":x :p :y",
         ),
+        (":x rdfs:label \"v\" .", "rdfs:label :p", ":x :p \"v\""),
     ] {
         exact(&committed(&format!("{data} {all}")).0, pattern, false);
         let listed = format!("{data} {all} [] a owl:Class ; owl:oneOf ( {names} ) .");
