@@ -20,6 +20,8 @@ const SPARE: usize = 16;
 const FOLDED: usize = 1 << 27;
 /// The program, forwards; as much again backwards.
 pub(super) const PROGRAM: usize = 1 << 20;
+/// The program of a text built small first.
+pub(super) const SMALL: usize = 1 << 17;
 /// The fixed texts a search table is made of, in bytes. A table takes up to 2 KiB for each byte, and
 /// one of more texts than this is slower than the search without it.
 const TABLE: usize = 1 << 10;
@@ -29,17 +31,17 @@ const AIDED: usize = 4 << 10;
 /// A match of at most so many bytes makes no large table: the library takes 250 texts at most.
 const SHORT_MATCH: usize = 8;
 /// A text this short can't pass [`COVERED`] or [`FOLDED`], whatever its classes: none is counted.
-const SHORT: usize = 128;
+pub(super) const SHORT: usize = 128;
 /// What the tables one search fills may hold, forwards and backwards each: with less, a counted
 /// class (`^\w{1,20}$`) is searched for without them.
 pub(super) const LAZY: usize = 1 << 20;
 
-/// The most that building a text of `len` bytes holds: the classes,
+/// The most that building a text of `len` bytes holds, its program within `program`: the classes,
 /// the programs and a table at their limits, and the syntax trees, linear in the text. A fit, with
 /// room to spare, to the most found in a search for the worst text. Were that wrong, the limit on
 /// a text bounds what it is wrong by.
-pub(super) fn ceiling(len: usize) -> usize {
-    (4 << 20) + 5 * PROGRAM + (len << 10)
+pub(super) fn ceiling(len: usize, program: usize) -> usize {
+    (4 << 20) + 5 * program + (len << 10)
 }
 
 pub(super) struct Built {
@@ -47,11 +49,12 @@ pub(super) struct Built {
     pub hir: Hir,
 }
 
-/// Builds `text`, its flags written in it, within [`ceiling`] and what it asks of `room`;
-/// `capture`: its groups are asked for.
+/// Builds `text`, its flags written in it, to a program of at most `program` bytes in each
+/// direction, within [`ceiling`] and what it asks of `room`; `capture`: its groups are asked for.
 pub(super) fn build(
     text: &str,
     capture: bool,
+    program: usize,
     room: &mut dyn FnMut(usize) -> Result<(), PatternError>,
     stopped: &dyn Fn() -> bool,
 ) -> Result<Built, PatternError> {
@@ -88,12 +91,10 @@ pub(super) fn build(
         false => WhichCaptures::Implicit,
     };
     let config = meta::Config::new()
-        .nfa_size_limit(Some(PROGRAM))
+        .nfa_size_limit(Some(program))
         .onepass_size_limit(Some(PROGRAM))
         .hybrid_cache_capacity(LAZY)
-        // Its tables grow by the text and the ways through the pattern, past what it reports.
-        .backtrack(false)
-        // Its own pool stays unused (`super::Tables`).
+        // Its own pool stays unused (`super::Pattern::tables`).
         .pool_capacity(1)
         .auto_prefilter(aided && small_tables(&hir))
         .which_captures(captures);

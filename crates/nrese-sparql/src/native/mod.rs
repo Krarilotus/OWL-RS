@@ -5883,7 +5883,6 @@ impl<'a> Context<'a> {
                 Some(mask.rows(range, &|id| decoder.term(id)))
             })
             .collect();
-        self.evaluator.rest();
         let mut out = Vec::with_capacity(rows);
         for part in parts {
             let Some(part) = part else {
@@ -6041,10 +6040,6 @@ impl<'a> Context<'a> {
         let parts = parts.run(|part| {
             let (start, end) = (bounds[part.index()], bounds[part.index() + 1]);
             let budget = part.shared_budget(shared);
-            // One at a time, after a refusal: with the room the threads searched in.
-            if Arc::ptr_eq(&budget, shared) {
-                evaluator.rest();
-            }
             let decoder = Decoder::sharing(snapshot, computed, decodes, &budget, part.shares());
             let term = |id: u64| decoder.term(id);
             let kept = aggregate::Kept::new(&budget, part.shares());
@@ -6060,7 +6055,6 @@ impl<'a> Context<'a> {
             // Refused, the part's charge goes with `kept`.
             Ok((out?, kept.results()))
         });
-        evaluator.rest();
         let parts = parts.map_err(|stop: PartStop| match stop {
             PartStop::Refused(refused) => QueryEvaluationError::MemoryLimit(refused),
             PartStop::Cancelled => QueryEvaluationError::Cancelled,
@@ -7122,7 +7116,6 @@ impl<'a> Context<'a> {
                     })
                     .collect()
             };
-            self.evaluator.rest();
             self.since
                 .borrow_mut()
                 .last_mut()
@@ -7474,7 +7467,6 @@ impl FilterMask<'_> {
     /// read lock for all the rows ([`Snapshot::with_views_and_components`]), not one per row.
     fn rows(&self, rows: Range<usize>, term: &dyn Fn(u64) -> Option<Term>) -> Vec<bool> {
         let table = &self.solutions.table;
-        let hand = pattern::Hand::default();
         self.snapshot.with_views_and_components(|view, components| {
             rows.map(|row| {
                 let decided = self.compiled.map(|fast| {
@@ -7483,14 +7475,12 @@ impl FilterMask<'_> {
                             .column(v)
                             .map_or(UNDEF, |c| table.get(row, c))
                     };
-                    let (snapshot, evaluator) = (self.snapshot, self.evaluator);
-                    fast.eval(&value, view, components, snapshot, evaluator, &hand)
+                    fast.eval(&value, view, components, self.snapshot, self.evaluator)
                 });
                 match decided {
                     Some(fast::Tri::True) => true,
                     Some(fast::Tri::False | fast::Tri::Error) => false,
                     Some(fast::Tri::Unknown) | None => {
-                        hand.0.take();
                         let binding =
                             |v: &Variable| term(table.get(row, self.solutions.column(v)?));
                         self.evaluator.filter(self.expression, &binding)

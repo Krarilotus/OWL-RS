@@ -98,15 +98,12 @@ A regular expression a client sends is storage of its request, built, kept and s
 request reserves the most a build can hold, builds it in stages that each stop at a limit (its text, its nesting,
 its classes, its program), then holds what the library reports for as long as anything holds the pattern. That
 reserve is a fit to a search for the worst text, not a bound by construction: a new version of the library needs
-that search again, and the one for the tables. The tables of its searches are the request's too: each searching
-thread has a seat, where it keeps those of a few patterns, each charged the most that a pattern's tables can hold,
-not what the library reports of them. A pattern that a thread has no room for has tables of its own, which serve all
-threads in turn. No request waits for another's search. A filter holds its seat for a block of rows. Where a request
-has no room for a new pattern, the tables of free seats go first, then the patterns nobody uses. A stop is asked for
-before each text; one build and one match run to their end.
+that search again. No request waits for another's search. Where a request has no room for a new pattern, those nobody
+uses go first. A stop is asked for before each text; one build and one match run to their end.
 
 Known bypasses:
 
+- `crates/nrese-sparql/src/native/pattern.rs`: the tables that the searches of a pattern fill are uncharged, up to 9 MiB for each pattern and searching thread; only those that hundreds of groups make large are charged, with their pattern.
 - `crates/nrese-store/src/statements.rs:212`: Pattern matching materializes decoded quads in a plain growing vector.
 - `crates/nrese-store/src/dl/source.rs:109`: Transaction ontology reader collects all asserted `Statement`s before `nrese_owl::read`, without an envelope parameter.
 - `crates/nrese-store/src/dl/source.rs:126`: Snapshot ontology reader repeats the full uncharged collection.

@@ -10,6 +10,7 @@ use super::super::{FilterMask, Solutions, fast};
 use super::*;
 use crate::QueryEvaluationError;
 use crate::results::Refused;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 fn patterns(limit: usize) -> (Envelope, Patterns) {
     let envelope = Envelope::new(Some(limit), None);
@@ -75,7 +76,7 @@ fn a_search_with_groups_holds_no_more_than_the_patterns_charge() {
     // Beside a character outside ASCII `\b` ends the fast search, and the text is too long for the
     // one after it.
     let text = format!("{}c", "é".repeat(1500));
-    for (group, groups) in [("(a)?", 30), ("(a)?", 300), ("()", 300)] {
+    for (group, groups) in [("(a)?", 300), ("()", 300)] {
         let (envelope, patterns) = patterns(1 << 30);
         let written = format!(r"\b{}c", group.repeat(groups));
         let (replaced, uncharged) = measure_within(&envelope, || {
@@ -90,134 +91,10 @@ fn a_search_with_groups_holds_no_more_than_the_patterns_charge() {
     }
 }
 
-/// Spec: what the searches of a request fill is charged to it before it grows: with several
-/// requests at once, and more threads than cores, they never hold more than their charges.
+/// Spec: a request keeps hundreds of patterns within little memory: their tables never push a
+/// pattern out.
 #[test]
-fn searches_hold_no_more_than_their_requests_are_charged() {
-    if !alone() {
-        return;
-    }
-    let threads = 2 * std::thread::available_parallelism().map_or(1, usize::from);
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(threads);
-    let envelope = Envelope::new(Some(4 << 30), None);
-    let requests: Vec<Patterns> = (0..4)
-        .map(|_| Patterns::within(Arc::new(envelope.part()), None, None))
-        .collect();
-    let texts = ["é ".repeat(3000), "ab".repeat(20), "ab a".repeat(4000)];
-    let written: Vec<String> = (0..8)
-        .map(|i| format!(r"\b\w{{1,9}}{i}b?[ab]*a[ab]{{9}}c"))
-        .collect();
-    let search = |thread: usize| {
-        for (text, written) in texts.iter().cycle().zip(written.iter().cycle()).take(24) {
-            let pattern = requests[thread % 4].get(written, "", false);
-            assert!(!pattern.expect("compiles").is_match(text));
-        }
-    };
-    let (started, searched) = pool.build().unwrap().install(|| {
-        // What the pool takes to start work on each thread is nobody's request.
-        let ((), started) = measure_within(&envelope, || {
-            rayon::broadcast(|_| ());
-        });
-        let ((), searched) = measure_within(&envelope, || {
-            rayon::broadcast(|thread| search(thread.index()));
-        });
-        (started, searched)
-    });
-    assert!(searched <= started, "{searched} bytes, {started} to start");
-    drop(requests);
-    assert_eq!(envelope.used(), 0);
-}
-
-/// Spec: the tables of a pattern that its request has let go of are charged for all they keep
-/// alive, the names of its groups among it.
-#[test]
-fn tables_are_charged_for_the_names_of_groups_they_keep() {
-    if !alone() {
-        return;
-    }
-    let (envelope, patterns) = patterns(1 << 30);
-    let name = "n".repeat(25_000);
-    let texts: Vec<String> = (0..1000).map(|i| format!("(?P<{name}{i}>a)b")).collect();
-    let ((), uncharged) = measure_within(&envelope, || {
-        for text in &texts {
-            let pattern = patterns.get(text, "", true).expect("compiles");
-            assert_eq!(pattern.replace_all("ab", "$1"), "a");
-            drop(pattern);
-            patterns.forget_unused();
-        }
-    });
-    assert_eq!(uncharged, 0);
-}
-
-/// Spec: tables that the library empties and fills again within a text are charged for the memory
-/// they keep: whether the text is read once, by a replacement many times over, once more from its
-/// start where a fixed text in the middle of the pattern comes twice, or once more from each byte
-/// where the pattern matches the empty text; and where a pattern fills three tables.
-#[test]
-fn tables_emptied_within_a_text_are_charged_for_what_they_keep() {
-    if !alone() {
-        return;
-    }
-    let random = |n: usize, kinds: &[(u8, u8)]| -> String {
-        let mut seed = 1_u32;
-        let letter = |i: usize| {
-            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-            let (from, count) = kinds[i % kinds.len()];
-            char::from(from + (seed >> 16) as u8 % count)
-        };
-        (0..n).map(letter).collect()
-    };
-    let letters = random(34_000, &[(b'a', 26)]);
-    let marks = random(71, &[(b'a', 26), (b'!', 15)]) + "é";
-    let twice = format!("A@#{}@#", &letters[..500]);
-    let part = |i: usize| &letters[i * 11_300..(i + 1) * 11_300];
-    let (one, two, three, end) = (part(0), part(1), part(2), &letters[33_980..]);
-    let three = format!("!{one}@#{two}@#!{three}@#m{end}7");
-    // `W` tells every byte of ASCII from the next, so that each state is large.
-    let every: String = (0..64).map(|i| format!(r"\x{:02X}", 2 * i)).collect();
-    let uncharged = [
-        (r"[a-z]*[a-m][a-z]{N}[W][\x00-\x1F]", 20, &letters[..1000]),
-        (
-            r"[a-z]*[a-m][a-z]{N}[W][\x00-\x1F]|[a-z]",
-            100,
-            &letters[..67],
-        ),
-        (r"[A-Z]+@#[a-z@#]*[a-m][a-z@#]{N}[W][\x00-\x1F]", 20, &twice),
-        (
-            r"[a-z!-/]*[a-m!-'][a-z!-/]{N}[W][\x00-\x1F]|(?-u:\B)|[a&&b]",
-            75,
-            &marks,
-        ),
-        (
-            r"[a-z.:]{N}[a-m][a-z.:]*@#[a-z@#]*[a-m][a-z@#]{20}[0-9]",
-            20,
-            &three,
-        ),
-    ]
-    .map(|(written, states, text)| {
-        let (envelope, patterns) = patterns(1 << 30);
-        let written = |i: i32| written.replace('N', &i.to_string()).replace('W', &every);
-        let written: Vec<String> = (states..states + 20).map(written).collect();
-        let ((), uncharged) = measure_within(&envelope, || {
-            for written in &written {
-                let pattern = patterns.get(written, "", false).expect("compiles");
-                pattern.is_match("0");
-                if written.contains(r"\B") {
-                    pattern.is_match(text);
-                } else {
-                    pattern.replace_all(text, "");
-                }
-            }
-        });
-        uncharged
-    });
-    assert_eq!(uncharged, [0; 5]);
-}
-
-/// Spec: the room for what searches add is reserved for each thread, not for each pattern: a
-/// request keeps hundreds of patterns, and their tables, within little memory.
-#[test]
-fn hundreds_of_patterns_on_one_thread_reserve_the_growth_of_one() {
+fn hundreds_of_patterns_are_kept_within_little_memory() {
     let (envelope, patterns) = patterns(64 << 20);
     let get = |i: usize| patterns.get(&format!("^{i}k[ab]+$"), "", false).unwrap();
     for _ in 0..2 {
@@ -226,114 +103,6 @@ fn hundreds_of_patterns_on_one_thread_reserve_the_growth_of_one() {
     // None had to go to make room for another.
     let known = patterns.known.lock().unwrap().len();
     assert_eq!(known, 500, "{} bytes", envelope.used());
-}
-
-/// Spec: a request that searches on one thread pays for what one search adds, not two, whichever
-/// thread of the process that is.
-#[test]
-fn a_request_on_one_thread_pays_for_one_seat() {
-    let search = || {
-        let (envelope, patterns) = patterns(1 << 30);
-        let pattern = patterns.get("^a+k$", "", false).expect("compiles");
-        assert!(pattern.is_match("aak"));
-        let used = envelope.used();
-        assert!(used < 2 * Tables::PATTERN, "{used}");
-    };
-    for _ in 0..2 {
-        std::thread::spawn(search).join().unwrap();
-    }
-}
-
-/// Spec: a thread with more patterns than it keeps tables for throws none away: each pattern has
-/// its tables, and a second round over all of them makes no more.
-#[test]
-fn patterns_past_a_threads_own_tables_keep_theirs() {
-    let (envelope, patterns) = patterns(1 << 30);
-    let get = |i: usize| patterns.get(&format!("^{i}k[ab]+$"), "", false).unwrap();
-    let all: Vec<_> = (0..3 * Tables::KEPT).map(get).collect();
-    let used = [(); 2].map(|()| {
-        let mut found = all.iter().enumerate();
-        assert!(found.all(|(i, pattern)| pattern.is_match(&format!("{i}kabba"))));
-        envelope.used()
-    });
-    assert!(used[0] >= all.len() * Tables::PATTERN, "{used:?}");
-    assert_eq!(used[0], used[1]);
-}
-
-/// Spec: a filter whose rows are decided partly on ids and partly by the general evaluator is
-/// answered with room for one thread's tables: a block of rows never waits for itself.
-#[test]
-fn a_block_of_mixed_rows_is_answered_on_one_seat() {
-    let (sent, answer) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let engine = Engine::new(EngineConfig::default()).unwrap();
-        let name = NamedNode::new_unchecked("http://example.org/a");
-        let values = [Literal::new_simple_literal("ab"), Literal::from(7)];
-        let mut tx = engine.transaction();
-        for value in &values {
-            let quad = Quad::new(
-                name.clone(),
-                name.clone(),
-                value.clone(),
-                GraphName::DefaultGraph,
-            );
-            tx.insert(quad.as_ref());
-        }
-        tx.commit().unwrap();
-        let snapshot = engine.snapshot();
-        let ids = values.map(|value| snapshot.lookup(value.as_ref().into()).unwrap().raw());
-        let variable = Variable::new_unchecked("v");
-        let text =
-            Expression::FunctionCall(Function::Str, vec![Expression::Variable(variable.clone())]);
-        let pattern = Expression::Literal(Literal::new_simple_literal("^[a-z]+b$|^[0-9]$"));
-        let expression = Expression::FunctionCall(Function::Regex, vec![text, pattern]);
-        let solutions = Solutions {
-            vars: vec![variable],
-            table: IdTable::from_columns(vec![ids.repeat(50)]),
-            ordered: false,
-        };
-        let (_, patterns) = patterns(10 << 20);
-        let evaluator = Evaluator::with_base(None).with_patterns(Arc::new(patterns));
-        let compiled = fast::compile(&expression, &snapshot, &evaluator);
-        let mask = FilterMask {
-            snapshot: &snapshot,
-            evaluator: &evaluator,
-            compiled: Some(&compiled.expect("compiles")),
-            expression: &expression,
-            solutions: &solutions,
-        };
-        let rows = mask.rows(0..100, &|id| snapshot.decode(TermId::from_raw(id)));
-        sent.send((rows, evaluator.refusal().is_none())).unwrap();
-    });
-    let answer = answer.recv_timeout(std::time::Duration::from_secs(60));
-    assert_eq!(
-        answer.expect("no thread waits for itself"),
-        (vec![true; 100], true)
-    );
-}
-
-/// Spec: where a request has room for one searching thread only, the others take turns with it:
-/// each search is answered, and the request holds no more than its limit.
-#[test]
-fn threads_without_room_for_tables_take_turns() {
-    // For the tables of one thread, and the pattern while it is built.
-    let limit = 10 << 20;
-    let (envelope, patterns) = patterns(limit);
-    let pattern = patterns.get(r"^\w+k$", "", false).expect("compiles");
-    std::thread::scope(|threads| {
-        for i in 0..8 {
-            let pattern = &pattern;
-            threads.spawn(move || {
-                for j in 0..200 {
-                    let text = format!("{i}é{j}");
-                    let found = pattern.is_match(&format!("{text}k"));
-                    assert!(found && !pattern.is_match(&text));
-                }
-            });
-        }
-    });
-    assert!(envelope.peak() <= limit);
-    assert!(!envelope.refused(), "what it can do without is no refusal");
 }
 
 /// Spec: one client's long matches keep no other client waiting, however many run at once.
@@ -376,7 +145,6 @@ fn long_matches_of_one_request_do_not_hold_up_another() {
 /// only then is refused for memory; a refusal is no mark on the pattern.
 #[test]
 fn a_request_without_room_lets_unused_patterns_go_before_it_is_refused() {
-    // The first also takes the room for a searching thread.
     let (first, second) = {
         let (envelope, patterns) = patterns(64 << 20);
         patterns.get(r"^\w{1,15}a", "", false).expect("compiles");
@@ -384,7 +152,7 @@ fn a_request_without_room_lets_unused_patterns_go_before_it_is_refused() {
         patterns.get(r"^\w{1,15}b", "", false).expect("compiles");
         (first, envelope.used() - first)
     };
-    let limit = build::ceiling(64) + first + second;
+    let limit = build::ceiling(64, build::PROGRAM) + first + second;
     let (envelope, patterns) = patterns(limit);
     for i in 0..8 {
         let built = patterns.get(&format!(r"^\w{{1,15}}a{i}"), "", false);
@@ -401,10 +169,11 @@ fn a_request_without_room_lets_unused_patterns_go_before_it_is_refused() {
     assert!(envelope.peak() <= limit);
 }
 
-/// Spec (`docs/limits.md`): a query limited to 10 MiB has room for an ordinary pattern and its tables.
+/// Spec (`docs/limits.md`): a query limited to 10 MiB has room for ordinary patterns.
 #[test]
-fn a_small_query_has_room_for_an_ordinary_pattern() {
+fn a_small_query_has_room_for_ordinary_patterns() {
     let literal = "a".repeat(63);
+    let (envelope, patterns) = patterns(10 << 20);
     for (text, flags) in [
         ("^a", "i"),
         (r"\w+ing", "i"),
@@ -412,10 +181,11 @@ fn a_small_query_has_room_for_an_ordinary_pattern() {
         (r"(\w+)@(\w+)\.org", "i"),
         (&literal, "q"),
     ] {
-        let (_, patterns) = patterns(10 << 20);
         let built = patterns.get(text, flags, true);
-        assert!(built.is_ok(), "{text}: {built:?}");
+        let missed = built.as_ref().is_ok_and(|pattern| !pattern.is_match("é"));
+        assert!(missed, "{text}: {built:?}");
     }
+    assert!(envelope.peak() <= 10 << 20);
 }
 
 /// Spec: a text past the limit is refused for its length, whatever memory there is: it asks for
