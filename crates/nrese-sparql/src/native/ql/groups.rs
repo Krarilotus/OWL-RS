@@ -50,7 +50,7 @@ pub(crate) fn gathered(
             }
             NodeMut::Pattern(p) => {
                 if let GraphPattern::Join { inputs } = p {
-                    drop_paths(inputs, &labels, &read, open, (set, calls));
+                    drop_paths(inputs, &labels, &read, open, set);
                     if !calls {
                         across_bind(inputs, &labels, &read, open);
                     }
@@ -73,7 +73,8 @@ pub(crate) fn gathered(
 }
 
 /// The variables of `pattern` that somebody may read: `returned` ([`gathered`]) or mentioned twice.
-/// `COUNT(DISTINCT *)` reads all of them, and names none.
+/// `COUNT(DISTINCT *)` reads all of them, and names none. What an expression with an `EXISTS` binds
+/// counts as read: such a one may call, search or fail by the values it is given.
 fn read(pattern: &GraphPattern, returned: Option<&[Variable]>) -> HashSet<Variable> {
     let (mut seen, mut read) = (HashSet::new(), HashSet::new());
     match returned {
@@ -89,6 +90,15 @@ fn read(pattern: &GraphPattern, returned: Option<&[Variable]>) -> HashSet<Variab
     if pattern.find(&mut { counts }) {
         read.extend(seen);
     }
+    pattern.find(&mut |n| {
+        if let Node::Pattern(GraphPattern::Extend { bindings, .. }) = n {
+            let asks = bindings
+                .iter()
+                .filter(|(_, e)| crate::native::contains_any_exists(e));
+            read.extend(asks.map(|(v, _)| v.clone()));
+        }
+        false
+    });
     read
 }
 
@@ -106,14 +116,13 @@ pub(super) fn entered(pattern: &GraphPattern) -> bool {
 /// Leaves out each path that says nothing of a blank node a triple of the group holds, for it may
 /// take no step (SPARQL 1.1 §18.4: `*` and `?` pair every node of the graph with itself, once): one
 /// from the node to itself; in a `set` also one to an end nobody reads, or with an alternative,
-/// which may count twice. One before a draw that somebody reads stays, for each copy draws; and one
-/// before any draw in a query that `calls` an endpoint, for each copy may call.
+/// which may count twice. One before a draw that somebody reads stays, for each copy draws.
 fn drop_paths(
     inputs: &mut Vec<GraphPattern>,
     labels: &HashSet<Variable>,
     read: &HashSet<Variable>,
     open: &HashSet<TriplePattern>,
-    (set, calls): (bool, bool),
+    set: bool,
 ) {
     use nrese_sparql_syntax::algebra::PropertyPathExpression as Path;
     let mut held: Vec<TermPattern> = Vec::new();
@@ -144,7 +153,7 @@ fn drop_paths(
         (idle(path) || set && one) && (says_nothing(s, o) || says_nothing(o, s))
     };
     let draws = |e: &Expression| e.find(&mut super::pushdown::draw);
-    let each = |(v, e): &(Variable, Expression)| (calls || read.contains(v)) && draws(e);
+    let each = |(v, e): &(Variable, Expression)| read.contains(v) && draws(e);
     let mut stack: Vec<&mut GraphPattern> = inputs.iter_mut().collect();
     while let Some(p) = stack.pop() {
         match p {

@@ -133,11 +133,12 @@ once values are put in; a `BIND` between draws a value that somebody reads, or t
 `SERVICE` anywhere, whose call may be made for the solutions before a `BIND` (not one written as the
 vector search `nrv:search`; one whose variable only becomes that counts); or neither side can move
 across the `BIND`s between, which read a variable of the triples before them, and bind one of those
-after them or read it while it may be unbound. A `BIND` whose variable nobody reads otherwise keeps
-nothing apart; it isn't left out, as an `EXISTS` that draws has values put into it. A variable is
-read where the query returns it or names it again, and by `COUNT(DISTINCT *)`, which names none.
-Before a `BIND` that draws a value somebody reads, or any value in a query with such a `SERVICE`, a
-path goes only beside a triple that stands before it too.
+after them or read it while it may be unbound. A `BIND` whose variable nobody reads, and whose
+expression holds no `EXISTS`, otherwise keeps nothing apart; it isn't left out, as an `EXISTS` that
+draws has values put into it. A variable is read where the query returns it or names it again, and
+by `COUNT(DISTINCT *)`, which names none; one that an expression with an `EXISTS` binds counts as
+read, for such an expression may call, search or fail by the values it is given. Before a `BIND`
+that draws a value and counts as read, a path goes only beside a triple that stands before it too.
 
 **A text search in the pattern** stays in it, its options and lists with it. Whether a triple is part
 of one can change after the rewriting, when a `LATERAL` puts in what its left side binds, or an
