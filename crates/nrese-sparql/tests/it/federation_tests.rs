@@ -762,6 +762,141 @@ fn a_limit_keeps_the_failure_of_a_call_in_an_exists_of_an_optional() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Spec: SPARQL 1.1 Federated Query §2.3: a query with a SERVICE that fails fails as a whole, and
+/// §18.6 of SPARQL 1.1 takes a LIMIT's rows of all arms. So where the first arm of a UNION brings
+/// enough, a call to a written IRI in another is made still, for its failure: one request. Where
+/// it can fail nothing (SILENT) none is, nor for the endpoint of a row the LIMIT doesn't need.
+#[test]
+fn a_limit_makes_the_calls_that_must_be_made_in_arms_it_does_not_read() {
+    let (local, endpoints) = items_and_endpoints();
+    let down = "<http://down.example/>";
+    let up = "<http://up.example/>";
+    let mut wrong = Vec::new();
+    for (arm, fails, requests) in [
+        (format!("SERVICE {down} {{ ?x :type ?c }}"), true, vec![0]),
+        (format!("SERVICE {up} {{ ?x :type ?c }}"), false, vec![1]),
+        (
+            format!("?x :in :list . SERVICE {down} {{ ?x :type ?c }}"),
+            true,
+            vec![0],
+        ),
+        (
+            format!("?x :in :list FILTER EXISTS {{ SERVICE {down} {{ ?u :type ?w }} }}"),
+            true,
+            vec![0],
+        ),
+        (
+            format!("SERVICE SILENT {down} {{ ?x :type ?c }}"),
+            false,
+            vec![],
+        ),
+        (
+            format!("SERVICE SILENT {up} {{ ?x :type ?c }}"),
+            false,
+            vec![],
+        ),
+        (
+            "?x :endpoint ?e . SERVICE ?e { ?x :type ?c }".to_owned(),
+            false,
+            vec![],
+        ),
+    ] {
+        let group = format!("{{ ?x :in :list }} UNION {{ {arm} }}");
+        for (query, given) in [
+            (format!("SELECT ?x {{ {group} }} LIMIT 0"), vec![]),
+            (format!("SELECT ?x {{ {group} }} LIMIT 1"), vec!["<item0>"]),
+            (format!("ASK {{ {group} }}"), vec!["true"]),
+        ] {
+            let (answer, calls) = asked(&local, &endpoints, &query);
+            let right = match &answer {
+                Err(error) => fails && error.contains("down"),
+                Ok(answer) => !fails && *answer == given,
+            };
+            if !right || calls != requests {
+                wrong.push(format!("{query}: {answer:?}, asked for {calls:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec: SPARQL 1.1 §18.5: a LIMIT gives solutions of the whole answer. A call in a group of an
+/// OPTIONAL gets its endpoint, and the values it is sent, from the group's rows; so it does where
+/// the LIMIT needs only the first arm of a UNION before the OPTIONAL, which binds what they share.
+#[test]
+fn a_call_in_an_optionals_group_keeps_its_rows_above_a_union_under_a_limit() {
+    let quad = |s: &str, p: &str, o: Term| Quad::new(ex(s), ex(p), o, GraphName::DefaultGraph);
+    let number = |n: i32| Term::from(Literal::from(n));
+    let up = NamedNode::new_unchecked("http://up.example/");
+    let local = engine(&[quad("a", "p", number(1)), quad("a", "ep", up.into())]);
+    let endpoints = Arc::new(Asked {
+        data: engine(&[quad("a", "q", number(7)), quad("b", "q", number(8))]),
+        calls: Mutex::default(),
+    });
+    let seven = format!("<a> {}", number(7));
+    let mut wrong = Vec::new();
+    for name in ["?e", "SILENT ?e", "<http://up.example/>"] {
+        for between in ["", "BIND(1 AS ?k)", "OPTIONAL { ?x :none ?n }"] {
+            let query = format!(
+                "SELECT ?x ?z {{ {{ ?x :p 1 }} UNION {{ VALUES ?y {{ 2 }} }} {between} OPTIONAL {{ ?x :ep ?e . SERVICE {name} {{ ?x :q ?z }} }} }} LIMIT 1"
+            );
+            let (answer, calls) = asked(&local, &endpoints, &query);
+            if answer != Ok(vec![seven.clone()]) || calls != [1] {
+                wrong.push(format!("{query}: {answer:?}, asked for {calls:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec: as above, and docs/ops/config-reference.md, Federation: under a LIMIT an OPTIONAL's call
+/// is made for the rows the LIMIT needs. So it is where the UNION before it is read whole for a
+/// call in a later OPTIONAL's group: the endpoint of the second arm's row is not asked, up or down.
+#[test]
+fn a_union_read_whole_for_a_later_call_leaves_an_earlier_ones_rows_limited() {
+    let quad = |s: &str, p: &str, o: Term| Quad::new(ex(s), ex(p), o, GraphName::DefaultGraph);
+    let number = |n: i32| Term::from(Literal::from(n));
+    let up = NamedNode::new_unchecked("http://up.example/");
+    let local = engine(&[quad("a", "ep", up.into())]);
+    let endpoints = Arc::new(Asked {
+        data: engine(&[
+            quad("a", "q", number(7)),
+            quad("b", "q", number(8)),
+            quad("a", "r", number(9)),
+        ]),
+        calls: Mutex::default(),
+    });
+    let mut wrong = Vec::new();
+    for second in ["down", "two"] {
+        let query = format!(
+            "SELECT ?x ?z {{ {{ ?x :ep ?e }} UNION {{ VALUES (?x ?e) {{ (:b <http://{second}.example/>) }} }} OPTIONAL {{ SERVICE ?e {{ ?x :q ?z }} }} OPTIONAL {{ ?t :ep ?f . SERVICE <http://other.example/> {{ ?t :r ?w }} }} }} LIMIT 1"
+        );
+        let (answer, calls) = asked(&local, &endpoints, &query);
+        if answer != Ok(vec![format!("<a> {}", number(7))]) || calls != [1, 1] {
+            wrong.push(format!("{query}: {answer:?}, asked for {calls:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec: as `a_call_in_an_optionals_group_keeps_its_rows_above_a_union_under_a_limit`. The same
+/// where the OPTIONALs stand in an arm of a UNION whose first arm seems to be enough and isn't.
+#[test]
+fn a_call_in_an_optionals_group_keeps_its_rows_in_an_arm_under_a_limit() {
+    let quad = |s: &str, p: &str, o: Term| Quad::new(ex(s), ex(p), o, GraphName::DefaultGraph);
+    let number = |n: i32| Term::from(Literal::from(n));
+    let up = NamedNode::new_unchecked("http://up.example/");
+    let local = engine(&[quad("a", "p", number(1)), quad("a", "ep", up.into())]);
+    let endpoints = Arc::new(Asked {
+        data: engine(&[quad("a", "q", number(7))]),
+        calls: Mutex::default(),
+    });
+    let query = "SELECT ?x ?z { { ?u :p ?u } UNION { { ?x :p 1 } UNION { VALUES ?y { 2 } } OPTIONAL { SERVICE <http://up.example/> { ?t :q ?v } } OPTIONAL { ?x :ep ?e . SERVICE ?e { ?x :q ?z } } } } LIMIT 1";
+    let (answer, calls) = asked(&local, &endpoints, query);
+    assert_eq!(answer, Ok(vec![format!("<a> {}", number(7))]));
+    assert_eq!(calls, [1, 1]);
+}
+
 /// Endpoints by name, each with data of its own.
 struct Named(Vec<(&'static str, Asked)>);
 
