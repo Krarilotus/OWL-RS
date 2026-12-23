@@ -2491,8 +2491,8 @@ impl<'a> Context<'a> {
     /// rows are made: a basic graph pattern stops joining once it has enough
     /// ([`Context::bgp`]), an OPTIONAL needs only `limit` rows of its left side (a left join
     /// keeps every left row; not of a vector search, which ranks them all), a projection
-    /// passes it through, and an expression is evaluated for the rows kept. Anything else is
-    /// evaluated whole.
+    /// passes it through, and an expression over one pattern is evaluated for the rows kept, if
+    /// they are few ([`Context::few_of`]). Anything else is evaluated whole.
     fn eval_limited(&self, pattern: &GraphPattern, limit: usize) -> NativeResult<Solutions> {
         match pattern {
             GraphPattern::Project { inner, variables } => {
@@ -2522,15 +2522,15 @@ impl<'a> Context<'a> {
             }
             GraphPattern::Bgp { .. }
                 if !self.as_written
+                    && self.few_of(limit, pattern)
                     && let Some(solutions) = self.limited_scan(pattern, limit)? =>
             {
                 Ok(solutions)
             }
-            // Not where an EXISTS in the expression may hold a call that must be made.
             GraphPattern::Extend { bindings, .. }
                 if self.as_written
-                    || (self.calls_required
-                        && bindings.iter().any(|(_, e)| contains_any_exists(e))) =>
+                    || !self.few_of(limit, pattern)
+                    || bindings.iter().any(|(_, e)| contains_any_exists(e)) =>
             {
                 self.eval(pattern)
             }
@@ -2553,6 +2553,21 @@ impl<'a> Context<'a> {
                 solutions
             }
             _ => self.eval(pattern),
+        }
+    }
+
+    /// Whether `limit` rows, its OFFSET's included, are few of those of `pattern`, one triple
+    /// pattern or expressions over one: no more than their number's root. What is evaluated
+    /// whole is kept in the result cache for the next page, what stops is made anew for each:
+    /// up to there, pages of ten make a twentieth of the whole between them, whatever a row
+    /// costs. What a page of a join costs isn't known before.
+    fn few_of(&self, limit: usize, pattern: &GraphPattern) -> bool {
+        match pattern {
+            GraphPattern::Extend { inner, .. } => self.few_of(limit, inner),
+            GraphPattern::Bgp { patterns } if patterns.len() == 1 => {
+                (limit as f64).powi(2) <= self.estimate(pattern)
+            }
+            _ => false,
         }
     }
 

@@ -290,6 +290,39 @@ fn limits_stop_an_expression_and_the_pattern_under_an_optional() {
     }
 }
 
+/// docs/ops/config-reference.md, The result cache: a query that shares a part with an earlier one
+/// is answered from memory. So is a page far down, and one of a join, where making its rows anew
+/// would cost more.
+#[test]
+fn a_page_far_down_or_of_a_join_reuses_the_expressions_of_the_page_before() {
+    let engine = engine();
+    for (body, offset) in [
+        ("?s e:label ?l", 1000),
+        ("?s e:knows ?o . ?o e:label ?l", 0),
+    ] {
+        let cache = std::sync::Arc::new(nrese_sparql::ResultCache::new(16 << 20).admitting_all());
+        let options = QueryOptions {
+            result_cache: Some(cache),
+            ..QueryOptions::default()
+        };
+        let page = |offset: usize| {
+            let text = format!(
+                "PREFIX e: <{EX}> SELECT ?s (STR(?l) AS ?t) WHERE {{ {body} }} LIMIT 10 OFFSET {offset}"
+            );
+            let query = SparqlParser::new().parse_query(&text).unwrap();
+            explain_query(&engine.snapshot(), &query, &options).unwrap()
+        };
+        page(offset);
+        let next = page(offset + 10);
+        assert_eq!(next.rows, 10);
+        assert!(
+            next.steps.iter().any(|s| s.cache == Some("hit")),
+            "{body}: {:#?}",
+            next.steps
+        );
+    }
+}
+
 /// Closures by components: `p+` and `p*` through strongly connected components; `COUNT`
 /// of a closure from the components' sizes (YAGO q08: 11,432 -> 24 ms).
 #[test]
