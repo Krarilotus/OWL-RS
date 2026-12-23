@@ -39,7 +39,7 @@ pub mod visit;
 #[cfg(any(test, all(feature = "witness", debug_assertions)))]
 pub mod witness;
 
-pub use durability::checkpoint::image_revision;
+pub use durability::checkpoint::{check_checkpoint_format, image_revision};
 pub use durability::{
     DurabilityConfig, RESTORE_PENDING, RestoreReport, RestoreStop, StoreFormat, StoreLock,
     SyncPolicy, WalDamage, check_unfinished_restore, place,

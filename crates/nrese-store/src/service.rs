@@ -713,14 +713,16 @@ impl StoreService {
         config: StoreConfig,
         runtime: std::sync::Arc<crate::Runtime>,
     ) -> StoreResult<Self> {
-        Self::open_as(config, runtime, crate::StoreRole::Repository)
+        Self::open_as(config, runtime, crate::StoreRole::Repository, false)
     }
 
-    /// [`Self::with_runtime`], a store on disk in the directory of a store of `role`.
+    /// [`Self::with_runtime`], a store on disk in the directory of a store of `role`; `again`
+    /// after a conversion, which one open makes once.
     fn open_as(
         config: StoreConfig,
         runtime: std::sync::Arc<crate::Runtime>,
         role: crate::StoreRole,
+        again: bool,
     ) -> StoreResult<Self> {
         config.validate()?;
         let process_memory = config.process_memory_bytes;
@@ -871,7 +873,12 @@ impl StoreService {
         }
         // So are the owl2-dl bounds' U1 and read views (SYN-61), the same way.
         service.dl.bounds.set_kept(dl_kept);
-        if service.engine.needs_conversion() {
+        if service.engine.needs_conversion() && again {
+            tracing::warn!(
+                "the store in {} holds language strings without a language again, after they were made plain strings: another program wrote it meanwhile. It stays in the earlier format, and the next start converts it",
+                service.config.data_dir.display()
+            );
+        } else if service.engine.needs_conversion() {
             // Its shapes parse as deep as the kept ones, below.
             let width = rayon::current_num_threads();
             let done = on_stack(width, || service.convert_language_strings())??;
@@ -882,7 +889,9 @@ impl StoreService {
                 let config = service.config.clone();
                 let runtime = std::sync::Arc::clone(service.runtime());
                 drop(service);
-                return Self::open_as(config, runtime, role);
+                #[cfg(test)]
+                hooks::run(&hooks::BETWEEN_OPENS);
+                return Self::open_as(config, runtime, role, true);
             }
         }
         // Under the writer slot, as every change of the certificate (Q06 remainder, invariant C).
@@ -4741,6 +4750,8 @@ pub(crate) mod hooks {
         pub(crate) static OPEN_POOL_WIDTH: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
         /// Supply a withheld view for a test after the committed base has been pinned.
         pub(crate) static QUERY_VIEW: RefCell<Option<QueryView>> = const { RefCell::new(None) };
+        /// An open has converted the store and closed it, and is about to open it again.
+        pub(crate) static BETWEEN_OPENS: Hook = const { RefCell::new(None) };
         /// A bulk load holds the writer slot and is about to read its files.
         pub(crate) static BEFORE_LOAD_READS: Hook = const { RefCell::new(None) };
         /// A bulk load has cleared the reasoning certificate and is about to publish.

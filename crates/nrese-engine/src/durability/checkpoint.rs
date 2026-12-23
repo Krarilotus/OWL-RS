@@ -133,6 +133,26 @@ pub fn image_revision(name: &str) -> Option<u64> {
     }
 }
 
+/// Refuses the checkpoint file `path` if this version doesn't read its format, by its first bytes.
+pub fn check_checkpoint_format(path: &Path) -> EngineResult<()> {
+    let mut magic = [0; MAGIC.len()];
+    std::io::Read::read_exact(&mut File::open(path)?, &mut magic)?;
+    let read = [
+        MAGIC,
+        MAGIC_RAISED,
+        MAGIC_V11,
+        MAGIC_V10,
+        MAGIC_V9,
+        MAGIC_V8,
+        MAGIC_V7,
+        MAGIC_V6,
+    ];
+    match read.contains(&&magic) || [MAGIC_V5, MAGIC_V4].contains(&&magic) {
+        true => Ok(()),
+        false => Err(EngineError::UnsupportedFormat(path.to_path_buf())),
+    }
+}
+
 fn list(dir: &Path) -> EngineResult<Vec<(u64, PathBuf)>> {
     let mut found = Vec::new();
     for entry in fs::read_dir(dir)? {

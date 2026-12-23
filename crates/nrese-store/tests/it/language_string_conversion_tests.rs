@@ -308,7 +308,7 @@ fn a_shape_that_refuses_the_plain_string_does_not_keep_the_store_shut() {
     .expect("the copy opens")
     .convert_language_strings()
     .expect("converted");
-    let told = done.shacl.as_deref().unwrap_or_default();
+    let told = done.shacl.concat();
     assert!(told.contains("1 SHACL result(s)"), "{done:?}");
 
     let gated = MutationPipeline::new(
@@ -466,7 +466,7 @@ fn originals_that_cannot_be_written_leave_the_store_as_it_was() {
     nrese_engine::fault_points::fail_dir_sync_after(None);
     assert_eq!(lines(&store), [old.as_str()]);
     assert_eq!(store.current_revision(), 1);
-    assert_eq!((refused.found, refused.converted), (1, 0), "{refused:?}");
+    assert_eq!((refused.left, refused.converted), (1, 0), "{refused:?}");
     assert!(refused.unconverted.is_some(), "{refused:?}");
     let done = store.convert_language_strings().expect("converted");
     assert_eq!((done.converted, done.unconverted), (1, None));

@@ -62,7 +62,8 @@ impl SystemStore {
     /// `runtime`: in memory beside a repository in memory, else in the directory reserved
     /// for it, `system` in the repository's data directory.
     pub fn beside(repository: &StoreConfig, runtime: Arc<Runtime>) -> StoreResult<Self> {
-        StoreService::open_as(config_beside(repository), runtime, StoreRole::System).map(Self)
+        StoreService::open_as(config_beside(repository), runtime, StoreRole::System, false)
+            .map(Self)
     }
 
     /// Refuses, as [`Self::beside`] would, a directory beside `repository` that isn't the system

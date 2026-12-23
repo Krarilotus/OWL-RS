@@ -190,6 +190,11 @@ impl Engine {
             // The active segment may grow while it is read: its complete records count,
             // up to `latest`.
             let contents = wal::read_open_segment(&mut file, &path)?;
+            // A raised store's log from before it was raised isn't served: a replica could stop
+            // within a conversion. It starts again from an image.
+            if shared.dictionary.raised() && contents.raised != Some(true) {
+                continue;
+            }
             for record in contents.records {
                 oldest.get_or_insert(record.revision);
                 if record.revision < expected {

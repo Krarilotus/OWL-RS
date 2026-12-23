@@ -1,7 +1,7 @@
 //! The language strings without a language that a store of an earlier version may hold,
 //! `"x"^^rdf:langString` and `"x"^^rdf:dirLangString`: no literals (RDF 1.2 Concepts §3.3).
-//! [`StoreService::convert_language_strings`] makes them plain strings in one commit; a store
-//! opened for writing calls it before anything is served.
+//! [`StoreService::convert_language_strings`] makes them plain strings; the open that raises a
+//! store to the new format ([`crate::StoreFormat`]) calls it first, once in the store's life.
 //!
 //! What each changed statement was is kept in `quarantine/converted-<revision>-<time>.jsonl` of
 //! the data directory, one [`Entry`] a line, on disk before the commit of that revision. Nothing
@@ -18,7 +18,7 @@ use nrese_engine::{EncodedQuad, EngineError, QuadPattern, ReadModel, Snapshot, T
 use nrese_rdf::Quad;
 use serde::Serialize;
 
-use crate::error::StoreResult;
+use crate::error::{StoreError, StoreResult};
 use crate::quarantine::DIR;
 use crate::shacl::{Introduced, introduced, reported};
 use crate::{MutationTicket, ShaclGate, StoreMode, StoreService};
@@ -37,19 +37,20 @@ struct Entry {
     joined: bool,
 }
 
-/// What [`StoreService::convert_language_strings`] found and did; its `Display` tells an operator.
+/// What [`StoreService::convert_language_strings`] did; its `Display` tells an operator.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LanguageStringConversion {
-    /// The values found: literals, and triple terms that hold one.
-    pub found: usize,
-    /// Those that are plain strings now: not a triple term nested past the store's limit.
+    /// The values that are plain strings now: literals, and triple terms that hold one.
     pub converted: usize,
+    /// Those that stay: all of them where nothing was changed, else the ones in triple terms
+    /// nested too deep to be written again.
+    pub left: usize,
     /// Statements that became one the store held already.
     pub joined: u64,
-    /// The file that keeps the originals.
-    pub originals: PathBuf,
-    /// What the shapes say against the change, where the SHACL gate is on. It stops nothing.
-    pub shacl: Option<String>,
+    /// The files that keep the originals, one for each commit.
+    pub originals: Vec<PathBuf>,
+    /// What the shapes say against each commit, where the SHACL gate is on. It stops nothing.
+    pub shacl: Vec<String>,
     /// Why nothing was changed.
     pub unconverted: Option<String>,
 }
@@ -57,30 +58,32 @@ pub struct LanguageStringConversion {
 impl fmt::Display for LanguageStringConversion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         const WHAT: &str = "language strings without a language, which RDF doesn't have";
-        let (found, converted, joined) = (self.found, self.converted, self.joined);
+        let (converted, left, joined) = (self.converted, self.left, self.joined);
         if let Some(why) = &self.unconverted {
             return write!(
                 f,
-                "{found} values in this store are {WHAT}. They stay as they are: {why}. The next open for writing tries again"
+                "{left} values in this store are {WHAT}. They stay as they are: {why}. The next open for writing tries again"
             );
         }
         if converted > 0 {
-            let originals = self.originals.display();
             write!(
                 f,
-                "{converted} values in this store were {WHAT}. They are now plain strings. {joined} statements became the same as another one. The originals are in {originals}. "
+                "{converted} values in this store were {WHAT}. They are now plain strings. {joined} statements became the same as another one. The originals are in"
             )?;
+            self.originals
+                .iter()
+                .try_for_each(|file| write!(f, " {}", file.display()))?;
+            write!(f, ". ")?;
         }
-        if converted < found {
+        if left > 0 {
             write!(
                 f,
-                "{} values are {WHAT}, in triple terms nested too deep to be written again. They stay. ",
-                found - converted
+                "{left} values are {WHAT}, in triple terms nested too deep to be written again. They stay. "
             )?;
         }
         self.shacl
             .iter()
-            .try_for_each(|shacl| write!(f, "Against the shapes: {shacl}"))
+            .try_for_each(|shacl| write!(f, "Against the shapes: {shacl}. "))
     }
 }
 
@@ -92,79 +95,118 @@ impl StoreService {
     }
 
     /// Makes every language string without a language a plain string, in one commit that no gate
-    /// refuses. The inferences are to be derived again after it, as after a bulk load. Where the
-    /// memory doesn't hold the change, the disk doesn't hold the originals or the shapes can't be
-    /// read, nothing changes and the answer says why. Refused on a replica, which takes the change from its primary's log; nothing in
-    /// a store in memory, which no earlier version wrote.
+    /// refuses, or in several where one would be larger than the log a store writes between two
+    /// checkpoints ([`crate::StoreConfig::checkpoint_after_wal_bytes`], at most the default). The
+    /// inferences are to be derived again after it, as after a bulk load. Where the memory
+    /// doesn't hold the first commit's change, the disk doesn't hold its originals or the shapes
+    /// can't be read, nothing changes and the answer says why; a later refusal, and any failure
+    /// of a commit, is an error, and calling it again goes on from there. Refused on a replica,
+    /// which takes the change from its primary's log; nothing in a store in memory, which no
+    /// earlier version wrote.
     pub fn convert_language_strings(&self) -> StoreResult<LanguageStringConversion> {
         self.refuse_on_replica()?;
         let mut done = LanguageStringConversion::default();
-        if self.config().mode == StoreMode::InMemory {
-            return Ok(done);
+        let mut more = self.config().mode == StoreMode::OnDisk;
+        while more {
+            more = match self.convert_piece(&mut done) {
+                Ok(more) => more,
+                Err((false, why)) if done.originals.is_empty() => {
+                    return Ok(LanguageStringConversion {
+                        left: self.untagged_language_strings(),
+                        unconverted: Some(why.to_string()),
+                        ..Default::default()
+                    });
+                }
+                Err((_, why)) => {
+                    return Err(StoreError::Configuration(format!(
+                        "making language strings without a language plain strings stopped part \
+                         way, after {} commits: {why}. The next start goes on from there",
+                        done.originals.len()
+                    )));
+                }
+            };
         }
-        let mut tx = self.engine().transaction();
-        let base = tx.base().clone();
-        if base.untagged_language_strings().next().is_none() {
-            return Ok(done);
-        }
-        let aside = self.config().data_dir.join(DIR).join("converted.partial");
-        let written = self
-            .rewrite(&mut tx, &base, &aside, &mut done)
-            .and_then(|()| self.violations(&tx))
-            .map(|shacl| done.shacl = shacl);
-        if written.is_err() || done.converted == 0 {
-            // Never the originals of anything: a full disk gets its room back.
-            let _ = fs::remove_file(&aside);
-            return Ok(match written {
-                Ok(()) => done,
-                Err(error) => LanguageStringConversion::unchanged(&base, error),
-            });
-        }
-        let writer = tx.writer().expect("a transaction holds the writer slot");
-        let ready = place(&aside, base.revision() + 1)
-            .map_err(Into::into)
-            .and_then(|placed| {
-                done.originals = placed;
-                self.invalidate_held(writer, self.ungated_receipt())
-            });
-        match ready {
-            Ok(Some(withheld)) => tx.vouch(withheld),
-            Ok(None) => {}
-            Err(error) => return Ok(LanguageStringConversion::unchanged(&base, error)),
-        }
-        tx.commit()?;
         Ok(done)
     }
 
+    /// Converts what one commit holds and adds it to `done`: whether there may be more. An error
+    /// says whether the commit may be in the log; before that, nothing is changed.
+    fn convert_piece(
+        &self,
+        done: &mut LanguageStringConversion,
+    ) -> Result<bool, (bool, StoreError)> {
+        let mut tx = self.engine().transaction();
+        let base = tx.base().clone();
+        if base.untagged_language_strings().next().is_none() {
+            return Ok(false);
+        }
+        let mut piece = done.clone();
+        let aside = self.config().data_dir.join(DIR).join("converted.partial");
+        let written = self
+            .rewrite(&mut tx, &base, &aside, &mut piece)
+            .and_then(|more| Ok((more, self.violations(&tx)?)));
+        if written.is_err() || tx.pending() == (0, 0) {
+            // Never the originals of anything: a full disk gets its room back.
+            let _ = fs::remove_file(&aside);
+        }
+        let (more, shacl) = written.map_err(|why| (false, why))?;
+        if tx.pending() != (0, 0) {
+            piece.shacl.extend(shacl);
+            let placed = place(&aside, base.revision() + 1).map_err(|why| (false, why.into()))?;
+            piece.originals.push(placed);
+            let writer = tx.writer().expect("a transaction holds the writer slot");
+            let withheld = self.invalidate_held(writer, self.ungated_receipt());
+            if let Some(withheld) = withheld.map_err(|why| (false, why))? {
+                tx.vouch(withheld);
+            }
+            tx.commit().map_err(|why| (true, why.into()))?;
+        }
+        *done = piece;
+        Ok(more)
+    }
+
     /// Changes in `tx` the statements of `base` that hold such a value, each written to the
-    /// originals `aside` first.
+    /// originals `aside` first, until they are a commit's worth: whether it stopped there.
     fn rewrite(
         &self,
         tx: &mut Transaction<'_>,
         base: &Snapshot,
         aside: &Path,
         done: &mut LanguageStringConversion,
-    ) -> StoreResult<()> {
+    ) -> StoreResult<bool> {
+        // What a changed statement takes in the log's record: one quad added and one removed, and
+        // an inferred one the added takes the place of.
+        const CHANGED: u64 = 2 * 32 + 24;
+        let due = self.config().checkpoint_after_wal_bytes;
+        let bound = due.min(crate::config::DEFAULT_CHECKPOINT_AFTER_WAL_BYTES);
+        let mut bytes = 0;
         tx.charge_pending_to(self.operation_memory())?;
         nrese_engine::place::create_dir_all(aside.parent().expect("in the data directory"))?;
         let mut out = BufWriter::new(File::create(aside)?);
+        done.left = 0;
         for object in base.untagged_language_strings() {
-            done.found += 1;
             let was = match base.decode_as_written(object) {
-                Err(EngineError::TermTooDeep(_)) => continue,
+                Err(EngineError::TermTooDeep(_)) => None,
                 was => was?,
             };
             let plain = |was: nrese_rdf::Term| Some((was.as_ref().untagged_as_plain()?, was));
             let Some((now, was)) = was.and_then(plain) else {
+                done.left += 1;
                 continue;
             };
             let id = tx.intern_in_place(now.as_ref());
-            done.converted += 1;
+            bytes += now.to_string().len() as u64;
             let pattern = QuadPattern {
                 object: Some(object),
                 ..QuadPattern::all()
             };
             for quad in base.quads_for_pattern_in(ReadModel::Asserted, &pattern) {
+                if bytes >= bound && tx.pending() != (0, 0) {
+                    out.flush()?;
+                    out.get_ref().sync_all()?;
+                    return Ok(true);
+                }
+                bytes += CHANGED;
                 let joined = !tx.try_insert_encoded(EncodedQuad { object: id, ..quad })?;
                 tx.try_remove_encoded(quad)?;
                 done.joined += u64::from(joined);
@@ -187,9 +229,11 @@ impl StoreService {
                 serde_json::to_writer(&mut out, &entry).map_err(io::Error::from)?;
                 out.write_all(b"\n")?;
             }
+            done.converted += 1;
         }
         out.flush()?;
-        Ok(out.get_ref().sync_all()?)
+        out.get_ref().sync_all()?;
+        Ok(false)
     }
 
     /// What the change in `tx` introduces against the shapes, where the SHACL gate is on.
@@ -207,17 +251,6 @@ impl StoreService {
             Introduced::Unchecked(_, None) => return Ok(None),
         };
         Ok((!report.conforms()).then(|| reported(report)))
-    }
-}
-
-impl LanguageStringConversion {
-    /// The answer where nothing of `base` was changed, because of `why`.
-    fn unchanged(base: &Snapshot, why: impl fmt::Display) -> Self {
-        Self {
-            found: base.untagged_language_strings().count(),
-            unconverted: Some(why.to_string()),
-            ..Self::default()
-        }
     }
 }
 
@@ -239,3 +272,15 @@ fn place(aside: &Path, revision: u64) -> io::Result<PathBuf> {
     nrese_engine::place::sync_dir(dir)?;
     Ok(placed)
 }
+
+/// Whether `data_dir` holds originals of a conversion.
+pub(crate) fn has_originals(data_dir: &Path) -> bool {
+    fs::read_dir(data_dir.join(DIR)).is_ok_and(|files| {
+        let mut names = files.flatten().map(|file| file.file_name());
+        names.any(|name| name.to_string_lossy().starts_with("converted-"))
+    })
+}
+
+#[cfg(test)]
+#[path = "language_strings_tests.rs"]
+mod tests;
