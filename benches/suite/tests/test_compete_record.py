@@ -19,7 +19,7 @@ import isolation  # noqa: E402,F401
 import compete  # noqa: E402
 import fast  # noqa: E402
 from suitekit import driver, runtime, versus  # noqa: E402
-from suitekit.adapters import Step  # noqa: E402
+from suitekit.adapters import Endpoint, Step  # noqa: E402
 from suitekit.answers import TimingVerdicts  # noqa: E402
 from suitekit.schema import Result, Writer, read  # noqa: E402
 from suitekit.workloads import Plan  # noqa: E402
@@ -150,6 +150,65 @@ class FailedRequests(unittest.TestCase):
         note = compete.summarise_suite(rows)["virtuoso"]["clients"]["clients-64"]["note"]
         self.assertIn("no free thread", note)
         self.assertIn("operation timed out", note)
+
+
+class BothViews(unittest.TestCase):
+    """Every query is asked by a plain client and by the same client acknowledging at once, each view from the same
+    start: a server of its own, its caches empty. The second would else time what the first left in them."""
+
+    def cycle(self, acknowledged=True, **system):
+        """The servers' life, results.csv, prompt.csv and compete's verdicts of a cycle in both cache modes."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "queries").mkdir()
+            (root / "queries" / "q1.rq").write_text("ASK {}", encoding="utf-8")
+            suite = driver.Suite(driver.arguments(["--runtime", "process", "--data", tmp, "--results", str(root / "r"),
+                                                   "--query-runs", "1", "--cache", "off,on"]), {}, {}, root)
+            life = []
+
+            def client(command, log, environ=None):
+                life.append("prompt" if environ else "plain")
+                if environ and acknowledged:
+                    Path(environ["PROMPT_ACK_COUNT"]).write_text("7", encoding="utf-8")
+                ms = 1.0 if environ else 44.0
+                Path(command[command.index("--report-json") + 1]).write_text(json.dumps(
+                    {"queries": [{"id": "q1", "rows": 1, "first_ms": ms, "latencies_ms": [ms]}]}), encoding="utf-8")
+                return 0
+
+            suite.say, suite.host_command, suite.prompt_library = Mock(), client, lambda: root / "library.so"
+            suite.runtime.direct = lambda server, url: url
+            store = SimpleNamespace(**{**dict(
+                result_cache=True, persistent=True, answers_only=False, in_memory=lambda regime: False, lazy=lambda regime: False,
+                load=lambda *_: Step(runtime.Measured(1.0, None, 0)), version=lambda *_: "-",
+                serve=lambda ctx, *_: life.append(f"start, cache {ctx.cache}") or Endpoint("http://x/sparql"),
+                stop=lambda ctx: 23), **system})
+            with patch.object(driver, "count_all", return_value=(1, 1.0, "")):
+                for key in ("nrese", "qlever"):
+                    suite.cycle(Plan("fast", "c~plain", queries=root / "queries"), key, store, "none", 1)
+            rows, prompt = (read(p) if (p := suite.results / f"{name}.csv").exists() else [] for name in ("results", "prompt"))
+            self.assertEqual([r.task for r in suite.written], [r["task"] for r in rows])
+        return life[:len(life) // 2], rows, prompt
+
+    def test_each_view_and_cache_mode_starts_on_a_fresh_server(self):
+        life, rows, prompt = self.cycle()
+        self.assertEqual(life, ["start, cache off", "plain", "start, cache off", "prompt",
+                                "start, cache on", "plain", "start, cache on", "prompt"])
+        times = lambda found: {(r["cache"], r["ms"]) for r in found if r["task"] == "query"}
+        self.assertEqual(times(rows), {("off", "44.00"), ("on", "44.00")})
+        self.assertEqual(times(prompt), {("off", "1.00"), ("on", "1.00")})
+        found = compete.with_prompt(compete.verdicts(compete.summarise_suite(rows)), rows, prompt)
+        for system in ("qlever", "qlever (cache on)"):
+            self.assertEqual([found[system][k] for k in ("their_query_ms", "nrese_query_ms", "prompt_their_query_ms",
+                                                         "prompt_nrese_query_ms")], [44.0, 44.0, 1.0, 1.0])
+
+    def test_a_store_that_can_t_start_again_keeps_the_plain_view_alone(self):
+        life, _, prompt = self.cycle(persistent=False)
+        self.assertEqual((life, prompt), (["start, cache off", "plain"], []))
+
+    def test_a_client_that_acknowledged_nothing_at_once_is_refused(self):
+        _, rows, prompt = self.cycle(acknowledged=False)
+        self.assertEqual({(r["item"], r["status"], r["ms"]) for r in prompt if r["task"] == "query"}, {("*", "failed", "")})
+        self.assertEqual({r["status"] for r in rows}, {"ok"})
 
 
 class CountOfEverything(unittest.TestCase):

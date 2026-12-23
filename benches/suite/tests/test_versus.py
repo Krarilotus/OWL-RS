@@ -14,13 +14,24 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from suitekit import standings, versus  # noqa: E402
-from suitekit.schema import Result, Writer  # noqa: E402
+from suitekit.schema import Result, Writer, read  # noqa: E402
 
 READS = ("benches/",)
 
 
-def run(directory: Path, times: dict[str, dict[str, float]], wrong: tuple = (), publish=None):
-    """A suite run of tier `c~plain`: per system and query a latency (three runs of five)."""
+def run(directory: Path, times: dict[str, dict[str, float]], wrong: tuple = (), publish=None, prompt=None, refused=""):
+    """A suite run of tier `c~plain`: per system and query a latency (three runs of five); `prompt`: the same as a client
+    that acknowledges at once saw it, in prompt.csv, refused in the first run of the system `refused`."""
+    if prompt:
+        run(directory, prompt)
+        rows = [r for r in read(directory / "results.csv") if r["task"] == "query"]
+        (directory / "results.csv").unlink()
+        writer = Writer(directory / "prompt.csv")
+        for r in rows:
+            if (r["system"], r["run"]) != (refused, "1"):
+                writer.write(Result(**r))
+            elif (r["item"], r["repeat"]) == ("q1", "1"):
+                writer.write(Result(**{**r, "item": "*", "repeat": "", "status": "failed", "ms": "", "rows": ""}))
     writer = Writer(directory / "results.csv")
     for system, queries in times.items():
         for n in (1, 2, 3):
@@ -53,6 +64,42 @@ class Versus(unittest.TestCase):
         self.assertEqual(found["oxigraph"]["verdict"], "tie")
         self.assertEqual(found["qlever"]["home_turf"], "qlever")
         self.assertEqual(found["qlever"]["load"], 0.5)
+
+    def test_the_verdict_is_the_client_s_that_acknowledges_at_once(self):
+        """A store that sends a small answer in two pieces waits about 40 ms for a plain client's acknowledgement: the
+        time of the wait is no engine's. The plain client's times stand beside the verdict, without one of their own."""
+        plain, prompt = {"nrese": {"q1": 10}, "qlever": {"q1": 44}}, {"nrese": {"q1": 10}, "qlever": {"q1": 2}}
+        found = self.entries(plain, prompt=prompt)["qlever"]
+        self.assertEqual((found["client"], found["verdict"], found["time"]["their_ms"]), ("prompt", "loss", 2.06))
+        self.assertEqual(found["plain_client"], {"nrese_ms": 10.3, "their_ms": 45.32})
+        self.assertEqual(found["load"], 0.5)
+
+    def test_a_pair_without_both_prompt_views_is_judged_as_the_plain_client_saw_it_and_says_so(self):
+        plain = {"nrese": {"q1": 10}, "qlever": {"q1": 40}, "jena": {"q1": 40}}
+        self.assertEqual({(e["client"], e["verdict"]) for e in self.entries(plain).values()}, {("plain", "win")})
+        # One side's view alone is never set against the other's plain times.
+        found = self.entries(plain, prompt={"nrese": {"q1": 100}, "qlever": {"q1": 2}})
+        self.assertEqual((found["jena"]["client"], found["jena"]["time"]["nrese_ms"]), ("plain", 10.3))
+        self.assertEqual(found["qlever"]["verdict"], "loss")
+
+    def test_a_refused_prompt_view_leaves_no_verdict(self):
+        times = {"nrese": {"q1": 10}, "qlever": {"q1": 40}}
+        found = self.entries(times, prompt=times, refused="qlever")["qlever"]
+        self.assertEqual((found["client"], found["verdict"]), ("prompt", "no-verdict"))
+        self.assertIn("repetitions: 2 of 3 (qlever)", found["answers"])
+
+    def test_the_standings_never_count_a_plain_client_s_verdict_as_a_win(self):
+        for prompt, cell, summary in (({"nrese": {"q1": 10}, "qlever": {"q1": 40}}, "| **win** |", "| 1 / 0 / 0 / 0 |"),
+                                      (None, "| **win** (plain client) |", "| 0 / 0 / 0 / 0; plain client: 1 |")):
+            with self.subTest(prompt=bool(prompt)):
+                entry = self.entries({"nrese": {"q1": 10}, "qlever": {"q1": 40}}, prompt=prompt)["qlever"]
+                record = {"id": "r", "started": "2026-12-23", "versus": [entry]}
+                text = standings.render([record], {"nrese": {}, "qlever": {"runs": ["docker"]}}, Path("."))
+                self.assertIn(cell, text)
+                self.assertIn(summary, text)
+                turf = "\n".join(standings.home_turf([record], {"qlever": {"runs": ["docker"]}},
+                                                     [{"name": "c", "home_turf": "qlever", "cap_gb": 1, "check": {"q": 1}}]))
+                self.assertEqual("c: win (plain client) 2026-12-23" in turf, not prompt)
 
     def test_an_answer_with_no_verdict_captured_is_never_timed(self):
         """versus.py's spec: "only queries both answered right are timed"; an answer nobody checked
@@ -116,7 +163,7 @@ class Versus(unittest.TestCase):
 class Standings(unittest.TestCase):
     def test_the_newest_comparison_shows_and_a_licensed_system_only_that_it_ran(self):
         entry = {"case": "c", "semantics": "plain", "system": "qlever", "home_turf": "qlever", "answers": "ok",
-                 "timed": "2/2", "verdict": "win", "time": {"ratio": 0.25, "ci": [0.2, 0.3]}}
+                 "timed": "2/2", "client": "prompt", "verdict": "win", "time": {"ratio": 0.25, "ci": [0.2, 0.3]}}
         records = [
             {"id": "old", "started": "2026-10-01", "host": "shared-a", "commit": "a", "versus": [{**entry, "verdict": "loss"}]},
             {"id": "new", "started": "2026-10-10", "host": "shared-a", "commit": "b", "versus": [entry],
