@@ -362,6 +362,7 @@ impl<R: BufRead> RdfXmlParser<R> {
             span: at(start)..at(self.reader.buffer_position()),
             context: self.header.clone(),
             graph: None,
+            holds: None,
         })
     }
 

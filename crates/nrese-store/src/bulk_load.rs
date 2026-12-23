@@ -81,8 +81,12 @@ pub struct BulkLoadReport {
     /// store, what it held.
     pub quad_count: u64,
     pub repaired: Repaired,
-    /// Statements quarantined for syntax errors ([`crate::quarantine`]).
+    /// Statements lost to syntax errors, all that an element or statement skipped for one held
+    /// ([`crate::quarantine`]); `quarantined_at_least`: or more, where that can't be told.
     pub quarantined: u64,
+    pub quarantined_at_least: bool,
+    /// The quarantine's records that hold them.
+    pub quarantined_records: u64,
     /// The load's id in the quarantine, if it quarantined any.
     pub load: Option<String>,
     /// The first of them in the files' order (at most [`crate::quarantine::EXAMPLES`]).
@@ -357,7 +361,9 @@ pub(crate) fn bulk_load(
         },
         quad_count,
         repaired,
-        quarantined: quarantined.count,
+        quarantined: quarantined.lost.0,
+        quarantined_at_least: quarantined.lost.1,
+        quarantined_records: quarantined.count,
         load: quarantined.load,
         examples: quarantined.examples,
         elapsed: started.elapsed(),

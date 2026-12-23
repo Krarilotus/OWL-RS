@@ -539,7 +539,7 @@ fn quarantined(
         .list(&QuarantineFilter::default())
         .unwrap();
     assert_eq!(
-        (report.inserted, report.quarantined),
+        (report.inserted, report.quarantined_records),
         (inserted, listed.len() as u64)
     );
     listed.into_iter().map(|item| item.statement).collect()
@@ -883,9 +883,32 @@ fn a_load_reports_as_many_statements_as_it_lost() {
         let (report, corrected) = (inserted(bad), inserted(good));
         assert_eq!(corrected.quarantined, 0, "{statement:.200}");
         let lost = corrected.inserted - report.inserted;
-        if report.quarantined != lost {
-            wrong.push(format!("{name} {statement:.120}: {} for {lost}", report.quarantined));
+        let counts = (report.quarantined, report.quarantined_at_least, report.quarantined_records);
+        if counts != (lost, false, 1) {
+            wrong.push(format!("{name} {statement:.120}: {counts:?} for {lost}"));
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Where more than a term is wrong, what was skipped can't be read to its end: the count is what
+/// could be read, never more than was lost, and says that there may be more.
+#[test]
+fn a_count_that_may_be_too_low_says_so() {
+    let xml = r#"<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:e="urn:e:"><r:Description r:about="urn:s"><x:p>1</x:p><e:q>2</e:q></r:Description></r:RDF>"#;
+    let json = r#"[{"@context": 5, "@id": "urn:s", "urn:p": 1, "urn:q": 2}]"#;
+    for (name, document, lost) in [
+        ("a.rdf", xml, 2),
+        ("a.ttl", "@prefix e: <urn:e:> .\ne:s e:p 1 ; e:q 2 3 .\n", 2),
+        ("a.jsonld", json, 2),
+    ] {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join(name);
+        fs::write(&file, document).unwrap();
+        let store = StoreService::new(StoreConfig::in_memory()).unwrap();
+        let report = load(&store, &[&file], GraphTarget::DefaultGraph);
+        assert_eq!((report.inserted, report.quarantined_records), (0, 1));
+        assert!(report.quarantined_at_least, "{name}: {report:?}");
+        assert!((1..=lost).contains(&report.quarantined), "{report:?}");
+    }
 }

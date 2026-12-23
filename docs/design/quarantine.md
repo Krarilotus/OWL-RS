@@ -31,7 +31,8 @@ store whose asserted data is inconsistent. This one holds statements that are no
    end recovery finds is quarantined however long it is, its text `truncated` past 1 MiB.
 2. Quarantined statements are not data: queries, reasoning, exports and statistics don't
    see them. By construction: they never reach the engine.
-3. The load warns: its report carries the count, the load's id and the first examples
+3. The load warns: its report carries the number of statements it lost, the number of records
+   that hold them, the load's id and the first examples
    (file, line, reason; at most 5, in the files' order whatever the threads did); the CLI
    prints them, the import endpoints return them, the log names the first 20.
 4. Resolution later: list, export, fix, then re-admit through the commit pipeline, or
@@ -45,6 +46,14 @@ store whose asserted data is inconsistent. This one holds statements that are no
    language tag, which earlier versions exported, is the plain string `"x"` in a replacing load
    and in any load of RDF/XML, JSON-LD and Binary RDF ([older
    exports](../ops/backups.md#older-exports)). An adding load of the other formats quarantines it.
+
+The statements lost are those the corrected file would load more: what is skipped is counted, not
+only what is wrong in it. The text of a skipped RDF/XML element or Turtle or TriG statement is read
+once more, its IRIs and language tags unchecked and a Turtle one's IRIs percent-encoded; RDF/XML's
+statements before the error were loaded and don't count. A skipped JSON-LD element is read once
+more with an IRI in place of each term that is refused. Where more than a term is wrong (an
+undeclared prefix, a missing `;`, a bad `@context`), this gives a lower bound, at least 1, and the
+report says "at least".
 
 ## 2. What is kept
 

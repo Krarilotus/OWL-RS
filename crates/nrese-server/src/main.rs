@@ -798,10 +798,16 @@ fn bulk_load(store: &StoreService, load: LoadCommand, progress: &LoadProgress) -
             eprintln!("  {example}");
         }
     }
-    if report.quarantined > 0 {
+    if report.quarantined_records > 0 {
         eprintln!(
-            "warning: {} statements could not be read and are quarantined (load {}), the first:",
+            "warning: {}{} statements could not be read, in {} quarantined records (load {}), the first:",
+            if report.quarantined_at_least {
+                "at least "
+            } else {
+                ""
+            },
             report.quarantined,
+            report.quarantined_records,
             report.load.as_deref().unwrap_or_default()
         );
         for example in &report.examples {

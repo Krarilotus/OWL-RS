@@ -606,7 +606,17 @@
             "type": "integer"
           },
           "quarantined": {
-            "description": "Statements quarantined for syntax errors (the repository's quarantine).",
+            "description": "Statements lost to syntax errors, with all that an element or statement skipped for one\nheld; they are in the repository's quarantine.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "quarantined_at_least": {
+            "description": "Whether they may be more: what was skipped couldn't be read to its end.",
+            "type": "boolean"
+          },
+          "quarantined_records": {
+            "description": "The quarantine's records that hold them.",
             "format": "int64",
             "minimum": 0,
             "type": "integer"
@@ -647,6 +657,8 @@
           "quad_count",
           "repaired",
           "quarantined",
+          "quarantined_at_least",
+          "quarantined_records",
           "skipped",
           "elapsed_ms"
         ],
@@ -994,7 +1006,7 @@
             "type": "string"
           },
           "line": {
-            "description": "From 1; 0 where the format's parser doesn't know it (RDF/XML, JSON-LD), and `reason`\nthen says what it knows, such as the byte offset.",
+            "description": "From 1; 0 where the format's parser doesn't know it, and `reason` then says what it knows,\nsuch as the byte offset.",
             "format": "int64",
             "minimum": 0,
             "type": "integer"

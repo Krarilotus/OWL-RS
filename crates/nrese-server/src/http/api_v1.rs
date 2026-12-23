@@ -778,8 +778,13 @@ struct ImportReport {
     /// All the repository asserts after the load, what it held before included.
     quad_count: u64,
     repaired: nrese_store::Repaired,
-    /// Statements quarantined for syntax errors (the repository's quarantine).
+    /// Statements lost to syntax errors, with all that an element or statement skipped for one
+    /// held; they are in the repository's quarantine.
     quarantined: u64,
+    /// Whether they may be more: what was skipped couldn't be read to its end.
+    quarantined_at_least: bool,
+    /// The quarantine's records that hold them.
+    quarantined_records: u64,
     /// The same count, by its older name.
     skipped: u64,
     /// The load's id in the quarantine, if it quarantined any.
@@ -827,8 +832,8 @@ enum ImportCause {
 struct QuarantineExample {
     id: String,
     file: String,
-    /// From 1; 0 where the format's parser doesn't know it (RDF/XML, JSON-LD), and `reason`
-    /// then says what it knows, such as the byte offset.
+    /// From 1; 0 where the format's parser doesn't know it, and `reason` then says what it knows,
+    /// such as the byte offset.
     line: u64,
     column: u64,
     reason: String,
@@ -1085,6 +1090,8 @@ fn import_report(
         quad_count: loaded.quad_count,
         repaired: loaded.repaired.clone(),
         quarantined: loaded.quarantined,
+        quarantined_at_least: loaded.quarantined_at_least,
+        quarantined_records: loaded.quarantined_records,
         skipped: loaded.quarantined,
         load: loaded.load.clone(),
         examples: loaded

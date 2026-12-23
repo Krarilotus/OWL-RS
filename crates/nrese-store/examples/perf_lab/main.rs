@@ -1349,7 +1349,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// that wasn't read is none. The lab loads as the store does by default (quarantine), and
 /// stops after such a load (D16-546: N-Quads named `.nt` "loaded 0 quads", no error).
 fn all_read(loaded: &nrese_store::BulkLoadReport) -> Result<(), Box<dyn std::error::Error>> {
-    if loaded.quarantined == 0 {
+    if loaded.quarantined_records == 0 {
         return Ok(());
     }
     let first: String = loaded
