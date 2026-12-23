@@ -439,9 +439,9 @@ mod tests {
         );
     }
 
-    /// Spec: an open with reasoning off that fails before it cleared the inferences leaves a
-    /// store that answers nothing from them: a clash `owl2-dl` doesn't decide proves no
-    /// conclusion. The hold stays, and the next open clears both.
+    /// Spec: an open with reasoning off that fails before it cleared the inferences changes
+    /// nothing: a clash `owl2-dl` doesn't decide proves no conclusion, also after a write of
+    /// the pipeline there was. The hold stays, and the next open clears both.
     #[test]
     fn a_failed_open_without_reasoning_draws_nothing_from_an_undecided_clash() {
         use nrese_rdf::{NamedNode, Triple, vocab::rdf};
@@ -464,30 +464,31 @@ mod tests {
                                :C owl:disjointWith :D . :x a :D ; :note 1 }",
             )
             .unwrap();
-        open(ReasoningMode::Owl2Dl);
+        let dl = open(ReasoningMode::Owl2Dl);
         let program = config(ReasoningMode::Owl2Dl)
             .materialised_program()
             .unwrap();
         let iri = |name| NamedNode::new_unchecked(format!("http://example.org/{name}"));
         let unrelated = [Triple::new(iri("x"), rdf::TYPE, iri("E"))];
-        let before = store.entails(program.clone(), &unrelated);
-        assert!(
-            matches!(before, Err(crate::StoreError::Undecided(_))),
-            "setup: {before:?}"
-        );
+        let asked = || store.entails(program.clone(), &unrelated);
+        let before = asked();
         open_fails_at_the_marker(&store, config(ReasoningMode::Disabled));
-        let answer = store.entails(program, &unrelated);
-        assert!(answer.is_err(), "{answer:?}");
+        let failed = asked();
         assert!(store.is_quarantined(), "the hold is kept");
+        dl.execute_update_str("INSERT DATA { <urn:a> <urn:p> <urn:b> }")
+            .unwrap();
+        let answers = [before, failed, asked()];
+        let undecided = |a: &_| matches!(a, Err(crate::StoreError::Undecided(_)));
+        assert!(answers.iter().all(undecided), "{answers:?}");
         open(ReasoningMode::Disabled);
         assert!(!store.is_quarantined(), "the next open clears it");
     }
 
-    /// Spec: an open under other rules that fails before it replaced the inferences leaves the
-    /// old ones, and no answer from them is certified. The record on disk still describes them:
-    /// an open under the rules they were made with finds them current.
+    /// Spec: an open under other rules that fails before it replaced the inferences changes
+    /// nothing: an answer from the old ones has the status it had, also after a write of the
+    /// pipeline there was, and an open under the old rules finds them current.
     #[test]
-    fn a_failed_open_under_other_rules_certifies_nothing_and_the_old_rules_need_no_rebuild() {
+    fn a_failed_open_under_other_rules_changes_no_status_and_the_old_rules_need_no_rebuild() {
         use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode, UserRules};
         use std::sync::Arc;
         let dir = tempfile::tempdir().unwrap();
@@ -498,9 +499,9 @@ mod tests {
         let plain = || ReasonerConfig::for_mode(ReasoningMode::Owl2Dl);
         let special = "{ ?x a <http://example.org/D> } => { ?x a <http://example.org/Special> } .";
         let rules = Arc::new(UserRules::n3("special.n3", special).unwrap());
-        let ruled = || {
+        let ruled = |store| {
             let config = plain().with_rules(Some(Arc::clone(&rules))).unwrap();
-            crate::MutationPipeline::open(store(), Arc::new(ReasonerService::new(config))).unwrap()
+            crate::MutationPipeline::open(store, Arc::new(ReasonerService::new(config))).unwrap()
         };
         let told = |store: &crate::StoreService| {
             let ask = "ASK { <http://example.org/y> a <http://example.org/Special> }";
@@ -508,26 +509,29 @@ mod tests {
             let yes = String::from_utf8_lossy(&answer.payload).contains("true");
             (yes, answer.completeness.map(|claim| claim.header()))
         };
-        ruled()
-            .execute_update_str(
-                "PREFIX : <http://example.org/> PREFIX owl: <http://www.w3.org/2002/07/owl#>
-                 INSERT DATA { :D a owl:Class . :Special a owl:Class . :y a :D }",
-            )
-            .unwrap();
-        let store = store();
-        open_fails_at_the_marker(&store, plain());
-        let (yes, status) = told(&store);
-        assert_eq!(
-            status.as_deref().map(|s| s.starts_with("not-certified")),
-            Some(true),
-            "{yes}: {status:?}"
+        let kept = ruled(store());
+        kept.execute_update_str(
+            "PREFIX : <http://example.org/> PREFIX owl: <http://www.w3.org/2002/07/owl#>
+             INSERT DATA { :D a owl:Class . :Special a owl:Class . :y a :D }",
+        )
+        .unwrap();
+        let before = told(kept.store());
+        let caveat = |status: &str| status.contains("user rules");
+        assert!(
+            before.0 && before.1.as_deref().is_some_and(caveat),
+            "setup: {before:?}"
         );
-        drop(store);
-        let again = ruled();
+        open_fails_at_the_marker(kept.store(), plain());
+        let failed = told(kept.store());
+        kept.execute_update_str("INSERT DATA { <urn:a> <urn:p> <urn:b> }")
+            .unwrap();
+        let written = told(kept.store());
+        assert_eq!([&failed, &written], [&before, &before]);
+        drop(kept);
+        let again = ruled(store());
         let rebuilt = again.store().last_materialisation();
         assert!(rebuilt.is_none(), "{rebuilt:?}");
-        let (yes, status) = told(again.store());
-        assert!(yes, "{status:?}");
+        assert_eq!(told(again.store()), before);
     }
 
     /// A closure semantics version 2 wrote is recomputed by a build of another version, at

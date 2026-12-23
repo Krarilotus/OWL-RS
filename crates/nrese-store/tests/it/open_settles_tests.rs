@@ -13,8 +13,9 @@ use nrese_reasoner::rulesets::Ruleset;
 use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
 use nrese_store::catalog::Catalog;
 use nrese_store::{
-    BulkLoadRequest, GraphTarget, LoadPanic, MutationPipeline, ProcessMemory,
+    BulkLoadRequest, GraphTarget, LoadPanic, MutationPipeline, ProcessMemory, QlConsistency,
     SolutionsResultFormat, SparqlQueryRequest, StoreConfig, StoreError, StoreResult, StoreService,
+    UndecidedPolicy,
 };
 
 const PREFIXES: &str = "PREFIX : <http://example.org/>
@@ -153,6 +154,38 @@ fn a_reopen_after_a_failed_commit_keeps_the_quarantine() {
     }
     let pipeline = opened(dir.path(), ReasoningMode::Owl2Rl);
     assert!(pipeline.store().is_quarantined());
+}
+
+/// Spec: a store in quarantine for an OWL 2 QL assessment that stays undecided is in quarantine
+/// after an open with reasoning off that failed as it dropped the record of the inferences.
+#[test]
+fn a_failed_open_without_reasoning_keeps_an_undecided_ql_quarantine() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = || StoreConfig::on_disk(dir.path()).with_ql_consistency(QlConsistency::On);
+    // No clash of the rules. The equivalent class is outside OWL 2 QL, and the disjoint classes
+    // leave the assessment undecided.
+    let marked = embedded(config(), ReasoningMode::Owl2Ql).unwrap();
+    insert(
+        &marked,
+        ":Student a owl:Class ; owl:equivalentClass [ owl:intersectionOf ( :Person
+             [ a owl:Restriction ; owl:onProperty :takesCourse ; owl:someValuesFrom :Course ] ) ] .
+         :Person a owl:Class . :Course a owl:Class . :takesCourse a owl:ObjectProperty .
+         :subOrganizationOf a owl:TransitiveProperty .
+         :IsolatedA a owl:Class ; owl:disjointWith :IsolatedB . :IsolatedB a owl:Class .
+         :alice a :Student . :bob a :Person ; :takesCourse :c . :c a :Course .",
+    );
+    drop(marked);
+    let refusing = StoreConfig {
+        gates_undecided: UndecidedPolicy::Refuse,
+        ..config()
+    };
+    let held = embedded(refusing, ReasoningMode::Owl2Ql).unwrap();
+    assert!(held.store().is_quarantined(), "setup");
+    let _fault = DirSyncFault::at_next_sync_of(dir.path());
+    let failed =
+        MutationPipeline::open(Arc::clone(held.store()), reasoner(ReasoningMode::Disabled));
+    assert!(failed.is_err(), "{failed:?}");
+    assert!(held.store().is_quarantined());
 }
 
 /// Spec: the catalogue's default repository is opened as the others are.

@@ -1606,6 +1606,32 @@ mod tests {
         );
     }
 
+    /// Spec: a change of a repository's reasoning to `owl2-dl` publishes the new inferences
+    /// under that mode: a reader between their publication and the settings' reads them so.
+    #[test]
+    fn a_change_to_owl2_dl_publishes_the_new_closure_under_it() {
+        use super::{DEFAULT_REPOSITORY, RepositorySettings};
+        let store = crate::StoreService::new(crate::StoreConfig::in_memory()).unwrap();
+        let config =
+            nrese_reasoner::ReasonerConfig::for_mode(nrese_reasoner::ReasoningMode::Owl2Rl);
+        let reasoner = nrese_reasoner::ReasonerService::new(config);
+        let catalog = super::Catalog::open(store, reasoner).unwrap();
+        let repository = catalog.get(DEFAULT_REPOSITORY).unwrap();
+        let store = std::sync::Arc::clone(repository.pipeline.read().store());
+        assert!(!store.publication_report().dl_mode, "setup");
+        let seen = std::rc::Rc::new(std::cell::Cell::new(None));
+        let record = std::rc::Rc::clone(&seen);
+        crate::service::hooks::AFTER_PUBLICATION.set(Some(Box::new(move || {
+            record.set(Some(store.publication_report().dl_mode));
+        })));
+        let dl = RepositorySettings {
+            reasoning: Some("owl2-dl".to_owned()),
+            ..RepositorySettings::default()
+        };
+        catalog.change(DEFAULT_REPOSITORY, dl).unwrap();
+        assert_eq!(seen.get(), Some(true));
+    }
+
     fn on_disk(dir: &std::path::Path) -> super::Catalog {
         let store = crate::StoreService::new(crate::StoreConfig::on_disk(dir)).unwrap();
         super::Catalog::open(
