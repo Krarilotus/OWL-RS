@@ -37,7 +37,10 @@ pub use graph::Selection;
 pub use incremental::{
     validate_changes, validate_shapes_change, validate_shapes_change_with_outcome,
 };
-pub use input::{SparqlFreeShapes, StoredRead, ValidationView, compile_change_shapes_within};
+pub use input::{
+    SparqlFreeShapes, StoredRead, ValidationView, compile_change_shapes_beside,
+    compile_change_shapes_within,
+};
 pub use model::{Component, SH, Severity, ShapeRef, Shapes};
 pub use report::{PropertyPath, ValidationReport, ValidationResult};
 

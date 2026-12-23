@@ -6,11 +6,10 @@ use std::sync::Arc;
 
 use nrese_engine::{EncodedQuad, QuadPattern, ReadModel, Snapshot, TermId};
 use nrese_rdf::{Quad, Term, TermRef};
-use nrese_sparql::value::Patterns;
 use nrese_sparql::{QueryEvaluationError, ReadView, Resources};
 
 use crate::compile::compile_with;
-use crate::{Selection, ShapeError, Shapes};
+use crate::{Selection, ShapeError, Shapes, compile_within};
 
 /// Compiled shapes without SHACL-SPARQL constraints, including in nested shapes.
 pub struct SparqlFreeShapes(Shapes);
@@ -168,17 +167,25 @@ pub(crate) fn reader(view: &impl ValidationView) -> &(impl ReadView + Sync) {
     view.reader(Access(()))
 }
 
-/// Compiles shapes from a change input ([`crate::compile_within`]); a pattern `beside` has is
-/// shared with it.
+/// Compiles shapes from a change input ([`compile_within`]).
 pub fn compile_change_shapes_within(
     view: &impl ValidationView,
     shapes_graph: Selection,
-    beside: Option<&Shapes>,
     resources: &Resources,
 ) -> Result<Result<Shapes, Vec<ShapeError>>, QueryEvaluationError> {
-    let patterns = beside.map_or_else(
-        || Arc::new(Patterns::of(resources)),
-        |shapes| Arc::clone(&shapes.patterns),
-    );
-    compile_with(reader(view), shapes_graph, patterns, resources)
+    compile_within(reader(view), shapes_graph, resources)
+}
+
+/// Compiles shapes from a change input on the resources `shapes` were compiled on, and shares
+/// their patterns. Shapes that don't compile leave nothing charged.
+pub fn compile_change_shapes_beside(
+    view: &impl ValidationView,
+    shapes_graph: Selection,
+    shapes: &Shapes,
+) -> Result<Result<Shapes, Vec<ShapeError>>, QueryEvaluationError> {
+    let compiled = compile_with(reader(view), shapes_graph, Arc::clone(&shapes.patterns));
+    if !matches!(compiled, Ok(Ok(_))) {
+        shapes.patterns.forget_unused();
+    }
+    compiled
 }

@@ -2429,7 +2429,9 @@ impl<'a> Context<'a> {
 
     fn eval(&self, pattern: &GraphPattern) -> NativeResult<Solutions> {
         let Some(trace) = &self.trace else {
-            return self.eval_cached(pattern, None);
+            // What the evaluator refused before an error made it: values were missing.
+            let first = |error| self.built_within().err().unwrap_or(error);
+            return self.eval_cached(pattern, None).map_err(first);
         };
         let depth = self.depth.get();
         // The plan's estimate of what this operator gives (`estimate`), as `plan_query`
@@ -2577,6 +2579,7 @@ impl<'a> Context<'a> {
             let term = self.evaluator.in_solution(row as u64, || {
                 self.evaluator.eval(&plain, &self.binding(&solutions, row))
             });
+            self.built_within()?;
             term.map_or(Ok(UNDEF), |term| self.id(&term))
         };
         let mut values = Vec::with_capacity(solutions.table.len());

@@ -222,13 +222,20 @@ impl Equivalent<Written> for Asked<'_> {
     }
 }
 
+type KnownPatterns = HashMap<Written, Known, RandomState>;
+
+fn forget_unused(known: &mut KnownPatterns) {
+    known.retain(|_, known| known.as_ref().is_ok_and(|p| Arc::strong_count(p) > 1));
+    known.shrink_to_fit();
+}
+
 /// The patterns of one request, each built once.
 #[derive(Debug, Default)]
 pub struct Patterns {
     /// `None`: nobody pays (an evaluator outside a request).
     budget: Option<Arc<Budget>>,
     cancellation: Option<CancellationToken>,
-    known: Mutex<HashMap<Written, Known, RandomState>>,
+    known: Mutex<KnownPatterns>,
 }
 
 impl Patterns {
@@ -247,6 +254,15 @@ impl Patterns {
         }
     }
 
+    pub fn cancellation(&self) -> Option<&CancellationToken> {
+        self.cancellation.as_ref()
+    }
+
+    /// Lets go of the patterns nobody uses; they can be built again.
+    pub fn forget_unused(&self) {
+        forget_unused(&mut self.known.lock().unwrap_or_else(PoisonError::into_inner));
+    }
+
     /// Whether the request is stopped: it is asked for each pattern, built or not.
     pub(super) fn stopped(&self) -> bool {
         let token = self.cancellation.as_ref();
@@ -262,10 +278,11 @@ impl Patterns {
         flags: &str,
         capture: bool,
     ) -> Result<Arc<Pattern>, PatternError> {
+        let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+        // After the wait for a pattern that another thread builds.
         if self.stopped() {
             return Err(PatternError::Stopped);
         }
-        let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(known) = known.get(&Asked(text, flags, capture)) {
             return known
                 .as_ref()
@@ -290,9 +307,7 @@ impl Patterns {
         let compiled = loop {
             let ceiling = build::ceiling(built, program) + 2 * built + kept;
             if budget.remaining() < ceiling {
-                // The others can be built again; those in use stay, and stay charged.
-                known.clear();
-                known.shrink_to_fit();
+                forget_unused(&mut known);
             }
             let mut held = Reservation::new(Arc::clone(&budget));
             held.charge(ceiling).map_err(PatternError::Memory)?;

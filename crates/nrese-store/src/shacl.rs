@@ -17,8 +17,8 @@ use nrese_exec::{Budget, BudgetExceeded, ChargedVec, Envelope, Reservation};
 use nrese_rdf::{GraphName, NamedNode, NamedNodeRef, Term};
 use nrese_shacl::{
     PropertyPath, Selection, ShapeError, Shapes, SparqlFreeShapes, StoredRead, ValidationReport,
-    ValidationResult, ValidationView, compile_change_shapes_within, compile_within, validate,
-    validate_changes, validate_shapes_change_with_outcome,
+    ValidationResult, ValidationView, compile_change_shapes_beside, compile_change_shapes_within,
+    compile_within, validate, validate_changes, validate_shapes_change_with_outcome,
 };
 use nrese_sparql::{CancellationToken, QueryEvaluationError, ReadView, Resources};
 
@@ -413,14 +413,14 @@ fn introduced_in<V: ValidationView>(
         .take_while(|_| resources.check().is_ok())
         .any(|quad| quad.graph == shapes_id);
     resources.check()?;
-    let compiled = |view: &V, beside| {
-        compile_change_shapes_within(view, shapes_selection, beside, resources)
+    let compiled = |view: &V| {
+        compile_change_shapes_within(view, shapes_selection, resources)
             .map(|result| result.map(&validated))
     };
     if shapes_changed {
         let shapes_after = match candidate {
             Some(shapes) => Some(shapes),
-            None => compiled(after, None)?.map_err(compile_error)?,
+            None => compiled(after)?.map_err(compile_error)?,
         };
         let Some(shapes_after) = shapes_after else {
             return Ok(None);
@@ -428,9 +428,11 @@ fn introduced_in<V: ValidationView>(
         // Shapes that didn't compile before had no results. Those there is no room for beside
         // the ones after are missed only where these have results to tell apart: a write that
         // leaves none can always take patterns away.
-        let (shapes_before, no_room) = match compiled(before, Some(shapes_after.borrow())) {
+        let shapes_before =
+            compile_change_shapes_beside(before, shapes_selection, shapes_after.borrow());
+        let (shapes_before, no_room) = match shapes_before {
             Err(QueryEvaluationError::MemoryLimit(refused)) => (None, Some(refused)),
-            compiled => (compiled?.ok(), None),
+            compiled => (compiled?.ok().map(&validated), None),
         };
         if matches!(shapes_before, Some(None)) {
             return Ok(None);
@@ -456,7 +458,7 @@ fn introduced_in<V: ValidationView>(
         };
         return Ok(Some((report, cause)));
     }
-    let Some(shapes) = compiled(before, None)?.map_err(compile_error)? else {
+    let Some(shapes) = compiled(before)?.map_err(compile_error)? else {
         return Ok(None);
     };
     // A shapes graph with only `sh:entailment` still makes every validation fail.

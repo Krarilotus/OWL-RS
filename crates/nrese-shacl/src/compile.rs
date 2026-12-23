@@ -98,22 +98,17 @@ pub fn compile_within<V: ReadView>(
     shapes_graph: Selection,
     resources: &Resources,
 ) -> Result<Result<Shapes, Vec<ShapeError>>, QueryEvaluationError> {
-    compile_with(
-        view,
-        shapes_graph,
-        Arc::new(Patterns::of(resources)),
-        resources,
-    )
+    compile_with(view, shapes_graph, Arc::new(Patterns::of(resources)))
 }
 
-/// [`compile_within`], with the patterns of `patterns`.
+/// [`compile_within`], on the resources of `patterns`.
 pub(crate) fn compile_with<V: ReadView>(
     view: &V,
     shapes_graph: Selection,
     patterns: Arc<Patterns>,
-    resources: &Resources,
 ) -> Result<Result<Shapes, Vec<ShapeError>>, QueryEvaluationError> {
-    let cancellation = resources.cancellation.as_ref();
+    let cancellation = patterns.cancellation().cloned();
+    let cancellation = cancellation.as_ref();
     let graph = GraphView::new(view, shapes_graph).with_cancellation(cancellation);
     let mut compiler = Compiler {
         rdf_type: graph.iri(&format!("{RDF}type")),
@@ -699,7 +694,10 @@ impl<V: ReadView> Compiler<'_, V> {
                 .and_then(|pattern| self.patterns.get(pattern.value(), &flags, false));
             match regex {
                 Ok(regex) => out.push(Constraint::Pattern(regex)),
-                Err(PatternError::Memory(refused)) => self.refused = Some(refused),
+                Err(PatternError::Memory(refused)) => {
+                    self.refused = Some(refused);
+                    break;
+                }
                 Err(error) => self.error(node, format!("sh:pattern {error}")),
             }
         }
