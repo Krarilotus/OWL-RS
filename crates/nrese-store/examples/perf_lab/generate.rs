@@ -7,7 +7,7 @@
 //! object (`expect`), with the statement count and the parameters used. Kinds that need
 //! commits also write `OUT.commits.ru`: one SPARQL update per line, one commit each;
 //! `support-stress` also writes its reader (`OUT.reader`) and that reader's own updates
-//! (`OUT.updates.ru`, one request per line).
+//! (`OUT.updates.ru`, one request per line); `documents` also writes `OUT.brf` and `OUT.rdf`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -149,6 +149,9 @@ pub fn main(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             gate_shapes(&params, out)?;
             churn(&params, &mut nt, &commits)?
         }
+        "documents" => documents(&params, &mut nt, out)?,
+        "labels" => labels(&params, &mut nt)?,
+        "pages" => pages(&params, &mut nt)?,
         "ql-memberships" => ql_memberships(&params, &mut nt, &commits)?,
         "batches" => batches(&params, &mut nt, &commits)?,
         "geo" => geo(&params, &mut rng, &mut nt)?,
@@ -941,6 +944,143 @@ fn gate_shapes(p: &Params, out: &str) -> std::io::Result<()> {
         file.flush()?;
     }
     Ok(())
+}
+
+/// For the cost of reading a format: `literals` typed literals, here as N-Triples and in
+/// `OUT.brf` as Binary RDF, by the product's writer; and in `OUT.rdf` `nodes` RDF/XML nodes as real
+/// data has them, ten statements each: a label with a language, a text with an entity, datatypes
+/// by entity and in full, relative IRIs and a nested node.
+fn documents(p: &Params, nt: &mut Nt, out: &str) -> std::io::Result<Expect> {
+    use nrese_rdf::{GraphName, Literal, NamedNode, Quad};
+    let (literals, nodes) = (p.get("literals", 20_000), p.get("nodes", 5_000));
+    let file = File::create(format!("{out}.brf"))?;
+    let mut brf = nrese_rdf_io::RdfSerializer::from_format(nrese_rdf_io::RdfFormat::BinaryRdf)
+        .for_writer(BufWriter::new(file));
+    for i in 0..literals {
+        let datatype = ["integer", "date", "token"][(i % 3) as usize];
+        nt.t(&ex(format!("s{i}")), &ex("p"), &typed(i, datatype))?;
+        let datatype = NamedNode::new_unchecked(format!("{XSD}{datatype}"));
+        let quad = Quad::new(
+            NamedNode::new_unchecked(format!("{EX}s{i}")),
+            NamedNode::new_unchecked(format!("{EX}p")),
+            Literal::new_typed_literal(i.to_string(), datatype),
+            GraphName::DefaultGraph,
+        );
+        brf.serialize_quad(&quad)?;
+    }
+    brf.finish()?.flush()?;
+    let mut rdf = BufWriter::new(File::create(format!("{out}.rdf"))?);
+    write!(
+        rdf,
+        r##"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE rdf:RDF [<!ENTITY xsd "{XSD}">]>
+<rdf:RDF xmlns:rdf="{RDF}"
+    xmlns:rdfs="{RDFS}"
+    xmlns:ex="http://example.org/ns#"
+    xml:base="http://example.org/data/">
+"##
+    )?;
+    for i in 0..nodes {
+        let (group, near, year) = (i % 40, (i * 7) % nodes, 1000 + i % 1000);
+        write!(
+            rdf,
+            r##"  <ex:Item rdf:about="item{i}">
+    <rdfs:label xml:lang="en">Item number {i}, with a label of some words</rdfs:label>
+    <rdfs:comment>A longer text about item {i}: what it is &amp; where it was found, as such files have it.</rdfs:comment>
+    <ex:weight rdf:datatype="&xsd;decimal">{i}.25</ex:weight>
+    <ex:partOf rdf:resource="http://example.org/data/collection{group}"/>
+    <ex:near rdf:resource="item{near}"/>
+    <ex:made>
+      <ex:Making>
+        <ex:year rdf:datatype="{XSD}gYear">{year}</ex:year>
+        <ex:by rdf:resource="http://example.org/people/{group}"/>
+      </ex:Making>
+    </ex:made>
+  </ex:Item>
+"##
+        )?;
+    }
+    writeln!(rdf, "</rdf:RDF>")?;
+    rdf.flush()?;
+    let mut e = Expect::new();
+    e.insert("node_statements".into(), json!(10 * nodes));
+    Ok(e)
+}
+
+/// `rows` short texts, a name, a mail address and four words each, under one predicate; and
+/// their length once every word is cut at its last `ing` ([`length_cut`]).
+fn labels(p: &Params, nt: &mut Nt) -> std::io::Result<Expect> {
+    const NAMES: [&str; 8] = [
+        "Anna", "Boris", "Carla", "Dmitri", "Elena", "Farid", "Greta", "Hugo",
+    ];
+    const WORDS: [&str; 16] = [
+        "Holmes", "report", "building", "the", "commerce", "annual", "meeting", "of", "station",
+        "north", "painting", "in", "river", "Berlin", "survey", "minutes",
+    ];
+    let rows = p.get("rows", 5_000);
+    let mut length = 0;
+    for i in 0..rows {
+        let second = NAMES[(i / 8 % 8) as usize].to_lowercase();
+        let first = NAMES[(i % 8) as usize];
+        let mut text = format!("{first} {second}{i}@mail{}.example.org", i % 7);
+        let mut rng = Rng(i);
+        for _ in 0..4 {
+            text.push(' ');
+            text.push_str(WORDS[rng.below(16) as usize]);
+        }
+        length += length_cut(&text);
+        nt.t(&ex(format!("l{i}")), &rdfs("label"), &format!("\"{text}\""))?;
+    }
+    let mut e = Expect::new();
+    e.insert("length_cut".into(), json!(length));
+    Ok(e)
+}
+
+/// The characters of `text` once `\w+ing` is one character wherever it matches: in each run of
+/// word characters, all up to its last `ing` that has something before it.
+fn length_cut(text: &str) -> usize {
+    let word = |c: char| !(c.is_ascii_alphanumeric() || c == '_');
+    let cut = |run: &str| match run.rfind("ing") {
+        Some(at) if at > 0 => 1 + run.len() - (at + 3),
+        _ => run.len(),
+    };
+    text.split(word).map(cut).sum::<usize>() + text.chars().filter(|&c| word(c)).count()
+}
+
+/// For pages over joins: `rows` subjects with one `own` row each, and as many `pair` rows, every
+/// `partners`th of them with the same subject (0: none). `pair` has 6,000 rows more, so that a join
+/// starts from `own`. `near`, a subproperty of `own`, has `inferred` rows of other subjects; of
+/// `both` rows half are stated, half only under `other`, its subproperty: with reasoning `own` and
+/// `both` hold rows of both kinds.
+fn pages(p: &Params, nt: &mut Nt) -> std::io::Result<Expect> {
+    let (rows, partners) = (p.get("rows", 100_000), p.get("partners", 3));
+    let (inferred, both) = (p.get("inferred", 0), p.get("both", 0));
+    let sub = rdfs("subPropertyOf");
+    nt.t(&ex("near"), &sub, &ex("own"))?;
+    nt.t(&ex("other"), &sub, &ex("both"))?;
+    for i in 0..rows {
+        let own = ex(format!("x{i}"));
+        nt.t(&own, &ex("own"), &ex(format!("o{i}")))?;
+        let partner = partners > 0 && i % partners == partners - 1;
+        let other = ex(format!("z{i}"));
+        let object = ex(format!("w{}", i % 10));
+        nt.t(if partner { &own } else { &other }, &ex("pair"), &object)?;
+    }
+    for i in 0..if rows > 0 { 6_000 } else { 0 } {
+        nt.t(&ex(format!("u{i}")), &ex("pair"), &ex("w"))?;
+    }
+    for i in 0..inferred {
+        nt.t(&ex(format!("y{i}")), &ex("near"), &ex(format!("o{i}")))?;
+    }
+    for i in 0..both {
+        let p = if i % 2 == 0 { "both" } else { "other" };
+        let object = ex(format!("b{}", i * 7 % both));
+        nt.t(&ex(format!("b{i}")), &ex(p), &object)?;
+    }
+    let mut e = Expect::new();
+    e.insert("own_with_inferred".into(), json!(rows + inferred));
+    e.insert("both".into(), json!(both));
+    Ok(e)
 }
 
 /// Points with WKT geometries in [0, 100)², none on a query square's edge; the expected
@@ -1938,6 +2078,82 @@ fn support_stress(p: &Params, nt: &mut Nt, out: &str, commits: &str) -> std::io:
     e.insert("marked".into(), json!(count_after));
     e.insert("seen".into(), json!(count_after));
     Ok(e)
+}
+
+/// The data of the page, text and reading cases, read back from the files.
+#[cfg(test)]
+mod page_text_and_document_tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use nrese_rdf_io::{RdfFormat, RdfParser};
+
+    /// What `generate KIND` with `params` leaves at its path and beside it, under each of `ends`.
+    fn written(kind: &str, params: &[&str], ends: &[&str]) -> Vec<Vec<u8>> {
+        let dir = tempfile::tempdir().expect("a directory");
+        let file = dir.path().join("data").to_string_lossy().into_owned();
+        let args = [&[kind, &file], params].concat();
+        super::main(&args.iter().map(|&a| a.to_owned()).collect::<Vec<_>>()).expect("written");
+        let read = |end: &&str| std::fs::read(format!("{file}{end}")).expect("a file");
+        ends.iter().map(read).collect()
+    }
+
+    fn statements(bytes: &[u8], format: RdfFormat) -> Vec<String> {
+        let parser = RdfParser::from_format(format).for_slice(bytes);
+        parser
+            .map(|quad| quad.expect("readable").to_string())
+            .collect()
+    }
+
+    /// Spec: the Binary RDF file holds the N-Triples file's statements, and the RDF/XML file ten
+    /// statements a node.
+    #[test]
+    fn documents_hold_the_same_literals_twice_and_ten_statements_a_node() {
+        let params = ["literals=30", "nodes=12"];
+        let files = written("documents", &params, &["", ".brf", ".rdf"]);
+        let plain = statements(&files[0], RdfFormat::NTriples);
+        assert_eq!(plain.iter().collect::<BTreeSet<_>>().len(), 30);
+        assert_eq!(statements(&files[1], RdfFormat::BinaryRdf), plain);
+        let nodes = statements(&files[2], RdfFormat::RdfXml);
+        assert_eq!(nodes.iter().collect::<BTreeSet<_>>().len(), 12 * 10);
+    }
+
+    /// Spec: of the `own` rows every `partners`th has a partner in `pair`, or none does; `pair` is the
+    /// larger, so a join starts from `own`. The rows that only reasoning adds are other ones, half of
+    /// `both`'s. What a case doesn't ask for isn't written.
+    #[test]
+    fn pages_have_the_partners_and_kinds_they_are_asked_for() {
+        let subjects = |params: &[&str]| {
+            let files = written("pages", params, &[""]);
+            let mut rows: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for line in String::from_utf8(files[0].clone()).expect("text").lines() {
+                let mut terms = line.split(' ').map(str::to_owned);
+                let (s, p) = (terms.next().expect("a subject"), terms.next().expect("one"));
+                rows.entry(p).or_default().push(s);
+            }
+            move |p: &str| rows.get(&super::ex(p)).cloned().unwrap_or_default()
+        };
+        for (partners, wanted) in [("partners=3", 400), ("partners=0", 0)] {
+            let rows = subjects(&["rows=1200", partners, "inferred=50"]);
+            let (own, pair) = (rows("own"), rows("pair"));
+            assert_eq!(own.len(), 1200);
+            assert!(pair.len() > own.len());
+            assert_eq!(own.iter().filter(|s| pair.contains(s)).count(), wanted);
+            assert_eq!(rows("near").len(), 50);
+            assert!(!rows("near").iter().any(|s| own.contains(s)));
+            assert!(rows("both").is_empty() && rows("other").is_empty());
+        }
+        let rows = subjects(&["rows=0", "both=80"]);
+        assert!(rows("own").is_empty() && rows("pair").is_empty());
+        assert_eq!((rows("both").len(), rows("other").len()), (40, 40));
+        assert!(!rows("both").iter().any(|s| rows("other").contains(s)));
+    }
+
+    /// Spec: the length the texts have once each word is cut at its last `ing` to one character.
+    #[test]
+    fn labels_know_their_length_without_the_words_in_ing() {
+        assert_eq!(super::length_cut("the painting of a building"), 12);
+        assert_eq!(super::length_cut("ing kingship outings"), 12);
+    }
 }
 
 /// `churn links=1`'s counts, against its own files read as a store would apply them.
