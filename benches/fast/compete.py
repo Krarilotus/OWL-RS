@@ -533,7 +533,7 @@ def dl_run(case: dict, systems: list[str], runs: int) -> dict:
     readings = repeated({"nrese": partial(nrese_reading, case),
                          **{s: partial(dl_reading, case, s, task, work) for s in systems}}, runs)
     nrese, results = settled(readings.pop("nrese")), {name: settled(found) for name, found in readings.items()}
-    out = {"results": results, "wall_s": round(time.monotonic() - started, 1), "span": DL_SPAN,
+    out = {"data": case["data"], "results": results, "wall_s": round(time.monotonic() - started, 1), "span": DL_SPAN,
            "limit_s": case["timeout_s"], "nrese_ms": nrese["ms"], "nrese_status": nrese["status"], "nrese_runs": nrese["runs"],
            "nrese_answer": nrese["answer"] if task == "consistency" else None,
            "nrese_hash": nrese["answer"] if task == "classify" else None}

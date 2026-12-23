@@ -1184,7 +1184,7 @@ systems = ["hermit:dl", "openllet:dl", "konclude:dl"]
 name = "dl-datatypes"
 absent = { main = "OWL 2 DL tableau (tableau_consistency)" }
 area = "dl"
-what = "at least 256 values of xsd:byte (consistent) and 257 (inconsistent): the datatype theory's clique check"
+what = "at least 256 values of xsd:byte (consistent) and 257 (inconsistent): the datatype theory's clique check; a comparison times the first file alone"
 semantics = "dl"
 data = "dl-datatypes n=256"
 data_alt = "dl-datatypes n=257"

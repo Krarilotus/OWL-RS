@@ -587,7 +587,7 @@ the tableau). Pairs that hang are recorded in their case (`hangs`) and not run a
 | `dl-transitive-400` | dl | dl | konclude: dl, openllet: dl, hermit: dl | Konclude | the same shape with 400 definitions: Konclude decides it in 0.6 s; NRESE gives up (the frontier) |
 | `dl-number` | dl | dl | hermit: dl, openllet: dl, konclude: dl |  | qualified number restrictions met exactly: ≥ 40 R.(B1 ⊔ B2) with ≤ 20 of each, on 200 individuals |
 | `dl-nominals` | dl | dl | hermit: dl, openllet: dl, konclude: dl |  | nominals: a ring of 10,000 nodes coloured from {colour0, colour1, colour2}, neighbours different |
-| `dl-datatypes` | dl | dl | hermit: dl, openllet: dl, konclude: dl |  | at least 256 values of xsd:byte (consistent) and 257 (inconsistent): the datatype theory's clique check |
+| `dl-datatypes` | dl | dl | hermit: dl, openllet: dl, konclude: dl |  | at least 256 values of xsd:byte (consistent) and 257 (inconsistent): the datatype theory's clique check; a comparison times the first file alone |
 | `dl-roles` | dl | dl | hermit: dl, openllet: dl, konclude: dl |  | 5,000 universals over the automaton of a transitive role with 200 subroles (ore_ont_1066's shape): about 6 clauses each |
 | `dl-keys-100` | dl | dl | none: NRESE's own column |  | HasKey over one transitive property, 100 named members: inconsistent by the key and one difference |
 | `dl-keys-400` | dl | dl | none: NRESE's own column |  | the same key, 400 members |
