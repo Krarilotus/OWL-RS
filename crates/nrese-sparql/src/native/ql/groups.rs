@@ -83,7 +83,7 @@ fn read(pattern: &GraphPattern, returned: Option<&[Variable]>) -> HashSet<Variab
     read
 }
 
-/// Whether `node` calls an endpoint, which is seen whoever reads the answer.
+/// Whether `node` calls an endpoint.
 fn calls(node: Node<'_>) -> bool {
     matches!(node, Node::Pattern(GraphPattern::Service { .. }))
 }
@@ -93,10 +93,9 @@ fn anew(node: Node<'_>) -> bool {
     calls(node) || super::pushdown::draw(node)
 }
 
-/// Whether a `BIND` keeps its place and the solutions before it: it calls an endpoint, or draws a
-/// value that somebody reads (`read`).
-fn stays((v, e): &(Variable, Expression), read: &HashSet<Variable>) -> bool {
-    e.find(&mut calls) || read.contains(v) && e.find(&mut super::pushdown::draw)
+/// Whether somebody sees what a `BIND` does: its variable is `read`, or it calls an endpoint.
+fn seen((v, e): &(Variable, Expression), read: &HashSet<Variable>) -> bool {
+    read.contains(v) || e.find(&mut calls)
 }
 
 /// Whether the rewriting reads what `pattern` holds: not a `SERVICE`'s, nor a named graph's.
@@ -113,7 +112,7 @@ pub(super) fn entered(pattern: &GraphPattern) -> bool {
 /// Leaves out each path that says nothing of a blank node a triple of the group holds, for it may
 /// take no step (SPARQL 1.1 §18.4: `*` and `?` pair every node of the graph with itself, once): one
 /// from the node to itself; in a `set` also one to an end nobody reads, or with an alternative,
-/// which may count twice. One before a `BIND` that [`stays`] does too.
+/// which may count twice. Not across a `BIND` that is [`seen`] and draws: each copy does.
 fn drop_paths(
     inputs: &mut Vec<GraphPattern>,
     labels: &HashSet<Variable>,
@@ -149,10 +148,11 @@ fn drop_paths(
         };
         (idle(path) || set && one) && (says_nothing(s, o) || says_nothing(o, s))
     };
+    let each = |b: &(Variable, Expression)| seen(b, read) && b.1.find(&mut super::pushdown::draw);
     let mut stack: Vec<&mut GraphPattern> = inputs.iter_mut().collect();
     while let Some(p) = stack.pop() {
         match p {
-            GraphPattern::Extend { bindings, .. } if bindings.iter().any(|b| stays(b, read)) => {}
+            GraphPattern::Extend { bindings, .. } if bindings.iter().any(each) => {}
             GraphPattern::Extend { inner, .. } => stack.push(inner),
             GraphPattern::Join { inputs } => stack.extend(inputs),
             GraphPattern::Path {
@@ -168,9 +168,9 @@ fn drop_paths(
 
 /// Brings the triples connected with a label on both sides of the group's `BIND`s to one side:
 /// those after them before, unless they name a variable the `BIND`s bind or may read unbound;
-/// else those before them after, unless the `BIND`s read a variable of theirs. Not across one that
-/// [`stays`]. Any other that nobody reads (`read`) stops nothing, but isn't left out: an `EXISTS`
-/// that draws has values put into it.
+/// else those before them after, unless the `BIND`s read a variable of theirs. Not across an
+/// expression that draws, which has a value for each solution before it. A `BIND` that isn't
+/// [`seen`] stops nothing, but stays: an `EXISTS` that draws has values put into it.
 fn across_bind(
     inputs: &mut Vec<GraphPattern>,
     labels: &HashSet<Variable>,
@@ -195,10 +195,10 @@ fn across_bind(
         .filter(|v| labels.contains(v))
         .cloned()
         .collect();
-    let is_read = |(v, _): &&(Variable, Expression)| read.contains(v);
+    let draws = |e: &Expression| e.find(&mut super::pushdown::draw);
+    let is_read = |b: &&(Variable, Expression)| seen(b, read);
     let binds = || bindings.iter().filter(is_read);
-    let fixed = |b: &(Variable, Expression)| stays(b, read);
-    if both.is_empty() || bindings.iter().any(fixed) {
+    if both.is_empty() || binds().any(|(_, e)| draws(e)) {
         return;
     }
     let certain = super::pushdown::certain(&as_bound(inner, open));
@@ -219,7 +219,7 @@ fn across_bind(
                 stack.extend(inputs.iter_mut().map(|p| (p, read.clone())));
             }
             GraphPattern::Extend { inner, bindings } => {
-                if !bindings.iter().any(fixed) {
+                if !bindings.iter().filter(is_read).any(|(_, e)| draws(e)) {
                     let binds = bindings.iter().filter(is_read);
                     read.extend(binds.flat_map(|(_, e)| used(e)));
                     stack.push((&mut **inner, read));

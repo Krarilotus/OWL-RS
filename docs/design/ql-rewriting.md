@@ -129,12 +129,13 @@ one to an end nobody reads, whose copies nobody counts there: not under a `LIMIT
 aggregate, nor where anything in the `EXISTS` or on that side draws a value or calls an endpoint, for
 each copy does. In three cases the label matches stored terms only, and the answer says so (§7):
 another path uses it, or a text search binds it, or could once values are put in; a `BIND` between
-draws a value that somebody reads, or calls an endpoint, and so keeps its place and every path before
-it; or neither side can move across the `BIND`s between, which read a variable of the triples before
-them, and bind one of those after them or read it while it may be unbound. Any other `BIND` whose
-variable nobody reads keeps nothing apart; it isn't left out, as an `EXISTS` that draws has values
-put into it. A variable is read where the query returns it or names it again, and by
-`COUNT(DISTINCT *)`, which names none.
+draws a value that somebody reads; or neither side can move across the `BIND`s between, which read a
+variable of the triples before them, and bind one of those after them or read it while it may be
+unbound. A `BIND` whose variable nobody reads keeps nothing apart; it isn't left out, as an `EXISTS`
+that draws has values put into it. A variable is read where the query returns it or names it again,
+and by `COUNT(DISTINCT *)`, which names none. A `BIND` that calls an endpoint counts as read: only
+what it doesn't mention may cross it. Before a `BIND` that counts as read and draws, a path goes only
+beside a triple that stands before it too.
 
 **A text search in the pattern** stays in it, its options and lists with it. Whether a triple is part
 of one can change after the rewriting, when a `LATERAL` puts in what its left side binds, or an
