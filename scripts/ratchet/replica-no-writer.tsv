@@ -1,0 +1,1 @@
+lint-exceptions	+2	two more named callers of the writer slot for the served record alone: a store's open and its invalidation, which a read replica runs too and whose engine gives no writer

@@ -142,7 +142,7 @@ pub struct EngineConfig {
     pub max_triple_term_depth: usize,
     /// A read replica's engine: its content comes only from its primary's log
     /// ([`Engine::apply_log`]). Local content is refused ([`EngineError::ReplicaWrite`]): a
-    /// transaction's commit, a bulk load, a rematerialisation and new system vocabulary.
+    /// writer, a commit, a bulk load, a rematerialisation and new system vocabulary.
     pub replica: bool,
     /// `budgets.compaction_memory`: what a merge of runs may hold beside the run it builds,
     /// by a conservative planning bound computed before the merge, the open's replay included.
@@ -1101,8 +1101,8 @@ struct Inner {
 
 impl Inner {
     /// Refuses local content on a read replica's engine ([`EngineConfig::replica`]): asked
-    /// where a commit, bulk load or rematerialisation starts and where system vocabulary is
-    /// asked for ([`EngineConfig::replica`] says what each leaves untouched).
+    /// where a transaction, commit, bulk load or rematerialisation starts and where system
+    /// vocabulary is asked for ([`EngineConfig::replica`] says what each leaves untouched).
     fn refuse_local_content(&self) -> EngineResult<()> {
         match self.replica.load(Ordering::Relaxed) {
             true => Err(EngineError::ReplicaWrite),
@@ -1362,8 +1362,8 @@ impl Engine {
     }
 
     /// Starts a transaction, waiting for the writer slot. Dropping it without
-    /// [`commit`](Transaction::commit) aborts it. On a read replica's engine its commit is
-    /// refused ([`EngineError::ReplicaWrite`]).
+    /// [`commit`](Transaction::commit) aborts it. Invariant: not on a read replica's engine,
+    /// where it panics ([`Self::try_transaction`] refuses).
     ///
     /// Contract (here, for [`Self::bulk_load`] and for [`Self::rematerialisation`]): a Rayon
     /// pool thread never waits for the writer slot, whose holder runs parallel work on its
@@ -1377,7 +1377,10 @@ impl Engine {
 
     /// [`Self::transaction`], or [`EngineError::SlotBusy`] on a Rayon pool thread while the
     /// writer slot is held, or [`EngineError::WalPoisoned`] once the log takes no more writes.
+    /// Refused on a read replica's engine ([`EngineError::ReplicaWrite`]): a term a writer
+    /// adds stays, and would take the place of its primary's next one.
     pub fn try_transaction(&self) -> EngineResult<Transaction<'_>> {
+        self.inner.refuse_local_content()?;
         let slot = self.admit_writer()?;
         Ok(Transaction::new(&self.inner, Some(slot)))
     }
@@ -1385,7 +1388,9 @@ impl Engine {
     /// The writer slot for a change of the served version's record alone
     /// ([`Transaction::install`]): the rules registered, a query setting. It reaches no file, so
     /// a poisoned log doesn't refuse it, and a store that takes no more writes is still read
-    /// under its settings. A commit is refused there all the same. Every caller is named in the
+    /// under its settings. A commit is refused there all the same, and on a read replica's
+    /// engine, which gives this handle too: an insert through it on a replica stays in the
+    /// dictionary though its commit is refused. Every caller is named in the
     /// workspace `clippy.toml`; on a Rayon pool thread, the contract of [`Self::transaction`].
     pub fn transaction_for_record(&self) -> Transaction<'_> {
         let slot =
@@ -1394,8 +1399,9 @@ impl Engine {
     }
 
     /// Opens a writer only if its slot is free and the log takes writes, including outside the
-    /// Rayon pool.
+    /// Rayon pool. Never on a read replica's engine.
     pub fn transaction_if_idle(&self) -> Option<Transaction<'_>> {
+        self.inner.refuse_local_content().ok()?;
         let slot = self.inner.writer.try_lock()?;
         self.check_writable().ok()?;
         Some(Transaction::new(&self.inner, Some(slot)))
@@ -1414,9 +1420,13 @@ impl Engine {
     /// enter the dictionary. Temporary: until V1b, for the RL refutation's rule constants
     /// (`nrese-store/src/entailment.rs`), the one caller the workspace `clippy.toml` allows;
     /// removed with V1b (the reasoner's maintenance over either transaction kind).
-    /// [`Transaction::commit`] fails on it.
+    /// [`Transaction::commit`] fails on it. Invariant: not on a read replica's engine, where it
+    /// panics.
     #[doc(hidden)]
     pub fn speculative_shared(&self) -> Transaction<'_> {
+        if let Err(error) = self.inner.refuse_local_content() {
+            refused(error, "speculative");
+        }
         Transaction::new(&self.inner, None)
     }
 

@@ -5,7 +5,7 @@ disallowed-methods = [
     { path = "nrese_engine::Snapshot::with_inferred_derived_within", reason = "only the store's DL bounds derive views that keep publication (dictionary 3.0b)" },
     { path = "nrese_engine::Engine::intern_system_vocabulary", reason = "only the DL source's system vocabulary appends without the writer slot (dictionary V1)" },
     { path = "nrese_engine::Engine::speculative_shared", reason = "the shared speculative transaction appends a request's terms; only the RL refutation until V1b (dictionary V1)" },
-    { path = "nrese_engine::Engine::transaction_for_record", reason = "it passes a poisoned log's refusal; only for changes of the served record, in memory" },
+    { path = "nrese_engine::Engine::transaction_for_record", reason = "it passes a poisoned log's refusal, and a replica's; only for changes of the served record (its marker's file only after check_writable)" },
     # A request's text is parsed charged to its memory (`SparqlParser::charged`,
     # `compat::parse_query_charged`); these are for text their caller bounds.
     { path = "nrese_sparql_syntax::SparqlParser::new", reason = "a request's text is parsed charged to its memory: SparqlParser::charged" },
