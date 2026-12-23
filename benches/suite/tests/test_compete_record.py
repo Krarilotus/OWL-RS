@@ -66,6 +66,19 @@ def competed(case: dict, runs: int, run_case=None, docker=None, suite=None, fail
     return {**report["cases"][case["name"]], "exit": code, "nrese": report.get("nrese")}, suites
 
 
+class TheSameWork(unittest.TestCase):
+    """Spec: PROTOCOL.md §2, both sides of a comparison do the same work. A reference reasoner reads the case's
+    ontology alone, so NRESE is timed on that one too, not on the second file its own case also checks."""
+
+    def test_a_case_s_second_file_stays_out_of_its_comparison(self):
+        case = next(c for c in fast.load_cases() if c["name"] == "dl-datatypes")
+        self.assertIn("data_alt", case)
+        self.assertEqual(compete.runner(case, "hermit", "dl"), ("dl", ""))
+        timed = compete.once(case)
+        self.assertNotIn("data_alt", timed)
+        self.assertEqual((timed["data"], timed["check"]), (case["data"], {"answer": "expect.answer"}))
+
+
 class FailedStart(unittest.TestCase):
     def test_a_container_docker_refuses_to_start_keeps_docker_s_whole_error(self):
         # A store's load failed at every start and its record held the head of the command line, cut, so the
