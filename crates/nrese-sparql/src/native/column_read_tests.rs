@@ -137,6 +137,40 @@ fn a_commit_inside_a_pattern_is_merged_into_its_rows() {
     }
 }
 
+/// Spec: a cancelled query's scan ends as cancelled, never as rows, by column as merged.
+///
+/// - Input: the 1,000 rows of `?s p ?o`, in one run and, after one more of them, in two; the
+///   query cancelled before its scan.
+/// - Expected: the cancellation from either.
+#[test]
+fn a_cancelled_scan_ends_as_cancelled() {
+    for commits in [1, 2] {
+        let engine = loaded(false);
+        if commits == 2 {
+            commit(&engine, false, [numbered(N)], true);
+        }
+        let token = CancellationToken::new();
+        token.cancel();
+        let options = QueryOptions {
+            resources: crate::Resources {
+                cancellation: Some(token),
+                ..crate::Resources::default()
+            },
+            ..QueryOptions::default()
+        };
+        let snapshot = engine.snapshot();
+        let ctx = Context::new(&snapshot, &options, None, None);
+        let answer = ctx.scan(&scan(&ctx.snapshot, "?s p ?o"), None).map(drop);
+        assert!(
+            matches!(
+                answer.map_err(QueryEvaluationError::from),
+                Err(QueryEvaluationError::Cancelled)
+            ),
+            "{commits} commits"
+        );
+    }
+}
+
 /// Spec: a scan's rows are charged to the query before they are decoded, and past the
 /// query's memory it is refused, whether or not a commit elsewhere came between.
 ///

@@ -16,6 +16,7 @@ use crate::quad::{AccessPlan, EncodedQuad, GraphSelector, Permutation, QuadPatte
 use crate::term::resolve::Vocabulary;
 use crate::term::{Dictionary, TermId};
 use crate::visit::Account;
+use nrese_exec::PartStop;
 
 /// A pattern's heavy groups as the engine keeps them ([`Snapshot::heavy_groups_in`]): values
 /// with their match counts, in id order, charged for as long as any holder keeps them.
@@ -213,6 +214,8 @@ mod reference {
     }
 }
 
+#[cfg(test)]
+mod column_stop_tests;
 #[cfg(test)]
 mod pending_bound_tests;
 #[cfg(test)]
@@ -1973,11 +1976,12 @@ impl Snapshot {
         high: TermId,
         components: &[usize],
         budget: &'b nrese_exec::Budget,
-    ) -> Result<Option<ScanColumns<'b>>, nrese_exec::BudgetExceeded> {
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Option<ScanColumns<'b>>, PartStop> {
         let Some(plan) = self.range_plan(model, pattern, permutation, low, high) else {
             return Ok(None);
         };
-        self.columns_of_stacks(model, &plan, permutation, components, budget)
+        self.columns_of_stacks(model, &plan, permutation, components, budget, stop)
     }
 
     /// Whether a statement read in `model` in a graph `graph` admits has a triple term (RDF
@@ -2341,7 +2345,8 @@ impl Snapshot {
     /// The columns are charged to `budget` before they are decoded (each stack's rows are
     /// known from its index first), and the result holds exactly their charge: a query's
     /// scan can't decode past its budget (D16-039 F1, F2). Refused, nothing is decoded
-    /// beyond what was charged, and the budget is as it was.
+    /// beyond what was charged, and the budget is as it was. The same where `stop` turns true:
+    /// [`PartStop::Cancelled`], never the columns read so far.
     pub fn scan_columns_in<'b>(
         &self,
         model: ReadModel,
@@ -2349,7 +2354,8 @@ impl Snapshot {
         permutation: Permutation,
         components: &[usize],
         budget: &'b nrese_exec::Budget,
-    ) -> Result<Option<ScanColumns<'b>>, nrese_exec::BudgetExceeded> {
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Option<ScanColumns<'b>>, PartStop> {
         let pattern = self.read_pattern(model, pattern);
         let pattern = &*pattern;
         if self.expanding(model, pattern).is_some() {
@@ -2366,7 +2372,7 @@ impl Snapshot {
         }) {
             return Ok(None);
         }
-        self.columns_of_stacks(model, &plan, permutation, components, budget)
+        self.columns_of_stacks(model, &plan, permutation, components, budget, stop)
     }
 
     /// The columns `components` of the quads matching `plan` in each stack of `model`, each
@@ -2388,7 +2394,8 @@ impl Snapshot {
         permutation: Permutation,
         components: &[usize],
         budget: &'b nrese_exec::Budget,
-    ) -> Result<Option<ScanColumns<'b>>, nrese_exec::BudgetExceeded> {
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Option<ScanColumns<'b>>, PartStop> {
         let matching = Stack::ALL
             .map(|stack| model.includes(stack) && self.data(model).stack(stack).any_plan(plan));
         let order = permutation.order();
@@ -2420,6 +2427,9 @@ impl Snapshot {
         let merged = if scans.len() > 1 { bytes(rows) } else { 0 };
         let mut held = nrese_exec::Reservation::new(budget);
         held.charge(bytes(rows).saturating_add(merged))?;
+        if stop() {
+            return Err(PartStop::Cancelled);
+        }
         // Declared after `held`: freed before their charge is released.
         let mut parts: Vec<Vec<Vec<u64>>> = scans
             .iter()
@@ -3151,6 +3161,8 @@ fn merge_columns(
     let (mut i, mut j) = (0, 0);
     while i < n || j < m {
         let from_left = j == m || (i < n && less(i, j));
+        #[cfg(any(test, all(feature = "witness", debug_assertions)))]
+        crate::witness::add(crate::witness::Site::ColumnRows, 1);
         for (c, column) in out.iter_mut().enumerate() {
             column.push(if from_left { left[c][i] } else { right[c][j] });
         }

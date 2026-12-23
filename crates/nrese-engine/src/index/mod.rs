@@ -1424,6 +1424,8 @@ impl ColumnScan<'_> {
     pub(crate) fn decode(&self, out: &mut [Vec<u64>]) {
         if let Some(keys) = self.keys {
             keys.decode_columns(self.start, self.end, &self.positions, out);
+            #[cfg(any(test, all(feature = "witness", debug_assertions)))]
+            crate::witness::add(crate::witness::Site::ColumnRows, self.rows() as u64);
         }
     }
 }

@@ -1033,16 +1033,23 @@ fn merged_columns_keep_the_scan_order_or_are_refused() {
         .map(|q| q.object.raw())
         .collect();
     assert_eq!(scanned, [o100.raw(), o1.raw()]);
+    use nrese_exec::NEVER_CANCELLED;
     let budget = nrese_exec::Budget::unlimited();
     fn columns(
-        scanned: Result<Option<nrese_engine::ScanColumns<'_>>, nrese_exec::BudgetExceeded>,
+        scanned: Result<Option<nrese_engine::ScanColumns<'_>>, nrese_exec::PartStop>,
     ) -> Option<Vec<Vec<u64>>> {
         scanned
             .expect("an unlimited budget")
             .map(|columns| columns.into_parts().0)
     }
-    let all_columns =
-        columns(snapshot.scan_columns_in(model, &all, Permutation::Spog, &[2], &budget));
+    let all_columns = columns(snapshot.scan_columns_in(
+        model,
+        &all,
+        Permutation::Spog,
+        &[2],
+        &budget,
+        NEVER_CANCELLED,
+    ));
     assert!(
         all_columns.as_ref().is_none_or(|c| c[0] == scanned),
         "columns {all_columns:?}, scan {scanned:?}"
@@ -1055,6 +1062,7 @@ fn merged_columns_keep_the_scan_order_or_are_refused() {
         s2,
         &[2],
         &budget,
+        NEVER_CANCELLED,
     ));
     assert!(
         ranged.as_ref().is_none_or(|c| c[0] == scanned),
@@ -1067,7 +1075,14 @@ fn merged_columns_keep_the_scan_order_or_are_refused() {
     };
     let in_order = vec![vec![o1.raw(), o100.raw()]];
     assert_eq!(
-        columns(snapshot.scan_columns_in(model, &by_predicate, Permutation::Posg, &[2], &budget)),
+        columns(snapshot.scan_columns_in(
+            model,
+            &by_predicate,
+            Permutation::Posg,
+            &[2],
+            &budget,
+            NEVER_CANCELLED
+        )),
         Some(in_order.clone())
     );
     assert_eq!(
@@ -1079,6 +1094,7 @@ fn merged_columns_keep_the_scan_order_or_are_refused() {
             o100,
             &[2],
             &budget,
+            NEVER_CANCELLED,
         )),
         Some(in_order)
     );
