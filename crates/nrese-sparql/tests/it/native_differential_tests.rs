@@ -16,7 +16,7 @@
 //! write their datasets and compared queries with the native rows, for a second oracle to
 //! answer ([`Dump`]; benches/oracle).
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
 use nrese_engine::{EncodedTriple, Engine, EngineConfig, ReadModel};
@@ -1553,11 +1553,26 @@ fn patterns_without_variables_keep_their_rows() {
     }
 }
 
+/// Whether `part` holds rows of `whole`, none more often than `whole` does.
+fn is_part(part: &[String], whole: &[String]) -> bool {
+    let mut left: HashMap<&String, usize> = HashMap::new();
+    for row in whole {
+        *left.entry(row).or_default() += 1;
+    }
+    part.iter().all(|row| match left.get_mut(row) {
+        Some(n) if *n > 0 => {
+            *n -= 1;
+            true
+        }
+        _ => false,
+    })
+}
+
 /// LIMIT without ORDER BY may return any rows of the result, and the native evaluator stops
 /// joining once it has enough (morsels of the first pattern; the left side of an OPTIONAL):
 /// it must return exactly min(limit, all) rows, each a row of the full result, with
-/// filters applied inside the joins, after them, and OPTIONALs, at limits around the
-/// morsel size.
+/// filters applied inside the joins, after them, OPTIONALs and expressions, at limits around
+/// the morsel size.
 #[test]
 fn limits_stop_early_with_rows_of_the_full_result() {
     let engine = Engine::new(EngineConfig::default()).unwrap();
@@ -1604,26 +1619,25 @@ fn limits_stop_early_with_rows_of_the_full_result() {
             "?s <{EX}type> ?c ; <{EX}value> ?v OPTIONAL {{ ?s <{EX}extra> ?t }} FILTER(BOUND(?t))"
         ),
         format!("?s <{EX}type> ?c ; <{EX}value> ?v FILTER NOT EXISTS {{ ?s <{EX}extra> ?t }}"),
+        format!("?s <{EX}value> ?v OPTIONAL {{ ?s <{EX}extra> ?t }}"),
+        format!("?s <{EX}value> ?v BIND(?v + 1 AS ?w) BIND(STR(?w) AS ?t)"),
+        format!("?s <{EX}type> ?c ; <{EX}link> ?t BIND(?t + 1 AS ?v)"),
     ] {
         let full_text = format!("SELECT * WHERE {{ {body} }}");
         let full_query = SparqlParser::new().parse_query(&full_text).unwrap();
-        let full: HashSet<String> = rows(
+        let full = rows(
             evaluate_query(&snapshot, &full_query, &options).unwrap(),
             false,
-        )
-        .into_iter()
-        .collect();
+        );
         for limit in [1, 10, 1023, 1024, 1025, 4097, 9000, 20_000, 100_000] {
             let text = format!("SELECT * WHERE {{ {body} }} LIMIT {limit}");
             let query = SparqlParser::new().parse_query(&text).unwrap();
             let limited = rows(evaluate_query(&snapshot, &query, &options).unwrap(), false);
             assert_eq!(limited.len(), limit.min(full.len()), "{text}");
-            for row in &limited {
-                assert!(
-                    full.contains(row),
-                    "{text}: {row} isn't a row of the full result"
-                );
-            }
+            assert!(
+                is_part(&limited, &full),
+                "{text}: not rows of the full result"
+            );
         }
     }
 }
@@ -3462,6 +3476,36 @@ fn three_answers(
     }
 }
 
+/// The variables and rows native gives for `text`, a drawn query with a LIMIT, within
+/// [`BUDGET_MIB`], or why it gives none.
+fn limited_part(
+    snapshot: &nrese_engine::Snapshot,
+    text: &str,
+    setting: Setting,
+) -> Result<(Vec<String>, Vec<String>), String> {
+    let query = SparqlParser::new()
+        .parse_query(text)
+        .map_err(|e| e.to_string())?;
+    let options = QueryOptions {
+        resources: nrese_sparql::Resources {
+            memory: nrese_exec::Envelope::new(Some(BUDGET_MIB << 20), None),
+            ..Default::default()
+        },
+        ..setting.options()
+    };
+    let mut names = Vec::new();
+    let rows = caught(|| {
+        let results = evaluate_query(snapshot, &query, &options).map_err(|e| e.to_string())?;
+        if let QueryResults::Solutions(solutions) = &results {
+            names = (solutions.variables().iter())
+                .map(|v| v.as_str().to_owned())
+                .collect();
+        }
+        try_rows_with(results, false, false).map_err(|e| e.to_string())
+    })?;
+    Ok((names, rows))
+}
+
 /// The memory each evaluation of [`mixed_differential`] may hold.
 const BUDGET_MIB: usize = 512;
 
@@ -3921,10 +3965,39 @@ fn mixed_differential(base: u64, settings: &[Setting]) {
                         .steps,
                 )
             };
+            let mut failing = drawn.text.clone();
             match verdict(&answers, plan, &drawn.text) {
                 Verdict::Agree => {
                     all_fail += usize::from(answers.all_fail());
-                    continue;
+                    let Ok(whole) = &answers.native else {
+                        continue;
+                    };
+                    if drawn.ordered
+                        || drawn.order_dependent
+                        || drawn.reduced
+                        || has_extremes(&drawn.text)
+                        || variables(&snapshot, &query) == ["ASK"]
+                    {
+                        continue;
+                    }
+                    // Of an unordered answer a LIMIT may give any rows, as many as it says. It
+                    // is written before a VALUES that ends the query.
+                    let (limit, offset) = (1 + query_case % 5, query_case % 3);
+                    let slice = format!(" LIMIT {limit} OFFSET {offset}");
+                    let end = match drawn.source.ends_with("| query-values") {
+                        true => drawn.text.rfind(" VALUES ").unwrap(),
+                        false => drawn.text.len(),
+                    };
+                    failing.insert_str(end, &slice);
+                    let given = limit.min(whole.len().saturating_sub(offset));
+                    let part = limited_part(&snapshot, &failing, setting);
+                    if part.is_ok_and(|(names, rows)| {
+                        names == variables(&snapshot, &query)
+                            && rows.len() == given
+                            && is_part(&rows, whole)
+                    }) {
+                        continue;
+                    }
                 }
                 Verdict::Known(shape) => {
                     let judged = match answers.reference {
@@ -3964,7 +4037,7 @@ fn mixed_differential(base: u64, settings: &[Setting]) {
                 }
                 Verdict::Disagree => {}
             }
-            failures.push(format!("{context}: {}", drawn.text));
+            failures.push(format!("{context}: {failing}"));
             let Some(dir) = &collect else {
                 continue;
             };
@@ -4001,7 +4074,7 @@ fn mixed_differential(base: u64, settings: &[Setting]) {
                 "=== {context}\nsetting: {setting:?}\nsource: {}\nshapes: {}\nquery: {}\nnamed: {named}\nnamed verdict: {verdict}\n",
                 drawn.source,
                 shapes.join(" ; "),
-                drawn.text,
+                failing,
             ));
             records.push_str(&format!("differs: {}\n", answers.odd(&drawn.text)));
             records.push_str(&listed_or_error("native", &answers.native));
