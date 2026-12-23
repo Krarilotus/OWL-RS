@@ -1,1 +1,2 @@
 large-file-lines	+5	an answer has five writes in query_executor.rs, and each says whether its writer refused or its output failed; the error keeps the rule (StoreError::of_writer)
+large-file-lines	+15	the refusal of an incomplete answer is one shared response beside the others in http/openapi.rs

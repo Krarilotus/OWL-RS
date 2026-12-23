@@ -268,6 +268,23 @@ impl utoipa::ToResponse<'static> for QueryResults {
     }
 }
 
+/// The refusal of a query whose exact answers can't be proven complete.
+pub(super) struct IncompleteAnswer;
+
+impl utoipa::ToResponse<'static> for IncompleteAnswer {
+    fn response() -> (&'static str, RefOr<utoipa::openapi::Response>) {
+        let description = "Exact answers asked for, by `dl-answers=exact` or the server's \
+            `dl.answers`, that can't be proven complete";
+        let problem = Content::new(Some(Ref::from_schema_name("Problem")));
+        let status = "NRESE-Completeness";
+        let mut refusal = ResponseBuilder::new().description(description);
+        refusal = refusal.content(crate::error::PROBLEM_JSON, problem);
+        let mut refusal = refusal.build();
+        refusal.headers.insert(status.to_owned(), header(status));
+        ("IncompleteAnswer", refusal.into())
+    }
+}
+
 /// A SHACL validation report.
 struct ValidationReport;
 
@@ -599,8 +616,6 @@ const SHAPES_UNUSABLE: &str = "The SHACL gate's stored shapes don't compile \
 const QUERY_408: &str = "Timed out (`budgets.query_timeout`), or an operator cancelled it";
 const QUERY_413: &str =
     "Past `budgets.query_text`, or the query's memory past `budgets.query_memory`";
-pub(super) const QUERY_422: &str = "Exact answers asked for, by `dl-answers=exact` or the server's \
-    `dl.answers`, that can't be proven complete";
 const QUERY_501: &str = "`inference-scope=dataset` where this server can't serve it: \
     `reasoner.equality = \"compact\"`, `reasoner.unnamed_classes = \"skip\"`, no support sets \
     for the rules in force, a text or vector search, ranked globally or by the reader \
@@ -628,7 +643,7 @@ protocol!(query_get, get, path = "/api/v1/repositories/{id}/query", tag = "sparq
         (status = 404, description = "No such repository", body = Problem),
         (status = 406, description = NO_FORMAT, body = Problem),
         (status = 408, description = QUERY_408, body = Problem), (status = 413, description = QUERY_413, body = Problem),
-        (status = 422, description = QUERY_422, body = Problem),
+        (status = 422, response = IncompleteAnswer),
         (status = 426, description = HTTP_1_0, body = Problem, headers(("Upgrade"))), (status = 501, description = QUERY_501, body = Problem),
         (status = 503, description = UNAVAILABLE, body = Problem, headers(("Retry-After")))));
 protocol!(query_post, post, path = "/api/v1/repositories/{id}/query", tag = "sparql",
@@ -646,7 +661,7 @@ protocol!(query_post, post, path = "/api/v1/repositories/{id}/query", tag = "spa
         (status = 404, description = "No such repository", body = Problem),
         (status = 406, description = NO_FORMAT, body = Problem),
         (status = 408, description = QUERY_408, body = Problem), (status = 413, description = QUERY_413, body = Problem),
-        (status = 422, description = QUERY_422, body = Problem),
+        (status = 422, response = IncompleteAnswer),
         (status = 426, description = HTTP_1_0, body = Problem, headers(("Upgrade"))), (status = 501, description = QUERY_501, body = Problem),
         (status = 503, description = UNAVAILABLE, body = Problem, headers(("Retry-After")))));
 protocol!(update, post, path = "/api/v1/repositories/{id}/update", tag = "sparql",
@@ -677,7 +692,7 @@ protocol!(sparql_get, get, path = "/api/v1/repositories/{id}/sparql", tag = "spa
         (status = 404, description = "No such repository", body = Problem),
         (status = 406, description = NO_FORMAT, body = Problem),
         (status = 408, description = QUERY_408, body = Problem), (status = 413, description = QUERY_413, body = Problem),
-        (status = 422, description = QUERY_422, body = Problem),
+        (status = 422, response = IncompleteAnswer),
         (status = 426, description = HTTP_1_0, body = Problem, headers(("Upgrade"))), (status = 501, description = QUERY_501, body = Problem),
         (status = 503, description = UNAVAILABLE, body = Problem, headers(("Retry-After")))));
 protocol!(sparql_post, post, path = "/api/v1/repositories/{id}/sparql", tag = "sparql",
@@ -703,7 +718,7 @@ protocol!(sparql_post, post, path = "/api/v1/repositories/{id}/sparql", tag = "s
         (status = 409, description = SHAPES_UNUSABLE, body = Problem),
         (status = 413, description = "Past the query's or the update's budgets", body = Problem),
         (status = 415, description = "Another `Content-Type`, none included", body = Problem),
-        (status = 422, description = QUERY_422, body = Problem),
+        (status = 422, response = IncompleteAnswer),
         (status = 426, description = HTTP_1_0, body = Problem, headers(("Upgrade"))), (status = 501, description = QUERY_501, body = Problem),
         (status = 503, description = UNAVAILABLE, body = Problem, headers(("Retry-After")))));
 // A query on a session's data, by one handler for both methods.
@@ -720,7 +735,7 @@ protocol!(session_query_get, get, path = "/api/v1/repositories/{id}/sessions/{se
         (status = 400, description = QUERY_400, content((Problem = "application/problem+json"), (String = "text/plain"))),
         (status = 404, description = NO_SESSION, body = Problem), (status = 406, description = NO_FORMAT, body = Problem),
         (status = 408, description = QUERY_408, body = Problem), (status = 413, description = QUERY_413, body = Problem),
-        (status = 422, description = QUERY_422, body = Problem),
+        (status = 422, response = IncompleteAnswer),
         (status = 426, description = HTTP_1_0, body = Problem, headers(("Upgrade"))), (status = 501, description = QUERY_501, body = Problem)));
 protocol!(session_query_post, post, path = "/api/v1/repositories/{id}/sessions/{session}/query", tag = "sessions",
     description = "A query on the data as the session's operations would leave it. It refuses `explain=true` and `explain=plan` (400).",
@@ -736,7 +751,7 @@ protocol!(session_query_post, post, path = "/api/v1/repositories/{id}/sessions/{
         (status = 400, description = QUERY_400, content((Problem = "application/problem+json"), (String = "text/plain"))),
         (status = 404, description = NO_SESSION, body = Problem), (status = 406, description = NO_FORMAT, body = Problem),
         (status = 408, description = QUERY_408, body = Problem), (status = 413, description = QUERY_413, body = Problem),
-        (status = 422, description = QUERY_422, body = Problem),
+        (status = 422, response = IncompleteAnswer),
         (status = 426, description = HTTP_1_0, body = Problem, headers(("Upgrade"))), (status = 501, description = QUERY_501, body = Problem)));
 // Writes of RDF, and the Graph Store Protocol's operations on one graph.
 const GRAPH: &str = "The graph's IRI; the default graph without";
@@ -939,7 +954,7 @@ protocol!(
 #[derive(OpenApi)]
 #[openapi(
     modifiers(&ProblemMedia, &Shared),
-    components(responses(Graph, QueryResults, ValidationReport)),
+    components(responses(Graph, IncompleteAnswer, QueryResults, ValidationReport)),
     info(
         title = "NRESE engine API",
         description = "Every capability of the engine, the same for every repository \

@@ -116,7 +116,7 @@ pub async fn cache_delete(
     responses((status = 200, description = "Run and pinned: its result is kept while the store doesn't change, and pinned again when it runs after a change", body = PinView),
         (status = 400, description = "Not a query, a query that can't be cached (RAND, NOW, UUID, STRUUID, BNODE, SERVICE), a result larger than the budget leaves beside the other pins, or the cache is off (a syntax error as `text/plain` where the server is set so)",
             content((crate::http::openapi::Problem = "application/problem+json"), (String = "text/plain"))),
-        (status = 422, description = crate::http::openapi::QUERY_422, body = crate::http::openapi::Problem)))]
+        (status = 422, response = crate::http::openapi::IncompleteAnswer)))]
 /// Runs the query in the body with the requester's access and pins its result under
 /// `name`, replacing what `name` pinned before (administrators).
 pub async fn pin_put(
