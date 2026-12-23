@@ -102,7 +102,7 @@ class Report(unittest.TestCase):
                     self.set("after", [after] * 5, case, 1)
                     said = self.report()[1][case]
                     self.assertTrue(said.startswith(label), said)
-                    self.assertTrue(said.endswith(f"threshold 1 %: equal runs differ by up to {why}"), said)
+                    self.assertTrue(said.endswith(f"threshold 1 %: 15 equal runs differed by up to {why}"), said)
 
     def test_a_case_with_a_failed_run_has_no_count_and_the_others_keep_theirs(self):
         key = ("after", "commit", 60, 3)

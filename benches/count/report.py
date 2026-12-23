@@ -22,7 +22,7 @@ RUNS = 5
 THRESHOLD = 0.0025
 # Both classifications search, and equal runs of them differ more: how far, over 15 runs, their rows say.
 SEARCH_THRESHOLD = 0.01
-SEARCH = {"classify-horn": "equal runs differ by up to 0.8 %", "classify-tableau": "equal runs differ by up to 1.3 %"}
+SEARCH = {"classify-horn": "15 equal runs differed by up to 0.8 %", "classify-tableau": "15 equal runs differed by up to 1.3 %"}
 HEAD = """\
 **Instruction counts. This report decides nothing.** It can't see time, memory, input and output, or waiting; a quiet report is
 no "no loss". It counts instructions of five store cases, one thread each, and nothing outside them."""
