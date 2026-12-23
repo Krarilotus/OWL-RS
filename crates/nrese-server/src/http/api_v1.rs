@@ -1578,7 +1578,6 @@ pub async fn shapes_get(
     params(("id" = String, Path, description = "The repository's id")),
     request_body(content = crate::http::openapi::RdfDocument, description = "The shapes, as RDF"),
     responses((status = 201, description = "Stored (the graph was empty)", headers(("NRESE-SHACL"))), (status = 200, description = "Replaced", headers(("NRESE-SHACL"))),
-        (status = 204, description = "Stored, where `shacl.shapes_graph` names the default graph", headers(("NRESE-SHACL"))),
         (status = 415, description = crate::http::openapi::NOT_RDF, body = crate::http::openapi::Problem),
         (status = 400, description = "Shapes that can't be read or don't compile, one message per problem; nothing stored", body = crate::http::openapi::Problem)))]
 /// Replaces the repository's shapes. They are checked before they are stored: shapes that

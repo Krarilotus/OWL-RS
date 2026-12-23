@@ -9422,14 +9422,6 @@
               }
             }
           },
-          "204": {
-            "description": "Stored, where `shacl.shapes_graph` names the default graph",
-            "headers": {
-              "NRESE-SHACL": {
-                "$ref": "#/components/headers/NRESE-SHACL"
-              }
-            }
-          },
           "400": {
             "content": {
               "application/problem+json": {
