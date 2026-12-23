@@ -171,6 +171,21 @@ fn a_cancelled_scan_ends_as_cancelled() {
     }
 }
 
+/// Spec: a stack whose matches are all deleted adds nothing to the other's rows.
+///
+/// - Input: 1,000 statements of `p` in one stack; two more in the other, then deleted there.
+/// - Expected: the 1,000 rows, in order, whichever stack holds them.
+#[test]
+fn a_stack_with_every_match_deleted_leaves_the_other_ones_rows() {
+    for inferred in [false, true] {
+        let engine = loaded(inferred);
+        for insert in [true, false] {
+            commit(&engine, !inferred, (N..N + 2).map(numbered), insert);
+        }
+        assert_eq!(read(&engine).0, rows(0..N), "inferred {inferred}");
+    }
+}
+
 /// Spec: a scan's rows are charged to the query before they are decoded, and past the
 /// query's memory it is refused, whether or not a commit elsewhere came between.
 ///

@@ -2402,8 +2402,19 @@ impl Snapshot {
         if stop() {
             return Err(PartStop::Cancelled);
         }
-        let matching = Stack::ALL
-            .map(|stack| model.includes(stack) && self.data(model).stack(stack).any_plan(plan));
+        // A stack without matches scans no row; one whose matches are all deleted declines, as
+        // any with a deletion does.
+        let mut scans = Vec::with_capacity(Stack::ALL.len());
+        for stack in Stack::ALL {
+            if !model.includes(stack) {
+                continue;
+            }
+            match self.data(model).stack(stack).column_scan(plan, components) {
+                Some(scan) if scan.rows() == 0 => {}
+                Some(scan) => scans.push(scan),
+                None => return Ok(None),
+            }
+        }
         let order = permutation.order();
         let projected = |position: usize| components.contains(&order[position]);
         let last = (0..4).rev().find(|&position| projected(position));
@@ -2411,18 +2422,8 @@ impl Snapshot {
             (0..last)
                 .all(|position| plan.low[position] == plan.high[position] || projected(position))
         });
-        if matching.iter().all(|&matches| matches) && !ordered {
+        if scans.len() > 1 && !ordered {
             return Ok(None);
-        }
-        let mut scans = Vec::with_capacity(Stack::ALL.len());
-        for (stack, matches) in Stack::ALL.into_iter().zip(matching) {
-            if !matches {
-                continue;
-            }
-            match self.data(model).stack(stack).column_scan(plan, components) {
-                Some(scan) => scans.push(scan),
-                None => return Ok(None),
-            }
         }
         let width = components.len();
         let bytes = |rows: usize| rows.saturating_mul(width).saturating_mul(size_of::<u64>());
