@@ -231,7 +231,8 @@ impl Engine {
     /// it follows a revision this engine has reached (its records up to this engine's
     /// revision are skipped, as an answer applied twice); the frames are complete records,
     /// nothing else; their revisions are exactly `after + 1 ..= last`, `records` of them;
-    /// their dictionary entries follow on from each other; their commit times are ones a
+    /// their dictionary entries follow on from each other; each record's statements name no
+    /// dictionary entry at or past its own end; their commit times are ones a
     /// store keeps (`crate::durability::check_commit_time`); where it says what the version
     /// it reaches covers, its last record ends the dictionary there; its dictionary keys pass
     /// every check that doesn't depend on this engine (valid, none twice, each triple term's
@@ -402,6 +403,19 @@ impl Engine {
                 ));
             }
         }
+        // A record's statements name only entries before its dictionary end: an id at or past
+        // it names no entry the record or the dictionary before it holds. Ids that aren't
+        // dictionary entries (inline values, the default graph) aren't compared.
+        for record in &records {
+            let end = record.dictionary_start + record.keys.len() as u64;
+            if let Some(id) = entry_at_or_past(record, end) {
+                return refuse(format!(
+                    "has record {} naming entry {} at or past its dictionary end {end}",
+                    record.revision,
+                    id.payload()
+                ));
+            }
+        }
         // A primary's records continue each other's dictionary entries.
         for pair in records.windows(2) {
             let ends = pair[0].dictionary_start + pair[0].keys.len() as u64;
@@ -466,6 +480,23 @@ impl Engine {
             )
             .map(|_| ())
     }
+}
+
+/// The first id `record`'s statements name that is a dictionary entry at or past `end`.
+fn entry_at_or_past(record: &CommitRecord, end: u64) -> Option<crate::TermId> {
+    let quads = record
+        .inserts
+        .iter()
+        .chain(&record.deletes)
+        .flat_map(|quad| [quad.subject, quad.predicate, quad.object, quad.graph]);
+    let triples = record
+        .inferred_inserts
+        .iter()
+        .chain(&record.inferred_deletes)
+        .flat_map(|triple| [triple.subject, triple.predicate, triple.object]);
+    quads
+        .chain(triples)
+        .find(|id| id.kind().is_dictionary() && id.payload() >= end)
 }
 
 #[cfg(test)]
