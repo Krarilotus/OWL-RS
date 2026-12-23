@@ -215,6 +215,56 @@ fn an_inadmissible_conclusion_over_an_inconsistent_premise_is_unknown() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Under a data property with a range: a stated type, a superclass's, one that every choice
+/// gives, and one that only one choice gives.
+const CASES: &str = ":x a :A . :A rdfs:subClassOf :E , [ owl:unionOf ( :B :C ) ] .
+     :B rdfs:subClassOf :D . :C rdfs:subClassOf :D . :born a owl:DatatypeProperty .";
+
+/// Whether each conclusion over its premise gets its answer, and the premise its verdict.
+fn answers(cases: &[(&str, &str, &str, &str)]) {
+    let mut wrong = Vec::new();
+    for &(data, conclusion, expected, premise) in cases {
+        match check_encodings(
+            &preloaded(data),
+            conclusion,
+            expected,
+            premise == "inconsistent",
+        ) {
+            Ok(result) if result.premise.as_str() == premise => {}
+            other => wrong.push(format!("{conclusion} over {data}: {other:?}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A datatype the premise names and nothing defines (§11.2) is no fault of the conclusion's.
+/// Where the engines notice its impossible literals (`xsd:date`), both answers are told, and so
+/// is the datatype named again. One that only the conclusion names, or a second definition only
+/// it gives, still withholds the answer.
+#[test]
+fn an_undefined_datatype_of_the_premise_withholds_no_answer() {
+    let date = format!("{CASES} :born rdfs:range xsd:date . :x :born \"2000-02-29\"^^xsd:date .");
+    let defined = format!(
+        "{CASES} :T a rdfs:Datatype ; owl:equivalentClass xsd:integer . :born rdfs:range :T ."
+    );
+    let born = |rest: &str| format!(":born a owl:DatatypeProperty . {rest}");
+    let range = born(":born rdfs:range xsd:date .");
+    let value = born(":x :born \"2000-02-29\"^^xsd:date .");
+    let undefined = born(":born rdfs:range :Undefined .");
+    let second = ":T a rdfs:Datatype ; owl:equivalentClass xsd:string .";
+    answers(&[
+        (&date, ":x a :A .", "entailed", "consistent"),
+        (&date, ":x a :E .", "entailed", "consistent"),
+        (&date, ":x a :D .", "entailed", "consistent"),
+        (&date, ":x a :B .", "not-entailed", "consistent"),
+        (&date, &range, "entailed", "consistent"),
+        (&date, &value, "entailed", "consistent"),
+        (&date, &undefined, "unknown", "consistent"),
+        (&defined, ":x a :D .", "entailed", "consistent"),
+        (&defined, second, "unknown", "consistent"),
+    ]);
+}
+
 /// Structural Specification §§5.6.2 and 11.2: conclusion blanks are fresh
 /// individuals and repeats within a document name the same individual. Two
 /// named attachments on one conclusion blank fail admission, whereas two
