@@ -19,7 +19,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from suitekit import answers, compare, report, standings, versus  # noqa: E402
+from suitekit import compare, report, standings, versus  # noqa: E402
 from suitekit.schema import Result, Writer, read  # noqa: E402
 
 READS = ("benches/",)
@@ -184,6 +184,10 @@ class Versus(unittest.TestCase):
         self.assertEqual(found["qlever"]["verdict"], "win")
 
 
+# Every word an answer can be judged with, by its name: one the code no longer knows is still tried.
+VERDICTS = ("ok", "reference", "integer-type", "wrong", "deviates", "unqualified", "incomplete", "unsupported", "unchecked", "missing")
+
+
 def ahead_by(who: str, tie: bool = False) -> dict:
     return {s: {q: 1 if s == who or tie else 40 for q in ("q1", "q2")} for s in ("nrese", "qlever")}
 
@@ -271,7 +275,7 @@ class Lead(unittest.TestCase):
                     run(Path(tmp), ahead_by("nrese"), prompt=ahead_by("nrese"))
                     rows(who, ended)(Path(tmp))
                     judged = (Path(tmp) / "prompt-answers.json").read_text(encoding="utf-8")
-                    for verdict in (*answers.PRECEDENCE, "a verdict of no name here", None):
+                    for verdict in (*VERDICTS, "a verdict of no name here", None):
                         with self.subTest(of=who, outcomes=outcomes, verdict=verdict):
                             (Path(tmp) / "prompt-answers.json").write_text(judged, encoding="utf-8")
                             answer(who, verdict)(Path(tmp))
@@ -309,6 +313,9 @@ class Lead(unittest.TestCase):
         self.assertEqual((entry["lead"], entry["timed"], entry["answers"]), (True, "2/2", "ok"))
         text = standings.render([{"id": "r", "started": "2026-12-23", "versus": [entry]}], {"nrese": {}, "qlever": {}}, Path("."))
         self.assertEqual(["**win** (xsd:int for xsd:integer: qlever) |" in text, "| 1 / 0 / 0 |" in text], [True, True])
+        self.assertIn("with converted integers: qlever 1 of 1.", text.split("## Home turf")[0])
+        plain = standings.render([{"id": "r", "started": "2026-12-23", "versus": [self.entry(ahead_by("nrese"))]}], {"nrese": {}, "qlever": {}}, Path("."))
+        self.assertNotIn("with converted integers", plain)
 
     def test_a_stopped_attempt_gives_no_verdict_with_or_without_a_plan(self):
         """A run killed after its last warm-up has rows but no receipt, so no plan either. One whose receipts are from

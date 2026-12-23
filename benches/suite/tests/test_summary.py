@@ -592,6 +592,17 @@ class Contracts(unittest.TestCase):
                 self.assertIn("0 faster", text, "SPEC answer contract: no time from an answer it doesn't time")
                 self.assertIn("1 not comparable", text)
 
+    def test_an_integer_type_is_as_good_as_ok_and_a_wrong_answer_worse_than_either(self):
+        for before, after, worse in (("ok", "integer-type", False), ("integer-type", "ok", False), ("ok", "wrong", True), ("integer-type", "wrong", True)):
+            with self.subTest(before=before, after=after):
+                runs = []
+                for verdict in (before, after):
+                    path = write(self.dir / f"{before}-{after}" / f"{len(runs)}", [load(), query("q1", 10)])
+                    (path.parent / "answers.json").write_text(json.dumps({"verdicts": [
+                        {"workload": "w", "tier": "t", "regime": "none", "query": "q1.rq", "system": "nrese", "verdict": verdict}]}), encoding="utf-8")
+                    runs.append(str(path))
+                self.assertEqual("WORSE" in output(compare.main, runs), worse)
+
     def test_b4_report_and_compare_estimate_alike(self):
         rows = [load(1), load(2), load(3)]
         for run, values in ((1, [1, 1, 1000]), (2, [2, 2, 1000]), (3, [100, 1000, 1000])):
