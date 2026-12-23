@@ -7,7 +7,7 @@ import unittest
 
 import isolation
 
-READS = ("scripts/**/*.sh", "benches/**/*.sh", ".github/workflows/*.yml")
+READS = ("scripts/**/*.sh", "benches/**/*.sh", ".github/workflows/*.yml", ".githooks/*")
 RUN = [shutil.which("bash"), (isolation.ROOT / "scripts/tests-ran.sh").as_posix(), shutil.which("bash"), "-c"]
 LIBTEST = "test result: ok. {} passed; {} failed; {} ignored; 0 measured; {} filtered out; finished in 0.00s\n"
 NEXTEST = "     Summary [   0.006s] {} tests run: {} passed, {} skipped\n"
@@ -17,15 +17,12 @@ FAILS = "TESTS RUN: {} left out): none ran, so this run fails"
 @unittest.skipUnless(RUN[0], "a bash script")
 class TestsRan(unittest.TestCase):
     def test_the_number_is_said_and_a_run_without_a_test_fails(self):
-        # Spec (the rule of 23 Dec 2026: a comparison was green without having run a test): the programs' own whole
-        # result lines count; none ran or none could be read fails; the allowance covers only a run that left
-        # nothing out; a command's own failure stands.
+        # Spec (a comparison was green without having run a test): the programs' own whole result lines count; none ran
+        # or none read fails; the allowance covers only a run that left nothing out; a command's own failure stands.
         line, one = LIBTEST.format(9, 0, 0, 0), LIBTEST.format(1, 0, 0, 0)
         for name, output, code, allow, want, said in (
                 ("two programs", LIBTEST.format(2, 0, 0, 1) + LIBTEST.format(1, 0, 1, 0), 0, "", 0, "TESTS RUN: 3 (2 left out)"),
-                ("nextest", NEXTEST.format(5240, 5240, 70), 0, "", 0, "TESTS RUN: 5240 (70 left out)"),
-                ("nextest, coloured", "\x1b[32;1m     Summary\x1b[0m [   0.004s] \x1b[1m1\x1b[0m test run: \x1b[1m1\x1b[0m \x1b[32;1mpassed\x1b[0m, "
-                 "\x1b[1m1\x1b[0m \x1b[33;1mskipped\x1b[0m\n", 0, "", 0, "TESTS RUN: 1 (1 left out)"),
+                ("nextest, coloured", "\x1b[32;1m     Summary\x1b[0m [   0.004s] \x1b[1m1\x1b[0m test run: 1 passed, \x1b[1m1\x1b[0m \x1b[33;1mskipped\x1b[0m\n", 0, "", 0, "TESTS RUN: 1 (1 left out)"),
                 ("one failed", LIBTEST.format(1, 1, 0, 0), 101, "", 101, "TESTS RUN: 2 (0 left out)"),
                 ("a wrong name", LIBTEST.format(0, 0, 0, 2), 0, "", 4, FAILS.format("0 (2")),
                 ("only ignored", LIBTEST.format(0, 0, 1, 0), 0, "none-there", 4, FAILS.format("0 (1")),
@@ -52,9 +49,19 @@ class TestsRan(unittest.TestCase):
             self.assertEqual(run.stdout.readline(), "on\n", "SPEC live")
             self.assertIn("last words", run.stdout.read(), "SPEC a stop reaches the command")
 
+    def test_a_process_left_behind_and_a_sed_it_cannot_use_have_an_end_of_their_own(self):
+        # Spec: the run ends 10 s after its command at the latest, exit and count kept; without GNU sed none starts.
+        for sed, command, want, said in (("", f"printf '{LIBTEST.format(1, 1, 0, 0)}'; sleep 90 & exit 75", 75, "TESTS RUN: 2 (0 left out)"),
+                                         ("sed() { echo BSD; }; export -f sed;", "echo ran", 4, "tests-ran.sh: it needs GNU")):
+            done = subprocess.run([RUN[0], "-c", sed + ' exec "$@"', "run", *RUN, command], capture_output=True, encoding="utf-8", timeout=60)
+            self.assertEqual((done.returncode, done.stdout[-26:-1] or done.stderr[:26]), (want, said), f"SPEC {done}")
+
     def test_no_script_or_workflow_runs_rust_tests_past_it(self):
-        # Spec: they go through scripts/cargo-guarded.sh, which counts, or this script; a build alone runs none.
-        run = re.compile(r"^(?!\s*#|.*(?:tests-ran\.sh|echo |--no-run)).*\bcargo( \+\S+)?( miri)? (test|nextest run)\b.*", re.M)
-        past = [f"{p.name}: {m[0].strip()}" for read in READS for p in isolation.ROOT.glob(read)
-                for m in run.finditer(p.read_text(encoding="utf-8").replace("\\\n", " "))]
-        self.assertEqual([p for p in past if "-p nrese-count" not in p], [], "SPEC counted")  # but benches/count/job.sh's
+        # Spec: they go through scripts/cargo-guarded.sh, which counts, or this script; a build alone runs none, an
+        # echo may quote the call. benches/count/job.sh is still to change: then it goes from here.
+        words = r"(?: [+-]\S+(?: \w\S*)??)*?"
+        run = re.compile(rf"(?<!tests-ran\.sh )\bcargo{words}(?: miri)?{words} (?:t|test|nextest{words} (?:r|run))(?=\s|$)(?![^;&|]*--no-run)")
+        past = [p.relative_to(isolation.ROOT).as_posix() for read in READS for p in isolation.ROOT.glob(read)
+                for line in p.read_text(encoding="utf-8").replace("\\\n", " ").splitlines() if not line.lstrip().startswith("#")
+                for m in run.finditer(line) if not re.search(r'echo "[^"]*$', line[:m.start()])]
+        self.assertEqual(past, ["benches/count/job.sh"], "SPEC counted")

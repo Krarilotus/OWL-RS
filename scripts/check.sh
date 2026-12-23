@@ -294,7 +294,7 @@ run_tests() {
         line=$(printf '%s' "$line" | tr -d '\r')
         [ -n "$line" ] || continue
         # shellcheck disable=SC2086
-        "$guarded" test --locked --no-fail-fast $line || code=$?
+        NRESE_NO_TESTS=$none "$guarded" test --locked --no-fail-fast $line || code=$?
       else
         NRESE_NO_TESTS=$none "$guarded" test --locked --no-fail-fast -p "$arg" --lib --bins --tests || code=$?
       fi

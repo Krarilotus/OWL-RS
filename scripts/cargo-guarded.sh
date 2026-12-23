@@ -456,11 +456,12 @@ guard_notices() {
     }' "$killed" 2> /dev/null || true
 }
 started=$EPOCHSECONDS
-# A run of tests says how many ran, and fails on none (scripts/tests-ran.sh); at a terminal its reader sees.
-run=(cargo) said="$* "
-case " ${said#+* }" in
-  *" --no-run "*) ;;
-  " test "* | " nextest run "* | " miri test "*) [ -t 1 ] || run=(bash "$ROOT/scripts/tests-ran.sh" cargo) ;;
+# A run of tests says how many ran, and fails on none (scripts/tests-ran.sh, a pipe: a terminal's colours asked for).
+run=(cargo) args="$* "
+case " ${args#+* }" in
+  *" --no-run "* | *" -- "*"--list "*) ;;
+  " test "* | " nextest run "* | " miri test "*) run=(bash "$ROOT/scripts/tests-ran.sh" cargo)
+    [ ! -t 1 ] || [ -n "${NO_COLOR:-}" ] || export CARGO_TERM_COLOR="${CARGO_TERM_COLOR:-always}" ;;
 esac
 set +e
 if command -v nice >/dev/null 2>&1; then

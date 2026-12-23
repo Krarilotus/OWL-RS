@@ -432,7 +432,7 @@ class Admission(unittest.TestCase):
         # Spec: this cargo says no count, so a run of tests fails (4), or as it failed; no other command does.
         shutil.copy(ROOT / "scripts/tests-ran.sh", self.repo / "scripts/tests-ran.sh")
         for args, code, want in (("test --locked", 0, 4), ("nextest run", 0, 4), ("+nightly miri test -q", 0, 4),
-                                 ("test --doc", 101, 101), ("test --no-run", 0, 0), ("nextest list", 0, 0), ("build", 0, 0)):
+                                 ("test --doc", 101, 101), ("test --no-run", 0, 0), ("nextest list", 0, 0), ("test -- --list", 0, 0), ("build", 0, 0)):
             done = subprocess.run([BASH, "scripts/cargo-guarded.sh", *args.split()], cwd=self.repo, timeout=60,
                                   env=self.env("t", CODE=str(code)), capture_output=True, encoding="utf-8", errors="replace")
             self.assertEqual((done.returncode, "TESTS RUN" in done.stdout), (want, want != 0), f"SPEC {args}: {done.stderr}")
