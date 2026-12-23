@@ -276,7 +276,7 @@ Open.
 
 | Item | State | Notes |
 |---|---|---|
-| F1 `cargo-fuzz` targets for the parsers | done but the long runs | `nrese-fuzz`: 12 targets (N-Triples, N-Quads, Turtle, TriG, N3, RDF/XML, JSON-LD, SPARQL query and update, results in JSON, XML, TSV), each checking no panic and that what parses writes back and reads back the same. On stable from the W3C suites and mutations of them (`cargo test -p nrese-fuzz`, in the fuzz campaign); as libFuzzer targets in `fuzz/` for `cargo fuzz` on nightly. About 27 M runs over 60 seeds found seven bugs (G1). Open: coverage-guided runs of hours on Linux (on the benchmark machine, with F2) |
+| F1 `cargo-fuzz` targets for the parsers | done but the long runs | `nrese-fuzz`: 12 targets (N-Triples, N-Quads, Turtle, TriG, N3, RDF/XML, JSON-LD, SPARQL query and update, results in JSON, XML, TSV), each checking no panic and that what parses writes back and reads back the same. On stable from the W3C suites and mutations of them (`parsers_hold_on_their_corpora_and_mutations`, in the fuzz campaign: every target's own documents and up to 300 corpus files, each as it is and in 8 mutations, by default and in the nightly form, and with new mutations from each of three new seeds in the push tier when `nrese-fuzz` changed); as libFuzzer targets in `fuzz/` for `cargo fuzz` on nightly. Such runs found seven bugs (G1). Open: coverage-guided runs of hours on Linux (on the benchmark machine, with F2) |
 | F2 Miri over the engine's unsafe modules, recurring on the benchmark machine | open | |
 | F3 Coverage measured once (`cargo-llvm-cov`) | open | |
 
