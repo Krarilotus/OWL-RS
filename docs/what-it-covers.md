@@ -239,7 +239,7 @@ stays, and the store is quarantined. With reasoning off, nothing is checked
 | `/console`, `/ops` | A browser console for queries, updates and graphs, and one for operators ([apps/nrese-console](../apps/nrese-console)) |
 | `nrese-server` | The server, and the commands `load`, `query`, `convert`, `backup`, `restore`, `prune-archive`, `check-config`, `config-schema` and `print-query` ([commands](ops/server-setup.md#commands)) |
 | Console CLI | A small TypeScript command-line client of the same API ([getting started](dev/getting-started.md#frontend-cli)) |
-| Errors | Every HTTP error is a problem document ([RFC 9457](https://www.rfc-editor.org/rfc/rfc9457)) with the request id the server's log also carries, with three exceptions ([status codes](ops/http-api.md#status-codes), [a worked example](ops/http-api.md#example-a-sparql-syntax-error)); a server that doesn't start says why on standard error ([startup errors](ops/server-setup.md#startup-errors)) |
+| Errors | Every HTTP error is a problem document ([RFC 9457](https://www.rfc-editor.org/rfc/rfc9457)) with its request id, with three exceptions ([status codes](ops/http-api.md#status-codes), [a worked example](ops/http-api.md#example-a-sparql-syntax-error)); a server that doesn't start says why on standard error ([startup errors](ops/server-setup.md#startup-errors)) |
 
 Configuration comes from a TOML file, environment variables or `--set`, with a JSON
 Schema (`nrese-server config-schema`). The [Dockerfile](../Dockerfile) builds images for
