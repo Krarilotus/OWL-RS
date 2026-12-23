@@ -560,6 +560,31 @@ mod tests {
         }
     }
 
+    /// Spec ([`Node::held_bytes`]): every node counts. A join of triple patterns and `VALUES` takes
+    /// what the three nodes take, named here one by one, not by the walk that adds them up.
+    #[test]
+    fn a_joins_bytes_are_its_own_and_its_parts() {
+        let query = pattern("SELECT * { ?s <urn:p> ?o VALUES ?o { 1 2 } }");
+        let GraphPattern::Project { inner: join, .. } = &query else {
+            panic!("no projection: {query:?}");
+        };
+        let GraphPattern::Join { inputs } = &**join else {
+            panic!("no join: {join:?}");
+        };
+        let [
+            bgp @ GraphPattern::Bgp { .. },
+            values @ GraphPattern::Values { .. },
+        ] = &inputs[..]
+        else {
+            panic!("other parts: {inputs:?}");
+        };
+        let by_hand = [&**join, bgp, values].map(|part| Node::Pattern(part).own_bytes());
+        assert_eq!(
+            Node::Pattern(join).held_bytes(),
+            by_hand.iter().sum::<usize>()
+        );
+    }
+
     #[test]
     fn find_reaches_expressions_and_exists_patterns() {
         let query = pattern(
