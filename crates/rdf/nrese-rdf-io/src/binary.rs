@@ -61,6 +61,8 @@ const EAGER: usize = 1 << 16;
 
 const NO_SUBJECT: &str = "a subject that is no IRI or blank node";
 const NO_PREDICATE: &str = "a predicate that is no IRI";
+const NO_OBJECT: &str = "a statement without an object";
+const NO_CONTEXT: &str = "a context that is no IRI or blank node";
 
 /// A value as read: a term, a triple term as its values (built when a statement gives it), or
 /// a declared one, shared as it was when the reference was read.
@@ -355,11 +357,15 @@ impl<R: Read> BinaryParser<R> {
     }
 
     /// A statement's own value, taken as it is read. A declared one or a triple term is copied
-    /// only if it `fits`, asked with the term it is (`None`: a triple term), else it is `None`.
-    fn term(&mut self, fits: fn(Option<&Term>) -> bool) -> Result<Option<Term>, RdfParseError> {
+    /// only if it `fits`, asked with the term it is (`None`: a triple term), else it is `refused`.
+    fn term(
+        &mut self,
+        fits: fn(Option<&Term>) -> bool,
+        refused: &str,
+    ) -> Result<Option<Term>, RdfParseError> {
         let fits = |value: &Value| fits(value.term()).then(|| value.build());
-        Ok(match self.byte()? {
-            NULL_VALUE => None,
+        let term = match self.byte()? {
+            NULL_VALUE => return Ok(None),
             VALUE_REF => fits(&self.reference(0)?.0),
             TRIPLE_VALUE => fits(&self.triple(0)?.0),
             kind => {
@@ -373,7 +379,8 @@ impl<R: Read> BinaryParser<R> {
                     fits(&Value::Term(term))
                 }
             }
-        })
+        };
+        term.map(Some).ok_or_else(|| self.error(refused))
     }
 
     fn triple(&mut self, above: usize) -> Result<(Value, usize), RdfParseError> {
@@ -455,28 +462,26 @@ impl<R: Read> BinaryParser<R> {
                     let node = |term: Option<&Term>| {
                         matches!(term, Some(Term::NamedNode(_) | Term::BlankNode(_)))
                     };
-                    let subject: NamedOrBlankNode = match self.term(node)? {
+                    let subject: NamedOrBlankNode = match self.term(node, NO_SUBJECT)? {
                         Some(Term::NamedNode(node)) => node.into(),
                         Some(Term::BlankNode(node)) => node.into(),
                         _ => return Err(self.error(NO_SUBJECT)),
                     };
-                    let Some(Term::NamedNode(predicate)) =
-                        self.term(|term| matches!(term, Some(Term::NamedNode(_))))?
+                    let Some(Term::NamedNode(predicate)) = self.term(
+                        |term| matches!(term, Some(Term::NamedNode(_))),
+                        NO_PREDICATE,
+                    )?
                     else {
                         return Err(self.error(NO_PREDICATE));
                     };
                     let object = self
-                        .term(|_| true)?
-                        .ok_or_else(|| self.error("a statement without an object"))?;
-                    let graph = match self.term(|_| true)? {
+                        .term(|_| true, NO_OBJECT)?
+                        .ok_or_else(|| self.error(NO_OBJECT))?;
+                    let graph = match self.term(node, NO_CONTEXT)? {
                         None => GraphName::DefaultGraph,
                         Some(Term::NamedNode(node)) => GraphName::NamedNode(node),
                         Some(Term::BlankNode(node)) => GraphName::BlankNode(node),
-                        Some(other) => {
-                            return Err(self.error(format!(
-                                "a context that is no IRI or blank node: {other}"
-                            )));
-                        }
+                        Some(_) => return Err(self.error(NO_CONTEXT)),
                     };
                     self.current = Some(Quad::new(subject, predicate, object, graph));
                     return Ok(true);
