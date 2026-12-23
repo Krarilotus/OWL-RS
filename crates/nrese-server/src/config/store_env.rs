@@ -117,6 +117,7 @@ pub(super) fn parse_store_config(
                 nrese_store::InvalidStatements::Strict,
             ],
         )?,
+        quarantine_context_bytes: settings::QUARANTINE_CONTEXT_BYTES.read_bytes_u64(source)?,
         gates_undecided: settings::GATES_UNDECIDED
             .read_choice(source, &[UndecidedPolicy::Mark, UndecidedPolicy::Refuse])?,
         shacl_gate: parse_shacl_gate(source)?,
@@ -258,6 +259,18 @@ mod tests {
         assert_eq!(cap(None), 16);
         assert_eq!(cap(Some("4")), 4);
         assert_eq!(cap(Some(usize::MAX.to_string().as_str())), usize::MAX);
+    }
+
+    /// Spec: docs/ops/config-reference.md, `store.quarantine_context_bytes`: a size, `0` too,
+    /// reaches the store.
+    #[test]
+    fn the_quarantines_context_bound_reaches_the_store() {
+        for (text, bytes) in [("1MiB", 1 << 20), ("0", 0)] {
+            let mut source = KeyValueSource::default();
+            source.insert(settings::QUARANTINE_CONTEXT_BYTES.env, text);
+            let set = parse_store_config(&source, Ok(16 << 30)).unwrap();
+            assert_eq!(set.quarantine_context_bytes, bytes);
+        }
     }
 
     /// Spec: docs/ops/config-reference.md, `store.reader_corpus_bytes` (default 256 MiB, a

@@ -459,6 +459,27 @@
       },
       "choices": null,
       "delimiter": null,
+      "doc": "The most the contexts (prefixes, a JSON-LD @context) of one load's quarantined statements take together; past it a statement is kept without its context, and marked so.",
+      "env": "NRESE_QUARANTINE_CONTEXT_BYTES",
+      "fallback_env": null,
+      "key": "store.quarantine_context_bytes",
+      "kind": "amount",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": "bytes",
+      "unset": {
+        "kind": "default",
+        "value": "256MiB"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
       "doc": "A file loaded at startup; a missing file is a startup error.",
       "env": "NRESE_ONTOLOGY_PATH",
       "fallback_env": null,

@@ -153,6 +153,12 @@ pub struct StoreConfig {
     /// quarantine it and load the rest, or stop ([`crate::quarantine`]). A load may ask
     /// for either ([`crate::BulkLoadRequest::invalid`]).
     pub invalid_statements: crate::quarantine::InvalidStatements,
+    /// The most the contexts (prefixes, an `@context`) of one load's quarantined statements
+    /// take together, in bytes (`store.quarantine_context_bytes`; `0`: none is kept): each has
+    /// its own copy, so a file's errors would otherwise multiply its context without end. Past
+    /// it a statement is kept without its context, and says so
+    /// ([`crate::QuarantinedStatement::truncated`]).
+    pub quarantine_context_bytes: u64,
     /// On disk: keep the WAL segments checkpoints cover in `wal-archive/` of the data
     /// directory (point-in-time restore; see `nrese_engine::DurabilityConfig::wal_archive`).
     pub wal_archive: bool,
@@ -355,6 +361,9 @@ pub const DEFAULT_REASONING_RELEASE: bool = false;
 /// The write-ahead log's growth after which a checkpoint is written: 256 MiB.
 pub const DEFAULT_CHECKPOINT_AFTER_WAL_BYTES: u64 = 256 << 20;
 
+/// The contexts one load's quarantined statements keep together: 256 MiB.
+pub const DEFAULT_QUARANTINE_CONTEXT_BYTES: u64 = 256 << 20;
+
 /// Default query result cache: 64 MiB.
 pub const DEFAULT_QUERY_CACHE_BYTES: usize = 64 << 20;
 
@@ -475,6 +484,7 @@ impl StoreConfig {
             bulk_load_memory_bytes: 0,
             compaction_memory_bytes: 0,
             invalid_statements: crate::quarantine::InvalidStatements::Quarantine,
+            quarantine_context_bytes: DEFAULT_QUARANTINE_CONTEXT_BYTES,
             wal_archive: false,
             wal_damage: nrese_engine::WalDamage::Refuse,
             index_encoding: nrese_engine::IndexEncoding::Fast,

@@ -755,7 +755,8 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   that depends on it, fits in one SPARQL update (`DELETE … INSERT … WHERE`), which is one
   commit.
 - The [quarantine](design/quarantine.md#2-what-is-kept) keeps at most 256 MiB of contexts (prefixes, a JSON-LD
-  `@context`) for one load. A statement quarantined past that keeps its text without its context, and re-admitting
+  `@context`) for one load, or what
+  [`store.quarantine_context_bytes`](ops/config-reference.md#store.quarantine_context_bytes) says. A statement quarantined past that keeps its text without its context, and re-admitting
   it takes a corrected text that needs none or brings its own.
 - A stop signal during start-up acts as a kill, and on Windows a service stop or
   `taskkill /F` ends the server without letting its requests finish. Acknowledged commits

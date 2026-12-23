@@ -1354,6 +1354,17 @@
           "type": "string",
           "x-env": "NRESE_ONTOLOGY_PATH"
         },
+        "quarantine_context_bytes": {
+          "default": "256MiB",
+          "description": "The most the contexts (prefixes, a JSON-LD @context) of one load's quarantined statements take together; past it a statement is kept without its context, and marked so.",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "string"
+          ],
+          "x-env": "NRESE_QUARANTINE_CONTEXT_BYTES",
+          "x-unit": "bytes"
+        },
         "query_cache_bytes": {
           "deprecated": true,
           "description": "Older name of `budgets.result_cache`.",

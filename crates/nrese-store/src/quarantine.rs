@@ -47,9 +47,6 @@ const PARTIAL: &str = "partial";
 pub const EXAMPLES: usize = 5;
 /// The longest text kept of one statement; a longer one is kept truncated, and marked so.
 const MAX_TEXT: u64 = nrese_rdf_io::MAX_STATEMENT_TEXT as u64;
-/// The most the contexts of one load's records take together: each record has its own copy,
-/// so a file's errors would otherwise multiply its `@context` or prefixes without end.
-const MAX_CONTEXTS: u64 = 256 << 20;
 /// Quarantined statements logged one by one (the rest are only counted).
 const LOGGED: u64 = 20;
 
@@ -100,7 +97,8 @@ pub struct QuarantinedStatement {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     /// The text is the first `MAX_TEXT` bytes of a longer statement, or its `context` was left
-    /// out: an RDF/XML or JSON-LD one longer than that, or any past `MAX_CONTEXTS`.
+    /// out: an RDF/XML or JSON-LD one longer than that, or any past
+    /// [`crate::StoreConfig::quarantine_context_bytes`].
     #[serde(default, skip_serializing_if = "is_false")]
     pub truncated: bool,
     /// The statement's bytes aren't UTF-8: `text` has replacement characters for them.
@@ -237,6 +235,8 @@ pub struct Readmission {
 pub struct Quarantine {
     /// `quarantine/` of the data directory; `None` in memory.
     dir: Option<PathBuf>,
+    /// [`crate::StoreConfig::quarantine_context_bytes`].
+    contexts_bound: u64,
     state: Mutex<State>,
     /// Held by a resolution from its check to its record: one per statement.
     resolving: Mutex<()>,
@@ -290,7 +290,11 @@ impl Quarantine {
     /// commit's record never made durable, lost under `OsBuffered`, or an older image under
     /// this quarantine) is open again, and taken out of the log before this returns, so that no
     /// later commit at that revision brings it back.
-    pub(crate) fn open(dir: Option<&Path>, recovered: u64) -> StoreResult<Self> {
+    pub(crate) fn open(
+        dir: Option<&Path>,
+        recovered: u64,
+        contexts_bound: u64,
+    ) -> StoreResult<Self> {
         let dir = dir.map(|dir| dir.join(DIR));
         let mut state = State::default();
         if let Some(dir) = dir.as_ref().filter(|dir| dir.exists()) {
@@ -385,6 +389,7 @@ impl Quarantine {
         }
         Ok(Self {
             dir,
+            contexts_bound,
             state: Mutex::new(state),
             resolving: Mutex::new(()),
             unknown: std::sync::atomic::AtomicBool::new(false),
@@ -809,9 +814,6 @@ impl Quarantine {
         let (millis, sequence) = tests::CLOCK_AND_SEQUENCE
             .take()
             .unwrap_or((millis, sequence));
-        let contexts_bound = MAX_CONTEXTS;
-        #[cfg(test)]
-        let contexts_bound = tests::CONTEXTS_BOUND.take().unwrap_or(contexts_bound);
         let mut load = format!("{millis}-{sequence}");
         if self.dir.is_some() {
             // Opening the store inventories all surviving load files. The process-wide
@@ -835,7 +837,6 @@ impl Quarantine {
             },
             blank_nodes,
             count: AtomicU64::new(0),
-            contexts_bound,
             inner: Mutex::default(),
         }
     }
@@ -1242,8 +1243,6 @@ pub(crate) struct Collector<'q> {
     target: Option<String>,
     blank_nodes: String,
     count: AtomicU64,
-    /// [`MAX_CONTEXTS`].
-    contexts_bound: u64,
     inner: Mutex<Collecting>,
 }
 
@@ -1311,7 +1310,7 @@ impl Collector<'_> {
         let length = context.len() as u64;
         // Left out whole: part of an RDF/XML or JSON-LD one reads as nothing.
         if length > MAX_TEXT && matches!(source.format, RdfFormat::RdfXml | RdfFormat::JsonLd)
-            || inner.contexts + length > self.contexts_bound
+            || inner.contexts + length > self.quarantine.contexts_bound
         {
             (context, truncated) = ("", true);
         }
@@ -1685,9 +1684,6 @@ mod tests {
     thread_local! {
         /// Repeat a candidate load ID across simulated process restarts.
         pub(super) static CLOCK_AND_SEQUENCE: std::cell::Cell<Option<(u128, u64)>> =
-            const { std::cell::Cell::new(None) };
-        /// The next load's bound on its records' contexts, in place of `MAX_CONTEXTS`.
-        pub(super) static CONTEXTS_BOUND: std::cell::Cell<Option<u64>> =
             const { std::cell::Cell::new(None) };
         /// The quarantine directory's sync after a resolution's append fails.
         pub(super) static FAIL_LOG_DIR_SYNC: std::cell::Cell<bool> =
@@ -2092,8 +2088,11 @@ mod tests {
         .unwrap();
         let turtle = dir.path().join("b.ttl");
         fs::write(&turtle, "@prefix e: <urn:e:> .\ne:s e:p .\n").unwrap();
-        CONTEXTS_BOUND.set(Some(2 * context.len() as u64));
-        let store = crate::StoreService::new(crate::StoreConfig::in_memory()).unwrap();
+        let store = crate::StoreService::new(crate::StoreConfig {
+            quarantine_context_bytes: 2 * context.len() as u64,
+            ..crate::StoreConfig::in_memory()
+        })
+        .unwrap();
         store
             .bulk_load(&crate::BulkLoadRequest {
                 files: vec![json, turtle],

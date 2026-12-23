@@ -128,6 +128,10 @@ impl ServerConfig {
                 store.invalid_statements.name().to_owned(),
             ),
             (
+                "store.quarantine_context_bytes",
+                size(store.quarantine_context_bytes as usize),
+            ),
+            (
                 "store.ontology_path",
                 store
                     .ontology_path

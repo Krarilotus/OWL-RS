@@ -822,6 +822,16 @@ pub(super) const INVALID_STATEMENTS: Setting = setting(
      rest, or stop.",
 );
 
+pub(super) const QUARANTINE_CONTEXT_BYTES: Setting = setting(
+    "store.quarantine_context_bytes",
+    "NRESE_QUARANTINE_CONTEXT_BYTES",
+    Amount(Bytes),
+    Unset::Bytes(nrese_store::config::DEFAULT_QUARANTINE_CONTEXT_BYTES),
+    "The most the contexts (prefixes, a JSON-LD @context) of one load's quarantined \
+     statements take together; past it a statement is kept without its context, and \
+     marked so.",
+);
+
 pub(super) const ONTOLOGY_PATH: Setting = setting(
     "store.ontology_path",
     "NRESE_ONTOLOGY_PATH",
@@ -1655,6 +1665,7 @@ pub const SETTINGS: &[Setting] = &[
     INDEX_ENCODING,
     VOCABULARY,
     INVALID_STATEMENTS,
+    QUARANTINE_CONTEXT_BYTES,
     ONTOLOGY_PATH,
     // [gates]
     GATES_UNDECIDED,
