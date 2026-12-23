@@ -3953,8 +3953,8 @@ impl<'a> Context<'a> {
         // `at`: where the stage in hand starts among the first pattern's rows.
         let (mut rows, mut from, mut at) = (0, 0usize, 0);
         // The head's rows are joined alone.
-        let alone = head.filter(|_| more && !result.table.is_empty());
-        let mut size = alone.map_or(MIN_MORSEL, |_| result.table.len());
+        let few = head.filter(|_| more && !result.table.is_empty());
+        let mut size = few.map_or(MIN_MORSEL, |_| result.table.len());
         let mut applied = None;
         let mut failed = None;
         // At least one morsel, LIMIT 0 too: the parts' variables come from its joins.
@@ -3968,9 +3968,17 @@ impl<'a> Context<'a> {
                     let begin = from - at;
                     let left = size - morsel.rows();
                     let end = result.table.len().min(begin.saturating_add(left));
-                    let columns = result.table.columns().iter().map(|c| &c[begin..end]);
-                    morsel.extend(columns).map_err(memory)?;
                     from += end - begin;
+                    // A stage that is the whole morsel goes into the joins itself, not a copy.
+                    let alone = begin == 0 && end == result.table.len() && left == size;
+                    if alone && end > 0 && (end == size || !more) {
+                        at = from;
+                        return Ok(std::mem::take(&mut result));
+                    }
+                    if end > begin {
+                        let columns = result.table.columns().iter().map(|c| &c[begin..end]);
+                        morsel.extend(columns).map_err(memory)?;
+                    }
                     if !more || morsel.rows() == size {
                         break;
                     }
