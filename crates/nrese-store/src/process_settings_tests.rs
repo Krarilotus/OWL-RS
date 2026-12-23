@@ -9,7 +9,8 @@ use nrese_exec::memory::{self, HugePages};
 
 use crate::{
     BulkLoadRequest, CancellationToken, DraftInputs, DraftLimits, DraftOperation, GraphTarget,
-    ProcessSettings, StoreConfig, StoreService, process_settings, run_draft_check,
+    ProcessSettings, StoreConfig, StoreError, StoreRole, StoreService, process_settings,
+    run_draft_check,
 };
 
 /// The operator's choice: a value other than the default for each setting the process
@@ -109,6 +110,24 @@ fn a_draft_check_leaves_the_operators_settings() {
         index_bytes_after_load(&store, &request) > compact,
         "the data's index is larger under fast"
     );
+}
+
+/// Spec: a store opens only in the role its first open gave it, and an open refused for that
+/// sets none of the process's settings: the first store that does open sets them.
+#[test]
+fn a_refused_first_open_leaves_the_settings_unset() {
+    if !nrese_exec::measure::alone() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    // The role recorded, no store opened yet in this process.
+    drop(crate::store_role::claim(dir.path(), StoreRole::System).unwrap());
+    let refused = StoreService::new(StoreConfig::on_disk(dir.path()));
+    assert!(matches!(refused, Err(StoreError::OtherRole { .. })));
+    assert_eq!(process_settings(), None, "after the refused open");
+    let config = operator(HugePages::Off);
+    let _store = StoreService::new(config.clone()).unwrap();
+    assert_eq!(process_settings(), Some(settings_of(&config)));
 }
 
 /// A store opened after the first with other values, as the server's system store opens

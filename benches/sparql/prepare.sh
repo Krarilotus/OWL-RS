@@ -93,7 +93,7 @@ dblp_kg() {
   [ -s "$SRC/dblp-kg/dblp.ttl.gz" ] || tar -xf "$f" -C "$SRC/dblp-kg" dblp.ttl.gz
   if [ ! -s "$OUT/dblp-kg-20261011.nt" ]; then
     quiet
-    box dblp-kg-riot nrese-bench/jena:6.2.0 sh -c \
+    box dblp-kg-riot nrese-bench/jena:6.3.0 sh -c \
       "{ echo '@base <https://dblp.org/rdf/schema> .'; gunzip -c /out/src/dblp-kg/dblp.ttl.gz; } \
        | riot --syntax=ttl --output=nt > /out/dblp-kg-20261011.nt.part && mv /out/dblp-kg-20261011.nt.part /out/dblp-kg-20261011.nt"
   fi
@@ -159,7 +159,7 @@ sp2bench() {
   if [ ! -s "$OUT/sp2bench-$tier.nt" ]; then
     quiet
     box "sp2b-$tier" gcc:14 sh -c "cd /out/src/sp2b/build && ./sp2b_gen -t $triples /out/src/sp2b/sp2bench-$tier.ttl"
-    box "sp2b-riot-$tier" nrese-bench/jena:6.2.0 sh -c \
+    box "sp2b-riot-$tier" nrese-bench/jena:6.3.0 sh -c \
       "riot --syntax=ttl --output=nt /out/src/sp2b/sp2bench-$tier.ttl > /out/sp2bench-$tier.nt.part \
        && mv /out/sp2bench-$tier.nt.part /out/sp2bench-$tier.nt"
   fi

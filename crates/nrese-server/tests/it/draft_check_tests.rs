@@ -137,6 +137,26 @@ async fn a_draft_follows_the_servers_limit_on_patterns() -> TestResult {
     Ok(())
 }
 
+/// The build a check names is this server's version, what its checks mean, and the source
+/// revision when the build was given one: a client binds its evidence to that text, so it
+/// stays as it is while `store-check/1` is served.
+#[tokio::test]
+async fn the_build_id_is_the_version_the_semantics_and_the_revision() -> TestResult {
+    let declared = capabilities(&test_app()?).await?;
+    let mut expected = vec![
+        "nrese-server",
+        env!("CARGO_PKG_VERSION"),
+        "nrese:draft-check/2",
+    ];
+    expected.extend(
+        option_env!("NRESE_BUILD_REVISION")
+            .map(str::trim)
+            .filter(|revision| !revision.is_empty()),
+    );
+    assert_eq!(declared["build_id"], expected.join(" "));
+    Ok(())
+}
+
 #[tokio::test]
 async fn an_answered_check_echoes_the_request_identity() -> TestResult {
     let app = test_app()?;
@@ -196,14 +216,43 @@ async fn an_answered_check_echoes_the_request_identity() -> TestResult {
     Ok(())
 }
 
+/// The form a request is sent in, made from the request as an object.
+type Shape = fn(&Value) -> Value;
+
+/// `asked` as an array: its fields in the order the protocol lists them.
+fn positional(asked: &Value) -> Value {
+    let fields = [
+        "protocol",
+        "operation",
+        "request_sha256",
+        "scope",
+        "build_id",
+        "semantics_id",
+        "profile",
+        "input_hashes",
+        "limits",
+        "inputs",
+    ];
+    Value::Array(fields.iter().map(|field| asked[field].clone()).collect())
+}
+
 /// The status and text of the answer to a request whose scope is `scope`, written as given.
 async fn check_with_scope(
     app: &axum::Router,
     scope: &str,
 ) -> Result<(StatusCode, String), Box<dyn std::error::Error>> {
+    check_shaped_with_scope(app, Value::clone, scope).await
+}
+
+/// As [`check_with_scope`], the request given the form `shape` makes of it.
+async fn check_shaped_with_scope(
+    app: &axum::Router,
+    shape: Shape,
+    scope: &str,
+) -> Result<(StatusCode, String), Box<dyn std::error::Error>> {
     let mut asked = request(&capabilities(app).await?);
     asked["scope"] = json!("SCOPE");
-    let body = asked.to_string().replacen("\"SCOPE\"", scope, 1);
+    let body = shape(&asked).to_string().replacen("\"SCOPE\"", scope, 1);
     let request = Request::builder()
         .uri("/api/v1/draft-check")
         .method(Method::POST)
@@ -277,25 +326,38 @@ async fn a_scope_a_strict_reader_refuses_is_a_bad_request() -> TestResult {
     Ok(())
 }
 
+/// The scope of a request given as an array is held to what the scope of one given as an
+/// object is: any JSON value is taken, and what a strict reader refuses is a bad request.
+#[tokio::test]
+async fn a_scope_in_an_array_request_is_read_as_strictly() -> TestResult {
+    let app = test_app()?;
+    let shapes: [(&str, Shape); 2] = [("object", Value::clone), ("array", positional)];
+    for (shape_name, shape) in shapes {
+        for scope in [r#"{"a":[-1,2,0.5,"x",null,true,false]}"#, "-1", "\"x\""] {
+            let (status, text) = check_shaped_with_scope(&app, shape, scope).await?;
+            assert_eq!(status, StatusCode::OK, "{shape_name} {scope}: {text}");
+        }
+        let too_deep = format!("{}{}", "[".repeat(127), "]".repeat(127));
+        for scope in [r#"["\uD800"]"#, "[1e400]", too_deep.as_str()] {
+            let (status, text) = check_shaped_with_scope(&app, shape, scope).await?;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{shape_name} {scope}: {text}"
+            );
+            assert!(text.contains("not a draft-check request"), "{text}");
+        }
+    }
+    Ok(())
+}
+
 /// A request may give its fields as an array, in the order the protocol lists them: it
 /// gets the answer the same request as an object gets.
 #[tokio::test]
 async fn a_request_as_an_array_gets_the_same_answer() -> TestResult {
     let app = test_app()?;
     let asked = request(&capabilities(&app).await?);
-    let fields = [
-        "protocol",
-        "operation",
-        "request_sha256",
-        "scope",
-        "build_id",
-        "semantics_id",
-        "profile",
-        "input_hashes",
-        "limits",
-        "inputs",
-    ];
-    let positional = Value::Array(fields.iter().map(|field| asked[field].clone()).collect());
+    let positional = positional(&asked);
     let uri = "/api/v1/draft-check";
     let (status, as_object) = call(&app, Method::POST, uri, Some(asked)).await?;
     assert_eq!(status, StatusCode::OK, "{as_object}");

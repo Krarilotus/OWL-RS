@@ -43,7 +43,7 @@ sbatch -p <large-memory partition> --export=ALL,TIER_NAME=full,FUSEKI_HEAP=2000g
 benches/reasoning/prepare-lubm.sh 100 1000
 docker run --rm -v nrese-bench-data:/data:ro -v "$PWD/tmp/cluster-data":/out alpine sh -c 'cp /data/*.nt /out/'
 mkdir -p tmp/cluster-sif
-for image in nrese-bench/jena:6.2.0 nrese-bench/nemo nrese-bench/owlrl-oracle; do
+for image in nrese-bench/jena:6.3.0 nrese-bench/nemo nrese-bench/owlrl-oracle; do
   docker save "$image" -o "tmp/cluster-sif/$(echo "$image" | tr '/:' '__').tar"
 done
 rsync -a tmp/cluster-data/ cluster:/work/$USER/nrese/data/

@@ -75,7 +75,7 @@ est_min = 20
 | `outcome`, `known`, `frontier` | a known product issue: the outcome a run ends as (`memory-limit`, `gave-up`, `timeout`, `unsupported`, `wrong`), what the issue is (required with an outcome), and the settings to run it once more past its limit (`cap_gb`, `timeout_s`) |
 | `systems` | the comparators, `SYSTEM:SEMANTICS`: `plain` (the same SPARQL on the same data), `closure` (NRESE's closure, for stores without reasoning), `rewritten` (NRESE's rewritten queries), or the system's own `rdfs`, `rdfs-plus`, `owl-horst`, `owl2-rl`, `owl2-ql`, `custom`, `el`, `dl`, `shacl`, `text`, `geosparql`, `federation`, `vector`. A system is a key of [../suite/systems.toml](../suite/systems.toml). `[]`: NRESE only. Required |
 | `home_turf` | the competitor whose documented strength the case is ([../CATALOG.md](../CATALOG.md) §6); the standings count the case for it |
-| `rewrite`, `hangs`, `tracks` | what rewriting can express (`expressible`, `per-query`, `not-expressible`); comparator pairs known to hang (`"system:semantics" = "why"`, not run again); comparator settings tracks (defaults, best configuration) |
+| `rewrite`, `hangs`, `not_run`, `settings`, `tracks` | what rewriting can express (`expressible`, `per-query`, `not-expressible`); comparator pairs known to hang (`"system:semantics" = "why"`, not run again); pairs not run because no fair measurement of them exists yet (as `hangs`, with the reason); the suite's settings for every comparison of the case (`SKIP_COUNT = "1"`); comparator settings tracks (defaults, best configuration), each beside those |
 | `guards` | the wins of docs/design/performance.md §0 the case measures |
 
 Areas: `access`, `cache`, `concurrency`, `dl`, `federation`, `geo`, `kernel`, `layout`, `load`,
@@ -89,6 +89,23 @@ Paths in a perf-lab result: `reason.inferred`, `reason.rounds`, `reason.p50_ms`,
 `q.QUERY.operators`, `sum_p50_ms`, `peak_mib`, `cgroup_peak_mib`; the DL tools': `answer`,
 `whole_ms`, their telemetry's counters (`branch_points`, `clauses`, `nodes_created`, ...),
 `hash`.
+
+- `commits.refused_ms`: the time of the commit that was refused (it ends the commits, and is
+  none of `commits.p50_ms`'s).
+- `first_reads.p50_ms`, `first_reads.p99_ms`: with `--first-read`, the query run right after each
+  commit by the thread that committed, timed whole. `first_reads.again_p50_ms`: the same query once
+  more on the same revision, its cost without the wait.
+- `first_reads.rows_after_adding`, `first_reads.rows_after_removing`: the first reads' rows, summed
+  apart over the commits that insert and the others. Checked both: reads that lag behind their
+  commits lose rows in the one and gain as many in the other. Reads that find nothing show no lag.
+- `answers.QUERY`: a digest of the query's whole answer as it is written, in its order. For a
+  query whose `ORDER BY` fixes one answer: a tie it leaves open would make a legal answer wrong.
+  Writing it runs the query once more after its timed runs.
+- `log.answers`: a digest of a replayed log (`@cache-log`): every entry's rows and, of a one-row
+  answer, its value. Both are reported anyway, so the check runs nothing more; the content of the
+  longer answers is not in it.
+- A query refused at its memory limit has no answer: its `answers.QUERY`, and a log's digest, are
+  then unjudged, never wrong, and the run fails for the refusal.
 
 A perf-lab case timed by its load (`load_s`) has a second series, `ready` (per sweep entry,
 `ready ENTRY`): the load plus the planner statistics build the load command runs before it

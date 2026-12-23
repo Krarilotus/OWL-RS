@@ -36,6 +36,10 @@ use crate::service::StoreService;
 #[path = "shacl_gate_state_tests.rs"]
 pub(crate) mod gate_state_tests;
 
+#[cfg(test)]
+#[path = "shacl_projection_tests.rs"]
+mod projection_tests;
+
 /// Where a request's shapes stay while it runs (never committed): this graph, or the first
 /// of `…-1`, `…-2`, … that holds no statement ([`request_shapes_graph`]).
 const REQUEST_SHAPES_GRAPH: &str = "https://nrese.dev/ns/graph#shacl-request-shapes";
