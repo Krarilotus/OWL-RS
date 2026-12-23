@@ -149,9 +149,9 @@ class Lanes(quick.GateHost):
         # the other's lane, all they write in it, and their record says so. Not told, or with both lanes
         # taken, they wait for their own, as today, and so does the nightly run, told or not.
         for mode, borrow, taken, lane in (
-                ("push", "1", ["push"], "quick"), ("quick", "1", ["quick"], "push"), ("push", "", ["push"], "push"),
-                ("quick", "", ["quick"], "quick"), ("nightly", "1", ["push"], "push"),
-                ("push", "1", ["push", "quick"], "push")):
+                ("push", "", ["push"], "push"), ("quick", "", ["quick"], "quick"), ("nightly", "1", ["push"], "push"),
+                ("push", "1", ["push", "quick"], "push"), ("push", "1", ["push"], "quick"),
+                ("quick", "1", ["quick"], "push")):
             with self.subTest(mode=mode, borrow=borrow, taken=taken):
                 releases = [self.locked(self.lanes[name] / "lock")[0] for name in taken]
                 job = self.gate("one", mode, NRESE_GATE_BORROW=borrow)

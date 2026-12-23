@@ -500,9 +500,8 @@ class OwnTarget(unittest.TestCase):
         while it sweeps. Over budget it removes a build used a day ago, never a gate's target used then,
         which has a budget of its own; a target unused for 15 days goes. The host's budget is 100 GB."""
         repo, day = self.commit("a"), 86400
-        self.assertEqual(self.build(repo, "default")["cache"]["budget_bytes"], 100 * 2**30, "SPEC host-budget")
         for name, days in (("target-gate-1.98.1", 1), ("target-gate-1.97.0", 15), ("bin-0123456789ab", 1)):
-            (self.cache / name).mkdir()
+            (self.cache / name).mkdir(parents=True)
             (self.cache / name / ".last-used").write_text(str(time.time() - days * day))
         (self.cache / "quick" / "target-quick-1.98.1").mkdir(parents=True)  # quick's lane, not its own to sweep
         (self.cache / "quick" / "target-quick-1.98.1" / ".last-used").write_text("0")
@@ -511,6 +510,8 @@ class OwnTarget(unittest.TestCase):
         self.assertTrue((self.cache / "quick" / "target-quick-1.98.1").exists(), "SPEC idle-target-stays")
         left = [p.name for p in self.cache.glob("*-*") if p.name != f"bin-{self.sha(repo)[:12]}"]
         self.assertEqual(left, ["target-gate-1.98.1"], "SPEC idle-target-stays")
+        del self.env["NRESE_HOST_CACHE_GB"]
+        self.assertEqual(self.build(repo, "default")["cache"]["budget_bytes"], 100 * 2**30, "SPEC host-budget")
 
 
 # How long a stand-in server may take to answer /readyz: a bound sized for a loaded host (four
