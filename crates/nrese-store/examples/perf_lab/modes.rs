@@ -1026,3 +1026,92 @@ mod parse_only_tests {
         assert!(query["steps"].as_u64().is_some(), "the plan's steps");
     }
 }
+
+/// What proves that the SHACL gate did what `--shacl-gate` says.
+#[cfg(test)]
+mod gate_tests {
+    use std::sync::Arc;
+
+    use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
+    use nrese_store::{MutationPipeline, ShaclGate, StoreConfig, StoreService};
+
+    const SHAPES: &str = "PREFIX sh: <http://www.w3.org/ns/shacl#>
+        <e:S> a sh:NodeShape ; sh:targetClass <e:Person> ;
+            sh:property [ sh:path <e:name> ; sh:minCount 1 ] .";
+    const TWO: &str = "INSERT DATA { <e:a> <e:note> 1 }\nINSERT DATA { <e:a> <e:name> \"b\" }\n";
+    const NAMELESS: &str = "INSERT DATA { <e:new> a <e:Person> }";
+
+    /// The report's `gate` after `commits` on a store of one person and `more`.
+    fn gate(name: &str, policy: &str, more: &str, commits: &str, probe: &str) -> serde_json::Value {
+        let dir = std::env::temp_dir().join(format!("nrese-gate-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a directory");
+        let person = "<e:a> a <e:Person> ; <e:name> \"a\" .";
+        let files = [
+            ("--load", "data.ttl", format!("{person} {more}")),
+            ("--shapes", "shapes.ttl", SHAPES.to_owned()),
+            ("--commits", "commits.ru", commits.to_owned()),
+            ("--gate-probe", "probe.ru", probe.to_owned()),
+        ];
+        let mut raw = ["--runs", "1", "--shacl-gate", policy]
+            .map(str::to_owned)
+            .to_vec();
+        for (flag, file, text) in files {
+            std::fs::write(dir.join(file), text).expect("written");
+            raw.extend([flag.to_owned(), dir.join(file).display().to_string()]);
+        }
+        let mut report = crate::Report::default();
+        let ended = crate::parse_args(raw)
+            .and_then(|args| crate::run(&args, &mut report).map_err(|e| e.to_string()));
+        std::fs::remove_dir_all(&dir).expect("removed");
+        assert_eq!(ended, Ok(()));
+        let gate = report.sections.iter().find(|(name, _)| *name == "gate");
+        serde_json::from_str(&gate.expect("the gate's section").1).expect("JSON")
+    }
+
+    /// Spec: the proof holds when every commit was checked with the gate on and none with it off,
+    /// when it refuses the violating update at its node or lets it through, and when the commits
+    /// left the data conforming.
+    #[test]
+    fn the_proof_holds_with_the_gate_on_and_off() {
+        for (policy, checked) in [("enforce", 2), ("off", 0)] {
+            let gate = gate(policy, policy, "", TWO, NAMELESS);
+            assert_eq!(gate["proof"], "held", "{gate}");
+            assert_eq!(
+                (&gate["commits"], &gate["checked"]),
+                (&2.into(), &checked.into())
+            );
+        }
+    }
+
+    /// Spec: a proof that fails says which point did.
+    #[test]
+    fn a_proof_that_fails_names_the_point() {
+        let elsewhere = "INSERT DATA { <e:a> <e:note> 2 . <e:new> a <e:Person> }";
+        for (name, more, probe, point) in [
+            (
+                "conforming",
+                "",
+                "INSERT DATA { <e:a> <e:note> 2 }",
+                "2 the violating update",
+            ),
+            ("elsewhere", "", elsewhere, "2 the violating update"),
+            ("before", "<e:old> a <e:Person> .", NAMELESS, "3 the data"),
+        ] {
+            let gate = gate(name, "enforce", more, TWO, probe);
+            let proof = gate["proof"].as_str().expect("text");
+            assert!(
+                proof.starts_with(&format!("failed: {point}")),
+                "{name}: {proof}"
+            );
+        }
+        let store = StoreService::new(StoreConfig::in_memory()).expect("an in-memory store");
+        let rules = ReasonerService::new(ReasonerConfig::for_mode(ReasoningMode::Disabled));
+        let pipeline = MutationPipeline::new(Arc::new(store), Arc::new(rules));
+        let receipts = super::Receipts {
+            commits: 2,
+            checked: 1,
+        };
+        let gate = super::gate(&pipeline, ShaclGate::Off, &receipts, None).expect("measured");
+        assert!(gate.contains("failed: 1 the receipts"), "{gate}");
+    }
+}
