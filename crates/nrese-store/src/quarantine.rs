@@ -607,16 +607,15 @@ impl Quarantine {
             self.open_statement(id)?;
         }
         let at = now();
-        for id in &ids {
-            self.record(Resolution {
-                id: String::clone(id),
-                outcome: Outcome::Discarded,
-                at,
-                repairs: Vec::new(),
-                text: None,
-                note: note.clone(),
-            })?;
-        }
+        let discarded = ids.iter().map(|id| Resolution {
+            id: String::clone(id),
+            outcome: Outcome::Discarded,
+            at,
+            repairs: Vec::new(),
+            text: None,
+            note: note.clone(),
+        });
+        self.record(discarded.collect())?;
         Ok(ids.len() as u64)
     }
 
@@ -642,27 +641,29 @@ impl Quarantine {
         }
     }
 
-    /// Records `resolution`: appended to the log, then in effect.
-    fn record(&self, resolution: Resolution) -> StoreResult<()> {
-        if let Some(dir) = &self.dir {
-            self.append_resolution(dir, &resolution)
-                .map_err(AppendError::into_io)?;
+    /// Records `resolutions`, all or none: appended to the log, then in effect.
+    fn record(&self, resolutions: Vec<Resolution>) -> StoreResult<()> {
+        if let Some(dir) = self.dir.as_ref().filter(|_| !resolutions.is_empty()) {
+            self.append_resolutions(dir, &resolutions)
+                .map_err(|error| match error {
+                    AppendError::Clean(error) => StoreError::Io(error),
+                    AppendError::Unknown(error) => StoreError::Unsettled(error),
+                })?;
         }
-        self.state()
-            .resolutions
-            .insert(resolution.id.clone(), resolution);
+        let of = |resolution: Resolution| (resolution.id.clone(), resolution);
+        (self.state().resolutions).extend(resolutions.into_iter().map(of));
         Ok(())
     }
 
-    /// Appends `resolution` to the resolutions log in `dir`: the one way any resolution is
+    /// Appends `resolutions` to the resolutions log in `dir`: the one way any resolution is
     /// written (a discard, a readmission's commit note, its record after a commit that
     /// published nothing). An append that fails takes back what it may have written, so that
     /// no later record joins it; where that fails too, the log is latched [`Self::unknown`]
     /// and refuses every append until the next open repairs it.
-    fn append_resolution(&self, dir: &Path, resolution: &Resolution) -> Result<(), AppendError> {
+    fn append_resolutions(&self, dir: &Path, new: &[Resolution]) -> Result<(), AppendError> {
         self.appendable().map_err(AppendError::Clean)?;
         let before = log_len(dir).map_err(AppendError::Clean)?;
-        let Err(error) = append(dir, resolution) else {
+        let Err(error) = append(dir, new) else {
             return Ok(());
         };
         match take_back(dir, before) {
@@ -805,7 +806,7 @@ impl Quarantine {
 }
 
 /// Why a resolution's append failed, as the log is afterwards
-/// ([`Quarantine::append_resolution`]).
+/// ([`Quarantine::append_resolutions`]).
 enum AppendError {
     /// The log is as it was before the append.
     Clean(io::Error),
@@ -813,17 +814,9 @@ enum AppendError {
     Unknown(io::Error),
 }
 
-impl AppendError {
-    fn into_io(self) -> io::Error {
-        match self {
-            Self::Clean(error) | Self::Unknown(error) => error,
-        }
-    }
-}
-
-/// Writes `resolution` to the resolutions log in `dir`. Only through
-/// [`Quarantine::append_resolution`], which takes back a failed write.
-fn append(dir: &Path, resolution: &Resolution) -> io::Result<()> {
+/// Writes `resolutions` to the resolutions log in `dir`. Only through
+/// [`Quarantine::append_resolutions`], which takes back a failed write.
+fn append(dir: &Path, resolutions: &[Resolution]) -> io::Result<()> {
     #[cfg(test)]
     if tests::FAIL_RESOLUTION_APPEND.get() {
         return Err(io::Error::other(
@@ -840,19 +833,23 @@ fn append(dir: &Path, resolution: &Resolution) -> io::Result<()> {
         .create(true)
         .append(true)
         .open(&path)?;
-    let line = serde_json::to_string(resolution).expect("a resolution serialises");
+    let line = |resolution| {
+        let json = serde_json::to_string(resolution).expect("a resolution serialises");
+        json + "\n"
+    };
+    let lines: String = resolutions.iter().map(line).collect();
     #[cfg(test)]
     if tests::TORN_RESOLUTION_APPEND.get() {
-        log.write_all(&line.as_bytes()[..line.len() / 2])?;
+        log.write_all(&lines.as_bytes()[..lines.len() / 2])?;
         return Err(io::Error::other("the resolution's append tore (a test's)"));
     }
-    log.write_all(format!("{line}\n").as_bytes())?;
+    log.write_all(lines.as_bytes())?;
     log.sync_data()?;
     // A log that is a link to a file elsewhere: its target's names are durable before the
     // resolution is acknowledged. After the append, which
     // makes a target not there yet; a failure refuses the resolution, written
     // but not known durable, as a failed sync below does, and every resolution's append, a
-    // commit note's included, takes it back through [`Quarantine::append_resolution`].
+    // commit note's included, takes it back through [`Quarantine::append_resolutions`].
     nrese_engine::place::name_existing_file(&path)?;
     #[cfg(test)]
     if tests::FAIL_LOG_DIR_SYNC.get() {
@@ -1027,7 +1024,7 @@ pub fn readmit(
         let noted = std::sync::Arc::clone(&noted);
         let note: nrese_engine::CommitNote<'_> = Box::new(move |revision| {
             resolution.outcome = Outcome::Readmitted { revision };
-            match quarantine.append_resolution(&dir, &resolution) {
+            match quarantine.append_resolutions(&dir, std::slice::from_ref(&resolution)) {
                 Ok(()) => {
                     let _ = noted.set(revision);
                     #[cfg(test)]
@@ -1065,7 +1062,7 @@ pub fn readmit(
                 .resolutions
                 .insert(resolution.id.clone(), resolution.clone());
         }
-        None => quarantine.record(resolution.clone()).map_err(store_error)?,
+        None => (quarantine.record(vec![resolution.clone()])).map_err(store_error)?,
     }
     later.map(|()| resolution)
 }

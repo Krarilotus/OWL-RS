@@ -98,6 +98,10 @@ pub enum StoreError {
         "the enforcing SHACL gate cannot check a bulk load. Load with gates.undecided = mark (NRESE_GATES_UNDECIDED=mark) to publish it as not validated."
     )]
     ShaclImportRefused,
+    /// A record beside the data (a discard of quarantined statements) was cut off, and taking
+    /// back what was written failed too.
+    #[error("whether it was recorded is unknown until the store is opened again: {0}")]
+    Unsettled(#[source] std::io::Error),
     /// The quarantine record could not be kept and the load published no changes; for a load
     /// that did, the cause in [`Self::Installed`].
     #[error("{}", .0.unpublished_message("send", None))]
@@ -216,7 +220,10 @@ impl StoreError {
     /// Whether what met this may be stored though it isn't served: only opening the store again
     /// tells.
     pub fn is_unsettled(&self) -> bool {
-        matches!(self, Self::Engine(EngineError::CommitUnsettled { .. }))
+        matches!(
+            self,
+            Self::Engine(EngineError::CommitUnsettled { .. }) | Self::Unsettled(_)
+        )
     }
 
     /// For a load that is installed but whose quarantine record couldn't be kept: its
@@ -395,6 +402,7 @@ impl StoreError {
             | Self::OntologyFileNotFound { .. }
             | Self::MaterialisationCancelled
             | Self::Installed { .. }
+            | Self::Unsettled(_)
             | Self::ProcessMemoryLimit { .. }
             | Self::MemoryUnreadable { .. }
             | Self::MemoryLimitWithoutAmounts { .. }

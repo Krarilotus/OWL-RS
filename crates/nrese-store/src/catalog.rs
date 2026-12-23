@@ -51,6 +51,9 @@ pub enum CatalogError {
     /// The store or its files failed.
     #[error("{0}")]
     Store(String),
+    /// Whether the change is stored is unknown until the store is opened again.
+    #[error("{0}")]
+    Unsettled(String),
     /// The repository can't serve (a failed change left it in no known state, or it
     /// didn't open at start).
     #[error("{0}")]
@@ -88,7 +91,17 @@ impl CatalogError {
                 cause: Unread,
                 limit,
             },
+            _ if error.is_unsettled() => Self::Unsettled(error.to_string()),
             _ => Self::Store(error.to_string()),
+        }
+    }
+
+    /// Settings that couldn't be written to `file`.
+    fn unwritten(file: &std::path::Path, error: &crate::metadata::WriteError) -> Self {
+        let text = format!("{}: {error}", file.display());
+        match error.renamed {
+            true => Self::Unsettled(text),
+            false => Self::Store(text),
         }
     }
 
@@ -431,6 +444,10 @@ fn settle(
 /// while the id may stay taken.
 fn after_cleanup(error: CatalogError, removed: Result<(), String>) -> CatalogError {
     match removed {
+        // Whatever may have been stored is gone.
+        Ok(()) if matches!(error, CatalogError::Unsettled(_)) => {
+            CatalogError::Store(error.to_string())
+        }
         Ok(()) => error,
         Err(why) => CatalogError::Store(format!(
             "{error}; what it made couldn't be removed durably ({why})"
@@ -954,7 +971,7 @@ impl Catalog {
         let persist = || {
             match self.settings_file(id) {
             Some(file) => written(&file, &settings).map_err(|error| {
-                let failed = CatalogError::Store(format!("{}: {error}", file.display()));
+                let failed = CatalogError::unwritten(&file, &error);
                 if error.renamed {
                     let store = Arc::clone(repository.pipeline.read().store());
                     store.make_unavailable(format!(
@@ -1299,8 +1316,7 @@ pub fn write_settings(
     file: &std::path::Path,
     settings: &RepositorySettings,
 ) -> Result<(), CatalogError> {
-    written(file, settings)
-        .map_err(|error| CatalogError::Store(format!("{}: {error}", file.display())))
+    written(file, settings).map_err(|error| CatalogError::unwritten(file, &error))
 }
 
 fn written(
