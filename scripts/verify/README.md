@@ -13,7 +13,7 @@ the commands and the exit codes: `verify.py`'s docstring (`uv run python scripts
 | `verifykit/client.py` | One HTTP exchange and its evidence |
 | `verifykit/server.py` | Launch (temporary data directory, free port, settings) and cleanup |
 | `verifykit/selftest.py` | Every check held and broken, and broken HTTP on purpose: each failure with its message |
-| `verifykit/jobs.py`, `build-on-host.sh` | The fleet jobs: a debug build on gamergrill, then the run |
+| `verifykit/jobs.py`, `build-on-host.sh` | The fleet jobs: a debug build on the checks host (the overlay's `[fleet]` list `verify`), then the run |
 | `scenarios/` | Scenarios that prove something about today's server |
 
 Tests: `benches/suite/tests/test_verify.py` (the suite's contracts; no server built).

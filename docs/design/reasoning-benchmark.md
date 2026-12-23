@@ -132,7 +132,7 @@ Open:
 
 Instructions: [benches/cluster](../../benches/cluster/README.md). The numbers in a paper come from there, not from workstations.
 
-- **Machine:** Draco at the University of Jena (SLURM; standard nodes with 48 cores and 256 GB, five nodes with 2.3 to 4 TB). The large-memory nodes are what lets the in-memory reasoners run on the full tier at all, so that "needs N GB" is a measured result and not a failure to run.
+- **Machine:** a university's SLURM cluster (standard nodes with 48 cores and 256 GB, five nodes with 2.3 to 4 TB). The large-memory nodes are what lets the in-memory reasoners run on the full tier at all, so that "needs N GB" is a measured result and not a failure to run.
 - **One system per job on a whole node** (`--exclusive`), so no other job shares cores, memory or memory bandwidth. The job records the node, CPU, kernel, toolchain and the commits of NRESE and of the workload.
 - **No Docker on the cluster.** NRESE, Fuseki and the client run as processes. The other systems run from their published images through Apptainer; those adapters are still to be written.
 - **Repetition:** three jobs per system and tier on the same node type; the median and the spread are reported.

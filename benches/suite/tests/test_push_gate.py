@@ -814,13 +814,13 @@ esac
         for record, want in (("L", 0), ("another list", 75)):
             with self.subTest(record):
                 self.reset()
-                self.job(1, "office-pc", "done", tier="windows", list_hash=record)
+                self.job(1, "host-a", "done", tier="windows", list_hash=record)
                 code, _, _, err = self.gate("windows", listed.as_posix())
                 self.assertEqual(code, want, f"SPEC windows-select: a record of list {record!r}\n{err}")
                 job = (self.fake / "job-1.toml").read_text()
                 self.assertIn('NRESE_CONTRACTS = "test_a test_c"', job, "SPEC windows-select: the job isn't told")
         self.reset()
-        self.job(1, "office-pc", "done", tier="windows")
+        self.job(1, "host-a", "done", tier="windows")
         self.assertEqual(self.gate("windows")[0], 0)
         self.assertNotIn("NRESE_CONTRACTS", (self.fake / "job-1.toml").read_text(), "SPEC windows-select: all of them")
 
@@ -1579,7 +1579,7 @@ class WindowsSelection(Repo):
         """SPEC case 1: a full pass (its list empty) covers any selection of the same inputs."""
         tip = self.commit("a.txt", "a changed\n")
         common = Path(self.git(self.repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
-        (common / "nrese-gate-passed").write_text(f"{self.key(tip, [])} | {tip} fleet:gate-0@office-pc cpu=znver3\n",
+        (common / "nrese-gate-passed").write_text(f"{self.key(tip, [])} | {tip} fleet:gate-0@host-a cpu=znver3\n",
                                                   newline="\n")
         self.fleet("pending")
         done = self.check(tip)
@@ -1912,7 +1912,7 @@ class WindowsJob(Repo):
             [BASH, "scripts/lib/windows-job.sh", tree], cwd=self.repo, stdin=subprocess.DEVNULL, capture_output=True,
             text=True, timeout=120,
             env={**self.env, "PATH": stubs.as_posix() + os.pathsep + self.env["PATH"], "FLEET_OUT": str(out),
-                 "FLEET_JOB": "win-selected", "FLEET_STEP": "1", "FLEET_HOST": "kraris-gptler",
+                 "FLEET_JOB": "win-selected", "FLEET_STEP": "1", "FLEET_HOST": "win-host",
                  "STUB_RUSTUP_LOG": (self.root / "rustup-selected").as_posix(), "NRESE_GATE_CACHE": cache.as_posix(),
                  "NRESE_CONTRACTS": "crate_scan test_a test_c"})
         self.assertEqual(done.returncode, 0, f"{done.stdout}{done.stderr}")
