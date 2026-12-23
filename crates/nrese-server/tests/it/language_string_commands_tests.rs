@@ -1,7 +1,7 @@
-//! The commands that read a store (`query`, `print-query`, `backup`) change nothing of one that
-//! holds `"x"^^rdf:langString`, a literal RDF doesn't have: they answer as it is stored and say
-//! on standard error how many such literals there are, and that opening the store for writing
-//! converts them.
+//! What the one-shot commands do to an older store that holds `"x"^^rdf:langString`, a literal RDF
+//! doesn't have. `print-query` and `backup` leave it as it is, in its format, and say on standard
+//! error how many such literals there are, and that opening the store for writing converts them.
+//! `query`, which may have to derive inferences, upgrades it as the server does.
 
 use std::path::Path;
 use std::process::Command;
@@ -47,11 +47,22 @@ fn held(data: &Path) -> Result<(u64, Vec<String>), Box<dyn std::error::Error>> {
     Ok((snapshot.revision(), quads))
 }
 
-/// Spec: over three statements with two such literals and one with a tagged string, each command
-/// succeeds, says "2 literals", and leaves the store at its revision with its statements; the
-/// query's answer is the stored literal.
+/// The first bytes of the newest log file in `data`: the store's format.
+fn log_format(data: &Path) -> Result<String, Box<dyn std::error::Error>> {
+    let mut files = Vec::new();
+    for file in std::fs::read_dir(data.join("wal"))? {
+        files.push(file?.path());
+    }
+    let bytes = std::fs::read(files.iter().max().ok_or("no log")?)?;
+    Ok(String::from_utf8_lossy(&bytes[..8]).into_owned())
+}
+
+/// Spec: over three statements with two such literals and one with a tagged string, `print-query`
+/// and `backup` succeed, say "2 literals", and leave the store at its revision with its statements,
+/// in the old format. `query` then answers the plain string, and leaves the store in the new one
+/// with one commit more.
 #[test]
-fn a_reading_command_counts_the_literals_and_changes_nothing()
+fn a_reading_command_leaves_an_older_store_and_a_query_upgrades_it()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let data = dir.path().join("data");
@@ -74,9 +85,9 @@ fn a_reading_command_counts_the_literals_and_changes_nothing()
     let image = image.to_str().ok_or("a UTF-8 path")?;
     let select = "SELECT ?o WHERE { <urn:s1> <urn:p> ?o }";
     for arguments in [
-        &["query", "--format", "tsv", select][..],
-        &["print-query", select],
+        &["print-query", select][..],
         &["backup", image],
+        &["query", "--format", "tsv", select],
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_nrese-server"))
             .current_dir(dir.path())
@@ -92,15 +103,18 @@ fn a_reading_command_counts_the_literals_and_changes_nothing()
             String::from_utf8(output.stderr)?,
         );
         assert!(output.status.success(), "{arguments:?}: {stderr}");
+        if arguments[0] == "query" {
+            assert_eq!(stdout, "?o\n\"x\"\n");
+            assert_eq!(log_format(&data)?, "NRESEWL7");
+            assert_eq!(held(&data)?.0, before.0 + 1);
+            continue;
+        }
         assert_eq!(held(&data)?, before, "{arguments:?}");
+        assert_eq!(log_format(&data)?, "NRESEWL6", "{arguments:?}");
         assert!(
             stderr.contains("2 literals of a form RDF doesn't have"),
             "{arguments:?}: {stderr}"
         );
-        if arguments[0] == "query" {
-            let expected = format!("?o\n\"x\"^^{}\n", rdf::LANG_STRING);
-            assert_eq!(stdout, expected);
-        }
     }
     Ok(())
 }

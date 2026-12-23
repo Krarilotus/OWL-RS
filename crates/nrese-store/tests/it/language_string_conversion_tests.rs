@@ -23,7 +23,7 @@ use nrese_store::{
     ShaclValidationRequest, StoreConfig, StoreService,
 };
 
-use crate::support::Writes as _;
+use crate::support::{Writes as _, assert_by_id, copy_dir};
 
 const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 
@@ -40,21 +40,6 @@ fn quad(subject: &str, property: &str, object: impl Into<Term>) -> Quad {
     Quad::new(iri(subject), iri(property), object, GraphName::DefaultGraph)
 }
 
-/// Asserts `quad` by its terms' ids, unchecked: how a store comes to hold what no way of writing
-/// takes any more.
-fn assert_by_id(tx: &mut nrese_engine::Transaction<'_>, quad: &Quad) -> bool {
-    let encoded = nrese_engine::EncodedQuad {
-        subject: tx.intern(quad.subject.as_ref().into()),
-        predicate: tx.intern(quad.predicate.as_ref().into()),
-        object: tx.intern(quad.object.as_ref()),
-        graph: match &quad.graph_name {
-            GraphName::NamedNode(graph) => tx.intern(graph.as_ref().into()),
-            _ => nrese_engine::TermId::DEFAULT_GRAPH,
-        },
-    };
-    tx.insert_encoded(encoded)
-}
-
 /// The directory `dir` as a store that held `quads` left it.
 fn written(dir: &Path, quads: &[Quad]) {
     let engine = Engine::open(dir, EngineConfig::default()).expect("a new store");
@@ -63,19 +48,6 @@ fn written(dir: &Path, quads: &[Quad]) {
         assert!(assert_by_id(&mut tx, quad), "{quad}");
     }
     tx.commit().expect("committed");
-}
-
-fn copy_dir(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).expect("a directory");
-    for entry in std::fs::read_dir(from).expect("a listing") {
-        let entry = entry.expect("an entry");
-        let target = to.join(entry.file_name());
-        if entry.file_type().expect("a type").is_dir() {
-            copy_dir(&entry.path(), &target);
-        } else {
-            std::fs::copy(entry.path(), &target).expect("copied");
-        }
-    }
 }
 
 fn open(dir: &Path) -> StoreService {
