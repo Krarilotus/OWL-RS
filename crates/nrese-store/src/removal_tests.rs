@@ -407,3 +407,246 @@ fn a_held_repository_is_never_called_removed() {
     assert!(!text.contains("removed"), "called removed: {why}");
     assert!(!why.contains(FLAG), "{why}");
 }
+
+/// The names in the repositories' folder, sorted.
+fn names(root: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// A start of the catalogue whose syncs of the repositories' folder fail where `fail`, the
+/// default store's not (as in the server, its inferences settled before the catalogue opens).
+fn start(dir: &Path, fail: bool) -> Catalog {
+    crate::metadata::tests::FAIL_DIR_SYNC.set(false);
+    let store = crate::StoreService::new(crate::StoreConfig::on_disk(dir)).unwrap();
+    let rules = nrese_reasoner::ReasonerConfig::default();
+    store.settle_inferences(&rules).unwrap();
+    crate::metadata::tests::FAIL_DIR_SYNC.set(fail);
+    let catalog = Catalog::open(store, nrese_reasoner::ReasonerService::new(rules)).unwrap();
+    crate::metadata::tests::FAIL_DIR_SYNC.set(false);
+    catalog
+}
+
+/// A DELETE whose mark is in place but not durable (the folder's sync fails) answers an error
+/// that says to DELETE again and takes the repository out of service. The DELETE again, once
+/// the folder syncs, finishes: nothing of the repository is left in the folder.
+#[test]
+fn a_delete_again_after_an_undurable_mark_finishes() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = on_disk(dir.path());
+    with_statement(&catalog, "probe");
+    crate::metadata::tests::FAIL_DIR_SYNC.set(true);
+    let first = catalog.delete("probe");
+    crate::metadata::tests::FAIL_DIR_SYNC.set(false);
+    assert!(
+        matches!(&first, Err(CatalogError::Store(why)) if why.contains("DELETE it again")),
+        "the premise: {first:?}"
+    );
+    assert!(catalog.get("probe").is_none() && catalog.unavailable("probe").is_some());
+    assert_eq!(catalog.delete("probe").unwrap(), Removal::Reclaimed);
+    let root = dir.path().join("repositories");
+    assert!(names(&root).is_empty(), "left: {:?}", names(&root));
+}
+
+/// Only an empty plain file at `~deleted-<id>` is a removal mark. Anything else there (a file
+/// with content, a directory) beside a repository holds it at the next start: neither opened
+/// nor deleted, listed. Beside no directory it is left, and the id can't be created while it is.
+#[test]
+fn a_foreign_entry_at_the_marks_name_holds_and_refuses_creation() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = on_disk(dir.path());
+    with_statement(&catalog, "filed");
+    with_statement(&catalog, "dired");
+    drop(catalog);
+    let root = dir.path().join("repositories");
+    std::fs::write(root.join("~deleted-filed"), b"x").unwrap();
+    std::fs::create_dir(root.join("~deleted-dired")).unwrap();
+    std::fs::write(root.join("~deleted-free"), b"x").unwrap();
+    let catalog = on_disk(dir.path());
+    for id in ["filed", "dired"] {
+        assert!(
+            catalog.get(id).is_none(),
+            "{id} opened beside its foreign entry"
+        );
+        assert!(root.join(id).is_dir(), "{id} deleted");
+        assert!(catalog.unavailable(id).is_some(), "{id} not listed");
+    }
+    let created = catalog.create("free", RepositorySettings::default());
+    assert!(
+        matches!(created, Err(CatalogError::Conflict(_))),
+        "{created:?}"
+    );
+    assert!(root.join("~deleted-free").exists() && !root.join("free").exists());
+}
+
+/// A mark's name whose id would hold `~` names no repository (no id has one): it decides and
+/// moves nothing. Here `x`'s DELETE answered but its move failed (a non-empty directory put at
+/// its trash name), and marks of the ids `~removed-x` and `~deleted-x`, `x`'s own marks'
+/// names, lie in the folder. A start whose move fails again (`x`'s own mark stays), then one
+/// that can move: `x` is never served again, and is gone.
+#[test]
+fn a_mark_of_a_name_with_a_tilde_decides_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = on_disk(dir.path());
+    with_statement(&catalog, "x");
+    let root = dir.path().join("repositories");
+    let blocker = root.join(format!("{TRASH}x-0"));
+    crate::removal::tests::BEFORE_MOVE.set(Some(Box::new(move || {
+        std::fs::create_dir_all(blocker.join("x")).unwrap();
+    })));
+    let removal = catalog.delete("x");
+    assert_eq!(removal.unwrap(), Removal::Pending, "the premise: not moved");
+    drop(catalog);
+    std::fs::write(root.join("~removed-~removed-x"), b"removed\n").unwrap();
+    std::fs::write(root.join("~deleted-~deleted-x"), b"").unwrap();
+    let catalog = on_disk(dir.path());
+    crate::removal::tests::BEFORE_MOVE.set(None);
+    assert!(
+        catalog.get("x").is_none(),
+        "served after its DELETE answered"
+    );
+    assert!(
+        mark_path(&root, "x").exists(),
+        "x's own mark moved by a start whose move of x was blocked"
+    );
+    drop(catalog);
+    let catalog = on_disk(dir.path());
+    assert!(
+        catalog.get("x").is_none(),
+        "served after its DELETE answered"
+    );
+    assert!(!root.join("x").exists(), "not removed");
+}
+
+/// An earlier version's mark holds; a DELETE's mark decides, beside it too, whatever the order
+/// of the entries. Both beside a directory at a start: removed, both cleared. A held repository
+/// DELETEd: removed, both cleared; made again, it serves none of the old data, and a start
+/// opens it. Both beside no directory, the start's sync failing: nothing cleared; the next
+/// start clears both.
+#[test]
+fn a_deletes_mark_decides_beside_an_earlier_versions() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = on_disk(dir.path());
+    with_statement(&catalog, "held");
+    with_statement(&catalog, "both");
+    drop(catalog);
+    let root = dir.path().join("repositories");
+    for name in ["~removed-held", "~removed-both", "~deleted-both"] {
+        std::fs::write(root.join(name), b"").unwrap();
+    }
+    let catalog = on_disk(dir.path());
+    assert!(
+        !root.join("both").exists()
+            && !root.join("~removed-both").exists()
+            && !root.join("~deleted-both").exists(),
+        "both marks beside a directory: {:?}",
+        names(&root)
+    );
+    assert!(catalog.unavailable("held").is_some(), "the premise: held");
+    assert_eq!(catalog.delete("held").unwrap(), Removal::Reclaimed);
+    assert!(!root.join("~removed-held").exists() && !root.join("~deleted-held").exists());
+    catalog
+        .create("held", RepositorySettings::default())
+        .unwrap();
+    assert!(!has_statement(&catalog, "held"), "the old data served");
+    drop(catalog);
+    assert!(
+        on_disk(dir.path()).get("held").is_some(),
+        "made again, not opened"
+    );
+    for name in ["~removed-gone", "~deleted-gone"] {
+        std::fs::write(root.join(name), b"").unwrap();
+    }
+    drop(start(dir.path(), true));
+    assert!(root.join("~removed-gone").exists() && root.join("~deleted-gone").exists());
+    drop(start(dir.path(), false));
+    assert!(!root.join("~removed-gone").exists() && !root.join("~deleted-gone").exists());
+}
+
+/// The trash name a removal moves a directory to is found without following a link (on Unix):
+/// a link at `~trash-<id>-0`, to a directory or to nothing, is taken, so the next name is used,
+/// the removal finishes, and the linked-to directory's file stays, after the start's sweep too.
+#[cfg(unix)]
+#[test]
+fn the_trash_name_is_found_without_following_a_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = on_disk(dir.path());
+    with_statement(&catalog, "live");
+    with_statement(&catalog, "dangling");
+    let root = dir.path().join("repositories");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("kept"), b"x").unwrap();
+    std::os::unix::fs::symlink(&outside, root.join(format!("{TRASH}live-0"))).unwrap();
+    std::os::unix::fs::symlink(
+        dir.path().join("nowhere"),
+        root.join(format!("{TRASH}dangling-0")),
+    )
+    .unwrap();
+    for id in ["live", "dangling"] {
+        assert_eq!(catalog.delete(id).unwrap(), Removal::Reclaimed, "{id}");
+        assert!(!root.join(id).exists(), "{id} left");
+    }
+    assert!(outside.join("kept").exists(), "followed");
+    drop(catalog);
+    drop(on_disk(dir.path()));
+    assert!(
+        outside.join("kept").exists(),
+        "followed by the start's sweep"
+    );
+}
+
+/// Every file under `dir`, by its path from `dir`, with its content, sorted.
+#[cfg(unix)]
+fn files(dir: &Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        match path.is_dir() {
+            true => out.extend(
+                files(&path)
+                    .into_iter()
+                    .map(|(p, bytes)| (Path::new(path.file_name().unwrap()).join(p), bytes)),
+            ),
+            false => out.push((
+                path.strip_prefix(dir).unwrap().to_owned(),
+                std::fs::read(&path).unwrap(),
+            )),
+        }
+    }
+    out.sort();
+    out
+}
+
+/// A repository's directory may be a link, followed as before; nothing is written or removed
+/// through it by a removal. Beside an earlier version's mark it is held; its DELETE takes the
+/// link out of the folder, and the linked-to directory keeps every file and its content (on
+/// Unix).
+#[cfg(unix)]
+#[test]
+fn a_linked_repository_is_held_and_its_delete_leaves_its_files() {
+    let dir = tempfile::tempdir().unwrap();
+    with_statement(&on_disk(dir.path()), "linked");
+    let root = dir.path().join("repositories");
+    let target = dir.path().join("elsewhere");
+    std::fs::rename(root.join("linked"), &target).unwrap();
+    std::os::unix::fs::symlink(&target, root.join("linked")).unwrap();
+    std::fs::write(root.join("~removed-linked"), b"").unwrap();
+    let before = files(&target);
+    let catalog = on_disk(dir.path());
+    assert!(
+        catalog.get("linked").is_none() && catalog.unavailable("linked").is_some(),
+        "the premise: held"
+    );
+    assert_eq!(catalog.delete("linked").unwrap(), Removal::Reclaimed);
+    assert!(
+        std::fs::symlink_metadata(root.join("linked")).is_err(),
+        "the link left in the folder"
+    );
+    assert!(!before.is_empty());
+    assert_eq!(files(&target), before, "the linked-to directory's files");
+}
