@@ -18,6 +18,7 @@ use nrese_owl::{
 };
 
 use super::consistency::{self, Budget, Verdict};
+use nrese_owl::diagnostics::{MISPLACED_TOP, UNDEFINED, UNJUDGED};
 
 mod batch;
 pub(crate) use batch::{Batch, Test, compile};
@@ -843,6 +844,12 @@ pub(crate) fn admit_and_prepare(
                 .and_then(|mut poll| nrese_owl::membership_within(o, terms, &mut poll))
                 .map_err(|_| Entailed::from(Stopped::Time))?;
             js.release(memo_bytes);
+            let defines = (o.axioms.iter().zip(&origin)).any(|(axiom, from)| {
+                matches!(
+                    (axiom, from),
+                    (Axiom::DatatypeDefinition(..), Origin::Conclusion)
+                )
+            });
             let blocks_j = |d: &Diagnostic| match *d {
                 Diagnostic::AnonymousIndividual { node, axioms, .. } => {
                     // Fresh blank identities make a witnessless finding on a conclusion blank its own.
@@ -853,12 +860,29 @@ pub(crate) fn admit_and_prepare(
                         || (axioms.iter().all(Option::is_none)
                             && conclusion.anonymous.contains(&node))
                 }
+                // A restriction that premise and conclusion share is read once, as the premise's.
+                Diagnostic::GlobalRestriction {
+                    what: MISPLACED_TOP,
+                    ..
+                } => true,
+                // The premise's own, which its check has weighed. An undefined datatype's axiom is
+                // only the first to name it. Any other finding may be a definition's of the
+                // conclusion, whichever axiom it gives.
+                Diagnostic::GlobalRestriction { term, axiom, what } => {
+                    let named = [UNDEFINED, UNJUDGED].contains(&what);
+                    !named && (defines || matches!(origin[axiom], Origin::Conclusion))
+                        || !premise.diagnostics.iter().any(|p| {
+                            matches!(*p, Diagnostic::GlobalRestriction { term: t, what: w, .. }
+                                if (t, w) == (term, what))
+                        })
+                }
                 _ => d.is_fatal(),
             };
+            o.diagnostics.retain(|d| !consistency::aside(d));
             if let Some(d) = findings
                 .iter()
                 .find(|d| blocks_j(d))
-                .or_else(|| premise.diagnostics.iter().find(|d| d.is_fatal()))
+                .or_else(|| o.diagnostics.iter().find(|d| d.denies_model()))
             {
                 return Err(Entailed::Unknown(format!(
                     "the joint ontology isn't well-formed OWL 2 DL: {}",

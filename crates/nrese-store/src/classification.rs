@@ -10,6 +10,7 @@
 use std::time::Instant;
 
 use nrese_engine::{Snapshot, TermId};
+use nrese_reasoner::eval::Stop;
 
 use crate::dl::Verdict;
 use crate::{StoreResult, StoreService};
@@ -25,7 +26,8 @@ pub struct ClassificationReport {
     pub unsatisfiable: Vec<String>,
     /// Classes equivalent to `owl:Thing`.
     pub equivalent_to_thing: Vec<String>,
-    /// Whether the ontology has a model; `Unknown`: what is listed holds either way.
+    /// Whether the ontology has a model; `Unknown`: what is listed holds either way, where the
+    /// claim is sound.
     pub consistency: Verdict,
     /// The engine that classified: `context-core` (the Horn stage took the ontology),
     /// `tableau` (the hypertableau driver) or `el` (the EL classifier, where role automata
@@ -95,6 +97,18 @@ fn sorted_iris(snapshot: &Snapshot, ids: &[u64]) -> Vec<String> {
 }
 
 impl StoreService {
+    /// `engines`, but unknown where the store holds a literal of no value, which they need not read.
+    pub(crate) fn judged(&self, at: &Snapshot, engines: Verdict, stop: Stop<'_>) -> Verdict {
+        if engines != Verdict::Consistent || crate::service::Certificate::of(at).is_none() {
+            return engines;
+        }
+        match crate::dl::bounds::holds_ill_typed(self, at, stop) {
+            Some(false) => engines,
+            Some(true) => Verdict::Unknown(crate::dl::gate::ILL_TYPED.to_owned()),
+            None => Verdict::Unknown(crate::dl::query::UNCHECKED.to_owned()),
+        }
+    }
+
     /// Classifies the asserted statements of every graph under OWL 2 DL; for a scope that
     /// reads every graph.
     pub fn classify(&self, scope: &crate::ReadScope) -> StoreResult<ClassificationReport> {
@@ -156,6 +170,7 @@ impl StoreService {
                 (lists, &c.consistency, taxonomy.profile.path, why)
             }
         };
+        let consistency = &self.judged(&snapshot, consistency.clone(), stop);
         let listed = *consistency != Verdict::Inconsistent;
         let mut subsumptions: Vec<(String, String)> = pairs
             .iter()
@@ -167,6 +182,8 @@ impl StoreService {
             true => sorted_iris(&snapshot, ids),
             false => Vec::new(),
         };
+        let joined = (answer.as_ref().err()).and_then(|(t, _)| t.left_out.joined_kinds.clone());
+        let consistency = &joined.clone().map_or(consistency.clone(), Verdict::Unknown);
         let incomplete = reasons(consistency, incomplete);
         let outside = answer.as_ref().ok().map(|el| el.outside.clone());
         let claim = self.assess(
@@ -175,6 +192,7 @@ impl StoreService {
                 incomplete: &incomplete,
                 verdict: consistency.clone(),
                 outside: outside.clone(),
+                joined_kinds: joined,
             },
         );
         Ok(ClassificationReport {
@@ -207,7 +225,8 @@ impl StoreService {
         let snapshot = self.engine().snapshot();
         let r = crate::dl::classification::realisation(self, &snapshot, stop)
             .ok_or(crate::StoreError::ClassificationCancelled)?;
-        let consistency = r.taxonomy.classification.consistency.clone();
+        let engines = r.taxonomy.classification.consistency.clone();
+        let consistency = self.judged(&snapshot, engines, stop);
         let mut types: Vec<(String, Vec<String>)> = r
             .individuals
             .iter()
@@ -218,6 +237,8 @@ impl StoreService {
         types.sort();
         let mut incomplete = r.taxonomy.incomplete.clone();
         incomplete.extend(r.incomplete.iter().cloned());
+        let joined = r.taxonomy.left_out.joined_kinds.clone();
+        let consistency = joined.clone().map_or(consistency, Verdict::Unknown);
         let incomplete = reasons(&consistency, incomplete);
         let claim = self.assess(
             crate::dl::query::Revision::Committed(&snapshot),
@@ -225,6 +246,7 @@ impl StoreService {
                 incomplete: &incomplete,
                 verdict: consistency.clone(),
                 outside: None,
+                joined_kinds: joined,
             },
         );
         Ok(RealisationReport {

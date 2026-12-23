@@ -7,7 +7,9 @@ use std::sync::Arc;
 use nrese_rdf::{NamedNode, TermRef};
 use nrese_rdf_io::{RdfFormat, RdfParser};
 use nrese_sparql::GraphAccess;
-use nrese_store::{DatasetBackupFormat, DlConfig, MutationError, ReadScope, StoreError};
+use nrese_store::{
+    DatasetBackupFormat, DlConfig, DlConsistency, MutationError, ReadScope, StoreError,
+};
 
 use super::{insert, pipeline, pipeline_with};
 
@@ -103,6 +105,191 @@ fn a_dl_answer_is_explained_by_a_minimal_set_of_axioms() {
         answer.unwrap_err().to_string(),
         crate::explanation_refusal_tests::DETAIL,
     );
+}
+
+/// Beside a datatype nothing judges, an explanation names what proves the statement and nothing
+/// else. It is told `sound-only`, for the reason that names the datatype; that the engines find a
+/// model without a statement doesn't show it isn't held, so that is undecided.
+#[test]
+fn an_explanation_beside_a_datatype_in_doubt_names_what_proves_it() {
+    let rdf_type = NamedNode::new_unchecked("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
+    let named_in = |text: &str, datatype: &str| text.contains(datatype);
+    for datatype in ["rdf-syntax-ns#JSON", "XMLSchema#anySimpleType"] {
+        let dl = pipeline();
+        let prefix = if datatype.starts_with("rdf") {
+            "1999/02/22-"
+        } else {
+            "2001/"
+        };
+        insert(
+            &dl,
+            &format!(
+                ":x a :A . :A rdfs:subClassOf [ owl:unionOf ( :B :C ) ] . :B rdfs:subClassOf :D .
+                 :C rdfs:subClassOf :D . :p a :Student . :Student rdfs:subClassOf :Person .
+                 :born a owl:DatatypeProperty ; rdfs:range <http://www.w3.org/{prefix}{datatype}> ."
+            ),
+        )
+        .expect("data");
+        let explain = |class: &str| {
+            let (x, class) = (named("x"), named(class));
+            let terms = [
+                x.as_ref().into(),
+                rdf_type.as_ref().into(),
+                class.as_ref().into(),
+            ];
+            dl.store().explain_dl(&ReadScope::All, terms)
+        };
+        let explained = explain("D").expect("decided").expect("x a D holds");
+        let mut axioms: Vec<String> = (explained.axioms.iter())
+            .map(|a| a.axiom.replace(EX, ":"))
+            .collect();
+        axioms.sort();
+        let four = [
+            "ClassAssertion(<:A> <:x>)",
+            "SubClassOf(<:A> ObjectUnionOf(<:B> <:C>))",
+            "SubClassOf(<:B> <:D>)",
+            "SubClassOf(<:C> <:D>)",
+        ];
+        assert_eq!(axioms, four, "{datatype}");
+        let reasons = &explained.claim.reasons;
+        assert_eq!(explained.claim.as_str(), "sound-only", "{reasons:?}");
+        assert!(
+            reasons.iter().any(|r| named_in(&r.text, datatype)),
+            "{reasons:?}"
+        );
+        match explain("B") {
+            Err(StoreError::Incomplete(answer)) => {
+                let reasons = &answer.status.reasons;
+                assert!(
+                    reasons.iter().any(|r| named_in(&r.text, datatype)),
+                    "{reasons:?}"
+                );
+            }
+            other => panic!("undecided, got {other:?}"),
+        }
+    }
+}
+
+/// A date stored under its range, or an impossible one no axiom reads, takes away no class pair
+/// and leaves an explanation what proves the statement, no axiom more.
+#[test]
+fn a_stored_date_costs_no_pair_and_no_explanation() {
+    const HIERARCHY: &str = ":A rdfs:subClassOf :B . :B rdfs:subClassOf :C ,
+         [ owl:unionOf ( :D :E ) ] . :D rdfs:subClassOf :F . :E rdfs:subClassOf :F . :a a :A .
+         :p a owl:DatatypeProperty ; rdfs:range xsd:date . :q a owl:DatatypeProperty .";
+    let rdf_type = NamedNode::new_unchecked("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
+    let mut wrong = Vec::new();
+    for value in [
+        r#":a :p "2001-01-01"^^xsd:date ."#,
+        r#":a :q "2001-02-29"^^xsd:date ."#,
+    ] {
+        let dl = pipeline();
+        insert(&dl, &format!("{HIERARCHY} {value}")).expect("data");
+        let report = dl
+            .store()
+            .classify(&ReadScope::All)
+            .expect("classification");
+        let pairs = ["AB", "AC", "AF", "BC", "BF", "DF", "EF"]
+            .map(|p| (format!("{EX}{}", &p[..1]), format!("{EX}{}", &p[1..])));
+        if report.subsumptions != pairs {
+            wrong.push(format!("{value} pairs {:?}", report.subsumptions));
+        }
+        let (a, f) = (named("a"), named("F"));
+        let statement = [
+            a.as_ref().into(),
+            rdf_type.as_ref().into(),
+            f.as_ref().into(),
+        ];
+        let explained = dl.store().explain_dl(&ReadScope::All, statement);
+        let explained = explained.expect("decided").expect("a F holds");
+        let mut axioms: Vec<String> = (explained.axioms.iter())
+            .map(|axiom| axiom.axiom.replace(EX, ":"))
+            .collect();
+        axioms.sort();
+        let five = [
+            "ClassAssertion(<:A> <:a>)",
+            "SubClassOf(<:A> <:B>)",
+            "SubClassOf(<:B> ObjectUnionOf(<:D> <:E>))",
+            "SubClassOf(<:D> <:F>)",
+            "SubClassOf(<:E> <:F>)",
+        ];
+        if axioms != five {
+            wrong.push(format!("{value} explained by {axioms:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A name used as two kinds (*OWL 2 Structural Specification* §5.8.1) that has no part in a proof
+/// takes no explanation away: the five axioms here prove the statement whatever `:r` is.
+#[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+fn a_statement_beside_a_name_of_two_kinds_is_explained() {
+    let dl = pipeline();
+    insert(
+        &dl,
+        r#":A rdfs:subClassOf :B . :B rdfs:subClassOf [ owl:unionOf ( :D :E ) ] .
+           :D rdfs:subClassOf :F . :E rdfs:subClassOf :F . :a a :A .
+           :r a owl:ObjectProperty , owl:DatatypeProperty . :a :r "x" . :a :r :b ."#,
+    )
+    .expect("data");
+    let rdf_type = NamedNode::new_unchecked("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
+    let (a, f) = (named("a"), named("F"));
+    let statement = [
+        a.as_ref().into(),
+        rdf_type.as_ref().into(),
+        f.as_ref().into(),
+    ];
+    let explained = dl.store().explain_dl(&ReadScope::All, statement);
+    let explained = explained.expect("decided").expect("a F holds");
+    let axioms: Vec<String> = (explained.axioms.iter())
+        .map(|axiom| axiom.axiom.replace(EX, ":"))
+        .collect();
+    for axiom in [
+        "ClassAssertion(<:A> <:a>)",
+        "SubClassOf(<:A> <:B>)",
+        "SubClassOf(<:B> ObjectUnionOf(<:D> <:E>))",
+        "SubClassOf(<:D> <:F>)",
+        "SubClassOf(<:E> <:F>)",
+    ] {
+        assert!(axioms.iter().any(|a| a == axiom), "{axiom} in {axioms:#?}");
+    }
+}
+
+/// A definition of a built-in datatype (§11.2 allows none) that empties it leaves the source no
+/// model: it alone gives every statement, though the engines need the axiom beside it that uses
+/// the datatype. What they name proves the statement, but nobody showed that all of it is needed.
+/// Without the definition the smallest set is told minimal.
+#[test]
+fn an_explanation_beside_a_datatype_in_doubt_is_not_called_minimal() {
+    const USES: &str = ":B a owl:Class . :p a owl:DatatypeProperty .
+         :x a [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom xsd:integer ] .";
+    let emptied = "xsd:integer a rdfs:Datatype ; owl:equivalentClass
+         [ a rdfs:Datatype ; owl:datatypeComplementOf rdfs:Literal ] .";
+    let reaches = "[ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom xsd:integer ]
+         rdfs:subClassOf [ owl:unionOf ( :C :D ) ] . :C rdfs:subClassOf :B . :D rdfs:subClassOf :B .";
+    let rdf_type = NamedNode::new_unchecked("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
+    for (more, axioms, minimal) in [(emptied, 2, false), (reaches, 4, true)] {
+        let dl = pipeline_with(DlConfig {
+            consistency: DlConsistency::Off,
+            ..DlConfig::default()
+        });
+        insert(&dl, &format!("{USES} {more}")).expect("data");
+        let (x, b) = (named("x"), named("B"));
+        let statement = [
+            x.as_ref().into(),
+            rdf_type.as_ref().into(),
+            b.as_ref().into(),
+        ];
+        let explained = dl.store().explain_dl(&ReadScope::All, statement);
+        let explained = explained.expect("decided").expect("x a B follows");
+        let told = (
+            explained.axioms.len(),
+            explained.verified,
+            explained.minimal,
+        );
+        assert_eq!(told, (axioms, true, minimal), "{explained:?}");
+    }
 }
 
 /// Spec (C-501): a budget that stops the first entailment test leaves the explanation

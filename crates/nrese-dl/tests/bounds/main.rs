@@ -736,6 +736,24 @@ fn a_proof_of_consistency_needs_a_model() {
             true,
         ),
         (
+            "a date where the property's range is a union with a datatype defined as every value",
+            format!(
+                "{} :V a rdfs:Datatype ; owl:equivalentClass rdfs:Literal . \
+                 :d rdfs:range [ a rdfs:Datatype ; owl:unionOf ( xsd:string :V ) ] .",
+                some("xsd:date")
+            ),
+            true,
+        ),
+        (
+            "a date where the property's range is a datatype defined as a union with itself",
+            format!(
+                "{} :V a rdfs:Datatype ; owl:equivalentClass \
+                 [ a rdfs:Datatype ; owl:unionOf ( xsd:string :V ) ] . :d rdfs:range :V .",
+                some("xsd:date")
+            ),
+            false,
+        ),
+        (
             "a date where the property's range is a datatype defined by itself",
             format!(
                 "{} :V a rdfs:Datatype ; owl:equivalentClass :W . \

@@ -13,7 +13,7 @@ use nrese_reasoner::{ReasonerConfig, ReasonerService};
 use nrese_store::catalog::{Catalog, RepositorySettings};
 use nrese_store::{ReadScope, Refusal, StoreError};
 
-use super::{insert, pipeline};
+use super::{insert, pipeline, pipeline_with};
 
 const EX: &str = "http://example.com/";
 
@@ -66,6 +66,132 @@ fn a_subsumption_through_a_union_is_found_by_the_tableau_driver() {
     assert!(!types.contains(&format!("{EX}B")));
 }
 
+/// A property no individual has a value of holds its range in every model, whatever the range's
+/// datatype means, so it changes no answer: a class hierarchy, the individuals' types and a
+/// read are as complete with it as without. `:x` is a `:B` or a `:C`, so a `:D` but no `:B`
+/// for sure, which only the engines tell.
+#[test]
+fn a_range_no_value_reaches_leaves_every_dl_answer_complete() {
+    const UNION: &str = ":A rdfs:subClassOf [ owl:unionOf ( :B :C ) ] . :B rdfs:subClassOf :D .
+         :C rdfs:subClassOf :D . :x a :A . :y a :B .";
+    let mut wrong = Vec::new();
+    for range in ["xsd:date", ":myType"] {
+        let named = format!(
+            ":birth a owl:DatatypeProperty ; rdfs:range {range} . :age a owl:DatatypeProperty ."
+        );
+        let mut answers = |data: &str, expected: &[(&str, &[&str])], pairs: &[(&str, &str)]| {
+            let dl = pipeline();
+            insert(&dl, &format!("{named} {data}")).expect("a store with a model");
+            let real = dl.store().realise(&ReadScope::All).expect("realisation");
+            let types: Vec<(String, Vec<String>)> = expected
+                .iter()
+                .map(|(a, classes)| {
+                    let classes = classes.iter().map(|c| format!("{EX}{c}")).collect();
+                    (format!("{EX}{a}"), classes)
+                })
+                .collect();
+            if !real.complete() || real.types != types {
+                wrong.push(format!(
+                    "{range}: types {:?}, {:?}",
+                    real.types, real.incomplete
+                ));
+            }
+            let classes = dl
+                .store()
+                .classify(&ReadScope::All)
+                .expect("classification");
+            if !classes.complete() || !pairs.iter().all(|(a, b)| has(&classes.subsumptions, a, b)) {
+                wrong.push(format!(
+                    "{range}: classes {:?}, {:?}",
+                    classes.subsumptions, classes.incomplete
+                ));
+            }
+            let (rows, status) = super::queries::query(&dl, "SELECT ?x { ?x a :B }");
+            let own = expected
+                .iter()
+                .filter(|(_, classes)| classes.contains(&"B"));
+            if !status.is_complete() || rows.len() != own.count() {
+                wrong.push(format!("{range}: read {rows:?}, {status:?}"));
+            }
+        };
+        answers(":p a :Person ; :age 5 .", &[("p", &["Person"])], &[]);
+        answers(
+            &format!("{UNION} :x :age 5 ."),
+            &[("x", &["A", "D"]), ("y", &["B", "D"])],
+            &[("A", "D"), ("B", "D"), ("C", "D")],
+        );
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Where an answer rests on what a datatype means that the engines have no values for, on one
+/// whose impossible literals nothing notices, or on a literal that denotes nothing, neither the
+/// class hierarchy nor the individuals' types are told complete.
+#[test]
+fn no_dl_answer_is_complete_that_rests_on_a_datatype_the_engines_cant_judge() {
+    let some = |range: &str| {
+        format!(
+            ":A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :born ;
+             owl:someValuesFrom {range} ] ."
+        )
+    };
+    let mut wrong = Vec::new();
+    for (name, data) in [
+        (
+            "a member needs a value",
+            format!("{} :a a :A .", some(":myType")),
+        ),
+        ("a class needs a value", some(":myType")),
+        (
+            "a date under the range",
+            r#":born rdfs:range xsd:date . :a a :A ; :born "2001-01-01"^^xsd:date ."#.to_owned(),
+        ),
+        (
+            "a value of its own under the range",
+            r#":born rdfs:range :myType . :a a :A ; :born "x"^^:myType ."#.to_owned(),
+        ),
+        (
+            "two values under a functional property",
+            r#":born a owl:FunctionalProperty . :a a :A ; :born "x"^^:myType , "y"^^:myType ."#
+                .to_owned(),
+        ),
+        ("JSON", ":born rdfs:range rdf:JSON . :a a :A .".to_owned()),
+        (
+            "any simple type",
+            ":born rdfs:range xsd:anySimpleType . :a a :A .".to_owned(),
+        ),
+        (
+            "an impossible date",
+            r#":a a :A ; :born "2001-02-29"^^xsd:date ."#.to_owned(),
+        ),
+    ] {
+        let dl = pipeline();
+        insert(&dl, &format!(":born a owl:DatatypeProperty . {data}")).expect("a store");
+        let real = dl.store().realise(&ReadScope::All).expect("realisation");
+        let classes = dl
+            .store()
+            .classify(&ReadScope::All)
+            .expect("classification");
+        if real.complete() || classes.complete() {
+            let told = (real.complete(), classes.complete());
+            wrong.push(format!("{name}: types and classes complete {told:?}"));
+        }
+    }
+    // Beside an irregular role hierarchy, which the EL classifier answers, it reads a datatype
+    // it doesn't know as a class: no member of `:Q` can have a value of `xsd:error`.
+    let report = irregular(
+        ":Q rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :d ;
+         owl:someValuesFrom xsd:error ] .",
+    );
+    if report.complete() {
+        wrong.push(format!(
+            "an irregular hierarchy: complete by {}",
+            report.engine
+        ));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 #[test]
 fn a_horn_ontology_is_classified_by_the_context_core_and_follows_commits() {
     let dl = pipeline();
@@ -92,6 +218,174 @@ fn a_horn_ontology_is_classified_by_the_context_core_and_follows_commits() {
         .expect("classification");
     let unsat: BTreeSet<&str> = report.unsatisfiable.iter().map(String::as_str).collect();
     assert!(unsat.contains("http://example.com/B") && unsat.contains("http://example.com/A"));
+}
+
+/// Beside a restriction of OWL 2 DL the source breaks for a datatype (§11.2: one nothing defines
+/// or judges, one defined twice), every axiom is still read, and what the engines prove holds: a
+/// stated type, a superclass's, one through a value a class says there is, and one that every
+/// choice gives. The class hierarchy lists the same. Neither is complete, and both name the
+/// datatype: a model of the axioms read doesn't settle whether the source has one. A type only
+/// one choice gives is never listed.
+#[test]
+fn the_reports_list_what_is_proved_beside_a_datatype_in_doubt() {
+    const HIERARCHY: &str = ":Student rdfs:subClassOf :Person . :p a :Student . :Person
+         rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :has ; owl:someValuesFrom :Heart ] ,
+         [ owl:unionOf ( :Woman :Man ) ] . :Woman rdfs:subClassOf :Adult . :Man rdfs:subClassOf
+         :Adult . [ a owl:Restriction ; owl:onProperty :has ; owl:someValuesFrom :Heart ]
+         rdfs:subClassOf :Living . :has a owl:ObjectProperty . :born a owl:DatatypeProperty .";
+    let mut wrong = Vec::new();
+    for (extra, named) in [
+        (":born rdfs:range rdf:JSON .", "rdf-syntax-ns#JSON"),
+        (
+            ":born rdfs:range xsd:anySimpleType .",
+            "XMLSchema#anySimpleType",
+        ),
+        (
+            ":T a rdfs:Datatype ; owl:equivalentClass xsd:integer , xsd:string .
+             :born rdfs:range :T .",
+            "example.com/T",
+        ),
+    ] {
+        let dl = pipeline();
+        insert(&dl, &format!("{HIERARCHY} {extra}")).expect("a store with a model");
+        let real = dl.store().realise(&ReadScope::All).expect("realisation");
+        let types = ["Adult", "Living", "Person", "Student"].map(|c| format!("{EX}{c}"));
+        if !real.types.contains(&(format!("{EX}p"), types.to_vec())) {
+            wrong.push(format!("{extra}: types {:?}", real.types));
+        }
+        let classes = dl
+            .store()
+            .classify(&ReadScope::All)
+            .expect("classification");
+        let pairs = [
+            ("Student", "Person"),
+            ("Student", "Adult"),
+            ("Person", "Living"),
+        ];
+        if !pairs.iter().all(|(a, b)| has(&classes.subsumptions, a, b))
+            || has(&classes.subsumptions, "Person", "Woman")
+        {
+            wrong.push(format!("{extra}: pairs {:?}", classes.subsumptions));
+        }
+        for (claim, verdict) in [
+            (&real.claim, &real.consistency),
+            (&classes.claim, &classes.consistency),
+        ] {
+            let names = claim.reasons.iter().any(|r| r.text.contains(named));
+            if claim.as_str() != "sound-only" || verdict.as_str() != "unknown" || !names {
+                wrong.push(format!("{extra}: {verdict:?}, {:?}", claim.reasons));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// An inconsistency the engines find beside such a datatype stands: the axioms that clash are
+/// the source's. Nothing is listed then.
+#[test]
+fn a_clash_beside_a_datatype_in_doubt_stands() {
+    let dl = pipeline_with(nrese_store::DlConfig {
+        consistency: nrese_store::DlConsistency::Off,
+        ..Default::default()
+    });
+    let clash = ":A rdfs:subClassOf [ owl:unionOf ( :B :C ) ] . :A owl:disjointWith :B , :C .
+         :a a :A . :born a owl:DatatypeProperty ; rdfs:range rdf:JSON .";
+    insert(&dl, clash).expect("an unchecked commit");
+    let real = dl.store().realise(&ReadScope::All).expect("realisation");
+    assert_eq!(
+        real.consistency.as_str(),
+        "inconsistent",
+        "{:?}",
+        real.incomplete
+    );
+    assert!(real.types.is_empty(), "{:?}", real.types);
+}
+
+/// Spec (OWL 2 Structural Specification §5.7: a literal's form is in its datatype's lexical
+/// space): a store with a literal that denotes nothing isn't known consistent, whether an axiom
+/// reaches the literal or not, so neither report is complete, and both say so as the store's own
+/// verdict does. What they list stands. A valid literal in its place changes nothing.
+#[test]
+fn no_report_beside_a_literal_of_no_value_is_complete() {
+    let in_a_label = |form: &str| format!(r#":p rdfs:label "{form}"^^xsd:integer ."#);
+    let in_a_range = |form: &str| {
+        format!(
+            r#":born a owl:DatatypeProperty ; rdfs:range xsd:date , [ a rdfs:Datatype ;
+             owl:oneOf ( "{form}"^^xsd:date ) ] ."#
+        )
+    };
+    let mut wrong = Vec::new();
+    for (literal, valid) in [
+        (in_a_label("x"), false),
+        (in_a_label("1"), true),
+        (in_a_range("2001-02-29"), false),
+        (in_a_range("2000-02-29"), true),
+    ] {
+        let dl = pipeline();
+        let store = format!(":Student rdfs:subClassOf :Person . :p a :Student . {literal}");
+        insert(&dl, &store).expect("a commit");
+        let real = dl.store().realise(&ReadScope::All).expect("realisation");
+        let classes = dl
+            .store()
+            .classify(&ReadScope::All)
+            .expect("classification");
+        let told = &dl
+            .store()
+            .dl()
+            .status()
+            .expect("a status")
+            .consistency
+            .verdict;
+        let types = [("p", ["Person", "Student"])].map(|(a, classes)| {
+            (
+                format!("{EX}{a}"),
+                classes.map(|c| format!("{EX}{c}")).to_vec(),
+            )
+        });
+        if real.types != types
+            || real.complete() != valid
+            || real.consistency.as_str() != told.as_str()
+            || (real.claim.as_str() == "sound-only") == valid
+            || classes.complete() != valid
+            || classes.consistency != real.consistency
+            || !has(&classes.subsumptions, "Student", "Person")
+        {
+            wrong.push(format!(
+                "{literal} {:?}, {}, {:?}, the classes' {:?}, the store's {told:?}",
+                real.types,
+                real.claim.as_str(),
+                real.consistency,
+                classes.consistency
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// *OWL 2 Direct Semantics* §2.2: the data domain holds the values of the datatype map and may
+/// hold more. A range that shuts out every datatype of the map leaves room for a date, so a class
+/// whose members need one can have an instance.
+#[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+fn a_class_that_needs_a_value_outside_the_map_is_not_told_unsatisfiable() {
+    let dl = pipeline();
+    insert(
+        &dl,
+        ":A a owl:Class . :d a owl:DatatypeProperty .
+         :A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :d ;
+             owl:someValuesFrom xsd:date ] .
+         :d rdfs:range [ a rdfs:Datatype ; owl:datatypeComplementOf
+             [ a rdfs:Datatype ; owl:unionOf
+               ( owl:real xsd:float xsd:double rdf:PlainLiteral xsd:boolean
+                 xsd:hexBinary xsd:base64Binary xsd:anyURI xsd:dateTime rdf:XMLLiteral ) ] ] .",
+    )
+    .expect("a store with a model");
+    let report = dl
+        .store()
+        .classify(&ReadScope::All)
+        .expect("classification");
+    let none: Vec<String> = Vec::new();
+    assert_eq!(report.unsatisfiable, none, "{:?}", report.incomplete);
 }
 
 #[test]
@@ -301,6 +595,121 @@ fn an_irregular_el_ontology_is_answered_completely_by_the_el_classifier() {
         report.unsatisfiable
     );
     assert!(report.equivalent_to_thing.is_empty());
+}
+
+/// A range nothing judges, on a data property no class uses, takes no subsumption away: the EL
+/// classifier's answer is the report's, never complete, and names the datatype; asked again, the
+/// kept answer says the same. An inconsistency it finds stands.
+#[test]
+fn an_irregular_el_ontology_beside_a_datatype_in_doubt_keeps_the_el_answer() {
+    const JSON: &str = ":born a owl:DatatypeProperty ; rdfs:range rdf:JSON .";
+    let dl = pipeline_proven();
+    insert(&dl, &format!("{IRREGULAR} {JSON}")).expect("ontology");
+    for asked in ["first", "again"] {
+        let report = dl
+            .store()
+            .classify(&ReadScope::All)
+            .expect("classification");
+        assert_eq!(report.engine, "el", "{asked}: {:?}", report.incomplete);
+        for sup in ["D", "E", "G"] {
+            assert!(has(&report.subsumptions, "A", sup), "{asked}: {report:?}");
+        }
+        assert_eq!(report.consistency.as_str(), "unknown", "{asked}");
+        let named = |r: &String| r.contains("rdf-syntax-ns#JSON");
+        assert!(report.incomplete.iter().any(named), "{asked}: {report:?}");
+    }
+    let nothing = irregular(&format!(
+        "{JSON} owl:Thing rdfs:subClassOf :A . :D rdfs:subClassOf owl:Nothing ."
+    ));
+    assert_eq!(nothing.engine, "el", "{:?}", nothing.incomplete);
+    assert_eq!(nothing.consistency.as_str(), "inconsistent");
+}
+
+/// Of a name used as two kinds (*OWL 2 Structural Specification* §5.8.1) the engines read one:
+/// a property with literals and individuals, and no declaration; a class also declared a
+/// datatype. Both reports list what the engines find, told `unsound` for the reason that names
+/// it, and say of no such store that it is consistent or not. Where the engines find no model,
+/// nothing is listed. The EL classifier, which reads one name too, doesn't answer.
+#[test]
+fn the_reports_list_what_is_found_beside_a_name_of_two_kinds() {
+    const HIERARCHY: &str = ":A rdfs:subClassOf :B . :B rdfs:subClassOf :C ,
+         [ owl:unionOf ( :D :E ) ] . :D rdfs:subClassOf :F . :E rdfs:subClassOf :F . :a a :A .";
+    let both_ways = r#":r rdfs:domain :C . :a :r "x" . :a :r :b ."#;
+    let clash = format!("{both_ways} :A owl:disjointWith :D , :E .");
+    let pairs = ["AB", "AC", "AF", "BC", "BF", "DF", "EF"]
+        .map(|p| (format!("{EX}{}", &p[..1]), format!("{EX}{}", &p[1..])))
+        .to_vec();
+    let types = ["A", "B", "C", "F"].map(|c| format!("{EX}{c}")).to_vec();
+    let mut wrong = Vec::new();
+    for (kinds, named, listed) in [
+        (both_ways, "example.com/r", true),
+        (":C a rdfs:Datatype .", "example.com/C", true),
+        (clash.as_str(), "example.com/r", false),
+    ] {
+        let dl = pipeline_without_gate();
+        insert(&dl, &format!("{HIERARCHY} {kinds}")).expect("a commit");
+        let classes = dl
+            .store()
+            .classify(&ReadScope::All)
+            .expect("classification");
+        let real = dl.store().realise(&ReadScope::All).expect("realisation");
+        let of_a = real.types.iter().find(|(a, _)| *a == format!("{EX}a"));
+        let of_a = of_a.map_or_else(Vec::new, |(_, types)| types.clone());
+        let (pairs, types) = match listed {
+            true => (pairs.clone(), types.clone()),
+            false => (Vec::new(), Vec::new()),
+        };
+        if classes.subsumptions != pairs || of_a != types {
+            wrong.push(format!("{kinds}: {:?}, {of_a:?}", classes.subsumptions));
+        }
+        for (claim, verdict) in [
+            (&classes.claim, &classes.consistency),
+            (&real.claim, &real.consistency),
+        ] {
+            let names = claim.reasons.iter().any(|r| r.text.contains(named));
+            if claim.as_str() != "unsound" || verdict.as_str() != "unknown" || !names {
+                wrong.push(format!("{kinds}: {verdict:?}, {:?}", claim.reasons));
+            }
+        }
+    }
+    let by_el = irregular(":C a rdfs:Datatype .");
+    if by_el.engine == "el" || by_el.claim.as_str() != "unsound" {
+        wrong.push(format!("{}, {:?}", by_el.engine, by_el.claim.reasons));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A name of two kinds makes the verdict unknown, whatever the engines find, so every reason why it
+/// is open is given: here also a datatype nothing judges, beside a clash of the engines'. Asked
+/// again, both reports say the same.
+#[test]
+fn the_reports_name_every_reason_beside_a_name_of_two_kinds() {
+    let kinds = ":C a owl:Class , rdfs:Datatype . rdf:JSON a rdfs:Datatype .";
+    let clash =
+        ":x a :A . :A rdfs:subClassOf [ owl:unionOf ( :D :E ) ] ; owl:disjointWith :D , :E .";
+    let mut wrong = Vec::new();
+    for more in ["", clash] {
+        let dl = pipeline_without_gate();
+        insert(&dl, &format!("{kinds} {more}")).expect("a commit");
+        for asked in ["first", "again"] {
+            let classes = dl
+                .store()
+                .classify(&ReadScope::All)
+                .expect("classification");
+            let real = dl.store().realise(&ReadScope::All).expect("realisation");
+            for (claim, verdict) in [
+                (&classes.claim, &classes.consistency),
+                (&real.claim, &real.consistency),
+            ] {
+                let names = |n: &str| claim.reasons.iter().any(|r| r.text.contains(n));
+                let both = names("example.com/C") && names("rdf-syntax-ns#JSON");
+                if claim.as_str() != "unsound" || verdict.as_str() != "unknown" || !both {
+                    wrong.push(format!("{more} {asked}: {verdict:?}, {:?}", claim.reasons));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// Structural Specification §11.2 rejects the hierarchy, while EL++ completion

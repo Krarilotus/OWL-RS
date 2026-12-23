@@ -258,19 +258,43 @@ fn datatype_ranges_must_be_built_in_or_defined_once() {
 }
 
 /// Spec (OWL 2 Structural Specification §9.4: a datatype definition makes the name mean its
-/// range): a datatype defined as `rdfs:Literal` holds every value, one outside the map too, so a
-/// date under it has a model.
+/// range): a datatype defined as `rdfs:Literal` holds every value, one outside the map too, and so
+/// does a union with either (§7.2), written as the range or defined as a datatype. A date under
+/// each has a model: in one commit, in a later one, and opened again.
 #[test]
 fn a_date_under_a_datatype_defined_as_every_value_is_told_consistent() {
-    let got = told_after(
-        "a date under a datatype defined as every value",
-        &[
-            ":Value a rdfs:Datatype ; owl:equivalentClass rdfs:Literal .",
-            ":born a owl:DatatypeProperty ; rdfs:range :Value .",
-            r#":a :born "2001-01-01"^^xsd:date ."#,
-        ],
-    );
-    assert!(got.ends_with(" consistent; read complete"), "{got}");
+    const DEFINED: &str = ":Value a rdfs:Datatype ; owl:equivalentClass rdfs:Literal .
+        :Either a rdfs:Datatype ; owl:equivalentClass
+            [ a rdfs:Datatype ; owl:unionOf ( rdfs:Literal xsd:string ) ] .";
+    const DATE: &str = r#":a a :A ; :born "2001-01-01"^^xsd:date ."#;
+    let right = |told: &str| told.ends_with(" consistent; read complete");
+    let mut wrong = Vec::new();
+    for range in [
+        ":Value",
+        "[ a rdfs:Datatype ; owl:unionOf ( rdfs:Literal xsd:string ) ]",
+        "[ a rdfs:Datatype ; owl:unionOf ( xsd:string :Value ) ]",
+        ":Either",
+    ] {
+        let axioms = format!("{DEFINED} {DATA} :born rdfs:range {range} .");
+        let once = told_after(range, &[&axioms, DATE]);
+        let dl = pipeline();
+        insert(&dl, &axioms).expect("a store with a model");
+        insert(&dl, DATE).expect("a date");
+        let then = told(&dl, range);
+        let dir = tempfile::tempdir().expect("dir");
+        let open = || pipeline_of(nrese_store::StoreConfig::on_disk(dir.path()));
+        insert(&open(), &format!("{axioms} {DATE}")).expect("data");
+        // A read that proves the store consistent records no status; its own word tells it. Of
+        // a class: after a reopen no read of typed values is complete.
+        let (_, again) = query(&open(), "SELECT ?s { ?s a :A }");
+        if !right(&once) || !right(&then) || !again.is_complete() {
+            let again = again.is_complete();
+            wrong.push(format!(
+                "{range}: once {once}; then {then}; opened again, read complete: {again}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// An impossible literal of these datatypes isn't noticed, so a store whose axioms name one isn't

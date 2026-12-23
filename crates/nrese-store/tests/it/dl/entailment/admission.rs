@@ -215,6 +215,232 @@ fn an_inadmissible_conclusion_over_an_inconsistent_premise_is_unknown() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Under a data property with a range: a stated type, a superclass's, one that every choice
+/// gives, and one that only one choice gives.
+const CASES: &str = ":x a :A . :A rdfs:subClassOf :E , [ owl:unionOf ( :B :C ) ] .
+     :B rdfs:subClassOf :D . :C rdfs:subClassOf :D . :born a owl:DatatypeProperty .";
+
+/// Whether each conclusion over its premise gets its answer, and the premise its verdict.
+fn answers(cases: &[(&str, &str, &str, &str)]) {
+    let mut wrong = Vec::new();
+    for &(data, conclusion, expected, premise) in cases {
+        match check_encodings(
+            &preloaded(data),
+            conclusion,
+            expected,
+            premise == "inconsistent",
+        ) {
+            Ok(result) if result.premise.as_str() == premise => {}
+            other => wrong.push(format!("{conclusion} over {data}: {other:?}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A datatype the premise names and nothing defines (§11.2) is no fault of the conclusion's.
+/// Where the engines notice its impossible literals (`xsd:date`), both answers are told, and so
+/// is the datatype named again. One that only the conclusion names, or a second definition only
+/// it gives, still withholds the answer.
+#[test]
+fn an_undefined_datatype_of_the_premise_withholds_no_answer() {
+    let date = format!("{CASES} :born rdfs:range xsd:date .");
+    let defined = format!(
+        "{CASES} :T a rdfs:Datatype ; owl:equivalentClass xsd:integer . :born rdfs:range :T ."
+    );
+    let born = |rest: &str| format!(":born a owl:DatatypeProperty . {rest}");
+    let value = born(":x :born \"2000-02-29\"^^xsd:date .");
+    let undefined = born(":born rdfs:range :Undefined .");
+    let second = ":T a rdfs:Datatype ; owl:equivalentClass xsd:string .";
+    answers(&[
+        (&date, ":x a :A .", "entailed", "consistent"),
+        (&date, ":x a :E .", "entailed", "consistent"),
+        (&date, ":x a :D .", "entailed", "consistent"),
+        (&date, ":x a :B .", "not-entailed", "consistent"),
+        (&date, &value, "not-entailed", "consistent"),
+        (&date, &undefined, "unknown", "consistent"),
+        (&defined, ":x a :D .", "entailed", "consistent"),
+        (&defined, second, "unknown", "consistent"),
+    ]);
+}
+
+/// Beside a datatype of the premise nothing judges (`rdf:JSON`), or one defined twice, what is
+/// proved from the axioms read holds, an inconsistency too; a model of them settles nothing, so
+/// "doesn't follow" is undecided, and the reason names the datatype.
+#[test]
+fn a_datatype_in_doubt_of_the_premise_leaves_what_is_proved() {
+    let json = format!("{CASES} :born rdfs:range rdf:JSON .");
+    let twice = format!(
+        "{CASES} :T a rdfs:Datatype ; owl:equivalentClass xsd:integer , xsd:string .
+         :born rdfs:range :T ."
+    );
+    let clash = format!("{INCONSISTENT} :born a owl:DatatypeProperty ; rdfs:range rdf:JSON .");
+    let undefined = ":born a owl:DatatypeProperty ; rdfs:range :Undefined .";
+    answers(&[
+        (&json, ":x a :A .", "entailed", "unknown"),
+        (&json, ":x a :E .", "entailed", "unknown"),
+        (&json, ":x a :D .", "entailed", "unknown"),
+        (&json, ":x a :B .", "unknown", "unknown"),
+        (&json, undefined, "unknown", "unknown"),
+        (&twice, ":x a :D .", "entailed", "unknown"),
+        (&twice, ":x a :B .", "unknown", "unknown"),
+        (&clash, ":y a :Q .", "entailed", "inconsistent"),
+    ]);
+    let dl = preloaded(&json);
+    let result = dl
+        .store()
+        .entails_dl(&turtle(":x a :B ."))
+        .expect("entails_dl");
+    let named = |why: Option<&str>| why.is_some_and(|w| w.contains("rdf-syntax-ns#JSON"));
+    let why = match &result.answer {
+        Entailed::Unknown(why) => Some(why.as_str()),
+        _ => None,
+    };
+    assert!(named(why) && named(result.premise.reason()), "{result:?}");
+}
+
+/// Spec (OWL 2 Structural Specification §5.7: a literal's form is in its datatype's lexical
+/// space): a premise with a literal that denotes nothing isn't known consistent, whether an axiom
+/// reaches the literal or not, so nothing is told not to follow from it. What is proved stands,
+/// an inconsistency too. A valid literal in its place changes nothing.
+#[test]
+fn a_literal_of_no_value_in_the_premise_leaves_only_what_is_proved() {
+    let label = |form: &str| format!(r#":a rdfs:label "{form}"^^xsd:integer ."#);
+    let range = |form: &str| {
+        format!(
+            r#":born a owl:DatatypeProperty ; rdfs:range xsd:date ,
+             [ a rdfs:Datatype ; owl:oneOf ( "{form}"^^xsd:date ) ] ."#
+        )
+    };
+    let stated = ":a a :A . :B a owl:Class .";
+    let mut wrong = Vec::new();
+    for (data, literal, conclusion, answer, premise) in [
+        (
+            stated,
+            range("2001-02-29"),
+            ":a a :B .",
+            "unknown",
+            "unknown",
+        ),
+        (
+            stated,
+            range("2001-02-29"),
+            ":a a :A .",
+            "entailed",
+            "unknown",
+        ),
+        (
+            stated,
+            range("2000-02-29"),
+            ":a a :B .",
+            "not-entailed",
+            "consistent",
+        ),
+        (stated, label("x"), ":a a :B .", "unknown", "unknown"),
+        (stated, label("x"), ":a a :A .", "entailed", "unknown"),
+        (
+            stated,
+            label("1"),
+            ":a a :B .",
+            "not-entailed",
+            "consistent",
+        ),
+        (
+            INCONSISTENT,
+            label("x"),
+            ":y a :Q .",
+            "entailed",
+            "inconsistent",
+        ),
+    ] {
+        let dl = unchecked(&format!("{data} {literal}"));
+        let told = dl
+            .store()
+            .entails_dl(&turtle(conclusion))
+            .expect("entails_dl");
+        let named = match &told.answer {
+            Entailed::Unknown(why) => why.contains("ill-typed"),
+            _ => true,
+        };
+        if (told.answer.as_str(), told.premise.as_str(), named) != (answer, premise, true) {
+            wrong.push(format!("{conclusion} beside {literal}: {told:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A datatype defined twice (§11.2) is the premise's fault in the premise and the conclusion's in
+/// the conclusion: one that gives two more definitions is not well-formed itself, whatever the
+/// premise breaks, and nothing is told of it. One that repeats the premise's gives none.
+#[test]
+fn a_conclusion_that_defines_a_datatype_twice_is_not_excused_by_the_premise() {
+    let define = |by: &str| format!(":T a rdfs:Datatype ; owl:equivalentClass {by} .");
+    let premise = format!("{INCONSISTENT} {}", define("xsd:integer , xsd:string"));
+    let twice_more = define("xsd:boolean , xsd:decimal");
+    let repeated = define("xsd:integer , xsd:string");
+    answers(&[
+        (&premise, &twice_more, "unknown", "inconsistent"),
+        (&premise, &repeated, "entailed", "inconsistent"),
+        (&premise, ":y a :Q .", "entailed", "inconsistent"),
+    ]);
+}
+
+/// The same where the conclusion gives one definition more, by a range the premise has already:
+/// it adds to what the premise breaks, wherever the axioms' order puts its definition. A
+/// conclusion that defines nothing breaks none of it.
+#[test]
+fn a_conclusion_that_defines_a_datatype_once_more_is_not_excused_by_the_premise() {
+    let define =
+        |name: &str, by: &str| format!("{name} a rdfs:Datatype ; owl:equivalentClass {by} .");
+    let premise = format!(
+        "{INCONSISTENT} {} {} {}",
+        define(":T", "xsd:integer , xsd:string"),
+        define(":U", "xsd:boolean , xsd:string"),
+        define(":V", "xsd:boolean , xsd:integer")
+    );
+    answers(&[
+        (
+            &premise,
+            &define(":T", "xsd:boolean , xsd:integer"),
+            "unknown",
+            "inconsistent",
+        ),
+        (
+            &premise,
+            &define(":U", "xsd:integer , xsd:string"),
+            "unknown",
+            "inconsistent",
+        ),
+        (
+            &premise,
+            &define(":V", "xsd:string , xsd:boolean"),
+            "unknown",
+            "inconsistent",
+        ),
+        (&premise, ":y a :Q .", "entailed", "inconsistent"),
+    ]);
+}
+
+/// `owl:topDataProperty` may only be a superproperty (§11.2, Table 5). A conclusion that uses it
+/// in a restriction is not well-formed itself, also where the premise states the same one, which
+/// the two then share. Beside such a premise nothing is told.
+#[test]
+fn a_misplaced_top_data_property_is_not_excused_by_the_premise() {
+    let states = |class: &str| {
+        format!(
+            "owl:topDataProperty a owl:DatatypeProperty . {class} rdfs:subClassOf
+             [ a owl:Restriction ; owl:onProperty owl:topDataProperty ;
+               owl:someValuesFrom xsd:integer ] ."
+        )
+    };
+    let premise = format!("{INCONSISTENT} {}", states(":P"));
+    answers(&[
+        (&premise, &states(":N"), "unknown", "inconsistent"),
+        (&premise, ":y a :Q .", "unknown", "inconsistent"),
+        (INCONSISTENT, &states(":N"), "unknown", "inconsistent"),
+        (INCONSISTENT, ":y a :Q .", "entailed", "inconsistent"),
+    ]);
+}
+
 /// Structural Specification §§5.6.2 and 11.2: conclusion blanks are fresh
 /// individuals and repeats within a document name the same individual. Two
 /// named attachments on one conclusion blank fail admission, whereas two
