@@ -39,7 +39,13 @@ use nrese_store::{BulkLoadRequest, GraphTarget, SparqlQueryRequest, StoreConfig,
 
 use crate::ql_rewriting_tests::{Basic, Chase, Extras, QAtom, Query, Role, T, Tbox};
 
-const PREFIXES: &str = "PREFIX : <http://e/> ";
+#[path = "ql_pattern/draws.rs"]
+mod draws;
+
+const PREFIXES: &str = "PREFIX : <http://e/> \
+    PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> \
+    PREFIX bds: <http://www.bigdata.com/rdf/search#> PREFIX text: <http://jena.apache.org/text#> \
+    PREFIX luc: <http://www.ontotext.com/owlim/lucene#> ";
 const TRIG_PREFIXES: &str = "@prefix : <http://e/> . @prefix e: <http://example.com/> .
 @prefix xsd: <http://www.w3.org/2001/XMLSchema#> . @prefix geo: <http://www.opengis.net/ont/geosparql#> .
 @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
