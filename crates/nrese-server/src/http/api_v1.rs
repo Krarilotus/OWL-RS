@@ -1607,10 +1607,10 @@ pub async fn rules_get(
     responses((status = 200, description = "Stored; the inferences recomputed", body = RepositoryView),
         (status = 400, description = "Rules that don't compile: the first problem, with its line and column; nothing changed", body = crate::http::openapi::Problem)))]
 /// Replaces the repository's user rules (administrators). They are compiled before they are
-/// stored, and take effect at once (the inferences recomputed). A GraphDB ruleset is the
-/// whole program; Notation3 rules add to the repository's ruleset. A repository without
-/// reasoning of its own gets what the rules need: `custom` for a ruleset, else the
-/// reasoning it has now.
+/// stored, and take effect at once (the inferences recomputed). The reasoning mode decides
+/// what they are, not the file's format: with `custom` the whole program, with any other mode
+/// added to its ruleset. A repository that names no reasoning has the server's mode, and its
+/// rules take the place of the server's; on a server without reasoning they run alone.
 pub async fn rules_put(
     authenticated: crate::auth::Authenticated,
     State(state): State<AppState>,
@@ -1640,16 +1640,8 @@ pub async fn rules_put(
     };
     let text = String::from_utf8(body.to_vec())
         .map_err(|_| ApiError::bad_request("the rules are not UTF-8"))?;
-    let changing = repository.clone();
     Ok(change_repository(repository, move |current| {
         let mut settings = current.clone();
-        if settings.reasoning.is_none() {
-            // The mode in effect now, under the change's lock.
-            settings.reasoning = Some(match (format.as_str(), changing.reasoner_mode_name()) {
-                ("pie", _) | (_, "disabled") => "custom".to_owned(),
-                (_, mode) => mode.to_owned(),
-            });
-        }
         settings.rules = Some(crate::repository_config::RepositoryRules { name, format, text });
         Ok(settings)
     })
@@ -1660,8 +1652,9 @@ pub async fn rules_put(
     params(("id" = String, Path, description = "The repository's id")),
     responses((status = 204, description = "Removed; the inferences recomputed"),
         (status = 404, description = "No user rules", body = crate::http::openapi::Problem)))]
-/// Removes the repository's user rules (administrators); its reasoning stays, but a
-/// `custom` repository (the rules alone) returns to the server's.
+/// Removes the repository's user rules (administrators). A mode it names stays, but for
+/// `custom` (the rules alone); without one it reasons as the server does, with the server's
+/// rules.
 pub async fn rules_delete(
     authenticated: crate::auth::Authenticated,
     Repository(state): Repository,

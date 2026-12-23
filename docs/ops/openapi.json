@@ -5447,7 +5447,7 @@
             "description": "No user rules"
           }
         },
-        "summary": "Removes the repository's user rules (administrators); its reasoning stays, but a\n`custom` repository (the rules alone) returns to the server's.",
+        "summary": "Removes the repository's user rules (administrators). A mode it names stays, but for\n`custom` (the rules alone); without one it reasons as the server does, with the server's\nrules.",
         "tags": [
           "reasoning"
         ]
@@ -5556,7 +5556,7 @@
             "description": "Rules that don't compile: the first problem, with its line and column; nothing changed"
           }
         },
-        "summary": "Replaces the repository's user rules (administrators). They are compiled before they are\nstored, and take effect at once (the inferences recomputed). A GraphDB ruleset is the\nwhole program; Notation3 rules add to the repository's ruleset. A repository without\nreasoning of its own gets what the rules need: `custom` for a ruleset, else the\nreasoning it has now.",
+        "summary": "Replaces the repository's user rules (administrators). They are compiled before they are\nstored, and take effect at once (the inferences recomputed). The reasoning mode decides\nwhat they are, not the file's format: with `custom` the whole program, with any other mode\nadded to its ruleset. A repository that names no reasoning has the server's mode, and its\nrules take the place of the server's; on a server without reasoning they run alone.",
         "tags": [
           "reasoning"
         ]
