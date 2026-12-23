@@ -495,12 +495,14 @@ class OwnTarget(unittest.TestCase):
         self.assertEqual((legacy / "nrese-server").read_text().strip(), str(repo), "not this checkout's build")
         self.assertFalse(self.build(repo, "second")["built"], "an isolated build of this tree is built again")
 
-    def test_its_sweep_leaves_an_idle_gate_target_whatever_the_cache_holds(self):
-        """Spec (23 Dec 2026, hole 3): /verify holds the push lane's lock, so that lane's target is idle
-        while it sweeps. Over budget it removes a build used a day ago, never a gate's target used then,
-        which has a budget of its own; a target unused for 15 days goes. The host's budget is 100 GB."""
+    def test_its_sweep_goes_by_age_alone_whatever_the_cache_holds(self):
+        """Spec (23 Dec 2026): /verify holds the push lane's lock, so that lane's target is idle while it sweeps,
+        and the tools beside it may be in use by a job without the lock. Over budget it removes none of them used a
+        day ago: a target has a budget of its own, a tool relieves nothing. Unused for 15 days they go. The host's
+        budget is 100 GB."""
         repo, day = self.commit("a"), 86400
-        for name, days in (("target-gate-1.98.1", 1), ("target-gate-1.97.0", 15), ("bin-0123456789ab", 1)):
+        for name, days in (("target-gate-1.98.1", 1), ("target-gate-1.97.0", 15), ("bin-0123456789ab", 1),
+                           ("bin-ba9876543210", 15), ("py-0123456789ab", 1), ("py-ba9876543210", 15)):
             (self.cache / name).mkdir(parents=True)
             (self.cache / name / ".last-used").write_text(str(time.time() - days * day))
         (self.cache / "quick" / "target-quick-1.98.1").mkdir(parents=True)  # quick's lane, not its own to sweep
@@ -508,8 +510,8 @@ class OwnTarget(unittest.TestCase):
         self.env["NRESE_HOST_CACHE_GB"] = "0"
         self.build(repo, "over")
         self.assertTrue((self.cache / "quick" / "target-quick-1.98.1").exists(), "SPEC idle-target-stays")
-        left = [p.name for p in self.cache.glob("*-*") if p.name != f"bin-{self.sha(repo)[:12]}"]
-        self.assertEqual(left, ["target-gate-1.98.1"], "SPEC idle-target-stays")
+        left = sorted(p.name for p in self.cache.glob("*-*") if p.name != f"bin-{self.sha(repo)[:12]}")
+        self.assertEqual(left, ["bin-0123456789ab", "py-0123456789ab", "target-gate-1.98.1"], "SPEC sweep-by-age")
         del self.env["NRESE_HOST_CACHE_GB"]
         self.assertEqual(self.build(repo, "default")["cache"]["budget_bytes"], 100 * 2**30, "SPEC host-budget")
 

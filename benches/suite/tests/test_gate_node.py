@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 import zipfile
 
@@ -142,7 +143,10 @@ class GateNode(unittest.TestCase):
                                       text=True).stdout.strip()
             self.assertEqual(reported, f"v{VERSION}", f"SPEC gate-node: the pinned build's node ({attempt})")
             self.assertEqual(self.seen.read_text(), url, f"SPEC gate-node: fetched once ({attempt})")
-            # The gate jobs' use marks, at the entry and beside its programs, aren't its payload.
+            # Whoever takes it marks it as used now, whatever its mark said. A mark, at the entry or beside its
+            # programs (an older gate job's), isn't its payload.
+            if attempt == "there":
+                self.assertLess(time.time() - int((entry / ".last-used").read_text()), 600, "SPEC gate-node: marked as used")
             for marked in {entry, bin_dir}:
                 (marked / ".last-used").write_text("1\n")
         self.assertNotIn(".partial", " ".join(self.entries()), "SPEC gate-node: nothing made aside is left")

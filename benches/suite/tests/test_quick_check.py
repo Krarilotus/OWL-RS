@@ -895,6 +895,21 @@ class QuickGateJob(GateHost):
         self.assertEqual(([p for p in pushed if not p.exists()], stale[1].exists()), ([], False),
                          "SPEC quick-sweeps-its-own: quick's sweep, over budget")
 
+    def test_a_sweep_takes_a_tool_by_its_age_alone_and_a_build_folder_for_the_budget_too(self):
+        # Spec (23 Dec 2026: a gate's sweep, over its budget, took the console's Node from under a job that used it):
+        # over the budget a build folder used a day ago goes; a Node, a Python and a binary used then stay, and go once
+        # unused for 15 days. One a job takes (suite_python_entry, as gate_node and suite_python do) counts as used then.
+        days = {"target-old": 1, "node-day": 1, "py-day": 1, "bin-day": 1, "node-old": 15, "py-old": 15, "bin-old": 15,
+                "node-taken": 15}
+        for name, unused in days.items():
+            (self.cache / name).mkdir()
+            (self.cache / name / ".last-used").write_text(str(int(time.time()) - unused * 86400))
+        subprocess.run([BASH, "-c", '. scripts/lib/suite-python.sh; there() { [ -d "$1" ]; }; suite_python_entry "$1" there false',
+                        "-", str(self.cache / "node-taken")], cwd=self.repo, check=True, env=self.env, timeout=30)
+        self.run_job("push", NRESE_HOST_CACHE_GB="0")
+        self.assertEqual(sorted(n for n in days if (self.cache / n).exists()), ["bin-day", "node-day", "node-taken", "py-day"],
+                         "SPEC tools-by-age")
+
     def test_each_job_runs_the_nextest_its_checkout_pins(self):
         # Spec (review r1, 2): two jobs pinning different cargo-nextest versions, the second installing
         # its own while the first runs: each runs its own version.

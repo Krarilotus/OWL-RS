@@ -2001,6 +2001,7 @@ class SuitePython(unittest.TestCase):
         made_once = self.seen.read_text()
         self.assertEqual((self.made().stdout.strip(), self.seen.read_text()), (done.stdout.strip(), made_once),
                          "SPEC suite-python: an environment there is used as it is, never made again")
+        self.assertTrue((self.env / ".last-used").exists(), "SPEC suite-python: and marked as used by whoever takes it")
 
     def test_a_job_that_waited_for_the_lock_uses_the_environment_made_meanwhile(self):
         """A job that found no environment removed the one another job
