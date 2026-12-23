@@ -25,7 +25,7 @@
 //! repository is stored as the server stores its default one.
 
 use nrese_rdf::{Quad, Term};
-use nrese_reasoner::ReasoningMode;
+use nrese_reasoner::{ReasonerConfig, ReasoningMode};
 
 pub use nrese_store::catalog::{RepositoryRules, RepositorySettings};
 
@@ -153,7 +153,7 @@ pub fn from_config(
             text,
         });
         settings.reasoning = Some(ReasoningMode::Custom.as_str().to_owned());
-        settings.reasoner_config()?;
+        settings.reasoner_config(&ReasonerConfig::default())?;
         return Ok(settings);
     }
     if let Some(text) = inline_rules {
@@ -192,8 +192,9 @@ pub fn from_config(
         (mode, _) => mode,
     };
     settings.reasoning = mode.map(|mode| mode.as_str().to_owned());
-    // Checked now: a mistake in the rules fails the creation, with the rule it is in.
-    settings.reasoner_config()?;
+    // Checked now: a mistake in the rules fails the creation, with the rule it is in. Rules
+    // have a mode by here, so the server's reasoning doesn't matter to the check.
+    settings.reasoner_config(&ReasonerConfig::default())?;
     Ok(settings)
 }
 
@@ -285,7 +286,9 @@ mod tests {
         let inline = vec![quad("r", CONFIG_RULES, literal(rule))];
         let settings = from_config("x", &inline, RulesetFile::Read).unwrap();
         assert_eq!(settings.reasoning_mode(), Some(ReasoningMode::Custom));
-        assert!(settings.reasoner_config().unwrap().unwrap().rules.is_some());
+        let server = ReasonerConfig::default();
+        let reasoner = settings.reasoner_config(&server).unwrap().unwrap();
+        assert!(reasoner.rules.is_some());
         let with_ruleset = vec![
             quad("r", CONFIG_RULES, literal(rule)),
             quad(
