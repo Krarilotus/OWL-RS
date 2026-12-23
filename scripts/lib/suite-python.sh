@@ -23,7 +23,8 @@
 # by NRESE_PYTHON, never Windows' `python3`, which may be the Store's stub), aside, and moved into
 # place whole (suite_python_entry): a job that finds one there as it must be uses it without the
 # lock, and under the lock no other job's build is live, so what a killed job left (a
-# `.partial-*`, or one not as it must be) goes there, and one as it must be is never removed.
+# `.partial-*`, or one not as it must be) goes there, and one as it must be is never removed. Whoever asks
+# for one there marks it as used first (.last-used), a gate or not: the gates' sweep takes them by age.
 # Without the host's venv module's pip (Debian's python3-venv), pip comes
 # from its own bootstrap, into that environment only.
 
@@ -62,6 +63,7 @@ EOF
 # `MAKE PART ARG...` makes it aside, and it is moved into place whole once CHECK passes on PART.
 suite_python_entry() {
   local entry=$1 check=$2
+  [ ! -d "$entry" ] || echo "$EPOCHSECONDS" > "$entry/.last-used"
   "$check" "$entry" "${@:4}" && return
   mkdir -p "${entry%/*}" || return 1
   ns_locked "${entry%/*}/py.lock" suite_python_made "$@" || return 1

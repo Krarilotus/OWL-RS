@@ -757,6 +757,7 @@ harness() {
 # keeps an earlier tree's), and a host that can't install them fails that step by
 # name; the console is never passed unchecked (benches/suite/tests/test_console_step.py).
 console() {
+  echo "console: node $(node --version 2> /dev/null || echo none), npm at $(type -P npm || echo none)"
   step "console dependencies" npm --prefix apps/nrese-console ci --no-audit --no-fund
   [ "${results[-1]%% *}" = 0 ] || return 0
   step "console typecheck" npm --prefix apps/nrese-console run typecheck
