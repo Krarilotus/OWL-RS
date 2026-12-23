@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 
+use axum::extract::rejection::PathRejection;
 use axum::extract::{FromRequestParts, Path};
 use axum::http::request::Parts;
 
@@ -19,10 +20,15 @@ impl FromRequestParts<AppState> for Repository {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
-        let id = Path::<HashMap<String, String>>::from_request_parts(parts, state)
-            .await
-            .ok()
-            .and_then(|Path(params)| params.get("id").cloned());
+        let id = match Path::<HashMap<String, String>>::from_request_parts(parts, state).await {
+            // Only parameters read without an `id` mean the default repository: the router
+            // gives a route without parameters an empty list, so none at all is a fault here.
+            Ok(Path(mut params)) => params.remove("id"),
+            Err(PathRejection::MissingPathParams(_)) => {
+                return Err(ApiError::internal("the route has no path parameters"));
+            }
+            Err(rejection) => return Err(ApiError::bad_request(rejection.body_text())),
+        };
         match id {
             None => Ok(Self(state.clone())),
             Some(id) => state.for_repository(&id).map(Self),
