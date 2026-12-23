@@ -432,3 +432,10 @@ data: :a a :C ; :label "alpha" .
 query: SELECT ?s ?hit WHERE { VALUES ?s { :a } OPTIONAL { { ?s <http://jena.apache.org/text#query> "alpha" } UNION { VALUES ?s { :a } } ?x :p _:m . BIND(sameTerm(?s, ?x) AS ?z) ?s :p _:m } BIND(IF(BOUND(?z), :yes, :no) AS ?hit) }
 kept: ?s ?x
 hand: :yes :a | :yes :a
+
+name: a class every individual is in, asked of a node only a search binds, beside a node made one with a constant
+data: :a a :C ; :label "alpha" . :b :label "beta" . owl:Thing rdfs:subClassOf :T .
+query: SELECT ?g ?x WHERE { :a :p _:m . ?g <http://jena.apache.org/text#query> "alpha" ; :p _:m . ?x <http://jena.apache.org/text#query> "beta" ; a :T }
+oracle: SELECT ?g ?x WHERE { :a :p _:m . ?g <http://jena.apache.org/text#query> "alpha" ; :p _:m . ?x <http://jena.apache.org/text#query> "beta" }
+kept: ?g ?x
+hand: :a :b

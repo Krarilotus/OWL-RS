@@ -1386,6 +1386,57 @@ fn a_shared_label_takes_only_the_triples_connected_with_it() {
     }
 }
 
+/// Spec: SPARQL 1.1 §18.5 Join, within a query's memory: a search's node that the rewriting makes one
+/// with `:s7` leaves the triples on the search's score with its one hit. They give 100 rows; read
+/// without it, the nodes that share a hub make 200,000 pairs.
+#[test]
+fn a_node_made_one_with_a_constant_leaves_the_other_triples_with_the_search() {
+    let e = |name: &str| format!("<http://e/{name}>");
+    let owl = "http://www.w3.org/2002/07/owl#";
+    let mut nquads = format!(
+        "{c} <http://www.w3.org/2000/01/rdf-schema#subClassOf> _:r .\n\
+         _:r {TYPE} <{owl}Restriction> .\n_:r <{owl}onProperty> {p} .\n\
+         _:r <{owl}someValuesFrom> <{owl}Thing> .\n{z} {p} {z} .\n",
+        c = e("C"),
+        p = e("p"),
+        z = e("z"),
+    );
+    for i in 0..2000 {
+        let (node, hub) = (e(&format!("s{i}")), e(&format!("h{}", i % 20)));
+        let word = if i == 7 { "rare" } else { "common" };
+        // The one hit's score is 1.
+        let value = if i == 7 { 1 } else { i + 2 };
+        nquads.push_str(&format!(
+            "{node} {TYPE} {} .\n{node} {} \"{word}\" .\n{node} {} {hub} .\n{node} {} \
+             \"{value}\"^^<http://www.w3.org/2001/XMLSchema#double> .\n",
+            e("C"),
+            e("label"),
+            e("link"),
+            e("value"),
+        ));
+    }
+    let engine = engine(&nquads);
+    let query = parse(
+        "SELECT ?g ?t WHERE { :s7 :p _:m . ?g luc:idx \"rare\" ; luc:score ?r ; :p _:m .
+            ?s :value ?r . ?s :link ?k . ?t :link ?k }",
+    )
+    .unwrap();
+    for as_written in [false, true] {
+        let options = QueryOptions {
+            ql: ql(true),
+            as_written,
+            resources: nrese_sparql::Resources {
+                memory: nrese_exec::Envelope::new(Some(4 << 20), None),
+                ..Default::default()
+            },
+            ..QueryOptions::default()
+        };
+        let answer = evaluate(&engine.snapshot(), &query, &options)
+            .unwrap_or_else(|e| panic!("as_written={as_written}: {e}"));
+        assert_eq!(answer.rows.len(), 100, "as_written={as_written}");
+    }
+}
+
 const RECORDS: &str = include_str!("ql_pattern/records.txt");
 
 /// Spec: the settings differential's QL records answer their oracle's rows, each on its
