@@ -388,9 +388,7 @@ fn oracle_form(text: &str, kept: &[&str]) -> String {
         for v in vars {
             out.insert_str(
                 close,
-                &format!(
-                    "FILTER(!BOUND({v}) || isBLANK({v}) || !STRSTARTS(STR({v}), \"{ANONYMOUS}\")) "
-                ),
+                &format!("FILTER(COALESCE(!STRSTARTS(STR({v}), \"{ANONYMOUS}\"), true)) "),
             );
         }
     }

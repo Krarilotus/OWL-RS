@@ -13,6 +13,7 @@
 //! variables, the others existential. There an answer it misses can make an answer of the
 //! query wrong: its incompleteness makes the query's answers `unsound`.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use nrese_engine::{GraphSelector, QuadPattern, ReadModel, Snapshot, TermId};
@@ -91,14 +92,48 @@ impl Outer {
         let mut bound = HashSet::new();
         let mut certain = HashSet::new();
         for pattern in patterns {
-            pattern.on_in_scope_variable(|v| {
+            as_bound(pattern, false).on_in_scope_variable(|v| {
                 bound.insert(v.clone());
             });
-            certain.extend(super::pushdown::certain(pattern));
+            certain.extend(super::pushdown::certain(&as_bound(pattern, true)));
         }
         let maybe = bound.difference(&certain).cloned().collect();
         Self { bound, maybe }
     }
+}
+
+/// `pattern` with each search it holds as what it binds in every row; `certain`: without the
+/// triples that aren't [`free`], which may bind nothing once values are put in.
+fn as_bound(pattern: &GraphPattern, certain: bool) -> Cow<'_, GraphPattern> {
+    let searches = pattern.find_local(|n| match n {
+        Node::Pattern(GraphPattern::Bgp { patterns }) => {
+            patterns.iter().any(|t| !plain(t)).then_some(())
+        }
+        _ => None,
+    });
+    if searches.is_none() {
+        return Cow::Borrowed(pattern);
+    }
+    let mut copy = pattern.clone();
+    let mut stack = vec![NodeMut::Pattern(&mut copy)];
+    while let Some(node) = stack.pop() {
+        if let NodeMut::Pattern(p) = node {
+            if let GraphPattern::Bgp { patterns } = p {
+                let (own, bound) = super::search::taken(patterns);
+                let kept: Vec<bool> = match certain {
+                    true => free(patterns),
+                    false => own.into_iter().map(|own| !own).collect(),
+                };
+                let mut kept = kept.into_iter();
+                patterns.retain(|_| kept.next() == Some(true));
+                let nil = rdf::NIL.into_owned();
+                let binds = |v: Variable| TriplePattern::new(v.clone(), nil.clone(), v);
+                patterns.extend(bound.into_iter().map(binds));
+            }
+            stack.extend(p.children_mut());
+        }
+    }
+    Cow::Owned(copy)
 }
 
 /// Every variable `pattern` mentions.
@@ -245,8 +280,7 @@ fn drop_loops(inputs: &mut Vec<GraphPattern>) {
 /// Brings the triples connected with a label on both sides of the group's `BIND`s to one side:
 /// those after them before, unless they name a variable the `BIND`s bind or may read unbound;
 /// else those before them after, unless the `BIND`s read a variable of theirs. Not across an
-/// expression that draws, which has a value for each solution before it. A search binds what it
-/// says ([`super::search::taken`]), not what its triples name.
+/// expression that draws, which has a value for each solution before it.
 fn across_bind(inputs: &mut Vec<GraphPattern>, labels: &HashSet<Variable>) {
     let [GraphPattern::Extend { inner, bindings }, after @ ..] = &mut inputs[..] else {
         return;
@@ -270,22 +304,7 @@ fn across_bind(inputs: &mut Vec<GraphPattern>, labels: &HashSet<Variable>) {
     if both.is_empty() || bindings.iter().any(|(_, e)| draws(e)) {
         return;
     }
-    let mut sure = (**inner).clone();
-    let mut stack = vec![NodeMut::Pattern(&mut sure)];
-    while let Some(node) = stack.pop() {
-        if let NodeMut::Pattern(p) = node {
-            if let GraphPattern::Bgp { patterns } = p {
-                let (own, bound) = super::search::taken(patterns);
-                let mut own = own.into_iter();
-                patterns.retain(|_| own.next() == Some(false));
-                let nil = rdf::NIL.into_owned();
-                let binds = |v: Variable| TriplePattern::new(v.clone(), nil.clone(), v);
-                patterns.extend(bound.into_iter().map(binds));
-            }
-            stack.extend(p.children_mut());
-        }
-    }
-    let certain = super::pushdown::certain(&sure);
+    let certain = super::pushdown::certain(&as_bound(inner, true));
     let mut late: HashSet<Variable> = bindings.iter().map(|(v, _)| v.clone()).collect();
     late.extend(bindings.iter().flat_map(|(_, e)| used(e)));
     late.retain(|v| !certain.contains(v));
@@ -413,29 +432,50 @@ fn is_written(pattern: &GraphPattern) -> bool {
         if variables.first() == Some(&internal::variable("written", 0)))
 }
 
-/// Whether `t` may stand in another pattern of its group where no search takes it: not a
-/// statement in a search's vocabulary, which a search there could take, nor one with a variable
-/// predicate, into which a search may be put.
+/// Whether `t` is no statement in a search's vocabulary, nor one with a variable predicate.
 fn plain(t: &TriplePattern) -> bool {
     matches!(&t.predicate, NamedNodePattern::NamedNode(p)
         if !super::search::names_search(p.as_str()))
 }
 
-/// The triples of a pattern that stay in it, those its searches take among them, and those that
-/// may move.
-fn parted(patterns: Vec<TriplePattern>) -> (Vec<TriplePattern>, Vec<TriplePattern>) {
-    let mut own = super::search::taken(&patterns).0.into_iter();
-    (patterns.into_iter()).partition(|t| own.next() == Some(true) || !plain(t))
+/// Which of `patterns`' triples are free: no search takes them ([`super::search::taken`]), nor
+/// could one once values are put in for variables (a `LATERAL`'s, after the rewriting), which
+/// may make a call of a triple that isn't [`plain`], with its options and lists. Only a free
+/// triple may stand in another pattern of its group, is known to bind what it names, and may
+/// have its blank nodes written as variables.
+fn free(patterns: &[TriplePattern]) -> Vec<bool> {
+    let own = super::search::taken(patterns).0;
+    let open = (patterns.iter().zip(&own)).any(|(t, own)| !own && !plain(t));
+    let cell = |t: &TriplePattern| {
+        matches!(&t.predicate, NamedNodePattern::NamedNode(p)
+            if [rdf::FIRST, rdf::REST].contains(&p.as_ref()))
+    };
+    let free = (patterns.iter().zip(own)).map(|(t, own)| !own && plain(t) && !(open && cell(t)));
+    free.collect()
 }
 
-/// Whether an end of the triple at a place in `patterns` takes part in their joins: of a triple a
-/// search takes, only what the search binds. A list's nodes don't, nor a slot it leaves unbound.
-fn joins(patterns: &[TriplePattern]) -> impl Fn(usize, &TermPattern) -> bool + use<> {
+/// The ends of `patterns`' triples that take part in its joins, each with whether its triple is
+/// [`free`]: of what a search takes only what it binds, no node of a list, nor a slot it leaves
+/// unbound.
+fn ends(patterns: &[TriplePattern]) -> Vec<(bool, &TermPattern)> {
     let (own, bound) = super::search::taken(patterns);
-    move |at, end| match end {
-        TermPattern::BlankNode(b) => !own[at] || bound.contains(&internal::blank_variable(b)),
+    let binds = |end: &TermPattern| match end {
+        TermPattern::BlankNode(b) => bound.contains(&internal::blank_variable(b)),
         _ => true,
-    }
+    };
+    (patterns.iter().zip(own).zip(free(patterns)))
+        .flat_map(|((t, own), free)| [&t.subject, &t.object].map(|end| (own, free, end)))
+        .filter(|(own, _, end)| !own || binds(end))
+        .map(|(_, free, end)| (free, end))
+        .collect()
+}
+
+/// The triples of a pattern that stay in it, and the free ones, which may move.
+fn parted(patterns: Vec<TriplePattern>) -> (Vec<TriplePattern>, Vec<TriplePattern>) {
+    let mut free = free(&patterns).into_iter();
+    patterns
+        .into_iter()
+        .partition(|_| free.next() != Some(true))
 }
 
 /// The variables of `t`, its blank nodes as the ones they stand for.
@@ -459,11 +499,7 @@ fn shared_blanks(pattern: &GraphPattern) -> (HashSet<BlankNode>, HashSet<BlankNo
     pattern.find_local(|n| {
         let terms: Vec<&TermPattern> = match n {
             Node::Pattern(GraphPattern::Bgp { patterns }) => {
-                let joins = joins(patterns);
-                (patterns.iter().enumerate())
-                    .flat_map(|(at, t)| [(at, &t.subject), (at, &t.object)])
-                    .filter_map(|(at, end)| joins(at, end).then_some(end))
-                    .collect()
+                ends(patterns).into_iter().map(|(_, end)| end).collect()
             }
             Node::Pattern(GraphPattern::Path {
                 subject, object, ..
@@ -525,13 +561,11 @@ fn as_variables(pattern: &mut GraphPattern, shared: &HashSet<BlankNode>) {
             NodeMut::Pattern(p) => {
                 match p {
                     GraphPattern::Bgp { patterns } => {
-                        let joins = joins(patterns);
-                        for (at, t) in patterns.iter_mut().enumerate() {
-                            for end in [&mut t.subject, &mut t.object] {
-                                if joins(at, end) {
-                                    term(end, shared);
-                                }
-                            }
+                        // A search tells a blank node from a variable: its triples stay.
+                        let free = free(patterns);
+                        for (t, _) in patterns.iter_mut().zip(free).filter(|(_, free)| *free) {
+                            term(&mut t.subject, shared);
+                            term(&mut t.object, shared);
                         }
                     }
                     GraphPattern::Path {
@@ -616,7 +650,11 @@ impl Rewriter<'_> {
             _ => {}
         }
         match pattern {
-            P::Bgp { patterns } => self.bgp(patterns, needed, set),
+            // A shared label is needed: the mention may be a search's blank node.
+            P::Bgp { patterns } => {
+                let needed = &needed.with(self.named.iter().cloned());
+                self.bgp(patterns, needed, set)
+            }
             // Each input needs what the others mention.
             P::Join { inputs } => {
                 let mentions: Vec<Vec<Variable>> = inputs.iter().map(mentioned).collect();
@@ -1425,8 +1463,20 @@ impl Rewriter<'_> {
 
     /// The pattern as a conjunctive query, and the term each of its variables stands for.
     fn query(&self, patterns: &[TriplePattern], needed: &Needed) -> (Cq, Vec<TermPattern>) {
+        // What a search takes, or could, stays as written, its blank nodes too: the rest of the
+        // pattern names them as the variables they stand for.
+        let free = free(patterns);
+        let stands = |t: &TermPattern| match t {
+            TermPattern::BlankNode(b) => Some(internal::blank_variable(b)),
+            _ => None,
+        };
+        let kept: HashSet<Variable> = (ends(patterns).into_iter())
+            .filter_map(|(free, end)| stands(end).filter(|_| !free))
+            .collect();
         let mut terms: Vec<TermPattern> = Vec::new();
         let var = |t: &TermPattern, terms: &mut Vec<TermPattern>| -> u32 {
+            let kept = stands(t).filter(|v| kept.contains(v));
+            let t = &kept.map_or_else(|| t.clone(), Into::into);
             match terms.iter().position(|x| x == t) {
                 Some(at) => at as u32,
                 None => {
@@ -1451,16 +1501,14 @@ impl Rewriter<'_> {
                     TermPattern::Triple(_) => None,
                 }
             };
-            let s = term(&triple.subject, &mut terms);
-            let o = term(&triple.object, &mut terms);
+            let [s, o] = [&triple.subject, &triple.object]
+                .map(|end| free[n].then(|| term(end, &mut terms)).flatten());
             // `rdf:type` by its IRI: a store with no type statement has no id for it, and its
             // class atoms still read the schema (`⊤ ⊑ A`, no data).
             let typed = matches!(&triple.predicate,
                 NamedNodePattern::NamedNode(p) if p.as_str() == RDF_TYPE);
-            // A search the query writes is kept as written, whatever the schema says of its
-            // predicate (`search::names_search`).
             let predicate = match &triple.predicate {
-                NamedNodePattern::NamedNode(p) if super::search::names_search(p.as_str()) => None,
+                _ if !free[n] => None,
                 // A property with no dictionary id in this version: whether a hazard reaches
                 // it is the concern's, as for any other ([`Self::bgp`]).
                 NamedNodePattern::NamedNode(p) => Some(self.constant(Term::NamedNode(p.clone()))),
@@ -1472,7 +1520,9 @@ impl Rewriter<'_> {
                 _ => {
                     let mut vars = Vec::new();
                     for t in [&triple.subject, &triple.object] {
-                        if matches!(t, TermPattern::Variable(_) | TermPattern::BlankNode(_)) {
+                        // Not a blank node a search doesn't join on.
+                        let joins = |v| free[n] || kept.contains(&v);
+                        if matches!(t, TermPattern::Variable(_)) || stands(t).is_some_and(joins) {
                             vars.push(var(t, &mut terms));
                         }
                     }
@@ -1501,7 +1551,7 @@ impl Rewriter<'_> {
             .map(|t| match t {
                 // Confined to this pattern: a shared one is a variable by now (`shared_blanks`).
                 TermPattern::BlankNode(_) => true,
-                TermPattern::Variable(v) => !needed.contains(v),
+                TermPattern::Variable(v) => !needed.contains(v) && !kept.contains(v),
                 _ => false,
             })
             .collect();
@@ -1525,6 +1575,7 @@ impl Rewriter<'_> {
         cq: &Cq,
     ) -> GraphPattern {
         let merged = |v: u32| branch.merged.iter().find(|(m, _)| *m == v).map(|(_, t)| *t);
+        let free = free(patterns);
         let mut triples = Vec::new();
         let mut unions = Vec::new();
         // Terms that must be individuals: no literal (`Part::Top`); and the predicates kept
@@ -1554,9 +1605,12 @@ impl Rewriter<'_> {
                     _ => {}
                 },
                 Part::Atom(Atom::Other(n, _)) => {
-                    // Kept as written, with the variables this branch made one replaced.
+                    // Kept as written, with the variables this branch made one replaced; but no
+                    // blank node a search reads.
+                    let read = !free[*n];
                     let replace = |t: &TermPattern| -> TermPattern {
-                        match names.terms.iter().position(|x| x == t) {
+                        let blank = read && matches!(t, TermPattern::BlankNode(_));
+                        match names.terms.iter().position(|x| x == t && !blank) {
                             Some(v) => match merged(v as u32) {
                                 Some(to) => self.term(to, names),
                                 None => names.term(v as u32),

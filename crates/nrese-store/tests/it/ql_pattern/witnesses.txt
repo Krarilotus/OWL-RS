@@ -347,6 +347,30 @@ query: SELECT ?g ?hit ?n WHERE { ?l <http://www.bigdata.com/rdf/search#search> "
 kept: ?g ?n
 hand: :a :no :a
 
+name: a label on both sides of a BIND that reads an output of a search a LATERAL makes
+data: :a a :C ; :link :z . :s :label "alpha", "beta" ; :tag :t ; rdf:first :wrong ; rdf:rest rdf:nil .
+query: SELECT ?hit ?n WHERE { VALUES ?q { "alpha" } LATERAL { ?l <http://www.bigdata.com/rdf/search#search> ?q ; <http://www.bigdata.com/rdf/search#rank> ?g, ?r . :a :link _:m . BIND(IF(BOUND(?g), :yes, :no) AS ?hit) ?g :link _:m } ?n :p [] }
+kept: ?n
+hand: :no :a
+
+name: a label that one search binds and another has as its list
+data: :a a :C ; :link :z . :s :label "alpha", "beta" ; :tag :t ; rdf:first :wrong ; rdf:rest rdf:nil .
+query: SELECT ?x ?n WHERE { _:h <http://www.w3.org/1999/02/22-rdf-syntax-ns#first> ?x ; <http://www.w3.org/1999/02/22-rdf-syntax-ns#rest> <http://www.w3.org/1999/02/22-rdf-syntax-ns#nil> ; <http://jena.apache.org/text#query> "alpha" . (_:h) <http://jena.apache.org/text#query> "beta" . VALUES ?v { 1 } _:h :tag :t . VALUES ?k { 1 } ?n :p [] }
+kept: ?x ?n
+hand: :a :s
+
+name: a label for the scores of two searches, which take none
+data: :a a :C ; :link :z . :s :label "alpha", "beta" ; :tag :t ; rdf:first :wrong ; rdf:rest rdf:nil .
+query: SELECT ?s ?n WHERE { ?s <http://www.ontotext.com/owlim/lucene#idx> "alpha" ; <http://www.ontotext.com/owlim/lucene#score> _:m . VALUES ?v { 1 } ?s <http://www.ontotext.com/owlim/lucene#idx> "alpha" ; <http://www.ontotext.com/owlim/lucene#score> _:m . VALUES ?k { 1 } ?n :p [] }
+kept: ?s ?n
+hand: none
+
+name: a variable a search leaves unbound, in a NOT EXISTS
+data: :a a :C ; :link :z . :s :label "alpha", "beta" ; :tag :t ; rdf:first :wrong ; rdf:rest rdf:nil .
+query: SELECT ?l WHERE { ?l <http://www.bigdata.com/rdf/search#search> "alpha", ?g . FILTER NOT EXISTS { :a :p ?g . VALUES ?v { 1 } ?n :p [] } }
+kept: ?l
+hand: none
+
 name: a label on both sides of a BIND that reads what a search certainly binds, in an OPTIONAL
 data: :a a :C ; :label "alpha" .
 query: SELECT ?s ?hit WHERE { VALUES ?s { :a } OPTIONAL { { ?s <http://jena.apache.org/text#query> "alpha" } UNION { VALUES ?s { :a } } ?x :p _:m . BIND(sameTerm(?s, ?x) AS ?z) ?s :p _:m } BIND(IF(BOUND(?z), :yes, :no) AS ?hit) }
