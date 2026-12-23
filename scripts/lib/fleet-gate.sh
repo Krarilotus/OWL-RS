@@ -353,7 +353,8 @@ case $verdict in
     sed -n '/^=== summary/,$p' "$log"
     fleet_say "passed on ${verdict#passed }; its log: $log"
     # Where it passed; after a re-check, also the run it re-checked (its job and host).
-    echo "fleet:$fleet_id@${verdict#passed }${recheck:+ re-checking $recheck}" > "$where"
+    echo "fleet:$fleet_id@${verdict#passed }${recheck:+ re-checking $recheck}" > "$where" \
+      || no_verdict "where it ran, and in which lane, can't be written"
     exit 0
     ;;
   *)
