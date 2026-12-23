@@ -206,9 +206,13 @@ class Ratchet(unittest.TestCase):
         more = self.merge(train, self.commit({SRC + "z.rs": long(701)}, self.base))
         self.asks("large: a merge of its own", more, "large-file-lines\t+101", landing=self.base)
 
-    def test_a_reason_for_a_count_that_is_gone_covers_nothing_and_fails_nothing(self):
+    def test_a_reason_for_a_count_that_is_gone_is_said_to_be_no_longer_counted(self):
         out = self.passes("gone count", self.commit({reasons("x"): "file-steps\t+1\tan old reason\n"}, self.base))
-        self.assertRegex(out, r"covers nothing .*file-steps", "SPEC gone count: it is printed as such")
+        self.assertRegex(out, r"no longer counted: .*file-steps", "SPEC gone count: it is printed as such")
+        self.assertNotIn("covers nothing", out, "SPEC gone count: nothing is wrong with the line")
+        for slip in ("file-lines\t+1\ta slip", "file-steps\t+one\ta slip"):
+            out = self.passes("a slip", self.commit({reasons("x"): slip + "\n"}, self.base))
+            self.assertIn(slip, re.findall(r"covers nothing .*?tsv: (.*)", out), "SPEC a slip: it is told as one")
 
     def test_the_list_of_grounds_not_asked_may_only_shrink(self):
         held = self.commit({LIST: listed("raw: consistency", "raw: input")}, self.base)
@@ -229,6 +233,14 @@ class Ratchet(unittest.TestCase):
         self.passes("list: an entry leaves", self.commit({LIST: listed("raw: input")}, held))
         self.passes("list: the last entry leaves", self.commit({LIST: listed()}, held))
 
+    def test_the_list_is_judged_over_the_whole_landing(self):
+        held = self.commit({LIST: listed("raw: input")}, self.base)
+        adds = self.commit({LIST: listed("raw: input", "count: input")}, held)
+        code, out = self.ratchet(self.merge(held, adds), landing=held)
+        self.assertEqual((code, '+ "count: input"' in out), (1, True), f"SPEC list: an entry a landing adds\n{out}")
+        both = self.merge(self.merge(held, adds), self.commit({LIST: listed("raw: input")}, adds))
+        self.passes("list: the landing itself takes it out again", both, landing=held)
+
     def test_a_list_gone_or_unreadable_could_not_be_checked(self):
         held = self.commit({LIST: listed("raw: input")}, self.base)
         plain, built = listed("raw: input"), 'const GROUNDS_NOT_ASKED: [&str; 1] = [concat!("raw", ": input")];\n'
@@ -248,6 +260,19 @@ class Ratchet(unittest.TestCase):
         out = self.passes("list in neither", self.commit({LIST: named}, self.base))
         self.assertNotIn("GROUNDS_NOT_ASKED", out, "SPEC list in neither: nothing is asked or said")
 
+    def test_a_list_whose_text_git_lacks_could_not_be_checked(self):
+        # Its tree names the file, so it isn't absent; nothing but the landing's two ends needs the text.
+        source = self.git("mktree", "--missing", feed=f"100644 blob {'1' * 40}\tread_claim.rs\n")
+        lacks = self.git("fast-import", "--quiet", "--force", feed="\n".join((
+            "commit refs/heads/made", "mark :1", "committer t <t@t> 1700000000 +0000", "data 0", f"from {self.base}",
+            f"M 040000 {source} {LIST.rpartition('/')[0]}", "", "get-mark :1", "")))
+        lists, quiet = (self.commit(files, self.base) for files in ({LIST: listed("raw: input")}, {"a.txt": "a\n"}))
+        for name, base, package, held in (("base", lacks, lists, lists), ("tip", self.base, quiet, lacks)):
+            with self.subTest(name):
+                tip = self.git("commit-tree", f"{held}^{{tree}}", "-p", base, "-p", package, "-m", "merge")
+                code, out = self.ratchet(tip, landing=base)
+                self.assertEqual((code, "could not check" in out), (2, True), f"SPEC list lacking {name}\n{out}")
+
     def test_in_a_train_one_packages_saving_does_not_cover_anothers_growth(self):
         saves = self.commit({SRC + "old.rs": None}, self.base)
         grows = self.commit({SRC + "x.rs": grown(1)}, self.base)
@@ -256,6 +281,52 @@ class Ratchet(unittest.TestCase):
         out = self.asks("train", self.merge(first, grows), "lint-exceptions\t+1", landing=self.base)
         self.assertIn(SRC + "x.rs", out)
         self.assertIn("in the package, before its merge", out, "SPEC train: a reason on top would be another step's")
+
+    def test_two_packages_that_add_to_one_shared_file_land_in_either_order(self):
+        # Each passes line 600 of side.rs by itself, with 8 and 18 counted lines; together they bring 38.
+        start = self.commit({SRC + "side.rs": long(588)}, self.base)
+        self.on_line(start)
+        one, two = (self.commit({SRC + "side.rs": side, f"{SRC}{name}.rs": long(700),
+                                 reasons(name): f"large-file-lines\t+{n}\twhat its lead saw\n"}, start)
+                    for name, side, n in (("one", "// one\n" * 20 + long(588), 108),
+                                          ("two", long(588) + "// two\n" * 30, 118)))
+        for tip in (one, two):
+            self.passes("together: each by itself", tip)
+        for order in ((one, two), (two, one)):
+            with self.subTest(first="one" if order[0] == one else "two"):
+                self.passes("together", self.merge(start, *order), landing=start)
+
+    def test_growth_without_a_reason_is_stopped_at_any_place_in_a_landing(self):
+        quiet = [self.commit({f"{name}.txt": "x\n"}, self.base) for name in "ab"]
+        grows = self.commit({SRC + "x.rs": grown(1)}, self.base)
+        for place in range(3):
+            with self.subTest(place=place):
+                train = self.merge(self.base, *quiet[:place], grows, *quiet[place:])
+                self.asks("any place", train, "lint-exceptions\t+1", landing=self.base)
+
+    def test_a_package_that_holds_another_of_its_landing_brings_that_ones_reason_along(self):
+        inner = self.commit({SRC + "x.rs": grown(1), reasons("x"): WHY}, self.base)
+        outer = self.commit({SRC + "y.rs": grown(1), reasons("y"): WHY}, inner)
+        self.passes("holds another", self.merge(self.base, inner, outer), landing=self.base)
+        bare = self.commit({SRC + "y.rs": grown(1)}, inner)
+        self.asks("holds another", self.merge(self.base, inner, bare), "lint-exceptions\t+1", landing=self.base)
+        strips = self.commit({reasons("x"): None}, inner)
+        self.asks("keeps the other's growth, not its reason", self.merge(self.base, inner, strips),
+                  "lint-exceptions\t+1", landing=self.base)
+
+    def test_in_a_merge_of_several_packages_each_is_judged_by_itself(self):
+        one, two = (self.commit({SRC + name: long(680)}, self.base) for name in ("x.rs", "y.rs"))
+        quiet, grows = (self.commit(files, self.base) for files in ({"a.txt": "a\n"}, {SRC + "z.rs": long(701)}))
+        for tips in ((one, two, quiet), (grows, one, two), (one, grows, two), (one, two, grows)):
+            with self.subTest(grows=tips.index(grows) if grows in tips else None):
+                self.git("checkout", "-q", "--detach", self.base)
+                self.git("merge", "-q", "--no-ff", "-m", "merge", *tips)
+                merged = self.git("rev-parse", "HEAD")
+                self.assertEqual(self.git("show", "-s", "--format=%P", merged).split(), [self.base, *tips])
+                if grows in tips:
+                    self.asks("several", merged, "large-file-lines\t+101", landing=self.base)
+                else:
+                    self.passes("several", merged, landing=self.base)
 
     def test_in_a_landing_the_plain_commits_between_two_merges_are_one_step(self):
         side = self.commit({"side.txt": "side\n"}, self.base)
@@ -286,11 +357,27 @@ class Ratchet(unittest.TestCase):
     def test_a_package_is_judged_from_where_it_left_the_line(self):
         self.on_line(self.commit({SRC + "old.rs": None}, self.base))
         self.passes("behind the line", self.commit({"a.txt": "a\n"}, self.base))
+        landed = self.merge(self.base, self.commit({SRC + "l.rs": grown(1)}, self.base))
+        self.on_line(self.merge(landed, self.commit({"old.txt": "an older package\n"}, self.base)))
+        self.passes("an older package landed since", self.commit({"a.txt": "a\n"}, landed))
         self.on_line(self.base)
         self.commit({SRC + "old.rs": None}, self.base)  # its first push; the second brings the file back
         out = self.passes("pushed twice", self.commit({SRC + "old.rs": grown(1)}))
         self.assertIn(self.base[:7], out, "SPEC the base is named")
         self.assertIn(self.git("show", "-s", "--format=%cs", self.base), out, "SPEC with its date")
+
+    def test_a_package_that_landed_in_part_is_not_asked_for_what_others_landed(self):
+        # It has two best common ancestors with the line. Seen from `part`, the others' growth looks like its own.
+        part = self.merge(self.base, self.commit({SRC + "x.rs": grown(1), reasons("x"): WHY}, self.base))
+        others = self.commit({SRC + "y.rs": grown(1)}, self.base)
+        merged, line = self.merge(part, others), self.merge(others, part)
+        self.on_line(line)
+        self.assertEqual(set(self.git("merge-base", "--all", merged, line).split()), {part, others})
+        quiet, grows = (self.commit(files, merged) for files in ({"a.txt": "a\n"}, {SRC + "z.rs": grown(2)}))
+        self.assertIn(f"from {others[:7]}", self.passes("in part", quiet), "SPEC in part: the start")
+        self.asks("in part, its own growth", grows, "lint-exceptions\t+2")
+        self.passes("in part, landed", self.merge(line, quiet), landing=line)
+        self.asks("in part, landed, its own growth", self.merge(line, grows), "lint-exceptions\t+2", landing=line)
 
     def test_two_packages_with_one_reason_text_both_count(self):
         one = self.commit({SRC + "x.rs": grown(1), reasons("x"): WHY}, self.base)

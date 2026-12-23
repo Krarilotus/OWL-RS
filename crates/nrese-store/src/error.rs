@@ -238,8 +238,7 @@ impl StoreError {
         )
     }
 
-    /// For a load that is installed but whose quarantine record couldn't be kept: its
-    /// revision and why.
+    /// The revision of an installed load whose quarantine record couldn't be kept, and why.
     pub fn unkept_quarantine(&self) -> Option<(u64, &crate::quarantine::QuarantineCommitError)> {
         match self {
             Self::Installed { revision, cause } => match &**cause {

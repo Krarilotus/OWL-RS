@@ -276,7 +276,6 @@ impl Engine {
         stop: &nrese_exec::stop::StopSource,
         mut certificate: impl FnMut() -> Option<super::Certificate>,
     ) -> EngineResult<Applied> {
-        // It asks the log for every answer: an empty or all-skipped one appends nothing.
         let _slot = self.admit_writer()?;
         let shared = &self.inner.shared;
         if shared.dictionary.raised() {

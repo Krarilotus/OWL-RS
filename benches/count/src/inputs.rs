@@ -41,28 +41,46 @@ pub fn chain(classes: usize, members: usize) -> Vec<String> {
         .collect()
 }
 
+pub fn node(n: usize) -> String {
+    iri(format!("n{n}"))
+}
+
 /// A ring where each node knows the next two, and every third node is known by the second after it,
 /// which closes a triangle.
 pub fn ring(nodes: usize) -> Vec<String> {
-    let node = |n: usize| iri(format!("n{}", n % nodes));
-    let knows = |a: usize, b: usize| triple(&node(a), &iri("knows"), &node(b));
+    let knows = |a: usize, b: usize| triple(&node(a), &iri("knows"), &node(b % nodes));
     (0..nodes)
         .flat_map(|a| [knows(a, a + 1), knows(a, a + 2)])
         .chain((0..nodes).step_by(3).map(|a| knows(a + 2, a)))
         .collect()
 }
 
-/// The ring's triangles, sorted, for seven nodes or more, a multiple of three: a, a + 1, a + 2 from
-/// every third node a, each from its three corners. No other three steps of +1, +2 and -2 come back
-/// to their start.
-pub fn triangles(nodes: usize) -> Vec<[String; 3]> {
-    let node = |n: usize| iri(format!("n{n}"));
-    let mut rows: Vec<_> = (0..nodes)
+/// The ring's triangles, for seven nodes or more, a multiple of three: a, a + 1, a + 2 from every
+/// third node a, each from its three corners. No other three steps of +1, +2 and -2 come back to
+/// their start.
+pub fn triangles(nodes: usize) -> Vec<Vec<usize>> {
+    (0..nodes)
         .step_by(3)
         .flat_map(|a| [[a, a + 1, a + 2], [a + 1, a + 2, a], [a + 2, a, a + 1]])
-        .map(|row| row.map(node))
-        .collect();
-    rows.sort();
+        .map(Vec::from)
+        .collect()
+}
+
+/// The ring's paths of two steps, for as many nodes. Of each three nodes in a row the first is known
+/// by three and knows two, the second by two and two, the third by two and three: 6 + 4 + 6 paths.
+pub fn two_steps(nodes: usize) -> Vec<Vec<usize>> {
+    let mut rows = Vec::new();
+    for b in 0..nodes {
+        let (mut from, mut to) = (vec![b + nodes - 1, b + nodes - 2], vec![b + 1, b + 2]);
+        match b % 3 {
+            0 => from.push(b + 2),
+            1 => {}
+            _ => to.push(b - 2),
+        }
+        for a in from {
+            rows.extend(to.iter().map(|c| vec![a % nodes, b, c % nodes]));
+        }
+    }
     rows
 }
 

@@ -90,7 +90,8 @@ fact within the classes the remaining equalities make, and what the other rules 
 in one step, to a fixpoint). Over a stack kept over representatives (compact mode) a
 split is always rebuilt: the delta executor reads the old classes through the expanded
 view, and translating its result into the split classes misses copies when a commit
-splits and merges at once (the differential test found it on about a third of 60 seeds), so
+splits and merges at once (the differential test found it on about a third of 60 seeds on
+12 October 2026), so
 the policy knows that any delta plan there ends in a rebuild and skips it. The backend
 itself (origins, the forest, B/F re-validation, the representative view for the delta
 executor, which lets compact mode recompute a part too) is B3b.

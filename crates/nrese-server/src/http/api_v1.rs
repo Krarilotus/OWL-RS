@@ -1015,12 +1015,14 @@ pub async fn import(
                 }
                 ImportIssue::Load(_) => after_load(&progress, "send", None)
                     .map_or_else(super::effect::unknown, ApiError::internal),
-                ImportIssue::Both(load, reasoning) => {
-                    ApiError::internal(both_failed(load, reasoning, &progress, "send"))
-                }
+                ImportIssue::Both(failed, reasoning) => ApiError::internal(
+                    both_failed(failed, reasoning, "send") + &progress.repaired_note(),
+                ),
                 ImportIssue::Settle { quarantined, error } => {
-                    rebuild_failed(&progress, quarantined.as_deref(), error, "send")
-                        .map_or_else(|| error.clone().into(), ApiError::internal)
+                    match rebuild_failed(load, quarantined.as_deref(), error, "send") {
+                        Some(told) => ApiError::internal(told + &progress.repaired_note()),
+                        None => error.clone().into(),
+                    }
                 }
             };
             error.render(Some(PublicationEffect::Import(load)))
@@ -1048,32 +1050,29 @@ fn after_load(
     ))
 }
 
-/// What a client is told of an installed `load` that failed later, and of its `reasoning`,
-/// which failed too.
+/// What a client is told of an installed `load` and of its `reasoning`, which both failed later.
 fn both_failed(
     load: &nrese_store::StoreError,
     reasoning: &crate::repositories::CatalogError,
-    progress: &LoadProgress,
     retry: &str,
 ) -> String {
     let then = format!(" Reasoning failed: {reasoning}.");
-    let told = match load.unkept_quarantine() {
+    match load.unkept_quarantine() {
         Some((revision, reason)) => reason.published_message(revision, &then, retry),
         None => format!("the load was {load}.{then} Don't {retry} it again."),
-    };
-    told + &progress.repaired_note()
+    }
 }
 
-/// What a client is told of a load that is done and whose rebuild failed with `error`.
+/// What a client is told of a `load` that is done and whose rebuild failed with `error`.
 /// `None`: it changed nothing and quarantined nothing, so the rebuild's error is all there is
 /// to tell, and the import may be sent again.
 fn rebuild_failed(
-    progress: &LoadProgress,
+    load: WriteEffect,
     quarantined: Option<&str>,
     error: &crate::repositories::CatalogError,
     retry: &str,
 ) -> Option<String> {
-    let done = match (progress.load_effect().revision(), quarantined) {
+    let done = match (load.revision(), quarantined) {
         (Some(revision), _) => format!("the load completed at published revision {revision}."),
         (None, Some(id)) => format!(
             "the load changed no data. The statements it couldn't read are listed under load ID {id}."
@@ -1081,8 +1080,7 @@ fn rebuild_failed(
         (None, None) => return None,
     };
     Some(format!(
-        "{done} Reasoning failed: {error}. Don't {retry} it again.{}",
-        progress.repaired_note()
+        "{done} Reasoning failed: {error}. Don't {retry} it again."
     ))
 }
 
@@ -1226,11 +1224,11 @@ fn start_import(
                     }
                 }),
             },
-            Err(ImportIssue::Both(load, reasoning)) => Err(JobFailure::Failed(both_failed(
-                &load, &reasoning, progress, retry,
-            ))),
+            Err(ImportIssue::Both(load, reasoning)) => {
+                Err(JobFailure::Failed(both_failed(&load, &reasoning, retry)))
+            }
             Err(ImportIssue::Settle { quarantined, error }) => Err(JobFailure::Failed(
-                rebuild_failed(progress, quarantined.as_deref(), &error, retry)
+                rebuild_failed(load, quarantined.as_deref(), &error, retry)
                     .unwrap_or_else(|| error.to_string()),
             )),
         };
