@@ -352,9 +352,19 @@ pub struct Rule {
     pub body: Vec<Atom>,
     pub guards: Vec<Guard>,
     pub head: Head,
+    /// Its place among its program's rules, which tells rules of one name apart; `None` for
+    /// one of no program's text (a list axiom's).
+    pub source: Option<u32>,
 }
 
+/// What tells a rule from every other: its name, and its place in the program's text.
+pub(crate) type RuleId<'r> = (&'r str, Option<u32>);
+
 impl Rule {
+    pub(crate) fn id(&self) -> RuleId<'_> {
+        (&self.name, self.source)
+    }
+
     /// Whether the rule format holds it: at most [`crate::eval::MAX_RULE_ATOMS`] atoms in its
     /// body, and in its conclusion beside a body.
     pub fn fits(&self) -> bool {
@@ -388,10 +398,12 @@ pub type Triple = [u64; 3];
 
 pub use super::violations::Violations;
 
-/// A consistency rule that fired: its name and the bindings of its variables.
+/// A consistency rule that fired: its name, its place in the program ([`Rule::source`]; `None`
+/// for a list axiom's rule and the datatype checks) and the bindings of its variables.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Violation {
     pub rule: String,
+    pub source: Option<u32>,
     pub bindings: Vec<u64>,
 }
 
@@ -552,6 +564,7 @@ fn parse_rule(name: &str, source: &str, vocabulary: &mut impl Vocabulary) -> Res
         body,
         guards,
         head,
+        source: None,
     })
 }
 

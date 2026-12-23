@@ -56,12 +56,8 @@ pub(super) fn as_written(text: &str) -> Option<Result<Term, TermTooDeep>> {
     }
     #[allow(clippy::disallowed_methods)] // a stored literal, read as it was stored
     let term = parse(text, |datatype| Some(Datatype::stored(datatype)))?;
-    let (mut object, mut depth) = (&term, 0);
-    while let Term::Triple(triple) = object {
-        (object, depth) = (&triple.object, depth + 1);
-    }
-    let holds = matches!(object, Term::Literal(literal)
-        if literal.language().is_none() && datatypes.contains(&literal.datatype()));
+    let holds = term.as_ref().holds_untagged();
+    let depth = nrese_rdf::triple_depth(term.as_ref());
     let refused = nrese_rdf::check_triple_depth(depth, nrese_rdf::MAX_TRIPLE_TERM_DEPTH).err();
     if holds && refused.is_none() {
         return Some(Ok(term));

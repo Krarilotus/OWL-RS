@@ -30,10 +30,10 @@ run unless one of the three above applies.
 
 ## Where it runs
 
-- **On gamergrill, through the fleet** (the default): a build job, then a run job, both written
-  by `verify.py jobs`. Read the fleet-jobs skill first: your own `FLEET_OWNER` and webhook, a
+- **On the checks host, through the fleet** (the default): a build job, then a run job, both written
+  by `verify.py jobs`, which takes the host from the private overlay's `[fleet]` list `verify`. Read the fleet-jobs skill first: your own `FLEET_OWNER` and webhook, a
   priority with its reason, stale jobs cancelled.
-- **Never on phuoc-yu**, and never to time anything: timings are recorded, never judged.
+- **Never on a timed host** (the fleet's configuration says which), and never to time anything: timings are recorded, never judged.
 - Builds and runs, the main PC's included, are fleet jobs within their admission and host grants.
 
 ## Run it through the fleet
@@ -52,7 +52,7 @@ run unless one of the three above applies.
    asks for 0.5 GB (the example scenarios peaked at 55 MiB): declare more with `--ram-gb` when
    your scenarios hold more data; every summary records the peak.
 3. **Submit both** (`fleet submit BUILD RUN`). The build is a debug `nrese-server` at the
-   server commit, made on gamergrill (fleet can't stage a binary onto a WSL host) in the host's
+   server commit, made on the checks host (fleet can't stage a binary onto a WSL host) in the host's
    one cache, shared with the gates (`~/fleet/cache/owlrs-gate/`), kept there in `bin-<sha12>/`
    and returned with `build.json`. A later build of the
    same commit only checks the binary's checksum. The run job comes after it: the self-test,

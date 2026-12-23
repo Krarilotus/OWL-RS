@@ -22,6 +22,8 @@
 # runs the commit's own scripts/lib/windows-job.ps1 and through it its scripts/check.sh windows.
 # MODE stack (LIST empty): the same job on the same hosts, running scripts/check.sh stack (the stack
 # guard in the release profile) in place of windows (windows-job.ps1's TIER argument). Never a merge gate.
+# NRESE_GATE_BORROW: the gate may run in the host's other lane when its own is taken (gate-job.sh); a
+# landing's or main's job isn't told (gate-key.sh may_borrow), so it waits for its own.
 # NRESE_GATE_HOSTS: only these hosts. It follows the job and reads its result: valid only when it
 # is for TREE, LIST_HASH, this tier and IDENTITY (the toolchain and the flags,
 # scripts/lib/gate-key.sh) and left no tracked file changed; for windows also only when the suite
@@ -49,7 +51,8 @@
 # 75 no verdict: no FLEET_OWNER, the fleet refused or didn't answer, no host started it within
 # NRESE_GATE_START_S (default 180 s; again after a host stopped it; longer while the fleet expects it
 # to start in time for the tier's estimate to end within the limit), it ran past NRESE_GATE_MAX_S
-# (default 10800 s), or its result is missing or for something else. The job is cancelled then,
+# (default 10800 s), or its result is missing or for something else. For push without a terminal the
+# defaults are 14400 and 18000 s. The job is cancelled then,
 # and nothing runs here instead: no verdict, no push. For windows the start window is 1800 s and
 # the ask 4 cores, measured: a 4-core run took 899 s and started within 11 min, where a 6-core
 # one hadn't started in 25 (PR #66's, 31 Oct 2026: the host's console cap gives the fleet 8 of its
@@ -89,7 +92,11 @@ os=linux kind=owlrs.gate confirm_list=gate_confirm
 reason="the $mode gate of a pushed commit (scripts/check.sh); no push without it"
 deadline=""
 case $mode in
-  push) cores=${NRESE_GATE_CORES:-8} ram=${NRESE_GATE_RAM_GB:-12} est=${NRESE_GATE_EST_MIN:-40} ;;
+  push)
+    cores=${NRESE_GATE_CORES:-8} ram=${NRESE_GATE_RAM_GB:-12} est=${NRESE_GATE_EST_MIN:-40}
+    # A gate withdrawn from the fleet's queue loses its place there: four hours for its start, five in
+    # all. At a terminal someone waits: the limits above.
+    [ -t 2 ] || { start_s=${NRESE_GATE_START_S:-14400} max_s=${NRESE_GATE_MAX_S:-18000}; } ;;
   quick)
     cores=${NRESE_GATE_CORES:-8} ram=${NRESE_GATE_RAM_GB:-12} est=${NRESE_GATE_EST_MIN:-10} deadline=30
     max_s=${NRESE_GATE_MAX_S:-2400}
@@ -134,6 +141,8 @@ class=""
 if { [ "$mode" = push ] || [ "$mode" = windows ]; } && landing_ref "${NRESE_PUSH_REF:-}"; then
   class=merge-gate
 fi
+own_lane=""
+may_borrow "${NRESE_PUSH_REF:-}" || own_lane=1
 # A list longer than a step carries well within the fleet's 64 KB request is made on the host from
 # BASE..COMMIT, under git's defaults whatever the host's configuration (renames, their limit,
 # quoting, order); gate-job.sh checks it against LIST_HASH as it checks a list sent whole.
@@ -195,6 +204,7 @@ gate() {
     for var in NRESE_TARGET_CPU RUSTFLAGS NRESE_W3C_OPTIONAL NRESE_GATE_BUDGET_GB; do
       [ -z "${!var:-}" ] || echo "$var = $(q "${!var}")"
     done
+    [ -z "${NRESE_GATE_BORROW:-}" ] || [ -n "$own_lane" ] || echo "NRESE_GATE_BORROW = $(q "$NRESE_GATE_BORROW")"
     echo '[requires]'
     echo "os = $(q "$os")"
     echo "cores = $cores"
@@ -227,9 +237,9 @@ gate() {
   # its summary with every step at 0; a failure needs the job failed, exit 1 and a step that
   # failed. Anything else, or a record of another job, host or attempt, or (windows) of a run under
   # another Python runtime than the declared one, is no verdict.
-  verdict=$(python - "$out" "$mode" "$tree" "$list_hash" "$identity" "${NRESE_W3C_OPTIONAL:+1}"       "$fleet_state" "$fleet_id" "$fleet_host" "$(dirname "$out")/attempt" "$runtime" << 'EOF'
+  verdict=$(python - "$out" "$mode" "$tree" "$list_hash" "$identity" "${NRESE_W3C_OPTIONAL:+1}"       "$fleet_state" "$fleet_id" "$fleet_host" "$(dirname "$out")/attempt" "$runtime" "$own_lane" << 'EOF'
 import json, sys
-path, mode, tree, list_hash, identity, w3c, state, job, host, attempt_file, runtime = sys.argv[1:12]
+path, mode, tree, list_hash, identity, w3c, state, job, host, attempt_file, runtime, own_lane = sys.argv[1:13]
 r = json.load(open(path, encoding="utf-8"))
 try:
     attempt = open(attempt_file, encoding="utf-8").read().strip()
@@ -238,6 +248,8 @@ except OSError:
 want = {"tier": mode, "tree": tree, "list_hash": list_hash, "identity": identity,
         "w3c_optional": bool(w3c), "tracked_changes": "", "job": job, "fleet_host": host,
         "attempt": attempt, "summary": True, "runtime": runtime or None}
+if own_lane:  # never on a borrowed lane's result
+    want["lane"] = None
 wrong = [f"{k} {r.get(k)!r}, not {v!r}" for k, v in want.items() if r.get(k) != v]
 steps = r.get("steps") or []
 failing = [s["name"] for s in steps if s.get("code") != 0]
@@ -246,7 +258,7 @@ if wrong:
 elif not steps:
     print("invalid no steps in its summary")
 elif state == "done" and r.get("code") == 0 and not failing:
-    print(f"passed {r['fleet_host']} cpu={r['cpu']}")
+    print(f"passed {r['fleet_host']} cpu={r['cpu']}" + (" lane=borrowed" if r.get("lane") else ""))
 elif state == "failed" and r.get("code") == 1 and failing:
     print(f"failed on {r['fleet_host']}: " + ", ".join(failing))
 else:
@@ -341,7 +353,8 @@ case $verdict in
     sed -n '/^=== summary/,$p' "$log"
     fleet_say "passed on ${verdict#passed }; its log: $log"
     # Where it passed; after a re-check, also the run it re-checked (its job and host).
-    echo "fleet:$fleet_id@${verdict#passed }${recheck:+ re-checking $recheck}" > "$where"
+    echo "fleet:$fleet_id@${verdict#passed }${recheck:+ re-checking $recheck}" > "$where" \
+      || no_verdict "where it ran, and in which lane, can't be written"
     exit 0
     ;;
   *)

@@ -281,8 +281,9 @@ async fn run() -> Result<()> {
     // The default repository's settings as changed through the engine API (kept in the data
     // directory) are in effect for it: its reasoning and its store's modes. The configured
     // reasoning stays the server's, for the repositories that name none.
-    let default = nrese_server::repositories::Effective::of_default(&config.store)
-        .map_err(|error| anyhow::anyhow!(error))?;
+    let default =
+        nrese_server::repositories::Effective::of_default(&config.store, &config.reasoner)
+            .map_err(|error| anyhow::anyhow!(error))?;
     let default_reasoner = default
         .reasoning
         .clone()
@@ -691,7 +692,8 @@ fn load_and_settle(
     let load_effect = progress.load_effect();
     let load = loaded.unwrap_or_else(|_| match load_effect.revision() {
         Some(revision) => Err(anyhow::anyhow!(
-            "the bulk load stopped on a defect after publishing revision {revision}. Don't load it again."
+            "the bulk load stopped on a defect after publishing revision {revision}. Don't load it again.{}",
+            progress.repaired_note()
         )),
         None => Err(anyhow::anyhow!("the bulk load stopped on a defect")),
     });
@@ -778,8 +780,9 @@ fn bulk_load(store: &StoreService, load: LoadCommand, progress: &LoadProgress) -
     };
     let report = store.bulk_load_with(&request, progress).map_err(|error| match error {
         nrese_store::StoreError::LoadPublished { revision, reason, .. } => anyhow::anyhow!(
-            "the load completed at published revision {revision}. Its quarantine record couldn't be kept: {reason}.{} Don't load it again.",
-            reason.published_note()
+            "the load completed at published revision {revision}. Its quarantine record couldn't be kept: {reason}.{} Don't load it again.{}",
+            reason.published_note(),
+            progress.repaired_note()
         ),
         nrese_store::StoreError::LoadQuarantineNotRecorded(error) => {
             let data_dir = &store.config().data_dir;
@@ -788,7 +791,10 @@ fn bulk_load(store: &StoreService, load: LoadCommand, progress: &LoadProgress) -
         error @ nrese_store::StoreError::ShaclImportRefused => anyhow::Error::new(error),
         error => match progress.load_effect().revision() {
             Some(revision) => anyhow::Error::new(error).context(
-                format!("the load was published at revision {revision}. Don't load it again."),
+                format!(
+                    "the load was published at revision {revision}. Don't load it again.{}",
+                    progress.repaired_note()
+                ),
             ),
             None => anyhow::Error::new(error).context("bulk load failed"),
         },
@@ -799,11 +805,23 @@ fn bulk_load(store: &StoreService, load: LoadCommand, progress: &LoadProgress) -
         parsed = report.parsed,
         inserted = report.inserted,
         deleted = report.deleted,
+        merged = report.merged,
+        quad_count = report.quad_count,
+        repaired = report.repaired.count,
         seconds,
         quads_per_second = (report.parsed as f64 / seconds) as u64,
         quarantined = report.quarantined,
         "bulk load complete"
     );
+    if report.repaired.count > 0 {
+        eprintln!(
+            "warning: {} statements had a language string without a language tag, read as the plain string, the first:",
+            report.repaired.count
+        );
+        for example in &report.repaired.examples {
+            eprintln!("  {example}");
+        }
+    }
     if report.quarantined > 0 {
         eprintln!(
             "warning: {} statements could not be read and are quarantined (load {}), the first:",

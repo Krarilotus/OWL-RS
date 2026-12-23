@@ -2,10 +2,10 @@
 //! someone resolves them (docs/design/quarantine.md).
 //!
 //! - **What is kept.** Each statement verbatim, as the parser skipped it (a line of
-//!   N-Triples or N-Quads, a Turtle or TriG statement up to its `.`), with what reading it
-//!   again needs (the `@base` and `@prefix` directives in effect, its TriG block's graph,
-//!   the load's graph and base IRI), its file, the document's line, the reason and the load.
-//!   RDF/XML and JSON-LD give the line and the reason; their text is not kept.
+//!   N-Triples or N-Quads, a Turtle or TriG statement up to its `.`, an outermost RDF/XML
+//!   node element, an element of a JSON-LD document's array), with what reading it again
+//!   needs ([`QuarantinedStatement::context`], its TriG block's graph, the load's graph and
+//!   base IRI), its file, the document's line, the reason and the load.
 //! - **Invisible.** A quarantined statement is never in the dataset: queries, reasoning,
 //!   exports and statistics don't see it, by construction.
 //! - **Resolution.** Listed and exported as JSON lines; re-admitted, as kept or fixed, and
@@ -27,7 +27,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use nrese_rdf::{GraphName, GraphNameRef, NamedNode, NamedOrBlankNodeRef, TermRef};
-use nrese_rdf_io::{RdfFormat, RdfSyntaxError};
+use nrese_rdf_io::{RdfFormat, RdfSyntaxError, TextPosition};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{StoreError, StoreResult};
@@ -47,6 +47,9 @@ const PARTIAL: &str = "partial";
 pub const EXAMPLES: usize = 5;
 /// The longest text kept of one statement; a longer one is kept truncated, and marked so.
 const MAX_TEXT: u64 = nrese_rdf_io::MAX_STATEMENT_TEXT as u64;
+/// The most the contexts of one load's records take together: each record has its own copy,
+/// so a file's errors would otherwise multiply its `@context` or prefixes without end.
+const MAX_CONTEXTS: u64 = 256 << 20;
 /// Quarantined statements logged one by one (the rest are only counted).
 const LOGGED: u64 = 20;
 
@@ -86,23 +89,25 @@ pub struct QuarantinedStatement {
     pub load: String,
     pub file: String,
     /// Where it starts in the document, from 1; the column counts characters. 0 where the
-    /// parser doesn't know it (RDF/XML, JSON-LD): `reason` then says what it knows.
+    /// parser doesn't know it: `reason` then says what it knows.
     pub line: u64,
     pub column: u64,
     pub reason: String,
     /// The file's format, as its extension (`nt`, `ttl`, …).
     pub format: String,
-    /// The statement verbatim (lossy where it isn't UTF-8, see `not_utf8`); none for
-    /// RDF/XML and JSON-LD.
+    /// The statement verbatim (lossy where it isn't UTF-8, see `not_utf8`). Records of RDF/XML
+    /// and JSON-LD written before their text was kept have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
-    /// The text is the first `MAX_TEXT` bytes of a longer statement.
+    /// The text is the first `MAX_TEXT` bytes of a longer statement, or its `context` was left
+    /// out: an RDF/XML or JSON-LD one longer than that, or any past `MAX_CONTEXTS`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub truncated: bool,
     /// The statement's bytes aren't UTF-8: `text` has replacement characters for them.
     #[serde(default, skip_serializing_if = "is_false")]
     pub not_utf8: bool,
-    /// The directives in effect (Turtle, TriG), as `@base` and `@prefix` lines.
+    /// What was in effect, as [`nrese_rdf_io::SkippedStatement::context`] has it: directives,
+    /// an RDF/XML document's start, a JSON-LD document's `@context`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub context: String,
     /// Its TriG block's graph, `<iri>` or `_:label`.
@@ -157,7 +162,8 @@ pub enum Outcome {
 pub enum Repair {
     /// Inside IRIs (`<…>`): a `%` that starts no escape becomes `%25`, and a character
     /// IRIs can't hold (space, `"`, `{`, `}`, `|`, `^`, `` ` ``, controls) its
-    /// percent-encoded UTF-8. Strings and comments stay as they are.
+    /// percent-encoded UTF-8. Strings and comments stay as they are. Refused for RDF/XML and
+    /// JSON-LD, which don't write IRIs so.
     PercentEncodeIris,
 }
 
@@ -214,8 +220,9 @@ pub struct QuarantineItem {
 /// What re-admitting a quarantined statement takes besides its id.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Readmission {
-    /// The statement to admit in place of the quarantined text (a fix); its directives,
-    /// graph and base still apply. Needed where no text was kept (RDF/XML, JSON-LD).
+    /// The statement to admit in place of the quarantined text (a fix); its context, graph
+    /// and base still apply. Needed where the statement wasn't kept whole. For a JSON-LD record
+    /// that is `truncated` without a context, a whole document.
     pub text: Option<String>,
     /// Applied to the text, in order.
     pub repairs: Vec<Repair>,
@@ -701,6 +708,19 @@ impl Quarantine {
                     statement.format
                 ))
             })?;
+        if let Some(repair) = request.repairs.first()
+            && matches!(
+                format,
+                GraphResultFormat::RdfXml | GraphResultFormat::JsonLd
+            )
+        {
+            return Err(StoreError::Quarantine(format!(
+                "quarantined statement {id}: the repair {} is for IRIs in <…>, which {} doesn't \
+                 have; give the text to admit",
+                repair.name(),
+                format.rdf_format().name()
+            )));
+        }
         let kept = match (&request.text, &statement.text) {
             (Some(text), _) => text.clone(),
             (None, Some(text)) if !statement.truncated && !statement.not_utf8 => text.clone(),
@@ -718,7 +738,18 @@ impl Quarantine {
             Some(graph) => format!("{graph} {{\n{text}\n}}\n"),
             None => format!("{text}\n"),
         };
-        let document = format!("{}{body}", statement.context);
+        let context = &statement.context;
+        let document = match format {
+            GraphResultFormat::RdfXml => format!("{context}{body}{}", rdf_end_tag(context)),
+            GraphResultFormat::JsonLd if !context.is_empty() => {
+                format!("{{\"@context\": {context}, \"@graph\": [{body}]}}")
+            }
+            // An array's element, which alone would be read as a document.
+            GraphResultFormat::JsonLd if statement.text.is_some() && !statement.truncated => {
+                format!("[{body}]")
+            }
+            _ => format!("{context}{body}"),
+        };
         // Read as it goes: whether a statement names a blank node.
         let mut has_blank_nodes = false;
         crate::rdf_io::each_payload_quad(
@@ -776,6 +807,9 @@ impl Quarantine {
         let (millis, sequence) = tests::CLOCK_AND_SEQUENCE
             .take()
             .unwrap_or((millis, sequence));
+        let contexts_bound = MAX_CONTEXTS;
+        #[cfg(test)]
+        let contexts_bound = tests::CONTEXTS_BOUND.take().unwrap_or(contexts_bound);
         let mut load = format!("{millis}-{sequence}");
         if self.dir.is_some() {
             // Opening the store inventories all surviving load files. The process-wide
@@ -799,6 +833,7 @@ impl Quarantine {
             },
             blank_nodes,
             count: AtomicU64::new(0),
+            contexts_bound,
             inner: Mutex::default(),
         }
     }
@@ -968,6 +1003,38 @@ fn now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+/// The end tag of the `rdf:RDF` element an RDF/XML record's `context` opens: its start tag is
+/// at the last `<`, which no attribute can hold. None after a document type alone, which ends
+/// its line.
+fn rdf_end_tag(context: &str) -> String {
+    match context.rsplit_once('<') {
+        Some((_, tag)) if !context.ends_with('\n') => {
+            let name = tag.split([' ', '\t', '\r', '\n', '>']).next();
+            format!("</{}>", name.unwrap_or_default())
+        }
+        _ => String::new(),
+    }
+}
+
+/// Moves `at`, a position in `file`, to the byte `offset`, counting the lines and characters
+/// between. A file's errors come in its order, so all of a load's read it once.
+fn move_to(file: &mut File, at: &mut TextPosition, offset: u64) -> io::Result<()> {
+    if offset < at.offset {
+        *at = TextPosition::default();
+    }
+    file.seek(SeekFrom::Start(at.offset))?;
+    for byte in BufReader::new(file.take(offset - at.offset)).bytes() {
+        match byte? {
+            b'\n' => (at.line, at.column) = (at.line + 1, 0),
+            // A character's first byte.
+            byte if byte & 0xC0 != 0x80 => at.column += 1,
+            _ => {}
+        }
+    }
+    at.offset = offset;
+    Ok(())
 }
 
 /// The payload format a statement of `format` is admitted in.
@@ -1164,6 +1231,8 @@ pub(crate) struct Collector<'q> {
     target: Option<String>,
     blank_nodes: String,
     count: AtomicU64,
+    /// [`MAX_CONTEXTS`].
+    contexts_bound: u64,
     inner: Mutex<Collecting>,
 }
 
@@ -1173,8 +1242,11 @@ struct Collecting {
     out: Option<BufWriter<File>>,
     /// The statements (in memory).
     held: Vec<QuarantinedStatement>,
-    /// The load's files, open for the text of their statements.
-    sources: HashMap<usize, File>,
+    /// The load's files, open for the text of their statements, and the last position whose
+    /// line was counted there.
+    sources: HashMap<usize, (File, TextPosition)>,
+    /// The bytes of the contexts kept.
+    contexts: u64,
     /// The first statements in the files' order, by file and offset.
     examples: Vec<((usize, u64), QuarantinedStatement)>,
 }
@@ -1192,7 +1264,7 @@ impl Collector<'_> {
     pub(crate) fn add(&self, file: usize, error: &RdfSyntaxError) -> StoreResult<()> {
         let source = &self.files[file];
         let skipped = error.statement();
-        let start = skipped.map_or(error.location().start, |s| s.span.start);
+        let mut start = skipped.map_or(error.location().start, |s| s.span.start);
         let n = self.count.fetch_add(1, Ordering::Relaxed);
         if n < LOGGED {
             tracing::warn!(file = %source.path.display(), %error, "quarantined a statement");
@@ -1200,15 +1272,19 @@ impl Collector<'_> {
             tracing::warn!(file = %source.path.display(), "more statements quarantined; only counted from here");
         }
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        let (text, truncated, not_utf8) = match skipped {
+        let (text, mut truncated, not_utf8) = match skipped {
             None => (None, false, false),
             Some(skipped) => {
-                let reader = match inner.sources.entry(file) {
+                let (reader, counted) = match inner.sources.entry(file) {
                     std::collections::hash_map::Entry::Occupied(open) => open.into_mut(),
                     std::collections::hash_map::Entry::Vacant(slot) => {
-                        slot.insert(File::open(&source.path)?)
+                        slot.insert((File::open(&source.path)?, TextPosition::default()))
                     }
                 };
+                if !error.knows_lines() {
+                    move_to(reader, counted, start.offset)?;
+                    start = *counted;
+                }
                 let length = skipped.span.end.offset.saturating_sub(start.offset);
                 let mut bytes = Vec::new();
                 reader.seek(SeekFrom::Start(start.offset))?;
@@ -1220,14 +1296,23 @@ impl Collector<'_> {
                 (Some(text), length > MAX_TEXT, not_utf8)
             }
         };
-        let lines = error.knows_lines();
+        let mut context = skipped.map_or("", |s| s.context.as_str());
+        let length = context.len() as u64;
+        // Left out whole: part of an RDF/XML or JSON-LD one reads as nothing.
+        if length > MAX_TEXT && matches!(source.format, RdfFormat::RdfXml | RdfFormat::JsonLd)
+            || inner.contexts + length > self.contexts_bound
+        {
+            (context, truncated) = ("", true);
+        }
+        inner.contexts += context.len() as u64;
+        let placed = error.knows_lines() || skipped.is_some();
         let statement = QuarantinedStatement {
             id: format!("{}.{file}.{}", self.load, start.offset),
             load: self.load.clone(),
             file: source.path.display().to_string(),
-            line: if lines { start.line + 1 } else { 0 },
-            column: if lines { start.column + 1 } else { 0 },
-            reason: if lines {
+            line: if placed { start.line + 1 } else { 0 },
+            column: if placed { start.column + 1 } else { 0 },
+            reason: if error.knows_lines() {
                 error.message().to_owned()
             } else {
                 error.to_string()
@@ -1236,7 +1321,7 @@ impl Collector<'_> {
             text,
             truncated,
             not_utf8,
-            context: skipped.map(|s| s.context.clone()).unwrap_or_default(),
+            context: context.to_owned(),
             graph: skipped.and_then(|s| s.graph.clone()),
             target: (!source.format.supports_datasets())
                 .then(|| self.target.clone())
@@ -1589,6 +1674,9 @@ mod tests {
     thread_local! {
         /// Repeat a candidate load ID across simulated process restarts.
         pub(super) static CLOCK_AND_SEQUENCE: std::cell::Cell<Option<(u128, u64)>> =
+            const { std::cell::Cell::new(None) };
+        /// The next load's bound on its records' contexts, in place of `MAX_CONTEXTS`.
+        pub(super) static CONTEXTS_BOUND: std::cell::Cell<Option<u64>> =
             const { std::cell::Cell::new(None) };
         /// The quarantine directory's sync after a resolution's append fails.
         pub(super) static FAIL_LOG_DIR_SYNC: std::cell::Cell<bool> =
@@ -1975,6 +2063,50 @@ mod tests {
         let store = crate::StoreService::new(crate::StoreConfig::on_disk(&store_dir)).unwrap();
         check(&store, "after commits past it and a restart", &mut wrong);
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    // Spec: docs/design/quarantine.md section 2: past the bound on the contexts of one
+    // load's records together, whatever their formats, a record keeps its text without its
+    // context and says it isn't whole.
+    #[test]
+    fn a_loads_records_keep_contexts_up_to_a_bound_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let context = r#"{"p": "urn:p"}"#;
+        let bad = r#"{"@id": 42}"#;
+        let json = dir.path().join("a.jsonld");
+        fs::write(
+            &json,
+            format!(r#"{{"@context": {context}, "@graph": [{bad}, {bad}, {bad}]}}"#),
+        )
+        .unwrap();
+        let turtle = dir.path().join("b.ttl");
+        fs::write(&turtle, "@prefix e: <urn:e:> .\ne:s e:p .\n").unwrap();
+        CONTEXTS_BOUND.set(Some(2 * context.len() as u64));
+        let store = crate::StoreService::new(crate::StoreConfig::in_memory()).unwrap();
+        store
+            .bulk_load(&crate::BulkLoadRequest {
+                files: vec![json, turtle],
+                replace: false,
+                graph: crate::GraphTarget::DefaultGraph,
+                invalid: None,
+            })
+            .unwrap();
+        let listed = store.quarantine().list(&QuarantineFilter::default());
+        let listed = listed.unwrap();
+        let kept: Vec<_> = listed
+            .iter()
+            .map(|item| &item.statement)
+            .map(|s| (s.text.as_deref(), &*s.context, s.truncated))
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                (Some(bad), context, false),
+                (Some(bad), context, false),
+                (Some(bad), "", true),
+                (Some("e:s e:p ."), "", true),
+            ]
+        );
     }
 
     /// A load of one invalid statement: it publishes nothing.

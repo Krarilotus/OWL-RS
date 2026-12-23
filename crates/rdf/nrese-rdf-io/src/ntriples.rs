@@ -11,12 +11,13 @@ use std::ops::Range;
 
 use memchr::{memchr, memchr2};
 use nrese_rdf::{
-    BaseDirection, BlankNode, BlankNodeRef, DatatypeRef, GraphNameRef, Iri, LiteralRef, NamedNode,
-    NamedNodeRef, NamedOrBlankNode, NamedOrBlankNodeRef, QuadRef, Term, TermRef, Triple, TripleRef,
+    BaseDirection, BlankNode, BlankNodeRef, GraphNameRef, Iri, LiteralRef, NamedNode, NamedNodeRef,
+    NamedOrBlankNode, NamedOrBlankNodeRef, QuadRef, Term, TermRef, Triple, TripleRef,
 };
 
 use crate::blank::BlankNodes;
 use crate::error::{RdfSyntaxError, SkippedStatement, TextPosition};
+use crate::repair::{LanguageStrings, UNTAGGED, read_datatype};
 use crate::text::{NOT_IN_IRI, unicode_escape};
 
 /// Text of a term: a range of the line, or one of the parser's scratch strings.
@@ -76,17 +77,24 @@ pub(crate) struct LineParser {
     /// Accept IRIs without checking they are absolute and well formed.
     pub(crate) unchecked: bool,
     pub(crate) blank_nodes: BlankNodes,
+    language_strings: LanguageStrings,
     scratch: [String; 7],
     /// The object of the last line, if it is a triple term.
     triple_term: Option<Triple>,
 }
 
 impl LineParser {
-    pub(crate) fn new(quads: bool, unchecked: bool, blank_nodes: BlankNodes) -> Self {
+    pub(crate) fn new(
+        quads: bool,
+        unchecked: bool,
+        blank_nodes: BlankNodes,
+        language_strings: LanguageStrings,
+    ) -> Self {
         Self {
             quads,
             unchecked,
             blank_nodes,
+            language_strings,
             scratch: Default::default(),
             triple_term: None,
         }
@@ -332,12 +340,9 @@ impl LineParser {
                         }
                         let start = *i;
                         let datatype = self.iri(line, i, DATATYPE)?;
-                        let iri = NamedNodeRef::new_unchecked(self.text(line, &datatype));
-                        if DatatypeRef::new(iri).is_err() {
-                            return Err((
-                                start..*i,
-                                "a language-string datatype without a language tag",
-                            ));
+                        let iri = self.text(line, &datatype);
+                        if self.language_strings.check(iri).is_err() {
+                            return Err((start..*i, UNTAGGED));
                         }
                         LiteralKind::Typed(datatype)
                     }
@@ -403,10 +408,23 @@ impl LineParser {
     fn iri(&mut self, line: &str, i: &mut usize, slot: usize) -> Result<Text, Failure> {
         let bytes = line.as_bytes();
         let start = *i + 1;
-        let Some(length) = memchr(b'>', &bytes[start..]) else {
+        // Up to the first '>', and whether an escape comes before it.
+        let close = match memchr2(b'>', b'\\', &bytes[start..]) {
+            Some(k) if bytes[start + k] == b'\\' => {
+                memchr(b'>', &bytes[start + k..]).map(|n| (k + n, true))
+            }
+            k => k.map(|k| (k, false)),
+        };
+        let Some((length, escaped)) = close else {
             return Err((*i..bytes.len(), "an IRI without its closing '>'"));
         };
         let end = start + length;
+        // Checked once: `Iri::parse` accepts no byte of `NOT_IN_IRI`. What it refuses is read
+        // again below, for its first fault.
+        if !escaped && !self.unchecked && Iri::parse(&line[start..end]).is_ok() {
+            *i = end + 1;
+            return Ok(Text::Line(start..end));
+        }
         let content = &bytes[start..end];
         let text = if let Some(bad) = content.iter().position(|&b| NOT_IN_IRI[b as usize]) {
             if content[bad] != b'\\' {
@@ -629,12 +647,6 @@ fn lang_dir(bytes: &[u8], at: usize) -> Result<LangDir, Failure> {
     })
 }
 
-/// The datatype of a literal already read, by its text in the reader's buffer: the reader
-/// refused a language datatype where it read it, with its place in the document.
-pub(crate) fn read_datatype(iri: &str) -> DatatypeRef<'_> {
-    DatatypeRef::new(NamedNodeRef::new_unchecked(iri)).expect("refused where it was read")
-}
-
 fn skip_space(bytes: &[u8], mut i: usize) -> usize {
     while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
         i += 1;
@@ -668,7 +680,8 @@ pub(crate) fn is_pn_chars(c: char) -> bool {
 /// node labels as written, IRIs checked. For protocols that pass terms one at a time (the
 /// RDF4J REST API's `subj`, `pred`, `obj` and `context`).
 pub fn parse_term(text: &str) -> Result<Term, RdfSyntaxError> {
-    LineParser::new(false, false, BlankNodes::AsWritten).term(text)
+    let refused = LanguageStrings::default();
+    LineParser::new(false, false, BlankNodes::AsWritten, refused).term(text)
 }
 
 /// A syntax error at bytes `range` of a line.
@@ -695,7 +708,11 @@ fn syntax(
         };
         return RdfSyntaxError::too_deep(refused, location);
     }
-    RdfSyntaxError::new(message, location)
+    let error = RdfSyntaxError::new(message, location);
+    if message == UNTAGGED {
+        return error.untagged();
+    }
+    error
 }
 
 // ---------------------------------------------------------------------------------------

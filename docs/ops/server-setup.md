@@ -202,7 +202,8 @@ docker start nrese
   `.xml`, `.jsonld`, `.json`, `.n3` or `.brf`. A compressed file (`.gz`) isn't read, so unpack
   it first. Triple formats load into the default graph, or into `--graph`, and quad formats keep
   their graphs. Blank nodes are fresh for each load.
-- `--replace` replaces the dataset instead of adding to it.
+- `--replace` replaces the dataset instead of adding to it. An export of an earlier version loads
+  whole this way ([older exports](backups.md#older-exports)).
 - A statement that can't be read goes to the repository's [quarantine](../design/quarantine.md),
   and the load goes on (`store.invalid_statements = "quarantine"`, the default), where the loader
   can read past it: a line in N-Triples and N-Quads, a statement up to its `.` in Turtle and

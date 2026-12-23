@@ -13,6 +13,7 @@ use super::vocabulary::LocalVocabulary;
 mod attempted;
 mod boundaries;
 mod commit_cost;
+mod denials;
 mod equality_shapes;
 mod list_tables;
 pub(crate) mod ontology_generator;

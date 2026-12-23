@@ -25,10 +25,19 @@ LINE = "refs/remotes/origin/refactor/engine-v2"
 SRC = "crates/a/src/"
 FORBID = "#![forbid(unsafe_code)]\n"
 WHY = "lint-exceptions\t+1\tthe reader needs it\n"
+LIST = "crates/nrese-store/src/read_claim.rs"
 
 
 def grown(n):
     return "#[allow(dead_code)]\nfn f() {}\n" * n
+
+
+def long(lines):
+    return "// x\n" * lines
+
+
+def listed(*entries):
+    return f"const GROUNDS_NOT_ASKED: [&str; {len(entries)}] = [\n" + "".join(f'    "{e}",\n' for e in entries) + "];\n"
 
 
 def reasons(package):
@@ -96,18 +105,22 @@ class Ratchet(unittest.TestCase):
 
     def test_each_guarded_count_asks_for_its_reason_and_takes_it(self):
         # Each count grows by a number of its own, so none can stand for another.
-        files = {SRC + "long.rs": "// x\n" * 4801,  # one file, eight steps
+        files = {SRC + "long.rs": long(4801),
                  SRC + "texts.rs": "".join(f'const T{n}: &str = "one text \\\n over two lines";\n' for n in range(3)),
                  SRC + "items.rs": "pub fn lonely() {}\npub(crate) struct Alone;\npub const SINGLE: u8 = 1;\n",
                  SRC + "lints.rs": grown(2) + "#![expect(\n    dead_code)]\n#[cfg_attr(not(test), allow(x))]\n",
                  SRC + "unsafes.rs": "fn f() { unsafe { g() } }\n" * 5,
                  **{f"crates/c{n}/src/lib.rs": "// no forbid\n" for n in range(6)},
-                 SRC + "charges.rs": "".join(f"fn read_charged_{n}() {{}}\n" for n in range(7))}
-        wanted = ["file-steps\t+8", "repeated-texts\t+2", "unused-public\t+3", "lint-exceptions\t+4",
-                  "unsafe-sites\t+5", "crates-without-forbid\t+6", "charged\t+7"]
+                 SRC + "charges.rs": "".join(f"fn read_charged_{n}() {{}}\n" for n in range(7)),
+                 SRC + "optouts.rs": "".join(f"fn f() {{ g({form}) }}\n" for form in (
+                     "&mut Poll::unstopped()", '"https://example.org", NEVER', "crate::eval::NEVER", "&Poller::never()",
+                     "&StopSource::none()", 'StopSignal::never("one row")', "'\"', Unmetered, '\"'",
+                     "/* once */ NEVER_CANCELLED", "&|| false"))}
+        wanted = ["large-file-lines\t+4201", "repeated-texts\t+2", "unused-public\t+3", "lint-exceptions\t+4",
+                  "unsafe-sites\t+5", "crates-without-forbid\t+6", "charged\t+7", "opt-outs\t+9"]
         out = self.asks("asks", self.commit(files, self.base), *wanted)
         for named in (SRC + "long.rs", "one text", "lonely", "Alone", "SINGLE", SRC + "lints.rs", SRC + "unsafes.rs",
-                      "crates/c5/src/lib.rs", "read_charged_6"):
+                      "crates/c5/src/lib.rs", "read_charged_6", SRC + "optouts.rs"):
             self.assertIn(named, out, "SPEC asks: it names what grew")
         lines = re.findall(r"(?m)^\S+\t\+\d+\t.*$", out)
         unwritten = self.commit({reasons("x"): "\n".join(lines) + "\n"})
@@ -124,14 +137,116 @@ class Ratchet(unittest.TestCase):
     def test_what_does_not_grow_a_count_asks_nothing(self):
         self.passes("a fall", self.commit({SRC + "old.rs": None}, self.base))
         self.passes("none of these grows a count", self.commit({
-            SRC + "full.rs": "// x\n" * 600,  # a step is what passes 600 lines
+            SRC + "full.rs": long(600),
             SRC + "used.rs": "#[used]\npub static LONELY: u8 = 1;\n",  # exists to be found in a binary
             "crates/a/src/x_tests.rs": grown(3), "crates/a/tests/t.rs": grown(3),
             SRC + "inline.rs": "#[cfg(test)]\nmod tests {\n" + grown(3) + "}\n",
             SRC + "comment.rs": "// unsafe { #[allow(x)] }\n",
             SRC + "shared.rs": "pub fn shared() {}\n",  # used in the next file, whose repeated value is no text
             SRC + "numbers.rs": "const M: u8 = 7;\nconst N: u8 = 7;\nfn g() { shared() }\n",
-            SRC + "old.rs": None, SRC + "moved.rs": grown(1)}, self.base))
+            SRC + "old.rs": None, SRC + "moved.rs": grown(1),
+            # An opt-out's import and its definition, and its name in a comment or a string, are none.
+            SRC + "imports.rs": "use crate::eval::{NEVER, Poller};\npub(crate) use held::{\n    Unmetered,\n};\n"
+                                "#[cfg(unix)] use x::NEVER;\n",
+            SRC + "defines.rs": "struct Unmetered;\nimpl Meter for Unmetered {}\nconst NEVER: Stop = &never;\n"
+                                "const NEVER_CANCELLED: &(dyn Fn() -> bool + Sync) = &|| false;\n"
+                                "fn unstopped() -> Poll {\n    static NEVER: fn() -> bool = || false;\n"
+                                "    Poll::new(&NEVER).expect(\"never stops\")\n}\n",
+            SRC + "names.rs": "// NEVER, || false\nfn f() { unreachable!(\"NEVER doesn't stop\") }\n"
+                              'fn g() { h("NEVER https://x.org", "two\nlines, NEVER", r#"a "NEVER" b"#) }\n'
+                              "/* NEVER /* nested */ and\n   Unmetered */\n"}, self.base))
+
+    def test_large_files_may_grow_by_100_lines_together_and_no_more_without_a_reason(self):
+        big, other, small, new = (SRC + name for name in ("big.rs", "other.rs", "small.rs", "new.rs"))
+        start = self.commit({big: long(1000), other: long(800), small: long(100)}, self.base)
+        self.on_line(start)
+        for name, files, growth in (
+                ("100 more", {big: long(1100)}, 0), ("101 more", {big: long(1101)}, 101),
+                ("101 more in two files", {big: long(1050), other: long(851)}, 101),
+                ("a file crosses 600 by 100", {small: long(700)}, 0), ("by 101", {small: long(701)}, 101),
+                ("a new file of 750", {new: long(750)}, 150),
+                ("moved from a large file into a small one", {big: long(700), new: long(300)}, 0),
+                ("one shrinks by more than another grows", {big: long(900), other: long(890)}, 0),
+                ("one shrinks by less than another grows", {big: long(950), other: long(970)}, 120)):
+            with self.subTest(name):
+                tip = self.commit(files, start)
+                self.asks(name, tip, f"large-file-lines\t+{growth}") if growth else self.passes(name, tip)
+
+    def test_growth_of_large_files_is_named_and_its_reason_covers_all_of_it(self):
+        start = self.commit({SRC + "big.rs": long(1000), SRC + "other.rs": long(800)}, self.base)
+        self.on_line(start)
+        out = self.asks("large: named", self.commit({SRC + "big.rs": long(1150), SRC + "other.rs": long(790)}, start),
+                        "large-file-lines\t+140")
+        for said in (f"+150 {SRC}big.rs, now 1150 lines\n", f"-10 {SRC}other.rs, now 790 lines\n", "owning place"):
+            self.assertIn(said, out, "SPEC large: what grew, what shrank, their length, and what the reason has to say")
+        for n, left in ((40, 100), (139, 1), (140, 0)):
+            tip = self.commit({reasons("x"): f"large-file-lines\t+{n}\tbig.rs is the owning place\n"})
+            self.asks("large: a part", tip, f"large-file-lines\t+{left}") if left else self.passes("large: all", tip)
+        many = {f"{SRC}x{n}.rs": long(610 + n) for n in range(12)}
+        out = self.asks("large: many", self.commit(many, start), "large-file-lines\t+186")
+        self.assertEqual([path for path in many if f" {path}, now " not in out], [], f"SPEC large: all named\n{out}")
+
+    def test_above_300_lines_of_growth_the_reason_has_to_say_more(self):
+        start = self.commit({SRC + "big.rs": long(1000)}, self.base)
+        self.on_line(start)
+        texts = []
+        for growth, given in ((101, 0), (300, 0), (301, 0), (301, 201)):  # the growth decides, not what is left of it
+            files = {SRC + "big.rs": long(1000 + growth), reasons("x"): f"large-file-lines\t+{given}\ta part\n"}
+            out = self.asks("large: text", self.commit(files, start), f"large-file-lines\t+{growth - given}")
+            texts += re.findall(r"(?m)^large-file-lines\t\+\d+\t(<.*>)$", out)
+        self.assertEqual([text == texts[0] for text in texts], [True, True, False, False], f"SPEC large: text\n{texts}")
+        self.assertEqual(texts[2], texts[3], "SPEC large: text")
+        self.assertRegex(texts[2], "split.* or .*module", "SPEC large: how it is split, or the module's name")
+
+    def test_in_a_train_each_merge_has_its_own_100_lines(self):
+        one, two = (self.commit({SRC + name: long(680)}, self.base) for name in ("x.rs", "y.rs"))
+        train = self.merge(self.base, one, two)
+        self.passes("large: a train", train, landing=self.base)
+        self.asks("large: the same as one step", train, "large-file-lines\t+160")
+        more = self.merge(train, self.commit({SRC + "z.rs": long(701)}, self.base))
+        self.asks("large: a merge of its own", more, "large-file-lines\t+101", landing=self.base)
+
+    def test_a_reason_for_a_count_that_is_gone_covers_nothing_and_fails_nothing(self):
+        out = self.passes("gone count", self.commit({reasons("x"): "file-steps\t+1\tan old reason\n"}, self.base))
+        self.assertRegex(out, r"covers nothing .*file-steps", "SPEC gone count: it is printed as such")
+
+    def test_the_list_of_grounds_not_asked_may_only_shrink(self):
+        held = self.commit({LIST: listed("raw: consistency", "raw: input")}, self.base)
+        self.assertIn("starts with 2 distinct entries", self.passes("list: new", held), "SPEC list: new, says how many")
+        self.on_line(held)
+        more, other = ("raw: consistency", "raw: input", "count: input"), ("raw: consistency", "raw: closure")
+        unknown = {reasons("x"): "GROUNDS_NOT_ASKED\t+1\tthe route needs it\n"}
+        for name, entries, refused, reason in (
+                ("added", more, "count: input", {}),
+                ("added, with a reason for it", more, "count: input", unknown),
+                ("swapped, with a reason for a count", other, "raw: closure", {reasons("x"): WHY})):
+            with self.subTest(name):
+                code, out = self.ratchet(self.commit({LIST: listed(*entries), **reason}, held))
+                self.assertEqual((code, f'+ "{refused}"' in out), (1, True), f"SPEC list {name}: a reason helps\n{out}")
+                self.assertNotIn('+ "raw: consistency"', out, "SPEC list: only the new entry is named")
+        beside = listed("raw: consistency", "raw: input").replace(",\n", ", /* the raw store */ // \"x\",\n")
+        self.passes("list: comments beside its entries", self.commit({LIST: beside}, held))
+        self.passes("list: an entry leaves", self.commit({LIST: listed("raw: input")}, held))
+        self.passes("list: the last entry leaves", self.commit({LIST: listed()}, held))
+
+    def test_a_list_gone_or_unreadable_could_not_be_checked(self):
+        held = self.commit({LIST: listed("raw: input")}, self.base)
+        plain, built = listed("raw: input"), 'const GROUNDS_NOT_ASKED: [&str; 1] = [concat!("raw", ": input")];\n'
+        for name, start, text in (("gone", held, "// GROUNDS_NOT_ASKED was here\n"), ("its file gone", held, None),
+                                  ("commented out", held, f"/*\n{plain}*/\n"),
+                                  ("only in a string", held, f"fn f() {{ g(r#\"{plain}\"#) }}\n"),
+                                  ("only in a test module", held, f"#[cfg(test)]\nmod tests {{\n{plain}}}\n"),
+                                  ("unreadable", held, built), ("new and unreadable", self.base, built),
+                                  ("declared twice", held, f"#[cfg(unix)]\n{plain}#[cfg(windows)]\n{built}"),
+                                  ("two plain ones", held, plain + plain)):
+            with self.subTest(name):
+                self.on_line(start)
+                code, out = self.ratchet(self.commit({LIST: text}, start))
+                self.assertEqual((code, "GROUNDS_NOT_ASKED" in out), (2, True), f"SPEC list {name}\n{out}")
+        self.on_line(self.base)
+        named = '// GROUNDS_NOT_ASKED comes later\nfn f() { g("GROUNDS_NOT_ASKED") }\n'
+        out = self.passes("list in neither", self.commit({LIST: named}, self.base))
+        self.assertNotIn("GROUNDS_NOT_ASKED", out, "SPEC list in neither: nothing is asked or said")
 
     def test_in_a_train_one_packages_saving_does_not_cover_anothers_growth(self):
         saves = self.commit({SRC + "old.rs": None}, self.base)

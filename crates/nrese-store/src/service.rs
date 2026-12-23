@@ -3222,8 +3222,8 @@ impl StoreService {
             return read(&view, keeps_record);
         }
         // Never committed: no writer slot, so other clients commit meanwhile. The operations
-        // read as the reader may; what they change is checked at the commit (the view is
-        // the reader's own, and shows the graphs it may read only). A private transaction
+        // read and change the graphs the reader may read: one on another graph is refused, as
+        // the commit refuses it. The right to write is checked at the commit. A private transaction
         // (dictionary lifecycle V1): the operations' own terms and pending changes are charged
         // to the reading query's envelope, and none enters the dictionary; the commit replays
         // the operations, never these ids. One budget for the request, so its pending snapshot
@@ -3233,7 +3233,8 @@ impl StoreService {
             .engine
             .speculative_over(&base, std::sync::Arc::clone(&budget))?;
         let context = self.update_context(memory.clone(), cancellation);
-        let requester = crate::Requester::new(scope.clone(), crate::WriteScope::All);
+        let writes = crate::WriteScope::of(scope.access().cloned());
+        let requester = crate::Requester::new(scope.clone(), writes);
         crate::statements::apply_statements(
             &mut tx,
             pending,

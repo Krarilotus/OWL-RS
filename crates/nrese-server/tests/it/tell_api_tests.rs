@@ -33,7 +33,8 @@ async fn tell_endpoint_accepts_default_graph_turtle() -> Result<(), Box<dyn std:
         "ASK WHERE { <http://example.com/s> <http://example.com/p> <http://example.com/o> }",
     )
     .await?;
-    assert!(text.contains("true"));
+    let answer: serde_json::Value = serde_json::from_str(&text)?;
+    assert_eq!(answer["boolean"], true, "{text}");
     Ok(())
 }
 
@@ -64,6 +65,7 @@ async fn tell_endpoint_supports_named_graph_ingest() -> Result<(), Box<dyn std::
         "ASK WHERE { GRAPH <http://example.com/g> { <http://example.com/s> <http://example.com/p> \"v\" } }",
     )
     .await?;
-    assert!(text.contains("true"));
+    let answer: serde_json::Value = serde_json::from_str(&text)?;
+    assert_eq!(answer["boolean"], true, "{text}");
     Ok(())
 }

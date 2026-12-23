@@ -36,7 +36,7 @@ use crate::blank::BlankNodes;
 use crate::error::{
     MAX_STATEMENT_TEXT, RdfParseError, RdfSyntaxError, SkippedStatement, TextPosition,
 };
-use crate::ntriples::read_datatype;
+use crate::repair::{LanguageStrings, UNTAGGED, read_datatype};
 use crate::text::{NOT_IN_IRI, decode_iri, decode_string};
 
 mod n3;
@@ -48,6 +48,7 @@ pub(crate) struct TurtleSettings {
     pub(crate) base: Option<Iri<String>>,
     pub(crate) blank_nodes: BlankNodes,
     pub(crate) unchecked: bool,
+    pub(crate) language_strings: LanguageStrings,
     pub(crate) max_depth: usize,
     /// Notation3 rather than Turtle or TriG.
     pub(crate) n3: bool,
@@ -462,6 +463,11 @@ impl<'a, R: Read> TurtleParser<'a, R> {
             triple_terms: Vec::new(),
             owned_triple_terms: Vec::new(),
         }
+    }
+
+    /// The byte reached: past the current statement.
+    pub(crate) fn offset(&self) -> u64 {
+        self.input.here().offset
     }
 
     /// The next quad, borrowed until the next call; `None` at the end.
@@ -1033,6 +1039,22 @@ impl<'a, R: Read> TurtleParser<'a, R> {
     /// An IRI reference, decoded and resolved against the base, into `self.resolved`.
     fn resolve_iri(&mut self, token: &Token) -> Step<()> {
         let escaped = matches!(token.kind, Kind::IriRef { escaped: true });
+        // Checked once: neither accepts a byte of `NOT_IN_IRI`. What they refuse is read again
+        // below, for its first fault.
+        if !escaped
+            && !self.settings.unchecked
+            && let Ok(text) = std::str::from_utf8(&self.input.data()[token.text.clone()])
+        {
+            match &self.base {
+                Some(base) if base.resolve_into(text, &mut self.resolved).is_ok() => return Ok(()),
+                None if Iri::parse(text).is_ok() => {
+                    self.resolved.clear();
+                    self.resolved.push_str(text);
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
         self.scratch.clear();
         let checked = match std::str::from_utf8(&self.input.data()[token.text.clone()]) {
             Ok(text) if escaped => decode_iri(text, &mut self.scratch),
@@ -1730,11 +1752,8 @@ impl<'a, R: Read> TurtleParser<'a, R> {
                     let datatype = self.take()?;
                     let span = self.iri(&datatype)?;
                     let iri = &self.arena[span.start as usize..span.end as usize];
-                    if DatatypeRef::new(NamedNodeRef::new_unchecked(iri)).is_err() {
-                        return Err(self.error(
-                            datatype.start,
-                            "a language-string datatype without a language tag",
-                        ));
+                    if self.settings.language_strings.check(iri).is_err() {
+                        return Err(self.error(datatype.start, UNTAGGED).untagged());
                     }
                     Lit::Typed(span)
                 }

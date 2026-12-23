@@ -107,6 +107,11 @@ impl UserRules {
         if named || equality_rules::of(&compiled.rules, same_as).is_some() {
             rules.parts.push(SemanticPart::EqualityRules);
         }
+        let mut names = std::collections::HashSet::new();
+        let mut denials = (compiled.rules.iter()).filter(|r| r.head == Head::Inconsistent);
+        if denials.any(|r| !names.insert(&r.name)) {
+            rules.parts.push(SemanticPart::DenialsOfOneName);
+        }
         Ok(rules)
     }
 
@@ -269,6 +274,9 @@ impl RuleProgram {
         if let Some(user) = &self.user {
             rules.extend(user.compile(true, vocabulary)?.rules);
         }
+        for (place, rule) in (0..).zip(&mut rules) {
+            rule.source = Some(place);
+        }
         Ok((rules, built_in))
     }
 
@@ -425,6 +433,44 @@ Id: r
             let program = RuleProgram::new(None, Some(user)).unwrap();
             let stored = stored_before(text);
             assert_eq!(program.fingerprint() != stored, rebuilds, "{text}");
+        }
+    }
+
+    /// A user ruleset with two consistency rules of one name no longer matches the state a build
+    /// stored that counted one binding of both as one clash, so the store rebuilds and counts
+    /// again; one whose consistency rules have a name each keeps its state, a derivation of the
+    /// same name beside them too.
+    #[test]
+    fn consistency_rules_of_one_name_make_older_counts_stale() {
+        let rules = |first: &str, second: &str| {
+            format!(
+                "Prefices {{ e : http://e/ }}
+Rules
+{{
+Id: other
+  x <e:p> y
+  ---
+  y <e:r> x
+Consistency: {first}
+  x <e:p> x
+  ---
+Consistency: {second}
+  x <e:q> x
+  ---
+}}
+"
+            )
+        };
+        for (first, second, rebuilds) in [
+            ("denied", "denied", true),
+            ("denied", "refused", false),
+            ("denied", "other", false),
+        ] {
+            let text = rules(first, second);
+            let user = Arc::new(UserRules::pie("rules.pie", text.as_str()).unwrap());
+            let program = RuleProgram::new(None, Some(user)).unwrap();
+            let stale = program.fingerprint() != stored_before(&text);
+            assert_eq!(stale, rebuilds, "{first}, {second}");
         }
     }
 

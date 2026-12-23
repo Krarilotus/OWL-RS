@@ -37,6 +37,12 @@ mod loader;
 mod metadata;
 pub mod mutation;
 pub mod namespaces;
+/// The reasoner's random ontologies, for the unit tests here.
+#[cfg(test)]
+#[path = "../../nrese-reasoner/src/tests/ontology_generator.rs"]
+mod ontology_generator;
+#[cfg(test)]
+mod order_of_names_tests;
 mod process_settings;
 #[cfg(test)]
 mod process_settings_tests;
@@ -47,6 +53,7 @@ mod query_executor;
 mod rdf_io;
 pub mod reasoning;
 pub mod reasoning_state;
+mod repairs;
 pub mod running;
 mod runtime;
 pub mod scope;
@@ -133,6 +140,7 @@ pub type PlannedQuery = nrese_sparql::PlannedQuery<Claim>;
 pub use rdf_io::{ChargedQuads, convert_file, parse_payload};
 pub use reasoning::{InferenceStep, MaterialisationReport, OntologyDiagnostic};
 pub use reasoning_state::{ConsistencyStatus, ReasoningState, WhyUndecided};
+pub use repairs::Repaired;
 pub use running::{RunningQueries, RunningQuery};
 pub use runtime::Runtime;
 pub use scope::{EntryPoint, ReadContext, ReadScope, Requester, WriteScope};

@@ -53,17 +53,6 @@ come with. What is in is on
   ([full-text search](ops/http-api.md#sparql)). Words without `AND` match as any of them, as
   `OR` would. To require words, join them with `AND` (every word is then needed), and to search
   one property, name it in `text:query`'s list.
-- A full-text search in the same group as a spatial relation with a fixed side
-  (`{ ?g geo:sfWithin ex:box . ?g text:query "needle" }`) can miss matches: the search is read
-  there as a stored statement. Not fixed yet.
-- A full-text search joined with a vector search (`SERVICE nrv:search`) can miss its matches
-  when the vector search runs first over many candidates: the search is then read as a stored
-  statement. Not fixed yet.
-- Two groups written side by side, `{ { … } { … } }`, are read as one group, so a full-text
-  search and the other group's triples are taken together. For one,
-  `SELECT ?o ?r { { ?o bds:search "alpha" } { ?o bds:relevance ?r } }` applies the second
-  group's option to the search and gives each match with its relevance, where the groups as
-  written give no row (with no `bds:relevance` statement stored). Not fixed yet.
 - Under `SELECT DISTINCT`, a vector search (`SERVICE nrv:search`) whose query vector comes from
   outside the `SERVICE` (a `VALUES`, say) can fail with an argument error: the vector isn't
   passed in. Not fixed yet.
@@ -127,14 +116,18 @@ come with. What is in is on
   update applied. A triple term pattern only matches stored terms, so it matches none deeper
   and refuses nothing. Another server's refusal over `SERVICE` follows SERVICE's own rules,
   `SILENT` included. A query or update is refused even where the deeper term is only built for
-  a row a later step drops. RDF 1.2 sets no such limit: the refusal is this server's. The SPARQL
+  a row a later step drops, but not for one that a `LIMIT` or an `ASK` never reaches. RDF 1.2
+  sets no such limit: the refusal is this server's. The SPARQL
   results readers (XML, TSV, JSON) read a triple term to the same 128 levels: a deeper
   binding returned by another server over `SERVICE` fails the call, and under `SERVICE SILENT`
   its bindings are dropped.
 - <a id="language-datatypes"></a>`"x"^^rdf:langString` is no literal: a literal has
   `rdf:langString` only with a language tag, and `rdf:dirLangString` only with a tag and a base
   direction. Every RDF format, every results format, and a constant in a query, an update or a
-  new rule refuses one without, and `STRDT` gives no value for the two. A repository's stored
+  new rule refuses one without, and `STRDT` gives no value for the two. A file an earlier
+  version exported still loads: a restore, `load --replace`, a load or import of RDF/XML,
+  JSON-LD or Binary RDF, and the configured ontology file in one of these three read the plain
+  string `"x"` and say so ([older exports](ops/backups.md#older-exports)). A repository's stored
   GraphDB ruleset, or the server's configured one, that names one, or a literal with a malformed
   language tag (`"x"@`), still opens and matches as it did, and the log warns of it at each
   start: correct the rule. A store written by an earlier version can hold such a literal. The open
@@ -144,7 +137,10 @@ come with. What is in is on
   `rdf:langString` stops nothing: the log names the violation. One in a triple term nested more than
   128 levels deep stays. A replica gets
   the change with a new image of its primary, and `print-query` and `backup` don't convert and give the
-  count. Until then the literal is answered as it was stored. A stored ruleset that names such a
+  count. Until then the literal is answered as it was stored, and an update whose `INSERT` template
+  takes it from the data writes the plain string `"x"`. `DELETE DATA` can't name it: remove it with
+  `DELETE { ?s ?p ?o } WHERE { ?s ?p ?o FILTER(DATATYPE(?o) = rdf:langString && LANG(?o) = "") }`.
+  A stored ruleset that names such a
   literal keeps its meaning and can still derive it. An application that embeds the store derives
   the inferences again after such an open, as after an ontology preload: until it does, reads see
   the old ones, not certified.
@@ -770,6 +766,9 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   other, so a check made inside one of them (is this item still unclaimed?) can pass in both. A read, then a write
   that depends on it, fits in one SPARQL update (`DELETE … INSERT … WHERE`), which is one
   commit.
+- The [quarantine](design/quarantine.md#2-what-is-kept) keeps at most 256 MiB of contexts (prefixes, a JSON-LD
+  `@context`) for one load. A statement quarantined past that keeps its text without its context, and re-admitting
+  it takes a corrected text that needs none or brings its own.
 - A stop signal during start-up acts as a kill, and on Windows a service stop or
   `taskkill /F` ends the server without letting its requests finish. Acknowledged commits
   are kept either way ([stopping](ops/server-setup.md#stopping)). On Windows, stop it
