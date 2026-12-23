@@ -1033,16 +1033,23 @@ fn merged_columns_keep_the_scan_order_or_are_refused() {
         .map(|q| q.object.raw())
         .collect();
     assert_eq!(scanned, [o100.raw(), o1.raw()]);
+    use nrese_exec::NEVER_CANCELLED;
     let budget = nrese_exec::Budget::unlimited();
     fn columns(
-        scanned: Result<Option<nrese_engine::ScanColumns<'_>>, nrese_exec::BudgetExceeded>,
+        scanned: Result<Option<nrese_engine::ScanColumns<'_>>, nrese_exec::PartStop>,
     ) -> Option<Vec<Vec<u64>>> {
         scanned
             .expect("an unlimited budget")
             .map(|columns| columns.into_parts().0)
     }
-    let all_columns =
-        columns(snapshot.scan_columns_in(model, &all, Permutation::Spog, &[2], &budget));
+    let all_columns = columns(snapshot.scan_columns_in(
+        model,
+        &all,
+        Permutation::Spog,
+        &[2],
+        &budget,
+        NEVER_CANCELLED,
+    ));
     assert!(
         all_columns.as_ref().is_none_or(|c| c[0] == scanned),
         "columns {all_columns:?}, scan {scanned:?}"
@@ -1055,6 +1062,7 @@ fn merged_columns_keep_the_scan_order_or_are_refused() {
         s2,
         &[2],
         &budget,
+        NEVER_CANCELLED,
     ));
     assert!(
         ranged.as_ref().is_none_or(|c| c[0] == scanned),
@@ -1067,7 +1075,14 @@ fn merged_columns_keep_the_scan_order_or_are_refused() {
     };
     let in_order = vec![vec![o1.raw(), o100.raw()]];
     assert_eq!(
-        columns(snapshot.scan_columns_in(model, &by_predicate, Permutation::Posg, &[2], &budget)),
+        columns(snapshot.scan_columns_in(
+            model,
+            &by_predicate,
+            Permutation::Posg,
+            &[2],
+            &budget,
+            NEVER_CANCELLED
+        )),
         Some(in_order.clone())
     );
     assert_eq!(
@@ -1079,9 +1094,79 @@ fn merged_columns_keep_the_scan_order_or_are_refused() {
             o100,
             &[2],
             &budget,
+            NEVER_CANCELLED,
         )),
         Some(in_order)
     );
+}
+
+/// Spec: a range read gives the pattern's matches whose first unbound component lies in the
+/// range. Of `AnyNamed` in a graph-first order that is a range of graphs, and the default graph
+/// is none of the pattern's, also where the range names it.
+///
+/// - Input: `1 2 3` in the graph 20, then `4 5 6` in the default graph, two runs of the index;
+///   the graphs from the default one to itself, and from it to 20.
+/// - Expected, as rows, count and columns: nothing; the one quad in 20.
+#[test]
+fn a_range_of_named_graphs_leaves_the_default_graph_out() {
+    let engine = Engine::new(EngineConfig {
+        background_maintenance: false,
+        compaction: nrese_engine::CompactionPolicy {
+            fanout: 0,
+            ..nrese_engine::CompactionPolicy::default()
+        },
+        ..EngineConfig::default()
+    })
+    .expect("engine");
+    intern_terms(&engine);
+    let (default, named) = (TermId::DEFAULT_GRAPH, id(20));
+    let in_named = EncodedQuad::new(id(1), id(2), id(3), named);
+    for quad in [in_named, triple(4, 5, 6).in_default_graph()] {
+        let mut tx = engine.transaction();
+        assert!(tx.insert_encoded(quad));
+        tx.commit().expect("commit");
+    }
+    let snapshot = engine.snapshot();
+    let (model, order) = (ReadModel::Asserted, Permutation::Gspo);
+    let pattern = QuadPattern {
+        graph: GraphSelector::AnyNamed,
+        ..QuadPattern::all()
+    };
+    let budget = nrese_exec::Budget::unlimited();
+    for (high, expected) in [(default, vec![]), (named, vec![in_named])] {
+        let rows: Vec<EncodedQuad> = snapshot
+            .scan_range_in(model, &pattern, order, default, high)
+            .expect("a range of graphs")
+            .collect();
+        assert_eq!(rows, expected, "rows up to {high:?}");
+        assert_eq!(
+            snapshot.count_range_in(model, &pattern, order, default, high),
+            Some(expected.len() as u64),
+            "count up to {high:?}"
+        );
+        let stop = nrese_exec::NEVER_CANCELLED;
+        let columns = snapshot
+            .scan_range_columns_in(
+                model,
+                &pattern,
+                order,
+                default,
+                high,
+                &[0, 3],
+                &budget,
+                stop,
+            )
+            .expect("an unlimited budget")
+            .expect("one run at most in the range");
+        let of = |value: fn(&EncodedQuad) -> TermId| -> Vec<u64> {
+            expected.iter().map(|quad| value(quad).raw()).collect()
+        };
+        assert_eq!(
+            columns.columns(),
+            [of(|quad| quad.subject), of(|quad| quad.graph)],
+            "columns up to {high:?}"
+        );
+    }
 }
 
 /// What `Snapshot::asserted_identity` says (P2-C1; DUR's and NUM's conditions): a commit of
@@ -1227,7 +1312,7 @@ fn a_transaction_reads_its_own_graphs_and_pending_inferences() {
     );
     assert!(id(8) < id(9), "the fixture's ids are in order");
     assert_eq!(
-        tx.named_graphs(),
+        tx.named_graphs(|_| true),
         vec![id(8), id(9), id(11)],
         "the non-empty named graphs, in id order, each once"
     );

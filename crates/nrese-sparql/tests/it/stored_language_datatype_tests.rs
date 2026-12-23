@@ -8,8 +8,8 @@ use nrese_engine::{EncodedQuad, Engine, EngineConfig, QuadPattern, ReadModel, Te
 use nrese_rdf::vocab::rdf;
 use nrese_rdf::{Datatype, GraphName, Literal, NamedNode, NamedNodeRef, Quad, Term};
 use nrese_sparql::{
-    QueryOptions, QueryResults, ResultsFormat, UpdateOptions, apply_update, evaluate_query,
-    write_results,
+    GraphAccess, QueryOptions, QueryResults, ResultsFormat, UpdateError, UpdateOptions,
+    apply_update, evaluate_query, write_results,
 };
 use nrese_sparql_results::QueryResultsFormat;
 use nrese_sparql_syntax::SparqlParser;
@@ -208,4 +208,46 @@ fn a_construct_answers_a_stored_literal_as_stored() {
     let mut answered: Vec<String> = triples.map(|triple| triple.unwrap().to_string()).collect();
     answered.sort_unstable();
     assert_eq!(answered, statements(&engine));
+}
+
+/// Spec: an update that copies a stored literal is asked for its right to the graph as any
+/// other: refused where it may not write, with nothing written, and where it may, the plain
+/// string is written.
+#[test]
+fn a_copied_literal_needs_the_graphs_right() {
+    let writable = GraphAccess {
+        graphs: vec!["urn:open".to_owned()],
+        ..GraphAccess::default()
+    };
+    let options = UpdateOptions {
+        writable: Some(std::sync::Arc::new(writable)),
+        ..UpdateOptions::default()
+    };
+    for (graph, writes) in [("urn:open", true), ("urn:closed", false)] {
+        let engine = engine();
+        let before = statements(&engine);
+        let update = format!(
+            "INSERT {{ GRAPH <{graph}> {{ ?s <urn:q> ?o }} }} WHERE {{ ?s <urn:p> ?o FILTER(?s = <urn:s0>) }}"
+        );
+        let update = SparqlParser::new().parse_update(&update).unwrap();
+        let mut tx = engine.transaction();
+        let outcome = apply_update(&mut tx, &update, &options);
+        let refused = matches!(&outcome, Err(UpdateError::Forbidden(name)) if name.to_string() == format!("<{graph}>"));
+        assert_eq!(
+            (outcome.is_ok(), refused),
+            (writes, !writes),
+            "{graph}: {outcome:?}"
+        );
+        tx.commit().unwrap();
+        let snapshot = engine.snapshot();
+        let query = format!("SELECT ?o WHERE {{ GRAPH <{graph}> {{ <urn:s0> <urn:q> ?o }} }}");
+        let query = SparqlParser::new().parse_query(&query).unwrap();
+        let written = evaluate_query(&snapshot, &query, &QueryOptions::default()).unwrap();
+        let written = String::from_utf8(serialised(written, QueryResultsFormat::Tsv)).unwrap();
+        let rows: Vec<&str> = written.lines().skip(1).collect();
+        assert_eq!(rows, if writes { vec!["\"x\""] } else { vec![] }, "{graph}");
+        if !writes {
+            assert_eq!(statements(&engine), before, "{graph}");
+        }
+    }
 }

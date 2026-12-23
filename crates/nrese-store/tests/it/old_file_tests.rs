@@ -5,15 +5,19 @@
 //! statement.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use nrese_rdf::vocab::rdf;
 use nrese_rdf::{
     Datatype, GraphName, Literal, NamedNode, NamedNodeRef, NamedOrBlankNode, Quad, Term, Triple,
 };
 use nrese_rdf_io::{RdfFormat, RdfSerializer};
+use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
+use nrese_store::catalog::Catalog;
 use nrese_store::{
     BulkLoadRequest, DatasetBackupFormat, DatasetRestoreRequest, GraphTarget, InvalidStatements,
-    ReadScope, StoreConfig, StoreService,
+    MutationPipeline, ReadScope, SolutionsResultFormat, SparqlQueryRequest, StoreConfig,
+    StoreService,
 };
 
 use crate::support::Writes;
@@ -328,5 +332,67 @@ fn a_store_opens_with_the_ontology_file_an_earlier_version_took() {
     for start in ["first", "second"] {
         let store = StoreService::new(config.clone()).expect(start);
         assert_eq!(held(&store), plain(&older()), "{start}");
+    }
+}
+
+/// Spec ([`StoreService::settle_inferences`]): the inferences are in line before the first read,
+/// so they are made of what the configured ontology file is read as, whoever opens the store.
+/// Here the store held inferences that were in line, and an earlier version's file comes to it:
+/// the first read has the value derived from the repaired statement, as the plain string, with
+/// the completeness a file with the plain string gives. The next open finds nothing to do.
+#[test]
+fn the_first_read_has_the_inferences_of_a_repaired_ontology_file() {
+    type Open = fn(StoreConfig) -> Arc<MutationPipeline>;
+    fn reasoner() -> ReasonerService {
+        ReasonerService::new(ReasonerConfig::for_mode(ReasoningMode::Owl2Rl))
+    }
+    let embedded: Open = |config| {
+        let store = Arc::new(StoreService::new(config).expect("store"));
+        Arc::new(MutationPipeline::open(store, Arc::new(reasoner())).expect("in line"))
+    };
+    let catalogue: Open = |config| {
+        let store = StoreService::new(config).expect("store");
+        let catalog = Catalog::open(store, reasoner()).expect("catalogue");
+        Arc::clone(&*catalog.default_repository().pipeline.read())
+    };
+    let sub_property = "http://www.w3.org/2000/01/rdf-schema#subPropertyOf";
+    let first_reads = |open: Open, value: Term| {
+        let dir = tempfile::tempdir().expect("dir");
+        let config = StoreConfig::on_disk(dir.path().join("store"));
+        let settled = embedded(config.clone());
+        let held = "INSERT DATA { <urn:z> a <urn:C> . \
+             <urn:C> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <urn:D> }";
+        settled.execute_update_str(held).expect("an update");
+        drop(settled);
+        let file = dir.path().join("ontology.rdf");
+        let schema = NamedNode::new_unchecked(sub_property);
+        let schema = Quad::new(iri("p"), schema, iri("q"), GraphName::DefaultGraph);
+        let quads = [schema, quad("a", "p", value)];
+        std::fs::write(&file, exported(RdfFormat::RdfXml, &quads)).expect("a file");
+        let config = StoreConfig {
+            ontology_path: Some(file),
+            ..config
+        };
+        ["the first open", "the next"].map(|start| {
+            let pipeline = open(config.clone());
+            let store = pipeline.store();
+            let text = format!("SELECT ?o {{ {} {} ?o }}", iri("a"), iri("q"));
+            let mut request = SparqlQueryRequest::all(text);
+            request.solutions_format = SolutionsResultFormat::Tsv;
+            let answer = store.execute_query(&request).expect(start);
+            let rows = String::from_utf8(answer.payload).expect("UTF-8");
+            let status = answer.completeness.map(|claim| claim.header());
+            (rows, status, store.last_materialisation().is_some())
+        })
+    };
+    for (who, open) in [("a pipeline", embedded), ("the catalogue", catalogue)] {
+        let plain = first_reads(open, Literal::new_simple_literal("x").into());
+        let [(rows, _, rebuilt), (_, _, again)] = &plain;
+        assert_eq!(rows.lines().collect::<Vec<_>>(), ["?o", "\"x\""], "{who}");
+        assert_eq!((*rebuilt, *again), (true, false), "{who}");
+        for datatype in [rdf::LANG_STRING, rdf::DIR_LANG_STRING] {
+            let repaired = first_reads(open, untagged("x", datatype));
+            assert_eq!(repaired, plain, "{who}, {datatype}");
+        }
     }
 }

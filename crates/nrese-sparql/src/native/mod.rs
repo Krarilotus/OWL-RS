@@ -52,6 +52,8 @@ pub(crate) use pushdown::{certain, per_solution};
 #[cfg(test)]
 mod budget_tests;
 #[cfg(test)]
+mod column_read_tests;
+#[cfg(test)]
 mod graph_scope_tests;
 #[cfg(test)]
 mod graph_tests;
@@ -200,6 +202,15 @@ impl From<NativeError> for QueryEvaluationError {
             NativeError::Unsupported(what) => QueryEvaluationError::Unsupported(what),
             NativeError::Evaluation(error) => error,
         }
+    }
+}
+
+/// The error of a read or an operator's parts ended without their output.
+fn part_stopped(stop: PartStop) -> QueryEvaluationError {
+    match stop {
+        PartStop::Refused(refused) => QueryEvaluationError::MemoryLimit(refused),
+        PartStop::Cancelled => QueryEvaluationError::Cancelled,
+        PartStop::Other(never) => match never {},
     }
 }
 
@@ -543,26 +554,50 @@ pub(crate) fn write_results(
 /// envelope while they live (D16-039): their room ([`ChargedVec`]) before it grows, and their
 /// terms' text ([`Grant`], [`nrese_rdf::Term::heap_bytes`]) before each quad is kept, as
 /// CONSTRUCT and DESCRIBE charge theirs. Dropped, the quads are freed and then their charge.
-pub(crate) struct QuadChanges {
+///
+/// A graph outside `writable` refuses the update: the first a delete names, else the first an
+/// insert does. From then on nothing more is kept.
+pub(crate) struct QuadChanges<'w> {
     pub(crate) deletes: ChargedVec<nrese_rdf::Quad>,
     pub(crate) inserts: ChargedVec<nrese_rdf::Quad>,
+    writable: Option<&'w crate::GraphAccess>,
+    /// The first graph refused to an insert, and to a delete.
+    refused: [Option<nrese_rdf::GraphName>; 2],
     /// After the quads: fields drop in order, the terms freed before their charge goes.
     terms: Grant,
 }
 
-impl QuadChanges {
+impl<'w> QuadChanges<'w> {
     /// No changes yet, charged to `budget`. One thread fills them, with no sibling grant: the
     /// whole spare.
-    fn new(budget: &Arc<Budget>) -> Self {
+    fn new(budget: &Arc<Budget>, writable: Option<&'w crate::GraphAccess>) -> Self {
         Self {
             deletes: ChargedVec::new(Arc::clone(budget)),
             inserts: ChargedVec::new(Arc::clone(budget)),
+            writable,
+            refused: [None, None],
             terms: Grant::with_workers(Arc::clone(budget), 1),
         }
     }
 
-    /// Keeps `quad` among the deletes, or the inserts, its terms charged first.
+    /// The graph that refuses the update, if one does.
+    pub(crate) fn refused(&mut self) -> Option<nrese_rdf::GraphName> {
+        let [insert, delete] = &mut self.refused;
+        delete.take().or_else(|| insert.take())
+    }
+
+    /// Keeps `quad` among the deletes, or the inserts, its graph's right asked and its terms
+    /// charged first.
     fn keep(&mut self, quad: nrese_rdf::Quad, delete: bool) -> Result<(), BudgetExceeded> {
+        if let Some(writable) = self.writable {
+            if !writable.allows_graph(&quad.graph_name) {
+                self.refused[usize::from(delete)].get_or_insert(quad.graph_name);
+                return Ok(());
+            }
+            if self.refused.iter().any(Option::is_some) {
+                return Ok(());
+            }
+        }
         self.terms.take(
             quad.subject.heap_bytes()
                 + quad.predicate.heap_bytes()
@@ -583,9 +618,10 @@ impl QuadChanges {
 /// replaces it. Templates
 /// are filled as SPARQL 1.1 Update §3.1.3 says: a quad with an unbound or ill-placed term (a literal
 /// subject or graph, a non-IRI predicate) is skipped, and inserted blank nodes are fresh per
-/// solution. The changes are charged to `writes`, the `WHERE` to `options`' memory.
+/// solution. The changes are charged to `writes`, the `WHERE` to `options`' memory; `writable`
+/// says which graphs they may name ([`QuadChanges::refused`]).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn delete_insert(
+pub(crate) fn delete_insert<'w>(
     snapshot: &Snapshot,
     pattern: &GraphPattern,
     delete: &[nrese_sparql_syntax::term::GroundQuadPattern],
@@ -594,7 +630,8 @@ pub(crate) fn delete_insert(
     base: Option<&nrese_rdf::Iri<String>>,
     options: &QueryOptions,
     writes: &nrese_exec::Envelope,
-) -> Result<QuadChanges, QueryEvaluationError> {
+    writable: Option<&'w crate::GraphAccess>,
+) -> Result<QuadChanges<'w>, QueryEvaluationError> {
     use nrese_sparql_syntax::term::{GraphNamePattern, GroundTermPattern};
     // The WHERE is read where it stands, as a query's pattern is: copied only where a pass
     // changes it ([`optimised`]), a rewrite handed on as its own, so the tree it supersedes
@@ -616,7 +653,7 @@ pub(crate) fn delete_insert(
     };
     ctx.check_scoped_operators(&pattern)?;
     let solutions = ctx.eval(&pattern)?;
-    let mut changes = QuadChanges::new(&Arc::new(writes.part()));
+    let mut changes = QuadChanges::new(&Arc::new(writes.part()), writable);
     let memory = QueryEvaluationError::MemoryLimit;
     let computed = std::mem::take(&mut *ctx.computed.borrow_mut());
     let table = &solutions.table;
@@ -2056,6 +2093,12 @@ impl<'a> Context<'a> {
             .cancellation
             .as_ref()
             .map_or(Ok(()), CancellationToken::check)?)
+    }
+
+    /// The query's cancellation, as a column read asks it.
+    fn read_stop(&self) -> impl Fn() -> bool + Sync + '_ {
+        let token = self.cancellation.as_ref();
+        move || token.is_some_and(CancellationToken::is_cancelled)
     }
 
     /// Fails a request that would build a triple term past the ceiling
@@ -4655,9 +4698,12 @@ impl<'a> Context<'a> {
             scan.permutation_for(Some(v)),
             &[position],
             optional,
+            &self.read_stop(),
         );
         let (mut columns, held) = match decoded {
             Ok(Some(columns)) => columns.into_parts(),
+            // Cancelled too: the orderer asks before it plans, and ends the query
+            // ([`Self::with_sets`]).
             Ok(None) | Err(_) => return None,
         };
         Some(List {
@@ -5154,7 +5200,7 @@ impl<'a> Context<'a> {
         let permutation = scan.permutation_for(sort_var);
         let vars = scan.vars();
         let merged = scan.merged();
-        // One run, no deletions, nothing to merge: whole columns, decoded a block at a time.
+        // Matches in one run, none deleted: whole columns, decoded a block at a time.
         if !merged && !scan.repeats_variable() {
             let mut components = [0usize; 4];
             let mut n_components = 0usize;
@@ -5174,8 +5220,9 @@ impl<'a> Context<'a> {
                     permutation,
                     &components[..n_components],
                     &self.budget,
+                    &self.read_stop(),
                 )
-                .map_err(QueryEvaluationError::MemoryLimit)?
+                .map_err(part_stopped)?
             {
                 #[cfg(test)]
                 SCAN_READS.set(SCAN_READS.get() + 1);
@@ -5370,8 +5417,9 @@ impl<'a> Context<'a> {
                     high,
                     &columns,
                     &self.budget,
+                    &self.read_stop(),
                 )
-                .map_err(memory)?
+                .map_err(part_stopped)?
             {
                 out.extend(decoded.columns()).map_err(memory)?;
                 continue;
@@ -6167,11 +6215,7 @@ impl<'a> Context<'a> {
             // Refused, the part's charge goes with `kept`.
             Ok((out?, kept.results()))
         });
-        let parts = parts.map_err(|stop: PartStop| match stop {
-            PartStop::Refused(refused) => QueryEvaluationError::MemoryLimit(refused),
-            PartStop::Cancelled => QueryEvaluationError::Cancelled,
-            PartStop::Other(never) => match never {},
-        })?;
+        let parts = parts.map_err(part_stopped)?;
         let (mut out, mut charges) = (
             Vec::with_capacity(members.len()),
             Vec::with_capacity(parts.len()),

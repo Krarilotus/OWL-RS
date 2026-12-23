@@ -42,7 +42,7 @@ reasoning work where known.
 
 Reasoning (same runs): LUBM 100 load and OWL 2 RL closure, NRESE 6.5 s, Nemo 411 s,
 nemo-sparq 127 s; OWL2Bench RL-1, NRESE 0.9 s, Nemo 31 min, owlrl past its limit; LUBM 1000,
-NRESE 82 s at a 21.7 GiB peak, nemo-sparq out of memory.
+NRESE 82 s at a 21.2 GiB peak, nemo-sparq out of memory.
 
 Rules of thumb from these: N-Triples take 100-190 B per statement on disk; NRESE's store
 about 56 B, its load about 100 B at peak (less under a bulk-load budget), its OWL 2 RL
@@ -178,7 +178,7 @@ Later goals, from QLever's other strengths (catalogue rows only; no work now):
 
 | Benchmark | Licence, redistribution | Data: disk / NRESE RAM | Setup | Runtime | Systems |
 |---|---|---|---|---|---|
-| LUBM | generator GPL-2.0; data generated | 1000: 24.7 GB N-Triples, 21.7 GiB peak, 5.3 GB store (measured) | 0 | 100: NRESE 6.5 s, Nemo 411 s; 1000: NRESE 82 s (measured) | NRESE, Nemo, owlrl, Jena, GraphDB, RDFox, RDF4J (RDFS) |
+| LUBM | generator GPL-2.0; data generated | 1000: 24.7 GB N-Triples, 21.2 GiB peak, 5.2 GiB store (measured) | 0 | 100: NRESE 6.5 s, Nemo 411 s; 1000: NRESE 82 s (measured) | NRESE, Nemo, owlrl, Jena, GraphDB, RDFox, RDF4J (RDFS) |
 | OWL2Bench | generator Apache-2.0, queries CC-BY-4.0 | RL-1: 7.7 MB, 1.0 GiB serving (measured, an anomaly, P2) | 0 | RL-1: NRESE 0.9 s, Nemo 31 min (measured) | as LUBM |
 | Real ontologies | as the basics mix | DBpedia core + ontology: 9.2 GB; closure est. 100-150 M statements, 15 GB peak | 1 | NRESE minutes; Nemo hours (est. from LUBM) | NRESE, Nemo, Jena, GraphDB, RDFox |
 | Claros, Reactome, UniProt | Claros: research data from RDFox's test sets, licence unstated (ask Oxford); Reactome CC-BY 4.0; UniProt CC-BY 4.0 | Claros: about 19 M facts in (reported); LE's closure is many times that: size it on a cluster first | 2 | Claros-L minutes; LE hours | NRESE, Nemo, VLog, RDFox, GraphDB |
