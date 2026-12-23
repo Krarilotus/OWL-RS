@@ -15,10 +15,12 @@ It prints where a term was found, never the term or the line. Exit 0: none found
 (an overlay that is set and can't be read, a list that can't be used, a failed git read: never "clean").
 
     python scripts/lib/private_terms.py commit
-    python scripts/lib/private_terms.py push BASE HEAD [REF]
+    python scripts/lib/private_terms.py push BASE HEAD [REF [SHOWN]]
         the commits in HEAD that BASE doesn't hold (the hook's BASE: the remote's own head for a branch it has):
         each commit's message, and what it adds to its parent; a merge's, what none of its parents holds
-        (merged), so a merge of the published line brings nothing of the line's into the push
+        (merged), so a merge of the published line brings nothing of the line's into the push. SHOWN: the commit the
+        remote the push goes to shows on its refactor/engine-v2 now; what that holds is left out too. Where it isn't
+        a commit here by its full id, or can't be read, nothing is, and the output says so
 """
 from __future__ import annotations
 
@@ -295,12 +297,32 @@ def staged(terms: Terms) -> tuple[list[str], int]:
     return scan("", paths, added(patch), lambda p: added(text(git("diff", "--cached", *DIFF, "--", p))), terms), 0
 
 
-def pushed(terms: Terms, base: str, head: str, ref: str) -> tuple[list[str], int]:
+def unshown(base: str, head: str, shown: str) -> list[list[str]]:
+    """The commits in HEAD that neither BASE nor SHOWN (if given) holds, each with its parents."""
+    def without(*held: str) -> list[list[str]]:
+        rows = text(git("rev-list", "--reverse", "--parents", head, *(f"^{commit}" for commit in held), "--"))
+        return [row.split() for row in rows.splitlines()]
+
+    commits = without(base)
+    if not shown:
+        return commits
+    try:
+        if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", shown):  # any other name could be a ref's here
+            raise Unreadable("no full id")
+        new = without(base, shown)
+    except Unreadable:
+        print("private terms: the remote isn't the project's own repository, or what its refactor/engine-v2 shows "
+              "can't be told: every commit is read")
+        return commits
+    print(f"private terms: {len(commits) - len(new)} commits left out: the remote's refactor/engine-v2 shows them")
+    return new
+
+
+def pushed(terms: Terms, base: str, head: str, ref: str, shown: str) -> tuple[list[str], int]:
     found = []
     if ref and terms.search(ref.removeprefix("refs/heads/")):
         found.append("the branch name matches")
-    commits = [line.split() for line in text(git("rev-list", "--reverse", "--parents", head, f"^{base}", "--"))
-               .splitlines()]
+    commits = unshown(base, head, shown)
     for commit, *parents in commits:
         short = commit[:9]
         if terms.search(text(git("show", "-s", "--format=%B", commit))):
@@ -322,9 +344,9 @@ def pushed(terms: Terms, base: str, head: str, ref: str) -> tuple[list[str], int
 def merged(label: str, commit: str, parents: list[str], terms: Terms) -> list[str]:
     """What a merge publishes itself: the lines it adds against every one of its PARENTS (each the same line of the
     merge's file, by its number there, in an ordinary diff against each parent) and the paths new to every parent.
-    A line or path it takes from a parent is that parent's, so it is published already when the push's base holds
-    the parent, and read at the commit that brought it when that commit is in the range (every commit the base
-    doesn't hold is: rev-list's own rule). Ordinary diffs, not git's combined diff, which can leave a binary file's
+    A line or path it takes from a parent is that parent's, so it is published already when the push's base (or
+    SHOWN) holds the parent, and read at the commit that brought it when that commit is in the range (every commit
+    neither holds is: rev-list's own rule). Ordinary diffs, not git's combined diff, which can leave a binary file's
     lines out and loses hunks past a word's bits of parents."""
     changed = []  # per parent: {path: status}
     for parent in parents:
@@ -354,14 +376,14 @@ def main(argv: list[str]) -> int:
     if not folder:
         print(f"private terms: no overlay configured ({PRIVATE}), nothing to check")
         return 0
-    if argv[:1] != ["commit"] and not (argv[:1] == ["push"] and len(argv) in (3, 4)):
-        print("usage: private_terms.py commit | push BASE HEAD [REF]", file=sys.stderr)
+    if argv[:1] != ["commit"] and not (argv[:1] == ["push"] and len(argv) in (3, 4, 5)):
+        print("usage: private_terms.py commit | push BASE HEAD [REF [SHOWN]]", file=sys.stderr)
         return 2
     try:
         terms, held = matcher(folder)
         try:
             found, commits = (staged(terms) if argv[0] == "commit"
-                              else pushed(terms, argv[1], argv[2], (argv[3:] or [""])[0]))
+                              else pushed(terms, *(argv[1:] + ["", ""])[:4]))
         finally:
             terms.close()
     except Unreadable as error:

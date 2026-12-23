@@ -105,7 +105,7 @@ impl Context<'_> {
             self.check()?;
             // No rows: the join is empty, and the waiting inputs only add their columns, unless
             // a call to a named endpoint in one must be made ([`calls_required_service`]).
-            let calls = |i: &usize| calls_required_service(&inputs[*i], false);
+            let calls = |i: &usize| calls_required_service(&inputs[*i]);
             if !fixed && rows.table.is_empty() && !waiting.iter().any(calls) {
                 let mut vars = rows.vars.clone();
                 waiting
@@ -176,21 +176,41 @@ fn ordered(pattern: &GraphPattern) -> bool {
     }
 }
 
-/// Whether `pattern` calls an endpoint without `SILENT` anywhere (its subqueries, and the
-/// `EXISTS` of its expressions, included), a named one or, with `variable`, one a variable
-/// names too: the call's failure fails the query.
-pub(super) fn calls_required_service(pattern: &GraphPattern, variable: bool) -> bool {
+/// Whether `pattern` calls a named endpoint without `SILENT` anywhere (its subqueries, and the
+/// `EXISTS` of its expressions, included): the call's failure fails the query.
+pub(super) fn calls_required_service(pattern: &GraphPattern) -> bool {
     let found = pattern.find_local(|node| match node {
         Node::Pattern(GraphPattern::Service {
-            name,
+            name: name @ NamedNodePattern::NamedNode(_),
             silent: false,
             ..
-        }) if variable || matches!(name, NamedNodePattern::NamedNode(_)) => {
-            (!super::vectors::is_search(name)).then_some(())
-        }
+        }) => (!super::vectors::is_search(name)).then_some(()),
         _ => None,
     });
     found.is_some()
+}
+
+/// Of a query's whole pattern: whether it calls an endpoint without `SILENT` anywhere, one a
+/// variable names too, and whether an OPTIONAL holds a call that isn't its whole right side. A
+/// query without a call is walked once.
+pub(super) fn calls(pattern: &GraphPattern) -> (bool, bool) {
+    let mut any = false;
+    let required = pattern.find_local(|node| match node {
+        Node::Pattern(GraphPattern::Service { name, silent, .. }) => {
+            any = true;
+            (!silent && !super::vectors::is_search(name)).then_some(())
+        }
+        _ => None,
+    });
+    let is_call = |node: Node<'_>| matches!(node, Node::Pattern(GraphPattern::Service { .. }));
+    let grouped = any
+        && pattern.find(&mut |node| match node {
+            Node::Pattern(GraphPattern::LeftJoin { right, .. }) => {
+                !is_call(Node::Pattern(right)) && right.find(&mut |node| is_call(node))
+            }
+            _ => false,
+        });
+    (required.is_some(), grouped)
 }
 
 /// Whether the seed may go inside a part that reads `read` and whose own pattern
@@ -354,7 +374,7 @@ impl Context<'_> {
         if seed.table.is_empty() {
             // Joined to no rows, `pattern` adds none, but a call to a named endpoint in it is
             // made, for its error alone: the columns are the ones below.
-            if calls_required_service(pattern, false) {
+            if calls_required_service(pattern) {
                 let alone = match pattern {
                     GraphPattern::Service {
                         name,

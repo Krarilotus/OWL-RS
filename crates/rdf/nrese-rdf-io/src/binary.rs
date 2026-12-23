@@ -186,38 +186,48 @@ impl<R: Read> BinaryParser<R> {
         RdfSyntaxError::new(message, at..at).without_lines().into()
     }
 
+    fn ended(&self) -> RdfParseError {
+        self.error("the document ends in the middle of a record")
+    }
+
+    /// `buffer` filled with the next bytes. A byte or an integer is read so: most reads are, and
+    /// an allocation for each would be most of their cost.
+    fn fill(&mut self, buffer: &mut [u8]) -> Result<(), RdfParseError> {
+        let read = self.reader.read_exact(buffer);
+        read.map_err(|error| match error.kind() {
+            io::ErrorKind::UnexpectedEof => self.ended(),
+            _ => error.into(),
+        })?;
+        self.offset += buffer.len() as u64;
+        Ok(())
+    }
+
     /// The next `n` bytes, in a buffer that holds no more than the bytes that came.
     fn bytes(&mut self, n: usize) -> Result<Vec<u8>, RdfParseError> {
-        let ended = |parser: &Self| parser.error("the document ends in the middle of a record");
-        let buffer = if n <= EAGER {
+        if n <= EAGER {
             let mut buffer = vec![0; n];
-            self.reader.read_exact(&mut buffer).map_err(|error| {
-                if error.kind() == io::ErrorKind::UnexpectedEof {
-                    ended(self)
-                } else {
-                    error.into()
-                }
-            })?;
-            buffer
-        } else {
-            let mut buffer = Vec::with_capacity(EAGER);
-            Read::take(&mut self.reader, n as u64).read_to_end(&mut buffer)?;
-            if buffer.len() < n {
-                return Err(ended(self));
-            }
-            buffer
-        };
+            self.fill(&mut buffer)?;
+            return Ok(buffer);
+        }
+        let mut buffer = Vec::with_capacity(EAGER);
+        Read::take(&mut self.reader, n as u64).read_to_end(&mut buffer)?;
+        if buffer.len() < n {
+            return Err(self.ended());
+        }
         self.offset += n as u64;
         Ok(buffer)
     }
 
     fn byte(&mut self) -> Result<u8, RdfParseError> {
-        Ok(self.bytes(1)?[0])
+        let mut byte = [0];
+        self.fill(&mut byte)?;
+        Ok(byte[0])
     }
 
     fn int(&mut self) -> Result<i32, RdfParseError> {
-        let bytes = self.bytes(4)?;
-        Ok(i32::from_be_bytes(bytes.try_into().expect("4 bytes")))
+        let mut bytes = [0; 4];
+        self.fill(&mut bytes)?;
+        Ok(i32::from_be_bytes(bytes))
     }
 
     fn varint(&mut self) -> Result<u32, RdfParseError> {

@@ -609,7 +609,7 @@ pub(crate) fn delete_insert(
     let as_written = search::as_written(&pattern, options);
     let mut ctx = Context::in_mode(snapshot, options, using, base, as_written);
     ctx.draws = pattern.find(&mut pushdown::draw);
-    ctx.calls_required = sideways::calls_required_service(&pattern, true);
+    (ctx.calls_required, ctx.grouped_calls) = sideways::calls(&pattern);
     let pattern = match as_written {
         true => pattern,
         false => optimised(pattern, &mut Vec::new(), &ctx)?,
@@ -1638,7 +1638,7 @@ struct Context<'a> {
     depth: Cell<usize>,
     /// The seeks of the last index nested-loop join, for EXPLAIN ([`Probe`]).
     probed: Cell<nrese_engine::SeekStats>,
-    /// A LIMIT for the next basic graph pattern or BIND: any this many of its rows will do
+    /// A LIMIT for the next basic graph pattern, BIND or UNION: any this many of its rows will do
     /// ([`Context::eval_limited`]). Taken by the pattern, so nothing nested sees it.
     limit: Cell<Option<usize>>,
     /// The graph that triple patterns match in (`GRAPH`).
@@ -1657,6 +1657,11 @@ struct Context<'a> {
     calls_required: bool,
     /// Whether an `EXISTS` pattern is being evaluated ([`Context::exists_eval`]).
     in_exists: Cell<bool>,
+    /// Whether an OPTIONAL of the query holds a call beside other patterns
+    /// ([`sideways::calls`]): it gets its rows from them only where the rows before may lack
+    /// a variable they share, as a UNION's arms may, so a LIMIT leaves out none in such a query
+    /// ([`Context::few_of`]). Goes once such a call gets them always.
+    grouped_calls: bool,
     /// [`QueryOptions::cross_chunk_rows`].
     cross_chunk_rows: usize,
     /// [`QueryOptions::stream_rows`].
@@ -1792,7 +1797,7 @@ impl<'a> Context<'a> {
         let (dataset, base) = (query_dataset(query), query_base(query));
         let mut ctx = Self::in_mode(snapshot, options, dataset, base, as_written);
         ctx.draws = pattern.find(&mut pushdown::draw);
-        ctx.calls_required = sideways::calls_required_service(pattern, true);
+        (ctx.calls_required, ctx.grouped_calls) = sideways::calls(pattern);
         ctx
     }
 
@@ -1881,6 +1886,7 @@ impl<'a> Context<'a> {
             draws: true,
             calls_required: false,
             in_exists: Cell::new(false),
+            grouped_calls: false,
             spatial_rewrite: !options.geosparql_stated_only,
             cross_chunk_rows: options.cross_chunk_rows.unwrap_or(CROSS_CHUNK_ROWS).max(1),
             stream_rows: options.stream_rows,
@@ -2500,7 +2506,8 @@ impl<'a> Context<'a> {
     /// ([`Context::bgp`]), an OPTIONAL needs only `limit` rows of its left side (a left join
     /// keeps every left row; not of a vector search, which ranks them all), a projection
     /// passes it through, and an expression over one pattern is evaluated for the rows kept, if
-    /// they are few ([`Context::few_of`]). Anything else is evaluated whole: so is an OPTIONAL
+    /// they are few ([`Context::few_of`]); then a UNION is read arm by arm, and stops at the one
+    /// that brings enough. Anything else is evaluated whole: so is an OPTIONAL
     /// with an `EXISTS` that may hold a call, which a row cut off may be the one to need.
     fn eval_limited(&self, pattern: &GraphPattern, limit: usize) -> NativeResult<Solutions> {
         match pattern {
@@ -2546,7 +2553,10 @@ impl<'a> Context<'a> {
             {
                 self.eval(pattern)
             }
-            GraphPattern::Bgp { .. } | GraphPattern::Extend { .. } => {
+            GraphPattern::Union { .. } if self.as_written || !self.few_of(limit, pattern) => {
+                self.eval(pattern)
+            }
+            GraphPattern::Bgp { .. } | GraphPattern::Extend { .. } | GraphPattern::Union { .. } => {
                 self.limit.set(Some(limit));
                 let solutions = self.eval(pattern);
                 self.limit.set(None);
@@ -2569,7 +2579,9 @@ impl<'a> Context<'a> {
     }
 
     /// Whether `limit` rows, its OFFSET's included, are few of those of `pattern`, one triple
-    /// pattern or expressions over one: no more than the root of its count. What is evaluated
+    /// pattern, expressions over one, or a UNION such an arm starts: no more than the root of the
+    /// statements the pattern may match (counted before a variable that repeats, or the arms
+    /// after it, are looked at). What is evaluated
     /// whole is kept in the result cache for the next page, what stops is evaluated anew for
     /// each: up to there, pages of ten evaluate about a twentieth of the pattern's rows between
     /// them (550 of 10,000). That bounds the rows evaluated, not the scan: where a variable
@@ -2578,6 +2590,9 @@ impl<'a> Context<'a> {
     fn few_of(&self, limit: usize, pattern: &GraphPattern) -> bool {
         match pattern {
             GraphPattern::Extend { inner, .. } => self.few_of(limit, inner),
+            GraphPattern::Union { inputs } => {
+                !self.grouped_calls && (inputs.first()).is_some_and(|i| self.few_of(limit, i))
+            }
             GraphPattern::Bgp { patterns } if patterns.len() == 1 => {
                 (limit as f64).powi(2) <= self.estimate(pattern)
             }
@@ -2771,9 +2786,31 @@ impl<'a> Context<'a> {
                 }
             },
             GraphPattern::Union { inputs } => {
+                let limit = self.limit.take();
                 let mut united: Option<Solutions> = None;
                 for input in inputs {
-                    let rows = self.eval(input)?;
+                    let missing = limit.map(|limit| {
+                        limit.saturating_sub(united.as_ref().map_or(0, |u| u.table.len()))
+                    });
+                    let rows = match (missing, input) {
+                        (None, _) => self.eval(input)?,
+                        // Enough: the arm adds its columns alone, but a call to a named endpoint
+                        // in it is made, for its error.
+                        (Some(0), _) if !sideways::calls_required_service(input) => {
+                            let mut vars = Vec::new();
+                            bound_variables(input, &mut vars);
+                            let table = IdTable::new(vars.len());
+                            Solutions {
+                                vars,
+                                table,
+                                ordered: false,
+                            }
+                        }
+                        (Some(0), GraphPattern::Service { name, inner, .. }) => {
+                            self.service(name, &federation::one_row(inner), false)?
+                        }
+                        (Some(missing), _) => self.eval_limited(input, missing)?,
+                    };
                     united = Some(match united.take() {
                         Some(before) => self.union(before, rows)?,
                         None => rows,

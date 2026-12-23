@@ -77,7 +77,7 @@ a result from one host with NRESE's from another.
   - All systems use the same per-query timeout (`QUERY_TIMEOUT_S`, default 120 s).
 - Same data: real dumps contain a few lines strict parsers reject: 29 k of 229 M in Wikidata lexemes, plus some in DBpedia. They are dropped once for all systems (`nt-filter.py`).
 - The stores differ: each builds different indexes: QLever 6 permutations plus a pattern index, Virtuoso 2 full plus 3 partial indexes, TDB2 triple and quad indexes, NRESE 6 permutations plus a checkpoint. Load time alone doesn't say which store is better. It has to be read together with store size, peak memory, restart time and query speed.
-- Coverage: LUBM, concurrent-client tools and Linux Office runs now exist in the
+- Coverage: LUBM, concurrent-client tools and Linux runs now exist in the
   wider suite. Their presence does not complete every competitor pair. BSBM and
   full Wikidata remain separate uncompleted scale work; consult the workload
   registry and dated run records instead of this legacy scorecard's scope.
