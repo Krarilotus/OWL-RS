@@ -1116,6 +1116,7 @@ fn columns_as_scanned(
         .expect("an unlimited budget")?;
     let scan = snapshot.scan_sorted_in(model, pattern, order);
     let rows: Vec<_> = scan.expect("sorted").map(|q| q.components()).collect();
+    assert_eq!(columns.columns().len(), components.len(), "columns read");
     for (column, &c) in columns.columns().iter().zip(components) {
         let scanned: Vec<u64> = rows.iter().map(|row| row[c]).collect();
         assert!(
