@@ -1644,6 +1644,9 @@ mod tests {
         /// Repeat a candidate load ID across simulated process restarts.
         pub(super) static CLOCK_AND_SEQUENCE: std::cell::Cell<Option<(u128, u64)>> =
             const { std::cell::Cell::new(None) };
+        /// The next load's bound on its records' contexts, in place of `MAX_CONTEXTS`.
+        pub(super) static CONTEXTS_BOUND: std::cell::Cell<Option<u64>> =
+            const { std::cell::Cell::new(None) };
         /// The quarantine directory's sync after a resolution's append fails.
         pub(super) static FAIL_LOG_DIR_SYNC: std::cell::Cell<bool> =
             const { std::cell::Cell::new(false) };
@@ -2029,6 +2032,50 @@ mod tests {
         let store = crate::StoreService::new(crate::StoreConfig::on_disk(&store_dir)).unwrap();
         check(&store, "after commits past it and a restart", &mut wrong);
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    // Spec: docs/design/quarantine.md section 2: past the bound on the contexts of one
+    // load's records together, whatever their formats, a record keeps its text without its
+    // context and says it isn't whole.
+    #[test]
+    fn a_loads_records_keep_contexts_up_to_a_bound_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let context = r#"{"p": "urn:p"}"#;
+        let bad = r#"{"@id": 42}"#;
+        let json = dir.path().join("a.jsonld");
+        fs::write(
+            &json,
+            format!(r#"{{"@context": {context}, "@graph": [{bad}, {bad}, {bad}]}}"#),
+        )
+        .unwrap();
+        let turtle = dir.path().join("b.ttl");
+        fs::write(&turtle, "@prefix e: <urn:e:> .\ne:s e:p .\n").unwrap();
+        CONTEXTS_BOUND.set(Some(2 * context.len() as u64));
+        let store = crate::StoreService::new(crate::StoreConfig::in_memory()).unwrap();
+        store
+            .bulk_load(&crate::BulkLoadRequest {
+                files: vec![json, turtle],
+                replace: false,
+                graph: crate::GraphTarget::DefaultGraph,
+                invalid: None,
+            })
+            .unwrap();
+        let listed = store.quarantine().list(&QuarantineFilter::default());
+        let listed = listed.unwrap();
+        let kept: Vec<_> = listed
+            .iter()
+            .map(|item| &item.statement)
+            .map(|s| (s.text.as_deref(), &*s.context, s.truncated))
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                (Some(bad), context, false),
+                (Some(bad), context, false),
+                (Some(bad), "", true),
+                (Some("e:s e:p ."), "", true),
+            ]
+        );
     }
 
     /// A load of one invalid statement: it publishes nothing.

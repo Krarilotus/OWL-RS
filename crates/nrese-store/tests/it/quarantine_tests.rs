@@ -499,15 +499,24 @@ fn readmit(
     id: &str,
     text: Option<String>,
 ) -> Result<nrese_store::Resolution, MutationError> {
+    let request = Readmission {
+        text,
+        ..Readmission::default()
+    };
+    readmit_as(pipeline, id, &request)
+}
+
+fn readmit_as(
+    pipeline: &MutationPipeline,
+    id: &str,
+    request: &Readmission,
+) -> Result<nrese_store::Resolution, MutationError> {
     nrese_store::readmit(
         pipeline,
         &nrese_store::Requester::all(),
         &MutationTicket::new(),
         id,
-        &Readmission {
-            text,
-            ..Readmission::default()
-        },
+        request,
     )
 }
 
@@ -687,4 +696,148 @@ fn a_json_ld_context_past_the_limit_is_left_out() {
         pipeline.store(),
         "<http://example.org/s> <http://example.org/p> \"two\""
     ));
+}
+
+/// A record of an array's element is read as one again: a graph object without an `@id` names
+/// its graph with a blank node there, as in a load of the corrected file, where alone it would
+/// be the document's default graph.
+#[test]
+fn a_json_ld_array_element_is_readmitted_as_one() {
+    let element = r#"{"@graph":[{"@id":42,"urn:p":"v"}]}"#;
+    let fixed = element.replace("42", "\"urn:s\"");
+    let exported = |pipeline: &MutationPipeline| {
+        let export = pipeline
+            .store()
+            .export_dataset(&nrese_store::ReadScope::All, DatasetBackupFormat::NQuads)
+            .unwrap();
+        String::from_utf8(export.payload).unwrap()
+    };
+    let one_quad_in_a_blank_graph =
+        |quads: &str| quads.lines().count() == 1 && quads.starts_with("<urn:s> <urn:p> \"v\" _:");
+    for document in [
+        format!("[{element}]"),
+        format!(r#"{{"@graph":[{element}]}}"#),
+    ] {
+        let dir = tempdir().unwrap();
+        let corrected = pipeline(StoreConfig::in_memory());
+        let file = dir.path().join("corrected.jsonld");
+        fs::write(&file, document.replace(element, &fixed)).unwrap();
+        load(corrected.store(), &[&file], GraphTarget::DefaultGraph);
+        let loaded = exported(&corrected);
+        assert!(one_quad_in_a_blank_graph(&loaded), "{loaded}");
+
+        let pipeline = pipeline(StoreConfig::in_memory());
+        let graph = GraphTarget::DefaultGraph;
+        let records = quarantined(&pipeline, dir.path(), "doc.jsonld", &document, graph, 0);
+        assert_eq!(records[0].text.as_deref(), Some(element));
+        let refused = readmit(&pipeline, &records[0].id, Some(fixed.clone()));
+        assert!(
+            matches!(
+                refused,
+                Err(MutationError::Store {
+                    source: StoreError::Quarantine(_),
+                    ..
+                })
+            ),
+            "{document}: {refused:?}"
+        );
+        let request = Readmission {
+            text: Some(fixed.clone()),
+            fresh_blank_nodes: true,
+            ..Readmission::default()
+        };
+        readmit_as(&pipeline, &records[0].id, &request).expect("with fresh blank nodes");
+        let admitted = exported(&pipeline);
+        assert!(one_quad_in_a_blank_graph(&admitted), "{admitted}");
+    }
+}
+
+/// The repair of IRIs in `<…>` is for the formats that write them so: asked of an RDF/XML or
+/// JSON-LD record it is refused, naming the format, and the record stays open.
+#[test]
+fn an_iri_repair_is_refused_where_iris_are_not_in_angle_brackets() {
+    let xml = r#"<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:e="http://example.org/ns#"><e:C about="bad iri"/></r:RDF>"#;
+    for (name, document, format) in [
+        ("doc.rdf", xml, "RDF/XML"),
+        (
+            "doc.jsonld",
+            r#"[{"@id": 42, "urn:p": "<a b>"}]"#,
+            "JSON-LD",
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        let pipeline = pipeline(StoreConfig::in_memory());
+        let graph = GraphTarget::DefaultGraph;
+        let records = quarantined(&pipeline, dir.path(), name, document, graph, 0);
+        let request = Readmission {
+            repairs: vec![Repair::PercentEncodeIris],
+            fresh_blank_nodes: true,
+            ..Readmission::default()
+        };
+        match readmit_as(&pipeline, &records[0].id, &request) {
+            Err(MutationError::Store {
+                source: StoreError::Quarantine(message),
+                ..
+            }) => assert!(message.contains(format), "{message}"),
+            other => panic!("{format}: {other:?}"),
+        }
+        assert_eq!(pipeline.store().stats().unwrap().quad_count, 0);
+        assert_eq!(pipeline.store().quarantine().open_count(), 1);
+    }
+}
+
+/// The document's start is closed as it was opened: with an attribute that holds what ends a
+/// document type, with and without one, and where the element is the document's root.
+#[test]
+fn an_rdf_xml_record_is_readmitted_whatever_its_documents_start_holds() {
+    let doctype = "<!DOCTYPE r:RDF [<!ENTITY v \"http://example.org/v#\">]>\n";
+    let names =
+        r#"xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:e="http://example.org/ns#""#;
+    let wrapper = format!("<r:RDF {names} e:note=\"]>\nx\">");
+    let element = format!(
+        r#"<r:Description {names} r:about="http://example.org/s"><e:p r:resource="bad iri"/></r:Description>"#
+    );
+    for document in [
+        format!("{wrapper}{element}</r:RDF>"),
+        format!("{doctype}{wrapper}{element}</r:RDF>"),
+        format!("{doctype}{element}"),
+    ] {
+        let dir = tempdir().unwrap();
+        let pipeline = pipeline(StoreConfig::in_memory());
+        let graph = GraphTarget::DefaultGraph;
+        let records = quarantined(&pipeline, dir.path(), "doc.rdf", &document, graph, 0);
+        let fixed = element.replace("bad iri", "http://example.org/o");
+        let admitted = readmit(&pipeline, &records[0].id, Some(fixed));
+        assert!(admitted.is_ok(), "{document}: {admitted:?}");
+        assert!(ask(
+            pipeline.store(),
+            "<http://example.org/s> <http://example.org/ns#p> <http://example.org/o>"
+        ));
+    }
+}
+
+/// XML that stops being well-formed inside an element already found bad stops the load: the
+/// valid element before it isn't loaded, and nothing is quarantined.
+#[test]
+fn rdf_xml_broken_inside_a_bad_element_stops_the_load() {
+    let dir = tempdir().unwrap();
+    let store = StoreService::new(StoreConfig::in_memory()).expect("store");
+    let file = dir.path().join("doc.rdf");
+    fs::write(
+        &file,
+        r#"<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:e="http://example.org/ns#"><r:Description r:about="http://example.org/s" e:p="1"/><r:Description r:about="bad iri"><e:p>x</e:q></r:Description></r:RDF>"#,
+    )
+    .unwrap();
+    let stopped = store.bulk_load(&BulkLoadRequest {
+        files: vec![file],
+        replace: false,
+        graph: GraphTarget::DefaultGraph,
+        invalid: None,
+    });
+    assert!(
+        matches!(stopped, Err(StoreError::FileParse { .. })),
+        "{stopped:?}"
+    );
+    assert_eq!(store.stats().unwrap().quad_count, 0);
+    assert_eq!(store.quarantine().open_count(), 0);
 }

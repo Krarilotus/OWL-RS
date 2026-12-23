@@ -359,18 +359,19 @@ fn recovering_rdf_xml_gives_the_elements_it_skips() {
                 (statement, error.message().to_owned())
             })
             .collect();
-        (items.len() - skipped.len(), skipped)
+        let last = matches!(items.last(), Some(Err(error)) if error.ends_document());
+        (items.len() - skipped.len(), skipped, last)
     };
     for slice in [true, false] {
-        let (quads, skipped) = read(&document, slice);
+        let (quads, skipped, _) = read(&document, slice);
         let statements: Vec<_> = skipped.into_iter().map(|(s, _)| s).collect();
         let expected =
             [several, empty, at_its_end].map(|text| Some((text.to_owned(), root.to_owned())));
         assert_eq!((quads, statements), (1, expected.to_vec()));
 
         let broken = document.replace("</e:p><e:q", "</e:q><e:q");
-        let (quads, skipped) = read(&broken, slice);
-        assert_eq!((quads, skipped.len()), (0, 2), "{skipped:?}");
+        let (quads, skipped, ends) = read(&broken, slice);
+        assert_eq!((quads, skipped.len(), ends), (0, 2, true), "{skipped:?}");
         assert!(skipped[1].1.contains("not well-formed"), "{skipped:?}");
     }
 }
