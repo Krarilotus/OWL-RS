@@ -59,7 +59,7 @@ fn e1_followup_alias_retention_is_charged_once() {
         .parse_query("SELECT * WHERE {}")
         .unwrap();
     assert!(
-        native_pattern(&query, &options, &limited).is_err(),
+        native_pattern(&query, &options, &limited, false).is_err(),
         "preparation must propagate the alias refusal too"
     );
 }

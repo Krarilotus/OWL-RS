@@ -284,7 +284,7 @@ fn run(
     let (solutions, form) = match index_answer(&ctx, query, options) {
         Some(solutions) => (solutions?, Form::Select),
         None => {
-            let (pattern, form, _, _) = native_pattern(query, options, &ctx)?;
+            let (pattern, form, _, _) = native_pattern(query, options, &ctx, false)?;
             (ctx.eval_root(&pattern, options.pin.as_ref())?, form)
         }
     };
@@ -374,7 +374,7 @@ pub(crate) fn explain(
         let decoded = ctx.decodes.load(AtomicOrdering::Relaxed);
         return Ok((Vec::new(), steps, rows as u64, decoded, None));
     }
-    let (pattern, form, rewrites, ql) = native_pattern(query, options, &ctx)?;
+    let (pattern, form, rewrites, ql) = native_pattern(query, options, &ctx, true)?;
     ctx.trace = Some(RefCell::default());
     let solutions = ctx.eval_root(&pattern, options.pin.as_ref())?;
     ctx.check()?;
@@ -409,7 +409,7 @@ pub(crate) fn plan(
     options: &QueryOptions,
 ) -> Result<PlanParts, QueryEvaluationError> {
     let mut ctx = Context::for_query(snapshot, query, options);
-    let (pattern, _, rewrites, ql) = native_pattern(query, options, &ctx)?;
+    let (pattern, _, rewrites, ql) = native_pattern(query, options, &ctx, true)?;
     // Traced for the BGPs planned without the characteristic sets ([`Context::with_sets`]):
     // their notes follow the plan's nodes, in the order planned.
     ctx.trace = Some(RefCell::default());
@@ -483,7 +483,7 @@ pub(crate) fn write_results(
     let ctx = Context::for_query(snapshot, query, options);
     let evaluated = match index_answer(&ctx, query, options) {
         Some(solutions) => solutions.map(|solutions| (solutions, Form::Select)),
-        None => match native_pattern(query, options, &ctx) {
+        None => match native_pattern(query, options, &ctx, false) {
             Ok((pattern, form, _, _)) => ctx
                 .eval_root(&pattern, options.pin.as_ref())
                 .map(|solutions| (solutions, form)),
@@ -788,11 +788,14 @@ fn index_answer(
 /// query form, and the rewrites that changed it: the one preparation every delivery of the
 /// answer reads (results, typed results, the direct writer, EXPLAIN and its plan), so a
 /// request option holds in all of them. Pre-bound variables are put in last
-/// ([`substitute::Values::top`]), their blank nodes registered on `ctx`.
+/// ([`substitute::Values::top`]), their blank nodes registered on `ctx`. An ASK's stands alone,
+/// marked on `ctx` ([`Context::first`]); EXPLAIN's (`shown`) under the limit
+/// it shows.
 fn native_pattern<'q>(
     query: &'q Query,
     options: &QueryOptions,
     ctx: &Context<'_>,
+    shown: bool,
 ) -> Result<NativePattern<'q>, QueryEvaluationError> {
     let (_, form) = pattern_and_form(query);
     let mut rewrites = Vec::new();
@@ -822,6 +825,10 @@ fn native_pattern<'q>(
     };
     // ASK needs one solution: LIMIT 1 lets the evaluation stop at it.
     let pattern = match form {
+        Form::Ask if !ctx.as_written && !shown => {
+            ctx.first.set(true);
+            pattern
+        }
         Form::Ask if !ctx.as_written => {
             rewrites.push("ask-limit");
             // The query's own pattern, copied under the limit: charged before it is copied.
@@ -1636,6 +1643,10 @@ struct Context<'a> {
     /// A LIMIT for the next basic graph pattern, BIND or UNION: any this many of its rows will do
     /// ([`Context::eval_limited`]). Taken by the pattern, so nothing nested sees it.
     limit: Cell<Option<usize>>,
+    /// Whether the first solution of the next pattern evaluated is enough, as of a `Slice` of it:
+    /// an ASK's root ([`native_pattern`]). Taken where it is evaluated or found in the cache
+    /// ([`Context::eval_cached`]), so nothing nested sees it.
+    first: Cell<bool>,
     /// The graph that triple patterns match in (`GRAPH`).
     graph: RefCell<GraphScope>,
     /// [`QueryOptions::as_written`].
@@ -1923,6 +1934,7 @@ impl<'a> Context<'a> {
             depth: Cell::new(0),
             probed: Cell::default(),
             limit: Cell::new(None),
+            first: Cell::default(),
             graph: RefCell::new(scope),
             synthetic: Cell::new(0),
             services: options.services.clone(),
@@ -2496,6 +2508,56 @@ impl<'a> Context<'a> {
         result
     }
 
+    /// The rows of `inner` from `start` on, at most `length`.
+    fn slice(
+        &self,
+        inner: &GraphPattern,
+        start: usize,
+        length: Option<usize>,
+    ) -> NativeResult<Solutions> {
+        // The rows up to the slice's end; all, where the sum is past 64 bits.
+        let wanted = length.map(|length| start.saturating_add(length));
+        // LIMIT over one (filtered, projected) pattern: stream the scan, stop early.
+        if let Some(wanted) = wanted
+            && let Some(mut solutions) = self.limited_scan(inner, wanted)?
+        {
+            solutions.table.slice(start, length);
+            return Ok(solutions);
+        }
+        // ORDER BY + LIMIT: only the first `wanted` rows need a full order.
+        if let GraphPattern::OrderBy {
+            inner: sorted,
+            expression,
+        } = inner
+        {
+            let solutions = self.eval(sorted)?;
+            let mut solutions = self.order_by(solutions, expression, wanted)?;
+            solutions.table.slice(start, length);
+            return Ok(solutions);
+        }
+        if let GraphPattern::Project {
+            inner: projected,
+            variables,
+        } = inner
+            && let GraphPattern::OrderBy {
+                inner: sorted,
+                expression,
+            } = &**projected
+        {
+            let solutions = self.eval(sorted)?;
+            let solutions = self.order_by(solutions, expression, wanted)?;
+            let mut solutions = self.project(solutions, variables)?;
+            solutions.table.slice(start, length);
+            return Ok(solutions);
+        }
+        let mut solutions = match wanted {
+            Some(wanted) => self.eval_limited(inner, wanted)?,
+            None => self.eval(inner)?,
+        };
+        solutions.table.slice(start, length);
+        Ok(solutions)
+    }
+
     /// `pattern`'s solutions where any `limit` of them will do (a LIMIT without ORDER BY):
     /// at least `limit` rows if there are as many, else all. The limit goes down to where
     /// rows are made: a basic graph pattern stops joining once it has enough
@@ -2940,49 +3002,7 @@ impl<'a> Context<'a> {
                 inner,
                 start,
                 length,
-            } => {
-                // The rows up to the slice's end; all, where the sum is past 64 bits.
-                let wanted = length.map(|length| start.saturating_add(length));
-                // LIMIT over one (filtered, projected) pattern: stream the scan, stop early.
-                if let Some(wanted) = wanted
-                    && let Some(mut solutions) = self.limited_scan(inner, wanted)?
-                {
-                    solutions.table.slice(*start, *length);
-                    return Ok(solutions);
-                }
-                // ORDER BY + LIMIT: only the first `wanted` rows need a full order.
-                if let GraphPattern::OrderBy {
-                    inner: sorted,
-                    expression,
-                } = &**inner
-                {
-                    let solutions = self.eval(sorted)?;
-                    let mut solutions = self.order_by(solutions, expression, wanted)?;
-                    solutions.table.slice(*start, *length);
-                    return Ok(solutions);
-                }
-                if let GraphPattern::Project {
-                    inner: projected,
-                    variables,
-                } = &**inner
-                    && let GraphPattern::OrderBy {
-                        inner: sorted,
-                        expression,
-                    } = &**projected
-                {
-                    let solutions = self.eval(sorted)?;
-                    let solutions = self.order_by(solutions, expression, wanted)?;
-                    let mut solutions = self.project(solutions, variables)?;
-                    solutions.table.slice(*start, *length);
-                    return Ok(solutions);
-                }
-                let mut solutions = match wanted {
-                    Some(wanted) => self.eval_limited(inner, wanted)?,
-                    None => self.eval(inner)?,
-                };
-                solutions.table.slice(*start, *length);
-                Ok(solutions)
-            }
+            } => self.slice(inner, *start, *length),
             GraphPattern::Group {
                 inner,
                 variables,

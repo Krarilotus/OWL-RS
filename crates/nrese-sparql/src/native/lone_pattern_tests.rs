@@ -31,7 +31,7 @@ fn counted(snapshot: &Snapshot, text: &str) -> (usize, usize) {
         query_dataset(&query),
         query_base(&query),
     );
-    let (pattern, ..) = native_pattern(&query, &options, &ctx).unwrap();
+    let (pattern, ..) = native_pattern(&query, &options, &ctx, false).unwrap();
     BGP_ESTIMATES.set(0);
     let rows = ctx
         .eval_root(&pattern, None)
@@ -104,7 +104,7 @@ fn a_limited_scan_that_keeps_nothing_stops_when_its_query_does() {
             ..QueryOptions::default()
         };
         let ctx = Context::new(&snapshot, &options, query_dataset(&query), None);
-        let (pattern, ..) = native_pattern(&query, &options, &ctx).unwrap();
+        let (pattern, ..) = native_pattern(&query, &options, &ctx, false).unwrap();
         token.cancel();
         let before = witness::get(Site::ScanSteps);
         let stopped = matches!(
@@ -142,7 +142,7 @@ fn a_query_nothing_rewrites_is_prepared_without_a_copy() {
             query_dataset(&query),
             query_base(&query),
         );
-        let (prepared, ..) = native_pattern(&query, &options, &ctx).unwrap();
+        let (prepared, ..) = native_pattern(&query, &options, &ctx, false).unwrap();
         assert!(
             same(&prepared, pattern_and_form(&query).0),
             "{text}: copied"
