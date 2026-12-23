@@ -532,6 +532,17 @@ class StoppedRuns(unittest.TestCase):
                 writer.write(Result(**base, task="query", item="q1", repeat=1, ms=ms, rows=100))
         (directory / "manifest.json").write_text(json.dumps({"invocations": [{"protocol": {"runs": asked}}]}), encoding="utf-8")
 
+    def test_a_failed_suite_run_gives_no_times(self):
+        done = {"nrese": 3, "oxigraph": 3}
+        with tempfile.TemporaryDirectory() as tmp:
+            self.rows(Path(tmp), done, 3)
+            rows = read(Path(tmp) / "results.csv")
+        for code, times in ((0, (10.0, 40.0)), (9, (None, None))):
+            with self.subTest(exit=code):
+                ran = {"exit": code, "runs_asked": 3, "runs_done": done}
+                found = compete.verdicts(compete.summarise_suite(rows), ran)["oxigraph"]
+                self.assertEqual((found["nrese_query_ms"], found["their_query_ms"]), times)
+
     def test_no_ratio_from_fewer_repetitions_than_asked_for(self):
         for nrese, other, asked, whole in ((3, 3, 3, True), (1, 1, 3, False), (3, 2, 3, False)):
             with self.subTest(nrese=nrese, other=other), tempfile.TemporaryDirectory() as tmp:
