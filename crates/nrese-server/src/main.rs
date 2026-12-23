@@ -364,7 +364,7 @@ async fn run() -> Result<()> {
     }
     let program = default_reasoner.materialised_program();
     if let CliCommand::Query(query) = cli.command {
-        bring_inferences_up_to_date(&store, program.as_ref())?;
+        bring_inferences_up_to_date(&store, &default_reasoner)?;
         // A replica's marker is left from a start as a primary: one not for the configured
         // rules vouches for a closure they don't make. Here, not in the shared arm: the
         // server's start goes on to apply the primary's rebuild.
@@ -400,7 +400,7 @@ async fn run() -> Result<()> {
         );
         return Ok(());
     }
-    bring_inferences_up_to_date(&store, program.as_ref())?;
+    bring_inferences_up_to_date(&store, &default_reasoner)?;
     if config.store.federation.enabled() {
         let client = nrese_server::federation::HttpServiceClient::new(
             config.store.federation.clone(),
@@ -521,12 +521,10 @@ async fn run() -> Result<()> {
 /// The inferences brought in line with the configured rules
 /// ([`StoreService::settle_inferences`]), and what that did logged: before the first read of
 /// the server, and of `query`.
-fn bring_inferences_up_to_date(
-    store: &StoreService,
-    program: Option<&nrese_reasoner::RuleProgram>,
-) -> Result<()> {
+fn bring_inferences_up_to_date(store: &StoreService, reasoning: &ReasonerConfig) -> Result<()> {
     use nrese_store::SettledInferences::{Cleared, Current, Rebuilt, Replica};
-    let settled = rebuilding(store, || store.settle_inferences(program));
+    let program = reasoning.materialised_program();
+    let settled = rebuilding(store, || store.settle_inferences(reasoning));
     match settled.context(match program {
         Some(_) => "startup reasoning failed",
         None => "clearing inferences failed",
@@ -535,7 +533,7 @@ fn bring_inferences_up_to_date(
             tracing::info!("read replica: no reasoning here, the primary's log carries it");
         }
         Current => {
-            let ruleset = program.map(nrese_reasoner::RuleProgram::name);
+            let ruleset = program.map(|program| program.name());
             tracing::info!(ruleset = ruleset.as_deref(), "inferred stack is current");
         }
         Cleared(cleared) if cleared > 0 => {

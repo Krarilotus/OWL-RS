@@ -707,8 +707,9 @@ pub enum SettledInferences {
 
 impl StoreService {
     /// Opens the store alone. It knows no rules, so its reads have the inferences as they are
-    /// stored, `not-certified` where the last write or rebuild didn't finish; a program that
-    /// reasons opens the store's pipeline over it ([`crate::MutationPipeline::open`]).
+    /// stored: certified where the store's record vouches for them, `not-certified` where the
+    /// last write or rebuild didn't finish. A program that reasons opens the store's pipeline
+    /// over it ([`crate::MutationPipeline::open`]).
     pub fn new(config: StoreConfig) -> StoreResult<Self> {
         config
             .process_memory_bytes
@@ -4133,13 +4134,18 @@ impl StoreService {
     /// inferences ([`crate::MutationPipeline::open`], the server's start): rebuilt unless the
     /// recorded state says it is current (same rules and semantics), and without reasoning
     /// cleared, so that no read sees leftover inferences. A replica's come with its primary's
-    /// records: nothing changes. After an error the store vouches for no inferences, and the
-    /// next call tries again.
+    /// records and stay. The `owl2-dl` mode goes on or off first, so that the inferences are
+    /// certified and assessed as `reasoning` reads them.
+    ///
+    /// An error before the new inferences are published leaves those there were.
+    /// [`InferencesNotRecorded`](crate::StoreError::InferencesNotRecorded) says that they are
+    /// published, and right; the next open makes them again.
     pub fn settle_inferences(
         &self,
-        program: Option<&nrese_reasoner::RuleProgram>,
+        reasoning: &nrese_reasoner::ReasonerConfig,
     ) -> StoreResult<SettledInferences> {
-        Ok(match program {
+        self.use_dl(reasoning.mode().is_dl(), reasoning.rules.is_some());
+        Ok(match &reasoning.materialised_program() {
             _ if self.config.replica => SettledInferences::Replica,
             Some(program) if self.reasoning_is_current(program) => SettledInferences::Current,
             Some(program) => {

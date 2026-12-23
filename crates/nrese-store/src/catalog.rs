@@ -1772,9 +1772,7 @@ mod tests {
             crate::metadata::tests::FAIL_DIR_SYNC.set(false);
             let store = crate::StoreService::new(crate::StoreConfig::on_disk(dir.path())).unwrap();
             let rules = nrese_reasoner::ReasonerConfig::default();
-            store
-                .settle_inferences(rules.materialised_program().as_ref())
-                .unwrap();
+            store.settle_inferences(&rules).unwrap();
             crate::metadata::tests::FAIL_DIR_SYNC.set(true);
             super::Catalog::open(store, nrese_reasoner::ReasonerService::new(rules)).unwrap()
         };
