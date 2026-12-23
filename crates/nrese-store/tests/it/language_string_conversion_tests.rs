@@ -54,6 +54,15 @@ fn open(dir: &Path) -> StoreService {
     StoreService::new(StoreConfig::on_disk(dir)).expect("the store opens")
 }
 
+/// Opens the store of `dir` in the format it has; a new one is an earlier version's.
+fn open_as_found(dir: &Path) -> StoreService {
+    StoreService::new(StoreConfig {
+        format: nrese_store::StoreFormat::AsFound,
+        ..StoreConfig::on_disk(dir)
+    })
+    .expect("the store opens")
+}
+
 fn export(store: &StoreService) -> Vec<u8> {
     store
         .export_dataset(&ReadScope::All, DatasetBackupFormat::NQuads)
@@ -372,7 +381,7 @@ fn inferences_from_the_old_literal_are_derived_again() {
         rows.iter().map(|row| row["o"].clone()).collect()
     };
     {
-        let store = open(dir.path());
+        let store = open_as_found(dir.path());
         store.rematerialise(&program).expect("RDFS");
         let pipeline = MutationPipeline::new(
             Arc::new(store),
@@ -529,11 +538,11 @@ fn an_ontology_file_that_gives_the_plain_string_joins_the_stored_literal() {
 #[test]
 fn a_ruleset_that_derives_the_old_literal_converts_nothing_at_the_next_open() {
     let dir = tempfile::tempdir().expect("dir");
-    let catalog = || {
+    let catalog = |open: fn(&Path) -> StoreService| {
         let reasoner = ReasonerService::new(ReasonerConfig::default());
         Catalog::open(open(dir.path()), reasoner).expect("the catalogue opens")
     };
-    catalog()
+    catalog(open_as_found)
         .create("r", RepositorySettings::default())
         .expect("created");
     let repository = dir.path().join("repositories").join("r");
@@ -552,7 +561,7 @@ fn a_ruleset_that_derives_the_old_literal_converts_nothing_at_the_next_open() {
     };
     write_settings(&repository.join("repository.json"), &settings).expect("settings");
     let observed = || {
-        let catalog = catalog();
+        let catalog = catalog(open);
         let (_, pipeline) = catalog.observe("r").expect("the repository opens");
         let store = pipeline.store();
         let answer = store

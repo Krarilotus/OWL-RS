@@ -693,8 +693,8 @@ fn every_file_written_is_in_the_stores_format() {
             ..config(dir.path())
         })
         .expect("the store opens");
-        let data = "<urn:q> <http://www.w3.org/2000/01/rdf-schema#subPropertyOf> <urn:r> . \
-                    <urn:s> <urn:q> <urn:o> .";
+        let data = "<urn:q> <http://www.w3.org/2000/01/rdf-schema#subPropertyOf> <urn:r> .\n\
+                    <urn:s> <urn:q> <urn:o> .\n";
         let load = |replace: bool| {
             let file = dir.path().join("data.nt");
             std::fs::write(&file, data).expect("a file");
@@ -726,7 +726,7 @@ fn every_file_written_is_in_the_stores_format() {
             }),
             ("an image", &|| image("one")),
             ("the inferences cleared", &|| {
-                drop(store.clear_inferred().expect("cleared"))
+                store.clear_inferred().expect("cleared");
             }),
             ("a load that replaces", &|| load(true)),
             ("an update after that", &|| write_on(&store, "c")),
