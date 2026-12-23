@@ -106,8 +106,8 @@ impl<A: ?Sized> OntologyData<A> {
 
 /// What a [`Diagnostic::GlobalRestriction`] says of a datatype neither built in nor defined, its
 /// impossible literals noticed or not (`vocab::literals_judged`).
-pub(crate) const UNDEFINED: &str = "undefined datatype";
-pub(crate) const UNJUDGED: &str = "undefined datatype whose literals aren't judged";
+pub const UNDEFINED: &str = "undefined datatype";
+pub const UNJUDGED: &str = "undefined datatype whose literals aren't judged";
 
 /// A problem found while reading.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

@@ -18,6 +18,7 @@ use nrese_owl::{
 };
 
 use super::consistency::{self, Budget, Verdict};
+use nrese_owl::diagnostics::{UNDEFINED, UNJUDGED};
 
 mod batch;
 pub(crate) use batch::{Batch, Test, compile};
@@ -853,12 +854,15 @@ pub(crate) fn admit_and_prepare(
                         || (axioms.iter().all(Option::is_none)
                             && conclusion.anonymous.contains(&node))
                 }
-                // The premise's own, which its check has weighed.
-                Diagnostic::GlobalRestriction { term, what, .. } => {
-                    !premise.diagnostics.iter().any(|p| {
-                        matches!(*p, Diagnostic::GlobalRestriction { term: t, what: w, .. }
-                            if (t, w) == (term, what))
-                    })
+                // The premise's own, which its check has weighed. An undefined datatype's axiom is
+                // only the first to name it.
+                Diagnostic::GlobalRestriction { term, axiom, what } => {
+                    let named = [UNDEFINED, UNJUDGED].contains(&what);
+                    !named && matches!(origin[axiom], Origin::Conclusion)
+                        || !premise.diagnostics.iter().any(|p| {
+                            matches!(*p, Diagnostic::GlobalRestriction { term: t, what: w, .. }
+                                if (t, w) == (term, what))
+                        })
                 }
                 _ => d.is_fatal(),
             };
