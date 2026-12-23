@@ -281,8 +281,9 @@ async fn run() -> Result<()> {
     // The default repository's settings as changed through the engine API (kept in the data
     // directory) are in effect for it: its reasoning and its store's modes. The configured
     // reasoning stays the server's, for the repositories that name none.
-    let default = nrese_server::repositories::Effective::of_default(&config.store)
-        .map_err(|error| anyhow::anyhow!(error))?;
+    let default =
+        nrese_server::repositories::Effective::of_default(&config.store, &config.reasoner)
+            .map_err(|error| anyhow::anyhow!(error))?;
     let default_reasoner = default
         .reasoning
         .clone()

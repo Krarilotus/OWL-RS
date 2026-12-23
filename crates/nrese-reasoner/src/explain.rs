@@ -419,6 +419,7 @@ mod tests {
                 body: vec![atom(facts[i - 1]), atom(facts[i - 2])],
                 guards: vec![],
                 head: Head::Facts(vec![atom(facts[i])]),
+                source: None,
             });
         }
         let explanation = explain_with(&base, &program, facts[100], 200)

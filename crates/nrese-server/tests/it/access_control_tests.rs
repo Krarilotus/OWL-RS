@@ -728,6 +728,180 @@ async fn ask(
     boolean(&body)
 }
 
+/// An RDF4J transaction `roles` began, with one operation sent to it: `body`, of
+/// `content_type`, with `parameters` (its action among them). Its URL.
+async fn transaction_with(
+    app: &axum::Router,
+    roles: &[&str],
+    parameters: &str,
+    content_type: &str,
+    body: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let begin = Request::builder()
+        .method(Method::POST)
+        .uri("/repositories/nrese/transactions")
+        .header("authorization", format!("Bearer {}", token(roles)))
+        .body(Body::empty())?;
+    let response = app.clone().oneshot(begin).await?;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let tx = response.headers()[axum::http::header::LOCATION]
+        .to_str()?
+        .to_owned();
+    let uri = format!("{tx}?{parameters}");
+    let (status, answer) = send(app, roles, Method::PUT, &uri, Some(content_type), body).await?;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    Ok(tx)
+}
+
+/// Spec (docs/ops/http-api.md, RDF4J protocol): a transaction's reads apply its operations
+/// with the reader's rights. An operation that adds to or deletes from a graph its requester
+/// may not read is refused with 403 at each read (`QUERY`, `GET`, `SIZE`) as at `COMMIT`; a
+/// `CLEAR` of such a graph does nothing. An operation on a graph its requester may read shows
+/// in the reads, also where the right to write it is missing, which `COMMIT` checks.
+#[tokio::test]
+async fn a_transactions_reads_apply_its_operations_with_the_readers_rights()
+-> Result<(), Box<dyn std::error::Error>> {
+    let analyst = &["analyst"][..];
+    let secret = format!("{EX}g/secret");
+    let context = serde_urlencoded::to_string([("context", format!("<{secret}>"))])?;
+    let update = |text: String| -> Result<_, Box<dyn std::error::Error>> {
+        let form = serde_urlencoded::to_string([("update", text)])?;
+        Ok((
+            "action=UPDATE".to_owned(),
+            "application/x-www-form-urlencoded",
+            form,
+        ))
+    };
+    let new = format!("<{EX}new> <{EX}p> 9");
+    let in_graph = |graph: &str| format!("GRAPH <{EX}g/{graph}> {{ {new} }}");
+    let held = format!("GRAPH <{secret}> {{ <{EX}s1> <{EX}p> 2 }}");
+    let refused = (StatusCode::FORBIDDEN, None, StatusCode::FORBIDDEN);
+    // What is sent; an ASK in the transaction; the reads' status, its answer, `COMMIT`'s status.
+    let rows = [
+        (
+            "a payload added to an unreadable graph",
+            (
+                format!("action=ADD&{context}"),
+                "application/n-triples",
+                format!("<{EX}new> <{EX}p> \"9\" ."),
+            ),
+            "ASK { ?s ?p ?o }".to_owned(),
+            refused,
+        ),
+        (
+            "an INSERT DATA into an unreadable graph",
+            update(format!("INSERT DATA {{ {} }}", in_graph("secret")))?,
+            "ASK { ?s ?p ?o }".to_owned(),
+            refused,
+        ),
+        (
+            "a DELETE DATA from an unreadable graph",
+            update(format!("DELETE DATA {{ {held} }}"))?,
+            "ASK { ?s ?p ?o }".to_owned(),
+            refused,
+        ),
+        (
+            "a COPY to an unreadable graph",
+            update(format!("COPY <{EX}g/pub/1> TO <{secret}>"))?,
+            "ASK { ?s ?p ?o }".to_owned(),
+            refused,
+        ),
+        (
+            "a CLEAR of an unreadable graph",
+            update(format!("CLEAR GRAPH <{secret}>"))?,
+            format!("ASK {{ GRAPH <{EX}g/pub/1> {{ ?s ?p ?o }} }}"),
+            (StatusCode::OK, Some(true), StatusCode::OK),
+        ),
+        (
+            "an INSERT DATA into a graph read but not written",
+            update(format!("INSERT DATA {{ {} }}", in_graph("pub/1")))?,
+            format!("ASK {{ {} }}", in_graph("pub/1")),
+            (StatusCode::OK, Some(true), StatusCode::FORBIDDEN),
+        ),
+        (
+            "an INSERT DATA into a graph read and written",
+            update(format!("INSERT DATA {{ {} }}", in_graph("analyst/notes")))?,
+            format!("ASK {{ {} }}", in_graph("analyst/notes")),
+            (StatusCode::OK, Some(true), StatusCode::OK),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (name, (parameters, content_type, body), asked, (read, answer, committed)) in rows {
+        let app = seeded().await?;
+        let tx = transaction_with(&app, analyst, &parameters, content_type, &body).await?;
+        let query = serde_urlencoded::to_string([("query", asked)])?;
+        for action in [format!("QUERY&{query}"), "GET".into(), "SIZE".into()] {
+            let uri = format!("{tx}?action={action}");
+            let (status, body) = send(&app, analyst, Method::PUT, &uri, None, "").await?;
+            let told = match action.starts_with("QUERY") && status == StatusCode::OK {
+                true => Some(boolean(&body)?),
+                false => None,
+            };
+            let expected = answer.filter(|_| action.starts_with("QUERY"));
+            if (status, told) != (read, expected) {
+                wrong.push(format!("{name}, {action}: {status} {body}"));
+            }
+        }
+        let uri = format!("{tx}?action=COMMIT");
+        let (status, body) = send(&app, analyst, Method::PUT, &uri, None, "").await?;
+        if status != committed {
+            wrong.push(format!("{name}, COMMIT: {status} {body}"));
+        }
+        // The unreadable graph as it was.
+        if !ask(&app, &["nrese.admin"], &format!("ASK {{ {held} }}")).await? {
+            wrong.push(format!("{name}: the unreadable graph changed"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// Spec (docs/ops/http-api.md, RDF4J protocol): a transaction's reads apply its operations
+/// with the reader's rights, before anything is read or charged for them. 20,000 statements
+/// added to a graph the requester may not read are refused with 403 at the read, under a
+/// query memory of 512 KiB too, whichever unreadable graph holds the same statements.
+#[tokio::test]
+async fn a_transactions_read_checks_the_readers_rights_before_the_data()
+-> Result<(), Box<dyn std::error::Error>> {
+    let statements: String = (0..20_000)
+        .map(|i| format!("<urn:s{i}> <urn:p> \"{i}\" .\n"))
+        .collect();
+    let context = serde_urlencoded::to_string([("context", format!("<{EX}g/secret>"))])?;
+    let query = serde_urlencoded::to_string([("query", "ASK { ?s ?p ?o }")])?;
+    let mut read = Vec::new();
+    for holder in ["g/secret", "g/other"] {
+        // Loaded past the pipeline: a write draws on the query memory too.
+        let dir = tempfile::tempdir()?;
+        let data = dir.path().join("data.trig");
+        std::fs::write(&data, format!("<{EX}{holder}> {{ {statements} }}"))?;
+        let store = nrese_store::StoreService::new(StoreConfig::default())?;
+        store.bulk_load(&nrese_store::BulkLoadRequest {
+            files: vec![data],
+            replace: false,
+            graph: nrese_store::GraphTarget::DefaultGraph,
+            invalid: None,
+        })?;
+        let mut policy = policy_of(POLICY)?;
+        policy.limits.max_query_memory_bytes = 512 << 10;
+        let reasoner = ReasonerConfig::for_mode(ReasoningMode::Disabled);
+        let app = crate::support::test_app_with_store(store, policy, reasoner)?;
+        let analyst = &["analyst"][..];
+        let add = format!("action=ADD&{context}");
+        let tx =
+            transaction_with(&app, analyst, &add, "application/n-triples", &statements).await?;
+        let uri = format!("{tx}?action=QUERY&{query}");
+        let (status, body) = send(&app, analyst, Method::PUT, &uri, None, "").await?;
+        let answer: serde_json::Value = serde_json::from_str(&body)?;
+        let detail = answer["detail"].as_str().unwrap_or(&body).to_owned();
+        read.push((status, detail));
+    }
+    let refusal =
+        format!("the request would change <{EX}g/secret>, which the requester may not write");
+    let refused = (StatusCode::FORBIDDEN, refusal);
+    assert_eq!(read, [refused.clone(), refused]);
+    Ok(())
+}
+
 /// An update's WHERE reads what its requester reads, as its queries do (PR #50).
 /// For a reader of what its graphs support (`inferred = "supported"`), `open` derives
 /// `alice a Patient` whether or not `secret`, which it can't read, asserts it; so a marker its
