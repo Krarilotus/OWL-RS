@@ -1218,6 +1218,26 @@ def shacl_report_counts(text: str) -> dict[str, int] | None:
     return {"values": values, "paths": paths}
 
 
+def log_answers(result: dict) -> str | None:
+    """A replayed log's answers in one digest (`log.answers`): every entry's name, its rows and,
+    where it answers one row, its first value, as the perf lab reports them for any case, so that
+    checking them runs nothing more. None where an entry failed, or without --routes (no values)."""
+    queries = result.get("queries") or []
+    if not OPTIONS["routes"] or not queries or any("error" in q for q in queries):
+        return None
+    text = "".join(f"{q['name']}\t{q['rows']}\t{q.get('value', '')}\n" for q in queries)
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
+def refusals_unjudged(checks: list[dict], refused: dict) -> list[dict]:
+    """The checks, but a digest over the answer of a query refused at its memory limit unjudged (ok
+    None): there is no answer to be wrong. A refused query's own checks (`q.NAME...`) are left to
+    failing(). The run still fails for the refusal."""
+    unanswered = {f"answers.{name}" for name in refused} | ({"log.answers"} if refused else set())
+    return [{**c, "ok": None, "note": "not answered: refused at its memory limit"} if c["path"] in unanswered else c
+            for c in checks]
+
+
 def shacl_report_reading(path: Path) -> tuple[dict[str, int] | None, str]:
     """An invocation's SHACL report's counts (shacl_report_counts()), or None and why they're
     unknown: every way of not getting them (none written, not UTF-8, a failed read, not N-Triples
@@ -1281,7 +1301,12 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
         if "setup" in case:
             setup = ["/target/release/examples/perf_lab", *substitute(case["setup"], data, scratch)]
             script = f"rm -rf {scratch} && mkdir -p {scratch} && {' '.join(setup)} >/dev/null 2>&1 && "
-        if case.get("queries", "").startswith("@vectors"):
+        # A case that checks whole answers (`answers.NAME`) has each written, one more execution of the
+        # query after its timed ones; no other case does.
+        # The vector cases' recall is read from the written answers too.
+        whole = any(path.startswith("answers.") for path in case.get("check", {}))
+        vectors = case.get("queries", "").startswith("@vectors")
+        if whole or vectors:
             command += ["--results", f"/out/results/{case['name']}"]
         samples_runs = []
         code = 0
@@ -1318,6 +1343,8 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
                 reporting = ["--shacl-report", f"/out/{report_nt.name}"] if shapes else []
                 if shapes:
                     made.append(report_nt)
+                for old in (SCRATCH / "results" / case["name"]).glob("*.out") if whole or vectors else ():
+                    old.unlink()  # an earlier process's answers are never this one's
                 # The setup (a store on disk) runs once; each repeat is a fresh process opening it.
                 shell = fresh + (script if index == 0 else "") + " ".join(f"'{c}'" for c in [*command, *reporting, *entry])
                 code, _, err, w = container(name, case["cap_gb"], ["bash", "-c", shell], case.get("env"), timeout=timeout_s)
@@ -1341,17 +1368,32 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
                         result["shacl"].update(counts)
                 result["_sweep"] = " ".join(entry)
                 result["_page_cache"] = mode
-                if case.get("queries", "").startswith("@vectors") and code == 0:
-                    result["recall"] = vector_recall(case, expect)
+                if vectors and code == 0:
+                    errors = {q["name"]: str(q["error"])[:300] for q in result.get("queries") or [] if "error" in q}
+                    if errors:
+                        # No recall without every answer. A refusal is named as one below; any other
+                        # error fails the run, as the perf lab's exit did before it went on past one.
+                        result["_unanswered"] = {"recall": f"not answered: {', '.join(sorted(errors))}"}
+                        if failed := sorted(errors.keys() - refused_queries(result).keys()):
+                            record["status"] = "failed"
+                            record["notes"] += [f"{q}: {errors[q]}" for q in failed]
+                    else:
+                        result["recall"] = vector_recall(case, expect)
+                if case.get("queries") == "@cache-log":
+                    result["log"] = {"answers": log_answers(result)}
+                if whole:
+                    result["answers"] = {p.stem: file_digest(p)[:16]
+                                         for p in (SCRATCH / "results" / case["name"]).glob("*.out")}
                 observation = invocation_observation(case, result, err, identity)
                 if refused := refused_queries(result):
                     observation["refused"] = refused
                 observation["exit"] = code
-                observation["checks"] = [check(p, w, result, expect, alt_expect) for p, w in case.get("check", {}).items()]
+                observation["checks"] = refusals_unjudged([check(p, w, result, expect, alt_expect)
+                                                           for p, w in case.get("check", {}).items()], refused)
                 observation["routes"] = [route(p, w, result) for p, w in case.get("route", {}).items()]
                 observations.append(observation)
                 samples_runs.append(result)
-                if code != 0:
+                if code != 0 or record["status"] == "failed":
                     break
         finally:
             for report_nt in made:  # only the paths this measurement named, each its own invocation's
@@ -1525,6 +1567,7 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
         for observation in observations:
             record["cache_peaks"].setdefault(observation["identity"]["cache"], []).append(observation["peak_mib"])
     record["checks"] = [check(path, want, result, expect, alt_expect) for path, want in case.get("check", {}).items()]
+    record["checks"] = refusals_unjudged(record["checks"], observations[-1].get("refused", {}) if observations else {})
     if record["status"] == NOT_ANSWERED or (tool == "endpoint-classify" and "taxonomy_equal" not in result):
         # No answer to judge: its checks are neither right nor wrong (an observation's judged ones stay).
         record["checks"] = [{**c, "ok": None, "note": "not answered"} for c in record["checks"]]
@@ -1889,6 +1932,8 @@ def check(path: str, want, result: dict, expect: dict, alt_expect: dict) -> dict
              else expected)
     if got is None and path in (result.get("_unreadable") or {}):  # its source couldn't be read: fails
         return {"path": path, "expected": shown, "got": None, "ok": False, "note": result["_unreadable"][path]}
+    if got is None and path in (result.get("_unanswered") or {}):  # no answer to judge: neither right nor wrong
+        return {"path": path, "expected": shown, "got": None, "ok": None, "note": result["_unanswered"][path]}
     if got is None and not OPTIONS["routes"]:
         # A perf lab without --routes reports no query's value, status or operators: such a
         # check is unchecked (ok None), not a wrong answer; its rows still are checked.

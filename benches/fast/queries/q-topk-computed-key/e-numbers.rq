@@ -1,0 +1,5 @@
+PREFIX e: <http://example.org/fast/>
+# The key is an integer or a decimal, never the same value in both.
+SELECT ?p WHERE { ?p e:score ?s OPTIONAL { ?p e:title ?title }
+  BIND(IF(BOUND(?title), ?s, ?s + 0.5) AS ?k)
+} ORDER BY DESC(?k) ?p LIMIT 100
