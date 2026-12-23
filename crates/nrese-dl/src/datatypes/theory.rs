@@ -397,13 +397,15 @@ impl DatatypeTheory {
             }
             d
         };
-        // Pairwise unequal variables with fewer values among them than they are.
+        // Pairwise unequal variables with fewer values among them than they are. Past the patterns
+        // one set holds the search below finds that: each of them has fewer values than that.
         let clique = local.clique();
         if clique.len() > 1 {
-            let union = clique
-                .iter()
-                .fold(ValueSet::empty(), |u, &i| u.union(&vars[i].1.over));
-            if union.count().below(clique.len() as u64) {
+            let union = clique.iter().try_fold(ValueSet::empty(), |u, &i| {
+                let over = &vars[i].1.over;
+                u.combines(over).then(|| u.union(over))
+            });
+            if union.is_some_and(|u| u.count().below(clique.len() as u64)) {
                 let set: HashSet<usize> = clique.into_iter().collect();
                 return Verdict::Clash(core(&|i| set.contains(&i), deps));
             }
