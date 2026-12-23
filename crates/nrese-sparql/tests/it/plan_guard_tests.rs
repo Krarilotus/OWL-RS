@@ -265,6 +265,31 @@ fn limits_stop_the_joins_early() {
     );
 }
 
+/// A LIMIT without ORDER BY computes an expression, and reads a pattern under an OPTIONAL, for
+/// the rows it gives alone.
+#[test]
+fn limits_stop_an_expression_and_the_pattern_under_an_optional() {
+    let engine = engine();
+    for (query, rows) in [
+        (
+            "SELECT ?s (STR(?l) AS ?t) WHERE { ?s e:label ?l } LIMIT 1",
+            1,
+        ),
+        (
+            "SELECT * WHERE { ?s e:label ?l BIND(STR(?l) AS ?t) } LIMIT 2 OFFSET 3",
+            5,
+        ),
+        ("ASK { ?s e:label ?l BIND(STR(?l) AS ?t) }", 1),
+        (
+            "SELECT * WHERE { ?s e:label ?l OPTIONAL { ?s e:kind ?k } } LIMIT 1",
+            1,
+        ),
+    ] {
+        let steps = steps(&engine, query);
+        assert!(steps.iter().all(|s| s.rows <= rows), "{query}: {steps:#?}");
+    }
+}
+
 /// Closures by components: `p+` and `p*` through strongly connected components; `COUNT`
 /// of a closure from the components' sizes (YAGO q08: 11,432 -> 24 ms).
 #[test]

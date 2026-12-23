@@ -16,7 +16,7 @@
 //! write their datasets and compared queries with the native rows, for a second oracle to
 //! answer ([`Dump`]; benches/oracle).
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
 use nrese_engine::{EncodedTriple, Engine, EngineConfig, ReadModel};
@@ -1553,11 +1553,26 @@ fn patterns_without_variables_keep_their_rows() {
     }
 }
 
+/// Whether `part` holds rows of `whole`, none more often than `whole` does.
+fn is_part(part: &[String], whole: &[String]) -> bool {
+    let mut left: HashMap<&String, usize> = HashMap::new();
+    for row in whole {
+        *left.entry(row).or_default() += 1;
+    }
+    part.iter().all(|row| match left.get_mut(row) {
+        Some(n) if *n > 0 => {
+            *n -= 1;
+            true
+        }
+        _ => false,
+    })
+}
+
 /// LIMIT without ORDER BY may return any rows of the result, and the native evaluator stops
 /// joining once it has enough (morsels of the first pattern; the left side of an OPTIONAL):
 /// it must return exactly min(limit, all) rows, each a row of the full result, with
-/// filters applied inside the joins, after them, and OPTIONALs, at limits around the
-/// morsel size.
+/// filters applied inside the joins, after them, OPTIONALs and expressions, at limits around
+/// the morsel size.
 #[test]
 fn limits_stop_early_with_rows_of_the_full_result() {
     let engine = Engine::new(EngineConfig::default()).unwrap();
@@ -1604,26 +1619,25 @@ fn limits_stop_early_with_rows_of_the_full_result() {
             "?s <{EX}type> ?c ; <{EX}value> ?v OPTIONAL {{ ?s <{EX}extra> ?t }} FILTER(BOUND(?t))"
         ),
         format!("?s <{EX}type> ?c ; <{EX}value> ?v FILTER NOT EXISTS {{ ?s <{EX}extra> ?t }}"),
+        format!("?s <{EX}value> ?v OPTIONAL {{ ?s <{EX}extra> ?t }}"),
+        format!("?s <{EX}value> ?v BIND(?v + 1 AS ?w) BIND(STR(?w) AS ?t)"),
+        format!("?s <{EX}type> ?c ; <{EX}link> ?t BIND(?t + 1 AS ?v)"),
     ] {
         let full_text = format!("SELECT * WHERE {{ {body} }}");
         let full_query = SparqlParser::new().parse_query(&full_text).unwrap();
-        let full: HashSet<String> = rows(
+        let full = rows(
             evaluate_query(&snapshot, &full_query, &options).unwrap(),
             false,
-        )
-        .into_iter()
-        .collect();
+        );
         for limit in [1, 10, 1023, 1024, 1025, 4097, 9000, 20_000, 100_000] {
             let text = format!("SELECT * WHERE {{ {body} }} LIMIT {limit}");
             let query = SparqlParser::new().parse_query(&text).unwrap();
             let limited = rows(evaluate_query(&snapshot, &query, &options).unwrap(), false);
             assert_eq!(limited.len(), limit.min(full.len()), "{text}");
-            for row in &limited {
-                assert!(
-                    full.contains(row),
-                    "{text}: {row} isn't a row of the full result"
-                );
-            }
+            assert!(
+                is_part(&limited, &full),
+                "{text}: not rows of the full result"
+            );
         }
     }
 }
@@ -3866,6 +3880,27 @@ fn mixed_differential(base: u64, settings: &[Setting]) {
             match verdict(&answers, plan, &drawn.text) {
                 Verdict::Agree => {
                     all_fail += usize::from(answers.all_fail());
+                    // Of an unordered answer a LIMIT may give any rows, as many as it says. (It
+                    // can't be written after a VALUES that ends the query.)
+                    let (limit, offset) = (1 + query_case % 5, query_case % 3);
+                    let text = format!("{} LIMIT {limit} OFFSET {offset}", drawn.text);
+                    if let Ok(whole) = &answers.native
+                        && !(drawn.ordered || drawn.order_dependent || drawn.reduced)
+                        && !has_extremes(&drawn.text)
+                        && drawn.text.contains("SELECT")
+                        && !drawn.text.contains("ASK ")
+                        && let Ok(query) = SparqlParser::new().parse_query(&text)
+                    {
+                        let part = caught(|| {
+                            evaluate_query(&snapshot, &query, &setting.options())
+                                .and_then(|results| try_rows_with(results, false, false))
+                                .map_err(|e| e.to_string())
+                        });
+                        let given = limit.min(whole.len().saturating_sub(offset));
+                        if !part.is_ok_and(|p| p.len() == given && is_part(&p, whole)) {
+                            failures.push(format!("{context}, not a part of its rows: {text}"));
+                        }
+                    }
                     continue;
                 }
                 Verdict::Known(shape) => {
