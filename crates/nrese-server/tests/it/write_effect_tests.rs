@@ -425,24 +425,43 @@ async fn a_rules_change_is_told_after_its_way_back() {
 
 /// An import that changed no data and whose rebuild fails claims no publication, whichever
 /// route it came by. Its statements were there already: the rebuild's failure is all there is
-/// to tell. It kept a quarantine: that is named, and that it needn't be sent again.
+/// to tell. It kept a quarantine: that is named, and that it needn't be sent again. It read a
+/// language string without a tag as the plain one: its answer says so, a job in its report.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_import_that_changed_nothing_claims_no_publication() {
     let mut wrong = Vec::new();
-    for (data, quarantined) in [(BASELINE, false), ("not a statement\n", true)] {
+    let untagged = r##"<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:e="http://example.org/">
+<r:Description r:about="http://example.org/fido"><e:name r:datatype="http://www.w3.org/1999/02/22-rdf-syntax-ns#langString">Fido</e:name></r:Description>
+</r:RDF>"##;
+    for (data, quarantined) in [
+        (BASELINE, false),
+        ("not a statement\n", true),
+        (untagged, false),
+    ] {
         for asynchronous in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let (app, state) = unrecordable(dir.path(), ReasoningMode::Rdfs).await;
             let uri = format!("{IMPORT}?async={asynchronous}");
-            let ntriples = Some("application/n-triples");
-            let (status, body) = send(&app, Method::POST, &uri, ntriples, data).await;
+            let media = Some(match data == untagged {
+                true => "application/rdf+xml",
+                false => "application/n-triples",
+            });
+            if data == untagged {
+                // The plain string is there already, as the import is to find it.
+                send(&app, Method::POST, IMPORT, media, data).await;
+            }
+            let (status, body) = send(&app, Method::POST, &uri, media, data).await;
+            let repaired = u64::from(data == untagged);
             let (effect, told) = if asynchronous {
                 let job = ended_job(&app, &body).await;
                 assert_eq!(job["state"], "failed", "{job}");
+                assert_eq!(job["report"]["repaired"]["count"], repaired, "{job}");
                 (job["report"]["load_effect"].clone(), job["error"].clone())
             } else {
                 assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
                 let problem: Value = serde_json::from_str(&body).unwrap();
+                let told = body.contains("read as plain strings: 1.");
+                assert_eq!(told, repaired == 1, "{body}");
                 (problem["load_effect"].clone(), problem["detail"].clone())
             };
             assert_eq!(effect["kind"], "nothing_published", "{effect}");
@@ -468,10 +487,11 @@ async fn an_import_that_changed_nothing_claims_no_publication() {
 }
 
 /// An import whose quarantine record and whose rebuild both fail names both, with the load it
-/// installed and the quarantine's load id; as a job it ends failed, not done.
+/// installed and the quarantine's load id; as a job it ends failed, not done. Where only the
+/// rebuild fails, the load and the quarantine it kept are named all the same.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_import_names_its_quarantine_failure_and_its_rebuilds() {
-    for asynchronous in [false, true] {
+    for (asynchronous, kept) in [(false, false), (true, false), (false, true), (true, true)] {
         let dir = tempfile::tempdir().unwrap();
         let state = test_state_with_store_config(
             StoreConfig::on_disk(dir.path()),
@@ -482,7 +502,9 @@ async fn an_import_names_its_quarantine_failure_and_its_rebuilds() {
         let store = state.store();
         let app = nrese_server::build_app(state);
         let revision = store.current_revision() + 1;
-        store.quarantine().fail_next_placement_sync();
+        if !kept {
+            store.quarantine().fail_next_placement_sync();
+        }
         // The rebuild can't record its inferences: their file's name is taken.
         std::fs::create_dir(dir.path().join("reasoning.state.tmp")).unwrap();
         let addition = format!("{BASELINE}{MIXED_ADDITION}");
@@ -502,23 +524,24 @@ async fn an_import_names_its_quarantine_failure_and_its_rebuilds() {
         assert_eq!(effect["revision"], revision, "{effect}");
         let listed = store.quarantine().list(&Default::default()).unwrap();
         let told = told.as_str().unwrap();
+        let unkept = told.contains("quarantine record couldn't be kept");
+        assert_eq!(unkept, !kept, "async={asynchronous}: {told}");
         for part in [
             format!("published revision {revision}"),
-            "quarantine record couldn't be kept".to_owned(),
             format!("load ID {}", listed[0].statement.load),
             "Reasoning failed".to_owned(),
             "Don't send it again".to_owned(),
         ] {
             assert!(
                 told.contains(&part),
-                "async={asynchronous}: no {part:?} in {told}"
+                "async={asynchronous}, kept={kept}: no {part:?} in {told}"
             );
         }
     }
 }
 
-/// An update cut off in the log is told as unknown; the next one, of which nothing was
-/// written, as refused, with what to do about it.
+/// An update cut off in the log is told as unknown; the next one and an import, of which
+/// nothing was written, as refused, with what to do about it.
 #[test]
 fn a_write_after_an_unknown_outcome_is_told_as_refused() {
     on_one_writing_thread(async {
@@ -542,7 +565,14 @@ fn a_write_after_an_unknown_outcome_is_told_as_refused() {
         let first = insert(app.clone(), "first").await;
         fail_syncs_of(None).await;
         assert_eq!(first, UNKNOWN);
-        let second = insert(app, "second").await;
+        let second = insert(app.clone(), "second").await;
         assert!(second.contains("reopen the engine to recover"), "{second}");
+        let ntriples = Some("application/n-triples");
+        let (status, body) = send(&app, Method::POST, IMPORT, ntriples, BASELINE).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        let import: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(import["load_effect"]["kind"], "nothing_published", "{body}");
+        let told = import["detail"].as_str().unwrap();
+        assert!(told.contains("reopen the engine to recover"), "{told}");
     });
 }
