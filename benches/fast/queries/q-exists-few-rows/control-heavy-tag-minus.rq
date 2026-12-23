@@ -1,0 +1,2 @@
+PREFIX e: <http://example.org/fast/>
+SELECT ?k WHERE { e:t1 e:broader ?k MINUS { ?p e:tag ?k } }

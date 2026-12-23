@@ -2340,8 +2340,9 @@ impl Snapshot {
     /// [`scan_sorted_in`](Self::scan_sorted_in) yields, decoded a block and a column at a
     /// time instead of a quad at a time. `None` where that can't answer: the matches lie
     /// in several runs or have deletions among them, and must be merged quad by quad, or in
-    /// both stacks with columns that can't order them (`Self::columns_of_stacks`); or
-    /// the plan needs a post-filter. Decided before anything is charged.
+    /// both stacks with columns that can't order them, or that `budget` has no room to merge
+    /// (`Self::columns_of_stacks`); or the plan needs a post-filter. Decided before anything
+    /// is decoded, and no refusal recorded.
     ///
     /// The columns are charged to `budget` before they are decoded (each stack's rows are
     /// known from its index first), and the result holds exactly their charge: a query's
@@ -2382,8 +2383,9 @@ impl Snapshot {
     /// statements of one pattern, as reasoning gives them. `None` where a stack can't be
     /// decoded so (runs to merge), or where both have matches and the columns
     /// can't order them: rows compare on the columns alone, so every column the plan lets
-    /// vary must be among them up to the last of them in `permutation`'s order. Every
-    /// "can't" is decided before anything is charged.
+    /// vary must be among them up to the last of them in `permutation`'s order; or where both
+    /// have matches and `budget` no room for the parts beside their merge, which a merge row
+    /// by row doesn't need.
     ///
     /// Charged to `budget` before anything is decoded: each stack's part (its rows are
     /// its index range's), and where both have matches their merge too, which exists
@@ -2400,8 +2402,19 @@ impl Snapshot {
         if stop() {
             return Err(PartStop::Cancelled);
         }
-        let matching = Stack::ALL
-            .map(|stack| model.includes(stack) && self.data(model).stack(stack).any_plan(plan));
+        // A stack without matches scans no row; one whose matches are all deleted declines, as
+        // any with a deletion does.
+        let mut scans = Vec::with_capacity(Stack::ALL.len());
+        for stack in Stack::ALL {
+            if !model.includes(stack) {
+                continue;
+            }
+            match self.data(model).stack(stack).column_scan(plan, components) {
+                Some(scan) if scan.rows() == 0 => {}
+                Some(scan) => scans.push(scan),
+                None => return Ok(None),
+            }
+        }
         let order = permutation.order();
         let projected = |position: usize| components.contains(&order[position]);
         let last = (0..4).rev().find(|&position| projected(position));
@@ -2409,18 +2422,8 @@ impl Snapshot {
             (0..last)
                 .all(|position| plan.low[position] == plan.high[position] || projected(position))
         });
-        if matching.iter().all(|&matches| matches) && !ordered {
+        if scans.len() > 1 && !ordered {
             return Ok(None);
-        }
-        let mut scans = Vec::with_capacity(Stack::ALL.len());
-        for (stack, matches) in Stack::ALL.into_iter().zip(matching) {
-            if !matches {
-                continue;
-            }
-            match self.data(model).stack(stack).column_scan(plan, components) {
-                Some(scan) => scans.push(scan),
-                None => return Ok(None),
-            }
         }
         let width = components.len();
         let bytes = |rows: usize| rows.saturating_mul(width).saturating_mul(size_of::<u64>());
@@ -2430,7 +2433,15 @@ impl Snapshot {
             .fold(0, usize::saturating_add);
         let merged = if scans.len() > 1 { bytes(rows) } else { 0 };
         let mut held = nrese_exec::Reservation::new(budget);
-        held.charge(bytes(rows).saturating_add(merged))?;
+        let needed = bytes(rows).saturating_add(merged);
+        // Row by row, a merge holds its result alone: no refusal of the request yet.
+        if scans.len() > 1 {
+            if held.charge_unrecorded(needed).is_err() {
+                return Ok(None);
+            }
+        } else {
+            held.charge(needed)?;
+        }
         // Declared after `held`: freed before their charge is released.
         let mut parts: Vec<Vec<Vec<u64>>> = Vec::with_capacity(scans.len());
         for scan in &scans {
@@ -3135,9 +3146,15 @@ fn columns_bytes(columns: &[Vec<u64>]) -> usize {
         .sum()
 }
 
+/// The rows of a block of [`merge_columns`], which keeps the side of each on the stack.
+const MERGE_BLOCK: usize = 1024;
+const _: () = assert!(MERGE_BLOCK <= nrese_exec::POLL_UNITS as usize);
+
 /// Two column sets (`components` of quads), each sorted in `permutation`'s order, merged
 /// into one in that order: rows compared on the components by their place in the order.
-/// `stop` is asked every `POLL_UNITS` rows.
+/// A block of rows at a time: first which side each row comes from, then column by column its
+/// values. What is left of one side alone is copied. `stop` is asked at least once in
+/// `POLL_UNITS` rows.
 fn merge_columns(
     left: Vec<Vec<u64>>,
     right: Vec<Vec<u64>>,
@@ -3153,27 +3170,60 @@ fn merge_columns(
     let mut out: Vec<Vec<u64>> = (0..components.len())
         .map(|_| Vec::with_capacity(n + m))
         .collect();
-    let less = |a: usize, b: usize| {
-        keys.iter()
+    let Some((&first, rest)) = keys.split_first() else {
+        return Ok(out);
+    };
+    let (left_first, right_first) = (&left[first][..], &right[first][..]);
+    // Most rows differ in the first component of the order.
+    let less = |a: usize, b: usize| match left_first[a].cmp(&right_first[b]) {
+        std::cmp::Ordering::Equal => rest
+            .iter()
             .map(|&k| left[k][a].cmp(&right[k][b]))
             .find(|ordering| ordering.is_ne())
-            .is_some_and(|ordering| ordering.is_le())
+            .is_some_and(std::cmp::Ordering::is_lt),
+        ordering => ordering.is_lt(),
     };
     let (mut i, mut j) = (0, 0);
-    while i < n || j < m {
-        if (i + j).is_multiple_of(nrese_exec::POLL_UNITS as usize) && stop() {
+    let mut sides = [false; MERGE_BLOCK];
+    while i < n && j < m {
+        if stop() {
             return Err(PartStop::Cancelled);
         }
-        let from_left = j == m || (i < n && less(i, j));
-        #[cfg(any(test, all(feature = "witness", debug_assertions)))]
-        crate::witness::add(crate::witness::Site::ColumnRows, 1);
-        for (c, column) in out.iter_mut().enumerate() {
-            column.push(if from_left { left[c][i] } else { right[c][j] });
+        let (block_i, block_j) = (i, j);
+        for side in &mut sides {
+            if i == n || j == m {
+                break;
+            }
+            *side = less(i, j);
+            i += usize::from(*side);
+            j += usize::from(!*side);
         }
-        if from_left {
-            i += 1;
-        } else {
-            j += 1;
+        let sides = &sides[..(i - block_i) + (j - block_j)];
+        for ((column, left), right) in out.iter_mut().zip(&left).zip(&right) {
+            let (left, right) = (&left[..], &right[..]);
+            let (mut a, mut b) = (block_i, block_j);
+            column.extend(sides.iter().map(|&from_left| {
+                let value = if from_left { left[a] } else { right[b] };
+                a += usize::from(from_left);
+                b += usize::from(!from_left);
+                value
+            }));
+        }
+        #[cfg(any(test, all(feature = "witness", debug_assertions)))]
+        crate::witness::add(crate::witness::Site::ColumnRows, sides.len() as u64);
+    }
+    for (side, start, end) in [(&left, i, n), (&right, j, m)] {
+        let piece = nrese_exec::POLL_UNITS as usize;
+        for start in (start..end).step_by(piece) {
+            if stop() {
+                return Err(PartStop::Cancelled);
+            }
+            let end = end.min(start + piece);
+            for (column, values) in out.iter_mut().zip(side) {
+                column.extend_from_slice(&values[start..end]);
+            }
+            #[cfg(any(test, all(feature = "witness", debug_assertions)))]
+            crate::witness::add(crate::witness::Site::ColumnRows, (end - start) as u64);
         }
     }
     Ok(out)

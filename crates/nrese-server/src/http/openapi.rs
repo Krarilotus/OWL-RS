@@ -25,7 +25,7 @@ pub(crate) struct Problem {
     /// `shacl-reject` or `commit-reject`): the rule or constraint and any statements shown. For
     /// `shacl-reject`, the first listed result's component and focus node, with an empty evidence list.
     reasoner_reject: Option<serde_json::Value>,
-    /// The request's id, as in the `x-request-id` header and the server's log.
+    /// The request's id, as in the `x-request-id` header; a 500 is in the server's log under it.
     request_id: Option<String>,
     /// For `shacl-reject`, the refusing `results` in the validation report's JSON form, with
     /// sorted messages, the validation `failures`, and the counts `results_omitted` and

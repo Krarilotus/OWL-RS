@@ -112,8 +112,6 @@ def runner(case: dict, system: str, semantics: str, licensed: bool = False) -> t
     if system in DL_SYSTEMS and semantics in ("dl", "el"):
         if case.get("tool") not in ("tableau", "classify-el", "classify-horn"):
             return None, "NRESE reports counts there, no answer a reference's could be compared with"
-        if case.get("data_alt"):
-            return None, "NRESE is timed over two files there, a reference over one"
         return "dl", ""
     if semantics == "rewritten":
         return "rewritten", ""
@@ -411,12 +409,14 @@ ANSWERS = ("answer", "q.paths.value")
 
 def once(case: dict) -> dict:
     """The case measured once per process: a comparison's repetitions are fresh processes on both sides, and repeats
-    inside one would warm NRESE alone. A classification's taxonomy is judged against this comparison's own references,
-    so it needs no reference file from an earlier one."""
+    inside one would warm NRESE alone. A second file (`data_alt`) stays out with its check: a reference reads one. A
+    classification's taxonomy is judged against this comparison's own references, so it needs no reference file from an
+    earlier one."""
     args = list(case.get("args", []))
     if "--reason-runs" in args:
         args[args.index("--reason-runs") + 1] = "1"
-    case = {**case, "args": args, "repeat": 1, "processes": 1}
+    check = {path: want for path, want in case.get("check", {}).items() if not path.startswith("alt.")}
+    case = {**{k: v for k, v in case.items() if k != "data_alt"}, "args": args, "check": check, "repeat": 1, "processes": 1}
     if case.get("reference"):
         del case["reference"]
         case["check"] = {path: want for path, want in case.get("check", {}).items() if path != "taxonomy_equal"}
@@ -533,7 +533,7 @@ def dl_run(case: dict, systems: list[str], runs: int) -> dict:
     readings = repeated({"nrese": partial(nrese_reading, case),
                          **{s: partial(dl_reading, case, s, task, work) for s in systems}}, runs)
     nrese, results = settled(readings.pop("nrese")), {name: settled(found) for name, found in readings.items()}
-    out = {"results": results, "wall_s": round(time.monotonic() - started, 1), "span": DL_SPAN,
+    out = {"data": case["data"], "results": results, "wall_s": round(time.monotonic() - started, 1), "span": DL_SPAN,
            "limit_s": case["timeout_s"], "nrese_ms": nrese["ms"], "nrese_status": nrese["status"], "nrese_runs": nrese["runs"],
            "nrese_answer": nrese["answer"] if task == "consistency" else None,
            "nrese_hash": nrese["answer"] if task == "classify" else None}

@@ -552,10 +552,11 @@ impl Catalog {
             })?;
         effective.apply(&store);
         store.log_shacl_gate_state(DEFAULT_REPOSITORY);
-        let default =
+        let pipeline =
             MutationPipeline::open(Arc::new(store), Arc::new(effective.reasoner(&reasoner)))
                 .map_err(|error| CatalogError::of_store(&error))?;
-        let default = Repository::new(default, default_settings);
+        pipeline.store().log_quarantine(DEFAULT_REPOSITORY);
+        let default = Repository::new(pipeline, default_settings);
         let root = matches!(template.mode, StoreMode::OnDisk)
             .then(|| template.data_dir.join("repositories"));
         let repositories = Self {
@@ -714,6 +715,7 @@ impl Catalog {
         let pipeline = MutationPipeline::open(Arc::new(store), Arc::new(reasoner))
             .map_err(|error| CatalogError::of_store(&error))?;
         pipeline.store().log_shacl_gate_state(id);
+        pipeline.store().log_quarantine(id);
         Ok(Repository::new(pipeline, settings))
     }
 
