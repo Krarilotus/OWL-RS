@@ -1621,6 +1621,12 @@ fn limits_stop_early_with_rows_of_the_full_result() {
         format!("?s <{EX}type> ?c ; <{EX}value> ?v FILTER NOT EXISTS {{ ?s <{EX}extra> ?t }}"),
         format!("?s <{EX}value> ?v OPTIONAL {{ ?s <{EX}extra> ?t }}"),
         format!("?s <{EX}value> ?v BIND(?v + 1 AS ?w) BIND(STR(?w) AS ?t)"),
+        format!("{{ ?s <{EX}value> ?v }} UNION {{ ?s <{EX}link> ?t }}"),
+        format!("{{ ?s <{EX}none> ?v }} UNION {{ ?s <{EX}value> ?v }}"),
+        format!("{{ ?s <{EX}extra> ?t }} UNION {{ ?s <{EX}extra> ?t }}"),
+        format!(
+            "{{ ?s <{EX}link> ?s }} UNION {{ ?s <{EX}extra> ?t }} OPTIONAL {{ ?s <{EX}type> ?t }}"
+        ),
         format!("?s <{EX}type> ?c ; <{EX}link> ?t BIND(?t + 1 AS ?v)"),
     ] {
         let full_text = format!("SELECT * WHERE {{ {body} }}");

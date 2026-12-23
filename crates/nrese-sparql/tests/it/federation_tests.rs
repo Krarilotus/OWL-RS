@@ -762,6 +762,64 @@ fn a_limit_keeps_the_failure_of_a_call_in_an_exists_of_an_optional() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Spec: SPARQL 1.1 Federated Query §2.3: a query with a SERVICE that fails fails as a whole, and
+/// §18.6 of SPARQL 1.1 takes a LIMIT's rows of all arms. So where the first arm of a UNION brings
+/// enough, a call to a written IRI in another is made still, for its failure: one request. Where
+/// it can fail nothing (SILENT) none is, nor for the endpoint of a row the LIMIT doesn't need.
+#[test]
+fn a_limit_makes_the_calls_that_must_be_made_in_arms_it_does_not_read() {
+    let (local, endpoints) = items_and_endpoints();
+    let down = "<http://down.example/>";
+    let up = "<http://up.example/>";
+    let mut wrong = Vec::new();
+    for (arm, fails, requests) in [
+        (format!("SERVICE {down} {{ ?x :type ?c }}"), true, vec![0]),
+        (format!("SERVICE {up} {{ ?x :type ?c }}"), false, vec![1]),
+        (
+            format!("?x :in :list . SERVICE {down} {{ ?x :type ?c }}"),
+            true,
+            vec![0],
+        ),
+        (
+            format!("?x :in :list FILTER EXISTS {{ SERVICE {down} {{ ?u :type ?w }} }}"),
+            true,
+            vec![0],
+        ),
+        (
+            format!("SERVICE SILENT {down} {{ ?x :type ?c }}"),
+            false,
+            vec![],
+        ),
+        (
+            format!("SERVICE SILENT {up} {{ ?x :type ?c }}"),
+            false,
+            vec![],
+        ),
+        (
+            "?x :endpoint ?e . SERVICE ?e { ?x :type ?c }".to_owned(),
+            false,
+            vec![],
+        ),
+    ] {
+        let group = format!("{{ ?x :in :list }} UNION {{ {arm} }}");
+        for (query, rows) in [
+            (format!("SELECT * {{ {group} }} LIMIT 0"), 0),
+            (format!("SELECT * {{ {group} }} LIMIT 1"), 1),
+            (format!("ASK {{ {group} }}"), 1),
+        ] {
+            let (answer, calls) = asked(&local, &endpoints, &query);
+            let right = match &answer {
+                Err(error) => fails && error.contains("down"),
+                Ok(given) => !fails && given.len() == rows,
+            };
+            if !right || calls != requests {
+                wrong.push(format!("{query}: {answer:?}, asked for {calls:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Endpoints by name, each with data of its own.
 struct Named(Vec<(&'static str, Asked)>);
 
