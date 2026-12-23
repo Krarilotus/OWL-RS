@@ -758,3 +758,108 @@ fn every_file_written_is_in_the_stores_format() {
         );
     }
 }
+
+/// The statements a restore of `backup` with the log of `logs` up to `until` leaves in `target`,
+/// before anything converts them.
+fn restored(backup: &Path, target: &Path, logs: &[&Path], until: u64) -> Vec<String> {
+    let logs: Vec<_> = logs.iter().map(|path| path.to_path_buf()).collect();
+    nrese_store::restore_until(backup, target, &logs, Some(until), None).expect("restored");
+    let engine = Engine::open(target, EngineConfig::default()).expect("the engine opens");
+    statements(&engine.snapshot())
+}
+
+/// Opens a restored store and goes on in it: two commits, a checkpoint, and another open.
+fn goes_on(dir: &Path, expected: &[String], case: &str) {
+    let store = open(dir);
+    assert!(held(&store) == expected, "{case}: the statements");
+    assert_eq!(formats(dir).0, NEW.0, "{case}");
+    write_on(&store, "y1");
+    write_on(&store, "y2");
+    drop(store);
+    assert_eq!(formats(dir), as_text(NEW), "{case}");
+    let store = open(dir);
+    assert_eq!(held(&store).len(), expected.len() + 2, "{case}");
+}
+
+/// Spec: a store can be restored to before its upgrade, to between two commits of its conversion,
+/// to its end and to after it, from an image of before and the log. It holds what it held then, and
+/// its next open converts what is left. From an image of after, the older log changes nothing.
+#[test]
+fn a_restore_ends_before_in_or_after_the_conversion() {
+    let dirs = [(); 3].map(|()| tempfile::tempdir().expect("dir"));
+    let [source, before, after] = &dirs;
+    older(source.path(), &five(), false);
+    let archiving = |format| StoreConfig {
+        wal_archive: true,
+        format,
+        ..config(source.path())
+    };
+    {
+        let store = StoreService::new(archiving(nrese_store::StoreFormat::AsFound));
+        let store = store.expect("the store opens");
+        store.backup_image(before.path()).expect("an image");
+    }
+    let store = StoreService::new(archiving(nrese_store::StoreFormat::Raised));
+    let store = store.expect("the store opens");
+    write_on(&store, "x");
+    assert_eq!(
+        store.current_revision(),
+        5,
+        "three commits of the conversion, one after"
+    );
+    store.backup_image(after.path()).expect("an image");
+    let last = held(&store);
+    drop(store);
+    let old = format!("^^{}", rdf::LANG_STRING);
+    let (archive, log) = (source.path().join("wal-archive"), source.path().join("wal"));
+    for (until, left) in [(1, 5), (2, 3), (3, 1), (4, 0), (5, 0)] {
+        let case = format!("up to {until}");
+        let target = tempfile::tempdir().expect("dir");
+        let found = restored(before.path(), target.path(), &[&archive, &log], until);
+        let old_ones = found.iter().filter(|statement| statement.contains(&old));
+        assert_eq!(old_ones.count(), left, "{case}");
+        let mut expected: Vec<String> = last.clone();
+        if until < 5 {
+            expected.retain(|statement| !statement.contains("later"));
+        }
+        goes_on(target.path(), &expected, &case);
+    }
+    let target = tempfile::tempdir().expect("dir");
+    let found = restored(after.path(), target.path(), &[&archive, &log], 5);
+    assert!(found == last, "from the image of after");
+    assert_eq!(formats(target.path()), as_text(NEW));
+    goes_on(target.path(), &last, "from the image of after");
+}
+
+/// Spec: a log file without a record says nothing of a restored store's statements: given that of
+/// another copy, which is raised, a restore of an old image leaves an old store, and its next
+/// open converts it.
+#[test]
+fn an_empty_log_of_another_copy_does_not_say_a_restored_store_is_raised() {
+    let dirs = [(); 4].map(|()| tempfile::tempdir().expect("dir"));
+    let [source, other, backup, target] = &dirs;
+    older(source.path(), &[quad("s", untagged("x"))], true);
+    let store = StoreService::new(StoreConfig {
+        format: nrese_store::StoreFormat::AsFound,
+        ..config(source.path())
+    });
+    let store = store.expect("the store opens");
+    store.backup_image(backup.path()).expect("an image");
+    older(other.path(), &[quad("s", plain("x"))], true);
+    drop(open(other.path()));
+    let log = other.path().join("wal").join(format!("{:020}.wal", 2));
+    assert_eq!(std::fs::read(&log).expect("a log file"), NEW.0.as_bytes());
+    let found = restored(
+        backup.path(),
+        target.path(),
+        &[&other.path().join("wal")],
+        1,
+    );
+    assert_eq!(found, held(&store));
+    assert_eq!(formats(target.path()), as_text(OLD));
+    goes_on(
+        target.path(),
+        &["<urn:s> <urn:p> \"x\"".to_owned()],
+        "an empty log",
+    );
+}
