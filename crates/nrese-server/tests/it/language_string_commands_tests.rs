@@ -4,7 +4,8 @@
 //! `query`, which may have to derive inferences, upgrades it as the server does.
 
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use nrese_engine::{Engine, EngineConfig, QuadPattern, ReadModel};
 use nrese_rdf::vocab::rdf;
@@ -116,5 +117,42 @@ fn a_reading_command_leaves_an_older_store_and_a_query_upgrades_it()
             "{arguments:?}: {stderr}"
         );
     }
+    Ok(())
+}
+
+/// Spec: a server whose own store can't open, here because its directory holds a repository's
+/// settings, doesn't start, and has not upgraded the repository it was to serve.
+#[test]
+fn a_server_that_cannot_open_its_own_store_leaves_the_repository_as_it_was()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let data = dir.path().join("data");
+    drop(Engine::open(&data, EngineConfig::default())?);
+    std::fs::create_dir(data.join("system"))?;
+    std::fs::write(data.join("system/repository.json"), "{}")?;
+    assert_eq!(log_format(&data)?, "NRESEWL6");
+    let mut server = Command::new(env!("CARGO_BIN_EXE_nrese-server"))
+        .current_dir(dir.path())
+        .env("NRESE_STORE_MODE", "on-disk")
+        .env("NRESE_DATA_DIR", &data)
+        .env("NRESE_REASONING_MODE", "disabled")
+        .env("NRESE_BIND_ADDR", "127.0.0.1:0")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let until = Instant::now() + Duration::from_secs(60);
+    let ended = loop {
+        match server.try_wait()? {
+            Some(status) => break Some(status),
+            None if Instant::now() > until => break None,
+            None => std::thread::sleep(Duration::from_millis(50)),
+        }
+    };
+    if ended.is_none() {
+        server.kill()?;
+        server.wait()?;
+    }
+    assert!(ended.is_some_and(|status| !status.success()), "{ended:?}");
+    assert_eq!(log_format(&data)?, "NRESEWL6");
     Ok(())
 }

@@ -745,6 +745,10 @@ impl StoreService {
             Some(lock) => {
                 let engine_config = EngineConfig {
                     durability: nrese_engine::DurabilityConfig {
+                        format: match config.replica {
+                            true => nrese_engine::StoreFormat::Earlier,
+                            false => config.format,
+                        },
                         verify_on_open: config.verify_on_open,
                         map_checkpoints: config.map_checkpoints,
                         checkpoint_after_wal_bytes: config.checkpoint_after_wal_bytes,
@@ -867,14 +871,19 @@ impl StoreService {
         }
         // So are the owl2-dl bounds' U1 and read views (SYN-61), the same way.
         service.dl.bounds.set_kept(dl_kept);
-        let converts = service.config.convert_language_strings
-            && service.config.mode == StoreMode::OnDisk
-            && !service.config.replica;
-        if converts && service.untagged_language_strings() > 0 {
+        if service.engine.needs_conversion() {
             // Its shapes parse as deep as the kept ones, below.
             let width = rayon::current_num_threads();
             let done = on_stack(width, || service.convert_language_strings())??;
             tracing::warn!("{done}");
+            if done.converted > 0 {
+                // Closed and opened again, which raises it. The new open asks for itself: between
+                // the two the directory is anyone's.
+                let config = service.config.clone();
+                let runtime = std::sync::Arc::clone(service.runtime());
+                drop(service);
+                return Self::open_as(config, runtime, role);
+            }
         }
         // Under the writer slot, as every change of the certificate (Q06 remainder, invariant C).
         let tx = service.engine.transaction();

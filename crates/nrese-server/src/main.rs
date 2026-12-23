@@ -349,10 +349,16 @@ async fn run() -> Result<()> {
     // The role is the store's before it opens: a replica takes no certificate at its open.
     let only_reads = matches!(
         &cli.command,
-        CliCommand::Backup(_) | CliCommand::Query(_) | CliCommand::PrintQuery(_)
+        CliCommand::Backup(_) | CliCommand::PrintQuery(_)
     );
+    if cli.command == CliCommand::Serve {
+        nrese_store::SystemStore::check_beside(&config.store)?;
+    }
     let store = StoreService::new(nrese_store::StoreConfig {
-        convert_language_strings: !only_reads,
+        format: match only_reads {
+            true => nrese_store::StoreFormat::AsFound,
+            false => config.store.format,
+        },
         ..config.store.clone()
     })?;
     if only_reads {

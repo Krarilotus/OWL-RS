@@ -302,7 +302,7 @@ fn a_shape_that_refuses_the_plain_string_does_not_keep_the_store_shut() {
     assert_eq!(results.len(), 1, "{results:#?}");
     assert_eq!(results[0].value.as_deref(), Some("\"x\""));
     let done = StoreService::new(StoreConfig {
-        convert_language_strings: false,
+        format: nrese_store::StoreFormat::AsFound,
         ..gated(copy.path())
     })
     .expect("the copy opens")
@@ -456,7 +456,7 @@ fn originals_that_cannot_be_written_leave_the_store_as_it_was() {
     assert_eq!(record(unwritable.path()).len(), 1);
 
     let store = StoreService::new(StoreConfig {
-        convert_language_strings: false,
+        format: nrese_store::StoreFormat::AsFound,
         ..StoreConfig::on_disk(unsynced.path())
     })
     .expect("the store opens");

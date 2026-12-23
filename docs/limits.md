@@ -146,7 +146,7 @@ come with. What is in is on
   `rdf:langString` stops nothing: the start names the violation. Where the memory doesn't hold the
   change or the disk the originals, the store opens as it was, says why, and tries again at the
   next start. A triple term nested deeper than `rdf.max_triple_term_depth` stays. A replica takes
-  the change from its primary, and `query`, `print-query` and `backup` change nothing and give the
+  the change from its primary, and `print-query` and `backup` change nothing and give the
   count. Until then the literal is answered as it was stored. A stored ruleset that names such a
   literal keeps its meaning and can still derive it. An application that embeds the store derives
   the inferences again after such an open, as after an ontology preload: until it does, reads see

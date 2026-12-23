@@ -192,6 +192,23 @@ fn the_engine_alone_keeps_the_format_it_finds() {
     }
 }
 
+/// Spec: a log file without its first bytes, as a crash can leave one, says nothing of the format:
+/// the file before it does.
+#[test]
+fn an_empty_log_file_does_not_say_the_format() {
+    let dir = tempfile::tempdir().expect("dir");
+    write_on(&open(dir.path()), "a");
+    let empty = dir.path().join("wal").join(format!("{:020}.wal", 9));
+    std::fs::write(&empty, b"").expect("a file");
+    let engine = Engine::open(dir.path(), EngineConfig::default()).expect("the engine opens");
+    let mut tx = engine.transaction();
+    assert!(tx.insert(quad("t", plain("y")).as_ref()));
+    tx.commit().expect("committed");
+    engine.checkpoint().expect("a checkpoint");
+    drop(engine);
+    assert_eq!(formats(dir.path()), as_text(NEW));
+}
+
 /// Spec: a replica always writes the old format, whatever it started from: its primary's log may
 /// still bring it an old literal. Opened as a primary, it is raised.
 #[test]

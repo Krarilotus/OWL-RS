@@ -153,12 +153,13 @@ pub struct StoreConfig {
     /// quarantine it and load the rest, or stop ([`crate::quarantine`]). A load may ask
     /// for either ([`crate::BulkLoadRequest::invalid`]).
     pub invalid_statements: crate::quarantine::InvalidStatements,
-    /// On disk: the open makes the language strings without a language that an earlier version
-    /// stored plain strings ([`crate::StoreService::convert_language_strings`]), but on a
-    /// replica. Off: they stay, for a command that only reads. The application derives the
-    /// inferences again after it, as after the ontology's preload: until then reads see the old
-    /// ones, not certified.
-    pub convert_language_strings: bool,
+    /// On disk: the format the open writes the store in from then on. `Raised`, the default, makes
+    /// the language strings without a language that an earlier version stored plain strings
+    /// first ([`crate::StoreService::convert_language_strings`]), once in a store's life; earlier
+    /// versions can't open it after that. The application derives the inferences again after
+    /// such an open, as after the ontology's preload: until then reads see the old ones, not
+    /// certified. A command that only reads takes `AsFound`; a replica always has `Earlier`.
+    pub format: nrese_engine::StoreFormat,
     /// On disk: keep the WAL segments checkpoints cover in `wal-archive/` of the data
     /// directory (point-in-time restore; see `nrese_engine::DurabilityConfig::wal_archive`).
     pub wal_archive: bool,
@@ -481,7 +482,7 @@ impl StoreConfig {
             bulk_load_memory_bytes: 0,
             compaction_memory_bytes: 0,
             invalid_statements: crate::quarantine::InvalidStatements::Quarantine,
-            convert_language_strings: true,
+            format: nrese_engine::StoreFormat::Raised,
             wal_archive: false,
             wal_damage: nrese_engine::WalDamage::Refuse,
             index_encoding: nrese_engine::IndexEncoding::Fast,

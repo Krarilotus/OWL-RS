@@ -42,7 +42,7 @@ fn settings(literal: &str) -> RepositorySettings {
 /// asked of the literal as it was stored, not of the plain string an open makes of it.
 fn open(dir: &Path) -> Result<Catalog, CatalogError> {
     let config = StoreConfig {
-        convert_language_strings: false,
+        format: crate::StoreFormat::AsFound,
         ..StoreConfig::on_disk(dir)
     };
     let store = StoreService::new(config).expect("store");

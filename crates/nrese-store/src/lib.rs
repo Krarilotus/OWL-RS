@@ -111,7 +111,7 @@ pub use nrese_engine::memory::set_release as set_memory_release;
 pub use nrese_engine::place;
 pub use nrese_engine::{
     Applied, CorpusTuning, DEFAULT_READER_CORPUS_BYTES, EngineError, EngineStats, IndexEncoding,
-    LogCounts, LogExpectation, ReadModel, VocabularyEncoding, WalDamage,
+    LogCounts, LogExpectation, ReadModel, StoreFormat, VocabularyEncoding, WalDamage,
 };
 pub use nrese_engine::{RestoreReport, RestoreStop};
 pub use nrese_shacl::{ValidationReport, ValidationResult};

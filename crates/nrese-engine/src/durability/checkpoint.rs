@@ -5,8 +5,9 @@
 //! revision's last commit was made, microseconds since 1970, a time restore needs
 //! (`DurabilityConfig::recover_until_micros`); with its top bit ([`UNKNOWN_TIME`]) set, the
 //! revision also holds commits of unknown time, and the rest is only the store's commit
-//! clock, which new commits never go before; 0 knows neither. Format 11 is format 12 without
-//! it. Flag bit 1 ([`COMPRESSED_KEYS`], format 11 on):
+//! clock, which new commits never go before; 0 knows neither. Format 13 is format 12 of a raised
+//! store ([`super::StoreFormat`]), the same bytes under another magic. Format 11 is format 12
+//! without the time. Flag bit 1 ([`COMPRESSED_KEYS`], format 11 on):
 //! the dictionary's keys are FSST-compressed ([`crate::term::vocabulary`]); its two symbol
 //! tables follow the dictionary's header. Flag bit 0 ([`INTEGERS_IN_DICTIONARY`]):
 //! integer-derived literals are dictionary entries, not inline (a store created before
@@ -78,6 +79,8 @@ use crate::term::vocabulary::{Codec, Trained, VocabularyEncoding, vocabulary_enc
 /// of the packed permutations store a position as a palette; version 11 stores the
 /// dictionary's offsets in blocks; version 12 the last commit's time (EEV-06).
 const MAGIC: &[u8; 8] = b"NRESECKC";
+/// Format 13: format 12 of a raised store.
+const MAGIC_RAISED: &[u8; 8] = b"NRESECKD";
 /// Format 11: format 12 without the commit time.
 const MAGIC_V11: &[u8; 8] = b"NRESECKB";
 /// Format 10: 8-byte dictionary end offsets.
@@ -682,6 +685,8 @@ pub(crate) struct Prefix<W = PausedFile> {
 
 struct PrefixImage {
     tmp: Temporary,
+    /// Written again at completion, as it was begun.
+    magic: &'static [u8; 8],
     revision: u64,
     asserted_at: usize,
     dictionary_ms: u64,
@@ -807,7 +812,11 @@ impl Prefix {
             remove,
         };
         // The magic is checksummed apart and combined with the running CRC at completion.
-        file.write_all(MAGIC)?;
+        let magic = match dictionary.raised() {
+            true => MAGIC_RAISED,
+            false => MAGIC,
+        };
+        file.write_all(magic)?;
         let mut out = Checksummed {
             inner: BufWriter::with_capacity(WRITER, file),
             crc: crc32fast::Hasher::new(),
@@ -836,6 +845,7 @@ impl Prefix {
             image: PrefixImage {
                 asserted_at: out.position() as usize,
                 tmp,
+                magic,
                 revision,
                 dictionary_ms: started.elapsed().as_millis() as u64,
                 build: std::time::Duration::ZERO,
@@ -917,6 +927,7 @@ impl Prefix<BufWriter<File>> {
         self.write_stack(layout, packed)?;
         let PrefixImage {
             mut tmp,
+            magic,
             revision,
             dictionary_ms,
             build,
@@ -932,7 +943,6 @@ impl Prefix<BufWriter<File>> {
         put_u64(&mut out.buffer, trailer(stamp())?);
         out.flush_buffer()?;
         let syncing = std::time::Instant::now();
-        let magic = MAGIC;
         let mut crc = crc32fast::Hasher::new();
         crc.update(magic);
         crc.combine(&out.crc);
@@ -994,6 +1004,10 @@ pub(crate) struct Loaded {
     pub stacks: Stacks,
     /// The store keeps integer-derived literals in its dictionary.
     pub integers_in_dictionary: bool,
+    /// A raised store's (format 13).
+    pub raised: bool,
+    /// Of a format before 9: the store is raised only after its next checkpoint.
+    pub before_9: bool,
 }
 
 /// The index stacks of a checkpoint.
@@ -1038,10 +1052,13 @@ pub(crate) fn load_latest(
     let mut reader = Reader::new(body);
     let mut blocks = false;
     let mut timed = false;
+    let raised = body.starts_with(MAGIC_RAISED);
+    let from_9 = [MAGIC, MAGIC_RAISED, MAGIC_V11, MAGIC_V10, MAGIC_V9];
+    let before_9 = !from_9.iter().any(|magic| body.starts_with(*magic));
     let (packed, aligned, with_order, with_flags) = match reader.bytes(MAGIC.len()) {
-        Some(magic) if magic == MAGIC || magic == MAGIC_V11 => {
+        Some(magic) if raised || magic == MAGIC || magic == MAGIC_V11 => {
             blocks = true;
-            timed = magic == MAGIC;
+            timed = magic != MAGIC_V11;
             (true, true, true, true)
         }
         Some(magic) if magic == MAGIC_V10 || magic == MAGIC_V9 || magic == MAGIC_V8 => {
@@ -1128,6 +1145,8 @@ pub(crate) fn load_latest(
             clock_micros,
             stacks: Stacks::Packed(stacks),
             integers_in_dictionary,
+            raised,
+            before_9,
         }));
     }
     let count = reader.u64().ok_or_else(|| corrupt("truncated quads"))?;
@@ -1153,6 +1172,8 @@ pub(crate) fn load_latest(
         clock_micros: 0,
         stacks: Stacks::Quads { quads, inferred },
         integers_in_dictionary,
+        raised,
+        before_9,
     }))
 }
 
@@ -1209,14 +1230,14 @@ pub(crate) fn map_written(path: &Path) -> EngineResult<(Base, [IndexVersion; 2])
     let map = crate::mapped::map(path)?;
     let bytes: &[u8] = &map;
     let mut body = &bytes[..bytes.len().saturating_sub(4)];
-    // Format 12 ends its body in the commit time, which the version carries already.
-    if body.starts_with(MAGIC) {
+    // Formats 12 and 13 end their body in the commit time, which the version carries already.
+    if body.starts_with(MAGIC) || body.starts_with(MAGIC_RAISED) {
         body = &body[..body.len().saturating_sub(8)];
     }
     let mut reader = Reader::new(body);
     // Format 8 is format 9 with the quad layout only; 9 is 10 without palettes.
     let blocks = match reader.bytes(MAGIC.len()) {
-        Some(magic) if magic == MAGIC || magic == MAGIC_V11 => true,
+        Some(magic) if [MAGIC, MAGIC_RAISED, MAGIC_V11].iter().any(|m| magic == *m) => true,
         Some(magic) if magic == MAGIC_V10 || magic == MAGIC_V9 || magic == MAGIC_V8 => false,
         _ => return Err(corrupt("bad magic")),
     };
