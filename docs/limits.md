@@ -306,6 +306,10 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   cardinality, or compared), the consistency is `unknown` and no read is `complete`; a date
   nothing reads changes nothing. Use `xsd:dateTime`, which is in the map, where you can
   ([`owl2-dl`](spec/reasoning-semantics.md#owl2-dl-owl-2-dl-answers-with-their-completeness)).
+- <a id="outside-datatype-map"></a>Under `owl2-dl`, the exact engines count only the values of the OWL 2
+  datatype map, so where an ontology's data ranges leave out every datatype of the map, neither
+  `complete` nor `sound-only` can be relied on: an answer or a report can hold what doesn't
+  follow, and a write that is consistent can be refused.
 - Under `reasoner.equality = "compact"`, three cases are checked less than under the default
   (`representatives`) and `replicate`. Where they matter, use the default
   ([`reasoner.equality`](ops/config-reference.md#reasoner.equality)).
