@@ -19,10 +19,10 @@
 #   toolchain, NRESE_VERIFY_BUILD_S 3600 for the build.
 #
 # The contract's one sweep, under the lock after every build or reuse: entries bin-* unused for 7
-# days and target-* and py-* unused for 14 go, then the least recently used until the cache fits
-# NRESE_HOST_CACHE_GB (100: two lanes of gates, each target within 40), by each entry's .last-used
-# (written by whoever builds in or uses it); never a gate's target for the budget, as its lane may only
-# be idle while this holds its lock; never this commit's binary, never wt (but its wt/target, a gate
+# days and target-* and py-* unused for 14 go, by each entry's .last-used (written by whoever builds in or
+# uses it). Nothing goes for the budget (NRESE_HOST_CACHE_GB, 100: two lanes of gates, each target within
+# 40), which build.json only compares: a gate's target may only be idle while this holds its lane's lock,
+# and a tool may be in use without it; never this commit's binary, never wt (but its wt/target, a gate
 # tree's Miri build, by its age), bin, rustup or cargo. Exact
 # paths under the cache only. The entries of the cache /verify had before (~/fleet/cache/owlrs-verify)
 # go at every build, unless a build of the old kind holds that cache's lock, which stays.
@@ -191,24 +191,20 @@ def mib(path):
 
 # The contract's sweep, as gate-job.sh runs it:
 # never what this build uses (its binary; it builds outside the cache); wt, bin, rustup and cargo
-# match none of the patterns. The gates' legacy wt/target (an older gate tree's Miri build in the
-# worktree) is an entry too, as they sweep it.
+# match none of the patterns, and node-* is left to the gates. The gates' legacy wt/target (an older
+# gate tree's Miri build in the worktree) is an entry too, as they sweep it.
 kept = {binary_dir}
 candidates = [p for pattern in ("bin-*", "target-*", "py-*") for p in glob.glob(os.path.join(cache, pattern))]
 candidates.append(os.path.join(cache, "wt", "target"))
 entries = [p for p in candidates if os.path.isdir(p) and p not in kept]
 before, removed = size(cache), []
-total = before
-for path in sorted(entries, key=last_used):  # least recently used first
+for path in entries:
     used = last_used(path)
     days = 7 if os.path.basename(path).startswith("bin-") else 14
-    over = total > budget and not os.path.basename(path).startswith("target")  # a gate's has its own budget
-    why = "unused too long" if now - used > days * 86400 else "over the host's cache budget" if over else None
-    if why:
+    if now - used > days * 86400:
         freed = size(path)
         shutil.rmtree(path)
-        total -= freed
-        removed.append({"path": path, "bytes": freed, "unused_days": round((now - used) / 86400, 1), "why": why})
+        removed.append({"path": path, "bytes": freed, "unused_days": round((now - used) / 86400, 1), "why": "unused too long"})
 after = size(cache)
 binary = os.path.join(binary_dir, "nrese-server")
 json.dump({

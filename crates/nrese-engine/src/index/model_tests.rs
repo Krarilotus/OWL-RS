@@ -135,6 +135,21 @@ fn all_patterns() -> Vec<QuadPattern> {
     patterns
 }
 
+/// `plan`'s quads as a column scan of every component gives them; `None` where it can't answer.
+fn by_column(version: &IndexVersion, plan: &AccessPlan) -> Option<Vec<EncodedQuad>> {
+    let scan = version.column_scan(plan, &[0, 1, 2, 3])?;
+    let mut columns = vec![Vec::new(); 4];
+    scan.decode(&mut columns, nrese_exec::NEVER_CANCELLED)
+        .expect("never stopped");
+    let lengths = columns.iter().map(Vec::len);
+    assert!(lengths.eq([scan.rows(); 4]), "other rows than announced");
+    let quad = |row: usize| {
+        let [s, p, o, g] = [0, 1, 2, 3].map(|c: usize| TermId::from_raw(columns[c][row]));
+        EncodedQuad::new(s, p, o, g)
+    };
+    Some((0..scan.rows()).map(quad).collect())
+}
+
 fn assert_matches_model(version: &IndexVersion, model: &BTreeSet<EncodedQuad>, context: &str) {
     assert_eq!(version.len(), model.len() as u64, "{context}: len");
     let all: BTreeSet<_> = version.scan(&QuadPattern::all()).collect();
@@ -170,6 +185,12 @@ fn assert_matches_model(version: &IndexVersion, model: &BTreeSet<EncodedQuad>, c
             let mut sorted = expected.clone();
             sorted.sort_by_key(|q| permutation.to_key(q));
             assert_eq!(got, sorted, "{context}: {pattern:?} in {permutation:?}");
+            if let Some(columns) = by_column(version, &plan) {
+                assert_eq!(
+                    columns, sorted,
+                    "{context}: columns of {pattern:?} in {permutation:?}"
+                );
+            }
             assert_eq!(
                 version.count_plan(&plan),
                 expected.len() as u64,
@@ -220,6 +241,47 @@ fn assert_matches_model(version: &IndexVersion, model: &BTreeSet<EncodedQuad>, c
         expected.into_iter().collect::<Vec<_>>(),
         "{context}: named graphs"
     );
+}
+
+/// Spec: a range is read by column where at most one run has entries in it and none of them
+/// is a deletion, whatever the other runs hold; elsewhere its runs must be merged. Which
+/// commits touch a pattern is read off their deltas, over random stacks never compacted.
+#[test]
+fn a_range_one_run_alone_holds_is_read_by_column() {
+    for layout in LAYOUTS {
+        let mut answered = BTreeSet::new();
+        for seed in 300..304 {
+            let mut rng = Rng(fuzz(seed));
+            let mut model = BTreeSet::new();
+            let mut version = IndexVersion::empty(layout);
+            let mut deltas = Vec::new();
+            for step in 0..6 {
+                let (inserts, deletes) = random_delta(layout, &mut rng, &mut model);
+                version = version.with_run(Run::from_delta(layout, &inserts, &deletes));
+                deltas.push((inserts, deletes));
+                for pattern in all_patterns() {
+                    let holds = |quads: &[EncodedQuad]| quads.iter().any(|q| pattern.matches(q));
+                    let runs = deltas.iter().filter(|(i, d)| holds(i) || holds(d)).count();
+                    let one = runs <= 1 && !deltas.iter().any(|(_, d)| holds(d));
+                    for permutation in Permutation::ALL {
+                        let plan = AccessPlan::in_permutation(&pattern, permutation)
+                            .filter(|p| !p.exclude_default_graph && layout.supports(permutation));
+                        let Some(plan) = plan else { continue };
+                        let merged: Vec<_> = version.scan_plan(&plan).collect();
+                        assert_eq!(
+                            by_column(&version, &plan),
+                            one.then_some(merged),
+                            "{layout:?} seed {seed} step {step}: {pattern:?} in {permutation:?}"
+                        );
+                    }
+                    answered.insert((version.runs().len() > 1, runs.min(2), one));
+                }
+            }
+        }
+        for case in [(true, 0, true), (true, 1, true), (true, 2, false)] {
+            assert!(answered.contains(&case), "{layout:?}: no {case:?} drawn");
+        }
+    }
 }
 
 /// Replay pinned seeds when the tier is unset or `landing`, with no seed or count.
