@@ -490,10 +490,9 @@ impl<'a> Parser<'a> {
         paths: bool,
         out: &mut Vec<TripleOrPath>,
     ) -> ParseResult<()> {
-        // A subject that adds patterns of its own may stand without properties.
-        let required = !self.at_reified_triple() && !self.at_triples_node();
         let subject = self.graph_node(paths)?;
-        let properties = self.property_list(paths, required)?;
+        // A subject that adds patterns of its own may stand without properties.
+        let properties = self.property_list(paths, subject.patterns.is_empty())?;
         if properties.is_empty() {
             out.extend(subject.patterns);
             return Ok(());
@@ -533,6 +532,18 @@ impl<'a> Parser<'a> {
                     verb.clone()
                 };
                 if let (Some(s), Some(v)) = (s, v) {
+                    let path = |p: &TripleOrPath| matches!(p, TripleOrPath::Path { .. });
+                    let none = added.is_empty() && object.patterns.is_empty();
+                    // One triple that holds both ends, and no path in what they add.
+                    let one = matches!(&v, Verb::Path(PropertyPathExpression::NamedNode(_)))
+                        && object.focus.reifiers.is_empty()
+                        && !added.iter().chain(&object.patterns).any(path);
+                    if none || one {
+                        out.append(&mut added);
+                        out.extend(object.patterns);
+                        self.add_triple_or_path(s, v, object.focus, out)?;
+                        continue;
+                    }
                     let at = out.len();
                     let some = |term: &TermPattern, patterns: Vec<_>| {
                         (!patterns.is_empty()).then(|| (term.clone(), patterns))
@@ -553,7 +564,6 @@ impl<'a> Parser<'a> {
                     if let [(first, one), (second, other)] = &mut added[..]
                         && first == second
                     {
-                        let path = |p: &TripleOrPath| matches!(p, TripleOrPath::Path { .. });
                         let near = |end: &mut Vec<_>| {
                             end.split_off(end.iter().rposition(path).map_or(0, |last| last + 1))
                         };
