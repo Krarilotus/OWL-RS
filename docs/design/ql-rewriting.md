@@ -467,7 +467,7 @@ functional and inverse functional properties, keys, maximum cardinalities, same
 individuals), `allValuesFrom`, `hasValue` and `hasSelf` on the right, reflexive
 properties, recursive chains and class definitions (an RL rule through its own conclusion
 at another individual), a variable predicate or class, the schema vocabulary in a query,
-property paths over inferred properties, complex class assertions. NRESE's own status goes
+property paths over inferred properties, complex class assertions, a text search. NRESE's own status goes
 with a printed query (`# NRESE completeness: …` on the command line): where NRESE says
 `sound-only` (§7), the printed query gives the same answers and says the same. DL answers
 (the `owl2-dl` bounds) aren't printed.

@@ -76,7 +76,7 @@ pub(crate) mod ql;
 mod ranges;
 mod reads;
 mod scan_columns;
-mod search;
+pub(crate) mod search;
 #[cfg(test)]
 mod set_budget_tests;
 mod sets;

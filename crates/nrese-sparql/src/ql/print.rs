@@ -128,6 +128,9 @@ pub fn print<V: ReadView>(
         }
         Query::Describe { pattern, .. } => (pattern, None, true),
     };
+    if crate::native::search::may_hold(pattern) {
+        reasons.push("a text search, which standard SPARQL 1.1 doesn't have".to_owned());
+    }
     let reserved = needed.clone().unwrap_or_default();
     let gathered = crate::native::ql::gathered(pattern);
     let pattern = gathered.as_ref().unwrap_or(pattern);

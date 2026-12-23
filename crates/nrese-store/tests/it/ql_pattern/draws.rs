@@ -956,14 +956,6 @@ fn query(r: &mut Rng) -> Option<Query> {
     })
 }
 
-/// Whether a printed query may differ: a path before a `text:query` in one sequence, whose node
-/// the printer names twice; or a label as a score, or as the node of a list and a call at once, which
-/// it writes as a variable in one place only.
-fn printed_apart(text: &str) -> bool {
-    let twice = ["/text:query", "luc:score _:m", "; text:query"];
-    twice.iter().any(|form| text.contains(form))
-}
-
 /// What came of a query.
 enum Judged {
     /// The text is refused: a label used again across a group in braces.
@@ -1007,7 +999,11 @@ fn judge(world: &World, query: &Query) -> Judged {
         .on
         .print_query(&format!("{PREFIXES}{}", query.text), PrintForm::Paths);
     let printed = match printed {
-        Ok(Printed::Query { text, .. }) if !printed_apart(&query.text) => Some((
+        // Standard SPARQL 1.1 has no text search: the printer refuses one.
+        Ok(Printed::Query { text, .. }) if searches(&query.text) => {
+            Some(("print", Err(format!("printed, with a text search: {text}"))))
+        }
+        Ok(Printed::Query { text, .. }) => Some((
             "print",
             SparqlParser::new()
                 .parse_query(&text)

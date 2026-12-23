@@ -835,7 +835,14 @@ fn read_back(world: &World, case: &Case, reds: &mut Reds) {
     let printed = world
         .on
         .print_query(&format!("{PREFIXES}{}", case.text), PrintForm::Paths);
+    let names = ["www.bigdata.com", "jena.apache.org", "www.ontotext.com"];
+    let search = names.iter().any(|name| case.text.contains(name));
     let got = match printed {
+        // Standard SPARQL 1.1 has no text search: one is refused by name.
+        Ok(Printed::Query { .. }) if search => Err("printed, with a text search".to_owned()),
+        Ok(Printed::NotExpressible(why)) if search && why.concat().contains("a text search") => {
+            return;
+        }
         Ok(Printed::Query { text, .. }) => SparqlParser::new()
             .parse_query(&text)
             .map_err(|e| format!("{text}: {e}"))

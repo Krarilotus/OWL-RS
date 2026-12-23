@@ -234,7 +234,7 @@ pub(super) fn as_written(
 
 /// Whether `pattern`, as evaluation reads it (what the request puts in is in it), may hold a
 /// search ([`as_written`]'s "may").
-pub(super) fn may_hold(pattern: &nrese_sparql_syntax::algebra::GraphPattern) -> bool {
+pub(crate) fn may_hold(pattern: &nrese_sparql_syntax::algebra::GraphPattern) -> bool {
     as_written(pattern, &crate::QueryOptions::default())
 }
 
