@@ -527,6 +527,8 @@ impl Durable {
                     stop = if after_revision {
                         RestoreStop::PastRevision
                     } else {
+                        // The next revision itself, made later: none before it is missing.
+                        late = None;
                         RestoreStop::PastTime
                     };
                     #[cfg(feature = "fault-points")]
@@ -645,18 +647,18 @@ impl Durable {
                 (next, last) if next == last => format!("revision {next}"),
                 (next, last) => format!("revisions {next} to {last}"),
             };
+            let why = format!(
+                "{missing} may be missing: the log goes on from revision {reached} in a segment \
+                 that starts at {first} and holds no record"
+            );
             if restoring && config.recover_until != Some(reached) {
                 return Err(EngineError::Configuration(format!(
-                    "neither the image nor the log, which starts again at revision {first}, \
-                     holds {missing}: give the log segments that do, or accept the loss with \
+                    "{why}. Give the log segments between, or accept that with \
                      --until-revision {reached}"
                 )));
             }
             if !restoring {
-                tracing::warn!(
-                    "{missing} may be missing: the log goes on from revision {reached} in a \
-                     segment that starts at {first} and holds no record"
-                );
+                tracing::warn!("{why}");
             }
         }
         // What was recovered is durable before a new commit is acknowledged (F5): replayed
