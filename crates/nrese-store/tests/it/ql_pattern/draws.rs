@@ -191,15 +191,14 @@ impl Group {
             let before = before(bind);
             bind.reads.iter().any(|v| before.contains(v))
         });
-        // A path that says nothing goes only beside a triple that holds the label, which a `BIND`
-        // somebody reads may keep from it.
+        // A path that says nothing goes only beside a triple that holds the label.
         let holds = |(_, text): &(Kind, String)| {
             let ends = [":p _:m", ":t _:m", "_:m :p", "_:m :q "];
             !text.starts_with("_:m (") && ends.iter().any(|end| text.contains(end))
         };
         let held = self.parts.iter().any(holds);
-        let alone = |&at: &usize| !held || up && binds.iter().any(|bind| bind.at > at);
-        binds.iter().any(|bind| bind.draws) || up && down || self.loops.iter().any(alone)
+        let alone = !held && !self.loops.is_empty();
+        binds.iter().any(|bind| bind.draws) || up && down || alone
     }
 
     /// Whether `v` is bound in every row, by what the rewriting knows ([`Self::apart`]).

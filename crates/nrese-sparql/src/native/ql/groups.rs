@@ -96,7 +96,7 @@ pub(super) fn entered(pattern: &GraphPattern) -> bool {
 /// Leaves out each path that says nothing of a blank node a triple of the group holds, for it may
 /// take no step (SPARQL 1.1 §18.4: `*` and `?` pair every node of the graph with itself, once): one
 /// from the node to itself; in a `set` also one to an end nobody reads, or with an alternative,
-/// which may count twice.
+/// which may count twice. One before a draw that somebody reads stays: each copy draws.
 fn drop_paths(
     inputs: &mut Vec<GraphPattern>,
     labels: &HashSet<Variable>,
@@ -123,23 +123,32 @@ fn drop_paths(
         _ => false,
     };
     let stays = |path: &Path| matches!(path, Path::ZeroOrMore(_) | Path::ZeroOrOne(_));
-    inputs.retain(|p| {
-        let GraphPattern::Path {
-            subject: s,
-            path,
-            object: o,
-        } = p
-        else {
-            return true;
-        };
+    let silent = |s: &TermPattern, path: &Path, o: &TermPattern| {
         let one = matches!(path, Path::Alternative(paths) if paths.iter().any(stays));
         let says_nothing = |s: &TermPattern, o: &TermPattern| {
             matches!(s, TermPattern::BlankNode(_))
                 && held.contains(s)
                 && (s == o && (set || stays(path)) || set && alone(o))
         };
-        !((stays(path) || set && one) && (says_nothing(s, o) || says_nothing(o, s)))
-    });
+        (stays(path) || set && one) && (says_nothing(s, o) || says_nothing(o, s))
+    };
+    let draws =
+        |(v, e): &(Variable, Expression)| read.contains(v) && e.find(&mut super::pushdown::draw);
+    let mut stack: Vec<&mut GraphPattern> = inputs.iter_mut().collect();
+    while let Some(p) = stack.pop() {
+        match p {
+            GraphPattern::Extend { bindings, .. } if bindings.iter().any(draws) => {}
+            GraphPattern::Extend { inner, .. } => stack.push(inner),
+            GraphPattern::Join { inputs } => stack.extend(inputs),
+            GraphPattern::Path {
+                subject,
+                path,
+                object,
+            } if silent(subject, path, object) => *p = GraphPattern::default(),
+            _ => {}
+        }
+    }
+    inputs.retain(|p| *p != GraphPattern::default());
 }
 
 /// Brings the triples connected with a label on both sides of the group's `BIND`s to one side:
@@ -166,8 +175,11 @@ fn across_bind(
         });
         found
     };
-    let mut both: HashSet<Variable> = after.iter().flat_map(within).collect();
-    both.retain(|v| labels.contains(v));
+    let (before, later) = (within(inner), after.iter().flat_map(within).collect());
+    let both: HashSet<Variable> = (before.intersection(&later))
+        .filter(|v| labels.contains(v))
+        .cloned()
+        .collect();
     let draws = |e: &Expression| e.find(&mut super::pushdown::draw);
     let is_read = |(v, _): &&(Variable, Expression)| read.contains(v);
     let binds = || bindings.iter().filter(is_read);

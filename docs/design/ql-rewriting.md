@@ -125,8 +125,9 @@ triples of the group connected with it are read as one basic graph pattern, befo
 term's parts are taken out; the others stay where they are, a text search and its options
 among them. A path from the label to itself that may take no step says nothing beside a triple
 that holds the label, and goes; in an `EXISTS` or on `MINUS`'s right side, where copies don't count,
-also one with an alternative, and one to an end nobody reads. In three cases the label matches stored terms only, and the
-answer says so (§7): another path uses it, or a text search binds it, or could once values are
+also one with an alternative, and one to an end nobody reads. Before a `BIND` that draws a value
+somebody reads it stays, as each copy draws. In three cases the label matches stored terms only,
+and the answer says so (§7): another path uses it, or a text search binds it, or could once values are
 put in; a `BIND` between draws a value that somebody reads; or neither side can move across the
 `BIND`s between, which read a variable of the triples before them, and bind one of those after them
 or read it while it may be unbound. A `BIND` whose variable nobody reads keeps nothing apart. It
