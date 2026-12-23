@@ -225,10 +225,12 @@ fn older(dir: &Path) {
     }
 }
 
-/// Opens the store in `dir` for writing; it writes a checkpoint after every commit.
-fn open(dir: &Path) -> nrese_store::StoreResult<StoreService> {
+/// Opens the store in `dir` for writing; it writes a checkpoint after every commit, and with
+/// `archive` keeps the log that covers.
+fn open(dir: &Path, archive: bool) -> nrese_store::StoreResult<StoreService> {
     StoreService::new(StoreConfig {
         checkpoint_after_wal_bytes: 1,
+        wal_archive: archive,
         ..StoreConfig::on_disk(dir)
     })
 }
@@ -258,11 +260,13 @@ fn originals(dir: &Path) -> Vec<String> {
 }
 
 /// The next open of `dir` ends the upgrade, and the files of originals list every changed statement,
-/// each once. `after` says what it was stopped by.
-fn ends(dir: &Path, after: &str) {
-    let store = open(dir).unwrap_or_else(|error| panic!("{after}: the next open: {error}"));
+/// each once. `after` says what it was stopped by. With an `image` of the store before the upgrade
+/// the log is archived, and a restore from the two goes to the upgrade's end.
+fn ends(dir: &Path, after: &str, image: Option<&Path>) {
+    let store = open(dir, image.is_some())
+        .unwrap_or_else(|error| panic!("{after}: the next open: {error}"));
     let expected = [quad("a", plain(&long())), quad("b", plain("y"))];
-    let expected = expected.iter().map(Quad::to_string).collect();
+    let expected: BTreeSet<String> = expected.iter().map(Quad::to_string).collect();
     assert!(held(&store) == expected, "{after}: the statements");
     assert_eq!(
         store.current_revision(),
@@ -270,6 +274,17 @@ fn ends(dir: &Path, after: &str) {
         "{after}: one commit for each literal"
     );
     drop(store);
+    if let Some(image) = image {
+        let target = tempfile::tempdir().expect("dir");
+        let logs = [dir.join("wal-archive"), dir.join("wal")];
+        nrese_store::restore_until(image, target.path(), &logs, Some(4), None)
+            .unwrap_or_else(|error| panic!("{after}: a restore: {error}"));
+        let restored = open(target.path(), false).expect("the restored store opens");
+        assert!(
+            held(&restored) == expected,
+            "{after}: the restored statements"
+        );
+    }
     let log = std::fs::read_dir(dir.join("wal")).expect("a log");
     let newest = log.map(|file| file.expect("an entry").path()).max();
     let newest = std::fs::read(newest.expect("a log file")).expect("a file");
@@ -302,10 +317,33 @@ fn directory(holder: &tempfile::TempDir, name: &str) -> PathBuf {
 /// new format, and every original kept, once.
 #[test]
 fn an_upgrade_stopped_at_any_change_is_ended_by_the_next_open() {
+    stopped(false);
+}
+
+/// Spec: the same where the store archives its log. A stop loses no record of the archive's: the
+/// store can still be restored to any commit of the upgrade.
+#[test]
+fn an_upgrade_that_archives_its_log_is_ended_by_the_next_open() {
+    stopped(true);
+}
+
+fn stopped(archive: bool) {
     let holder = tempfile::tempdir().expect("dir");
     let (dir, copies) = (directory(&holder, "store"), directory(&holder, "copies"));
     older(&dir);
-    let (opened, seen) = watched(&dir, Watch::Copy(copies.clone()), || open(&dir).map(drop));
+    let backup = directory(&holder, "backup");
+    let image = archive.then_some(backup.as_path());
+    if archive {
+        let store = StoreService::new(StoreConfig {
+            format: nrese_store::StoreFormat::AsFound,
+            ..StoreConfig::on_disk(&dir)
+        });
+        let store = store.expect("the store opens");
+        store.backup_image(&backup).expect("an image");
+    }
+    let (opened, seen) = watched(&dir, Watch::Copy(copies.clone()), || {
+        open(&dir, archive).map(drop)
+    });
     opened.expect("the store opens");
     // Each of them is seen: a store that changed a file another way would be watched in vain.
     let functions: BTreeSet<&str> = seen.iter().map(|(function, _)| *function).collect();
@@ -320,6 +358,14 @@ fn an_upgrade_stopped_at_any_change_is_ended_by_the_next_open() {
     ] {
         assert!(functions.contains(function), "{function} in {functions:?}");
     }
+    let archived = dir.join("wal-archive");
+    let moved =
+        |(function, path): &(&str, PathBuf)| *function == "rename" && path.starts_with(&archived);
+    assert_eq!(
+        seen.iter().any(moved),
+        archive,
+        "log files moved to the archive"
+    );
     for (number, (function, path)) in seen.iter().enumerate() {
         let copy = copies.join(format!("{number:04}"));
         if !SYNCS.contains(function) {
@@ -329,10 +375,11 @@ fn an_upgrade_stopped_at_any_change_is_ended_by_the_next_open() {
                     "stopped before change {number}, {function} {}",
                     path.display()
                 ),
+                image,
             );
         }
     }
-    ends(&dir, "not stopped");
+    ends(&dir, "not stopped", image);
 }
 
 /// Each change is refused in turn, with `lasting` every later one too.
@@ -351,7 +398,7 @@ fn refused(lasting: bool) {
         let dir = directory(&holder, "store");
         copy_dir(&before, &dir);
         let (opened, seen) = watched(&dir, Watch::Refuse { at, lasting }, || {
-            open(&dir).map(|store| held(&store))
+            open(&dir, false).map(|store| held(&store))
         });
         let Some((function, path)) = seen.get(at) else {
             assert!(at > 20, "{at} changes");
@@ -368,7 +415,7 @@ fn refused(lasting: bool) {
                 "{after}: half the values"
             );
         }
-        ends(&dir, &after);
+        ends(&dir, &after, None);
         std::fs::remove_dir_all(&dir).expect("removed");
     }
 }
