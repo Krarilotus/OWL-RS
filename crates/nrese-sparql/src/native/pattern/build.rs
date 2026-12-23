@@ -12,7 +12,8 @@ use regex_syntax::hir::{
 use super::{PatternError, PatternLimit};
 
 /// The ranges of all classes, each class counted where it stands: 4 MiB of them, and for each byte
-/// of the text [`SPARE`], which its part of the reserve covers: no list of small classes is refused.
+/// of the text [`SPARE`], which its part of the reserve covers: a list of classes of ASCII letters,
+/// digits and signs stays within them.
 const RANGES: usize = 1 << 17;
 const SPARE: usize = 16;
 /// The characters whose cases are looked up, one by one, under the flag `i`: about half a second.
@@ -67,7 +68,7 @@ pub(super) fn build(
         flags: vec![(false, true)],
         ranges: 0,
         folded: 0,
-        open: vec![0],
+        open: vec![(0, 0)],
         seen: HashMap::new(),
         stopped,
     };
@@ -151,24 +152,25 @@ fn small_tables(mut hir: &Hir) -> bool {
     }
 }
 
-/// Counts what the classes of a syntax tree take once they are expanded, before they are. Each
-/// is expanded once here, by itself.
+/// Counts what the classes of a syntax tree take once they are expanded, before they are: an
+/// estimate, rather too high. Each with a name is expanded once here, by itself.
 struct Classes<'a> {
     text: &'a str,
     /// Whether the flags `i` and `u` hold, in each open group.
     flags: Vec<(bool, bool)>,
     ranges: usize,
     folded: usize,
-    /// The characters in each open `[…]` that may have cases.
-    open: Vec<usize>,
+    /// The characters in each open `[…]`, to look up, and the ranges their cases may add.
+    open: Vec<(usize, usize)>,
     seen: HashMap<&'a str, (usize, usize)>,
     stopped: &'a dyn Fn() -> bool,
 }
 
 const ALL: usize = 0x11_0000;
 /// The cases Unicode's simple folding knows, at most three of one character: folding a class adds
-/// a range for each.
+/// a range for each. Those of ASCII: one for each letter, one more for `k`, `K`, `s` and `S`.
 const CASES: usize = 3034;
+const ASCII: usize = 56;
 
 impl Classes<'_> {
     fn flags(&mut self) -> &mut (bool, bool) {
@@ -212,11 +214,12 @@ impl Classes<'_> {
     fn property(&mut self, class: &ast::ClassUnicode) -> Result<(), PatternError> {
         let (ranges, characters) = self.named(class.span, Ast::class_unicode(class.clone()))?;
         // The cases are looked up before a class is negated.
-        self.fold(match class.is_negated() {
+        let looked_up = match class.is_negated() {
             true => ALL - characters,
             false => characters,
-        })?;
-        self.class(ranges, characters)
+        };
+        self.fold(looked_up, 3 * looked_up)?;
+        self.class(ranges, characters, 3 * characters)
     }
 
     /// `\d`, `\s`, `\w` or an opposite: its cases are not looked up, but those of a `[…]` it stands
@@ -224,20 +227,21 @@ impl Classes<'_> {
     fn perl(&mut self, class: &ast::ClassPerl) -> Result<(), PatternError> {
         let (ranges, characters) = self.named(class.span, Ast::class_perl(class.clone()))?;
         let cased = class.negated || class.kind == ast::ClassPerlKind::Word;
-        self.class(ranges, if cased { characters } else { 0 })
+        self.class(ranges, characters, if cased { CASES } else { 0 })
     }
 
-    /// A class or an item of one, of so many ranges and characters.
-    fn class(&mut self, ranges: usize, characters: usize) -> Result<(), PatternError> {
-        *self.open.last_mut().expect("the outermost") += characters;
+    /// A class or an item of one: its ranges, its characters and their cases.
+    fn class(&mut self, ranges: usize, chars: usize, cases: usize) -> Result<(), PatternError> {
+        let open = self.open.last_mut().expect("the outermost");
+        *open = (open.0 + chars, open.1 + cases);
         self.ranges += ranges;
         self.within()
     }
 
-    fn fold(&mut self, characters: usize) -> Result<(), PatternError> {
+    fn fold(&mut self, characters: usize, cases: usize) -> Result<(), PatternError> {
         if self.flags().0 {
             self.folded += characters.min(ALL);
-            self.ranges += (3 * characters).min(CASES);
+            self.ranges += cases.min(CASES);
         }
         self.within()
     }
@@ -250,9 +254,12 @@ impl Classes<'_> {
     }
 
     fn close(&mut self, negated: bool) -> Result<(), PatternError> {
-        let characters = self.open.pop().expect("opened").min(ALL);
-        self.fold(characters)?;
-        self.class(1, if negated { ALL } else { characters })
+        let (characters, cases) = self.open.pop().expect("opened");
+        self.fold(characters, cases)?;
+        match negated {
+            true => self.class(1, ALL, CASES),
+            false => self.class(1, characters.min(ALL), cases.min(CASES)),
+        }
     }
 }
 
@@ -269,7 +276,7 @@ impl ast::Visitor for Classes<'_> {
             Ast::ClassUnicode(c) => self.property(c),
             Ast::ClassPerl(c) => self.perl(c),
             Ast::ClassBracketed(_) => {
-                self.open.push(0);
+                self.open.push((0, 0));
                 Ok(())
             }
             Ast::Flags(set) => {
@@ -302,18 +309,20 @@ impl ast::Visitor for Classes<'_> {
             ClassSetItem::Unicode(c) => self.property(c),
             ClassSetItem::Perl(c) => self.perl(c),
             ClassSetItem::Range(r) => {
-                self.class(1, (r.end.c as usize + 1).saturating_sub(r.start.c as usize))
+                let characters = (r.end.c as usize + 1).saturating_sub(r.start.c as usize);
+                let cases = match r.end.c.is_ascii() {
+                    true => (characters + 4).min(ASCII),
+                    false => 3 * characters,
+                };
+                self.class(1, characters, cases)
             }
             ClassSetItem::Bracketed(_) => {
-                self.open.push(0);
+                self.open.push((0, 0));
                 Ok(())
             }
-            ClassSetItem::Literal(_) => {
-                *self.open.last_mut().expect("opened") += 1;
-                self.ranges += 1;
-                Ok(())
-            }
-            ClassSetItem::Ascii(_) => self.class(4, 128),
+            ClassSetItem::Literal(_) => self.class(1, 1, 3),
+            ClassSetItem::Ascii(c) if c.negated && self.flags().1 => self.class(5, ALL, CASES),
+            ClassSetItem::Ascii(_) => self.class(4, 128, ASCII),
             ClassSetItem::Empty(_) | ClassSetItem::Union(_) => Ok(()),
         }
     }
@@ -330,8 +339,8 @@ impl ast::Visitor for Classes<'_> {
         _: &ast::ClassSetBinaryOp,
     ) -> Result<(), PatternError> {
         // Both sides are folded again, and dropped.
-        let sides = self.open.last().expect("opened").min(&(2 * ALL));
-        self.folded += sides * usize::from(self.flags.last().expect("the outermost").0);
+        let sides = self.open.last().expect("opened").0.min(2 * ALL);
+        self.folded += sides * usize::from(self.flags().0);
         self.within()
     }
 }

@@ -737,12 +737,13 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
 - A regular expression (`REGEX`, `REPLACE`, `sh:pattern`) is refused by name where its text is longer than
   [`budgets.pattern_text`](ops/config-reference.md#budgets.pattern_text) (by default 256 KiB, a list of about
   29,000 words), its parts nest more than 250 deep, or it compiles to more than 1 MiB. In a text of more than 128
-  bytes its classes (`\W`, `\p{L}`, `[…]`) are counted before they are expanded, and refused past 131,072 ranges of
-  characters and 16 more for each byte of the text, or, under the flag `i`, past 134 million characters looked up
-  for another case; only many large classes come near, and no setting changes these two.
+  bytes its classes (`\W`, `\p{L}`, `[…]`) are estimated before they are expanded, rather too high, and refused past
+  131,072 ranges of characters and 16 more for each byte of the text, or, under the flag `i`, past 134 million
+  characters looked up for another case. Under `i` every other case counts as a range: some 35 times `\p{L}` reach
+  the first, or some 2,000 classes like `[À-ÿ]` with nothing between them. No setting changes these two.
 - Compiled patterns and the tables of their searches count toward the memory of their request. While it compiles
-  one, a request needs about 5 MiB free, 10 MiB where it compiles to more than 128 KiB, and about 1 KiB for each
-  byte of its text. For each thread that searches it sets 5 MiB aside, beside what the tables hold.
+  one, a request needs about 5 MiB free, 10 MiB for a text of more than 128 bytes or one that compiles to more than
+  128 KiB, and about 1 KiB for each byte of its text. For each thread that searches it sets 5 MiB aside, beside what the tables hold.
 
 ## Storage and transactions
 

@@ -392,6 +392,7 @@ fn each_limit_refuses_by_its_name() {
         ),
         (r"\W".repeat(1000), "", PatternLimit::Classes),
         (r"\p{Any}".repeat(200), "i", PatternLimit::Classes),
+        ("[[:^digit:]0&&0]".repeat(256), "i", PatternLimit::Classes),
         (r"\w{1,30}".to_owned(), "", PatternLimit::Program),
     ] {
         let error = refused(&text, flags);
@@ -443,6 +444,7 @@ fn many_small_classes_are_no_large_ones() {
     for (text, yes) in [
         (vec!["[0-9]"; 4097].join("|"), "7".to_owned()),
         (vec!["[a-z]"; 4097].join("|"), "K".to_owned()),
+        (vec!["[!-~]"; 1000].join("|"), "7".to_owned()),
         ("[0&&0]".repeat(61), "0".repeat(61)),
     ] {
         let mut library = regex::RegexBuilder::new(&text);
