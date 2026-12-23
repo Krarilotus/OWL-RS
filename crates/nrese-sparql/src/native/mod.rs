@@ -1633,7 +1633,7 @@ struct Context<'a> {
     depth: Cell<usize>,
     /// The seeks of the last index nested-loop join, for EXPLAIN ([`Probe`]).
     probed: Cell<nrese_engine::SeekStats>,
-    /// A LIMIT for the next basic graph pattern: any this many of its rows will do
+    /// A LIMIT for the next basic graph pattern or BIND: any this many of its rows will do
     /// ([`Context::eval_limited`]). Taken by the pattern, so nothing nested sees it.
     limit: Cell<Option<usize>>,
     /// The graph that triple patterns match in (`GRAPH`).
@@ -2491,7 +2491,8 @@ impl<'a> Context<'a> {
     /// rows are made: a basic graph pattern stops joining once it has enough
     /// ([`Context::bgp`]), an OPTIONAL needs only `limit` rows of its left side (a left join
     /// keeps every left row; not of a vector search, which ranks them all), a projection
-    /// passes it through. Anything else is evaluated whole.
+    /// passes it through, and an expression is evaluated for the rows kept. Anything else is
+    /// evaluated whole.
     fn eval_limited(&self, pattern: &GraphPattern, limit: usize) -> NativeResult<Solutions> {
         match pattern {
             GraphPattern::Project { inner, variables } => {
@@ -2519,7 +2520,21 @@ impl<'a> Context<'a> {
                 }
                 self.optional(left, right, expression.as_ref())
             }
-            GraphPattern::Bgp { .. } => {
+            GraphPattern::Bgp { .. }
+                if !self.as_written
+                    && let Some(solutions) = self.limited_scan(pattern, limit)? =>
+            {
+                Ok(solutions)
+            }
+            // Not where an EXISTS in the expression may hold a call that must be made.
+            GraphPattern::Extend { bindings, .. }
+                if self.as_written
+                    || (self.calls_required
+                        && bindings.iter().any(|(_, e)| contains_any_exists(e))) =>
+            {
+                self.eval(pattern)
+            }
+            GraphPattern::Bgp { .. } | GraphPattern::Extend { .. } => {
                 self.limit.set(Some(limit));
                 let solutions = self.eval(pattern);
                 self.limit.set(None);
@@ -2738,7 +2753,14 @@ impl<'a> Context<'a> {
                 united.map_or_else(|| self.unit(), Ok)
             }
             GraphPattern::Extend { inner, bindings } => {
-                let mut solutions = self.eval(inner)?;
+                let mut solutions = match self.limit.take() {
+                    Some(limit) => {
+                        let mut kept = self.eval_limited(inner, limit)?;
+                        kept.table.slice(0, Some(limit));
+                        kept
+                    }
+                    None => self.eval(inner)?,
+                };
                 for (variable, expression) in bindings {
                     solutions = self.extend(solutions, variable, expression)?;
                 }
