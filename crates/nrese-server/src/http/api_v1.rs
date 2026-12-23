@@ -1013,15 +1013,19 @@ pub async fn import(
                 ImportIssue::Load(error) if error.is_request_error() => {
                     ApiError::bad_request(error.to_string())
                 }
-                ImportIssue::Load(_) => after_load(&progress, "send", None)
-                    .map_or_else(super::effect::unknown, ApiError::internal),
+                ImportIssue::Load(error) => match after_load(&progress, "send", None) {
+                    Some(told) => ApiError::internal(told),
+                    None if error.is_unsettled() => crate::access::unsettled(&error.to_string()),
+                    // Nothing of it is in: why, as a job says it.
+                    None => ApiError::internal(error.to_string()),
+                },
                 ImportIssue::Both(failed, reasoning) => ApiError::internal(
                     both_failed(failed, reasoning, "send") + &progress.repaired_note(),
                 ),
                 ImportIssue::Settle { quarantined, error } => {
                     match rebuild_failed(load, quarantined.as_deref(), error, "send") {
                         Some(told) => ApiError::internal(told + &progress.repaired_note()),
-                        None => error.clone().into(),
+                        None => ApiError::from(error.clone()).noted(&progress.repaired_note()),
                     }
                 }
             };
@@ -1072,15 +1076,17 @@ fn rebuild_failed(
     error: &crate::repositories::CatalogError,
     retry: &str,
 ) -> Option<String> {
-    let done = match (load.revision(), quarantined) {
-        (Some(revision), _) => format!("the load completed at published revision {revision}."),
-        (None, Some(id)) => format!(
-            "the load changed no data. The statements it couldn't read are listed under load ID {id}."
-        ),
-        (None, None) => return None,
+    let done = match load.revision() {
+        Some(revision) => format!("the load completed at published revision {revision}."),
+        None => "the load changed no data.".to_owned(),
+    };
+    let listed = match quarantined {
+        Some(id) => format!(" The statements it couldn't read are listed under load ID {id}."),
+        None if load.revision().is_none() => return None,
+        None => String::new(),
     };
     Some(format!(
-        "{done} Reasoning failed: {error}. Don't {retry} it again."
+        "{done}{listed} Reasoning failed: {error}. Don't {retry} it again."
     ))
 }
 
