@@ -29,7 +29,8 @@ with your data loaded, and how to stop and upgrade it. Every setting is in the
   (`system/` in the server's data directory: users, rights, their history, saved queries). Its file
   `store.role` says which, in one line, `role repository` or `role system`. The first open writes
   it. A directory without it, from an earlier version, is judged by what it holds:
-  - One that never had a commit is what it is opened as.
+  - One with a `repository.json` never opens as the server's own store.
+  - One that never had a commit, and has no `repository.json`, is what it is opened as.
   - One with any statement outside the server's own three graphs (`urn:nrese:system:access`,
     `:history` and `:queries`) is a repository. So is one without statements that has a
     `repository.json`, or that never knew one of these three names.
