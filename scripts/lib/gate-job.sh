@@ -69,13 +69,11 @@ if ! flock -n 9; then
   if [ -n "${NRESE_GATE_BORROW:-}" ] && [ "$mode" != nightly ] && mkdir -p "$other" \
       && exec 8> "$other/lock" && flock -n 8; then
     echo "another gate runs on this host: this one runs in $other"
-    exec 9>&8
-    home=$other tag=$other_tag lane=borrowed
+    home=$other tag=$other_tag lane=borrowed  # its lock held, on 8, until the job ends
   else
     echo "another gate runs on this host: waiting for it"
     flock 9 || infra "no lock"
   fi
-  exec 8>&-
 fi
 
 # The worktree, at the commit under test: the job's own checkout's (a worktree of the fleet's
