@@ -25,6 +25,22 @@ with your data loaded, and how to stop and upgrade it. Every setting is in the
 - Opening a store creates the data directory and any missing directory above it, and syncs
   each one's name. If a holding directory can't be synced (one this process can't read, for
   example), the open is refused, so create the data directory beforehand.
+- <a id="store-role"></a>A directory opens only as what it is: a repository, or the server's own store
+  (`system/` in the server's data directory: users, rights, their history, saved queries). Its file
+  `store.role` says which, in one line, `role repository` or `role system`. The first open writes
+  it. A directory without it, from an earlier version, is judged by what it holds:
+  - One that never had a commit is what it is opened as.
+  - One with a `repository.json`, or with any statement outside the server's own three graphs
+    (`urn:nrese:system:access`, `:history` and `:queries`), is a repository. So is one without
+    statements that never had these graphs.
+  - One with statements in these graphs alone, or emptied of them, isn't opened as a repository,
+    since it may be the server's own store.
+
+  A refusal changes nothing in the directory but its lock file, and its message names the line to
+  write into `store.role` if the directory is the other after all. A server judges its own store
+  before it changes the default repository or, as a replica, asks for an image: if one of the two is
+  refused, it doesn't start, and both are as they were. Another repository that is refused is
+  listed as unavailable with the message, and the server runs on.
 - The same process serves the SPARQL endpoints, the console at `/console` (`/` redirects there)
   and the operator page at `/ops` (also at `/ui`).
 - For more queries, [read replicas](replication.md) follow a primary's log. Nothing partitions
@@ -277,7 +293,7 @@ mode for them as for the server.
 | `config-schema` | | Prints the JSON Schema of the configuration file | |
 | `--version` | (alone, first) | Prints `nrese-server VERSION`, and the source revision the build was given (`NRESE_BUILD_REVISION`) after it, then exits | |
 | `backup` | `DIR` | *store*. Writes an [image](backups.md#image-backups) of the default repository's store into `DIR` | the directory is locked; `DIR` already holds a backup; writing fails |
-| `restore` | `DIR`; `--wal LOGDIR` (repeatable; default: no replay); `--until-revision N`, `--until-time T`, or both | Places the image in `DIR` in the configured data directory, then replays the log ([point-in-time restore](backups.md#point-in-time-restore)) | the data directory holds a store, or a removed store's `reasoning.state`; the image fails its manifest check; the image is newer than `N`, or the log ends before `N`; `T` comes before the image's last commit, or the image has no commit times |
+| `restore` | `DIR`; `--wal LOGDIR` (repeatable; default: no replay); `--until-revision N`, `--until-time T`, or both | Places the image in `DIR` in the configured data directory, then replays the log ([point-in-time restore](backups.md#point-in-time-restore)) | the data directory holds a store, or something of a removed one (`reasoning.state`, `store.hold`, `quarantine/converted-*`); its `store.role` says that it is the server's own store; the image fails its manifest check; the image is newer than `N`, or the log ends before `N`; `T` comes before the image's last commit, or the image has no commit times |
 | `prune-archive` | `REVISION` | Removes the segments in `wal-archive/` whose records all come before `REVISION`. Safe while the server runs | no revision, or not a number |
 
 `query` first brings the inferred statements up to date, as a start does, and derives them again
@@ -406,6 +422,8 @@ versions can't open it after that:** take the copy in step 1 before it.
   what the shapes say against it. The originals are kept in
   `quarantine/converted-<revision>-<time>.jsonl` of the store's directory; image backups and
   replicas don't carry these files ([limits](../limits.md#language-datatypes)).
+- Each directory gets its file `store.role` ([data directories](#store-role)). One that holds only the
+  server's own records, or their remains, no longer opens as a repository until that file says so.
 - With reasoning on, the inferences are derived again once.
 - Each repository is brought over when it opens, `load` and `query` do it too, and `backup` and
   `print-query` leave a store in the format it has.

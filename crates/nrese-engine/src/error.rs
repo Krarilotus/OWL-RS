@@ -21,6 +21,10 @@ pub enum EngineError {
     WalPoisoned,
     #[error("maintenance ended: {0}")]
     MaintenanceEnded(&'static str),
+    /// Its caller doesn't open what was recovered in this directory ([`crate::Judge`]): nothing
+    /// was written there.
+    #[error("{0} was not opened: its caller refused what it holds")]
+    Refused(std::path::PathBuf),
     /// A commit's note ([`crate::Transaction::note_commit`]) refused it: nothing of the commit
     /// was written, and the log takes the next one.
     #[error("the commit's note refused it: {0}")]

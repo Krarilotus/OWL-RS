@@ -335,6 +335,10 @@ async fn run() -> Result<()> {
         );
         return Ok(());
     }
+    if cli.command == CliCommand::Serve {
+        // First of all: neither directory is changed before both are known to open.
+        nrese_store::SystemStore::check_beside(&config.store)?;
+    }
     let replica = config.store.replica;
     if replica && cli.command == CliCommand::Serve {
         // A replica's start: the primary's image, if the data directory holds no store.
@@ -351,9 +355,6 @@ async fn run() -> Result<()> {
         &cli.command,
         CliCommand::Backup(_) | CliCommand::PrintQuery(_)
     );
-    if cli.command == CliCommand::Serve {
-        nrese_store::SystemStore::check_beside(&config.store)?;
-    }
     let store = StoreService::new(nrese_store::StoreConfig {
         format: match only_reads {
             true => nrese_store::StoreFormat::AsFound,

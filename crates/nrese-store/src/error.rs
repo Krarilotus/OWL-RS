@@ -136,13 +136,18 @@ pub enum StoreError {
     /// the server's own state is opened only beside its repository.
     #[error("a scratch store is in memory only; nothing was opened")]
     ScratchOnDisk,
-    /// The store directory `dir` holds a store of another role, `role`: it opens only in the
-    /// role it was made for, and nothing was written there.
-    #[error("{} holds {role} and opens as nothing else; nothing was opened", dir.display())]
+    /// The store directory `dir` holds a store of another role, `role`, than it was asked for:
+    /// it opens as nothing else, and nothing but its lock file was written.
+    #[error("{} holds {role} and opens as nothing else, and nothing in it was changed; {}", dir.display(), crate::store_role::remedy(asked))]
     OtherRole {
         dir: PathBuf,
         role: crate::StoreRole,
+        asked: crate::StoreRole,
     },
+    /// The directory asked for as a repository may be the server's own store: nothing but its
+    /// lock file was written.
+    #[error("{} was not opened as a repository, and nothing in it was changed: it holds only the server's own records, or their remains; {}", .0.display(), crate::store_role::remedy(&crate::StoreRole::Repository))]
+    UnknownRole(PathBuf),
     /// Under `owl2-dl` with exact answers asked for (`dl.answers = exact`), or for an OWL 2
     /// DL explanation that wasn't decided, or for a statement the rules' search found no
     /// derivation of within its limit: the store can't prove the answers complete, for the
@@ -397,6 +402,7 @@ impl StoreError {
             | Self::NotAReplica
             | Self::ScratchOnDisk
             | Self::OtherRole { .. }
+            | Self::UnknownRole(_)
             // Answered by the transport as what it is (the query is fine; its answers
             // can't be proven complete).
             | Self::Incomplete(_) => false,

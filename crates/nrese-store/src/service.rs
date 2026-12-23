@@ -727,13 +727,16 @@ impl StoreService {
         config.validate()?;
         let process_memory = config.process_memory_bytes;
         process_memory.supported(nrese_exec::memory::READS_MEMORY)?;
-        // First: a directory refused leaves the process's settings to the first store accepted.
-        let lock = match config.mode {
+        let claimed = match config.mode {
             StoreMode::InMemory => None,
             StoreMode::OnDisk => Some(crate::store_role::claim(&config.data_dir, role)?),
         };
-        // The process's settings, set once (D16-489): a later store's differ and are left.
-        crate::process_settings::apply_process_settings(&config);
+        // The process's settings, set once (D16-489): a later store's differ and are left. A
+        // directory refused leaves them to the first store accepted, so one that is still to be
+        // judged sets them then.
+        if claimed.as_ref().is_none_or(|(_, says)| *says) {
+            crate::process_settings::apply_process_settings(&config);
+        }
         // Read once; both constructors take the same limit.
         let defaults = EngineConfig {
             max_triple_term_depth: config.max_triple_term_depth,
@@ -742,9 +745,9 @@ impl StoreService {
             compaction_memory: config.compaction_memory(),
             ..EngineConfig::default()
         };
-        let engine = match lock {
+        let engine = match claimed {
             None => Engine::new(defaults)?,
-            Some(lock) => {
+            Some((lock, says)) => {
                 let engine_config = EngineConfig {
                     durability: nrese_engine::DurabilityConfig {
                         format: config.format,
@@ -760,7 +763,23 @@ impl StoreService {
                     },
                     ..defaults
                 };
-                Engine::open_locked(&config.data_dir, lock, engine_config)?
+                let dir = &config.data_dir;
+                let mut judged = Ok(());
+                let mut judge = |held: &Snapshot| {
+                    judged = crate::store_role::judge(dir, role, held)
+                        .and_then(|()| crate::store_role::record(dir, role));
+                    if judged.is_ok() {
+                        crate::process_settings::apply_process_settings(&config);
+                    }
+                    judged.is_ok()
+                };
+                let judge: Option<nrese_engine::Judge<'_>> = match says {
+                    true => None,
+                    false => Some(&mut judge),
+                };
+                let opened = Engine::open_locked(dir, lock, engine_config, judge);
+                judged?;
+                opened?
             }
         };
         engine.watch_graph(nrese_rdf::NamedNode::new_unchecked(

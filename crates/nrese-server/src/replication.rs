@@ -549,6 +549,7 @@ pub async fn bootstrap(config: &ReplicationConfig, data_dir: &Path) -> anyhow::R
     if holds_store {
         return Ok(None);
     }
+    nrese_store::image_backup::check_target(data_dir)?;
     let (client, primary) = client(config)?;
     // The primary writes and checks the image before its answer begins.
     let response = begin(

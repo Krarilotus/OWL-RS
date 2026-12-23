@@ -35,6 +35,13 @@ To restore, stop the server and run `nrese-server restore DIR` with the target's
 It checks the image against its manifest and places it in the data directory, which must hold no
 store. The server then opens at the image's revision.
 
+An image doesn't say whether it is a repository's or the server's own store's. The restore removes a
+`store.role` that says `role repository`, and the next open judges what was restored
+([data directories](server-setup.md#store-role)); it refuses a directory whose file says `role system`.
+An image that holds only the server's own three graphs is the server's own store's. It is restored,
+and then opens as that alone: to open it as a repository, write the line `role repository` into
+`store.role`. A copy of a whole directory carries the file with it.
+
 ## N-Quads exports
 
 `GET /api/v1/repositories/{id}/backup` streams every asserted statement as
@@ -114,7 +121,8 @@ start then brings the store over. One from after it can't be opened by the old v
 the text values an upgrade changed (`quarantine/converted-*.jsonl`) are in no image: copy them too, and
 move those of another store out of a directory before an image is placed there.
 
-The target data directory must be empty apart from `LOCK` and an empty `wal/`. If the store
+The target data directory must be empty apart from `LOCK`, an empty `wal/` and a `store.role` that
+says `role repository`, which is what a first start that was interrupted leaves. If the store
 reports an unfinished restore, empty the directory and restore again.
 
 `nrese-server prune-archive R` removes the archived segments whose records all come before

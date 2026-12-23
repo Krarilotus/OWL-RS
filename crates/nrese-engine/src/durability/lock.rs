@@ -89,6 +89,7 @@ impl StoreLock {
             config,
             Some(self),
             true,
+            None,
         )?;
         Ok((
             recovered.durable._lock,
