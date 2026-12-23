@@ -43,6 +43,15 @@ def cell_time(entry: dict) -> str:
     return f"{time['ratio']:.3g} [{low:.3g}, {high:.3g}]"
 
 
+def cell_load(entry: dict) -> str:
+    """The load's ratio, or, where the two loads hold different work (versus.py), both times and what each holds."""
+    load = entry.get("load", "-")
+    if not isinstance(load, dict):
+        return str(load)
+    ours, theirs = (f"{load[f'{who}_ms']:.0f} ms ({load[f'{who}_holds'] or 'not said'})" for who in ("nrese", "their"))
+    return f"no ratio: {ours} against {theirs}"
+
+
 # The most memory a timed case gets: the release gate's big part (release_gate.py jobs --big-gb).
 GATE_MAX_GB = 28
 
@@ -189,7 +198,7 @@ def render(records: list[dict], systems: dict, root: Path) -> str:
                       if "ratio" in memory and memory.get("kind") == CROSS_SYSTEM_KIND
                       else f"no ratio ({memory.get('kind', 'unknown')})")
             sections.append(f"| {e['case']}{star} | {e.get('semantics', '-')} | {e['answers']} | {e.get('timed', '-')} | "
-                            f"{cell_time(e)} | **{e['verdict']}** | {e.get('load', '-')} | {memory} | "
+                            f"{cell_time(e)} | **{e['verdict']}** | {cell_load(e)} | {memory} | "
                             f"[{r['id']}](runs/{r['id']}.toml) ({r.get('host', '?')}, {str(r.get('commit', '?'))[:7]})"
                             f"{' ' + PRE_RESET if pre_reset(r) else ''} |")
     catalog = registry.load(root / "benches" / "cases") if (root / "benches" / "cases").is_dir() else []

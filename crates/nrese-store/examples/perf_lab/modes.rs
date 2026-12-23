@@ -8,8 +8,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use nrese_store::{
-    CancellationToken, MutationCommand, MutationPipeline, MutationTicket, PreparedQuery, Requester,
-    SparqlUpdateRequest, StoreService,
+    CancellationToken, MutationCommand, MutationPipeline, MutationTicket, PreparedQuery, ReadScope,
+    Requester, ShaclGate, ShaclValidation, ShaclValidationRequest, SparqlUpdateRequest,
+    StoreService,
 };
 
 use crate::CountingSink;
@@ -76,6 +77,223 @@ fn join_readers(
     Ok(all)
 }
 
+/// The store a query set was measured on (`--then-commits`): as loaded, or as a file's commits
+/// left it.
+pub struct State {
+    pub name: String,
+    commits: usize,
+    /// The statements the commits took away: by how many the visible ones fell, summed over the
+    /// commits. A commit that adds as many as it deletes hides them, so a file deletes in a
+    /// commit of its own. Where the last commit deleted loaded statements and more than one run
+    /// is left, their deletions lie in the index: only a merge with the loaded run, which
+    /// leaves one, drops them.
+    removed: u64,
+    /// Merges of runs during the commits.
+    merges: u64,
+    /// The index's runs, the fewer of those after the commits and after the measurement: 1 is a
+    /// store without a trace of its commits.
+    runs: usize,
+}
+
+impl State {
+    pub fn loaded(store: &StoreService) -> Self {
+        Self {
+            name: "loaded".into(),
+            commits: 0,
+            removed: 0,
+            merges: 0,
+            runs: store.engine_stats().runs,
+        }
+    }
+
+    /// Applies every line of `file`, one SPARQL update each, as a commit. A refused one is an
+    /// error: the state would not be the one named.
+    pub fn after(
+        pipeline: &MutationPipeline,
+        file: &Path,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let store = pipeline.store();
+        let before = store.engine_stats();
+        let (mut commits, mut removed, mut quads) = (0, 0, before.quads);
+        let updates = std::fs::read_to_string(file)?;
+        for update in updates.lines().filter(|l| !l.trim().is_empty()) {
+            pipeline.apply(
+                MutationCommand::Update(SparqlUpdateRequest::new(update.to_owned())),
+                &Requester::all(),
+                &MutationTicket::new(),
+            )?;
+            commits += 1;
+            let now = store.engine_stats().quads;
+            removed += quads.saturating_sub(now);
+            quads = now;
+        }
+        let stats = store.engine_stats();
+        Ok(Self {
+            name: file
+                .file_stem()
+                .ok_or("--then-commits needs a file")?
+                .to_string_lossy()
+                .into_owned(),
+            commits,
+            removed,
+            merges: stats.compactions - before.compactions,
+            runs: stats.runs,
+        })
+    }
+
+    /// The queries ran: a merge meanwhile counts.
+    pub fn measured(&mut self, store: &StoreService) {
+        self.runs = self.runs.min(store.engine_stats().runs);
+    }
+
+    /// A member of the report's `states`.
+    pub fn json(&self) -> String {
+        format!(
+            "\"{}\": {{\"commits\": {}, \"runs\": {}, \"removed\": {}, \"merges\": {}}}",
+            self.name, self.commits, self.runs, self.removed, self.merges
+        )
+    }
+}
+
+/// The commits applied, those that moved the store's revision, and those of them that the SHACL
+/// gate checked, by the receipt each left: an update that changes nothing leaves the one before.
+/// `kept`: whether the store has receipts at all.
+#[derive(Default)]
+pub struct Receipts {
+    pub commits: usize,
+    pub moved: usize,
+    pub checked: usize,
+    pub kept: bool,
+}
+
+/// The lab is also built over v1.5.0, whose store has no receipts: there this method answers. A
+/// store's own `published_receipt` goes before it, and then nothing calls it.
+#[allow(dead_code)]
+trait WithoutReceipts {
+    fn published_receipt(&self) -> NoReceipt {
+        NoReceipt
+    }
+}
+impl WithoutReceipts for StoreService {}
+
+#[derive(Debug)]
+struct NoReceipt;
+
+#[allow(dead_code)]
+impl NoReceipt {
+    fn kind(self) -> Self {
+        self
+    }
+}
+
+/// The name of the last commit's receipt, `Checked` where the gate checked it: by name, since
+/// v1.5.0 has no type for it.
+fn receipt(store: &StoreService) -> String {
+    format!("{:?}", store.published_receipt().kind())
+}
+
+/// The proof's word: the points that failed; else `held`, but only over a store with receipts.
+fn verdict(failed: &[String], kept: bool) -> String {
+    match (failed.is_empty(), kept) {
+        (true, true) => "held".to_owned(),
+        (true, false) => "no receipts: this store doesn't say which commits its gate checked; the \
+                          update and the data are as they should be"
+            .to_owned(),
+        (false, _) => format!("failed: {}", failed.join("; ")),
+    }
+}
+
+/// The `gate` section, after the commits of `receipts`: whether the SHACL gate did what `policy`
+/// says. `proof` is `held`, or says which of three points failed:
+/// 1. the receipts: every commit changed the store, and was checked under a gate that is on, none
+///    under one that is off;
+/// 2. the update of the first of `probes`, which violates a shape: refused at its node, the first
+///    it names, or let through by a gate that is off; and that of the second, which violated a
+///    shape until the commits changed it: let through. One let through must change the store;
+/// 3. the data: a validation of the whole store finds after the commits what `before` found.
+///
+/// Where the store keeps no receipts and nothing else failed, it says that instead of `held`.
+pub fn gate(
+    pipeline: &MutationPipeline,
+    policy: ShaclGate,
+    receipts: &Receipts,
+    before: Option<&ShaclValidation>,
+    probes: [Option<&Path>; 2],
+) -> Result<String, Box<dyn std::error::Error>> {
+    let store = pipeline.store();
+    let on = policy != ShaclGate::Off;
+    let Receipts {
+        commits,
+        moved,
+        checked,
+        kept,
+    } = *receipts;
+    let mut failed = Vec::new();
+    if moved != commits || (kept && checked != if on { commits } else { 0 }) {
+        failed.push(format!(
+            "1 the receipts: {checked} of {commits} commits checked, {moved} changed the store"
+        ));
+    }
+    let found = |validation: &ShaclValidation| {
+        let results = validation.report.results.iter();
+        let mut found: Vec<String> = results.map(|result| format!("{result:?}")).collect();
+        found.sort();
+        found
+    };
+    let left = found(&store.validate_shacl(
+        &ReadScope::All,
+        &ShaclValidationRequest::default(),
+        &CancellationToken::new(),
+    )?);
+    let mut outcomes = Vec::new();
+    for (file, refused) in probes.into_iter().zip([on, false]) {
+        let Some(file) = file else { continue };
+        let update = std::fs::read_to_string(file)?;
+        let pattern = update.split_once('{').map_or("", |(_, pattern)| pattern);
+        let node = pattern.split(['<', '>']).nth(1).unwrap_or_default();
+        let revision = store.current_revision();
+        let outcome = pipeline.apply(
+            MutationCommand::Update(SparqlUpdateRequest::new(update.clone())),
+            &Requester::all(),
+            &MutationTicket::new(),
+        );
+        let (as_it_should, outcome) = match outcome {
+            Ok(_) if store.current_revision() == revision => (false, "changed nothing".to_owned()),
+            Ok(_) => (!refused, "let through".to_owned()),
+            Err(e) => {
+                let why = e.to_string();
+                let there = !node.is_empty() && why.contains(&format!("<{node}>"));
+                (refused && there, format!("refused: {why}"))
+            }
+        };
+        if !as_it_should {
+            failed.push(format!("2 the update at <{node}>: {outcome}"));
+        }
+        outcomes.push(outcome);
+    }
+    if outcomes.is_empty() {
+        failed.push("2 the update: none to ask the gate with".into());
+    }
+    match before {
+        Some(before) if before.applicable && found(before) == left => {}
+        Some(before) => failed.push(format!(
+            "3 the data: {} results before the commits, {} after; anything checked before: {}",
+            before.report.results.len(),
+            left.len(),
+            before.applicable
+        )),
+        None => failed.push("3 the data: no validation before the commits".into()),
+    }
+    let (results, outcome) = (left.len(), outcomes.join("; "));
+    let proof = verdict(&failed, kept);
+    let policy = if on { "enforce" } else { "off" };
+    eprintln!("SHACL gate {policy}: {proof}");
+    Ok(format!(
+        "{{\"policy\": {policy:?}, \"commits\": {commits}, \"checked\": {checked}, \"results\": {results}, \
+         \"probe\": {outcome:?}, \"proof\": {proof:?}}}"
+    ))
+}
+
 /// Applies every line of `file` (one SPARQL update each) as a commit through `pipeline`,
 /// with `readers` threads running `queries` meanwhile. The `commits` section: commit and read
 /// latencies, whether every commit was maintained incrementally (no full rematerialisation
@@ -83,13 +301,15 @@ fn join_readers(
 /// the run). With `first_read` the thread that committed also reads after each commit, the
 /// queries in turn, and the same query once more: the `first_reads` section. The first reads'
 /// rows are summed apart after the commits that insert and after the others, since a read that
-/// lags behind its commit finds too few after the ones and too many after the others.
+/// lags behind its commit finds too few after the ones and too many after the others. `receipts`
+/// counts the commits and those the SHACL gate checked, read after each commit's time is taken.
 pub fn commits(
     pipeline: &MutationPipeline,
     file: &Path,
     queries: &[String],
     readers: usize,
     first_read: bool,
+    mut receipts: Option<&mut Receipts>,
 ) -> Result<Vec<(&'static str, String)>, Box<dyn std::error::Error>> {
     let store = Arc::clone(pipeline.store());
     let after: Vec<PreparedQuery> = queries
@@ -115,6 +335,10 @@ pub fn commits(
     let mut work = [0u64; 9];
     let started = Instant::now();
     let mut failure = None;
+    let mut revision = store.current_revision();
+    if let Some(receipts) = &mut receipts {
+        receipts.kept = receipt(&store) != format!("{NoReceipt:?}");
+    }
     for update in &updates {
         let at = Instant::now();
         match pipeline.apply(
@@ -129,6 +353,14 @@ pub fn commits(
             }
         }
         times.push(at.elapsed());
+        if let Some(receipts) = &mut receipts {
+            let before = std::mem::replace(&mut revision, store.current_revision());
+            let moved = revision != before;
+            let checked = receipt(&store) == "Checked";
+            receipts.commits += 1;
+            receipts.moved += usize::from(moved);
+            receipts.checked += usize::from(moved && checked);
+        }
         if !after.is_empty() {
             let query = &after[first_reads.len() % after.len()];
             let read = || -> Result<(Duration, u64), Box<dyn std::error::Error>> {
@@ -871,7 +1103,7 @@ mod commit_tests {
         let file = std::env::temp_dir().join(format!("nrese-{name}-{}.ru", std::process::id()));
         std::fs::write(&file, updates.join("\n")).expect("the updates written");
         let queries: Vec<String> = query.into_iter().collect();
-        let measured = super::commits(&pipeline, &file, &queries, 0, !queries.is_empty());
+        let measured = super::commits(&pipeline, &file, &queries, 0, !queries.is_empty(), None);
         std::fs::remove_file(&file).expect("the updates removed");
         let sections = measured.expect("measured").into_iter();
         let section = |json: String| serde_json::from_str(&json).expect("a JSON object");
@@ -946,5 +1178,170 @@ mod parse_only_tests {
         let query: serde_json::Value = serde_json::from_str(&json).expect("a JSON object");
         assert_eq!(query.get("rows"), None, "rows of a query that never ran");
         assert!(query["steps"].as_u64().is_some(), "the plan's steps");
+    }
+}
+
+/// What proves that the SHACL gate did what `--shacl-gate` says.
+#[cfg(test)]
+mod gate_tests {
+    use std::sync::Arc;
+
+    use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
+    use nrese_store::{MutationPipeline, ShaclGate, StoreConfig, StoreService};
+
+    const SHAPES: &str = "PREFIX sh: <http://www.w3.org/ns/shacl#>
+        <e:S> a sh:NodeShape ; sh:targetClass <e:Person> ;
+            sh:property [ sh:path <e:name> ; sh:minCount 1 ] .";
+    const TWO: &str = "INSERT DATA { <e:a> <e:note> 1 }\nINSERT DATA { <e:a> <e:name> \"b\" }\n";
+    const NAMELESS: &str = "INSERT DATA { <e:new> a <e:Person> }";
+
+    /// The report's `gate` after `commits` on a store of one person and `more`, asked with `probe`:
+    /// a flag and its update.
+    fn gate(
+        name: &str,
+        policy: &str,
+        more: &str,
+        commits: &str,
+        probe: (&str, &str),
+    ) -> serde_json::Value {
+        let dir = std::env::temp_dir().join(format!("nrese-gate-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a directory");
+        let person = "<e:a> a <e:Person> ; <e:name> \"a\" .";
+        let files = [
+            ("--load", "data.ttl", format!("{person} {more}")),
+            ("--shapes", "shapes.ttl", SHAPES.to_owned()),
+            ("--commits", "commits.ru", commits.to_owned()),
+            (probe.0, "probe.ru", probe.1.to_owned()),
+        ];
+        let mut raw = ["--runs", "1", "--shacl-gate", policy]
+            .map(str::to_owned)
+            .to_vec();
+        for (flag, file, text) in files {
+            std::fs::write(dir.join(file), text).expect("written");
+            raw.extend([flag.to_owned(), dir.join(file).display().to_string()]);
+        }
+        let mut report = crate::Report::default();
+        let ended = crate::parse_args(raw)
+            .and_then(|args| crate::run(&args, &mut report).map_err(|e| e.to_string()));
+        std::fs::remove_dir_all(&dir).expect("removed");
+        assert_eq!(ended, Ok(()));
+        let gate = report.sections.iter().find(|(name, _)| *name == "gate");
+        serde_json::from_str(&gate.expect("the gate's section").1).expect("JSON")
+    }
+
+    const REFUSED: (&str, &str) = ("--gate-probe", NAMELESS);
+    const PASSES: (&str, &str) = ("--gate-passes", NAMELESS);
+    const OLD: &str = "<e:old> a <e:Person> .";
+
+    /// The commit that switches the one shape off.
+    fn switched_off() -> String {
+        let graph = nrese_store::DEFAULT_SHAPES_GRAPH;
+        let off = "<http://www.w3.org/ns/shacl#deactivated> true";
+        format!("INSERT DATA {{ GRAPH <{graph}> {{ <e:S> {off} }} }}")
+    }
+
+    /// Spec: the proof holds when every commit was checked with the gate on and none with it off,
+    /// when the gate refuses an update that violates a shape at its node, or lets it through where
+    /// it is off or the commits switched the shape off, and when a validation of the whole store
+    /// finds after the commits exactly what it found before, an old violation included.
+    #[test]
+    fn the_proof_holds_for_what_the_gate_should_do() {
+        let touched = "INSERT DATA { <e:old> <e:note> 1 }\nINSERT DATA { <e:old> <e:note> 2 }";
+        let off = switched_off();
+        for (name, policy, more, commits, probe, seen) in [
+            ("on", "enforce", "", TWO, REFUSED, (2, 2, 0)),
+            ("off", "off", "", TWO, REFUSED, (2, 0, 0)),
+            ("old", "enforce", OLD, touched, REFUSED, (2, 2, 1)),
+            ("switched", "enforce", "", off.as_str(), PASSES, (1, 1, 0)),
+        ] {
+            let gate = gate(name, policy, more, commits, probe);
+            assert_eq!(gate["proof"], "held", "{name}: {gate}");
+            let counts = ["commits", "checked", "results"].map(|count| gate[count].as_u64());
+            assert_eq!(counts, [Some(seen.0), Some(seen.1), Some(seen.2)], "{name}");
+        }
+    }
+
+    /// Spec: over a store without receipts the proof never holds. It says so, and names the points
+    /// that failed where any did; that no commit is known to be checked is none of them.
+    #[test]
+    fn a_store_without_receipts_is_never_proven() {
+        assert_eq!(super::verdict(&[], true), "held");
+        assert!(super::verdict(&[], false).starts_with("no receipts: "));
+        for kept in [true, false] {
+            assert_eq!(super::verdict(&["2 it".into()], kept), "failed: 2 it");
+        }
+        let store = StoreService::new(StoreConfig::in_memory()).expect("an in-memory store");
+        let rules = ReasonerService::new(ReasonerConfig::for_mode(ReasoningMode::Disabled));
+        let pipeline = MutationPipeline::new(Arc::new(store), Arc::new(rules));
+        let on = ShaclGate::Enforce(nrese_store::GateSeverity::Violation);
+        for (moved, first) in [(2, "failed: 2 the update"), (1, "failed: 1 the receipts")] {
+            let receipts = super::Receipts {
+                commits: 2,
+                moved,
+                ..Default::default()
+            };
+            let gate = super::gate(&pipeline, on, &receipts, None, [None, None]);
+            let gate = gate.expect("measured");
+            assert!(gate.contains(first), "{gate}");
+        }
+    }
+
+    /// Spec: an update that changes nothing is no commit, and the gate isn't asked about it. The
+    /// proof fails at the point that rests on it, whether the gate is on or off.
+    #[test]
+    fn an_update_that_changes_nothing_proves_nothing() {
+        let twice = "INSERT DATA { <e:a> <e:note> 1 }\n".repeat(2);
+        let there = "INSERT DATA { <e:a> <e:name> \"a\" }";
+        let proofs = [
+            ("twice-on", "enforce", twice.as_str(), REFUSED),
+            ("twice-off", "off", twice.as_str(), REFUSED),
+            ("probe", "off", TWO, ("--gate-probe", there)),
+            ("passes", "enforce", TWO, ("--gate-passes", there)),
+        ]
+        .map(|(name, policy, commits, probe)| {
+            let gate = gate(name, policy, "", commits, probe);
+            let proof = gate["proof"].as_str().expect("text");
+            proof.chars().take("failed: 1".len()).collect::<String>()
+        });
+        assert_eq!(proofs, ["failed: 1", "failed: 1", "failed: 2", "failed: 2"]);
+    }
+
+    /// Spec: a proof that fails says which point did.
+    #[test]
+    fn a_proof_that_fails_names_the_point() {
+        let harmless = ("--gate-probe", "INSERT DATA { <e:a> <e:note> 2 }");
+        let elsewhere = "INSERT DATA { <e:a> <e:note> 2 . <e:new> a <e:Person> }";
+        let nameless = NAMELESS.replace("new", "newer");
+        for (name, policy, commits, probe, point) in [
+            ("harmless", "enforce", TWO, harmless, "2 the update"),
+            (
+                "elsewhere",
+                "enforce",
+                TWO,
+                ("--gate-probe", elsewhere),
+                "2 the update",
+            ),
+            ("still-on", "enforce", TWO, PASSES, "2 the update"),
+            ("violated", "off", nameless.as_str(), REFUSED, "3 the data"),
+        ] {
+            let gate = gate(name, policy, "", commits, probe);
+            let proof = gate["proof"].as_str().expect("text");
+            assert!(
+                proof.starts_with(&format!("failed: {point}")),
+                "{name}: {proof}"
+            );
+        }
+        let store = StoreService::new(StoreConfig::in_memory()).expect("an in-memory store");
+        let rules = ReasonerService::new(ReasonerConfig::for_mode(ReasoningMode::Disabled));
+        let pipeline = MutationPipeline::new(Arc::new(store), Arc::new(rules));
+        let receipts = super::Receipts {
+            commits: 2,
+            moved: 2,
+            checked: 1,
+            kept: true,
+        };
+        let gate = super::gate(&pipeline, ShaclGate::Off, &receipts, None, [None, None])
+            .expect("measured");
+        assert!(gate.contains("failed: 1 the receipts"), "{gate}");
     }
 }

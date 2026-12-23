@@ -131,7 +131,7 @@ pub fn main(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut rng = Rng(params.get("seed", 1));
     let commits = format!("{out}.commits.ru");
     let mut expect = match kind.as_str() {
-        "social" | "social4" => social(&params, &mut rng, &mut nt)?,
+        "social" | "social4" => social(&params, &mut rng, &mut nt, out)?,
         "geo4" => geo4(&params, &mut rng, &mut nt)?,
         "hierarchy" => hierarchy(&params, &mut rng, &mut nt)?,
         "clique" => clique(&params, &mut rng, &mut nt, &commits)?,
@@ -145,7 +145,10 @@ pub fn main(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "layered" => layered(&params, &mut rng, &mut nt, &commits)?,
         "entities" => entities(&params, &mut rng, &mut nt, false)?,
         "entities-turtle" => entities(&params, &mut rng, &mut nt, true)?,
-        "churn" => churn(&params, &mut nt, &commits)?,
+        "churn" => {
+            gate_shapes(&params, out)?;
+            churn(&params, &mut nt, &commits)?
+        }
         "ql-memberships" => ql_memberships(&params, &mut nt, &commits)?,
         "batches" => batches(&params, &mut nt, &commits)?,
         "geo" => geo(&params, &mut rng, &mut nt)?,
@@ -179,8 +182,10 @@ pub fn main(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
 /// A social network for the query shapes: people who follow each other (each person
 /// closes a directed triangle and a 4-cycle with its neighbours), posts with authors,
-/// dates, tags and likes, a tag hierarchy. About 27 statements per person.
-fn social(p: &Params, rng: &mut Rng, nt: &mut Nt) -> std::io::Result<Expect> {
+/// dates, tags and likes, a tag hierarchy. About 27 statements per person. `paths=1` adds, after
+/// all that, what the path cases ask about ([`path_ends`]), `moves=1` what the update cases
+/// move ([`moves`]).
+fn social(p: &Params, rng: &mut Rng, nt: &mut Nt, out: &str) -> std::io::Result<Expect> {
     let n = p.get("people", 300_000);
     let words = 5000;
     let (person, name, age, born, city, follows) = (
@@ -193,6 +198,8 @@ fn social(p: &Params, rng: &mut Rng, nt: &mut Nt) -> std::io::Result<Expect> {
     );
     let (mut contains, mut starts, mut born_1990s, mut follow_edges) = (0u64, 0u64, 0u64, 0u64);
     let mut over_60 = 0u64;
+    let paths = p.get("paths", 0) == 1;
+    let mut followed = Vec::new();
     for i in 0..n {
         let u = ex(format!("u{i}"));
         nt.t(&u, &rdf("type"), &person)?;
@@ -216,9 +223,12 @@ fn social(p: &Params, rng: &mut Rng, nt: &mut Nt) -> std::io::Result<Expect> {
                 targets.insert(t);
             }
         }
-        for t in targets {
+        for t in &targets {
             nt.t(&u, &follows, &ex(format!("u{t}")))?;
             follow_edges += 1;
+        }
+        if paths {
+            followed.push(targets);
         }
     }
     let tags = 2000;
@@ -270,8 +280,89 @@ fn social(p: &Params, rng: &mut Rng, nt: &mut Nt) -> std::io::Result<Expect> {
     e.insert("older_than_60".into(), json!(over_60));
     e.insert("titled_posts".into(), json!(titled));
     e.insert("tags_used".into(), json!(used_tags.len()));
+    if paths {
+        path_ends(&followed, nt, &mut e)?;
+    }
+    if p.get("moves", 0) == 1 {
+        moves(n, nt, out, &mut e)?;
+    }
     e.insert("distinct_statements".into(), json!(nt.count - duplicates));
     Ok(e)
+}
+
+/// The ends of the path cases, by who `followed` whom:
+/// - `far`, followed by one person only, the last a breadth-first search from `u0` finds: so the
+///   search finds `far` after everyone else;
+/// - `apart0` to `apart999`, a ring whose members follow one person each and whom nobody outside
+///   follows: a search from any person never finds them, and one from them finds everyone;
+/// - `team100`, `team4000` and `team4500`, the first so many people, where there are enough. Each
+///   person follows the next, so each reaches everyone, and `far`.
+fn path_ends(followed: &[BTreeSet<u64>], nt: &mut Nt, e: &mut Expect) -> std::io::Result<()> {
+    let mut found = vec![false; followed.len()];
+    let (mut ring, mut rings, mut last, mut reached) = (vec![0], 0u64, 0, 0u64);
+    while !ring.is_empty() {
+        let mut next = Vec::new();
+        for person in ring {
+            for &other in &followed[person as usize] {
+                if !std::mem::replace(&mut found[other as usize], true) {
+                    next.push(other);
+                    last = other;
+                    reached += 1;
+                }
+            }
+        }
+        rings += u64::from(!next.is_empty());
+        ring = next;
+    }
+    let follows = ex("follows");
+    nt.t(&ex(format!("u{last}")), &follows, &ex("far"))?;
+    let (people, apart) = (followed.len(), 1000);
+    for i in 0..apart {
+        let one = ex(format!("apart{i}"));
+        nt.t(&one, &follows, &ex(format!("apart{}", (i + 1) % apart)))?;
+        nt.t(&one, &follows, &ex(format!("u{}", i % people)))?;
+    }
+    e.insert("reached".into(), json!(reached + 1));
+    e.insert("steps_to_far".into(), json!(rings + 1));
+    for size in [100, 4000, 4500].into_iter().filter(|&size| size <= people) {
+        for i in 0..size {
+            nt.t(&ex(format!("u{i}")), &ex("in"), &ex(format!("team{size}")))?;
+        }
+        let pairs = size as u64 * (reached + 1);
+        e.insert(format!("reached_by_team{size}"), json!(pairs));
+    }
+    Ok(())
+}
+
+/// Groups of 1, 1,000 and 100,000 people, where there are as many, each `at` the first of the
+/// group's stages, which `next` chains, and for each group `OUT.moveN.ru`, one `DELETE/INSERT ...
+/// WHERE` a line: each moves the whole group to the next stage, never back, so that every commit
+/// after the first finds the same work. One person's commit takes microseconds: so many of them that
+/// a short disturbance is not half the case. They end at the last stage only if every update moved
+/// them.
+fn moves(people: u64, nt: &mut Nt, out: &str, e: &mut Expect) -> std::io::Result<()> {
+    for (size, updates) in [(1, 20_000), (1000, 200), (100_000, 20)] {
+        if size > people {
+            break;
+        }
+        let stage = |k| format!("g{size}-{k}");
+        for i in 0..size {
+            nt.t(&ex(format!("u{i}")), &ex("at"), &ex(stage(0)))?;
+        }
+        let mut file = BufWriter::new(File::create(format!("{out}.move{size}.ru"))?);
+        for k in 0..updates {
+            let (from, to) = (stage(k), stage(k + 1));
+            nt.t(&ex(&from), &ex("next"), &ex(&to))?;
+            writeln!(
+                file,
+                "PREFIX e: <{EX}> DELETE {{ ?p e:at e:{from} }} INSERT {{ ?p e:at e:{to} }} \
+                 WHERE {{ ?p e:at e:{from} }}"
+            )?;
+        }
+        file.flush()?;
+        e.insert(format!("move{size}_updates"), json!(updates));
+    }
+    Ok(())
 }
 
 /// A deep class hierarchy: a tree of `fan`^`depth` classes, a spine of `spine` classes
@@ -693,7 +784,8 @@ fn ql_memberships(p: &Params, nt: &mut Nt, commits: &str) -> std::io::Result<Exp
 /// holds what it held before, so the closure must too. `schema=N`: N more classes in a
 /// tree of fan 8 under `Person`, which no commit touches; `delete=0`: the adding commits
 /// only; `links=1`: each commit is one statement, a new person's membership of one of 50 clubs,
-/// each with a founder in the data, so that none is ever empty; no statement mentions club 50.
+/// each with a founder in the data, so that none is ever empty; no statement mentions club 50;
+/// `hubs=1`: three groups of 100, 10,000 and 150,000 of the students, none in two of them.
 fn churn(p: &Params, nt: &mut Nt, commits: &str) -> std::io::Result<Expect> {
     let (people, changes) = (p.get("people", 200_000), p.get("changes", 1000));
     let sub = rdfs("subClassOf");
@@ -737,6 +829,17 @@ fn churn(p: &Params, nt: &mut Nt, commits: &str) -> std::io::Result<Expect> {
         nt.t(&x, &rdf("type"), &ex("GraduateStudent"))?;
         nt.t(&x, &ex("advisor"), &ex(format!("prof{}", i % 500)))?;
         nt.t(&x, &ex("memberOf"), &ex(format!("dept{}", i % 50)))?;
+    }
+    if p.get("hubs", 0) == 1 {
+        if people < 200_000 {
+            return Err(std::io::Error::other("hubs=1 needs 200,000 people"));
+        }
+        for (size, first) in [(100, 0), (10_000, 1_000), (150_000, 50_000)] {
+            for i in first..first + size {
+                let hub = ex(format!("hub{size}"));
+                nt.t(&ex(format!("s{i}")), &ex("memberOf"), &hub)?;
+            }
+        }
     }
     let mut out = BufWriter::new(File::create(commits)?);
     let links = p.get("links", 0) == 1;
@@ -802,6 +905,42 @@ fn churn(p: &Params, nt: &mut Nt, commits: &str) -> std::io::Result<Expect> {
         json!(changes + deletes + p.get("existing", 0)),
     );
     Ok(e)
+}
+
+/// `churn active=N inactive=M`: shapes for the cases that commit to them. Each file has the shape
+/// S0 on the graduate students: one advisor, a membership, at most three nicknames. Beside it
+/// `OUT.active.ttl` has N - 1 more on classes without instances, `OUT.inactive.ttl` M more on the
+/// same students, switched off.
+fn gate_shapes(p: &Params, out: &str) -> std::io::Result<()> {
+    for (name, more) in [
+        ("active", p.get("active", 0).saturating_sub(1)),
+        ("inactive", p.get("inactive", 0)),
+    ] {
+        if more == 0 {
+            continue;
+        }
+        let mut file = BufWriter::new(File::create(format!("{out}.{name}.ttl"))?);
+        writeln!(
+            file,
+            "PREFIX sh: <http://www.w3.org/ns/shacl#>\nPREFIX e: <{EX}>"
+        )?;
+        for i in 0..=more {
+            let (class, off) = match (i, name) {
+                (0, _) => ("GraduateStudent".to_owned(), ""),
+                (_, "active") => (format!("Unused{i}"), ""),
+                _ => ("GraduateStudent".to_owned(), "sh:deactivated true ; "),
+            };
+            writeln!(
+                file,
+                "<{EX}shapes#S{i}> a sh:NodeShape ; sh:targetClass e:{class} ; {off}sh:property \
+                 [ sh:path e:advisor ; sh:minCount 1 ; sh:maxCount 1 ; sh:nodeKind sh:IRI ] , \
+                 [ sh:path e:memberOf ; sh:minCount 1 ; sh:nodeKind sh:IRI ] , \
+                 [ sh:path e:nick ; sh:maxCount 3 ; sh:datatype <{XSD}string> ] ."
+            )?;
+        }
+        file.flush()?;
+    }
+    Ok(())
 }
 
 /// Points with WKT geometries in [0, 100)², none on a query square's edge; the expected
@@ -1867,5 +2006,201 @@ mod churn_tests {
         let params = [("people", "60"), ("changes", "5"), ("links", "1")];
         let tail = [&params[..], &[("existing", "3")]].concat();
         assert!(made("tail", &tail).0.is_err());
+    }
+}
+
+/// `churn hubs=1`'s groups, counted in the file it writes.
+#[cfg(test)]
+mod hubs_tests {
+    /// Spec: the hubs have 100, 10,000 and 150,000 members and share none, and the students that
+    /// the cases' commits add to them are in none. Fewer people than the hubs need are refused.
+    #[test]
+    fn each_hub_has_its_members_and_the_joining_students_are_in_none() {
+        let path = std::env::temp_dir().join(format!("nrese-hubs-{}.nt", std::process::id()));
+        let path = path.to_string_lossy().into_owned();
+        let written = |people: &str| {
+            let args = ["churn", &path, people, "changes=0", "hubs=1"].map(str::to_owned);
+            let done = super::main(&args).is_ok();
+            let data = std::fs::read_to_string(&path).unwrap_or_default();
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(format!("{path}.commits.ru"));
+            done.then_some(data)
+        };
+        let data = written("people=200000").expect("written");
+        let mut members = std::collections::HashSet::new();
+        for hub in [100, 10_000, 150_000] {
+            let end = format!("memberOf> <{}hub{hub}> .", super::EX);
+            let joined = data.lines().filter(|line| line.ends_with(&end));
+            let joined: Vec<_> = joined.map(|line| line.split(' ').next()).collect();
+            assert_eq!(joined.len(), hub);
+            assert!(joined.into_iter().all(|student| members.insert(student)));
+        }
+        for i in 20_000..20_020 {
+            assert!(!members.contains(&Some(super::ex(format!("s{i}")).as_str())));
+        }
+        assert!(written("people=199999").is_none());
+    }
+}
+
+/// The shapes `churn` writes for the cases that commit to them.
+#[cfg(test)]
+mod gate_shapes_tests {
+    /// Spec: one active shape is on people of the data in either file. Beside it stand `active` - 1
+    /// active ones that check nothing, or `inactive` ones on the same people, switched off. Without
+    /// the parameters no such file is written, and the data is the same.
+    #[test]
+    fn one_shape_checks_people_and_the_others_are_idle_or_switched_off() {
+        let path =
+            std::env::temp_dir().join(format!("nrese-gate-shapes-{}.nt", std::process::id()));
+        let path = path.to_string_lossy().into_owned();
+        let written = |more: &[&str]| {
+            let args = ["churn", &path, "people=3", "changes=0"];
+            let args: Vec<String> = args.iter().chain(more).map(|&a| a.to_owned()).collect();
+            super::main(&args).expect("written");
+            ["", ".active.ttl", ".inactive.ttl", ".commits.ru"].map(|end| {
+                let text = std::fs::read_to_string(format!("{path}{end}")).ok();
+                let _ = std::fs::remove_file(format!("{path}{end}"));
+                text
+            })
+        };
+        let [plain, none, neither, _] = written(&[]);
+        assert_eq!((none, neither), (None, None));
+        let [data, active, inactive, _] = written(&["active=4", "inactive=5"]);
+        assert_eq!(data, plain);
+        let checks = |shapes: Option<String>| {
+            let shapes = shapes.expect("the shapes written");
+            let shapes = shapes
+                .lines()
+                .filter(|line| line.contains("a sh:NodeShape"));
+            let mut kinds = [0; 3];
+            for shape in shapes {
+                let on_people = shape.contains("sh:targetClass e:GraduateStudent ");
+                let kind = match (on_people, shape.contains("sh:deactivated true")) {
+                    (true, false) => 0,
+                    (false, false) => 1,
+                    (_, true) => 2,
+                };
+                kinds[kind] += 1;
+            }
+            kinds
+        };
+        assert_eq!(checks(active), [1, 3, 0]);
+        assert_eq!(checks(inactive), [1, 0, 5]);
+    }
+}
+
+/// What the path cases rely on in `social ... paths=1`, searched for in the file it writes.
+#[cfg(test)]
+mod path_ends_tests {
+    use std::collections::{HashMap, VecDeque};
+
+    pub const PEOPLE: usize = 5000;
+
+    pub fn written(name: &str, option: &[&str]) -> String {
+        let file = std::env::temp_dir().join(format!("nrese-{name}-{}.nt", std::process::id()));
+        let mut args = vec!["social".to_owned(), file.to_string_lossy().into_owned()];
+        args.push(format!("people={PEOPLE}"));
+        args.extend(option.iter().map(|&o| o.to_owned()));
+        super::main(&args).expect("written");
+        let text = std::fs::read_to_string(&file).expect("the file");
+        std::fs::remove_file(&file).expect("removed");
+        text
+    }
+
+    #[test]
+    fn the_far_one_is_found_last_and_the_ones_apart_never() {
+        let (plain, data) = (written("plain", &[]), written("path-ends", &["paths=1"]));
+        let ex = |local: &str| format!("<{}{local}>", super::EX);
+        let (follows, member) = (ex("follows"), ex("in"));
+        let (mut followed, mut followers) = (HashMap::<_, Vec<_>>::new(), HashMap::new());
+        let mut teams = HashMap::new();
+        for line in data.lines() {
+            let mut terms = line.splitn(4, ' ');
+            let (s, p, o) = (terms.next(), terms.next(), terms.next());
+            let (Some(s), Some(p), Some(o)) = (s, p, o) else {
+                continue;
+            };
+            if p == follows {
+                followed.entry(s).or_default().push(o);
+                *followers.entry(o).or_insert(0) += 1;
+            } else if p == member {
+                *teams.entry(o).or_insert(0) += 1;
+            }
+        }
+        // The steps to each node from u0, breadth first.
+        let start = ex("u0");
+        let (mut steps, mut queue) = (HashMap::new(), VecDeque::from([(start.as_str(), 0)]));
+        while let Some((node, step)) = queue.pop_front() {
+            for &next in followed.get(node).into_iter().flatten() {
+                steps.entry(next).or_insert_with(|| {
+                    queue.push_back((next, step + 1));
+                    step + 1
+                });
+            }
+        }
+        let (far, apart) = (ex("far"), ex("apart500"));
+        let last = steps.values().max();
+        assert_eq!(steps.get(far.as_str()), last, "no one is further");
+        let as_far = steps.values().filter(|&step| Some(step) == last).count();
+        assert_eq!(as_far, 1, "and no one as far");
+        assert_eq!(steps.get(ex("u1").as_str()), Some(&1), "a direct neighbour");
+        assert_eq!(steps.get(apart.as_str()), None);
+        assert!(followers[apart.as_str()] > 0, "someone does follow it");
+        assert!(followed.contains_key(apart.as_str()));
+        assert_eq!(steps.len(), PEOPLE + 1, "everyone else is reached");
+        for size in [100, 4000, 4500] {
+            assert_eq!(teams.get(ex(&format!("team{size}")).as_str()), Some(&size));
+        }
+        assert!(data.starts_with(&plain), "the data every other case reads");
+    }
+}
+
+/// What the update cases rely on in `social ... moves=1`, followed update by update.
+#[cfg(test)]
+mod moves_tests {
+    use super::path_ends_tests::{PEOPLE, written};
+    use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn every_update_moves_the_whole_group_on_to_a_stage_nobody_held() {
+        let file = std::env::temp_dir().join(format!("nrese-moves-{}.nt", std::process::id()));
+        let file = file.to_string_lossy().into_owned();
+        let read = |path: &str| {
+            let text = std::fs::read_to_string(path).expect("written");
+            std::fs::remove_file(path).expect("removed");
+            text
+        };
+        let people = format!("people={PEOPLE}");
+        super::main(&["social", &file, &people, "moves=1"].map(str::to_owned)).expect("written");
+        let data = read(&file);
+        let plain = written("unmoved", &[]);
+        assert!(data.starts_with(&plain), "the data every other case reads");
+        // How many are at each stage as loaded, by the pattern that finds them.
+        let mut holders = HashMap::new();
+        for (_, held) in data.lines().filter_map(|line| line.split_once(' ')) {
+            let held = held.replace(&format!("<{}", super::EX), "e:");
+            let held = held.trim_end_matches(" .").replace('>', "");
+            *holders.entry(format!("?p {held}")).or_insert(0) += 1;
+        }
+        for size in [1, 1000] {
+            let updates = read(&format!("{file}.move{size}.ru"));
+            let (mut now, mut held) = (None, HashSet::new());
+            for update in updates.lines() {
+                let parts: Vec<_> = update.split(['{', '}']).map(str::trim).collect();
+                let [_, from, "INSERT", to, "WHERE", matched, ""] = parts[..] else {
+                    panic!("another shape: {update}");
+                };
+                assert_eq!(from, matched, "it deletes what it matches");
+                match now {
+                    None => assert_eq!(holders.get(from), Some(&size), "the whole group"),
+                    Some(now) => assert_eq!(from, now, "where the update before left them"),
+                }
+                held.insert(from);
+                assert!(!held.contains(to), "{to}: back where they were");
+                assert!(!holders.contains_key(to), "{to}: others are there");
+                now = Some(to);
+            }
+            assert!(held.len() > 2, "stages between the first and the last");
+        }
     }
 }
