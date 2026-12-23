@@ -24,8 +24,8 @@
 //!   most): every read path (counts, sorted scans, equality, the query cache keyed by
 //!   access) sees the subset alone. Views are kept per revision and access set; the next
 //!   revision's view is the last one's list corrected for the facts the update recomputed.
-//!   `Reading` is the one place that decides which data a read sees, of a revision or of
-//!   a transaction's pending state, for every read and every update's `WHERE`.
+//!   Which data a read sees, of a revision or of a transaction's pending state, is decided
+//!   in `crate::scopes`, for every read and every update's `WHERE`.
 //! - **Not computable** (no reasoner v2 rules registered, or the stack over
 //!   representatives of `reasoner.equality = "compact"`): the reader sees no inferred
 //!   statement, the safe side.
@@ -46,8 +46,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use hashbrown::{HashMap, HashSet};
 use nrese_engine::quad::Permutation;
 use nrese_engine::{
-    CountedSnapshot, EncodedQuad, EngineError, GraphSelector, InferredMask, PendingView,
-    PrivateTransaction, QuadPattern, ReadModel, Snapshot, TermId, Transaction,
+    CountedSnapshot, EncodedQuad, GraphSelector, InferredMask, QuadPattern, ReadModel, Snapshot,
+    TermId,
 };
 use nrese_exec::cell::{BuildCell, Claim, End, Ended, Joined, Kind};
 use nrese_exec::{Budget, BudgetExceeded, ChargedVec, Envelope, Reservation};
@@ -60,7 +60,7 @@ use nrese_reasoner::graph_sets::{
     closure_within, rederived, rederived_candidates, support_sets, update_support_sets,
 };
 use nrese_reasoner::ir::Triple;
-use nrese_sparql::{CancellationToken, GraphAccess, PendingRead};
+use nrese_sparql::{CancellationToken, GraphAccess};
 
 use crate::reasoning::Program;
 
@@ -81,7 +81,7 @@ const MAX_OVERLAY: usize = 1 << 16;
 const OWN: u32 = u32::MAX;
 
 /// A list kept past a read, or built while reading, charged before it grows.
-type Kept<T> = ChargedVec<T, Arc<Budget>>;
+pub(crate) type Kept<T> = ChargedVec<T, Arc<Budget>>;
 
 /// A part kept for readers and shared (between revisions' sets, readers' views and the
 /// cells they are computed once in), its box charged with it. The last holder takes it out
@@ -143,7 +143,7 @@ pub enum Unavailable {
     /// The memory it needs is past a budget: the store's support budget (what is kept)
     /// or the reading query's (what computing it reads and builds).
     Memory(BudgetExceeded),
-    /// [`Self::Memory`] as a reader of some graphs is told it ([`Reading::committed`]): the
+    /// [`Self::Memory`] as a reader of some graphs is told it ([`crate::scopes::Layer::committed`]): the
     /// server's query memory is in use, and nothing more.
     QueryMemoryInUse,
     /// The process held more than its memory limit.
@@ -187,15 +187,15 @@ impl From<Unavailable> for crate::StoreError {
 /// What computing a view reads and builds is charged to (a part of the reading query's
 /// envelope), and the reading query's cancellation (its time running out cancels it too),
 /// which the evaluations poll at their rounds ([`Following`]).
-struct Work {
-    budget: Arc<Budget>,
-    cancellation: Option<CancellationToken>,
+pub(crate) struct Work {
+    pub(crate) budget: Arc<Budget>,
+    pub(crate) cancellation: Option<CancellationToken>,
 }
 
 impl Work {
     /// Fails once the reading query is cancelled: what polls it stops there, before it
     /// charges or keeps more.
-    fn go_on(&self) -> Result<(), Unavailable> {
+    pub(crate) fn go_on(&self) -> Result<(), Unavailable> {
         match self.cancelled() {
             true => Err(Unavailable::Cancelled),
             false => Ok(()),
@@ -1076,7 +1076,7 @@ impl SupportSets {
         let mut readable: Kept<bool> =
             ChargedVec::with_capacity(Arc::clone(working), self.graphs.len())?;
         for &graph in self.graphs.iter() {
-            readable.push(access.allows_id(snapshot, graph))?;
+            readable.push(access.patterns.allows_id(snapshot, graph))?;
         }
         let mut visible: Kept<bool> =
             ChargedVec::with_capacity(Arc::clone(working), self.sets.sets.len())?;
@@ -1485,7 +1485,7 @@ fn asserted_counted(
         if poll.tick() {
             return None;
         }
-        if access.allows_id(view, quad.graph) {
+        if access.patterns.allows_id(view, quad.graph) {
             return Some(Asserted::InReach);
         }
         found = Asserted::OutOfReach;
@@ -1669,7 +1669,9 @@ fn without_first<T>(list: &mut Kept<T>) {
 }
 
 /// `list` (sorted) without repeats.
-fn dedup<T: PartialEq, B: std::ops::Deref<Target = Budget>>(list: &mut ChargedVec<T, B>) {
+pub(crate) fn dedup<T: PartialEq, B: std::ops::Deref<Target = Budget>>(
+    list: &mut ChargedVec<T, B>,
+) {
     let mut len = 0;
     for i in 0..list.len() {
         if i == 0 || list[i] != list[len - 1] {
@@ -2025,7 +2027,11 @@ impl Generation {
 /// here: a view of the inferences a reader's graphs support needs rules to be made at all, so
 /// that reader is refused, and after any registration clearing the rules also stops vouching
 /// for an existing reasoned stack ([`Generation::vouches_for`]).
-fn made_with_other_rules(generation: &Generation, snapshot: &Snapshot, hide: bool) -> bool {
+pub(crate) fn made_with_other_rules(
+    generation: &Generation,
+    snapshot: &Snapshot,
+    hide: bool,
+) -> bool {
     let rules = generation.rules.as_ref();
     match crate::service::Certificate::of(snapshot) {
         Some(made) => rules.is_none_or(|rules| !made.state.made_by(rules, hide)),
@@ -2132,228 +2138,6 @@ pub(crate) struct Compilation {
     pub(crate) replica: bool,
 }
 
-/// What one read sees of the store, the one decision of it ([`Reading::of`]): of a committed
-/// revision ([`Self::committed`]) or of a transaction's pending state ([`Self::pending`]).
-/// Queries, EXPLAIN, statement and graph reads, explanations and reads in a client
-/// transaction ask it, and so do an update's `WHERE` clauses ([`nrese_sparql::ReadSource`]).
-/// What making a view reads and builds is charged to the read's envelope, and its
-/// cancellation stops it.
-pub(crate) struct Reading {
-    supports: Arc<Supports>,
-    compilation: Compilation,
-    access: Arc<GraphAccess>,
-    memory: Envelope,
-    cancellation: Option<CancellationToken>,
-}
-
-impl Reading {
-    /// What a read in `scope` reads, the one decision of it: its model
-    /// ([`crate::ReadScope::model`]: the inferred statements only where it sees them) and,
-    /// for a reader of some graphs who sees them, by their support or every one, its reading.
-    /// No reading for a reader of every graph, or one who sees no inferred statement (its
-    /// model leaves them out).
-    pub(crate) fn of(
-        supports: &Arc<Supports>,
-        compilation: Compilation,
-        scope: &crate::ReadScope,
-        memory: impl FnOnce() -> Envelope,
-        cancellation: Option<&CancellationToken>,
-    ) -> (ReadModel, Option<Self>) {
-        let model = scope.model();
-        let reading = scope
-            .access()
-            .filter(|_| model == ReadModel::Materialised)
-            .map(|access| Self {
-                supports: Arc::clone(supports),
-                compilation,
-                access: Arc::clone(access),
-                memory: memory(),
-                cancellation: cancellation.cloned(),
-            });
-        (model, reading)
-    }
-
-    /// Whether this reader reads `snapshot` through a view of its own: by support, or
-    /// seeing every inference while a named graph is out of its reach (a fact asserted only
-    /// there, and derived, is shown to it as inferred).
-    fn through_view(&self, snapshot: &Snapshot) -> bool {
-        self.access.inferred_by_support
-            || snapshot
-                .named_graphs()
-                .any(|graph| !self.access.allows_id(snapshot, graph))
-    }
-
-    /// `snapshot`, a committed revision, as this reader reads it. Refused while the rules in
-    /// place aren't its certificate's, with a view or without one: a refusal only where a
-    /// graph is out of the reader's reach would tell it that one is. Its view refused for
-    /// memory is told as the server's query memory in use, and nothing more: the view is
-    /// built from every graph (its sets, the facts it adds), so which budget refused it,
-    /// the reading query's or the one all queries share, and that budget's limit, depend on
-    /// graphs it can't read. A refusal because the process's memory couldn't be read depends
-    /// on no graph, and is told as it is.
-    pub(crate) fn committed(&self, snapshot: &Snapshot) -> Result<Snapshot, Unavailable> {
-        self.committed_told(snapshot, true)
-    }
-
-    /// [`Self::committed`], its view's memory refusal told as the class only where
-    /// `class_only`: a dataset's selector ([`Self::scoped`]) reads as a reader of some graphs
-    /// does, for whichever reader asked.
-    fn committed_told(
-        &self,
-        snapshot: &Snapshot,
-        class_only: bool,
-    ) -> Result<Snapshot, Unavailable> {
-        let generation = self.supports.generation_at(snapshot);
-        if made_with_other_rules(&generation, snapshot, self.compilation.hide_unnamed_classes) {
-            return Err(Unavailable::OtherProgram(self.compilation.replica));
-        }
-        match self.through_view(snapshot) {
-            true => self
-                .supports
-                .view(
-                    snapshot,
-                    &self.access,
-                    self.compilation,
-                    &self.memory,
-                    self.cancellation.as_ref(),
-                )
-                .map_err(|unavailable| match unavailable {
-                    Unavailable::Memory(exceeded) if class_only && !exceeded.unread => {
-                        Unavailable::QueryMemoryInUse
-                    }
-                    unavailable => unavailable,
-                }),
-            false => Ok(snapshot.clone()),
-        }
-    }
-
-    /// A dataset's view may use only a supported, certified closure. Its memory refusal is
-    /// told as the class only to a reader of some graphs (`reader_of_some_graphs`), not to
-    /// a reader of every graph: the selector is the query's, not the reader's.
-    pub(crate) fn scoped(
-        &self,
-        snapshot: &Snapshot,
-        model: ReadModel,
-        reader_of_some_graphs: bool,
-    ) -> crate::StoreResult<Snapshot> {
-        use crate::{StoreError, service::Certificate};
-        use nrese_sparql::QueryEvaluationError::ScopedInferenceUnavailable;
-        let generation = self.supports.generation_at(snapshot);
-        let replica = self.compilation.replica;
-        if !replica && Certificate::bare(snapshot, generation.rules.is_some()) {
-            return Ok(snapshot.clone());
-        }
-        if replica
-            || Certificate::of(snapshot).is_none()
-            || (generation.ever
-                && made_with_other_rules(
-                    &generation,
-                    snapshot,
-                    self.compilation.hide_unnamed_classes,
-                ))
-        {
-            return Err(StoreError::NotRematerialised { replica });
-        }
-        if model == ReadModel::Asserted {
-            return Ok(snapshot.clone());
-        }
-        if self.compilation.compact {
-            return Err(ScopedInferenceUnavailable("reasoner.equality").into());
-        }
-        if self.compilation.hide_unnamed_classes {
-            return Err(ScopedInferenceUnavailable("reasoner.unnamed_classes").into());
-        }
-        if generation.rules.is_none() {
-            return Err(ScopedInferenceUnavailable("reasoner.mode").into());
-        }
-        Ok(self.committed_told(snapshot, reader_of_some_graphs)?)
-    }
-
-    /// What `tx` holds, its base and its pending changes, as this reader reads it: with
-    /// nothing pending, its base ([`Self::committed`]). The changes aren't reasoned over until
-    /// the commit, so what they change of the reader's view is the statements they assert
-    /// and delete (`Transaction::pending_over`) and, of the statements the view adds (asserted
-    /// only in graphs the reader can't read, and derived), those they assert where the reader
-    /// reads: the view of the base, kept, with the delta applied. O(d log n) for d pending
-    /// changes; nothing of the view is scanned or copied. Either kind of transaction, its
-    /// pending snapshot made against `budget`; refused (a private transaction's charges), the
-    /// read fails with the engine's refusal.
-    pub(crate) fn pending<T: PendingView>(
-        &self,
-        tx: &T,
-        budget: &Arc<Budget>,
-    ) -> crate::StoreResult<Snapshot> {
-        if tx.pending() == (0, 0) && tx.inferred_pending() == (0, 0) {
-            return Ok(self.committed(tx.base())?);
-        }
-        // Its base as the reader reads it, refused as [`Self::committed`] is.
-        let view = self.committed(tx.base())?;
-        if !self.through_view(tx.base()) {
-            return Ok(tx.pending_snapshot_within(budget)?);
-        }
-        // A view made before isn't made again: the read's cancellation still stops it here.
-        // What the view adds to the pending snapshot is kept with it, on `budget`.
-        let working = Work {
-            budget: Arc::clone(budget),
-            cancellation: self.cancellation.clone(),
-        };
-        working.go_on()?;
-        let mut hidden: Kept<EncodedQuad> = ChargedVec::new(Arc::clone(&working));
-        for quad in tx.inserted() {
-            let fact = EncodedQuad::new(
-                quad.subject,
-                quad.predicate,
-                quad.object,
-                TermId::DEFAULT_GRAPH,
-            );
-            if self
-                .access
-                .allows_id(&PendingRead::new(tx, budget), quad.graph)
-                && view.contains_in(ReadModel::Inferred, &fact)
-                && !tx.base().contains_in(ReadModel::Inferred, &fact)
-            {
-                hidden.push(fact)?;
-            }
-        }
-        hidden.sort_unstable();
-        dedup(&mut hidden);
-        Ok(tx.pending_over_within(&view, &hidden, budget)?)
-    }
-}
-
-/// An update's `WHERE` clauses read the transaction's state as its requester's queries
-/// would ([`Reading::pending`]), for either kind of transaction; the failure as the store's
-/// error for it says ([`From<Unavailable>`](crate::StoreError)), a memory refusal as the
-/// evaluation's.
-impl nrese_sparql::ReadSource for Reading {
-    fn state(
-        &self,
-        tx: &Transaction<'_>,
-        budget: &Arc<Budget>,
-    ) -> Result<Snapshot, nrese_sparql::QueryEvaluationError> {
-        self.pending(tx, budget).map_err(as_evaluation)
-    }
-
-    fn private_state(
-        &self,
-        tx: &PrivateTransaction<'_>,
-        budget: &Arc<Budget>,
-    ) -> Result<Snapshot, nrese_sparql::QueryEvaluationError> {
-        self.pending(tx, budget).map_err(as_evaluation)
-    }
-}
-
-/// A reader's failure as its `WHERE` clause's evaluation's.
-fn as_evaluation(error: crate::StoreError) -> nrese_sparql::QueryEvaluationError {
-    match error {
-        crate::StoreError::SparqlEvaluation(error) => error,
-        crate::StoreError::Engine(EngineError::MemoryLimit(exceeded)) => {
-            nrese_sparql::QueryEvaluationError::MemoryLimit(exceeded)
-        }
-        error => nrese_sparql::QueryEvaluationError::Dataset(Box::new(error)),
-    }
-}
-
 impl Supports {
     /// Sets and views kept on `kept`.
     pub(crate) fn new(kept: Arc<Budget>) -> Self {
@@ -2381,7 +2165,7 @@ impl Supports {
         self.state().generation.clone()
     }
 
-    fn generation_at(&self, snapshot: &Snapshot) -> Generation {
+    pub(crate) fn generation_at(&self, snapshot: &Snapshot) -> Generation {
         crate::service::PublicationBasis::of(snapshot)
             .map_or_else(Generation::default, |basis| basis.generation.clone())
     }
@@ -3076,7 +2860,7 @@ impl Supports {
         let mut readable: Kept<bool> =
             ChargedVec::with_capacity(Arc::clone(working), graphs.len())?;
         for &graph in graphs.iter() {
-            readable.push(access.allows_id(snapshot, graph))?;
+            readable.push(access.patterns.allows_id(snapshot, graph))?;
         }
         // A lookup in the closure's list, counted before it is made, then each graph entry
         // as it is read: on the reading task's poller.

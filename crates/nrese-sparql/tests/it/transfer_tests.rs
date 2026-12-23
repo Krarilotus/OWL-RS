@@ -12,8 +12,8 @@ use std::sync::Arc;
 use nrese_engine::{EncodedTriple, Engine, EngineConfig, QuadPattern, ReadModel};
 use nrese_rdf::{GraphName, Literal, NamedNode, NamedOrBlankNode, Quad};
 use nrese_sparql::{
-    GraphAccess, QueryDatasetSpecification, QueryOptions, QueryResults, UpdateError, UpdateOptions,
-    apply_update, evaluate_query,
+    GraphAccess, GraphPatterns, QueryDatasetSpecification, QueryOptions, QueryResults, UpdateError,
+    UpdateOptions, apply_update, evaluate_query,
 };
 use nrese_sparql_syntax::SparqlParser;
 
@@ -75,8 +75,11 @@ fn asserted(engine: &Engine) -> String {
 fn options(reads: &str) -> UpdateOptions {
     let only_a = |default_graph| {
         Some(Arc::new(GraphAccess {
-            graphs: vec![format!("{EX}a")],
-            default_graph,
+            patterns: GraphPatterns {
+                graphs: vec![format!("{EX}a")],
+                default_graph,
+                ..GraphPatterns::default()
+            },
             ..GraphAccess::default()
         }))
     };

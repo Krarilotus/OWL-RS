@@ -1120,7 +1120,7 @@ fn lowerings(
     // inferred statements live in the default graph.
     let access = reads.access.as_deref();
     if snapshot.is_none_or(|s| {
-        let read = |g| access.is_none_or(|a| a.allows_id(s, g));
+        let read = |g| access.is_none_or(|a| a.patterns.allows_id(s, g));
         s.holds_triple_terms(ReadModel::Asserted, read)
             || (access.is_none_or(|a| a.inferred)
                 && s.holds_triple_terms(ReadModel::Inferred, read))
@@ -1326,7 +1326,7 @@ fn may_equate_literals(
     // A statement of its view: asserted in a graph it reads, or inferred where it sees them.
     let held = |pattern: QuadPattern| {
         (snapshot.quads_for_pattern_in(ReadModel::Asserted, &pattern))
-            .any(|q| access.allows_id(snapshot, q.graph))
+            .any(|q| access.patterns.allows_id(snapshot, q.graph))
             || (access.inferred && snapshot.exists_in(ReadModel::Inferred, &pattern))
     };
     let stated =
@@ -1457,7 +1457,7 @@ fn conditions(
             let mut pattern = QuadPattern::all();
             pattern.object = Some(witness);
             let seen = (snapshot.quads_for_pattern_in(ReadModel::Asserted, &pattern))
-                .any(|q| access.is_none_or(|a| a.allows_id(snapshot, q.graph)));
+                .any(|q| access.is_none_or(|a| a.patterns.allows_id(snapshot, q.graph)));
             let what = (seen.then(|| snapshot.decode(witness)).flatten())
                 .map_or_else(|| "a literal".into(), |t| format!("the literal {t}"));
             completeness.incomplete(source, format!("the store holds {what}: {ILL_TYPED}"));
@@ -1651,7 +1651,7 @@ pub(crate) fn unread_imports<'a>(
 ) -> impl Iterator<Item = TermId> + 'a {
     let id = |iri: &str| snapshot.lookup(NamedNodeRef::new_unchecked(iri).into());
     let imports = id("http://www.w3.org/2002/07/owl#imports");
-    let readable = move |g: TermId| access.is_none_or(|a| a.allows_id(snapshot, g));
+    let readable = move |g: TermId| access.is_none_or(|a| a.patterns.allows_id(snapshot, g));
     let held = move |pattern: QuadPattern| {
         (snapshot.quads_for_pattern_in(ReadModel::Asserted, &pattern)).any(|q| readable(q.graph))
     };
@@ -1710,8 +1710,9 @@ fn holds_literals(
     match access {
         None => held(ReadModel::Materialised, &|_| true),
         Some(access) => {
-            held(ReadModel::Asserted, &|g| access.allows_id(snapshot, g))
-                || (access.inferred && held(ReadModel::Inferred, &|_| true))
+            held(ReadModel::Asserted, &|g| {
+                access.patterns.allows_id(snapshot, g)
+            }) || (access.inferred && held(ReadModel::Inferred, &|_| true))
         }
     }
 }
@@ -1734,7 +1735,7 @@ fn copied<'a>(
 ) -> Option<&'a Option<String>> {
     use ReadModel::{Inferred, Materialised};
     use nrese_owl::{BUILTIN_ANNOTATIONS as BUILTIN, DECLARATION_KINDS, EntityKind};
-    let readable = |g: TermId| access.is_none_or(|a| a.allows_id(snapshot, g));
+    let readable = |g: TermId| access.is_none_or(|a| a.patterns.allows_id(snapshot, g));
     let by_support = access.is_some_and(|a| a.inferred_by_support);
     let id = |iri: &str| snapshot.lookup(NamedNodeRef::new_unchecked(iri).into());
     let asserted = |pattern| snapshot.quads_for_pattern_in(ReadModel::Asserted, &pattern);

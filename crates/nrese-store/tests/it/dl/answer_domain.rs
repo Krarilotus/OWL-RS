@@ -11,7 +11,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use nrese_sparql::GraphAccess;
+use nrese_sparql::{GraphAccess, GraphPatterns};
 use nrese_store::{ReadScope, SparqlQueryRequest, StatementOp};
 
 use super::queries::query_with;
@@ -566,7 +566,10 @@ fn a_read_without_the_bounds_view_is_never_complete_where_every_name_answers() {
     let pending = pending.expect("a status");
     assert!(!pending.complete, "{pending:?}");
     let scope = ReadScope::Graphs(Arc::new(GraphAccess {
-        default_graph: true,
+        patterns: GraphPatterns {
+            default_graph: true,
+            ..GraphPatterns::default()
+        },
         inferred: true,
         ..GraphAccess::default()
     }));

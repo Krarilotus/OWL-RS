@@ -54,7 +54,10 @@ fn pipeline(store: &Arc<StoreService>, mode: ReasoningMode) -> crate::MutationPi
 /// A reader of the default graph, told the inferred statements its graphs derive.
 fn reader_by_support() -> Arc<nrese_sparql::GraphAccess> {
     Arc::new(nrese_sparql::GraphAccess {
-        default_graph: true,
+        patterns: nrese_sparql::GraphPatterns {
+            default_graph: true,
+            ..nrese_sparql::GraphPatterns::default()
+        },
         inferred: true,
         inferred_by_support: true,
         ..nrese_sparql::GraphAccess::default()
