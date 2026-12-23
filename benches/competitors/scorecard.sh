@@ -60,10 +60,10 @@ QUERIES=$ROOT/benches/competitors/queries/${DATASET%%-[0-9]*}
 HARNESS=${HARNESS:-$ROOT/target/release/nrese-bench-harness}
 FILE=/data/$DATASET.nt
 GRAPHDB_IMAGE=${GRAPHDB_IMAGE:-ontotext/graphdb:11.5.2}
-QLEVER_IMAGE=${QLEVER_IMAGE:-adfreiburg/qlever:commit-0998359ab0}
-OXIGRAPH_IMAGE=${OXIGRAPH_IMAGE:-ghcr.io/oxigraph/oxigraph:0.5.13}
+QLEVER_IMAGE=${QLEVER_IMAGE:-adfreiburg/qlever:0.7.0}
+OXIGRAPH_IMAGE=${OXIGRAPH_IMAGE:-ghcr.io/oxigraph/oxigraph:0.5.14}
 VIRTUOSO_IMAGE=${VIRTUOSO_IMAGE:-openlink/virtuoso-opensource-7:7.2.17}
-JENA_IMAGE=${JENA_IMAGE:-nrese-bench/jena:6.2.0}
+JENA_IMAGE=${JENA_IMAGE:-nrese-bench/jena:6.3.0}
 # The Rust image follows rust-toolchain.toml, so benchmarks build with the pinned compiler.
 RUST_IMAGE=${RUST_IMAGE:-rust:$(sed -n 's/^channel = "\(.*\)"/\1/p' "$ROOT/rust-toolchain.toml")-bookworm}
 JAVA_HEAP=${JAVA_HEAP:-16g}

@@ -310,7 +310,8 @@ class LoadsAndKitsKeepTheKind(unittest.TestCase):
         for adapter in (adapters.Virtuoso(), adapters.Rdf4j()):
             with self.subTest(adapter=adapter.key), tempfile.TemporaryDirectory() as tmp:
                 ctx = SimpleNamespace(runtime=self.docker(120), logs=Path(tmp), dry=False, timeout_s=5,
-                                      name=lambda s: s, listen=lambda port, **kw: port)
+                                      name=lambda s: s, listen=lambda port, **kw: port,
+                                      setting=lambda key, default="": default)
                 adapter.server = object()
                 with patch.object(adapter, "spec", return_value=runtime.Spec("load", "image", [])), \
                         patch.object(adapter, "start", return_value=Endpoint("http://q", "http://u")), \
