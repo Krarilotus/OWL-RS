@@ -849,6 +849,36 @@ fn a_call_in_an_optionals_group_keeps_its_rows_above_a_union_under_a_limit() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Spec: as above, and docs/ops/config-reference.md, Federation: under a LIMIT an OPTIONAL's call
+/// is made for the rows the LIMIT needs. So it is where the UNION before it is read whole for a
+/// call in a later OPTIONAL's group: the endpoint of the second arm's row is not asked, up or down.
+#[test]
+fn a_union_read_whole_for_a_later_call_leaves_an_earlier_ones_rows_limited() {
+    let quad = |s: &str, p: &str, o: Term| Quad::new(ex(s), ex(p), o, GraphName::DefaultGraph);
+    let number = |n: i32| Term::from(Literal::from(n));
+    let up = NamedNode::new_unchecked("http://up.example/");
+    let local = engine(&[quad("a", "ep", up.into())]);
+    let endpoints = Arc::new(Asked {
+        data: engine(&[
+            quad("a", "q", number(7)),
+            quad("b", "q", number(8)),
+            quad("a", "r", number(9)),
+        ]),
+        calls: Mutex::default(),
+    });
+    let mut wrong = Vec::new();
+    for second in ["down", "two"] {
+        let query = format!(
+            "SELECT ?x ?z {{ {{ ?x :ep ?e }} UNION {{ VALUES (?x ?e) {{ (:b <http://{second}.example/>) }} }} OPTIONAL {{ SERVICE ?e {{ ?x :q ?z }} }} OPTIONAL {{ ?t :ep ?f . SERVICE <http://other.example/> {{ ?t :r ?w }} }} }} LIMIT 1"
+        );
+        let (answer, calls) = asked(&local, &endpoints, &query);
+        if answer != Ok(vec![format!("<a> {}", number(7))]) || calls != [1, 1] {
+            wrong.push(format!("{query}: {answer:?}, asked for {calls:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Endpoints by name, each with data of its own.
 struct Named(Vec<(&'static str, Asked)>);
 
