@@ -181,9 +181,9 @@ struct Set {
 }
 
 impl Tables {
-    /// The most the tables of a pattern hold, and so the most a search adds to them: the library
-    /// holds each to a limit. A third more than a search for the worst pattern and text found.
-    const ALLOWANCE: usize = 5 << 20;
+    /// The most the tables of a pattern hold, and so the most a search adds to them: three tables,
+    /// each held to 1 MiB of what is in use and keeping about 2 MB, and what groups add.
+    const ALLOWANCE: usize = 7 << 20;
     /// How many bytes are searched between two looks.
     const LOOK: usize = 1 << 8;
 
@@ -249,7 +249,6 @@ impl Tables {
 
     /// Gives back every seat but the first where nobody searches; `all`: the first's tables too.
     fn give_back(&self, all: bool) {
-        self.first.store(THREAD.with(|own| *own), Relaxed);
         for (i, seat) in self.seats.get().into_iter().flatten().enumerate() {
             match seat.0.try_lock() {
                 Some(mut taken) if i > 0 => *taken = Taken::default(),
@@ -399,6 +398,7 @@ impl Patterns {
 
     /// Gives back what the threads of an operator searched with, once it has ended.
     pub(super) fn rest(&self) {
+        self.tables.first.store(THREAD.with(|own| *own), Relaxed);
         self.tables.give_back(false);
     }
 
@@ -516,7 +516,8 @@ impl Patterns {
             _ => None,
         };
         let groups = hir.properties().explicit_captures_len();
-        let empty = hir.properties().minimum_len() == Some(0);
+        // `None` where a branch can never match, whatever the others do.
+        let empty = hir.properties().minimum_len().is_none_or(|len| len == 0);
         drop(written);
         // The slowest search has a row for each state with a place for each group's two ends, twice.
         // They are counted where they may be many: a state takes 24 bytes of the program at least.

@@ -744,7 +744,7 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
 - Compiled patterns and the tables of their searches count toward the memory of their request. While it compiles
   one, a request needs about 5 MiB free, 10 MiB for a text of more than 128 bytes or one that compiles to more than
   128 KiB, and about 1 KiB for each byte of its text; many large classes take up to 30 MiB more. For each thread
-  that searches it sets 5 MiB aside, beside what the tables hold.
+  that searches it sets 7 MiB aside, beside what the tables hold.
 
 ## Storage and transactions
 

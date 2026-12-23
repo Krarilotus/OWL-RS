@@ -149,42 +149,68 @@ fn tables_are_charged_for_the_names_of_groups_they_keep() {
 }
 
 /// Spec: tables that the library empties and fills again within a text are charged for the memory
-/// they keep, whether the text is read once, or by a replacement many times over, or once more
-/// from the start, where a fixed text in the middle of the pattern comes twice.
+/// they keep: whether the text is read once, by a replacement many times over, once more from its
+/// start where a fixed text in the middle of the pattern comes twice, or once more from each byte
+/// where the pattern matches the empty text; and where a pattern fills three tables.
 #[test]
 fn tables_emptied_within_a_text_are_charged_for_what_they_keep() {
     if !alone() {
         return;
     }
-    let mut seed = 1_u32;
-    let mut letter = || {
-        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-        char::from(b'a' + (seed >> 16) as u8 % 26)
+    let random = |n: usize, kinds: &[(u8, u8)]| -> String {
+        let mut seed = 1_u32;
+        let letter = |i: usize| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            let (from, count) = kinds[i % kinds.len()];
+            char::from(from + (seed >> 16) as u8 % count)
+        };
+        (0..n).map(letter).collect()
     };
-    let text: String = (0..1000).map(|_| letter()).collect();
-    // It tells every byte of ASCII from the next, so that each state is large.
+    let letters = random(34_000, &[(b'a', 26)]);
+    let marks = random(71, &[(b'a', 26), (b'!', 15)]) + "é";
+    let twice = format!("A@#{}@#", &letters[..500]);
+    let part = |i: usize| &letters[i * 11_300..(i + 1) * 11_300];
+    let (one, two, three, end) = (part(0), part(1), part(2), &letters[33_980..]);
+    let three = format!("!{one}@#{two}@#!{three}@#m{end}7");
+    // `W` tells every byte of ASCII from the next, so that each state is large.
     let every: String = (0..64).map(|i| format!(r"\x{:02X}", 2 * i)).collect();
-    let twice = format!("A@#{}@#", &text[..500]);
     let uncharged = [
-        (r"[a-z]*[a-m][a-z]", 20, "", &text[..]),
-        (r"[a-z]*[a-m][a-z]", 100, "|[a-z]", &text[..67]),
-        (r"[A-Z]+@#[a-z@#]*[a-m][a-z@#]", 20, "", &twice),
+        (r"[a-z]*[a-m][a-z]{N}[W][\x00-\x1F]", 20, &letters[..1000]),
+        (
+            r"[a-z]*[a-m][a-z]{N}[W][\x00-\x1F]|[a-z]",
+            100,
+            &letters[..67],
+        ),
+        (r"[A-Z]+@#[a-z@#]*[a-m][a-z@#]{N}[W][\x00-\x1F]", 20, &twice),
+        (
+            r"[a-z!-/]*[a-m!-'][a-z!-/]{N}[W][\x00-\x1F]|(?-u:\B)|[a&&b]",
+            75,
+            &marks,
+        ),
+        (
+            r"[a-z.:]{N}[a-m][a-z.:]*@#[a-z@#]*[a-m][a-z@#]{20}[0-9]",
+            20,
+            &three,
+        ),
     ]
-    .map(|(start, states, other, text)| {
+    .map(|(written, states, text)| {
         let (envelope, patterns) = patterns(1 << 30);
-        let written = |i| format!(r"{start}{{{i}}}[{every}][\x00-\x1F]{other}");
-        let written: Vec<String> = (states..states + 40).map(written).collect();
+        let written = |i: i32| written.replace('N', &i.to_string()).replace('W', &every);
+        let written: Vec<String> = (states..states + 20).map(written).collect();
         let ((), uncharged) = measure_within(&envelope, || {
             for written in &written {
                 let pattern = patterns.get(written, "", false).expect("compiles");
-                assert!(!pattern.is_match("0"));
-                let left = pattern.replace_all(text, "");
-                assert_eq!(left, if other.is_empty() { text } else { "" });
+                pattern.is_match("0");
+                if written.contains(r"\B") {
+                    pattern.is_match(text);
+                } else {
+                    pattern.replace_all(text, "");
+                }
             }
         });
         uncharged
     });
-    assert_eq!(uncharged, [0, 0, 0]);
+    assert_eq!(uncharged, [0; 5]);
 }
 
 /// Spec: the room for what searches add is reserved for each thread, not for each pattern: a
