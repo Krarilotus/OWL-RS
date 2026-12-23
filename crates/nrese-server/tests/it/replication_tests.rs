@@ -399,3 +399,53 @@ async fn a_bootstrap_names_the_data_directory_it_makes() -> Result<(), Box<dyn s
     assert!(wrong.is_empty(), "{wrong:#?}");
     Ok(())
 }
+
+/// Spec (`docs/ops/replication.md`): a primary's image is a repository's, whatever it holds: a replica
+/// starts from one with the server's own graphs alone, and from one emptied of them, and starts
+/// again after that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replica_starts_from_whatever_its_primary_holds() -> Result<(), Box<dyn std::error::Error>>
+{
+    let primary_dir = tempfile::tempdir()?;
+    let primary_state = state(
+        StoreService::new(StoreConfig::on_disk(primary_dir.path()))?,
+        ReplicationConfig {
+            mode: ReplicationMode::Primary,
+            ..ReplicationConfig::default()
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let primary_app = build_app(primary_state.clone());
+    tokio::spawn(async move {
+        axum::serve(listener, primary_app).await.expect("primary");
+    });
+    let config = ReplicationConfig {
+        mode: ReplicationMode::Replica,
+        primary: Some(base.clone()),
+        ..ReplicationConfig::default()
+    };
+    let statement = "DATA { GRAPH <urn:nrese:system:access> { ex:a ex:b ex:c } }";
+    for (operation, held) in [("INSERT", 1), ("DELETE", 0)] {
+        update(&base, &format!("{operation} {statement}")).await;
+        let replica_dir = tempfile::tempdir()?;
+        // What a start that was stopped before its image was placed leaves.
+        std::fs::write(replica_dir.path().join("store.role"), "role repository\n")?;
+        replication::bootstrap(&config, replica_dir.path())
+            .await?
+            .expect("a directory without a store takes the image");
+        for start in 1..=2 {
+            let store = StoreService::new(StoreConfig {
+                replica: true,
+                ..StoreConfig::on_disk(replica_dir.path())
+            })
+            .map_err(|error| format!("{operation}, start {start}: {error}"))?;
+            assert_eq!(
+                store.stats()?.quad_count,
+                held,
+                "{operation}, start {start}"
+            );
+        }
+    }
+    Ok(())
+}
