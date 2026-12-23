@@ -38,7 +38,11 @@ impl std::fmt::Display for WriteError {
 
 impl From<WriteError> for crate::StoreError {
     fn from(error: WriteError) -> Self {
-        crate::StoreError::Io(std::io::Error::new(error.error.kind(), error.to_string()))
+        let told = std::io::Error::new(error.error.kind(), error.to_string());
+        match error.renamed {
+            true => crate::StoreError::Unsettled(told),
+            false => crate::StoreError::Io(told),
+        }
     }
 }
 

@@ -86,7 +86,9 @@ pub(super) fn publication_headers(
 fn map_error(policy: &PolicyConfig, error: MutationError, timeout_message: &str) -> ApiError {
     match error {
         MutationError::Store { kind, source } => {
-            if source.is_server_memory_limit() {
+            if source.is_unsettled() {
+                crate::access::unsettled(&source.to_string())
+            } else if source.is_server_memory_limit() {
                 ApiError::unavailable(format!(
                     "{source} (budgets.total_query_memory, NRESE_MAX_TOTAL_QUERY_MEMORY_BYTES)"
                 ))

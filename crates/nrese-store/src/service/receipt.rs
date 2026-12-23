@@ -89,13 +89,12 @@ struct Install {
     receipt: OnceLock<Receipt>,
     revision: AtomicU64,
     ready: AtomicBool,
-    /// The effect was asked for, by the route's end or by its caller.
-    read: AtomicBool,
+    /// The route told its result by it ([`RecordPublication::told`]).
+    told: AtomicBool,
 }
 
 impl Install {
     fn effect(&self) -> WriteEffect {
-        self.read.store(true, Ordering::Relaxed);
         if self.ready.load(Ordering::Acquire) {
             WriteEffect::Published {
                 revision: self.revision.load(Ordering::Relaxed),
@@ -113,7 +112,7 @@ impl Drop for Install {
     fn drop(&mut self) {
         debug_assert!(
             !self.ready.load(Ordering::Relaxed)
-                || self.read.load(Ordering::Relaxed)
+                || self.told.load(Ordering::Relaxed)
                 || std::thread::panicking(),
             "a write route installed a publication and never read its record"
         );
@@ -146,9 +145,10 @@ impl RecordPublication {
         })
     }
 
-    /// `result` as its route tells it, called once at the route's end: an error after the
-    /// install says so.
+    /// `result` as its route tells it, called once at the route's end, whether or not anybody
+    /// waits for the answer: an error after the install says so.
     pub(crate) fn told<T>(&self, result: crate::StoreResult<T>) -> crate::StoreResult<T> {
+        self.0.told.store(true, Ordering::Relaxed);
         let installed = self.0.effect().revision();
         result.map_err(|error| match installed {
             Some(revision) => StoreError::installed(revision, error),

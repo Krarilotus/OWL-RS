@@ -868,7 +868,7 @@ impl StoreService {
         // So are the owl2-dl bounds' U1 and read views (SYN-61), the same way.
         service.dl.bounds.set_kept(dl_kept);
         // Under the writer slot, as every change of the certificate (Q06 remainder, invariant C).
-        let tx = service.engine.transaction();
+        let tx = service.engine.try_transaction()?;
         let writer = tx.writer().expect("a transaction holds the writer slot");
         if service.engine.snapshot().revision() != before {
             service.forget_marker(writer)?;
@@ -1540,6 +1540,9 @@ impl StoreService {
         #[cfg(test)]
         hooks::run(&hooks::AFTER_QL_READ);
         self.recertify(&tx, self.supports.generation(), |_| {}, publication);
+        if let Some(record) = publication {
+            let _ = record.told(Ok(()));
+        }
     }
 
     /// The store's namespace prefixes ([`crate::namespaces`]).
@@ -1905,19 +1908,20 @@ impl StoreService {
         self.forget_marker(rematerialisation.writer())?;
         #[cfg(test)]
         hooks::run(&hooks::BEFORE_CLEAR_PUBLICATION);
+        let own = RecordPublication::default();
+        let record = publication.unwrap_or(&own);
         let base = rematerialisation.base();
         let basis: Option<nrese_engine::Certificate> =
             if Certificate::bare(base, false) && base.shares_equality(&base.stored()) {
                 base.certificate().cloned()
             } else {
                 let receipt = self.rebuild_receipt();
-                if let Some(record) = publication {
-                    rematerialisation.note_publication(record.note(receipt));
-                }
+                rematerialisation.note_publication(record.note(receipt));
                 Some(self.read_basis(None, self.supports.generation(), None, None, receipt))
             };
-        let prepared = rematerialisation.prepare(Vec::new(), None, basis.clone())?;
-        let finished = prepared.adopt(basis)?;
+        let finished = (rematerialisation.prepare(Vec::new(), None, basis.clone()))
+            .and_then(|prepared| prepared.adopt(basis));
+        let finished = record.told(finished.map_err(StoreError::from))?;
         Ok(finished.summary().inferred_deleted)
     }
 
@@ -3564,7 +3568,8 @@ impl StoreService {
     ///
     /// The answer says what it carries (`expected`): one that doesn't hold exactly that is
     /// refused with nothing applied. `stop` ends it between records; what was published
-    /// before stays ([`nrese_engine::Applied`]). On a store that isn't a read replica
+    /// before stays ([`nrese_engine::Applied`]). Records before an error may be applied too:
+    /// [`Self::current_revision`] says how far. On a store that isn't a read replica
     /// ([`crate::StoreConfig::replica`]) it is refused before anything changes, its marker
     /// included ([`crate::StoreError::NotAReplica`]).
     pub fn apply_replication_log(
@@ -4369,12 +4374,12 @@ impl StoreService {
         let ql = ql.map(|ql| (ql, base.asserted_identity()));
         let receipt = self.rebuild_receipt();
         let record = self.read_basis(Some(certificate), generation, ql, None, receipt);
-        if let Some(record) = publication {
-            rematerialisation.note_publication(record.note(receipt));
-        }
-        let prepared =
-            rematerialisation.prepare(closure.inferred, reading, Some(record.clone()))?;
-        let finished = prepared.adopt(Some(record))?;
+        let own = RecordPublication::default();
+        let publication = publication.unwrap_or(&own);
+        rematerialisation.note_publication(publication.note(receipt));
+        let finished = (rematerialisation.prepare(closure.inferred, reading, Some(record.clone())))
+            .and_then(|prepared| prepared.adopt(Some(record)));
+        let finished = publication.told(finished.map_err(StoreError::from))?;
         let summary = finished.summary();
         let published = self.engine.snapshot();
         let consistency = self

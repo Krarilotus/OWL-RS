@@ -101,8 +101,11 @@ pub enum StoreError {
         "the enforcing SHACL gate cannot check a bulk load. Load with gates.undecided = mark (NRESE_GATES_UNDECIDED=mark) to publish it as not validated."
     )]
     ShaclImportRefused,
-    /// A record beside the data (a discard of quarantined statements) was cut off, and taking
-    /// back what was written failed too.
+    /// A mutation ticket given to a second write.
+    #[error("the mutation ticket was used by an earlier write: make one for each")]
+    TicketUsed,
+    /// A file beside the data may not last as written: a discard's record cut off that couldn't
+    /// be taken back, or a file in place whose directory's sync failed.
     #[error("whether it was recorded is unknown until the store is opened again: {0}")]
     Unsettled(#[source] std::io::Error),
     /// The quarantine record could not be kept and the load published no changes; for a load
@@ -402,6 +405,7 @@ impl StoreError {
             | Self::RdfParse(RdfParseError::Syntax(_))
             | Self::ShaclShapes(_)
             | Self::ShaclImportRefused
+            | Self::TicketUsed
             | Self::Forbidden(_)
             | Self::ExplanationNeedsEveryGraph
             | Self::Quarantine(_)

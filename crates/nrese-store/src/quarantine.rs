@@ -641,7 +641,8 @@ impl Quarantine {
         }
     }
 
-    /// Records `resolutions`, all or none: appended to the log, then in effect.
+    /// Records `resolutions`: appended to the log, then in effect. All of them on success and
+    /// none on a plain failure; after an unsettled one, the next open's list says for each.
     fn record(&self, resolutions: Vec<Resolution>) -> StoreResult<()> {
         if let Some(dir) = self.dir.as_ref().filter(|_| !resolutions.is_empty()) {
             self.append_resolutions(dir, &resolutions)
@@ -1000,6 +1001,7 @@ pub fn readmit(
     id: &str,
     request: &Readmission,
 ) -> Result<Resolution, MutationError> {
+    ticket.claim(MutationKind::Statements)?;
     let quarantine = pipeline.store().quarantine();
     let _one = quarantine
         .resolving

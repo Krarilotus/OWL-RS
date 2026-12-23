@@ -1024,27 +1024,35 @@ impl Catalog {
                 local = RecordPublication::default();
                 &local
             };
-            let roll_back = |error: CatalogError| {
-                recording.rolled_back();
-                match settle(&store, previous.reasoner(), None) {
-                    Ok(()) => restore(),
-                    Err(back) => {
-                        self.make_unavailable(id, &store, &back.to_string());
-                        return CatalogError::Store(format!(
-                            "{error}; the old inferences couldn't be restored ({}): the repository is unavailable until the server restarts",
-                            back
-                        ));
+            let roll_back = |error: String| match settle(&store, previous.reasoner(), None) {
+                Ok(()) => {
+                    recording.rolled_back();
+                    restore();
+                    CatalogError::Store(format!(
+                        "{error}; the previous reasoning is in place again"
+                    ))
+                }
+                Err(back) => {
+                    self.make_unavailable(id, &store, &back.to_string());
+                    let told = format!(
+                        "{error}; the old inferences couldn't be restored ({back}): the repository is unavailable until the server restarts"
+                    );
+                    match back.is_unsettled() {
+                        true => CatalogError::Unsettled(told),
+                        false => CatalogError::Store(told),
                     }
                 }
-                error
             };
-            match recording.told(settle(&store, &reasoner, Some(recording))) {
+            match settle(&store, &reasoner, Some(recording)) {
                 Ok(()) => {}
+                Err(StoreError::Installed { cause, .. }) => {
+                    return Err(roll_back(cause.to_string()));
+                }
                 // One commit that didn't happen: the inferences are the old ones. A stop for
                 // the process's memory is told as one: nothing was published. If the store
                 // holds a quarantine hold, revalidate under the previous reasoner before
                 // restoring its write path so a revalidation cancelled by retirement is redone.
-                Err(error) if !recording.installed() => {
+                Err(error) => {
                     if crate::service::Certificate::assessment(
                         &store.engine().snapshot(),
                         store.config().replica,
@@ -1061,13 +1069,11 @@ impl Catalog {
                     restore();
                     return Err(CatalogError::of_store(&error));
                 }
-                // After publication: told as it is, with what was published.
-                Err(error) => return Err(roll_back(CatalogError::Store(error.to_string()))),
             };
             match persist() {
                 Ok(()) => {}
                 Err((error, true)) => return Err(error),
-                Err((error, false)) => return Err(roll_back(error)),
+                Err((error, false)) => return Err(roll_back(error.to_string())),
             }
             effective.apply_recording(
                 &store,

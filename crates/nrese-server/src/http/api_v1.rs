@@ -229,7 +229,7 @@ pub async fn namespace_delete(
         .store()
         .namespaces()
         .remove(&prefix)
-        .map_err(|error| ApiError::internal(error.to_string()))?
+        .map_err(super::rdf4j::store_error)?
     {
         true => Ok(StatusCode::NO_CONTENT),
         false => Err(ApiError::not_found(format!("no namespace '{prefix}'"))),
@@ -980,27 +980,9 @@ pub async fn import(
                 ImportIssue::Both(load, reasoning) => {
                     ApiError::internal(both_failed(load, reasoning, "send"))
                 }
-                ImportIssue::Settle {
-                    revision,
-                    quarantined,
-                    error,
-                } => {
-                    match (
-                        load.revision(),
-                        quarantined,
-                        error
-                            .stop()
-                            .as_ref()
-                            .and_then(super::sparql::memory_stopped),
-                    ) {
-                        // A load that published and quarantined nothing, whose reasoning the
-                        // process's memory stopped: answered as the stop; the import may be
-                        // sent again.
-                        (None, None, Some(stopped)) => stopped,
-                        _ => ApiError::internal(format!(
-                            "the load completed at published revision {revision}. Reasoning failed: {error}. Don't send it again."
-                        )),
-                    }
+                ImportIssue::Settle { quarantined, error } => {
+                    rebuild_failed(load, quarantined.as_deref(), error, "send")
+                        .map_or_else(|| error.clone().into(), ApiError::internal)
                 }
             };
             error.render(Some(PublicationEffect::Import(load)))
@@ -1041,12 +1023,32 @@ fn both_failed(
     }
 }
 
+/// What a client is told of a `load` that is done and whose rebuild failed with `error`.
+/// `None`: it changed nothing and quarantined nothing, so the rebuild's error is all there is
+/// to tell, and the import may be sent again.
+fn rebuild_failed(
+    load: WriteEffect,
+    quarantined: Option<&str>,
+    error: &crate::repositories::CatalogError,
+    retry: &str,
+) -> Option<String> {
+    let done = match (load.revision(), quarantined) {
+        (Some(revision), _) => format!("the load completed at published revision {revision}."),
+        (None, Some(id)) => format!(
+            "the load changed no data. The statements it couldn't read are listed under load ID {id}."
+        ),
+        (None, None) => return None,
+    };
+    Some(format!(
+        "{done} Reasoning failed: {error}. Don't {retry} it again."
+    ))
+}
+
 enum ImportIssue {
     Load(nrese_store::StoreError),
     /// The load is installed and failed later, and so did the rebuild after it.
     Both(nrese_store::StoreError, crate::repositories::CatalogError),
     Settle {
-        revision: u64,
         /// The load's quarantine, if it kept one.
         quarantined: Option<String>,
         error: crate::repositories::CatalogError,
@@ -1084,7 +1086,6 @@ fn import_worker(
     match (loaded, reasoning) {
         (Ok(loaded), Ok(reasoning)) => Ok((loaded, reasoning)),
         (Ok(loaded), Err(error)) => Err(ImportIssue::Settle {
-            revision: loaded.revision,
             quarantined: loaded.load,
             error,
         }),
@@ -1182,18 +1183,10 @@ fn start_import(
             Err(ImportIssue::Both(load, reasoning)) => {
                 Err(JobFailure::Failed(both_failed(&load, &reasoning, retry)))
             }
-            // A load that published and quarantined nothing is told by its reasoning's error
-            // alone: there is nothing it must not be sent again for.
-            Err(ImportIssue::Settle {
-                revision,
-                quarantined,
-                error,
-            }) => Err(JobFailure::Failed(match (load.revision(), quarantined) {
-                (None, None) => error.to_string(),
-                _ => format!(
-                    "the load completed at published revision {revision}. Reasoning failed: {error}. Don't {retry} it again."
-                ),
-            })),
+            Err(ImportIssue::Settle { quarantined, error }) => Err(JobFailure::Failed(
+                rebuild_failed(load, quarantined.as_deref(), &error, retry)
+                    .unwrap_or_else(|| error.to_string()),
+            )),
         };
         job.finish(outcome);
     });

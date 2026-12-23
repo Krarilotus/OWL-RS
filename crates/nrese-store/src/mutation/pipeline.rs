@@ -251,6 +251,7 @@ impl MutationPipeline {
         requester: &crate::Requester,
         ticket: &MutationTicket,
     ) -> Result<MutationCommitReport, MutationError> {
+        ticket.claim(command.kind())?;
         self.apply_noted(command, requester, ticket, None)
     }
 

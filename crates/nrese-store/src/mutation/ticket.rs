@@ -32,6 +32,8 @@ struct Record {
     report: OnceLock<MutationCommitReport>,
     revision: AtomicU64,
     publication: OnceLock<(u64, Receipt)>,
+    /// A write has it ([`MutationTicket::claim`]).
+    used: AtomicBool,
     /// The pipeline told its result ([`MutationTicket::told`]).
     told: AtomicBool,
 }
@@ -49,6 +51,8 @@ impl Drop for Record {
     }
 }
 
+/// Serves one write: another call with it, or with a clone, is refused.
+///
 /// Records the race between a cancellation, a known error and the claim to commit,
 /// and records publication before the pipeline starts its post-commit work.
 ///
@@ -80,6 +84,16 @@ impl MutationTicket {
         Self {
             rights,
             ..Self::default()
+        }
+    }
+
+    /// Takes the ticket for one write, before that write reads anything: what the ticket
+    /// records is that write's alone.
+    pub(crate) fn claim(&self, kind: MutationKind) -> Result<(), MutationError> {
+        let source = StoreError::TicketUsed;
+        match self.record.used.swap(true, Ordering::AcqRel) {
+            true => Err(MutationError::Store { kind, source }),
+            false => Ok(()),
         }
     }
 
