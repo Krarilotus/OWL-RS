@@ -100,7 +100,8 @@ fn answer_variables(query: &Query) -> Option<HashSet<String>> {
     }
 }
 
-/// A query that is one basic graph pattern under filters, with the answer variables.
+/// A query that is one basic graph pattern under filters, or groups of that kind side by side
+/// ([`bgp_under_filters`]), with the answer variables.
 #[derive(Debug, Clone)]
 pub(super) struct Shape {
     pub(super) patterns: Vec<TriplePattern>,
@@ -159,7 +160,10 @@ fn variables_of(e: &nrese_sparql_syntax::algebra::Expression, out: &mut HashSet<
     });
 }
 
-/// The basic graph pattern under filters of `pattern`, if that is all it is.
+/// The basic graph pattern under filters of `pattern`, if that is all it is, or if it is
+/// groups of that kind side by side: a variable names one individual in all of them, so what
+/// entails each group entails their union. Not where a group's filter reads a variable the
+/// group doesn't bind, which the union may.
 fn bgp_under_filters(pattern: &GraphPattern) -> Option<(Vec<TriplePattern>, HashSet<String>)> {
     match pattern {
         GraphPattern::Bgp { patterns } => Some((patterns.clone(), HashSet::new())),
@@ -168,8 +172,35 @@ fn bgp_under_filters(pattern: &GraphPattern) -> Option<(Vec<TriplePattern>, Hash
             variables_of(expr, &mut filtered);
             Some((patterns, filtered))
         }
+        GraphPattern::Join { inputs } => {
+            let (mut patterns, mut filtered) = (Vec::new(), HashSet::new());
+            for input in inputs {
+                if !filters_its_own(input) {
+                    return None;
+                }
+                let (own, read) = bgp_under_filters(input)?;
+                patterns.extend(own);
+                filtered.extend(read);
+            }
+            Some((patterns, filtered))
+        }
         _ => None,
     }
+}
+
+/// Whether `group` is a basic graph pattern under filters that read its own variables only.
+fn filters_its_own(mut group: &GraphPattern) -> bool {
+    let mut read = HashSet::new();
+    while let GraphPattern::Filter { expr, inner } = group {
+        expr.on_used_variable(&mut |v| {
+            read.insert(v);
+        });
+        group = inner;
+    }
+    group.on_in_scope_variable(|v| {
+        read.remove(v);
+    });
+    matches!(group, GraphPattern::Bgp { .. }) && read.is_empty()
 }
 
 fn shape_of(query: &Query) -> Option<Shape> {
@@ -201,7 +232,7 @@ fn shape_of(query: &Query) -> Option<Shape> {
         patterns,
         filtered,
         projected,
-        filter: matches!(p, GraphPattern::Filter { .. }),
+        filter: p.find(&mut |n| matches!(n, Node::Pattern(GraphPattern::Filter { .. }))),
     })
 }
 

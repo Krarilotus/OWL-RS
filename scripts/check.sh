@@ -898,7 +898,14 @@ if [ "$mode" = push ] && [ -z "${NRESE_ON_BUILD_HOST:-}" ]; then
   [ -n "$push_base" ] || { echo "no base for the push range: no upstream, and no origin/refactor/engine-v2" >&2; exit 2; }
   # What this push publishes, checked here on every push before the fleet's tier, whose remembered pass
   # knows neither the overlay nor the messages (private_terms): the range's commits and the branch.
-  private_terms push "$push_base" "$push_commit" "${NRESE_PUSH_REF:-}" || exit $?
+  # To main on the project's own repository, less what its refactor/engine-v2 shows now; no answer, nothing less.
+  shown=""
+  if [ "${NRESE_PUSH_REF:-}" = refs/heads/main ]; then
+    # shellcheck source=lib/gate-key.sh
+    . scripts/lib/gate-key.sh
+    shown=$(own_repository "${NRESE_PUSH_REMOTE:-}" && engine_v2_at "$NRESE_PUSH_REMOTE") || shown=unknown
+  fi
+  private_terms push "$push_base" "$push_commit" "${NRESE_PUSH_REF:-}" ${shown:+"$shown"} || exit $?
   # A measurement commit (refs/measure/*, benches/PROTOCOL.md §5) is a commit on an old side's tree,
   # which this tier isn't for: its one check is the measurement rule against the declared sides, the
   # side on a branch of the remote the push goes to (NRESE_PUSH_REMOTE, from the hook).
@@ -1013,8 +1020,11 @@ if [[ $mode =~ ^(windows|stack|push|quick|nightly)$ ]] && [ -z "${NRESE_ON_BUILD
   fi
   bash scripts/lib/fleet-gate.sh "$mode" "$list" "$tree" "$list_hash" "$identity" "$where" "$push_commit" "${push_base:-}"
   case $? in
-    0) [ "$mode" != push ] || gate_list_keep "$list" "$list_hash"
-       gate_record "$key" "$on$(cat "$where")"; exit 0 ;;
+    0) IFS= read -r ran < "$where" && [ -n "$ran" ] \
+         || { echo "where the gate ran can't be read whole: no $mode pass" >&2; exit 75; }
+       [ "$mode" != push ] || gate_list_keep "$list" "$list_hash"
+       [[ $ran != *" lane=borrowed"* ]] || key="$key borrowed"  # marked (scripts/lib/gate-key.sh)
+       gate_record "$key" "$on$ran"; exit 0 ;;
     1) exit 1 ;;
     *) echo "no fleet verdict for $(git rev-parse --short "$push_commit") (tree $tree): no $mode pass; the $mode" \
          "tier runs on the fleet only" >&2

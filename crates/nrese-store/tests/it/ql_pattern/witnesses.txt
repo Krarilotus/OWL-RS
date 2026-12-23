@@ -1,0 +1,477 @@
+# The scope's witnesses, each a block of `<field>: <value>` lines, blocks apart by a blank line:
+# name; data (TriG over `:`, under `:C ⊑ ∃:p.⊤` and `:Employee ⊑ ∃:worksFor.⊤`); query; oracle (the
+# query's oracle form, where it isn't the query); kept (the variables the answer holds to the data's
+# terms); hand (its rows by hand, ` | ` between rows, each row's values in the order of the header's
+# variables sorted; `none`: no row; `count N`: N rows); carried (why it isn't this change's case).
+
+name: a blank node shared with a star path
+data: :b :p :n1 . :n1 :q :n2 . :n2 :q :n3 . :n1 :r :n4 . :n1 :s :n5 . :c :p :m1 . :m1 :q :m2 . :a a :C .
+query: SELECT ?x ?y WHERE { ?x :p _:m . _:m :q* ?y }
+kept: ?x ?y
+hand: :b :n1 | :b :n2 | :b :n3 | :c :m1 | :c :m2
+
+name: a blank node shared with a star path, in brackets
+data: :b :p :n1 . :n1 :q :n2 . :n2 :q :n3 . :n1 :r :n4 . :n1 :s :n5 . :c :p :m1 . :m1 :q :m2 . :a a :C .
+query: SELECT ?x ?y WHERE { ?x :p [ :q* ?y ] }
+kept: ?x ?y
+hand: :b :n1 | :b :n2 | :b :n3 | :c :m1 | :c :m2
+
+name: a blank node shared with a plus path
+data: :b :p :n1 . :n1 :q :n2 . :n2 :q :n3 . :n1 :r :n4 . :n1 :s :n5 . :c :p :m1 . :m1 :q :m2 . :a a :C .
+query: SELECT ?x ?y WHERE { ?x :p _:m . _:m :q+ ?y }
+kept: ?x ?y
+hand: count 3
+
+name: a blank node shared with a plus path, in brackets
+data: :b :p :n1 . :n1 :q :n2 . :n2 :q :n3 . :n1 :r :n4 . :n1 :s :n5 . :c :p :m1 . :m1 :q :m2 . :a a :C .
+query: SELECT ?x ?y WHERE { ?x :p [ :q+ ?y ] }
+kept: ?x ?y
+hand: count 3
+
+name: a blank node shared with an optional path
+data: :b :p :n1 . :n1 :q :n2 . :n2 :q :n3 . :n1 :r :n4 . :n1 :s :n5 . :c :p :m1 . :m1 :q :m2 . :a a :C .
+query: SELECT ?x ?y WHERE { ?x :p _:m . _:m :q? ?y }
+kept: ?x ?y
+hand: count 4
+
+name: a blank node shared with an optional path, in brackets
+data: :b :p :n1 . :n1 :q :n2 . :n2 :q :n3 . :n1 :r :n4 . :n1 :s :n5 . :c :p :m1 . :m1 :q :m2 . :a a :C .
+query: SELECT ?x ?y WHERE { ?x :p [ :q? ?y ] }
+kept: ?x ?y
+hand: count 4
+
+name: a blank node shared with an alternative
+data: :b :p :n1 . :n1 :q :n2 . :n2 :q :n3 . :n1 :r :n4 . :n1 :s :n5 . :c :p :m1 . :m1 :q :m2 . :a a :C .
+query: SELECT ?x ?y WHERE { ?x :p _:m . _:m (:q|:r) ?y }
+kept: ?x ?y
+hand: count 3
+
+name: a blank node shared with an alternative, in brackets
+data: :b :p :n1 . :n1 :q :n2 . :n2 :q :n3 . :n1 :r :n4 . :n1 :s :n5 . :c :p :m1 . :m1 :q :m2 . :a a :C .
+query: SELECT ?x ?y WHERE { ?x :p [ (:q|:r) ?y ] }
+kept: ?x ?y
+hand: count 3
+
+name: a blank node shared with a negated property set
+data: :b :p :n1 . :n1 :q :n2 . :n2 :q :n3 . :n1 :r :n4 . :n1 :s :n5 . :c :p :m1 . :m1 :q :m2 . :a a :C .
+query: SELECT ?x ?y WHERE { ?x :p _:m . _:m !:s ?y }
+kept: ?x ?y
+hand: count 3
+
+name: a blank node shared with a negated property set, in brackets
+data: :b :p :n1 . :n1 :q :n2 . :n2 :q :n3 . :n1 :r :n4 . :n1 :s :n5 . :c :p :m1 . :m1 :q :m2 . :a a :C .
+query: SELECT ?x ?y WHERE { ?x :p [ !:s ?y ] }
+kept: ?x ?y
+hand: count 3
+
+name: COUNT(*) through an anonymous individual
+data: :a a :Employee .
+query: SELECT ?x (COUNT(*) AS ?n) WHERE { ?x :worksFor [] } GROUP BY ?x
+kept: ?x
+hand: 1 :a
+
+name: COUNT(*) of one pattern
+data: :a a :C .
+query: SELECT (COUNT(*) AS ?n) WHERE { :a :p [] }
+hand: 1
+
+name: a label on both sides of a path
+data: :a a :C . :u :q :v .
+query: SELECT ?x WHERE { ?x :p _:m . :u :q+ :v . :a :p _:m }
+kept: ?x
+hand: :a
+
+name: a label on both sides of a path, a second member
+data: :a a :C . :u :q :v . :c a :C .
+query: SELECT ?x WHERE { ?x :p _:m . :u :q+ :v . :a :p _:m }
+kept: ?x
+hand: :a
+
+name: a fixed-length inverse path
+data: :a a :C .
+query: SELECT ?x WHERE { ?x :p/^:p :a }
+kept: ?x
+hand: :a
+
+name: COUNT(DISTINCT *) over a blank node
+data: :a :p :b . :a :p :c .
+query: SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT *) AS ?d) WHERE { ?x :p [] }
+oracle: SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT ?x) AS ?d) WHERE { ?x :p [] }
+kept: ?x
+hand: 1 2
+carried: COUNT(DISTINCT *) counts a blank node's column: its own change
+
+name: a label inside a triple term
+data: :s :p :o1 . :t :p :o2 . :x :q <<( :s :r :z1 )>> .
+query: SELECT * WHERE { _:a :p ?o . ?x :q <<( _:a :r ?z )>> }
+kept: ?o ?x ?z
+hand: :o1 :x :z1
+
+name: a blank node under OPTIONAL
+data: :b :p :o . :a :q :c .
+query: SELECT (COUNT(DISTINCT ?x) AS ?n) WHERE { ?x :p :o OPTIONAL { :a :q [] } }
+kept: ?x
+hand: 1
+
+name: a filter in OPTIONAL reads the left side
+data: :a :p :o1 . :a :q :y1 . :b :p :o2 . :b :q :y2 .
+query: SELECT ?x ?y WHERE { ?x :p ?o OPTIONAL { ?x :q ?y FILTER(?o = :o1) } }
+kept: ?x ?y ?o
+hand: :a :y1 | :b UNDEF
+
+name: BIND before its pattern
+data: :a :p :b .
+query: SELECT ?x ?y ?z WHERE { BIND(?y AS ?z) ?x :p ?y }
+kept: ?x ?y ?z
+hand: :a :b UNDEF
+
+name: BIND, then a label across a filter
+data: :a :p :b . :b :q :z .
+query: SELECT ?x ?y ?z WHERE { BIND(?y AS ?z) ?x :p _:m FILTER(true) _:m :q ?y }
+kept: ?x ?y ?z
+hand: :a :z UNDEF
+
+name: a shared root under a fold, the fold's arm empty
+data: :start :r :a . :a :q :n1 . :b a :C .
+query: SELECT ?x ?y WHERE { :start :r _:m . ?x :p _:w . _:m :p _:w . _:m :q* ?y }
+kept: ?x ?y
+hand: none
+
+name: a shared root under a fold
+data: :start :r :b . :b :q :n1 . :b a :C .
+query: SELECT ?x ?y WHERE { :start :r _:m . ?x :p _:w . _:m :p _:w . _:m :q* ?y }
+kept: ?x ?y
+hand: :b :b | :b :n1
+
+name: COUNT(*) over a path's inner node
+data: :a a :C .
+query: SELECT ?x (COUNT(*) AS ?n) WHERE { ?x :p/^:p :a } GROUP BY ?x
+oracle: SELECT ?x (COUNT(*) AS ?n) WHERE { ?x :p ?m1 . :a :p ?m1 } GROUP BY ?x
+kept: ?x ?m1
+hand: none
+
+name: a correlated bag guard
+data: :a :r :b, :c . :b a :C . :c :p :d . :b :q :yb . :c :q :yc .
+query: SELECT ?x ?y WHERE { ?x :r _:m . _:m :p [] . _:m :q+ ?y }
+kept: ?x ?y
+hand: :a :yb | :a :yc
+
+name: two brace groups, nothing to fold
+data: :b a :C .
+query: SELECT ?x WHERE { { ?x :p ?w } { :a :p ?w } }
+kept: ?x ?w
+hand: none
+
+name: two brace groups
+data: :a a :C . :b a :C . :u :q :v .
+query: SELECT ?x WHERE { { ?x :p ?w } { :a :p ?w } }
+kept: ?x ?w
+hand: none
+
+name: two brace groups kept apart by a filter
+data: :a a :C . :b a :C . :u :q :v .
+query: SELECT ?x WHERE { { ?x :p ?w } { :a :p ?w FILTER(true) } }
+kept: ?x ?w
+hand: none
+
+name: two brace groups, a path in the first
+data: :a a :C . :b a :C . :u :q :v .
+query: SELECT ?x WHERE { { ?x :p ?w . :u :q+ :v } { :a :p ?w } }
+kept: ?x ?w
+hand: none
+
+name: OPTIONAL before a nested group
+data: :a a :Employee . :z :r :b .
+query: SELECT * WHERE { :z :r ?b OPTIONAL { :z :t ?c } ?x :worksFor ?w { ?y :worksFor ?w } }
+kept: ?b ?c ?x ?w ?y
+hand: none
+
+name: OPTIONAL, then a label across a filter beside a path
+data: :b :p :n1 . :n1 :q :n2 . :n2 :q :n3 . :n1 :r :n4 . :n1 :s :n5 . :c :p :m1 . :m1 :q :m2 . :a a :C .
+query: SELECT ?x ?y WHERE { ?a :r ?b OPTIONAL { ?b :s ?c } ?x :p _:m FILTER(true) _:m :q* ?y }
+kept: ?x ?y ?b
+hand: :b :n1 | :b :n2 | :b :n3 | :c :m1 | :c :m2
+
+name: one blank node starting two paths
+data: :b :p :n1 . :n1 :q :n2 . :n2 :q :n3 . :n1 :r :n4 . :n1 :s :n5 . :c :p :m1 . :m1 :q :m2 . :a a :C .
+query: SELECT ?x ?y ?z WHERE { ?x :p _:m . _:m :q+ ?y . _:m :r+ ?z }
+kept: ?x ?y ?z
+hand: :b :n2 :n4 | :b :n3 :n4
+
+name: paths sharing a blank node, no triple
+data: :b :p :n1 . :n1 :q :n2 . :n2 :q :n3 . :n1 :r :n4 . :n1 :s :n5 . :c :p :m1 . :m1 :q :m2 . :a a :C .
+query: SELECT ?x WHERE { ?x :p+ _:m . _:m :q* _:m }
+kept: ?x
+hand: :a | :b | :c
+
+name: SELECT DISTINCT * beside a blank node
+data: :a :p :b, :c . :b :q :z . :c :q :z .
+query: SELECT DISTINCT * WHERE { ?x :p _:m . _:m :q+ :z }
+kept: ?x
+hand: :a
+
+name: VALUES, then a label across a filter
+data: :a a :C .
+query: SELECT ?x WHERE { VALUES ?v { 1 } ?x :p _:m . FILTER(true) :a :p _:m . }
+kept: ?x
+hand: :a
+
+name: a label across EXISTS
+data: :a :p :b . :b :q :z . :a :ok :yes .
+query: SELECT ?x WHERE { ?x :p _:m FILTER EXISTS { :a :ok :yes } _:m :q :z }
+oracle: SELECT ?x WHERE { ?x :p ?m FILTER EXISTS { :a :ok :yes } ?m :q :z }
+kept: ?x
+hand: :a
+
+name: a label across EXISTS beside a path
+data: :b :p :n1 . :n1 :q :n2 . :n2 :q :n3 . :n1 :r :n4 . :n1 :s :n5 . :c :p :m1 . :m1 :q :m2 . :a a :C .
+query: SELECT ?x ?y WHERE { ?x :p _:m FILTER EXISTS { :a a :C } _:m :q* ?y }
+oracle: SELECT ?x ?y WHERE { ?x :p ?m FILTER EXISTS { :a a :C } ?m :q* ?y }
+kept: ?x ?y
+hand: :b :n1 | :b :n2 | :b :n3 | :c :m1 | :c :m2
+
+name: a root across BIND
+data: :start :r :a . :a a :C . :b a :C .
+query: SELECT ?x WHERE { :start :r _:m . BIND(1 AS ?v) ?x :p _:w . _:m :p _:w . }
+oracle: SELECT ?x WHERE { :start :r ?m . BIND(1 AS ?v) ?x :p _:w . ?m :p _:w . }
+kept: ?x ?m
+hand: :a
+
+name: a guard key across BIND
+data: :a :r :u . :u a :C . :u :k :tag . :w :p :d . :w :k :tag .
+query: SELECT ?x ?y WHERE { ?x :r _:m . BIND(1 AS ?v) _:m :p [] . _:m :k ?y . }
+oracle: SELECT ?x ?y WHERE { ?x :r ?m . BIND(1 AS ?v) ?m :p [] . ?m :k ?y . }
+kept: ?x ?y ?m
+hand: :a :tag
+
+name: a fold across BIND
+data: :a :r :u . :b :r :v . :u a :C . :w :p :d .
+query: SELECT ?x WHERE { ?x :r _:m . BIND(1 AS ?v) _:m :p [] . }
+oracle: SELECT ?x WHERE { ?x :r ?m . BIND(1 AS ?v) ?m :p [] . }
+kept: ?x ?m
+hand: :a
+
+name: a label on both sides of a VALUES
+data: :a a :C . :u :q :v .
+query: SELECT ?x WHERE { ?x :p _:m . VALUES ?k { 1 } :a :p _:m }
+kept: ?x
+hand: :a
+
+name: a variable on one side of a path, beside a label on both
+data: :a a :C . :a :t :k . :u :q :v .
+query: SELECT ?x WHERE { ?x :p ?w . ?x :t _:k . :u :q+ :v . :a :t _:k }
+kept: ?x
+hand: :a
+
+name: a triple term beside a label on both sides of a VALUES
+data: :a a :C . :z :t <<( :s :r :o )>> .
+query: SELECT ?x ?v WHERE { ?x :p _:m . VALUES ?k { 1 } :a :p _:m . :z :t <<( ?v :r :o )>> }
+kept: ?x ?v
+hand: :s :a
+
+name: a variable joined through a label's triples on both sides of a path
+data: :a a :C . :a :t :k . :b :t :k . :b a :C . :u :q :v .
+query: SELECT DISTINCT ?x WHERE { _:k2 :t :k . ?x :p ?w . ?x :t _:k . :u :q+ :v . ?y :p ?w . ?y :t _:k { ?n :p [] } }
+kept: ?x ?w
+hand: none
+
+name: a label on both sides of a BIND that draws
+data: :a a :C . :u :q :v .
+query: SELECT ?x WHERE { ?x :p _:m . BIND(RAND() AS ?k) :a :p _:m }
+kept: ?x
+hand: :a
+
+name: a label on both sides of a BIND that reads one side and is read by the other
+data: :a a :C . :u :q :v .
+query: SELECT ?x ?k WHERE { ?x :p _:m . BIND(IRI(STR(?x)) AS ?k) ?k :p _:m }
+kept: ?x ?k
+hand: :a :a
+
+name: a label on both sides of a BIND, a VALUES and a BIND read after them
+data: :a a :C . :u :q :v .
+query: SELECT ?x ?k WHERE { ?x :p _:m . BIND(1 AS ?n) VALUES ?v { 1 } BIND(:a AS ?k) ?k :p _:m }
+kept: ?x ?k
+hand: :a :a
+
+name: a label on both sides of a BIND that reads one side and must not see the other
+data: :a a :C . :u :q :v .
+query: SELECT ?x ?y ?z WHERE { ?x :p _:m . BIND(IF(BOUND(?y), :wrong, ?x) AS ?z) ?y :p _:m }
+kept: ?x ?y ?z
+hand: :a :a :a
+
+name: a path from a label to one used nowhere else
+data: :a a :C . :u :q :v .
+query: SELECT ?x WHERE { ?x :p _:m . _:m :q* _:n }
+kept: ?x
+hand: :a
+
+name: a label on both sides of a BIND whose variable another triple after it uses
+data: :a a :C ; :name "http://e/u" . :c a :C ; :name "http://e/w" . :u :q :v . :w :q :v .
+query: SELECT ?x ?z WHERE { ?x :p _:m . ?x :name ?n . BIND(IRI(?n) AS ?k) ?k :q ?z . :a :p _:m }
+kept: ?x ?z
+hand: :a :v
+
+name: a label on one side of a VALUES and in a search's list on the other, an output it leaves unbound
+data: :a a :C . :s :label "alpha" .
+query: SELECT ?s ?x WHERE { ?x :p _:m . VALUES ?k { 1 } (?s ?r ?l _:m) <http://jena.apache.org/text#query> "alpha" }
+kept: ?s ?x
+hand: :s :a
+
+name: a path from the node of a search's list
+data: :a a :C . :s :label "alpha" . :u :q :v .
+query: SELECT ?s ?x WHERE { [ :q+ :v ; <http://www.w3.org/1999/02/22-rdf-syntax-ns#first> ?s ; <http://www.w3.org/1999/02/22-rdf-syntax-ns#rest> <http://www.w3.org/1999/02/22-rdf-syntax-ns#nil> ] <http://jena.apache.org/text#query> "alpha" . VALUES ?k { 1 } ?x :p [] }
+kept: ?s ?x
+hand: :s :a
+
+name: a label on a list's node, beside a search that reads no list
+data: :a a :C ; :label "alpha" . :cell rdf:first :v ; rdf:rest rdf:nil .
+query: SELECT ?x WHERE { ?x :p _:m . VALUES ?k { 1 } _:m <http://www.w3.org/1999/02/22-rdf-syntax-ns#first> :v . ?l <http://www.bigdata.com/rdf/search#search> "alpha" }
+kept: ?x
+hand: none
+
+name: a label on a list's node, beside a variable predicate
+data: :a a :C ; :label "alpha" . :cell rdf:first :v ; rdf:rest rdf:nil .
+query: SELECT ?x WHERE { ?x :p _:m . VALUES ?k { 1 } _:m <http://www.w3.org/1999/02/22-rdf-syntax-ns#first> :v . :a ?pred "alpha" }
+kept: ?x
+hand: none
+
+name: a label on both sides of a BIND that reads the rank every hit has, in an OPTIONAL
+data: :a a :C ; :label "alpha" ; :rank 1 .
+query: SELECT ?x ?hit WHERE { VALUES ?x { :a } OPTIONAL { ?l <http://www.bigdata.com/rdf/search#search> "alpha" ; <http://www.bigdata.com/rdf/search#rank> ?r . ?x :p _:m . BIND(BOUND(?x) && BOUND(?r) AS ?ok) ?x :p _:m ; :rank ?r } BIND(IF(BOUND(?ok), :yes, :no) AS ?hit) }
+kept: ?x
+hand: :yes :a
+
+name: a label on both sides of a BIND that reads what a search leaves unbound
+data: :a a :C ; :label "alpha" ; :link :z .
+query: SELECT ?g ?hit ?n WHERE { ?l <http://www.bigdata.com/rdf/search#search> "alpha", ?g . :a :link _:m . BIND(IF(BOUND(?g), :yes, :no) AS ?hit) ?g :link _:m . { ?n :p [] } }
+kept: ?g ?n
+hand: :a :no :a
+
+name: a label on both sides of a BIND that reads an output of a search a LATERAL makes
+data: :a a :C ; :link :z . :s :label "alpha", "beta" ; :tag :t ; rdf:first :wrong ; rdf:rest rdf:nil .
+query: SELECT ?hit ?n WHERE { VALUES ?q { "alpha" } LATERAL { ?l <http://www.bigdata.com/rdf/search#search> ?q ; <http://www.bigdata.com/rdf/search#rank> ?g, ?r . :a :link _:m . BIND(IF(BOUND(?g), :yes, :no) AS ?hit) ?g :link _:m } ?n :p [] }
+kept: ?n
+hand: :no :a
+
+name: a label that one search binds and another has as its list
+data: :a a :C ; :link :z . :s :label "alpha", "beta" ; :tag :t ; rdf:first :wrong ; rdf:rest rdf:nil .
+query: SELECT ?x ?n WHERE { _:h <http://www.w3.org/1999/02/22-rdf-syntax-ns#first> ?x ; <http://www.w3.org/1999/02/22-rdf-syntax-ns#rest> <http://www.w3.org/1999/02/22-rdf-syntax-ns#nil> ; <http://jena.apache.org/text#query> "alpha" . (_:h) <http://jena.apache.org/text#query> "beta" . VALUES ?v { 1 } _:h :tag :t . VALUES ?k { 1 } ?n :p [] }
+kept: ?x ?n
+hand: :a :s
+
+name: a label for the scores of two searches, which take none
+data: :a a :C ; :link :z . :s :label "alpha", "beta" ; :tag :t ; rdf:first :wrong ; rdf:rest rdf:nil .
+query: SELECT ?s ?n WHERE { ?s <http://www.ontotext.com/owlim/lucene#idx> "alpha" ; <http://www.ontotext.com/owlim/lucene#score> _:m . VALUES ?v { 1 } ?s <http://www.ontotext.com/owlim/lucene#idx> "alpha" ; <http://www.ontotext.com/owlim/lucene#score> _:m . VALUES ?k { 1 } ?n :p [] }
+kept: ?s ?n
+hand: none
+
+name: a call a LATERAL's subject undoes, whose unread output an EXISTS reads
+data: :a a :C . :b <http://www.bigdata.com/rdf/search#search> "alpha" .
+query: SELECT ?g WHERE { VALUES ?l { :b } LATERAL { ?l <http://www.bigdata.com/rdf/search#search> "alpha", ?g . FILTER NOT EXISTS { :a :p ?g } } }
+kept: ?g
+hand: "alpha"
+
+name: a rank a search a LATERAL makes leaves unbound, which the rewriting makes one with a node
+data: :a a :C . :s :label "alpha" .
+query: SELECT ?g WHERE { VALUES ?q { "alpha" } LATERAL { :a :p _:m . ?g :p _:m . ?l <http://www.bigdata.com/rdf/search#search> ?q ; <http://www.bigdata.com/rdf/search#rank> ?g, ?r } }
+kept: ?g
+hand: :a
+
+name: a stored score without a search beside a label on both sides of a BIND, in an OPTIONAL
+data: :a a :C ; <http://www.ontotext.com/owlim/lucene#score> 7 ; :rank 7 .
+query: SELECT ?hit WHERE { VALUES ?x { :a } OPTIONAL { ?x <http://www.ontotext.com/owlim/lucene#score> ?r ; :p _:m . BIND(BOUND(?x) && BOUND(?r) AS ?ok) ?x :p _:m ; :rank ?r } BIND(IF(BOUND(?ok), :yes, :no) AS ?hit) }
+kept: ?x
+hand: :yes
+
+name: a blank node as a stored score, without a search
+data: :a a :C . :s <http://www.ontotext.com/owlim/lucene#score> 1, 2 .
+query: SELECT ?x WHERE { :s <http://www.ontotext.com/owlim/lucene#score> _:b . ?x :p [] }
+oracle: SELECT ?x WHERE { ?x :p [] }
+kept: ?x
+hand: :a
+
+name: a blank node as a stored score, beside a search of another node
+data: :a a :C . :s :label "alpha" ; <http://www.ontotext.com/owlim/lucene#score> 1, 2 .
+query: SELECT ?x WHERE { :s <http://www.ontotext.com/owlim/lucene#score> _:b . ?l <http://www.bigdata.com/rdf/search#search> "alpha" . ?x :p [] }
+oracle: SELECT ?x WHERE { ?x :p [] }
+kept: ?x
+hand: :a
+
+name: a label on both sides of a BIND that reads a rank a LATERAL's option takes away
+data: :a a :C ; :link :z . :s :label "alpha" .
+query: SELECT ?hit ?n WHERE { VALUES ?op { <http://www.bigdata.com/rdf/search#rank> } LATERAL { ?l <http://www.bigdata.com/rdf/search#search> "alpha" ; <http://www.bigdata.com/rdf/search#rank> ?g ; ?op ?r . :a :link _:m . BIND(IF(BOUND(?g), :yes, :no) AS ?hit) ?g :link _:m } ?n :p [] }
+kept: ?n
+hand: :no :a
+
+name: a label on the node of a list whose tail a LATERAL gives
+data: :a a :C ; :link :z . :s :label "alpha", "beta" ; :tag :t ; rdf:first :wrong ; rdf:rest rdf:nil .
+query: SELECT ?x ?n WHERE { VALUES ?tail { <http://www.w3.org/1999/02/22-rdf-syntax-ns#nil> } LATERAL { _:m <http://www.w3.org/1999/02/22-rdf-syntax-ns#first> ?x ; <http://www.w3.org/1999/02/22-rdf-syntax-ns#rest> ?tail ; <http://jena.apache.org/text#query> "alpha" . VALUES ?v { 1 } _:m :tag :t } ?n :p [] }
+kept: ?x ?n
+hand: :a :s
+
+name: a label on the node of a list with a variable as its tail, without a search
+data: :b :p :cell . :cell rdf:first :v ; rdf:rest rdf:nil .
+query: SELECT ?x WHERE { _:m <http://www.w3.org/1999/02/22-rdf-syntax-ns#first> :v ; <http://www.w3.org/1999/02/22-rdf-syntax-ns#rest> ?tail . VALUES ?k { 1 } ?x :p _:m }
+kept: ?x
+hand: :b
+
+name: a predicate a LATERAL gives beside a pattern of its own
+data: :a a :C . :s :label "alpha" .
+query: SELECT ?s ?x WHERE { VALUES ?q { :label } LATERAL { ?s ?q ?o . ?x :p [] } }
+kept: ?s ?x
+hand: :s :a
+
+name: a score of a variable the rewriting makes one with a search's
+data: :a a :C ; :label "alpha" . :s :label "alpha" ; a :C .
+query: SELECT ?x ?z ?r WHERE { ?x <http://www.ontotext.com/owlim/lucene#idx> "alpha" ; :p _:m . ?z :p _:m ; <http://www.ontotext.com/owlim/lucene#score> ?r }
+kept: ?x ?z ?r
+hand: none
+
+name: a label on both sides of a BIND that reads what a search certainly binds, in an OPTIONAL
+data: :a a :C ; :label "alpha" .
+query: SELECT ?s ?hit WHERE { VALUES ?s { :a } OPTIONAL { { ?s <http://jena.apache.org/text#query> "alpha" } UNION { VALUES ?s { :a } } ?x :p _:m . BIND(sameTerm(?s, ?x) AS ?z) ?s :p _:m } BIND(IF(BOUND(?z), :yes, :no) AS ?hit) }
+kept: ?s ?x
+hand: :yes :a | :yes :a
+
+name: a class every individual is in, asked of a node only a search binds, beside a node made one with a constant
+data: :a a :C ; :label "alpha" . :b :label "beta" . owl:Thing rdfs:subClassOf :T .
+query: SELECT ?g ?x WHERE { :a :p _:m . ?g <http://jena.apache.org/text#query> "alpha" ; :p _:m . ?x <http://jena.apache.org/text#query> "beta" ; a :T }
+oracle: SELECT ?g ?x WHERE { :a :p _:m . ?g <http://jena.apache.org/text#query> "alpha" ; :p _:m . ?x <http://jena.apache.org/text#query> "beta" }
+kept: ?g ?x
+hand: :a :b
+
+name: a score of another node, beside a search of the one it is made one with
+data: :a a :C ; :label "alpha" ; <http://www.ontotext.com/owlim/lucene#score> 7 .
+query: SELECT ?x ?z ?r WHERE { ?x <http://www.ontotext.com/owlim/lucene#idx> "alpha" ; :p _:m . ?z :p _:m ; <http://www.ontotext.com/owlim/lucene#score> ?r }
+kept: ?x ?z ?r
+hand: 7 :a :a
+
+name: a score that takes a list's place once a LATERAL gives the subject
+data: :a a :C ; :label "alpha" ; :link :z .
+query: SELECT ?hit ?n WHERE { VALUES ?s { :a } LATERAL { (?s ?g) <http://www.ontotext.com/owlim/lucene#idx> "alpha" . :a <http://www.ontotext.com/owlim/lucene#score> ?r . :a :link _:m . BIND(IF(BOUND(?g), :yes, :no) AS ?hit) ?g :link _:m } ?n :p [] }
+kept: ?n
+hand: :no :a
+
+name: a label on a rank that a LATERAL's subject makes a statement's
+data: :a a :C . :b <http://www.bigdata.com/rdf/search#search> "alpha" ; <http://www.bigdata.com/rdf/search#rank> :u . :v :tag :t .
+query: SELECT ?x WHERE { VALUES ?l { :b } LATERAL { ?l <http://www.bigdata.com/rdf/search#search> "alpha" ; <http://www.bigdata.com/rdf/search#rank> _:m . ?x :p [] . VALUES ?k { 1 } _:m :tag :t } }
+kept: ?x
+hand: none
+
+name: a call whose word an EXISTS that draws puts in
+data: :a a :C . :s :label "alpha" .
+query: SELECT ?q WHERE { VALUES ?q { "alpha" } FILTER EXISTS { ?s <http://jena.apache.org/text#query> ?q . :a :p [] . BIND(RAND() AS ?r) } }
+kept: ?q
+hand: "alpha"
+
+name: a call whose word a NOT EXISTS that draws puts in
+data: :a a :C . :s :label "alpha" .
+query: SELECT ?q WHERE { VALUES ?q { "alpha" "beta" } FILTER NOT EXISTS { ?s <http://jena.apache.org/text#query> ?q . :a :p [] . FILTER(STRLEN(STRUUID()) > 0) } }
+kept: ?q
+hand: "beta"
+
+name: a label on a rank that the subject an EXISTS that draws puts in makes a statement's
+data: :a a :C . :b <http://www.bigdata.com/rdf/search#search> "alpha" ; <http://www.bigdata.com/rdf/search#rank> :u . :v :tag :t .
+query: SELECT ?l WHERE { VALUES ?l { :b } FILTER EXISTS { ?l <http://www.bigdata.com/rdf/search#search> "alpha" ; <http://www.bigdata.com/rdf/search#rank> _:m . :a :p [] . VALUES ?k { 1 } _:m :tag :t . BIND(BNODE() AS ?r) } }
+kept: ?l
+hand: none
