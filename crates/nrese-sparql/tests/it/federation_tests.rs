@@ -719,6 +719,42 @@ fn a_limit_over_an_optional_call_that_fails_fails_the_query() {
     }
 }
 
+/// Spec: SPARQL 1.1 Federated Query §2.3: a query with a SERVICE that fails fails as a whole. A
+/// LIMIT takes rows of the answer there would be (SPARQL 1.1 §18.6), so it fails too where the
+/// call is in an EXISTS of an OPTIONAL that a row beyond the LIMIT needs: here the first row
+/// matches nothing. Under SILENT no call fails, and the LIMIT gives its rows.
+#[test]
+fn a_limit_keeps_the_failure_of_a_call_in_an_exists_of_an_optional() {
+    let (local, endpoints) = items_and_endpoints();
+    let mut wrong = Vec::new();
+    for silent in ["", "SILENT "] {
+        let matched = format!(
+            "?x :endpoint <http://remote4.example/> FILTER EXISTS {{ SERVICE {silent}<http://down.example/> {{ ?u ?v ?w }} }}"
+        );
+        for bind in ["", "BIND(1 AS ?k)"] {
+            for right in [matched.clone(), format!("{{ {matched} }}")] {
+                let group = format!("?x :in :list {bind} OPTIONAL {{ {right} }}");
+                for (query, rows) in [
+                    (format!("SELECT * {{ {group} }}"), 50),
+                    (format!("SELECT * {{ {group} }} LIMIT 0"), 0),
+                    (format!("SELECT * {{ {group} }} LIMIT 1"), 1),
+                    (format!("ASK {{ {group} }}"), 1),
+                ] {
+                    let (answer, _) = asked(&local, &endpoints, &query);
+                    let right = match &answer {
+                        Err(error) => silent.is_empty() && error.contains("down"),
+                        Ok(given) => !silent.is_empty() && given.len() == rows,
+                    };
+                    if !right {
+                        wrong.push(format!("{query}: {:?}", answer.map(|given| given.len())));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Endpoints by name, each with data of its own.
 struct Named(Vec<(&'static str, Asked)>);
 

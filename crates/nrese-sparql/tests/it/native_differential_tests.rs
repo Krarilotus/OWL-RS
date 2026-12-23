@@ -3418,6 +3418,36 @@ fn three_answers(
     }
 }
 
+/// The variables and rows native gives for `text`, a drawn query with a LIMIT, within
+/// [`BUDGET_MIB`], or why it gives none.
+fn limited_part(
+    snapshot: &nrese_engine::Snapshot,
+    text: &str,
+    setting: Setting,
+) -> Result<(Vec<String>, Vec<String>), String> {
+    let query = SparqlParser::new()
+        .parse_query(text)
+        .map_err(|e| e.to_string())?;
+    let options = QueryOptions {
+        resources: nrese_sparql::Resources {
+            memory: nrese_exec::Envelope::new(Some(BUDGET_MIB << 20), None),
+            ..Default::default()
+        },
+        ..setting.options()
+    };
+    let mut names = Vec::new();
+    let rows = caught(|| {
+        let results = evaluate_query(snapshot, &query, &options).map_err(|e| e.to_string())?;
+        if let QueryResults::Solutions(solutions) = &results {
+            names = (solutions.variables().iter())
+                .map(|v| v.as_str().to_owned())
+                .collect();
+        }
+        try_rows_with(results, false, false).map_err(|e| e.to_string())
+    })?;
+    Ok((names, rows))
+}
+
 /// The memory each evaluation of [`mixed_differential`] may hold.
 const BUDGET_MIB: usize = 512;
 
@@ -3877,31 +3907,39 @@ fn mixed_differential(base: u64, settings: &[Setting]) {
                         .steps,
                 )
             };
+            let mut failing = drawn.text.clone();
             match verdict(&answers, plan, &drawn.text) {
                 Verdict::Agree => {
                     all_fail += usize::from(answers.all_fail());
-                    // Of an unordered answer a LIMIT may give any rows, as many as it says. (It
-                    // can't be written after a VALUES that ends the query.)
-                    let (limit, offset) = (1 + query_case % 5, query_case % 3);
-                    let text = format!("{} LIMIT {limit} OFFSET {offset}", drawn.text);
-                    if let Ok(whole) = &answers.native
-                        && !(drawn.ordered || drawn.order_dependent || drawn.reduced)
-                        && !has_extremes(&drawn.text)
-                        && drawn.text.contains("SELECT")
-                        && !drawn.text.contains("ASK ")
-                        && let Ok(query) = SparqlParser::new().parse_query(&text)
+                    let Ok(whole) = &answers.native else {
+                        continue;
+                    };
+                    if drawn.ordered
+                        || drawn.order_dependent
+                        || drawn.reduced
+                        || has_extremes(&drawn.text)
+                        || variables(&snapshot, &query) == ["ASK"]
                     {
-                        let part = caught(|| {
-                            evaluate_query(&snapshot, &query, &setting.options())
-                                .and_then(|results| try_rows_with(results, false, false))
-                                .map_err(|e| e.to_string())
-                        });
-                        let given = limit.min(whole.len().saturating_sub(offset));
-                        if !part.is_ok_and(|p| p.len() == given && is_part(&p, whole)) {
-                            failures.push(format!("{context}, not a part of its rows: {text}"));
-                        }
+                        continue;
                     }
-                    continue;
+                    // Of an unordered answer a LIMIT may give any rows, as many as it says. It
+                    // is written before a VALUES that ends the query.
+                    let (limit, offset) = (1 + query_case % 5, query_case % 3);
+                    let slice = format!(" LIMIT {limit} OFFSET {offset}");
+                    let end = match drawn.source.ends_with("| query-values") {
+                        true => drawn.text.rfind(" VALUES ").unwrap(),
+                        false => drawn.text.len(),
+                    };
+                    failing.insert_str(end, &slice);
+                    let given = limit.min(whole.len().saturating_sub(offset));
+                    let part = limited_part(&snapshot, &failing, setting);
+                    if part.is_ok_and(|(names, rows)| {
+                        names == variables(&snapshot, &query)
+                            && rows.len() == given
+                            && is_part(&rows, whole)
+                    }) {
+                        continue;
+                    }
                 }
                 Verdict::Known(shape) => {
                     let judged = match answers.reference {
@@ -3941,7 +3979,7 @@ fn mixed_differential(base: u64, settings: &[Setting]) {
                 }
                 Verdict::Disagree => {}
             }
-            failures.push(format!("{context}: {}", drawn.text));
+            failures.push(format!("{context}: {failing}"));
             let Some(dir) = &collect else {
                 continue;
             };
@@ -3978,7 +4016,7 @@ fn mixed_differential(base: u64, settings: &[Setting]) {
                 "=== {context}\nsetting: {setting:?}\nsource: {}\nshapes: {}\nquery: {}\nnamed: {named}\nnamed verdict: {verdict}\n",
                 drawn.source,
                 shapes.join(" ; "),
-                drawn.text,
+                failing,
             ));
             records.push_str(&format!("differs: {}\n", answers.odd(&drawn.text)));
             records.push_str(&listed_or_error("native", &answers.native));

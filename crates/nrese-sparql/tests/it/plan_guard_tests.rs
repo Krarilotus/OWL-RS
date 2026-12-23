@@ -270,23 +270,45 @@ fn limits_stop_the_joins_early() {
 #[test]
 fn limits_stop_an_expression_and_the_pattern_under_an_optional() {
     let engine = engine();
-    for (query, rows) in [
+    // The rows given, and those read and computed for them.
+    for (query, given, made, binds) in [
         (
             "SELECT ?s (STR(?l) AS ?t) WHERE { ?s e:label ?l } LIMIT 1",
             1,
+            1,
+            true,
         ),
         (
             "SELECT * WHERE { ?s e:label ?l BIND(STR(?l) AS ?t) } LIMIT 2 OFFSET 3",
+            2,
             5,
+            true,
         ),
-        ("ASK { ?s e:label ?l BIND(STR(?l) AS ?t) }", 1),
+        ("ASK { ?s e:label ?l BIND(STR(?l) AS ?t) }", 1, 1, true),
         (
             "SELECT * WHERE { ?s e:label ?l OPTIONAL { ?s e:kind ?k } } LIMIT 1",
             1,
+            1,
+            false,
         ),
     ] {
-        let steps = steps(&engine, query);
-        assert!(steps.iter().all(|s| s.rows <= rows), "{query}: {steps:#?}");
+        let text = format!("PREFIX e: <{EX}> {query}");
+        let parsed = SparqlParser::new().parse_query(&text).unwrap();
+        let explained =
+            explain_query(&engine.snapshot(), &parsed, &QueryOptions::default()).unwrap();
+        let steps = &explained.steps;
+        assert_eq!(explained.rows, given, "{query}: {steps:#?}");
+        let made_by = |operator: &str| {
+            let step = steps.iter().find(|s| s.operator == operator);
+            step.map(|s| s.rows)
+        };
+        assert_eq!(made_by("limit pushdown"), Some(made), "{query}: {steps:#?}");
+        assert_eq!(
+            made_by("bind"),
+            binds.then_some(made),
+            "{query}: {steps:#?}"
+        );
+        assert!(steps.iter().all(|s| s.rows <= made), "{query}: {steps:#?}");
     }
 }
 
@@ -316,7 +338,9 @@ fn a_page_far_down_or_of_a_join_reuses_the_expressions_of_the_page_before() {
         let next = page(offset + 10);
         assert_eq!(next.rows, 10);
         assert!(
-            next.steps.iter().any(|s| s.cache == Some("hit")),
+            next.steps
+                .iter()
+                .any(|s| s.operator == "bind" && s.cache == Some("hit")),
             "{body}: {:#?}",
             next.steps
         );
