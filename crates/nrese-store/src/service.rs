@@ -787,7 +787,8 @@ impl StoreService {
             (config.mode == StoreMode::OnDisk).then_some(config.data_dir.as_path()),
             before,
         )?;
-        if config.mode == StoreMode::OnDisk {
+        let raises = config.format == nrese_engine::StoreFormat::Raised && !config.replica;
+        if raises && config.mode == StoreMode::OnDisk {
             crate::language_strings::settle_originals(&config.data_dir, before)?;
         }
         let preloaded_ontology = preload_ontology(&engine, &config)?;
