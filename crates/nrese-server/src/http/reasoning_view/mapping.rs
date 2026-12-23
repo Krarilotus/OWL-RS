@@ -90,7 +90,6 @@ pub fn reject_diagnostics_baseline(
 fn run_status_name(status: nrese_reasoner::ReasonerRunStatus) -> &'static str {
     match status {
         nrese_reasoner::ReasonerRunStatus::Completed => "completed",
-        nrese_reasoner::ReasonerRunStatus::Skipped => "skipped",
         nrese_reasoner::ReasonerRunStatus::Rejected => "rejected",
     }
 }
@@ -103,7 +102,6 @@ fn feature_name(feature: nrese_reasoner::ReasonerFeature) -> &'static str {
         nrese_reasoner::ReasonerFeature::RdfsDomainRangeTyping => "rdfs-domain-range-typing",
         nrese_reasoner::ReasonerFeature::OwlEqualityReasoning => "owl-equality-reasoning",
         nrese_reasoner::ReasonerFeature::OwlPropertyChainAxioms => "owl-property-chain-axioms",
-        nrese_reasoner::ReasonerFeature::OwlClassSatisfiability => "owl-class-satisfiability",
         nrese_reasoner::ReasonerFeature::OwlConsistencyCheck => "owl-consistency-check",
         nrese_reasoner::ReasonerFeature::IncrementalRefresh => "incremental-refresh",
         nrese_reasoner::ReasonerFeature::ExplanationTrace => "explanation-trace",
@@ -112,8 +110,6 @@ fn feature_name(feature: nrese_reasoner::ReasonerFeature) -> &'static str {
 
 fn maturity_name(maturity: nrese_reasoner::CapabilityMaturity) -> &'static str {
     match maturity {
-        nrese_reasoner::CapabilityMaturity::Experimental => "experimental",
         nrese_reasoner::CapabilityMaturity::Mvp => "mvp",
-        nrese_reasoner::CapabilityMaturity::Target => "target",
     }
 }

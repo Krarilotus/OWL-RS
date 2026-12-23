@@ -29,7 +29,7 @@ const BODY_BOUND: usize = CONFIG_BOUND + 64 * 1024;
 /// A repository configuration in the shape GraphDB's clients send: a `rep:Repository`
 /// with its id, a GraphDB sail and its settings; `ruleset` is the sail's ruleset
 /// statements (Turtle, ending in `;`), `label` its title.
-fn config(id: &str, ruleset: &str, label: &str) -> String {
+pub(crate) fn config(id: &str, ruleset: &str, label: &str) -> String {
     format!(
         r#"@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
 @prefix rep: <http://www.openrdf.org/config/repository#> .
@@ -67,14 +67,14 @@ fn config_with_ruleset(id: &str, name: &str) -> String {
 }
 
 /// One part of a multipart body: its name, its `Content-Type` if any, its content.
-struct Part<'a> {
+pub(crate) struct Part<'a> {
     name: &'a str,
     content_type: Option<&'a str>,
     content: &'a [u8],
 }
 
 /// The `config` part as GraphDB's clients send it: filename `config.ttl`, Turtle.
-fn config_part(content: &str) -> Part<'_> {
+pub(crate) fn config_part(content: &str) -> Part<'_> {
     Part {
         name: "config",
         content_type: Some("text/turtle"),
@@ -83,7 +83,7 @@ fn config_part(content: &str) -> Part<'_> {
 }
 
 /// `parts` as a `multipart/form-data` body, each with a filename, after `preamble`.
-fn multipart(preamble: &[u8], parts: &[Part<'_>]) -> Vec<u8> {
+pub(crate) fn multipart(preamble: &[u8], parts: &[Part<'_>]) -> Vec<u8> {
     let mut body = preamble.to_vec();
     for part in parts {
         body.extend_from_slice(format!("--{BOUNDARY}\r\n").as_bytes());
@@ -143,7 +143,7 @@ impl http_body::Body for Counted {
     }
 }
 
-fn multipart_type() -> String {
+pub(crate) fn multipart_type() -> String {
     format!("multipart/form-data; boundary={BOUNDARY}")
 }
 

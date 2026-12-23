@@ -588,6 +588,25 @@ impl Server {
         Ok(())
     }
 
+    /// The status `method` on `path` is answered with, `body` a query if it has one.
+    pub(super) async fn status_of(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: &str,
+    ) -> Result<reqwest::StatusCode, Box<dyn std::error::Error>> {
+        let response = self
+            .http
+            .request(method.clone(), format!("{}{path}", self.url))
+            .bearer_auth(TOKEN)
+            .header("Content-Type", "application/sparql-query")
+            .body(body.to_owned())
+            .send()
+            .await
+            .map_err(|error| self.failed(&format!("{method} {path}: {error}")))?;
+        Ok(response.status())
+    }
+
     pub(super) async fn update_status(
         &self,
         repo: &str,
