@@ -1623,7 +1623,7 @@ fn an_open_its_caller_refuses_changes_nothing() {
         };
         let lock = nrese_engine::StoreLock::acquire(dir.path()).unwrap();
         let opened = Engine::open_locked(dir.path(), lock, config(), Some(&mut judge));
-        let error = opened.err().expect("not opened");
+        let error = opened.expect_err("not opened");
         assert_eq!(asked, 1);
         assert_eq!(matches!(error, EngineError::Refused(_)), !answer, "{error}");
         assert_eq!(fs::read(&segments(dir.path())[0]).unwrap(), log);
@@ -1649,7 +1649,7 @@ fn a_question_and_a_cut_do_not_go_together() {
         let mut judge = |_: &nrese_engine::Snapshot| false;
         let lock = nrese_engine::StoreLock::acquire(dir.path()).unwrap();
         let opened = Engine::open_locked(dir.path(), lock, config, Some(&mut judge));
-        let error = opened.err().expect("not opened");
+        let error = opened.expect_err("not opened");
         assert!(matches!(error, EngineError::Configuration(_)), "{error}");
     }
     let engine = Engine::open(dir.path(), config()).unwrap();
