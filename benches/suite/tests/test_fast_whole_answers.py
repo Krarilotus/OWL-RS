@@ -1,6 +1,6 @@
 """What a case can check beyond a query's row count: a replayed log's answers in one digest
-(`log.answers`), and a query's whole answer (`answers.NAME`), benches/cases/README.md "Paths"; and
-the recall of a vector case, read from the same written answers.
+(`log.answers`), a query's whole answer (`answers.NAME`), and its rows in any order (`bag.NAME`),
+benches/cases/README.md "Paths"; and the recall of a vector case, read from the same written answers.
 
     python -m unittest discover benches/suite/tests
 """
@@ -12,6 +12,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -30,7 +31,7 @@ from suitekit import cases  # noqa: E402
 
 READS = ("benches/breadth/vectors/knn_filtered.py", "benches/cases/core.toml", "benches/cases/sparql.toml", "benches/competitors/queries/",
          "benches/datasets.toml", "benches/fast/compete.py", "benches/fast/fast.py", "benches/fast/queries/",
-         "benches/fast/release_gate.py", "benches/hosts.toml", "benches/reasoning/queries/lubm/",
+         "benches/fast/release_gate.py", "benches/fast/updates/", "benches/hosts.toml", "benches/reasoning/queries/lubm/",
          "benches/reasoning/queries/owl2bench/", "benches/suite/suitekit/*")
 
 
@@ -163,6 +164,95 @@ class WholeAnswer(unittest.TestCase):
         for folder, name in checked:
             text = (ROOT / "benches/fast/queries" / folder / f"{name}.rq").read_text(encoding="utf-8")
             self.assertRegex(text, r"\bORDER BY\b", f"{folder}/{name}")
+
+
+class RowsInAnyOrder(unittest.TestCase):
+    """Spec: `bag.NAME` is the query's whole answer whatever the order of its rows: what a query
+    without ORDER BY leaves open is never wrong, and any other difference is."""
+
+    ANSWER = "?s\t?n\n<a>\t1\n<b>\t2\n<b>\t2\n"
+    QUERIES = [{"name": "pairs@one", "rows": 3, "p50_ms": 1.0, "samples_ms": [1.0]}]
+    CASE = {**CASE, "queries": "q-star",
+            "check": {"bag.pairs@one": digest("?s\t?n\n" + "".join(sorted(ANSWER.splitlines(True)[1:])))}}
+
+    def status(self, text: str) -> str:
+        return measured(self.CASE, self.QUERIES, files={"pairs@one": text})[0]["status"]
+
+    def test_only_the_order_of_the_rows_is_free(self):
+        self.assertEqual(self.status(self.ANSWER), "ok")
+        self.assertEqual(self.status("?s\t?n\n<b>\t2\n<a>\t1\n<b>\t2\n"), "ok")
+        for what, text in (("a value", "?s\t?n\n<a>\t1\n<b>\t2\n<b>\t3\n"), ("how often", "?s\t?n\n<a>\t1\n<a>\t1\n<b>\t2\n"),
+                           ("a row", "?s\t?n\n<a>\t1\n<b>\t2\n"), ("the variables", self.ANSWER.replace("?n", "?m")),
+                           ("which row is the header", "<a>\t1\n?s\t?n\n<b>\t2\n<b>\t2\n")):
+            with self.subTest(what):
+                self.assertEqual(self.status(text), "wrong")
+
+    def test_a_graph_has_no_header_whose_place_is_fixed(self):
+        graph = ["<b> <p> <c> .\n", "<a> <p> <b> .\n", "<c> <p> <a> .\n"]
+        case = {**self.CASE, "check": {"bag.pairs@one": digest("".join(sorted(graph)))}}
+        for what, lines, status in (("as written", graph, "ok"), ("another first", graph[::-1], "ok"),
+                                    ("one missing", graph[1:], "wrong"), ("one twice", graph + graph[:1], "wrong")):
+            with self.subTest(what):
+                files = {"pairs@one": "".join(lines)}
+                self.assertEqual(measured(case, self.QUERIES, files=files)[0]["status"], status)
+
+    def test_a_query_refused_at_its_memory_limit_is_no_wrong_answer(self):
+        record = measured(self.CASE, [{"name": "pairs@one", "error": REFUSAL}])[0]
+        self.assertEqual((record["status"], [c["ok"] for c in record["checks"]]), ("query-memory-limit", [None]))
+
+
+class SeriesAfterCommits(unittest.TestCase):
+    """Spec: a case that measures its queries again after commits (`--then-commits`) plans a series for
+    every query in every state, as the perf lab names them: one that goes missing is missed."""
+
+    def test_every_query_has_a_series_in_every_state(self):
+        case = {**CASE, "queries": "q-star", "args": ["--then-commits", "/src/a/one.ru", "--runs", "3",
+                                                      "--then-commits", "/src/a/edited.ru"]}
+        self.assertEqual(fast.case_manifest([case])["series"]["whole"],
+                         ["star-city", "star-count", "star-city@one", "star-count@one",
+                          "star-city@edited", "star-count@edited"])
+
+
+class TouchedPredicates(unittest.TestCase):
+    """Spec: q-after-commits' groups are what their names say: a query named untouched reads no
+    predicate its commits write, and one named touched reads at least one."""
+
+    # What names no predicate in the plain way `predicates` reads: a full IRI or a path, and a variable
+    # where a predicate stands (beside another variable, after `;`, or between two names).
+    UNREADABLE = re.compile(r"[<>/|^!]|(?:\be:[a-z]+|\ba|\))[*+?]|\?\w+\s+\?\w|;\s*\?|\w\s+\?\w+\s+e:")
+    # A predicate is followed by its object: a name, a variable or a literal.
+    NAMED = re.compile(r"(?<![?\w])(?:e:([a-z]+)|(a))\s+(?=[?\"\d]|e:\w)")
+
+    @classmethod
+    def predicates(cls, text: str) -> set[str]:
+        """The predicates of a query's or a commit's patterns; an error for one it can't read."""
+        patterns = text.replace("PREFIX e: <http://example.org/fast/>", "").partition("{")[2]
+        patterns = re.sub(r'"[^"]*"(\^\^<[^>]*>)?', '""', patterns)
+        if form := cls.UNREADABLE.search(patterns):
+            raise ValueError(f"{form.group()!r} in {text}")
+        return {name or a for name, a in cls.NAMED.findall(patterns)}
+
+    def test_the_groups_hold_by_predicate(self):
+        case = next(c for c in cases.load() if c["name"] == "q-after-commits")
+        files = [ROOT / a.removeprefix("/src/") for a in case["args"] if a.endswith(".ru")]
+        read = lambda path: self.predicates(path.read_text(encoding="utf-8"))
+        written = set().union(*map(read, files))
+        self.assertEqual(written, {"author", "created", "score", "tag", "title"})
+        groups = {"untouched": 0, "touched": 0}
+        for path in sorted((ROOT / "benches/fast/queries/q-after-commits").glob("*.rq")):
+            group = path.stem.split("-")[0]
+            groups[group] += 1
+            with self.subTest(path.stem):
+                self.assertTrue(read(path))
+                self.assertEqual(bool(read(path) & written), group == "touched")
+        self.assertGreaterEqual(min(groups.values()), 2)
+
+    def test_a_predicate_that_can_t_be_read_is_refused(self):
+        for form in ("?u ?p ?o", "e:u7 ?p e:c7", "?u e:city ?c ; ?p ?o", "?p e:author/e:city ?c", "?p e:title|e:name ?x",
+                     "?u ^e:author ?p", "?t e:broader+ ?b", "?t (e:broader)* ?b", "?p !e:title ?x",
+                     "?p <http://example.org/fast/title> ?x"):
+            with self.subTest(form), self.assertRaises(ValueError):
+                self.predicates(f"SELECT * WHERE {{ ?u e:city ?c .\n{form} }}")
 
 
 @unittest.skipUnless(os.name == "posix", "the native runtime's shell")

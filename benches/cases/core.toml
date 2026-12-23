@@ -1709,6 +1709,111 @@ cap_gb = 6
 systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]
 guards = ["closures by components: COUNT of a closure from component sizes"]
 args = ["--runs", "10"]
+
+[[case]]
+name = "q-path-ends"
+area = "query"
+what = "is there a path from one person to another, asked among 300 k people who all reach each other: to a direct neighbour, to the one a breadth-first search finds last, and to one that others follow but this person never reaches; beside them the whole search from the same person, counted. The time is the four medians' sum"
+semantics = "none"
+data = "social people=300000 paths=1"
+queries = "path-ends"
+metric = "sum_p50_ms"
+# Yes, yes, no (the digests of the two JSON answers); the whole search finds everyone and the far
+# end, and none of those apart. The one apart ends no search from u0 early. From its
+# own end a search stops after the ring's 1,000: a fast `apart` doesn't prove that failed searches
+# got cheap.
+check = { "bag.near" = "4f2d9aecdf335b07", "bag.far" = "4f2d9aecdf335b07", "bag.apart" = "626f8812eeff6e9a", "q.whole-search.value" = "expect.reached" }
+route = {}
+cap_gb = 6
+systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]
+not_run = { "qlever:plain" = "its small answers wait on a reused connection, and both ways of measuring that are not yet there" }
+args = ["--runs", "10"]
+est_min = 1
+pinned = "the generator's own search (perf_lab generate, path_ends), and Oxigraph's answers on the same file"
+
+[[case]]
+name = "q-path-teams"
+area = "query"
+what = "everyone whom each member of a team reaches, counted: from 100, 4,000 and 4,500 of 5,000 people who all reach each other. Today the product searches from each alone up to 4,096 starting values, and above that it reads the edges once: 4,000 and 4,500 ask nearly the same in the two ways. The time is the three medians' sum"
+semantics = "none"
+data = "social people=5000 paths=1"
+queries = "path-teams"
+metric = "sum_p50_ms"
+check = { "q.team100.value" = "expect.reached_by_team100", "q.team4000.value" = "expect.reached_by_team4000", "q.team4500.value" = "expect.reached_by_team4500" }
+route = {}
+cap_gb = 6
+systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]
+not_run = { "qlever:plain" = "its small answers wait on a reused connection, and both ways of measuring that are not yet there" }
+args = ["--runs", "3"]
+est_min = 3
+pinned = "the generator's own search, and Oxigraph's answers on the same file"
+
+[[case]]
+name = "q-construct"
+area = "query"
+what = "a CONSTRUCT over a million rows, written whole as N-Triples: once every row gives a triple of its own, once eight rows on average give the same one (125,000 triples); beside them the same million rows as a SELECT. The time is the three medians' sum; the time to the first byte is not in it, it needs a server"
+semantics = "none"
+data = "social people=125000 moves=1"
+queries = "construct"
+metric = "sum_p50_ms"
+check = { "q.pairs.rows" = "expect.follows", "q.each-once.rows" = "expect.follows", "bag.each-once" = "9dc3b19602045abc", "q.repeated.rows" = "expect.people", "bag.repeated" = "dac60a0c869ff984" }
+route = {}
+cap_gb = 6
+systems = []
+args = ["--runs", "5"]
+est_min = 1
+pinned = "the rows from the generator; the digests from Oxigraph's own answers on the same file"
+
+[[case]]
+name = "update-where-1"
+area = "maintenance"
+what = "one `DELETE/INSERT ... WHERE` that matches one person, without reasoning, in memory: 20,000 updates, one commit each, move the person from stage to stage, never back. The time is the median commit, its WHERE included; the commits' own peak is phase_peaks.commits"
+semantics = "none"
+data = "social people=125000 moves=1"
+args = ["--commits", "{data}.move1.ru"]
+queries = "moves"
+metric = "commits.p50_ms"
+# An update that moves nobody leaves the group short of the last stage.
+check = { "commits.commits" = "expect.move1_updates", "q.last.value" = 1, "q.before-last.value" = 0 }
+route = {}
+cap_gb = 6
+systems = []
+est_min = 1
+
+[[case]]
+name = "update-where-1k"
+area = "maintenance"
+what = "one `DELETE/INSERT ... WHERE` that matches 1,000 people, without reasoning, in memory: 200 updates, one commit each, move the same people from stage to stage, never back. The time is the median commit, its WHERE included; the commits' own peak is phase_peaks.commits"
+semantics = "none"
+data = "social people=125000 moves=1"
+args = ["--commits", "{data}.move1000.ru"]
+queries = "moves"
+metric = "commits.p50_ms"
+# An update that moves nobody leaves the group short of the last stage.
+check = { "commits.commits" = "expect.move1000_updates", "q.last.value" = 1000, "q.before-last.value" = 0 }
+route = {}
+cap_gb = 6
+systems = []
+est_min = 1
+
+[[case]]
+name = "update-where-100k"
+area = "maintenance"
+what = "one `DELETE/INSERT ... WHERE` that matches 100,000 people, without reasoning, in memory: 20 updates in each of five processes, one commit each, move the same people from stage to stage, never back. A commit this large leaves its merge to the background, where it can overlap the next commit, for longer or shorter. The time is the median commit, its WHERE included; the commits' own peak is phase_peaks.commits"
+semantics = "none"
+data = "social people=125000 moves=1"
+args = ["--commits", "{data}.move100000.ru"]
+# One process's median lies up to a third from another's.
+repeat = 5
+queries = "moves"
+metric = "commits.p50_ms"
+# An update that moves nobody leaves the group short of the last stage.
+check = { "commits.commits" = "expect.move100000_updates", "q.last.value" = 100000, "q.before-last.value" = 0 }
+route = {}
+cap_gb = 6
+systems = []
+est_min = 1
+
 [[case]]
 name = "q-sideways"
 area = "query"
@@ -1784,6 +1889,70 @@ systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]
 args = ["--runs", "20"]
 est_min = 1
 pinned = "NRESE's answers, each equal term for term, in order, to Oxigraph 0.4.11's on the same file"
+
+[[case]]
+name = "q-after-commits"
+area = "query"
+what = "ordinary queries on a store as loaded (1 index run) and again after 1 small commit (@one: 2 runs), 100 (@hundred: only 4 runs today, since small commits merge among themselves), and 2 more that replace a loaded title (@edited: 5 runs today, a deletion among them). No commit changes an answer, so a query's time against its own on the loaded store is the state's cost. Two groups, by name: untouched-* read only predicates that no commit writes, touched-* read some that each of the first 100 writes, a new post's. The edit writes titles alone: only touched-untitled reads the range with the deletion, the others meet one more run"
+semantics = "none"
+data = "social people=300000"
+queries = "q-after-commits"
+args = ["--runs", "40", "--then-commits", "/src/benches/fast/updates/after-load/one.ru", "--then-commits", "/src/benches/fast/updates/after-load/hundred.ru", "--then-commits", "/src/benches/fast/updates/after-load/edited.ru"]
+metric = "sum_p50_ms"
+check = { "states.loaded.runs" = 1, "states.one.runs" = 2, "states.hundred.runs" = ">= 3", "states.edited.runs" = ">= 3", "states.one.commits" = 1, "states.hundred.commits" = 99, "states.edited.commits" = 2, "states.one.removed" = 0, "states.hundred.removed" = 0, "states.edited.removed" = 1, "bag.touched-exists-best" = "23666567a48620ca", "bag.touched-exists-best@one" = "23666567a48620ca", "bag.touched-exists-best@hundred" = "23666567a48620ca", "bag.touched-exists-best@edited" = "23666567a48620ca", "q.touched-limit-join.rows" = 1000, "q.touched-limit-join@one.rows" = 1000, "q.touched-limit-join@hundred.rows" = 1000, "q.touched-limit-join@edited.rows" = 1000, "bag.touched-posts-of-15" = "aaf103c5bd94451e", "bag.touched-posts-of-15@one" = "aaf103c5bd94451e", "bag.touched-posts-of-15@hundred" = "aaf103c5bd94451e", "bag.touched-posts-of-15@edited" = "aaf103c5bd94451e", "bag.touched-tags-used" = "7013081b8e209308", "bag.touched-tags-used@one" = "7013081b8e209308", "bag.touched-tags-used@hundred" = "7013081b8e209308", "bag.touched-tags-used@edited" = "7013081b8e209308", "bag.touched-untitled" = "36cbab8f1213f358", "bag.touched-untitled@one" = "36cbab8f1213f358", "bag.touched-untitled@hundred" = "36cbab8f1213f358", "bag.touched-untitled@edited" = "36cbab8f1213f358", "bag.untouched-city-all" = "19ae63da93b2079f", "bag.untouched-city-all@one" = "19ae63da93b2079f", "bag.untouched-city-all@hundred" = "19ae63da93b2079f", "bag.untouched-city-all@edited" = "19ae63da93b2079f", "bag.untouched-star-city" = "5856de02e3eaed97", "bag.untouched-star-city@one" = "5856de02e3eaed97", "bag.untouched-star-city@hundred" = "5856de02e3eaed97", "bag.untouched-star-city@edited" = "5856de02e3eaed97", "bag.untouched-star-count" = "2cb9a03d63c929ea", "bag.untouched-star-count@one" = "2cb9a03d63c929ea", "bag.untouched-star-count@hundred" = "2cb9a03d63c929ea", "bag.untouched-star-count@edited" = "2cb9a03d63c929ea" }
+route = {}
+cap_gb = 6
+systems = []
+est_min = 1
+pinned = "NRESE's answers in every state, each the same rows as Oxigraph 0.4.11's on the same file after the same updates (touched-limit-join: its rows are among those without the LIMIT)"
+
+[[case]]
+name = "q-exists-few-rows"
+area = "query"
+what = "does EXISTS, NOT EXISTS or MINUS cost by its few outer rows or by the store? From 1 and 15 people, over one pattern (600 k posts) and, from 15, over a join of two; beside each the same question as an OPTIONAL (*-as-optional), which starts from the rows. The control-heavy-* queries are the control: one outer row whose key has very many matches (a tag on 55 k posts, the class of 300 k people), where starting from the row and reading them all is the dear way"
+semantics = "none"
+data = "social people=300000"
+queries = "q-exists-few-rows"
+args = ["--runs", "300"]
+metric = "sum_p50_ms"
+check = { "bag.control-heavy-class-exists" = "90bcf469ef74e4b9", "bag.control-heavy-class-minus" = "388928a5ba591d21", "bag.control-heavy-tag-exists" = "d68043757537119c", "bag.control-heavy-tag-minus" = "388928a5ba591d21", "bag.from1-exists" = "211d46092b24a4e1", "bag.from1-exists-as-optional" = "211d46092b24a4e1", "bag.from1-minus" = "5dd6ae31acda9e3e", "bag.from1-none-as-optional" = "5dd6ae31acda9e3e", "bag.from1-not-exists" = "5dd6ae31acda9e3e", "bag.from15-exists" = "df6ec7e8f6c60cf0", "bag.from15-exists-as-optional" = "df6ec7e8f6c60cf0", "bag.from15-join-exists" = "c79201b2c0af7950", "bag.from15-join-exists-as-optional" = "c79201b2c0af7950", "bag.from15-join-minus" = "57b5d6443e4a0eee", "bag.from15-join-none-as-optional" = "57b5d6443e4a0eee", "bag.from15-join-not-exists" = "57b5d6443e4a0eee", "bag.from15-minus" = "a02a0ef331fa6641", "bag.from15-none-as-optional" = "a02a0ef331fa6641", "bag.from15-not-exists" = "a02a0ef331fa6641" }
+route = {}
+cap_gb = 6
+systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]
+est_min = 1
+pinned = "NRESE's answers, each the same rows as Oxigraph 0.4.11's on the same file; the forms of one question have one digest"
+
+[[case]]
+name = "q-limit-shapes"
+area = "query"
+what = "do LIMIT 10 and ASK stop once they have their rows? LIMIT 10 over an expression in the SELECT, a UNION of 600 k and 1.2 M rows, an OPTIONAL and a join of three patterns, and ASK over the UNION; limit-pattern and ask-pattern, the first pattern alone, are the forms that do stop"
+semantics = "none"
+data = "social people=300000"
+queries = "q-limit-shapes"
+args = ["--runs", "30"]
+metric = "sum_p50_ms"
+check = { "bag.ask-pattern" = "4f2d9aecdf335b07", "bag.ask-union" = "4f2d9aecdf335b07", "q.limit-expression.rows" = 10, "q.limit-join.rows" = 10, "q.limit-optional.rows" = 10, "q.limit-pattern.rows" = 10, "q.limit-union.rows" = 10 }
+route = {}
+cap_gb = 6
+systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]
+est_min = 1
+pinned = "ask-*: Oxigraph 0.4.11's answer. A LIMIT without an order has many right answers, so the case checks only how many rows come; NRESE's were each among Oxigraph's rows without the LIMIT on the same file"
+
+[[case]]
+name = "q-distinct-selective"
+area = "query"
+what = "does DISTINCT make a query with a selective start read more? A person's follows with an OPTIONAL, the posts of 15 people over two patterns, and posts counted per followed person over an OPTIONAL, each without DISTINCT and with it (*-distinct). No row repeats, so both forms have one answer and the difference is the way there"
+semantics = "none"
+data = "social people=300000"
+queries = "q-distinct-selective"
+args = ["--runs", "300"]
+metric = "sum_p50_ms"
+check = { "bag.constant-optional-distinct" = "05665a394a2f17bc", "bag.constant-optional" = "05665a394a2f17bc", "bag.grouped-count-distinct" = "b69e20876005abf4", "bag.grouped-count" = "b69e20876005abf4", "bag.values-two-patterns-distinct" = "aaf103c5bd94451e", "bag.values-two-patterns" = "aaf103c5bd94451e" }
+route = {}
+cap_gb = 6
+systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]
+est_min = 1
+pinned = "NRESE's answers, each the same rows as Oxigraph 0.4.11's on the same file; both forms of a question have one digest"
 
 [[case]]
 name = "op-group"
@@ -2807,6 +2976,25 @@ counters = ["cache.hits"]
 systems = ["qlever:plain"]
 home_turf = "qlever"
 guards = ["the caching work package: QLever caches every plan subtree, NRESE whole results"]
+[[case]]
+name = "cache-never-repeated"
+area = "cache"
+what = "what the result cache costs queries that never repeat: two stars, an OPTIONAL chain and two aggregates, each timed once per process, with the cache off and at the size a store has by default. The time is the sum of the five first runs; a run's observations name each query's own. No timed run is answered from the cache (cache_hits). A difference is what filling it costs, and with it the effect of the untimed runs between the queries: each query runs again once its time is taken, for its answer and its plan, in full with the cache off and mostly from the cache with it on"
+semantics = "none"
+data = "social people=300000"
+queries = "cache-never-repeated"
+args = ["--warmup", "0", "--runs", "1", "--cache-hits"]
+sweep = [["--cache-bytes", "0"], ["--cache-bytes", "default"]]
+repeat = 5
+metric = "sum_p50_ms"
+check = { "answers.likes-per-city" = "8b6c06ce64d43ac0", "q.likes-per-city.cache_hits" = 0, "bag.optional-chain" = "8cb86044311eaf87", "q.optional-chain.cache_hits" = 0, "bag.score-by-tag" = "ad39d550caa27e96", "q.score-by-tag.cache_hits" = 0, "bag.star-city" = "5856de02e3eaed97", "q.star-city.cache_hits" = 0, "bag.star-count" = "2cb9a03d63c929ea", "q.star-count.cache_hits" = 0 }
+route = {}
+# 3 GB: a server under this cap takes the store's default too (2 % of its memory, at least that).
+cap_gb = 3
+systems = []
+est_min = 2
+pinned = "NRESE's answers, each the same rows as Oxigraph 0.4.11's on the same file"
+
 [[case]]
 name = "cache-replay-cached"
 area = "cache"

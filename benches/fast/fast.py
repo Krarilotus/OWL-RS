@@ -1230,11 +1230,23 @@ def log_answers(result: dict) -> str | None:
     return hashlib.sha256(text.encode()).hexdigest()[:16]
 
 
+# A query's whole answer by its digest: as written, or its rows in any order.
+WRITTEN = ("answers", "bag")
+
+
+def bag_digest(path: Path) -> str:
+    """A written answer by its sorted rows, behind its header where it has one: TSV has, `?s` ..., a
+    CONSTRUCT's N-Triples have none."""
+    lines = path.read_bytes().splitlines(keepends=True)
+    head = 0 if lines and lines[0].startswith((b"<", b"_:")) else 1
+    return hashlib.sha256(b"".join([*lines[:head], *sorted(lines[head:])])).hexdigest()[:16]
+
+
 def refusals_unjudged(checks: list[dict], refused: dict) -> list[dict]:
     """The checks, but a digest over the answer of a query refused at its memory limit unjudged (ok
     None): there is no answer to be wrong. A refused query's own checks (`q.NAME...`) are left to
     failing(). The run still fails for the refusal."""
-    unanswered = {f"answers.{name}" for name in refused} | ({"log.answers"} if refused else set())
+    unanswered = {f"{kind}.{name}" for name in refused for kind in WRITTEN} | ({"log.answers"} if refused else set())
     return [{**c, "ok": None, "note": "not answered: refused at its memory limit"} if c["path"] in unanswered else c
             for c in checks]
 
@@ -1302,10 +1314,10 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
         if "setup" in case:
             setup = ["/target/release/examples/perf_lab", *substitute(case["setup"], data, scratch)]
             script = f"rm -rf '{scratch}' && mkdir -p '{scratch}' && {' '.join(setup)} >/dev/null 2>&1 && "
-        # A case that checks whole answers (`answers.NAME`) has each written, one more execution of the
-        # query after its timed ones; no other case does.
+        # A case that checks whole answers (`answers.NAME`, `bag.NAME`) has each written, one more
+        # execution of the query after its timed ones; no other case does.
         # The vector cases' recall is read from the written answers too.
-        whole = any(path.startswith("answers.") for path in case.get("check", {}))
+        whole = any(path.split(".")[0] in WRITTEN for path in case.get("check", {}))
         vectors = case.get("queries", "").startswith("@vectors")
         clear = ""
         if whole or vectors:
@@ -1387,8 +1399,9 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
                 if case.get("queries") == "@cache-log":
                     result["log"] = {"answers": log_answers(result)}
                 if whole:
-                    result["answers"] = {p.stem: file_digest(p)[:16]
-                                         for p in (SCRATCH / "results" / case["name"]).glob("*.out")}
+                    written = {p.stem: p for p in (SCRATCH / "results" / case["name"]).glob("*.out")}
+                    result["answers"] = {q: file_digest(p)[:16] for q, p in written.items()}
+                    result["bag"] = {q: bag_digest(p) for q, p in written.items() if f"bag.{q}" in case["check"]}
                 observation = invocation_observation(case, result, err, identity)
                 if refused := refused_queries(result):
                     observation["refused"] = refused
@@ -1608,19 +1621,20 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
 
 
 def invocation_plan(case: dict, modes: list[str] | None = None) -> list[dict]:
-    """Process identities, distinct from repeats performed inside a single process."""
+    """Process identities, distinct from repeats performed inside a single process. A sweep's entries take
+    turns, each once per repeat: its result is their difference, and a slow spell on the host is no entry's."""
     if case.get("tool", "perf_lab") != "perf_lab":
         return [{"sweep": 0, "repeat": 0, "cache": "warm"}]
     return [{"sweep": s, "repeat": r, "cache": m}
-            for s in range(len(case.get("sweep", [[]]))) for r in range(int(case.get("repeat", 1)))
+            for r in range(int(case.get("repeat", 1))) for s in range(len(case.get("sweep", [[]])))
             for m in (modes if modes is not None else case.get("page_cache", ["warm"]))]
 
 
 def reversed_plan(runs: list[dict]) -> list[dict]:
-    """A case's processes with its sweep entries in reverse order, each entry's own processes in their order (the
+    """A case's processes with its sweep entries in reverse order in every repeat, each entry's own in their order (the
     first process stays warm: it runs the setup), each marked `order = reversed`: a gate's named case, run once
     more per side beside its rows (block(), GATE_REVERSED)."""
-    return [{**i, "order": "reversed"} for i in sorted(runs, key=lambda i: -i["sweep"])]
+    return [{**i, "order": "reversed"} for i in sorted(runs, key=lambda i: (i["repeat"], -i["sweep"]))]
 
 
 def invocation_observation(case: dict, result: dict, stderr: str, identity: dict) -> dict:
@@ -2206,7 +2220,9 @@ def case_manifest(catalog: list[dict], root: Path = ROOT) -> dict:
             elif query == "@cache-log":
                 series[name] = ["_"]  # the replay is one timing (samples())
             else:
-                series[name] = [p.stem for p in paths]
+                args = case.get("args", [])  # the set, then again after each file of commits
+                after = [Path(file).stem for flag, file in zip(args, args[1:]) if flag == "--then-commits"]
+                series[name] = [p.stem + state for state in ["", *(f"@{s}" for s in after)] for p in paths]
         elif case.get("metric") == "cold_ms":
             modes = case.get("page_cache", ["warm"])
             cache_modes[name] = modes
