@@ -15,7 +15,7 @@ what it was to do (manifest `plans`: queries, timed executions, views, how answe
    have failed on a query, on record;
 7. no answer of either side that deviates, is unqualified, unchecked or missing.
 
-A pair without any plan (a record from before them, a rule engine's own times, a benchmark's own driver) is judged by its
+A pair without any plan whose attempts all ran whole (a record from before them, a rule engine's own times, a benchmark's own driver) is judged by its
 rows alone, says "no receipt" and never leads.
 
     versus(directory)   the entries of one suite run (results.csv, answers.json beside it), or
@@ -35,7 +35,7 @@ An entry, per case (or workload tier) and comparator:
 | `plain_client` | beside a `prompt` time: both sides' times as a plain client saw them, waits of its connection included; no ratio |
 | `verdict` | `win` (NRESE faster beyond max(10 %, spread) and 2 ms, the interval below 1), `loss` (the other way round), `tie`, or `no-verdict` (nothing timed both answered right, or `why`) |
 | `lead` | whether the win or loss may be claimed: all seven conditions hold. The standings count nothing else; an entry without the field claims nothing |
-| `why` | why a system has no verdict whatever it answered: it reasons when it is first asked (Jena's rules), or the first condition the pair misses |
+| `why` | why a system has no verdict whatever it answered: it reasons when it is first asked (Jena's rules), an attempt of either side was stopped, or the first condition the pair misses |
 | `load` | NRESE / comparator: the median load time, only where both sides' rows declare that it holds the same (`load time: ...` in their notes, adapters.py); else both times and what each holds, no ratio |
 | `memory` | NRESE / comparator: the median serve peak, with its kind, only where both sides' peaks are `anon-kernel` (memory in use, never cache: the owner's kind across systems, 13 Oct 2026); otherwise `refused`, naming the kinds, and no ratio (11 Nov 2026: `docker stats` counts active page cache, charged to whichever container touched a page first, and ranked engines differently on two hosts) |
 
@@ -192,6 +192,14 @@ def judge(nrese: dict, other: dict, timed: list[str]) -> tuple[str, dict]:
                      "threshold": round(threshold, 3), "nrese_ms": round(ours, 3), "their_ms": round(theirs, 3)}
 
 
+def stopped(run: Path) -> set[str]:
+    """The cells of which a run's journal holds an attempt without its complete receipt."""
+    path = run / "manifest.json"
+    invocations = json.loads(path.read_text(encoding="utf-8")).get("invocations", []) if path.exists() else []
+    done = {(cell, r.get("attempt")) for i in invocations for cell, r in (i.get("cells") or {}).items() if r.get("complete")}
+    return {a["cell"] for a in read_journal(run) if a.get("cell") and (a["cell"], a["attempt"]) not in done}
+
+
 def planned(run: Path) -> dict[str, dict]:
     """What each cell of a run's directory was to do, by its newest receipt: its plan, settings and protocol, that attempt,
     and every attempt the directory's journal holds of it."""
@@ -265,6 +273,7 @@ def versus(directory: Path, home_turfs: dict[str, str] | None = None) -> list[di
         for key in {(r["workload"], r["tier"], r["system"]) for r in own}:
             asked[key] += repetitions_asked(run)
     plans = [planned(run) for run in runs]
+    cut = set().union(*map(stopped, runs))
     prompt = read_prompt(runs[0]) if len(runs) == 1 else []
     recorded_by = {"plain": answer_verdicts(directory), "prompt": answer_verdicts(directory, "prompt-answers.json")}
     by: dict[tuple, list[dict]] = defaultdict(list)
@@ -338,7 +347,8 @@ def versus(directory: Path, home_turfs: dict[str, str] | None = None) -> list[di
             if failed and REASON in both:
                 problems.append(f"reason unchecked ({who})")
                 bad.add(REASON)
-        why = NO_COMPARABLE_TIME if reasons_when_asked(system, mine[0]["regime"]) else ""
+        why = NO_COMPARABLE_TIME if reasons_when_asked(system, mine[0]["regime"]) else next(
+            (f"an attempt did not run its whole protocol ({who})" for who in cells if cell_key(workload, tier, who) in cut), "")
         timed = [q for q in both if q not in bad and not why]
         verdict, time = judge(nrese, other, timed)
         if by_plan and not why:
