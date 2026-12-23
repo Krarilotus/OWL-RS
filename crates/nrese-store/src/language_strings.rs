@@ -96,8 +96,8 @@ impl StoreService {
 
     /// Makes every language string without a language a plain string, in one commit that no gate
     /// refuses, or in several where one would be larger than the log a store writes between two
-    /// checkpoints ([`crate::StoreConfig::checkpoint_after_wal_bytes`], from 1 MiB to the
-    /// default). The inferences are to be derived again after it, as after a bulk load. Where the memory
+    /// checkpoints ([`crate::StoreConfig::checkpoint_after_wal_bytes`], from 1 MiB to 64 MiB, by
+    /// which a commit's memory is bounded). The inferences are to be derived again after it, as after a bulk load. Where the memory
     /// doesn't hold the first commit's change, the disk doesn't hold its originals or the shapes
     /// can't be read, nothing changes and the answer says why; a later refusal, and any failure
     /// of a commit, is an error, and calling it again goes on from there. Refused on a replica,
@@ -178,7 +178,7 @@ impl StoreService {
         // an inferred one the added takes the place of.
         const CHANGED: u64 = 2 * 32 + 24;
         let due = self.config().checkpoint_after_wal_bytes;
-        let bound = due.clamp(1 << 20, crate::config::DEFAULT_CHECKPOINT_AFTER_WAL_BYTES);
+        let bound = due.clamp(1 << 20, 64 << 20);
         let mut bytes = 0;
         tx.charge_pending_to(self.operation_memory())?;
         nrese_engine::place::create_dir_all(aside.parent().expect("in the data directory"))?;
