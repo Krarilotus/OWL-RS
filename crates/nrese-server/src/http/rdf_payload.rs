@@ -68,13 +68,21 @@ pub fn parse_tell_content_format(
     parse_labeled_rdf_content_format(content_type, "tell")
 }
 
-pub fn parse_rdf_base_iri(headers: &HeaderMap) -> Option<String> {
+/// The base IRI of a payload, its `Content-Location`: an absolute one. The server doesn't
+/// resolve a relative one, which would make the data depend on the address a proxy shows.
+pub fn parse_rdf_base_iri(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
     headers
         .get(header::CONTENT_LOCATION)
         .and_then(|value| crate::http::media::header_value_str(Some(value)))
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .map(str::to_owned)
+        .map(|value| match nrese_rdf::NamedNode::new(value) {
+            Ok(base) => Ok(base.into_string()),
+            Err(error) => Err(ApiError::bad_request(format!(
+                "Content-Location must be an absolute IRI, the payload's base: {error}"
+            ))),
+        })
+        .transpose()
 }
 
 fn parse_labeled_rdf_content_format(
@@ -171,7 +179,7 @@ mod tests {
         );
 
         assert_eq!(
-            parse_rdf_base_iri(&headers).as_deref(),
+            parse_rdf_base_iri(&headers).unwrap().as_deref(),
             Some("https://www.w3.org/ns/prov.ttl")
         );
     }

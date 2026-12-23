@@ -171,7 +171,7 @@ async fn write_graph(
     let request = GraphWriteRequest {
         target,
         format,
-        base_iri: parse_rdf_base_iri(&headers),
+        base_iri: parse_rdf_base_iri(&headers)?,
         payload: body,
         replace,
     };
