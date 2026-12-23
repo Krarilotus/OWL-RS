@@ -520,26 +520,6 @@ pub(super) enum SearchIn {
     Reader(Option<(Option<Reservation>, TextScope)>),
 }
 
-/// The places in `patterns` (each with its variables) of those that the variables `reached`
-/// get to over shared ones, nearest first.
-pub(super) fn outwards<'a>(
-    mut reached: Vec<&'a Variable>,
-    patterns: &'a [(Vec<Variable>, TriplePattern)],
-) -> Vec<usize> {
-    let mut near = Vec::new();
-    loop {
-        let touched = |at: &usize| patterns[*at].0.iter().any(|v| reached.contains(&v));
-        let level: Vec<usize> = (0..patterns.len())
-            .filter(|at| !near.contains(at) && touched(at))
-            .collect();
-        if level.is_empty() {
-            return near;
-        }
-        reached.extend(level.iter().flat_map(|&at| &patterns[at].0));
-        near.extend(level);
-    }
-}
-
 impl Context<'_> {
     /// A match's row over `vars` ([`Search::vars`]); `None` where a variable would have two
     /// values, or a value put in is another one, as a join drops it.
