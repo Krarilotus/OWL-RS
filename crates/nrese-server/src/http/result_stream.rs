@@ -588,7 +588,7 @@ struct Holding {
     frames: VecDeque<Message>,
     left: u64,
     /// The bytes of `frames` charged to `envelope` beside the producer's work
-    /// ([`Envelope::charge_beside`]), released as they go out.
+    /// ([`nrese_exec::Budget::charge_beside`]), released as they go out.
     charged: usize,
     envelope: Envelope,
     /// When the client last took a frame (at first: when the answer was ready).
