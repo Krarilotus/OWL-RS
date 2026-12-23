@@ -2334,7 +2334,7 @@ impl Snapshot {
     /// matching `pattern` in `model`, as columns in `permutation`'s order: what
     /// [`scan_sorted_in`](Self::scan_sorted_in) yields, decoded a block and a column at a
     /// time instead of a quad at a time. `None` where that can't answer: the matches lie
-    /// in several runs or a run with deletions, which must be merged quad by quad, or in
+    /// in several runs or have deletions among them, and must be merged quad by quad, or in
     /// both stacks with columns that can't order them (`Self::columns_of_stacks`); or
     /// the plan needs a post-filter. Decided before anything is charged.
     ///
@@ -2373,7 +2373,7 @@ impl Snapshot {
     /// decoded a block and a column at a time, and merged in `permutation`'s order where
     /// both stacks have matches (they hold no quad twice): asserted and inferred
     /// statements of one pattern, as reasoning gives them. `None` where a stack can't be
-    /// decoded so (several runs, deletions), or where both have matches and the columns
+    /// decoded so (runs to merge), or where both have matches and the columns
     /// can't order them: rows compare on the columns alone, so every column the plan lets
     /// vary must be among them up to the last of them in `permutation`'s order. Every
     /// "can't" is decided before anything is charged.

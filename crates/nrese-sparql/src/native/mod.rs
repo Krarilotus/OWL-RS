@@ -5061,7 +5061,7 @@ impl<'a> Context<'a> {
         let permutation = scan.permutation_for(sort_var);
         let vars = scan.vars();
         let merged = scan.merged();
-        // One run, no deletions, nothing to merge: whole columns, decoded a block at a time.
+        // Matches in one run, none deleted: whole columns, decoded a block at a time.
         if !merged && !scan.repeats_variable() {
             let mut components = [0usize; 4];
             let mut n_components = 0usize;
