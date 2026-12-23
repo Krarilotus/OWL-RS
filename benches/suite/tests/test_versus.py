@@ -33,7 +33,7 @@ def receipt(directory: Path, systems, complete=True, settings=None, **plan):
     with open(directory / "attempts.jsonl", "a", encoding="utf-8") as f:
         f.writelines(json.dumps({"cell": cell, "attempt": attempt}) + "\n" for cell in cells)
     plans = {cell: {"queries": ["q1", "q2"], "repeats": 5, "views": ["plain"], "answers": "captured", **plan} for cell in cells}
-    path.write_text(json.dumps({"invocations": [*earlier, {"cells": cells, "plans": plans} if complete else {}]}), encoding="utf-8")
+    path.write_text(json.dumps({"invocations": [*earlier, {"dataset_sha256": {}, **({"cells": cells, "plans": plans} if complete else {})}]}), encoding="utf-8")
 
 
 def rewrite(path: Path, change):
