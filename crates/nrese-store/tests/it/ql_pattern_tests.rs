@@ -1310,6 +1310,64 @@ fn a_label_across_a_bind_that_reads_a_rank_a_lateral_completes_is_one_existentia
     assert_eq!(told(":a :rank 1 .", text).0, 1);
 }
 
+/// Spec (OWL 2 QL): where an axiom gives every individual a `:p`, two nodes with one anonymous `:p`
+/// are the same node, however many hits either search has, and also where a search leaves its own
+/// unbound (the second object of `bds:search`).
+#[test]
+fn two_searches_nodes_with_one_anonymous_successor_are_one_node() {
+    let every = "owl:Thing rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ;
+        owl:someValuesFrom owl:Thing ] .";
+    let apart = ":a :label \"alpha\" . :b :label \"beta\" .";
+    let several = ":a :label \"alpha\", \"beta\" . :b :label \"alpha\", \"beta\" .
+        :c :label \"beta\" . :d :label \"alpha\" .";
+    let two = "?x text:query \"alpha\" ; :p _:m . ?y text:query \"beta\" ; :p _:m";
+    let mut wrong = Vec::new();
+    for (data, pattern, rows) in [
+        (apart, two, ""),
+        (several, two, "(:a :a) (:b :b)"),
+        (
+            apart,
+            "?x text:query \"alpha\" ; :p _:m . ?l bds:search \"beta\", ?y . ?y :p _:m",
+            "(:a :a)",
+        ),
+        (
+            apart,
+            "?l bds:search \"beta\", ?y . ?y :p _:m . ?x text:query \"alpha\" ; :p _:m",
+            "(:a :a)",
+        ),
+    ] {
+        let world = World::new(&format!("{every} {data}"), &[]);
+        for (route, got) in world.routes(&format!("SELECT ?x ?y WHERE {{ {pattern} }}"), true) {
+            let got = got.map(|got| got.short());
+            if !matches!(&got, Ok(got) if got.split_once("rows: ").is_some_and(|got| got.1 == rows))
+            {
+                wrong.push(format!("{route}: {got:?}, right {rows}: {pattern}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec (docs/design/ql-rewriting.md §2): a label on both sides of a `BIND` is one existential, also
+/// where the `BIND` draws a value, which neither side reads.
+#[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+fn a_label_across_a_bind_that_draws_is_one_existential() {
+    let text = "SELECT ?x WHERE { ?x :p _:m . BIND(RAND() AS ?k) ?x :p _:m }";
+    assert_eq!(told("", text).0, 1);
+}
+
+/// Spec (OWL 2 QL, docs/ops/http-api.md, Full-text search): every individual has a `:q`, and the
+/// second object of `bds:search` binds nothing, so any individual may stand for it.
+#[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+fn an_output_a_search_leaves_unbound_may_be_any_individual() {
+    let every = "owl:Thing rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :q ;
+        owl:someValuesFrom owl:Thing ] .";
+    let text = "SELECT ?l WHERE { ?l bds:search \"alpha\", ?x . ?x :q [] }";
+    assert_eq!(told(every, text).0, 1);
+}
+
 /// Spec (docs/design/ql-rewriting.md §1): the rewriting reads the default graph. What it doesn't
 /// read, a named graph's pattern or an aggregate's `EXISTS`, stays as it is written beside a
 /// group that is rewritten: no `VALUES` in the query that runs, nor in the printed one.

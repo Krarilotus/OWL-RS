@@ -439,3 +439,21 @@ query: SELECT ?g ?x WHERE { :a :p _:m . ?g <http://jena.apache.org/text#query> "
 oracle: SELECT ?g ?x WHERE { :a :p _:m . ?g <http://jena.apache.org/text#query> "alpha" ; :p _:m . ?x <http://jena.apache.org/text#query> "beta" }
 kept: ?g ?x
 hand: :a :b
+
+name: a score of another node, beside a search of the one it is made one with
+data: :a a :C ; :label "alpha" ; <http://www.ontotext.com/owlim/lucene#score> 7 .
+query: SELECT ?x ?z ?r WHERE { ?x <http://www.ontotext.com/owlim/lucene#idx> "alpha" ; :p _:m . ?z :p _:m ; <http://www.ontotext.com/owlim/lucene#score> ?r }
+kept: ?x ?z ?r
+hand: 7 :a :a
+
+name: a score that takes a list's place once a LATERAL gives the subject
+data: :a a :C ; :label "alpha" ; :link :z .
+query: SELECT ?hit ?n WHERE { VALUES ?s { :a } LATERAL { (?s ?g) <http://www.ontotext.com/owlim/lucene#idx> "alpha" . :a <http://www.ontotext.com/owlim/lucene#score> ?r . :a :link _:m . BIND(IF(BOUND(?g), :yes, :no) AS ?hit) ?g :link _:m } ?n :p [] }
+kept: ?n
+hand: :no :a
+
+name: a label on a rank that a LATERAL's subject makes a statement's
+data: :a a :C . :b <http://www.bigdata.com/rdf/search#search> "alpha" ; <http://www.bigdata.com/rdf/search#rank> :u . :v :tag :t .
+query: SELECT ?x WHERE { VALUES ?l { :b } LATERAL { ?l <http://www.bigdata.com/rdf/search#search> "alpha" ; <http://www.bigdata.com/rdf/search#rank> _:m . ?x :p [] . VALUES ?k { 1 } _:m :tag :t } }
+kept: ?x
+hand: none
