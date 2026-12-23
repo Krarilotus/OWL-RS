@@ -1018,6 +1018,37 @@ fn a_limit_that_reads_the_whole_after_its_first_rows_has_let_them_go() {
     assert_eq!(found, Ok(10), "within {limit} bytes");
 }
 
+/// Spec: of what a morsel's joins bring, a LIMIT keeps the rows it still wants, and copies no
+/// others into its answer. The first 64 subjects have no partner, so the first rows bring none; the
+/// next 960 have 54 each, 51,840 rows for ten wanted. The budget has room for joining them, by
+/// doubling, but not for a copy of them all beside them.
+#[test]
+fn a_limit_over_several_patterns_copies_only_the_rows_it_wants() {
+    use nrese_sparql_syntax::Query;
+    let first = (0..2_000).map(|i| (format!("s{i}"), "p".to_owned(), format!("a{i}")));
+    let partners = (64..1_024)
+        .flat_map(|i| (0..54).map(move |j| (format!("s{i}"), "q".to_owned(), format!("b{j}"))));
+    let engine = default_store(first.chain(partners));
+    engine.compact();
+    let snapshot = engine.snapshot();
+    let text = "SELECT * WHERE { ?s <urn:p> ?a . ?s <urn:q> ?b } LIMIT 10";
+    let Query::Select { pattern, .. } = SparqlParser::new().parse_query(text).unwrap() else {
+        panic!("a SELECT")
+    };
+    let limit = own_bytes(&snapshot) + 2_630_000;
+    let mut options = QueryOptions {
+        index_joins: Some(true),
+        ..QueryOptions::default()
+    };
+    options.resources.memory = Envelope::new(Some(limit), None);
+    let ctx = Context::new(&snapshot, &options, None, None);
+    let found = match ctx.eval(&pattern).map_err(QueryEvaluationError::from) {
+        Ok(answer) => Ok(answer.table.len()),
+        Err(error) => Err(error.to_string()),
+    };
+    assert_eq!(found, Ok(10), "within {limit} bytes");
+}
+
 /// Spec (D16-579): the same LIMIT's morsels hold no more than they are charged at any moment
 /// ([`measure_within`]), so the query's budget never reads below the memory it holds. Its
 /// joins meet only three rows, under the limit, so every first-pattern row goes through a
