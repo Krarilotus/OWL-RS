@@ -2117,7 +2117,7 @@ def metric_value(case: dict, result: dict):
         value = value * scale
     if "_repeats" in result:
         runs = result["_repeats"]
-        if scale == 1.0 and case["metric"] not in ("clients.p99_ms", "canonicalize.p50_ms"):
+        if scale == 1.0:
             # The last sweep entry's and page-cache mode's processes: another's time is another quantity.
             runs = [r for r in runs if all(r.get(k) == result.get(k) for k in ("_sweep", "_page_cache"))]
         values = [lookup(case["metric"], r) for r in runs]
