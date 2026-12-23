@@ -6,7 +6,10 @@ the recall of a vector case, read from the same written answers.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import importlib.util
+import io
 import json
 import sys
 import tempfile
@@ -21,7 +24,7 @@ sys.path.insert(0, str(ROOT / "benches/fast"))
 import fast  # noqa: E402
 from suitekit import cases  # noqa: E402
 
-READS = ("benches/cases/core.toml", "benches/cases/sparql.toml", "benches/competitors/queries/",
+READS = ("benches/breadth/vectors/knn_filtered.py", "benches/cases/core.toml", "benches/cases/sparql.toml", "benches/competitors/queries/",
          "benches/datasets.toml", "benches/fast/compete.py", "benches/fast/fast.py", "benches/fast/queries/",
          "benches/fast/release_gate.py", "benches/hosts.toml", "benches/reasoning/queries/lubm/",
          "benches/reasoning/queries/owl2bench/", "benches/suite/suitekit/*")
@@ -175,6 +178,33 @@ class VectorRecall(unittest.TestCase):
                     self.assertEqual(record["status"], status)
                     self.assertEqual([c["ok"] for c in record["checks"]], [None])
                     self.assertTrue(any("knn-3" in note for note in record["notes"]), record["notes"])
+
+
+class RecallByHand(unittest.TestCase):
+    """Spec: benches/breadth/vectors/knn_filtered.py gives the recall of this run's answers. The perf lab goes on
+    past a query that failed and writes nothing for it, so an answer an earlier run left there is no answer."""
+
+    def test_an_answer_an_earlier_run_left_is_not_read(self):
+        spec = importlib.util.spec_from_file_location("knn_filtered", ROOT / "benches/breadth/vectors/knn_filtered.py")
+        knn = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(knn)
+        answered = 5
+
+        def perf_lab(command, **kwargs):
+            results, report = (Path(command[command.index(flag) + 1]) for flag in ("--results", "--json"))
+            for q in range(answered):
+                (results / f"knn-{q}.out").write_text(f"?item\n<http://example.org/fast/item{q}>\n")
+            report.write_text(json.dumps({"queries": []}))
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(knn.subprocess, "run", perf_lab), \
+                contextlib.redirect_stdout(io.StringIO()):
+            expect = Path(tmp) / "expect.json"
+            expect.write_text(json.dumps({f"{k}_{q}": v for q in range(5) for k, v in (("query", "[1]"), ("nearest", [f"item{q}"]))}))
+            with patch.object(sys, "argv", ["knn_filtered.py", "perf_lab", "data.nt", str(expect), str(Path(tmp) / "out")]):
+                self.assertEqual(knn.main(), 0)
+                answered = 4
+                with self.assertRaises(FileNotFoundError):
+                    knn.main()
 
 
 class FirstReads(unittest.TestCase):
