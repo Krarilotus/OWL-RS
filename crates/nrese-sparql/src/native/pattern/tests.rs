@@ -105,6 +105,38 @@ fn hundreds_of_patterns_are_kept_within_little_memory() {
     assert_eq!(known, 500, "{} bytes", envelope.used());
 }
 
+/// Spec: a pattern that a row supplies keeps no tables once its row is done: patterns from many
+/// rows hold no more of them, uncharged, than one.
+#[test]
+fn patterns_from_rows_keep_no_tables() {
+    if !alone() {
+        return;
+    }
+    let mut seed = 1_u32;
+    let letter = |_| {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        char::from(b'a' + (seed >> 16) as u8 % 26)
+    };
+    let text: String = (0..20_000).map(letter).collect();
+    let [t, p] = ["t", "p"].map(Variable::new_unchecked);
+    let arguments = [&t, &p].map(|v| Expression::Variable(v.clone()));
+    let regex = Expression::FunctionCall(Function::Regex, arguments.to_vec());
+    let (envelope, patterns) = patterns(1 << 30);
+    let evaluator = Evaluator::with_base(None).with_patterns(Arc::new(patterns));
+    let ((), uncharged) = measure_within(&envelope, || {
+        for i in 0..40 {
+            let pattern = format!("[a-z]*[a-m][a-z]{{{}}}[0-9]", 20 + i);
+            let value = |v: &Variable| {
+                let value = if *v == t { &text } else { &pattern };
+                Some(Literal::new_simple_literal(value).into())
+            };
+            assert!(!evaluator.filter(&regex, &value));
+        }
+    });
+    assert!(evaluator.refusal().is_none());
+    assert!(uncharged < 9 << 20, "{uncharged}");
+}
+
 /// Spec: one client's long matches keep no other client waiting, however many run at once.
 #[test]
 fn long_matches_of_one_request_do_not_hold_up_another() {
@@ -169,11 +201,27 @@ fn a_request_without_room_lets_unused_patterns_go_before_it_is_refused() {
     assert!(envelope.peak() <= limit);
 }
 
-/// Spec (`docs/limits.md`): a query limited to 10 MiB has room for ordinary patterns.
+/// Spec: a pattern nobody uses goes before another is refused, also where only the charge for its
+/// many groups has no room, once it is built.
 #[test]
-fn a_small_query_has_room_for_ordinary_patterns() {
+fn an_unused_pattern_goes_before_a_built_one_is_refused() {
+    let (envelope, patterns) = patterns(41 << 19);
+    for letter in ["a", "b"] {
+        let text = format!("^({}{letter})+$", "()".repeat(160));
+        let built = patterns.get(&text, "", true);
+        assert!(
+            built.is_ok(),
+            "{letter}: {built:?}, {} bytes",
+            envelope.used()
+        );
+    }
+    assert!(!envelope.refused());
+}
+
+/// Spec (`docs/limits.md`): an ordinary pattern needs no more memory than a small query has.
+#[test]
+fn a_small_query_has_room_for_an_ordinary_pattern() {
     let literal = "a".repeat(63);
-    let (envelope, patterns) = patterns(10 << 20);
     for (text, flags) in [
         ("^a", "i"),
         (r"\w+ing", "i"),
@@ -181,11 +229,11 @@ fn a_small_query_has_room_for_ordinary_patterns() {
         (r"(\w+)@(\w+)\.org", "i"),
         (&literal, "q"),
     ] {
+        let (_, patterns) = patterns(8 << 20);
         let built = patterns.get(text, flags, true);
         let missed = built.as_ref().is_ok_and(|pattern| !pattern.is_match("é"));
         assert!(missed, "{text}: {built:?}");
     }
-    assert!(envelope.peak() <= 10 << 20);
 }
 
 /// Spec: a text past the limit is refused for its length, whatever memory there is: it asks for

@@ -94,6 +94,8 @@ pub(super) fn build(
         .nfa_size_limit(Some(program))
         .onepass_size_limit(Some(PROGRAM))
         .hybrid_cache_capacity(LAZY)
+        // Its stack grows with the text and the groups, past what the tables of the others take.
+        .backtrack(false)
         // Its own pool stays unused (`super::Pattern::tables`).
         .pool_capacity(1)
         .auto_prefilter(aided && small_tables(&hir))

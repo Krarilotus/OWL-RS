@@ -744,9 +744,11 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   them are refused under `i`. No setting changes these two.
 - Compiled patterns count toward the memory of their request. While it compiles one, a request needs about 5 MiB
   free, 10 MiB for a text of more than 128 bytes or one that compiles to more than 128 KiB, and about 1 KiB for each
-  byte of its text; many large classes take up to 30 MiB more. The tables that searches fill don't count, but for
-  those of a `REPLACE` with hundreds of groups: some 20 to 100 KiB for an ordinary pattern and at most about 9 MiB, for
-  each pattern and each thread that searches with it.
+  byte of its text; many large classes take up to 30 MiB more. The tables that searches fill don't count: some 20 to
+  100 KiB for an ordinary pattern and at most about 9 MiB, for each pattern and each thread that has searched with it.
+  A pattern whose text comes from a row keeps none after its row. Only where a replacement names a group (`$1`) and
+  the places for the groups of its pattern take more than 1 MiB (hundreds of groups, or a few in a pattern of
+  thousands of characters) are the tables charged, and serve one thread at a time.
 
 ## Storage and transactions
 

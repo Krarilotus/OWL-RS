@@ -123,6 +123,9 @@ pub(crate) fn supported(expr: &Expression) -> bool {
     }
 }
 
+/// How many patterns of a request keep the tables of their searches ([`Evaluator::pattern`]).
+const SHARED_PATTERNS: usize = 16;
+
 /// Evaluates expressions; keeps a query's compiled patterns. Thread-safe, so
 /// parallel filters and aggregates share one.
 #[derive(Default)]
@@ -266,17 +269,26 @@ impl Evaluator {
     }
 
     /// The compiled `pattern` with `flags` ([`Patterns::get`]); `None` if it is invalid, or the
-    /// request has no room for it or is stopped, which ends the request ([`Self::refuse`]).
+    /// request has no room for it or is stopped, which ends the request ([`Self::refuse`]). Tables
+    /// aren't charged, so a pattern from a row keeps none, and one whose arguments `written` are
+    /// constants keeps them where it is one of the first: the number bounds the constants a row's
+    /// values become ([`super::substitute`]).
     pub(super) fn pattern(
         &self,
         pattern: &str,
         flags: &str,
         capture: bool,
+        written: [Option<&Expression>; 2],
     ) -> Option<Arc<Pattern>> {
         if self.refusal().is_some() {
             return None;
         }
-        match self.patterns.get(pattern, flags, capture) {
+        let constant = |x: &Expression| matches!(x, Expression::Literal(_));
+        let sharing = match written.into_iter().flatten().all(constant) {
+            true => SHARED_PATTERNS,
+            false => 0,
+        };
+        match self.patterns.find(pattern, flags, capture, sharing) {
             Ok(pattern) => return Some(pattern),
             Err(PatternError::Limit(limit)) => self.refuse(Refused::Pattern(limit)),
             Err(PatternError::Memory(refused)) => self.refuse(Refused::Memory(refused)),
@@ -537,7 +549,7 @@ impl Evaluator {
                     number.starts_with(|c: char| c.is_ascii_digit())
                 };
                 let capture = !literal && replacement.split('$').skip(1).any(names_a_group);
-                let regex = self.pattern(&pattern, &flags, capture)?;
+                let regex = self.pattern(&pattern, &flags, capture, [args.get(1), args.get(3)])?;
                 // A pattern that matches the empty string is an error (FORX0003).
                 if regex.is_match("") {
                     return None;
@@ -703,7 +715,7 @@ impl Evaluator {
                     Some(_) => string(&arg(2)?)?.0,
                     None => String::new(),
                 };
-                let regex = self.pattern(&pattern, &flags, false)?;
+                let regex = self.pattern(&pattern, &flags, false, [args.get(1), args.get(2)])?;
                 Some(boolean_term(regex.is_match(&text)))
             }
             Function::IsIri => arg(0).map(|t| boolean_term(t.is_named_node())),

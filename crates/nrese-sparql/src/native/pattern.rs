@@ -67,8 +67,9 @@ pub struct Pattern {
     /// The fixed text that is the whole pattern.
     fixed: Option<Finder<'static>>,
     groups: usize,
-    /// The tables of its searches, one set for each thread that searches at once: uncharged.
-    tables: Pool<meta::Cache, MakeCache>,
+    /// The tables of its searches, one set for each thread that searches at once: uncharged. `None`:
+    /// each search makes them and lets them go.
+    tables: Option<Pool<meta::Cache, MakeCache>>,
     /// Its own tables, one for all threads in turn, where its groups make them large.
     own: Option<Box<Mutex<meta::Cache>>>,
     /// Dropped last.
@@ -96,9 +97,10 @@ impl Pattern {
 
     #[inline]
     fn lend<T>(&self, search: impl FnOnce(&mut meta::Cache) -> T) -> T {
-        match &self.own {
-            Some(own) => search(&mut own.lock().unwrap_or_else(PoisonError::into_inner)),
-            None => search(&mut self.tables.get()),
+        match (&self.own, &self.tables) {
+            (Some(own), _) => search(&mut own.lock().unwrap_or_else(PoisonError::into_inner)),
+            (None, Some(tables)) => search(&mut tables.get()),
+            (None, None) => search(&mut self.regex.create_cache()),
         }
     }
 
@@ -228,12 +230,24 @@ impl Patterns {
         flags: &str,
         capture: bool,
     ) -> Result<Arc<Pattern>, PatternError> {
+        self.find(text, flags, capture, usize::MAX)
+    }
+
+    /// [`Self::get`], of a pattern that keeps its tables where the request has fewer than `sharing`.
+    pub(super) fn find(
+        &self,
+        text: &str,
+        flags: &str,
+        capture: bool,
+        sharing: usize,
+    ) -> Result<Arc<Pattern>, PatternError> {
         let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
         // After the wait for a pattern that another thread builds.
         if self.stopped() {
             return Err(PatternError::Stopped);
         }
-        if let Some(known) = known.get(&Asked(text, flags, capture)) {
+        let asked = Asked(text, flags, capture);
+        if let Some(known) = known.get(&asked) {
             return known
                 .as_ref()
                 .map_or(Err(PatternError::Invalid), |p| Ok(Arc::clone(p)));
@@ -255,17 +269,22 @@ impl Patterns {
             true => build::SMALL,
             false => build::PROGRAM,
         };
+        let shared = known.len() < sharing;
+        let mut forget = || forget_unused(&mut known);
         let compiled = loop {
             if self.stopped() {
                 return Err(PatternError::Stopped);
             }
             let ceiling = build::ceiling(built, program) + 2 * built + kept;
-            if self.budget.remaining() < ceiling {
-                forget_unused(&mut known);
-            }
             let mut held = Reservation::new(Arc::clone(&self.budget));
-            held.charge(ceiling).map_err(PatternError::Memory)?;
-            match self.compile(text, flags, capture, program, held, kept) {
+            let mut room = |held: &mut Reservation, bytes| {
+                if held.bytes() + self.budget.remaining() < bytes {
+                    forget();
+                }
+                held.resize(bytes).map_err(PatternError::Memory)
+            };
+            room(&mut held, ceiling)?;
+            match self.compile(&asked, program, held, kept, &mut room) {
                 Err((PatternError::Limit(PatternLimit::Program), _))
                     if program < build::PROGRAM =>
                 {
@@ -276,7 +295,11 @@ impl Patterns {
         };
         let written = || (text.to_owned(), flags.to_owned(), capture);
         match compiled {
-            Ok(pattern) => {
+            Ok(mut pattern) => {
+                if shared && pattern.own.is_none() {
+                    let regex = pattern.regex.clone();
+                    pattern.tables = Some(Pool::new(Box::new(move || regex.create_cache())));
+                }
                 let pattern = Arc::new(pattern);
                 known.insert(written(), Ok(Arc::clone(&pattern)));
                 Ok(pattern)
@@ -290,16 +313,15 @@ impl Patterns {
         }
     }
 
-    /// Builds the pattern, its program within `program`, within what `held` covers, then holds
-    /// what it takes and `beside`.
+    /// Builds the pattern, its program within `program`, within what `held` covers and `room` adds,
+    /// then holds what it takes and `beside`.
     fn compile(
         &self,
-        text: &str,
-        flags: &str,
-        capture: bool,
+        &Asked(text, flags, capture): &Asked<'_>,
         program: usize,
         mut held: Reservation,
         beside: usize,
+        room: &mut dyn FnMut(&mut Reservation, usize) -> Result<(), PatternError>,
     ) -> Result<Pattern, (PatternError, Reservation)> {
         let literal = flags.contains('q');
         let mut written = String::new();
@@ -310,8 +332,11 @@ impl Patterns {
             true => regex_syntax::escape_into(text, &mut written),
             false => written.push_str(text),
         }
-        let mut room = |bytes| held.charge(bytes).map_err(PatternError::Memory);
-        let built = build::build(&written, capture, program, &mut room, &|| self.stopped());
+        let mut more = |bytes| {
+            let bytes = held.bytes() + bytes;
+            room(&mut held, bytes)
+        };
+        let built = build::build(&written, capture, program, &mut more, &|| self.stopped());
         let build::Built { regex, hir } = match built {
             Ok(built) => built,
             Err(error) => return Err((error, held)),
@@ -334,13 +359,12 @@ impl Patterns {
         let own = capture && rows > build::PROGRAM;
         drop(hir);
         let taken = if own { rows + TABLES } else { 0 };
-        if let Err(refused) = held.resize(program + taken + 8 * slots + beside + OUTSIDE) {
-            return Err((PatternError::Memory(refused), held));
+        if let Err(refused) = room(&mut held, program + taken + 8 * slots + beside + OUTSIDE) {
+            return Err((refused, held));
         }
-        let made = regex.clone();
         Ok(Pattern {
             own: own.then(|| Box::new(Mutex::new(regex.create_cache()))),
-            tables: Pool::new(Box::new(move || made.create_cache())),
+            tables: None,
             ending,
             fixed,
             groups,

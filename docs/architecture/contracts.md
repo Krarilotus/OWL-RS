@@ -103,7 +103,7 @@ uses go first. A stop is asked for before each text; one build and one match run
 
 Known bypasses:
 
-- `crates/nrese-sparql/src/native/pattern.rs`: the tables that the searches of a pattern fill are uncharged, up to 9 MiB for each pattern and searching thread; only those that hundreds of groups make large are charged, with their pattern.
+- `crates/nrese-sparql/src/native/pattern.rs`: the tables that the searches of a pattern fill are uncharged, up to about 9 MiB for each pattern and each thread that has searched with it; a pattern whose text comes from a row keeps none. Only the tables of a replacement that names a group are charged, with their pattern, where the places for its groups take more than 1 MiB.
 - `crates/nrese-store/src/statements.rs:212`: Pattern matching materializes decoded quads in a plain growing vector.
 - `crates/nrese-store/src/dl/source.rs:109`: Transaction ontology reader collects all asserted `Statement`s before `nrese_owl::read`, without an envelope parameter.
 - `crates/nrese-store/src/dl/source.rs:126`: Snapshot ontology reader repeats the full uncharged collection.
