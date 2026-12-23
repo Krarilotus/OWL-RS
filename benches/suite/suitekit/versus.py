@@ -18,7 +18,7 @@ An entry, per case (or workload tier) and comparator:
 | `client` | whose times `time` and `verdict` hold: `prompt`, the client that acknowledges at once (prompt.csv), wherever both sides have that view; else `plain`, for either system, and then the verdict claims no lead; `-` where no query is timed |
 | `plain_client` | beside a `prompt` verdict: both sides' times as a plain client saw them, waits of its connection included; no ratio |
 | `verdict` | `win` (NRESE faster beyond max(10 %, spread) and 2 ms, the interval below 1), `loss` (the other way round), `tie`, or `no-verdict` (nothing timed both answered right, or `why`) |
-| `why` | why a system has no verdict whatever it answered: it reasons when it is first asked (Jena's rules) |
+| `why` | why a system has no verdict whatever it answered: it reasons when it is first asked (Jena's rules), or the rows' origin isn't certain (two attempts in one directory, a batch of tracks, a merged run) |
 | `load` | NRESE / comparator: the median load time, only where both sides' rows declare that it holds the same (`load time: ...` in their notes, adapters.py); else both times and what each holds, no ratio |
 | `memory` | NRESE / comparator: the median serve peak, with its kind, only where both sides' peaks are `anon-kernel` (memory in use, never cache: the owner's kind across systems, 13 Oct 2026); otherwise `refused`, naming the kinds, and no ratio (11 Nov 2026: `docker stats` counts active page cache, charged to whichever container touched a page first, and ranked engines differently on two hosts) |
 
@@ -35,6 +35,7 @@ from pathlib import Path
 from .adapters import adapter
 from .answers import TimingVerdicts, timed as answer_timed
 from .compare import CROSS_SYSTEM_KIND, bootstrap_ratio, thin
+from .manifest import OPERATIONAL_SETTINGS
 from .schema import prompt_view, read, read_prompt
 
 THRESHOLD, MIN_MS = 0.10, 2.0
@@ -79,12 +80,12 @@ def number(text) -> float | None:
         return None
 
 
-def answer_verdicts(directory: Path) -> TimingVerdicts:
-    """The answer verdicts of a run or a batch, from answers.json, as timing reads them
+def answer_verdicts(directory: Path, name: str = "answers.json") -> TimingVerdicts:
+    """The answer verdicts of a run or a batch, from answers.json (or prompt-answers.json), as timing reads them
     (answers.TimingVerdicts). A batch's captures are classified together: the references may
     have answered in another run."""
     from .ledger import run_directories
-    paths = [d / "answers.json" for d in run_directories(directory) if (d / "answers.json").exists()]
+    paths = [d / name for d in run_directories(directory) if (d / name).exists()]
     if not paths:
         return TimingVerdicts()
     from .answers import Recorder
@@ -106,12 +107,41 @@ def span(rows: list[dict]) -> str:
     return found.pop() if len(found) == 1 else ""
 
 
-def repetitions_asked(run: Path) -> int:
-    """The repetitions a suite run was asked for (its manifest); 0 where it doesn't say."""
+def asked_for(run: Path) -> tuple[int, int, str]:
+    """What a suite run was asked for (its manifest): the repetitions, each query's timed executions (0 where it doesn't
+    say) and the settings that change a measurement."""
     try:
-        return int(json.loads((run / "manifest.json").read_text(encoding="utf-8"))["invocations"][-1]["protocol"]["runs"])
+        asked = json.loads((run / "manifest.json").read_text(encoding="utf-8"))["invocations"][-1]
+        return int(asked["protocol"]["runs"]), int(asked["protocol"].get("query_runs", 0)), str(sorted(
+            (k, v) for k, v in asked.get("settings", {}).items() if k not in OPERATIONAL_SETTINGS))
     except (OSError, ValueError, KeyError, IndexError, TypeError):
-        return 0
+        return 0, 0, ""
+
+
+def lacking(sides: dict[str, list[dict]], cache: str, query_runs: int) -> list[str]:
+    """What any run of either side lacks of the timed executions planned for all: each query either side has, as often as
+    any run has it and as the suite was asked to (a replayed log's entry once). One that failed is judged by itself."""
+    had, failed, planned = defaultdict(set), defaultdict(set), set()
+    for who, rows in sides.items():
+        for r in rows:
+            item, repeat = r["item"], str(r["repeat"])
+            if r["task"] != "query" or item == "*" or item.startswith("clients-") or (r.get("cache") or "-") not in (cache, "-") or repeat == "0":
+                continue
+            if r["status"] != "ok":
+                failed[who, r["run"]].add(item)
+                continue
+            had[who, r["run"]].add((item, repeat))
+            asked = {"log": 1, "-": 0}.get(r.get("order") or "-", query_runs)
+            planned |= {(item, repeat), *((item, str(n)) for n in range(1, asked + 1))}
+    missing = {of: sum(1 for p in planned - had[of] if p[0] not in failed[of]) for of in {*had, *failed}}
+    return [f"run {run} lacks {n} of {len(planned)} timed executions ({who})" for (who, run), n in sorted(missing.items()) if n]
+
+
+def attempted_twice(rows: list[dict]) -> bool:
+    """Whether a side's rows hold one step of one repetition twice: another attempt's, in the same directory."""
+    steps = [(r["run"], r.get("cache"), r["task"], r["item"], r["repeat"]) for r in rows if r["status"] == "ok"
+             and (r["task"] in ("load", "reason") or r["task"] == "query" and str(r["repeat"]) != "")]
+    return len(set(steps)) != len(steps)
 
 
 def side(rows: list[dict], cache: str) -> dict:
@@ -119,7 +149,7 @@ def side(rows: list[dict], cache: str) -> dict:
     `cache` (or without a cache); the statuses per query; load times; serve peaks and their
     kind."""
     out = {"runs": defaultdict(dict), "status": defaultdict(set), "checks": defaultdict(set), "load": [], "peaks": [],
-           "kind": set(), "publish": "free"}
+           "kind": set(), "publish": "free", "rows": defaultdict(set)}
     for r in rows:
         out["publish"] = r.get("publish") or out["publish"]
         if (r["task"] == "query" and not r["item"].startswith("clients-") and r["item"] != "*"
@@ -127,6 +157,7 @@ def side(rows: list[dict], cache: str) -> dict:
             if "\0" in r["item"]:  # no driver writes one; it would pass for the materialisation's key
                 raise ValueError(f"results.csv: a query id holding a NUL: {r['item']!r}")
             out["status"][r["item"]].add(r["status"])
+            out["rows"][r["item"]] |= {r["rows"]} if r["status"] == "ok" and r["rows"] != "" else set()
             ms = number(r["ms"])
             if r["status"] == "ok" and ms is not None and str(r["repeat"]) not in ("0", ""):
                 out["runs"][r["run"]].setdefault(r["item"], []).append(ms)
@@ -173,6 +204,12 @@ def judge(nrese: dict, other: dict, timed: list[str]) -> tuple[str, dict]:
                      "threshold": round(threshold, 3), "nrese_ms": round(ours, 3), "their_ms": round(theirs, 3)}
 
 
+def total(side: dict, timed: list[str]) -> float | None:
+    """The median over a side's runs of the sum of its timed queries' medians."""
+    sums = [sum(statistics.median(run[q]) for q in timed) for run in side["runs"].values() if all(run.get(q) for q in timed)]
+    return round(statistics.median(sums), 3) if sums else None
+
+
 def seen(entry: dict) -> str:
     """What stands beside the entry's verdict wherever it is shown (an entry from before the views: a plain client's)."""
     return " (plain client)" if entry.get("client", "plain") == "plain" else ""
@@ -183,7 +220,7 @@ def versus(directory: Path, home_turfs: dict[str, str] | None = None) -> list[di
     from .ledger import run_directories
     runs = run_directories(directory) if directory.is_dir() else []
     # Runs of a batch number their repetitions alike: each keeps its own.
-    rows, prompt, asked = [], defaultdict(list), defaultdict(int)
+    rows, prompt, asked, query_runs, settings = [], defaultdict(list), defaultdict(int), defaultdict(int), defaultdict(set)
     for run in runs:
         named = lambda found: [r | {"run": f"{run.name}:{r['run']}"} if len(runs) > 1 else r for r in found]
         own = read(run / "results.csv")
@@ -191,8 +228,11 @@ def versus(directory: Path, home_turfs: dict[str, str] | None = None) -> list[di
         for r in named(read_prompt(run)):
             prompt[(r["workload"], r["tier"], r["system"])].append(r)
         for key in {(r["workload"], r["tier"], r["system"]) for r in own}:
-            asked[key] += repetitions_asked(run)
-    verdicts = answer_verdicts(directory)
+            repetitions, executions, held = asked_for(run)
+            asked[key] += repetitions
+            query_runs[key] = max(query_runs[key], executions)
+            settings[key].add(held)
+    recorded = answer_verdicts(directory), answer_verdicts(directory, "prompt-answers.json")
     by: dict[tuple, list[dict]] = defaultdict(list)
     for r in rows:
         if r["status"] != "skipped":
@@ -203,16 +243,26 @@ def versus(directory: Path, home_turfs: dict[str, str] | None = None) -> list[di
         if system == "nrese" or not ours:
             continue
         # Like with like: one client's view on both sides, result caches off (a system without one has none to turn off).
-        plain = side(ours, "off"), side(mine, "off")
+        plain = nrese, other = side(ours, "off"), side(mine, "off")
+        repeated = attempted_twice(ours) or attempted_twice(mine)
         views = [prompt[(workload, tier, who)] for who in ("nrese", system)]
         client = "prompt" if all(views) else "plain"
         if client == "prompt":
+            repeated = repeated or any(map(attempted_twice, views))
             ours, mine = prompt_view(ours, views[0]), prompt_view(mine, views[1])
-        nrese, other = side(ours, "off"), side(mine, "off")
+            nrese, other = side(ours, "off"), side(mine, "off")
+        verdicts = recorded[client == "prompt"]  # each view's own answers
         case, _, semantics = tier.partition("~")
         name = case if workload == "fast" else f"{workload} {tier}"
         both = sorted(set(nrese["status"]) & set(other["status"]))
-        problems, checked, recorded, bad = [], False, bool(verdicts), set()
+        problems, checked, bad = lacking({"nrese": ours, system: mine}, "off", query_runs[(workload, tier, "nrese")]), False, set()
+        bad |= set(both) if problems else set()
+        if not any(recorded):  # counts are all there is to check
+            for q in both:
+                counts = nrese["rows"][q], other["rows"][q]
+                if all(counts) and counts[0] != counts[1]:
+                    problems.append(f"{q} {'/'.join(sorted(counts[0]))} rows (nrese), {'/'.join(sorted(counts[1]))} ({system})")
+                    bad.add(q)
         # The same plain data holds the same statements: a store that counts others loaded others.
         held = [{r["rows"] for r in own if r["task"] == "count" and not r["item"] and r["status"] == "ok" and r["rows"] != ""}
                 for own in (ours, mine)]
@@ -250,7 +300,7 @@ def versus(directory: Path, home_turfs: dict[str, str] | None = None) -> list[di
                 # either side, is unchecked and never timed: other cases' verdicts don't check it
                 # (D16-1635). A run that recorded no answers at all is timed by its counts, as before
                 # (PR #56, alike in compare and compete).
-                if recorded and (not found or None in found):
+                if any(recorded) and (not found or None in found):
                     problems.append(f"{q} unchecked: no verdict captured ({who})")
                     bad.add(q)
             # Answers before time: a rule engine whose counts failed their check isn't timed.
@@ -260,19 +310,22 @@ def versus(directory: Path, home_turfs: dict[str, str] | None = None) -> list[di
             if failed and REASON in both:
                 problems.append(f"reason unchecked ({who})")
                 bad.add(REASON)
-        why = NO_COMPARABLE_TIME if reasons_when_asked(system, mine[0]["regime"]) else ""
+        why = (NO_COMPARABLE_TIME if reasons_when_asked(system, mine[0]["regime"])
+               else "more than one attempt in one results directory" if repeated
+               else "tracks of other settings, each a run of its own" if any(len(settings[(workload, tier, who)]) > 1 for who in ("nrese", system))
+               else "a merged run: its queries are several cases'" if workload == "fast" and any("--" in q for q in both) else "")
         timed = [q for q in both if q not in bad and not why]
         verdict, time = judge(nrese, other, timed)
         entry = {"case": name, "semantics": semantics or "-", "system": system, "run": directory.name,
                  "home_turf": (home_turfs or {}).get(case, ""), "publish": other["publish"],
                  "answers": "ok" if not problems else "; ".join(problems[:6]) + (" ..." if len(problems) > 6 else ""),
-                 "checked": ("counts only" if not recorded else "answers.json" if checked
+                 "checked": ("counts only" if not any(recorded) else "answers.json" if checked
                              else "relation counts" if both == [REASON] else "none: no verdict captured"),
                  "timed": f"{len(timed)}/{len(both)}", "client": client if set(both) - {REASON} else "-",
                  "verdict": verdict, **({"time": time} if time else {}),
                  **({"why": why} if why else {})}
-        if client == "prompt" and (theirs := judge(*plain, timed)[1]):
-            entry["plain_client"] = {k: theirs[k] for k in ("nrese_ms", "their_ms")}
+        if client == "prompt" and timed:
+            entry["plain_client"] = {"nrese_ms": total(plain[0], timed), "their_ms": total(plain[1], timed)}
         load = ratio(nrese["load"], other["load"])
         if load is not None:
             held = span(ours), span(mine)

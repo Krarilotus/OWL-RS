@@ -17,7 +17,7 @@
 | bytes | store size (task size) |
 | note | what else the row needs to be read right |
 | cache | the system's result cache while the queries ran: off, on (the system's default), or - (it has none) |
-| order | the query order: fixed (each query's runs back to back), or shuffled:SEED (rounds over all queries, each in a new order; the same seed gives every system the same orders) |
+| order | the query order: fixed (each query's runs back to back), or shuffled:SEED (rounds over all queries, each in a new order; the same seed gives every system the same orders), or log (a replayed log: each entry once, as it came) |
 | recall | approximate search: the share of the true nearest found (recall@k, k = rows), 0 to 1; its times compare only at equal recall (empty: an exact answer) |
 | memory_kind | the kind of peak_mib (suitekit/compare.py, "Memory, by kind"): `anon-kernel` (a container's anonymous plus kernel memory from memory.stat), `unknown` (it couldn't be read: no peak, the note says why); empty in rows written before 11 Nov 2026 and by runtimes that don't say, where readers take the runtime's (docker: `sampled`, `docker stats`) |
 
@@ -154,6 +154,14 @@ def read(path: Path) -> list[dict]:
 def read_prompt(run: Path) -> list[dict]:
     """The query rows a run's client saw that acknowledges at once (prompt.csv, beside results.csv)."""
     return read(run / "prompt.csv") if (run / "prompt.csv").exists() else []
+
+
+def one_view(paths: list[Path]) -> str:
+    """Whose times the files hold, by their names; both views at once end the program: they're never pooled or compared."""
+    views = {"acknowledging at once" if path.name.startswith("prompt") else "plain client" for path in paths}
+    if len(views) > 1:
+        raise SystemExit("two views of the client (results.csv, prompt.csv): never pooled or compared")
+    return views.pop()
 
 
 def prompt_view(rows: list[dict], prompt: list[dict]) -> list[dict]:

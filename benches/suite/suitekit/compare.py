@@ -51,7 +51,7 @@ from pathlib import Path
 from . import hosts
 from .answers import TimingVerdicts, timed as answer_timed
 from .cases import WHOLE_RUN, as_declared
-from .schema import read
+from .schema import one_view, read
 from .summary import Item, Pair, estimate, summarise
 
 SECTIONS = ("Missing", "Answers and completeness", "Time", "Memory, by kind", "Disk")
@@ -1041,6 +1041,7 @@ def main(argv: list[str]) -> int:
                                args.allow_host_change)
     systems = set(args.systems.split(",")) if args.systems else None
     base_files, new_files = files(args.base), files(args.new)
+    print(f"times: {one_view(base_files + new_files)}")
     refused = host_check(manifest_identities(base_files), manifest_identities(new_files), args.allow_host_change)
     # The input rule of compare_reports() (input_difference()), over the /data files the runs read:
     # another release of a dataset is no evidence of a code change.

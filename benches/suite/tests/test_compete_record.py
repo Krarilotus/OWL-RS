@@ -267,13 +267,10 @@ class Merged(unittest.TestCase):
         found, _ = competed(case, 1, suite=suite)
         self.assertEqual(found["comparisons"]["plain"]["verdicts"]["qlever"]["queries_compared"], 1)
 
-    def test_cases_that_differ_in_clients_tracks_or_settings_are_kept_apart(self):
-        base = {"semantics": "none", "data": "social people=10", "queries": "lookups", "systems": ["qlever:plain"]}
-        levels = lambda clients: {"args": ["--clients", clients, "--duration-s", "4"]}
-        self.assertEqual(compete.merges_with(base), compete.merges_with({**base, "queries": "q-star", "args": ["--runs", "3"]}))
-        for change in (levels("32"), {"tracks": {"best": {}}}, {"settings": {"SKIP_COUNT": "1"}}, {"queries": "@cache-log"}):
-            self.assertNotEqual(compete.merges_with(base), compete.merges_with({**base, **change}))
-        self.assertNotEqual(compete.merges_with({**base, **levels("32")}), compete.merges_with({**base, **levels("1,2")}))
+    def test_a_case_with_clients_tracks_or_settings_of_its_own_is_never_merged(self):
+        self.assertTrue(compete.merges({"queries": "q-star", "args": ["--runs", "3"]}))
+        for own in ({"args": ["--clients", "32"]}, {"tracks": {"best": {}}}, {"settings": {"SKIP_COUNT": "1"}}, {"queries": "@cache-log"}):
+            self.assertFalse(compete.merges({"queries": "lookups", **own}))
 
 
 class CountOfEverything(unittest.TestCase):

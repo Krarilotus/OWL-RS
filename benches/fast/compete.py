@@ -217,8 +217,8 @@ def export_closure(case: dict) -> str | None:
 
 def suite_run(case: dict, semantics: str, systems: list[str], runs: int, stamp: str,
               queries: Path | None = None, track: str = "", settings: dict | None = None,
-              expect: dict | None = None) -> tuple[list[dict], TimingVerdicts, dict, list[dict]]:
-    """The suite's driver on tier CASE~SEMANTICS for NRESE and `systems`; its rows (last: the prompt view's), its
+              expect: dict | None = None) -> tuple[list[dict], TimingVerdicts, dict, list[dict], TimingVerdicts]:
+    """The suite's driver on tier CASE~SEMANTICS for NRESE and `systems`; its rows (last: the prompt view's, and their answers' verdicts), its
     answer verdicts (answers.json, as answers.TimingVerdicts) and how it ran: its exit code, the
     repetitions asked for and done by each system, and the end of its log where they fall short. A track
     (the case's `tracks`) adds its settings, such as how many queries a store answers at
@@ -263,7 +263,9 @@ def suite_run(case: dict, semantics: str, systems: list[str], runs: int, stamp: 
     if stopped(ran):
         ran["log_end"] = "\n".join(log.read_text(encoding="utf-8", errors="replace").splitlines()[-20:])
         print(f"  the suite run ended with exit {code}, repetitions done of {runs}: {ran['runs_done']}; see {log}")
-    return rows, answer_verdicts(out) if rows else TimingVerdicts(), ran, read_prompt(out)
+    answered, prompt_answered = answer_verdicts(out) if rows else TimingVerdicts(), answer_verdicts(out, "prompt-answers.json")
+    # The prompt view is checked by its own answers wherever the plain one has some, or it is left out.
+    return rows, answered, ran, read_prompt(out) if bool(answered) == bool(prompt_answered) else [], prompt_answered
 
 
 def stopped(ran: dict) -> bool:
@@ -341,12 +343,12 @@ def summarise_suite(rows: list[dict], answered: TimingVerdicts | None = None) ->
 
 
 def with_prompt(found: dict[str, dict], rows: list[dict], prompt: list[dict], answered: TimingVerdicts | None = None,
-                ran: dict | None = None, case: str | None = None) -> dict[str, dict]:
-    """`verdicts` (a plain client's times), and beside each the times of the client that acknowledges at once, where
-    both sides have that view (`case`: of its queries alone, in a merged run)."""
+                ran: dict | None = None) -> dict[str, dict]:
+    """`verdicts` (a plain client's times), and beside each the times of the client that acknowledges at once, by its own
+    answers' verdicts (`answered`), where both sides have that view."""
     both = {r["system"] for r in prompt}
     summary = summarise_suite(prompt_view([r for r in rows if r["system"] in both], prompt), answered)
-    for system, v in verdicts(split(summary, case) if case else summary, ran).items():
+    for system, v in verdicts(summary, ran).items():
         found[system] |= {"prompt_their_query_ms": v["their_query_ms"], "prompt_nrese_query_ms": v["nrese_query_ms"],
                           "prompt_answers": v["answers"], "prompt_clients": {
                               who: summary[who].get("clients", {}) for who in (system, "nrese (cache on)" if system.endswith("(cache on)") else "nrese")}}
@@ -643,6 +645,13 @@ def merged_queries(cases: list[dict], key: str) -> Path | None:
     return directory
 
 
+def merges(case: dict) -> bool:
+    """Whether a case can share a run with others on its data: not one with client levels, tracks, settings or a
+    generated query set of its own."""
+    return not ("--clients" in case.get("args", []) or case.get("tracks") or case.get("settings")
+                or case.get("queries", "").startswith("@"))
+
+
 def split(summary: dict[str, dict], case: str) -> dict[str, dict]:
     """A merged run's summary restricted to one case's queries (renamed back)."""
     out = {}
@@ -728,7 +737,7 @@ def compete(args) -> int:
                 clients = "--clients" in case.get("args", [])
                 data = (case["name"],) if semantics == "closure" else (case["data"], *case.get("extra", []))
                 # Per case unless merged: each suite run holds the quiet slot for one case.
-                if not args.merge:
+                if not (args.merge and merges(case)):
                     data = (*data, case["name"])
                 group = groups.setdefault((data, semantics, clients), {"cases": [], "systems": set()})
                 if case not in group["cases"]:
@@ -751,11 +760,11 @@ def compete(args) -> int:
                     result["no_runner"].append(f"rewritten-{form}: no printed query with NRESE's rows")
                     continue
                 copy_volume_files(case)
-                rows, answered, ran, prompt = suite_run(case, "plain", rewritten, args.runs, stamp, directory, f"rewritten-{form}",
+                rows, answered, ran, prompt, prompt_answered = suite_run(case, "plain", rewritten, args.runs, stamp, directory, f"rewritten-{form}",
                                                 expect=expects.get(case["name"]))
                 summary = summarise_suite(rows, answered)
                 result["comparisons"][f"rewritten-{form}"] = {"run": ran, "summary": summary,
-                                                               "verdicts": with_prompt(verdicts(summary, ran), rows, prompt, answered, ran)}
+                                                               "verdicts": with_prompt(verdicts(summary, ran), rows, prompt, prompt_answered, ran)}
         print_case(case["name"], result)
         save()
     for (data, semantics, clients), group in groups.items():
@@ -766,21 +775,23 @@ def compete(args) -> int:
                 report["cases"][case["name"]]["no_runner"].append("closure export failed")
             continue
         key = f"{first['name']}-{semantics}" + ("-clients" if clients else "")
-        queries = merged_queries(group["cases"], key) if len(group["cases"]) > 1 else None
+        merged = len(group["cases"]) > 1  # a merged run keeps the plain view alone
+        queries = merged_queries(group["cases"], key) if merged else None
         if first.get("queries") == "@cache-log":
             queries = fast.cache_log()
         # A case's tracks (defaults, best configuration) each run with their own settings.
         tracks = first.get("tracks") or {"": {}}
         for track, settings in tracks.items():
-            rows, answered, ran, prompt = suite_run(first, semantics, sorted(group["systems"]), args.runs, stamp, queries,
-                                            track, {k: str(v) for k, v in {**first.get("settings", {}), **settings}.items()},
+            settings = {**first.get("settings", {}), **settings, **({"PLAIN_CLIENT_ONLY": "1"} if merged else {})}
+            rows, answered, ran, prompt, prompt_answered = suite_run(first, semantics, sorted(group["systems"]), args.runs, stamp, queries,
+                                            track, {k: str(v) for k, v in settings.items()},
                                             expect=expects.get(first["name"]))
             summary = summarise_suite(rows, answered)
             label = f"{semantics}@{track}" if track else semantics
             for case in group["cases"]:
-                mine = split(summary, case["name"]) if queries else summary
+                mine = split(summary, case["name"]) if merged else summary
                 report["cases"][case["name"]]["comparisons"][label] = {"run": ran, "summary": mine, "verdicts": with_prompt(
-                    verdicts(mine, ran), rows, prompt, answered, ran, case["name"] if queries else None)}
+                    verdicts(mine, ran), rows, prompt, prompt_answered, ran)}
                 print(f"\n{case['name']} ({label})")
                 print_case(case["name"], {"comparisons": {label: report["cases"][case["name"]]["comparisons"][label]},
                                           "no_runner": []})
@@ -826,7 +837,7 @@ def print_case(name: str, result: dict):
             print(f"  {semantics:<10} {system:<9} {v['status']:<8} answers {v['answers']:<10} "
                   f"queries {v['their_query_ms']} ms, NRESE's {v['nrese_query_ms']} (plain client), "
                   f"{v.get('prompt_their_query_ms', 'not measured')} ms, NRESE's {v.get('prompt_nrese_query_ms', 'not measured')} "
-                  "(acknowledging at once); "
+                  f"(acknowledging at once, answers {v.get('prompt_answers', 'not checked')}); "
                   f"load {v['load_ms']} ms ({v['load_holds']}), NRESE's {v['nrese_load_ms']} ({v['nrese_load_holds']})"
                   + (f"; no verdict: {v['why']}" if "why" in v else "") + restricted)
     for missing in result["no_runner"]:
