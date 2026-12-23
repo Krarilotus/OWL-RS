@@ -13,8 +13,9 @@ use serde::Serialize;
 pub struct Repaired {
     /// Language strings without a language tag, which are no literals: read as plain strings.
     pub count: u64,
-    /// The first of them in the files' order, at most five: the file, the byte the statement
-    /// ends at (JSON-LD: none), and the statement as it was read, its long parts cut.
+    /// The first of them in the files' order, at most five: the file, the byte the reader had
+    /// reached after the statement (JSON-LD: none), then its subject, its predicate and the start
+    /// of the literal as they were read, not its graph nor the triple terms around the literal.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub examples: Vec<String>,
     #[serde(skip_serializing_if = "str::is_empty")]

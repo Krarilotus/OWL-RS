@@ -1178,7 +1178,7 @@
             "type": "integer"
           },
           "examples": {
-            "description": "The first of them in the files' order, at most five: the file, the byte the statement\nends at (JSON-LD: none), and the statement as it was read, its long parts cut.",
+            "description": "The first of them in the files' order, at most five: the file, the byte the reader had\nreached after the statement (JSON-LD: none), then its subject, its predicate and the start\nof the literal as they were read, not its graph nor the triple terms around the literal.",
             "items": {
               "type": "string"
             },

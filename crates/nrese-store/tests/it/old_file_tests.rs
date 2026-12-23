@@ -275,6 +275,24 @@ fn two_files_examples_come_in_the_files_order() {
     assert_eq!((report.repaired.count, report.merged), (6, 3));
 }
 
+/// Spec ([`nrese_store::LoadProgress::repaired`]): the count is the latest load's, so a load that
+/// is refused after another one tells nothing of the other's.
+#[test]
+fn a_refused_load_does_not_tell_the_one_before() {
+    let dir = tempfile::tempdir().expect("dir");
+    let file = dir.path().join("old.nq");
+    let quads = [quad("s", "p", untagged("x", rdf::LANG_STRING))];
+    std::fs::write(&file, exported(RdfFormat::NQuads, &quads)).expect("a file");
+    let (store, progress) = (store(), nrese_store::LoadProgress::default());
+    let load = request(&file, true, InvalidStatements::Strict);
+    store.bulk_load_with(&load, &progress).expect("loaded");
+    assert_eq!(progress.repaired(), 1);
+    std::fs::write(&file, "not a statement\n").expect("a file");
+    assert!(store.bulk_load_with(&load, &progress).is_err());
+    assert_eq!(progress.repaired(), 0);
+    assert_eq!(progress.repaired_note(), "");
+}
+
 /// Spec: a load that adds to a store counts as merged what the store held already, and the
 /// store's count has what was there before in it.
 #[test]

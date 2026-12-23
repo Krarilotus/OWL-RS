@@ -121,9 +121,9 @@ impl RdfParser {
     /// For a file an earlier version wrote: `"x"^^rdf:langString` or `rdf:dirLangString`
     /// without its language tag, which is no literal and else a syntax error, is read as the
     /// plain string `"x"`, inside triple terms too. As the statement after it is asked for,
-    /// `report` gets each such statement as it was read, its subject, predicate and literal cut
-    /// where they are long, and the byte of the document it ends at (JSON-LD's reader doesn't
-    /// know it).
+    /// `report` gets the subject, the predicate and the start of the literal of each such
+    /// statement as they were read, not its graph nor the triple terms around the literal, and
+    /// the byte of the document the reader had reached after it (JSON-LD's doesn't know it).
     pub fn repairing(
         mut self,
         report: impl Fn(String, Option<u64>) + Send + Sync + 'static,

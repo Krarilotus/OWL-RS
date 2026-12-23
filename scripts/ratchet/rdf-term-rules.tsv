@@ -1,4 +1,4 @@
 file-steps	+1	the Binary RDF reader was one line below the step; checking a literal's datatype takes two
 lint-exceptions	+3	the three places that read a literal a store or a ruleset already holds use the unchecked datatype, which clippy.toml forbids everywhere else
 lint-exceptions	+1	the repairing reader reports an untagged language string as it was read, which only the unchecked datatype can hold
-large-file-lines	+285	each reader, the engine, the store and the rules check a literal where they already make or take one, a few lines per file; the two new subjects have files of their own, term/datatype.rs in nrese-rdf and repair.rs in nrese-rdf-io
+large-file-lines	+286	each reader, the engine, the store and the rules check a literal where they already make or take one, a few lines per file; the two new subjects have files of their own, term/datatype.rs in nrese-rdf and repair.rs in nrese-rdf-io

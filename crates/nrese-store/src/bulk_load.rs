@@ -147,6 +147,7 @@ impl LoadProgress {
             unchanged: parking_lot::Mutex::new(None),
         });
         *self.latest.lock() = Some(completion.clone());
+        self.repaired.store(0, Ordering::Relaxed);
         LoadRun {
             progress: self,
             completion,
