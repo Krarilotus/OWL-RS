@@ -54,10 +54,10 @@ A train's step belongs to the whole train: count its packages one by one to find
 
 ## Changing it
 
-`report.py` holds the plan (cases, calls, runs), `src/` the cases, `job.sh` the recipe. Both sides are
-counted with AFTER's runner and plan.
+`report.py` holds the plan (cases, calls, runs), `src/` the cases, `job.sh` the recipe, with its
+build in `job-parts.sh`. Both sides are counted with AFTER's runner and plan.
 
 The crate isn't listed in the root workspace: the product's Dockerfile copies `crates/` and the root
-manifests only, and a member elsewhere would break its build. `job.sh` adds it on both sides alike. The
+manifests only, and a member elsewhere would break its build. `job-parts.sh` adds it on both sides alike. The
 price: no gate builds or lints the runner. A store call that changed shows as "not comparable" or "no
 count" in the next count and is repaired then. Each job runs the runner's tests and clippy first.

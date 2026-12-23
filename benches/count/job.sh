@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # The fleet job of benches/count/count.sh, in a checkout of AFTER: job.sh BEFORE AFTER (full ids).
 # Only the fleet starts it. It builds AFTER's runner against each side and counts report.py's plan
-# under callgrind. It ends none of its processes itself and starts no container: the fleet stops the
-# step and removes its directory.
+# under callgrind; how it builds stands in job-parts.sh. It ends none of its processes itself and
+# starts no container: the fleet stops the step and removes its directory.
 #
 # Results ($FLEET_OUT): pair.txt, host.txt, tools-SIDE.txt, sha256.txt, counts.tsv (side, case, calls,
 # run, instructions, exit, answer), refused.txt (why the sides can't be compared), broken.txt (what
