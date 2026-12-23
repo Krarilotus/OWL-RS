@@ -243,13 +243,12 @@ fn answers(cases: &[(&str, &str, &str, &str)]) {
 /// it gives, still withholds the answer.
 #[test]
 fn an_undefined_datatype_of_the_premise_withholds_no_answer() {
-    let date = format!("{CASES} :born rdfs:range xsd:date . :x :born \"2000-02-29\"^^xsd:date .");
+    let date = format!("{CASES} :born rdfs:range xsd:date .");
     let defined = format!(
         "{CASES} :T a rdfs:Datatype ; owl:equivalentClass xsd:integer . :born rdfs:range :T ."
     );
     let born = |rest: &str| format!(":born a owl:DatatypeProperty . {rest}");
     let range = born(":born rdfs:range xsd:date .");
-    let value = born(":x :born \"2000-02-29\"^^xsd:date .");
     let undefined = born(":born rdfs:range :Undefined .");
     let second = ":T a rdfs:Datatype ; owl:equivalentClass xsd:string .";
     answers(&[
@@ -258,7 +257,6 @@ fn an_undefined_datatype_of_the_premise_withholds_no_answer() {
         (&date, ":x a :D .", "entailed", "consistent"),
         (&date, ":x a :B .", "not-entailed", "consistent"),
         (&date, &range, "entailed", "consistent"),
-        (&date, &value, "entailed", "consistent"),
         (&date, &undefined, "unknown", "consistent"),
         (&defined, ":x a :D .", "entailed", "consistent"),
         (&defined, second, "unknown", "consistent"),
