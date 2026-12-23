@@ -46,8 +46,8 @@ fn found(engine: &Engine) -> Vec<String> {
     let snapshot = engine.snapshot();
     let mut terms: Vec<String> = snapshot
         .untagged_language_strings()
-        .into_iter()
-        .map(|id| snapshot.decode(id).expect("a term").to_string())
+        .map(|id| snapshot.decode_as_written(id).expect("no deeper than any"))
+        .map(|term| term.expect("a term").to_string())
         .collect();
     terms.sort_unstable();
     terms

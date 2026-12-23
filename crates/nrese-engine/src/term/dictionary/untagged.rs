@@ -2,47 +2,48 @@
 //! `"x"^^rdf:dirLangString`, whose datatypes need a language tag
 //! ([`nrese_rdf::Datatype::new`] makes no new one).
 
-use nrese_rdf::Term;
 use nrese_rdf::vocab::rdf;
-use rayon::prelude::*;
+use nrese_rdf::{Term, TermRef};
 
 use super::{Dictionary, SEP, TAG_TRIPLE, TAG_TRIPLE_IDS, TAG_TYPED, stored_triple_ids};
+use crate::error::EngineResult;
 use crate::term::pieces::Inner;
-use crate::term::{TermId, TermKind, strings, text_triple};
+use crate::term::{TermId, TermKind, text_triple};
 
 impl Dictionary {
-    /// The entries below `limit` that are such a literal or a triple term that holds one, at
-    /// any depth, sorted. Whether a statement uses an entry is the caller's to check: the terms
-    /// of deleted statements and of aborted transactions stay. One parallel pass over the keys,
-    /// which decodes a compressed key only where its tag says it may be one.
-    pub(crate) fn untagged_language_strings(&self, limit: u64) -> Vec<TermId> {
-        let view = self.view();
-        let inner = view.pieces();
-        let slices: Vec<(usize, usize)> =
-            strings::slices(limit.min(inner.len()) as usize).collect();
-        let mut found: Vec<TermId> = slices
-            .into_par_iter()
-            .flat_map_iter(|(first, last)| {
-                let mut decoded = Vec::new();
-                (first as u64..last as u64)
-                    .filter_map(move |index| untagged(inner, index, &mut decoded))
-            })
-            .collect();
-        found.sort_unstable();
-        found
+    /// Judges an entry by its key: whether it is such a literal, or a triple term whose innermost
+    /// object is one, however deep. Over the entries as they are now, with no lock held.
+    pub(crate) fn untagged_judge(&self) -> impl FnMut(TermId) -> bool + use<> {
+        let (view, mut decoded) = (self.view(), Vec::new());
+        move |id| untagged(view.pieces(), id.payload(), &mut decoded)
     }
 
-    /// [`Self::decode`], but a triple term keyed by its text as that text writes it, where it
-    /// holds such a literal: its decode gives the text. No triple term keyed by ids holds one
-    /// keyed by its text, since its components are interned with it.
-    pub(crate) fn decode_as_written(&self, id: TermId) -> Option<Term> {
-        let written = (id.kind() == TermKind::Triple).then(|| {
-            let inner = self.inner.read();
-            let key = (id.payload() < inner.len()).then(|| inner.key(id.payload()))?;
-            let text = key.strip_prefix(&[TAG_TRIPLE])?;
-            text_triple::as_written(std::str::from_utf8(text).ok()?)
-        });
-        written.flatten().or_else(|| self.decode(id))
+    /// [`Self::decode`] of an entry [`Self::untagged_judge`] found. A triple term keyed by its
+    /// text comes back as that text writes it, where its decode gives the text; no triple term
+    /// keyed by ids holds one keyed so, since its components are interned with it. One nested
+    /// past the fixed ceiling is refused before it is built.
+    pub(crate) fn decode_as_written(&self, id: TermId) -> EngineResult<Option<Term>> {
+        if id.kind() == TermKind::Triple {
+            let written = {
+                let inner = self.inner.read();
+                let key = (id.payload() < inner.len()).then(|| inner.key(id.payload()));
+                key.as_deref()
+                    .and_then(|key| key.strip_prefix(&[TAG_TRIPLE]))
+                    .and_then(|text| text_triple::as_written(std::str::from_utf8(text).ok()?))
+            };
+            if let Some(term) = written {
+                return Ok(Some(term?));
+            }
+            self.triple_depth_within(id, nrese_rdf::MAX_TRIPLE_TERM_DEPTH)?;
+        }
+        Ok(self.decode(id))
+    }
+
+    /// [`Self::intern`] of a term for one the store holds already: within the fixed ceiling,
+    /// whatever [`Self::triple_depth_limit`] is.
+    pub(crate) fn intern_in_place(&self, term: TermRef<'_>) -> TermId {
+        debug_assert!(nrese_rdf::triple_depth(term) <= nrese_rdf::MAX_TRIPLE_TERM_DEPTH);
+        self.intern_locked(&mut self.inner.write(), &mut Vec::new(), term)
     }
 }
 
@@ -54,24 +55,24 @@ fn stored(inner: &Inner, index: u64) -> &[u8] {
     }
 }
 
-/// Entry `index`'s id if it is such a literal, or a triple term whose innermost object is one:
-/// keyed by its components' ids, or by its text ([`text_triple`]).
-fn untagged(inner: &Inner, index: u64, decoded: &mut Vec<u8>) -> Option<TermId> {
+/// Whether entry `index` is such a literal, or a triple term whose innermost object is one: keyed
+/// by its components' ids, or by its text ([`text_triple`]).
+fn untagged(inner: &Inner, index: u64, decoded: &mut Vec<u8>) -> bool {
     let mut at = index;
     let mut key = stored(inner, at);
     while key.first() == Some(&TAG_TRIPLE_IDS) {
-        let object = stored_triple_ids(inner, at)?[2];
         // An object is an earlier entry: a damaged key ends the walk.
-        if !object.kind().is_dictionary() || object.payload() >= at {
-            return None;
-        }
+        let object = stored_triple_ids(inner, at).map(|ids| ids[2]);
+        let Some(object) = object.filter(|id| id.kind().is_dictionary() && id.payload() < at)
+        else {
+            return false;
+        };
         at = object.payload();
         key = stored(inner, at);
     }
-    let tag = *key.first()?;
-    if !matches!(tag, TAG_TYPED | TAG_TRIPLE) {
-        return None;
-    }
+    let Some(&tag @ (TAG_TYPED | TAG_TRIPLE)) = key.first() else {
+        return false;
+    };
     if at < inner.base_len()
         && let Some(codec) = inner.base.as_ref().and_then(|base| base.codec.as_ref())
     {
@@ -79,19 +80,14 @@ fn untagged(inner: &Inner, index: u64, decoded: &mut Vec<u8>) -> Option<TermId> 
         codec.decompress(key, decoded);
         key = decoded;
     }
-    let is = if tag == TAG_TYPED {
-        [rdf::LANG_STRING, rdf::DIR_LANG_STRING].iter().any(|of| {
-            let rest = key[1..].strip_prefix(of.as_str().as_bytes());
-            rest.is_some_and(|rest| rest.first() == Some(&SEP))
-        })
-    } else {
-        std::str::from_utf8(&key[1..]).is_ok_and(|text| text_triple::as_written(text).is_some())
-    };
-    let kind = match at == index && tag == TAG_TYPED {
-        true => TermKind::TypedLiteral,
-        false => TermKind::Triple,
-    };
-    is.then(|| TermId::new(kind, index))
+    if tag == TAG_TRIPLE {
+        let text = std::str::from_utf8(&key[1..]);
+        return text.is_ok_and(|text| text_triple::as_written(text).is_some());
+    }
+    [rdf::LANG_STRING, rdf::DIR_LANG_STRING].iter().any(|of| {
+        let rest = key[1..].strip_prefix(of.as_str().as_bytes());
+        rest.is_some_and(|rest| rest.first() == Some(&SEP))
+    })
 }
 
 #[cfg(test)]
@@ -144,7 +140,72 @@ mod tests {
                 }
             }
         }
-        let found = dictionary.untagged_language_strings(dictionary.len());
+        let found: Vec<TermId> = (0..dictionary.len())
+            .map(|index| TermId::new(TermKind::Triple, index))
+            .filter(|&id| dictionary.untagged_judge()(id))
+            .collect();
         assert_eq!(found, expected);
+    }
+
+    /// Spec (the module's): a triple term 5,000 deep that holds such a literal is found and then
+    /// refused, in both forms a store may hold it, on a thread with a small stack; one at the
+    /// ceiling comes back as it was written.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // what an earlier version stored
+    fn a_triple_term_past_the_ceiling_is_found_and_refused_on_a_small_stack() {
+        let checked = || {
+            let ceiling = nrese_rdf::MAX_TRIPLE_TERM_DEPTH;
+            let literal = "\"x\"^^<http://www.w3.org/1999/02/22-rdf-syntax-ns#langString>";
+            let text = |depth: usize| {
+                let (open, close) = ("<<( <urn:s> <urn:p> ".repeat(depth), " )>>".repeat(depth));
+                format!("{open}{literal}{close}")
+            };
+            let dictionary = Dictionary::default();
+            let node =
+                |name| dictionary.intern(nrese_rdf::NamedNodeRef::new_unchecked(name).into());
+            let (subject, predicate) = (node("urn:s"), node("urn:p"));
+            let datatype = nrese_rdf::Datatype::stored(rdf::LANG_STRING.into_owned());
+            let mut object =
+                dictionary.intern(Term::from(Literal::new_typed_literal("x", datatype)).as_ref());
+            let mut by_ids = Vec::new();
+            for _ in 0..5_000 {
+                let mut key = Vec::new();
+                super::super::triple_key([subject, predicate, object], &mut key);
+                let index = dictionary.len();
+                dictionary.restore_key(index, &key).unwrap();
+                object = TermId::new(TermKind::Triple, index);
+                by_ids.push(object);
+            }
+            let by_text = [ceiling, ceiling + 1, 5_000].map(|depth| {
+                let index = dictionary.len();
+                let key = [&[TAG_TRIPLE][..], text(depth).as_bytes()].concat();
+                dictionary.restore_key(index, &key).unwrap();
+                TermId::new(TermKind::Triple, index)
+            });
+            let mut judge = dictionary.untagged_judge();
+            for (id, depth) in [
+                (by_ids[ceiling - 1], ceiling),
+                (by_ids[ceiling], ceiling + 1),
+                (by_ids[4_999], 5_000),
+                (by_text[0], ceiling),
+                (by_text[1], ceiling + 1),
+                (by_text[2], 5_000),
+            ] {
+                assert!(judge(id), "{depth} deep is found");
+                match dictionary.decode_as_written(id) {
+                    Ok(term) => {
+                        assert!(depth <= ceiling, "{depth} deep is refused");
+                        assert_eq!(term.expect("a term").to_string(), text(depth));
+                    }
+                    Err(refused) => assert!(depth > ceiling, "{depth}: {refused}"),
+                }
+            }
+        };
+        std::thread::Builder::new()
+            .stack_size(1 << 20)
+            .spawn(checked)
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

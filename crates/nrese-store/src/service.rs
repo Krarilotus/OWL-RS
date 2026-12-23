@@ -856,9 +856,6 @@ impl StoreService {
         let converts = service.config.convert_language_strings
             && service.config.mode == StoreMode::OnDisk
             && !service.config.replica;
-        if converts {
-            crate::language_strings::forget_beyond(&service.config.data_dir, before);
-        }
         if converts && service.untagged_language_strings() > 0 {
             // Its shapes parse as deep as the kept ones, below.
             let width = rayon::current_num_threads();

@@ -579,6 +579,12 @@ impl<'e> Transaction<'e> {
         Ok(self.intern(term))
     }
 
+    /// [`Self::intern`] of what takes the place of a term the store holds, no deeper than that
+    /// one: past [`crate::Dictionary::triple_depth_limit`] where the store's own term is.
+    pub fn intern_in_place(&self, term: TermRef<'_>) -> TermId {
+        self.engine.shared.dictionary.intern_in_place(term)
+    }
+
     /// Whether this transaction takes `term` ([`Self::try_insert`]), or the refusal of a
     /// term nested too deep ([`crate::Dictionary::check_term`]), before anything of it is
     /// interned.

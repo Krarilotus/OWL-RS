@@ -17,7 +17,8 @@
 
 use nrese_rdf::vocab::rdf;
 use nrese_rdf::{
-    BaseDirection, BlankNode, Datatype, Literal, NamedNode, NamedOrBlankNode, Term, Triple,
+    BaseDirection, BlankNode, Datatype, Literal, NamedNode, NamedOrBlankNode, Term, TermTooDeep,
+    Triple,
 };
 
 /// The text a triple term has read of its own when [`decode`] boxes it, at least: `<<(` and the
@@ -43,20 +44,30 @@ pub(super) fn decode(text: &str) -> Term {
 }
 
 /// The triple term `text` writes where its innermost object is a literal of a language datatype
-/// without its tag, which [`decode`] doesn't read; `None` for any other text.
-pub(super) fn as_written(text: &str) -> Option<Term> {
-    if !text.contains(rdf::LANG_STRING.as_str()) && !text.contains(rdf::DIR_LANG_STRING.as_str()) {
+/// without its tag, which [`decode`] doesn't read; its refusal where it nests past the fixed
+/// ceiling; `None` for any other text.
+pub(super) fn as_written(text: &str) -> Option<Result<Term, TermTooDeep>> {
+    let datatypes = [rdf::LANG_STRING, rdf::DIR_LANG_STRING];
+    if !datatypes
+        .iter()
+        .any(|datatype| text.contains(datatype.as_str()))
+    {
         return None;
     }
     #[allow(clippy::disallowed_methods)] // a stored literal, read as it was stored
     let term = parse(text, |datatype| Some(Datatype::stored(datatype)))?;
-    match term.as_ref().untagged_as_plain() {
-        Some(_) => Some(term),
-        None => {
-            let_go(term);
-            None
-        }
+    let (mut object, mut depth) = (&term, 0);
+    while let Term::Triple(triple) = object {
+        (object, depth) = (&triple.object, depth + 1);
     }
+    let holds = matches!(object, Term::Literal(literal)
+        if literal.language().is_none() && datatypes.contains(&literal.datatype()));
+    let refused = nrese_rdf::check_triple_depth(depth, nrese_rdf::MAX_TRIPLE_TERM_DEPTH).err();
+    if holds && refused.is_none() {
+        return Some(Ok(term));
+    }
+    let_go(term);
+    refused.filter(|_| holds).map(Err)
 }
 
 /// The term `text` writes, a literal's datatype as `datatype` takes it, or `None`.

@@ -3,18 +3,18 @@
 //! [`StoreService::convert_language_strings`] makes them plain strings in one commit; a store
 //! opened for writing calls it before anything is served.
 //!
-//! What each changed statement was is kept in `quarantine/converted-<revision>.jsonl` of the
-//! data directory, one [`Entry`] a line, on disk before the commit of that revision is logged.
+//! What each changed statement was is kept in `quarantine/converted-<revision>-<time>.jsonl` of
+//! the data directory, one [`Entry`] a line, on disk before the commit of that revision. Nothing
+//! replaces or removes such a file: after a crash or a failed try, two can list one statement.
 //! These statements aren't quarantined: the quarantine lists only its loads' files.
 
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use nrese_engine::{
-    EncodedQuad, EngineError, NoteError, QuadPattern, ReadModel, Snapshot, Transaction,
-};
+use nrese_engine::{EncodedQuad, EngineError, QuadPattern, ReadModel, Snapshot, Transaction};
 use nrese_rdf::Quad;
 use serde::Serialize;
 
@@ -64,21 +64,23 @@ impl fmt::Display for LanguageStringConversion {
                 "{found} values in this store are {WHAT}. They stay as they are: {why}. The next open for writing tries again"
             );
         }
-        let originals = self.originals.display();
-        write!(
-            f,
-            "{converted} values in this store were {WHAT}. They are now plain strings. {joined} statements became the same as another one. The originals are in {originals}"
-        )?;
+        if converted > 0 {
+            let originals = self.originals.display();
+            write!(
+                f,
+                "{converted} values in this store were {WHAT}. They are now plain strings. {joined} statements became the same as another one. The originals are in {originals}. "
+            )?;
+        }
         if converted < found {
             write!(
                 f,
-                ". {} more are nested too deep to be written and stay",
+                "{} values are {WHAT}, in triple terms nested too deep to be written again. They stay. ",
                 found - converted
             )?;
         }
         self.shacl
             .iter()
-            .try_for_each(|shacl| write!(f, ". Against the shapes: {shacl}"))
+            .try_for_each(|shacl| write!(f, "Against the shapes: {shacl}"))
     }
 }
 
@@ -86,13 +88,13 @@ impl StoreService {
     /// How many values of the store's asserted statements are language strings without a
     /// language, or triple terms that hold one.
     pub fn untagged_language_strings(&self) -> usize {
-        self.engine().snapshot().untagged_language_strings().len()
+        self.engine().snapshot().untagged_language_strings().count()
     }
 
     /// Makes every language string without a language a plain string, in one commit that no gate
     /// refuses. The inferences are to be derived again after it, as after a bulk load. Where the
-    /// memory doesn't hold the change or the disk the originals, nothing changes and the answer
-    /// says why. Refused on a replica, which takes the change from its primary's log; nothing in
+    /// memory doesn't hold the change, the disk doesn't hold the originals or the shapes can't be
+    /// read, nothing changes and the answer says why. Refused on a replica, which takes the change from its primary's log; nothing in
     /// a store in memory, which no earlier version wrote.
     pub fn convert_language_strings(&self) -> StoreResult<LanguageStringConversion> {
         self.refuse_on_replica()?;
@@ -102,59 +104,60 @@ impl StoreService {
         }
         let mut tx = self.engine().transaction();
         let base = tx.base().clone();
-        let found = base.untagged_language_strings();
-        done.found = found.len();
-        if found.is_empty() {
+        if base.untagged_language_strings().next().is_none() {
             return Ok(done);
         }
-        let originals = match self.rewrite(&mut tx, &base, &found, &mut done) {
-            Ok(originals) if done.converted > 0 => originals,
-            Ok(_) => return Ok(done.unchanged("they are nested too deep to be written")),
-            Err(error) => return Ok(done.unchanged(error)),
-        };
-        if self.config().shacl_gate != ShaclGate::Off {
-            done.shacl = self.violations(&tx);
+        let aside = self.config().data_dir.join(DIR).join("converted.partial");
+        let written = self
+            .rewrite(&mut tx, &base, &aside, &mut done)
+            .and_then(|()| Ok(done.shacl = self.violations(&tx)?));
+        if written.is_err() || done.converted == 0 {
+            // Never the originals of anything: a full disk gets its room back.
+            let _ = fs::remove_file(&aside);
+            return Ok(match written {
+                Ok(()) => done,
+                Err(error) => LanguageStringConversion::unchanged(&base, error),
+            });
         }
         let writer = tx.writer().expect("a transaction holds the writer slot");
-        match self.invalidate_held(writer, self.ungated_receipt()) {
+        let ready = place(&aside, base.revision() + 1)
+            .map_err(Into::into)
+            .and_then(|placed| {
+                done.originals = placed;
+                self.invalidate_held(writer, self.ungated_receipt())
+            });
+        match ready {
             Ok(Some(withheld)) => tx.vouch(withheld),
             Ok(None) => {}
-            Err(error) => return Ok(done.unchanged(error)),
+            Err(error) => return Ok(LanguageStringConversion::unchanged(&base, error)),
         }
-        let dir = originals.dir.clone();
-        tx.note_commit(Box::new(move |revision| originals.place(revision)));
-        match tx.commit() {
-            Ok(summary) => done.originals = dir.join(name(summary.revision)),
-            Err(EngineError::CommitNoteRefused(error)) => return Ok(done.unchanged(error)),
-            Err(error) => return Err(error.into()),
-        }
+        tx.commit()?;
         Ok(done)
     }
 
-    /// Changes in `tx` the statements of `base` whose objects are `found`, each kept in the
-    /// originals first.
+    /// Changes in `tx` the statements of `base` that hold such a value, each written to the
+    /// originals `aside` first.
     fn rewrite(
         &self,
         tx: &mut Transaction<'_>,
         base: &Snapshot,
-        found: &[nrese_engine::TermId],
+        aside: &Path,
         done: &mut LanguageStringConversion,
-    ) -> StoreResult<Originals> {
+    ) -> StoreResult<()> {
         tx.charge_pending_to(self.operation_memory())?;
-        let originals = Originals::begin(&self.config().data_dir)?;
-        let mut out = BufWriter::new(File::create(&originals.aside)?);
-        for &object in found {
-            let was = base.decode_as_written(object);
-            let Some((was, now)) = was.and_then(|was| {
-                let now = was.as_ref().untagged_as_plain()?;
-                Some((was, now))
-            }) else {
+        nrese_engine::place::create_dir_all(aside.parent().expect("in the data directory"))?;
+        let mut out = BufWriter::new(File::create(aside)?);
+        for object in base.untagged_language_strings() {
+            done.found += 1;
+            let was = match base.decode_as_written(object) {
+                Err(EngineError::TermTooDeep(_)) => continue,
+                was => was?,
+            };
+            let plain = |was: nrese_rdf::Term| Some((was.as_ref().untagged_as_plain()?, was));
+            let Some((now, was)) = was.and_then(plain) else {
                 continue;
             };
-            let id = match tx.try_intern(now.as_ref()) {
-                Err(EngineError::TermTooDeep(_)) => continue,
-                id => id?,
-            };
+            let id = tx.intern_in_place(now.as_ref());
             done.converted += 1;
             let pattern = QuadPattern {
                 object: Some(object),
@@ -168,14 +171,11 @@ impl StoreService {
                     EngineError::Corruption("a statement's term isn't in the dictionary".to_owned())
                 })?;
                 let line = |object: &nrese_rdf::Term| {
-                    let object = object.clone();
-                    format!(
-                        "{} .",
-                        Quad {
-                            object,
-                            ..decoded.clone()
-                        }
-                    )
+                    let quad = Quad {
+                        object: object.clone(),
+                        ..decoded.clone()
+                    };
+                    format!("{quad} .")
                 };
                 let entry = Entry {
                     was: line(&was),
@@ -188,92 +188,53 @@ impl StoreService {
             }
         }
         out.flush()?;
-        out.get_ref().sync_all()?;
-        Ok(originals)
+        Ok(out.get_ref().sync_all()?)
     }
 
-    /// What the change in `tx` introduces against the shapes, or why that isn't known.
-    fn violations(&self, tx: &Transaction<'_>) -> Option<String> {
+    /// What the change in `tx` introduces against the shapes, where the SHACL gate is on.
+    fn violations(&self, tx: &Transaction<'_>) -> StoreResult<Option<String>> {
+        if self.config().shacl_gate == ShaclGate::Off {
+            return Ok(None);
+        }
         let resources = nrese_sparql::Resources {
             memory: self.envelope(None),
             ..Default::default()
         };
         let shapes = &self.config().shapes_graph;
-        match introduced(tx, shapes, &resources, &MutationTicket::new(), None) {
-            Ok(Introduced::Checked(report, _) | Introduced::Unchecked(_, Some((report, _)))) => {
-                (!report.conforms()).then(|| reported(report))
-            }
-            Ok(Introduced::Unchecked(_, None)) => None,
-            Err(error) => Some(format!("not checked ({error})")),
-        }
+        let report = match introduced(tx, shapes, &resources, &MutationTicket::new(), None)? {
+            Introduced::Checked(report, _) | Introduced::Unchecked(_, Some((report, _))) => report,
+            Introduced::Unchecked(_, None) => return Ok(None),
+        };
+        Ok((!report.conforms()).then(|| reported(report)))
     }
 }
 
 impl LanguageStringConversion {
-    /// The answer where nothing was changed, because of `why`.
-    fn unchanged(self, why: impl fmt::Display) -> Self {
+    /// The answer where nothing of `base` was changed, because of `why`.
+    fn unchanged(base: &Snapshot, why: impl fmt::Display) -> Self {
         Self {
-            found: self.found,
+            found: base.untagged_language_strings().count(),
             unconverted: Some(why.to_string()),
             ..Self::default()
         }
     }
 }
 
-/// The originals of one conversion: written aside, then placed by its commit's note. Dropped
-/// before that, they leave nothing.
-struct Originals {
-    dir: PathBuf,
-    aside: PathBuf,
-}
-
-impl Originals {
-    fn begin(data_dir: &Path) -> io::Result<Self> {
-        let dir = data_dir.join(DIR);
-        nrese_engine::place::create_dir_all(&dir)?;
-        let aside = dir.join("converted.partial");
-        Ok(Self { dir, aside })
+/// Names the originals written `aside` for the commit of `revision`, durably, by a name no file
+/// has. The caller holds the writer slot, so no other conversion takes it meanwhile.
+fn place(aside: &Path, revision: u64) -> io::Result<PathBuf> {
+    let dir = aside.parent().expect("in the data directory");
+    let time = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let stem = format!("converted-{revision:020}-{}", time.as_millis());
+    let mut placed = dir.join(format!("{stem}.jsonl"));
+    let mut taken = 0;
+    while placed.try_exists()? {
+        taken += 1;
+        placed = dir.join(format!("{stem}-{taken}.jsonl"));
     }
-
-    /// Names the file for `revision`, durably. Refused, the file is gone and the log as it was.
-    fn place(self, revision: u64) -> Result<(), NoteError> {
-        let placed = self.dir.join(name(revision));
-        nrese_engine::place::rename(&self.aside, &placed)
-            .and_then(|()| nrese_engine::place::sync_dir(&self.dir))
-            .map_err(|error| match fs::remove_file(&placed) {
-                Err(left) if left.kind() != io::ErrorKind::NotFound => NoteError::Unknown(error),
-                _ => NoteError::Refused(error),
-            })
-    }
-}
-
-impl Drop for Originals {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.aside);
-        // Only where nothing else is in it.
-        let _ = fs::remove_dir(&self.dir);
-    }
-}
-
-fn name(revision: u64) -> String {
-    format!("converted-{revision:020}.jsonl")
-}
-
-/// Removes the originals of conversions past `recovered`, the revision a store opened at: their
-/// commits aren't in it, so it still holds what they name, and a later commit takes the revision.
-pub(crate) fn forget_beyond(data_dir: &Path, recovered: u64) {
-    let Ok(files) = fs::read_dir(data_dir.join(DIR)) else {
-        return;
-    };
-    for file in files.flatten() {
-        let of = file.file_name().to_str().and_then(|name| {
-            let revision = name.strip_prefix("converted-")?.strip_suffix(".jsonl")?;
-            revision.parse::<u64>().ok()
-        });
-        if of.is_some_and(|revision| revision > recovered)
-            && let Err(error) = crate::metadata::remove(&file.path())
-        {
-            tracing::warn!(file = %file.path().display(), %error, "the originals of a conversion that wasn't committed couldn't be removed");
-        }
-    }
+    nrese_engine::place::rename(aside, &placed)?;
+    nrese_engine::place::sync_dir(dir)?;
+    Ok(placed)
 }

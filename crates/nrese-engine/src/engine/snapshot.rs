@@ -2027,34 +2027,20 @@ impl Snapshot {
 
     /// The objects of asserted statements that are a literal RDF doesn't have, or a triple term
     /// that holds one: `"x"^^rdf:langString` and `"x"^^rdf:dirLangString`, without the language
-    /// tag their datatypes need, which an earlier version stored. Sorted. For a published
-    /// snapshot.
-    ///
-    /// Two seeks where no asserted statement has a typed literal or a triple term as its object;
-    /// else a parallel pass over the dictionary's keys, and a seek for each entry it finds.
-    pub fn untagged_language_strings(&self) -> Vec<TermId> {
-        let all = QuadPattern::all();
-        let may_hold = [crate::TermKind::TypedLiteral, crate::TermKind::Triple]
+    /// tag their datatypes need, which an earlier version stored. Each once, found as the walk
+    /// goes: over the statements in object order, those with a typed literal or a triple term as
+    /// their object only. For a published snapshot.
+    pub fn untagged_language_strings(&self) -> impl Iterator<Item = TermId> + use<'_> {
+        let (mut judge, mut last) = (self.underlying().untagged_judge(), None);
+        [crate::TermKind::TypedLiteral, crate::TermKind::Triple]
             .into_iter()
-            .any(|kind| {
-                let (low, high) = TermId::kind_range(kind);
+            .filter_map(move |kind| {
+                let ((low, high), all) = (TermId::kind_range(kind), QuadPattern::all());
                 self.scan_range_in(ReadModel::Asserted, &all, Permutation::Ospg, low, high)
-                    .is_none_or(|mut quads| quads.next().is_some())
-            });
-        if !may_hold {
-            return Vec::new();
-        }
-        let mut found = self
-            .underlying()
-            .untagged_language_strings(self.shared_bound());
-        found.retain(|&object| {
-            let pattern = QuadPattern {
-                object: Some(object),
-                ..all
-            };
-            self.exists_in(ReadModel::Asserted, &pattern)
-        });
-        found
+            })
+            .flatten()
+            .map(|quad| quad.object)
+            .filter(move |&object| last.replace(object) != Some(object) && judge(object))
     }
 
     /// Exact number of quads [`scan_range_in`](Self::scan_range_in) yields.
@@ -2871,9 +2857,10 @@ impl Snapshot {
         self.underlying().text_order_ready()
     }
 
-    /// [`Self::decode`] of an entry [`Self::untagged_language_strings`] found: a triple term an
-    /// early version keyed by its text comes back as the triple term, not as that text.
-    pub fn decode_as_written(&self, id: TermId) -> Option<Term> {
+    /// [`Self::decode`] of an object [`Self::untagged_language_strings`] found, a triple term an
+    /// early version keyed by its text included. One nested deeper than any triple term can be
+    /// written ([`nrese_rdf::MAX_TRIPLE_TERM_DEPTH`]) is refused.
+    pub fn decode_as_written(&self, id: TermId) -> EngineResult<Option<Term>> {
         self.underlying().decode_as_written(id)
     }
 
