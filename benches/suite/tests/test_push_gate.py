@@ -2077,7 +2077,8 @@ class SuitePython(unittest.TestCase):
                                 newline="\n")
             stand_in.chmod(0o755)
             self.path = f"{stand_in.parent}{os.pathsep}{self.path}"
-        self.command = [BASH, "-c", '. scripts/lib/suite-python.sh && suite_python "$@"', "-",
+        # HOOK, where set: a file of functions the shell takes first, to look on.
+        self.command = [BASH, "-c", '. "${HOOK:-/dev/null}" && . scripts/lib/suite-python.sh && suite_python "$@"', "-",
                         self.cache.as_posix(), requirements.as_posix(), self.host.as_posix()]
         digest = subprocess.run(["git", "hash-object", str(requirements)], capture_output=True, text=True,
                                 check=True).stdout.strip()
@@ -2092,6 +2093,10 @@ class SuitePython(unittest.TestCase):
         return subprocess.run([*self.command, *runtime], cwd=ROOT, capture_output=True, text=True, timeout=60,
                               env=self.environment(**extra))
 
+    def assert_used_now(self, entry: Path, since: float):
+        """ENTRY's mark says that it was used between SINCE and now, in whole seconds."""
+        self.assertTrue(int(since) <= int((entry / ".last-used").read_text()) <= time.time(), "SPEC tools-marked")
+
     def left(self) -> list:
         """The environments in the cache, whole or half."""
         return sorted(p.name for p in self.cache.glob("py-*"))
@@ -2101,12 +2106,49 @@ class SuitePython(unittest.TestCase):
         self.assertNotEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertIn("the suite's Python packages didn't install", done.stderr)
         self.assertEqual(self.left(), [], "SPEC suite-python: a failed install leaves no environment, whole or half")
+        began = time.time()
         done = self.made()
         self.assertEqual((done.returncode, Path(done.stdout.strip())), (0, self.env / "bin"), done.stderr)
         self.assertEqual(self.left(), [self.env.name], "SPEC suite-python: the environment, moved into place")
+        self.assert_used_now(self.env, began)  # whoever takes it, the first too, marks it as used
+        (self.env / ".last-used").write_text("1\n")
+        began = time.time()
         made_once = self.seen.read_text()
         self.assertEqual((self.made().stdout.strip(), self.seen.read_text()), (done.stdout.strip(), made_once),
                          "SPEC suite-python: an environment there is used as it is, never made again")
+        self.assert_used_now(self.env, began)
+
+    def test_an_entrys_mark_is_whole_at_every_moment_or_the_entry_isnt_handed_out(self):
+        """Spec (23 Dec 2026: the gates' sweep reads a mark at any moment, and takes an empty or missing one for the
+        folder's own date): while a job renews the mark of an environment 30 days old, it is whole before and after
+        each write and move (HOOK's echo and mv look). One that can't be written gives no environment and says
+        why; an environment gone meanwhile is made again."""
+        self.assertEqual(self.made().returncode, 0)
+        mark, looks, hook = self.env / ".last-used", self.root / "looks", self.root / "hook.sh"
+        mark.write_text(f"{int(time.time())}\n")
+        os.utime(self.env, (time.time() - 30 * 86400,) * 2)
+        hook.write_text('look() { if [ -s "$MARK" ]; then builtin echo whole; else builtin echo torn; fi >> "$LOOKS"; }\n'
+                        'echo() { look; builtin echo "$@"; }\nmv() { look; command mv "$@"; local s=$?; look; return $s; }\n',
+                        newline="\n")
+        watched = {"HOOK": hook.as_posix(), "MARK": mark.as_posix(), "LOOKS": looks.as_posix()}
+        with self.subTest("whole while it is renewed"):
+            done = self.made(**watched)
+            self.assertEqual((done.returncode, set(looks.read_text().split())), (0, {"whole"}),
+                             f"SPEC mark-whole\n{done.stderr}")
+        mark.unlink()
+        mark.mkdir()  # nothing can be written there
+        with self.subTest("it can't be written"):
+            done = self.made()
+            self.assertEqual((done.returncode, done.stdout, "can't be marked" in done.stderr), (1, "", True),
+                             f"SPEC mark-or-nothing\n{done.stderr}")
+            self.assertEqual(self.left(), [self.env.name], "SPEC mark-or-nothing: and nothing is left beside it")
+        mark.rmdir()
+        hook.write_text('mv() { [ -e "$LOOKS" ] || { : > "$LOOKS"; rm -rf "${MARK%/*}"; }; command mv "$@"; }\n', newline="\n")
+        looks.unlink()
+        self.seen.unlink()
+        done = self.made(**watched)
+        self.assertEqual((done.returncode, self.seen.read_text(), self.left()), (0, "-m venv\n-m pip\n", [self.env.name]),
+                         f"SPEC mark-gone\n{done.stderr}")
 
     def test_a_job_that_waited_for_the_lock_uses_the_environment_made_meanwhile(self):
         """A job that found no environment removed the one another job
@@ -2133,6 +2175,7 @@ class SuitePython(unittest.TestCase):
         """A job killed while making one left its `.partial-*`, which
         nothing removed (no cache sweep runs on Windows)."""
         (self.cache / f"{self.env.name}.partial-a1b2c3" / "Lib").mkdir(parents=True)
+        (self.cache / f"{self.env.name}.partial-d4e5f6").write_text("")  # a mark it was writing
         (self.env / "Lib").mkdir(parents=True)  # and one without a Python, no environment
         done = self.made()
         self.assertEqual((done.returncode, Path(done.stdout.strip())), (0, self.env / "bin"), done.stderr)
@@ -2210,10 +2253,13 @@ class SuitePython(unittest.TestCase):
                          f"SPEC suite-python: nothing of it is left\n{done.stderr}")
         url = "https://api.nuget.org/v3-flatcontainer/python/3.13.3/python.3.13.3.nupkg\n"
         for attempt in ("fetched", "there"):
+            began = time.time()
             done = windows(sha)
             self.assertEqual((done.returncode, Path(done.stdout.strip())), (0, python),
                              f"SPEC suite-python: python.org's package, {attempt}\n{done.stderr}")
             self.assertEqual(self.seen.read_text(), url * 2, f"SPEC suite-python: fetched once ({attempt})")
+            self.assert_used_now(python.parents[1], began)
+            (python.parents[1] / ".last-used").write_text("1\n")
         python.write_text("#!/bin/sh\necho 3.12.0\n", newline="\n")  # no longer the declared build
         done = windows(sha)
         self.assertEqual((done.returncode, self.seen.read_text().count(url)), (0, 3),
