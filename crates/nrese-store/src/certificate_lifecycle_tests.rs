@@ -2404,3 +2404,62 @@ fn a_commit_in_quarantine_that_equates_two_literals_is_never_told_complete() {
     }
     cells.finish();
 }
+
+/// The errors this thread logs that tell a quarantine.
+#[derive(Clone, Default)]
+struct Told(Arc<Mutex<Vec<String>>>);
+
+impl tracing::field::Visit for Told {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        let text = format!("{value:?}");
+        if field.name() == "message" && text.contains("in quarantine") {
+            self.0.lock().unwrap().push(text);
+        }
+    }
+}
+
+impl tracing::Subscriber for Told {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() == tracing::Level::ERROR
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        event.record(&mut self.clone());
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// Spec: a rebuild that publishes a clash tells the quarantine once, of what it published,
+/// though a commit has repaired the data before it says so.
+#[test]
+fn a_rebuild_tells_the_quarantine_it_published_whatever_follows_it() {
+    let store = Arc::new(StoreService::new(StoreConfig::in_memory()).unwrap());
+    let writer = pipeline(&store, ReasoningMode::Owl2Rl);
+    load(&store, ":A owl:disjointWith :B . :x a :A . :x a :B .");
+    let repaired = Arc::new(Mutex::new(false));
+    let (repairing, record) = (Arc::clone(&store), Arc::clone(&repaired));
+    hooks::AFTER_REBUILD.set(Some(Box::new(move || {
+        assert!(repairing.is_quarantined(), "setup: a quarantine");
+        let repair = format!("{PREFIXES} DELETE DATA {{ :x a :B }}");
+        writer.execute_update_str(&repair).expect("repaired");
+        *record.lock().unwrap() = !repairing.is_quarantined();
+    })));
+    let told = Told::default();
+    tracing::subscriber::with_default(told.clone(), || store.rematerialise(Ruleset::Owl2Rl))
+        .expect("rebuilt");
+    assert!(*repaired.lock().unwrap(), "setup: repaired meanwhile");
+    let told = told.0.lock().unwrap();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("the data is inconsistent"), "{told:?}");
+}

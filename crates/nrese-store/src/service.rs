@@ -4410,6 +4410,8 @@ impl StoreService {
             .map_err(|source| crate::StoreError::InferencesNotRecorded(Box::new(source)))?;
         self.engine.notify_publication();
         drop(finished);
+        #[cfg(test)]
+        hooks::run(&hooks::AFTER_REBUILD);
         tracing::info!(
             ruleset = %rules.name(),
             revision = summary.revision,
@@ -4761,6 +4763,8 @@ pub(crate) mod hooks {
         pub(crate) static AFTER_QL_MEMORY_RELEASE: Hook = const { RefCell::new(None) };
         /// A rematerialisation has published its inferences and is about to certify them.
         pub(crate) static AFTER_PUBLICATION: Hook = const { RefCell::new(None) };
+        /// A rematerialisation has let the writer slot go and is about to say what it found.
+        pub(crate) static AFTER_REBUILD: Hook = const { RefCell::new(None) };
         /// A write has published and is about to return or refresh its shapes count.
         pub(crate) static AFTER_WRITE_PUBLICATION: Hook = const { RefCell::new(None) };
         /// A replica's log apply has passed a record's stop check and is about to publish it.

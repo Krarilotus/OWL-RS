@@ -215,6 +215,33 @@ async fn a_rebuild_tells_no_quarantine_where_the_store_stays_ready() -> TestResu
     Ok(())
 }
 
+/// Spec: a read replica is never in quarantine, so its start tells none: also over the store of
+/// a former primary that was in one.
+#[tokio::test]
+async fn a_replica_over_a_quarantined_primarys_store_tells_no_quarantine() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let start = |replica| {
+        let config = StoreConfig {
+            replica,
+            ..StoreConfig::on_disk(dir.path())
+        };
+        let reasoner = ReasonerConfig::for_mode(ReasoningMode::Owl2Rl);
+        test_state_with_store_config(config, PolicyConfig::default(), reasoner)
+    };
+    {
+        let primary = start(false)?;
+        unreasoned(primary.store(), CLASH);
+        let rules = nrese_reasoner::rulesets::Ruleset::Owl2Rl;
+        primary.store().rematerialise(rules)?;
+        assert!(primary.store().is_quarantined(), "setup");
+    }
+    let (log, _guard) = Log::start();
+    let replica = start(true)?;
+    assert!(!replica.store().is_quarantined(), "setup");
+    assert_eq!(log.lines(), Vec::<String>::new());
+    Ok(())
+}
+
 /// Spec: a repository whose rules change to ones under which it is in quarantine is told so
 /// once, by the change.
 #[tokio::test]
