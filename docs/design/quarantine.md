@@ -62,16 +62,18 @@ A record (`QuarantinedStatement`, one JSON line):
 | `reason` | the parser's message |
 | `format` | the file's format, as its extension |
 | `text` | the statement verbatim; `truncated` past 1 MiB, `not_utf8` where its bytes aren't UTF-8 (then lossy) |
-| `context` | what was in effect: `@base`/`@prefix` lines (Turtle, TriG); the document type, where it declares entities, and the `rdf:RDF` start tag (RDF/XML); the document's `@context` (JSON-LD). An RDF/XML or JSON-LD one past 1 MiB is left out, and the record `truncated` |
+| `context` | what was in effect: `@base`/`@prefix` lines (Turtle, TriG); the document type, where it declares entities, and the `rdf:RDF` start tag (RDF/XML); the document's `@context` (JSON-LD). An RDF/XML or JSON-LD one past 1 MiB is left out, as is any once the contexts of the load's records together would pass 256 MiB, and the record `truncated` |
 | `graph` | its TriG block's graph |
 | `target` | the load's graph for a triple format (none: the default graph) |
 | `base` | the base IRI the file was read with |
 | `blank_nodes` | the prefix the load gave its blank-node labels |
 
 With `context`, `graph`, `target` and `base` the text reads on its own, into the place the
-load would have put it. A record with its context left out takes a fix that brings its own;
-so does an RDF/XML or JSON-LD record of an earlier version, which has no text, context or
-line.
+load would have put it; a JSON-LD text without a context is read as an array's one element,
+which it was. A record with its context left out takes a fix that brings its own; so does an
+RDF/XML or JSON-LD record of an earlier version, which has no text, context or line. In
+JSON-LD the fix for these, and for any `truncated` record without a context, is a whole
+document.
 
 ## 3. Where it is kept
 
@@ -150,7 +152,8 @@ Repairs (`Repair`), on request only:
 
 - `percent-encode-iris`: inside `<…>`, a `%` that starts no escape becomes `%25`, and a
   character IRIs can't hold (space, `"`, `{`, `}`, `|`, `^`, `` ` ``, controls) its
-  percent-encoded UTF-8; strings and comments stay as they are. The Claros case.
+  percent-encoded UTF-8; strings and comments stay as they are. The Claros case. Refused
+  for RDF/XML and JSON-LD, which don't write IRIs so.
 
 Blank nodes: the load gave its labels a prefix (`blank_nodes`), so the statement's
 `_:b1` is the store's `_:<prefix>b1`. The pipeline's payloads get fresh blank nodes

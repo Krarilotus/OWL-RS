@@ -47,6 +47,9 @@ const PARTIAL: &str = "partial";
 pub const EXAMPLES: usize = 5;
 /// The longest text kept of one statement; a longer one is kept truncated, and marked so.
 const MAX_TEXT: u64 = nrese_rdf_io::MAX_STATEMENT_TEXT as u64;
+/// The most the contexts of one load's records take together: each record has its own copy,
+/// so a file's errors would otherwise multiply its `@context` or prefixes without end.
+const MAX_CONTEXTS: u64 = 256 << 20;
 /// Quarantined statements logged one by one (the rest are only counted).
 const LOGGED: u64 = 20;
 
@@ -96,8 +99,8 @@ pub struct QuarantinedStatement {
     /// and JSON-LD written before their text was kept have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
-    /// The text is the first `MAX_TEXT` bytes of a longer statement, or an RDF/XML or JSON-LD
-    /// `context` longer than that was left out.
+    /// The text is the first `MAX_TEXT` bytes of a longer statement, or its `context` was left
+    /// out: an RDF/XML or JSON-LD one longer than that, or any past `MAX_CONTEXTS`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub truncated: bool,
     /// The statement's bytes aren't UTF-8: `text` has replacement characters for them.
@@ -159,7 +162,8 @@ pub enum Outcome {
 pub enum Repair {
     /// Inside IRIs (`<…>`): a `%` that starts no escape becomes `%25`, and a character
     /// IRIs can't hold (space, `"`, `{`, `}`, `|`, `^`, `` ` ``, controls) its
-    /// percent-encoded UTF-8. Strings and comments stay as they are.
+    /// percent-encoded UTF-8. Strings and comments stay as they are. Refused for RDF/XML and
+    /// JSON-LD, which don't write IRIs so.
     PercentEncodeIris,
 }
 
@@ -217,8 +221,8 @@ pub struct QuarantineItem {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Readmission {
     /// The statement to admit in place of the quarantined text (a fix); its context, graph
-    /// and base still apply. Needed where the statement wasn't kept whole; one whose context
-    /// was left out brings its own.
+    /// and base still apply. Needed where the statement wasn't kept whole. For a JSON-LD record
+    /// that is `truncated` without a context, a whole document.
     pub text: Option<String>,
     /// Applied to the text, in order.
     pub repairs: Vec<Repair>,
@@ -704,6 +708,19 @@ impl Quarantine {
                     statement.format
                 ))
             })?;
+        if let Some(repair) = request.repairs.first()
+            && matches!(
+                format,
+                GraphResultFormat::RdfXml | GraphResultFormat::JsonLd
+            )
+        {
+            return Err(StoreError::Quarantine(format!(
+                "quarantined statement {id}: the repair {} is for IRIs in <…>, which {} doesn't \
+                 have; give the text to admit",
+                repair.name(),
+                format.rdf_format().name()
+            )));
+        }
         let kept = match (&request.text, &statement.text) {
             (Some(text), _) => text.clone(),
             (None, Some(text)) if !statement.truncated && !statement.not_utf8 => text.clone(),
@@ -726,6 +743,10 @@ impl Quarantine {
             GraphResultFormat::RdfXml => format!("{context}{body}{}", rdf_end_tag(context)),
             GraphResultFormat::JsonLd if !context.is_empty() => {
                 format!("{{\"@context\": {context}, \"@graph\": [{body}]}}")
+            }
+            // An array's element, which alone would be read as a document.
+            GraphResultFormat::JsonLd if statement.text.is_some() && !statement.truncated => {
+                format!("[{body}]")
             }
             _ => format!("{context}{body}"),
         };
@@ -786,6 +807,9 @@ impl Quarantine {
         let (millis, sequence) = tests::CLOCK_AND_SEQUENCE
             .take()
             .unwrap_or((millis, sequence));
+        let contexts_bound = MAX_CONTEXTS;
+        #[cfg(test)]
+        let contexts_bound = tests::CONTEXTS_BOUND.take().unwrap_or(contexts_bound);
         let mut load = format!("{millis}-{sequence}");
         if self.dir.is_some() {
             // Opening the store inventories all surviving load files. The process-wide
@@ -809,6 +833,7 @@ impl Quarantine {
             },
             blank_nodes,
             count: AtomicU64::new(0),
+            contexts_bound,
             inner: Mutex::default(),
         }
     }
@@ -980,16 +1005,16 @@ fn now() -> u64 {
         .as_secs()
 }
 
-/// The end tag of the `rdf:RDF` element an RDF/XML record's `context` opens, if it does: its
-/// start tag stands after the document type.
+/// The end tag of the `rdf:RDF` element an RDF/XML record's `context` opens: its start tag is
+/// at the last `<`, which no attribute can hold. None after a document type alone, which ends
+/// its line.
 fn rdf_end_tag(context: &str) -> String {
-    let start = context.rsplit_once("]>\n").map_or(context, |(_, tag)| tag);
-    match start.strip_prefix('<') {
-        Some(tag) => {
+    match context.rsplit_once('<') {
+        Some((_, tag)) if !context.ends_with('\n') => {
             let name = tag.split([' ', '\t', '\r', '\n', '>']).next();
             format!("</{}>", name.unwrap_or_default())
         }
-        None => String::new(),
+        _ => String::new(),
     }
 }
 
@@ -1206,6 +1231,8 @@ pub(crate) struct Collector<'q> {
     target: Option<String>,
     blank_nodes: String,
     count: AtomicU64,
+    /// [`MAX_CONTEXTS`].
+    contexts_bound: u64,
     inner: Mutex<Collecting>,
 }
 
@@ -1218,6 +1245,8 @@ struct Collecting {
     /// The load's files, open for the text of their statements, and the last position whose
     /// line was counted there.
     sources: HashMap<usize, (File, TextPosition)>,
+    /// The bytes of the contexts kept.
+    contexts: u64,
     /// The first statements in the files' order, by file and offset.
     examples: Vec<((usize, u64), QuarantinedStatement)>,
 }
@@ -1268,12 +1297,14 @@ impl Collector<'_> {
             }
         };
         let mut context = skipped.map_or("", |s| s.context.as_str());
-        // Part of one of these reads as nothing.
-        if context.len() as u64 > MAX_TEXT
-            && matches!(source.format, RdfFormat::RdfXml | RdfFormat::JsonLd)
+        let length = context.len() as u64;
+        // Left out whole: part of an RDF/XML or JSON-LD one reads as nothing.
+        if length > MAX_TEXT && matches!(source.format, RdfFormat::RdfXml | RdfFormat::JsonLd)
+            || inner.contexts + length > self.contexts_bound
         {
             (context, truncated) = ("", true);
         }
+        inner.contexts += context.len() as u64;
         let placed = error.knows_lines() || skipped.is_some();
         let statement = QuarantinedStatement {
             id: format!("{}.{file}.{}", self.load, start.offset),
