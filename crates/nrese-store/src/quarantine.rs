@@ -1038,6 +1038,18 @@ fn move_to(file: &mut File, at: &mut TextPosition, offset: u64) -> io::Result<()
     Ok(())
 }
 
+/// Where a text of at most `longest` of `bytes` ends: there, or before the character that
+/// starts before it and ends past it. Bytes that aren't UTF-8 are no character.
+fn cut(bytes: &[u8], longest: u64) -> usize {
+    let end = longest.min(bytes.len() as u64) as usize;
+    let crosses = |&at: &usize| {
+        let valid = bytes[at..].utf8_chunks().next().map(|chunk| chunk.valid());
+        let first = valid.and_then(|valid| valid.chars().next());
+        first.is_some_and(|first| at + first.len_utf8() > end)
+    };
+    (end.saturating_sub(3)..end).find(crosses).unwrap_or(end)
+}
+
 /// The payload format a statement of `format` is admitted in.
 fn payload_format(format: RdfFormat) -> Option<GraphResultFormat> {
     Some(match format {
@@ -1301,14 +1313,10 @@ impl Collector<'_> {
                 let length = skipped.span.end.offset.saturating_sub(start.offset);
                 let mut bytes = Vec::new();
                 reader.seek(SeekFrom::Start(start.offset))?;
-                reader.take(length.min(longest)).read_to_end(&mut bytes)?;
-                // A character the cut falls into is left out: its bytes aren't bad ones.
-                if length > longest
-                    && let Err(error) = std::str::from_utf8(&bytes)
-                    && error.error_len().is_none()
-                {
-                    bytes.truncate(error.valid_up_to());
-                }
+                // With what a character that starts before the cut can have after it.
+                let read = length.min(longest.saturating_add(3));
+                reader.take(read).read_to_end(&mut bytes)?;
+                bytes.truncate(cut(&bytes, longest));
                 let (text, not_utf8) = match String::from_utf8(bytes) {
                     Ok(text) => (text, false),
                     Err(error) => (String::from_utf8_lossy(error.as_bytes()).into_owned(), true),
@@ -2185,17 +2193,23 @@ mod tests {
     #[test]
     fn a_text_cut_inside_a_character_ends_before_it() {
         let dir = tempfile::tempdir().unwrap();
-        let bad_byte = [&b"<ur\xff:a"[..], "é> bad .\n".as_bytes()].concat();
-        let files = [
-            ("a.nt", "<urn:aé> bad .\n".as_bytes()),
-            ("b.nt", "<ur:aé> bad .\n".as_bytes()),
-            ("c.nt", &bad_byte[..]),
+        // The text kept is cut after the seventh byte.
+        let lines: [(&[u8], &str, bool); 5] = [
+            // The first of two bytes of `é`; the second; the third of four.
+            ("<urn:aé> bad .\n".as_bytes(), "<urn:a", false),
+            ("<ur:aé> bad .\n".as_bytes(), "<ur:aé", false),
+            ("<u:a😀> bad .\n".as_bytes(), "<u:a", false),
+            // Inside `é`, after a byte that isn't UTF-8.
+            (b"<ur\xff:a\xc3\xa9> bad .\n", "<ur\u{fffd}:a", true),
+            // The start of a character that doesn't go on: a byte that isn't UTF-8.
+            (b"<urn:a\xc3(> bad .\n", "<urn:a\u{fffd}", true),
         ];
-        let files = files.map(|(name, line)| {
-            let path = dir.path().join(name);
+        let mut files = Vec::new();
+        for (n, (line, ..)) in lines.iter().enumerate() {
+            let path = dir.path().join(format!("{n}.nt"));
             fs::write(&path, line).unwrap();
-            path
-        });
+            files.push(path);
+        }
         let store = crate::StoreService::new(crate::StoreConfig {
             quarantine_text_bytes: 7,
             ..crate::StoreConfig::in_memory()
@@ -2203,7 +2217,7 @@ mod tests {
         .unwrap();
         store
             .bulk_load(&crate::BulkLoadRequest {
-                files: files.to_vec(),
+                files,
                 replace: false,
                 graph: crate::GraphTarget::DefaultGraph,
                 invalid: None,
@@ -2216,16 +2230,7 @@ mod tests {
             .map(|item| &item.statement)
             .map(|s| (s.text.as_deref().unwrap(), s.truncated, s.not_utf8))
             .collect();
-        assert_eq!(
-            kept,
-            [
-                // The seventh byte is the first of `é`, then its second.
-                ("<urn:a", true, false),
-                ("<ur:aé", true, false),
-                // A byte that isn't UTF-8 before a cut inside `é`.
-                ("<ur\u{fffd}:a\u{fffd}", true, true),
-            ]
-        );
+        assert_eq!(kept, lines.map(|(_, text, bad)| (text, true, bad)));
     }
 
     /// A load of one invalid statement: it publishes nothing.
