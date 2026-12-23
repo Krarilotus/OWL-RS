@@ -96,8 +96,9 @@ pub fn from_config(
     let mut settings = RepositorySettings::default();
     let mut repository = None;
     let mut sail_types = Vec::new();
-    let mut ruleset = None;
+    let (mut ruleset, mut ruleset_file) = (None, None);
     let (mut inline_rules, mut rules_format) = (None, None);
+    let is_file = |name: &str| name.trim().to_ascii_lowercase().ends_with(".pie");
     for quad in quads {
         let Some(value) = text(&quad.object) else {
             continue;
@@ -118,9 +119,19 @@ pub fn from_config(
                 repository = Some(&quad.subject);
             }
             "sail.type" | "sailType" => sail_types.push(value),
-            "ruleset" => ruleset = Some(value),
+            "ruleset" => {
+                ruleset = Some(value);
+                ruleset_file = ruleset_file.or(ruleset.filter(|name| is_file(name)));
+            }
             _ => {}
         }
+    }
+    // Two sets of rules, wherever they stand, and before any file is looked for.
+    if let (Some(path), Some(_)) = (ruleset_file, inline_rules) {
+        return Err(format!(
+            "the configuration gives two sets of rules, the ruleset file '{}' and nrc:rules, and a repository has one: put them into one, or name a ruleset (such as owl2-rl) for nrc:rules to join",
+            path.trim()
+        ));
     }
     // The repository's label, else the first label.
     let labels = quads
@@ -135,17 +146,11 @@ pub fn from_config(
             _ => None,
         });
     // A GraphDB ruleset file: the whole program.
-    if let Some(path) = ruleset.filter(|name| name.trim().to_ascii_lowercase().ends_with(".pie")) {
+    if let Some(path) = ruleset.filter(|name| is_file(name)) {
         // Refused here, on the value that would be read: whether the file exists, and why it
         // couldn't be read, is never told.
         if files == RulesetFile::Refuse {
             return Err("this route reads no ruleset file".to_owned());
-        }
-        if inline_rules.is_some() {
-            return Err(format!(
-                "the configuration gives two sets of rules, the ruleset file '{}' and nrc:rules, and a repository has one: put them into one, or name a ruleset (such as owl2-rl) for nrc:rules to join",
-                path.trim()
-            ));
         }
         let path = std::path::Path::new(path.trim());
         let text = std::fs::read_to_string(path)
