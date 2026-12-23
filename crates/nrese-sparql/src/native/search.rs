@@ -69,6 +69,7 @@ use std::collections::HashMap;
 
 use nrese_engine::{GraphSelector, QuadPattern, TermId, TextQuery, TextScope};
 use nrese_rdf::{Literal, NamedNode, Term, Variable, vocab::rdf};
+use nrese_sparql_syntax::algebra::Expression;
 use nrese_sparql_syntax::term::{NamedNodePattern, TermPattern, TriplePattern};
 
 use nrese_exec::{IdTable, Reservation, UNDEF};
@@ -98,7 +99,7 @@ pub(super) struct Search {
     property: Option<NamedNode>,
     /// What joins a `text:query`'s literal to its subject (`?s <property> ?literal`): read as
     /// stored statements, whatever the property.
-    pub(super) lookup: Option<TriplePattern>,
+    lookup: Option<TriplePattern>,
 }
 
 impl Search {
@@ -199,10 +200,7 @@ pub(super) fn as_written(
     pattern: &nrese_sparql_syntax::algebra::GraphPattern,
     options: &crate::QueryOptions,
 ) -> bool {
-    use nrese_sparql_syntax::{
-        algebra::{Expression, GraphPattern},
-        visit::Node,
-    };
+    use nrese_sparql_syntax::{algebra::GraphPattern, visit::Node};
     let pre_bound = options.pre_bound.as_deref();
     let may_search = |patterns: &[TriplePattern], substituted: bool| {
         patterns.iter().any(|t| match &t.predicate {
@@ -521,6 +519,113 @@ pub(super) enum SearchIn {
 }
 
 impl Context<'_> {
+    /// The rows of a basic graph pattern as [`split`] took it apart, joined to those
+    /// of `seed`; the variables made for the searches are dropped at the end. The searches run
+    /// first, whatever the seed, and their tables and the seed's are made one by a rule: what
+    /// stands between two tables restricts them before they meet, and no join makes more rows
+    /// than its two tables hold while another step is left. So the triple patterns between
+    /// tables are read first, the fewest statements first, each from the longest waiting table
+    /// it touches. Another table it touches is joined to that one before, if to no more rows
+    /// than the other has: a table of one row meets one of many so, and one of many rows reads
+    /// the pattern first. What nothing ties is joined last. Two searches a statement links
+    /// read the link before they are paired; under `GRAPH ?g` both bind the graph, but their
+    /// lookups still stand between them; a search on its own has no table to meet. The
+    /// patterns are stored statements, a search's lookup too, whatever its property.
+    pub(super) fn searched(
+        &self,
+        (searches, mut triples, private): (Vec<Search>, Vec<TriplePattern>, Vec<Variable>),
+        seed: Option<Solutions>,
+        filters: &mut Vec<(&Expression, Vec<Variable>)>,
+    ) -> NativeResult<Solutions> {
+        let mut tables = Vec::with_capacity(searches.len() + 1);
+        for search in &searches {
+            let start = std::time::Instant::now();
+            let found = self.search(search)?;
+            if self.trace.is_some() {
+                let rows = found.table.len();
+                self.note("text search", format!("{search:?}"), None, rows, start);
+            }
+            tables.push(self.filter_bound(found, filters)?);
+            triples.extend(search.lookup.clone());
+        }
+        tables.extend(seed);
+        let touches =
+            |rows: &Solutions, vars: &[Variable]| vars.iter().any(|v| rows.column(v).is_some());
+        // Whether each lies beside the tables, not between them, its statements and variables.
+        let mut patterns: Vec<_> = (triples.into_iter())
+            .map(|t| ((false, 0), super::triple_variables(&t), t))
+            .collect();
+        if tables.len() > 1 {
+            for (order, _, triple) in &mut patterns {
+                order.1 = self.scan_pattern(triple).map_or(0, |s| {
+                    self.snapshot.estimate_in(self.model, &s.quad_pattern())
+                });
+            }
+            // Beside them: at most one variable is a table's or another pattern's between them.
+            while let Some(at) = (0..patterns.len()).find(|&at| {
+                let met = |v: &&Variable| {
+                    let others = patterns.iter().enumerate();
+                    tables.iter().any(|t| t.column(v).is_some())
+                        || (others.filter(|&(other, p)| other != at && !p.0.0))
+                            .any(|(_, p)| p.1.contains(v))
+                };
+                !patterns[at].0.0 && patterns[at].1.iter().filter(met).count() < 2
+            }) {
+                patterns[at].0.0 = true;
+            }
+        }
+        while tables.len() > 1 && tables.iter().all(|t| !t.table.is_empty()) {
+            let next = (0..patterns.len())
+                .filter(|&at| tables.iter().any(|t| touches(t, &patterns[at].1)))
+                .min_by_key(|&at| patterns[at].0);
+            let Some(next) = next else { break };
+            let (_, vars, next) = patterns.remove(next);
+            let mut at = tables.iter().position(|t| touches(t, &vars)).expect("one");
+            let mut table = tables.remove(at);
+            while let Some(other) = (at..tables.len()).find(|&i| touches(&tables[i], &vars)) {
+                let most = tables[other].table.len();
+                at = match self.joined(&table, &tables[other], most)? {
+                    None => other + 1,
+                    Some(joined) => {
+                        self.consumed(table);
+                        self.consumed(tables.remove(other));
+                        table = self.filter_bound(self.produced(joined)?, filters)?;
+                        other
+                    }
+                };
+            }
+            tables.push(self.stated_from(table, &[next], filters)?);
+        }
+        // An empty table first, then those that share the most variables, the fewest pairs.
+        while tables.len() > 1 {
+            let pairs = (1..tables.len()).flat_map(|b| (0..b).map(move |a| (a, b)));
+            let (a, b) = pairs
+                .min_by_key(|&(a, b)| {
+                    let (a, b) = (&tables[a], &tables[b]);
+                    let pairs = a.table.len().saturating_mul(b.table.len());
+                    let shared = super::shared_columns(a, b).0.len();
+                    (pairs > 0, std::cmp::Reverse(shared), pairs)
+                })
+                .expect("two tables");
+            let (right, left) = (tables.remove(b), tables.remove(a));
+            let joined = self.join(left, right)?;
+            tables.push(self.filter_bound(joined, filters)?);
+        }
+        let last = tables.pop().expect("a search's table");
+        let rest: Vec<_> = patterns.into_iter().map(|(_, _, triple)| triple).collect();
+        let result = self.stated_from(last, &rest, filters)?;
+        if private.is_empty() {
+            return Ok(result);
+        }
+        let named: Vec<Variable> = result
+            .vars
+            .iter()
+            .filter(|v| !private.contains(v))
+            .cloned()
+            .collect();
+        self.project(result, &named)
+    }
+
     /// A match's row over `vars` ([`Search::vars`]); `None` where a variable would have two
     /// values, or a value put in is another one, as a join drops it.
     fn hit(
