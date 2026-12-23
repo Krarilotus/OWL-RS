@@ -10,6 +10,7 @@ use axum::http::{Method, StatusCode};
 use nrese_reasoner::{ReasonerConfig, ReasoningMode, UserRules};
 use nrese_server::policy::PolicyConfig;
 use nrese_store::StoreConfig;
+use serde_json::json;
 
 use crate::engine_api_tests::send;
 use crate::support::{store_dir, test_app_with_store_config};
@@ -142,8 +143,8 @@ async fn a_repositorys_rules_join_the_servers_mode() {
 /// that names a mode it is added to that mode, as Notation3 rules are.
 #[tokio::test]
 async fn a_ruleset_runs_alone_unless_the_repository_names_a_mode() {
-    let rules = serde_json::json!({"name": "own.pie", "format": "pie", "text": OWN_RULESET});
-    let settings = serde_json::json!({ "rules": rules }).to_string();
+    let rules = json!({"name": "own.pie", "format": "pie", "text": OWN_RULESET});
+    let settings = json!({ "rules": rules }).to_string();
     for mode in [ReasoningMode::Owl2Rl, ReasoningMode::Custom] {
         for by_settings in [false, true] {
             let app = app(StoreConfig::in_memory(), server(mode, true));
@@ -165,6 +166,50 @@ async fn a_ruleset_runs_alone_unless_the_repository_names_a_mode() {
     let view = put_rules(&app, "own.pie", OWN_RULESET).await;
     assert_eq!(derived(&app).await, ["ruleset", "own rules"], "{view}");
     assert_eq!(view["reasoning"], "rdfs", "{view}");
+    // The mode it names stays without the rules; `disabled`, named, takes none.
+    let uri = format!("{BASE}/rules");
+    let (status, text) = send(&app, Method::DELETE, &uri, None, "").await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{text}");
+    assert_eq!(derived(&app).await, ["ruleset"]);
+    patch(&app, r#"{"reasoning": "disabled"}"#).await;
+    let (status, text) = send(&app, Method::PUT, &uri, Some("text/plain"), OWN_RULES).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+}
+
+/// `PUT …/rules` with a GraphDB ruleset stores `custom`, so Notation3 rules sent after it run
+/// alone too. A ruleset sent with the settings stores no mode: Notation3 rules sent after it
+/// join the server's.
+#[tokio::test]
+async fn a_ruleset_put_stores_custom_and_one_among_the_settings_does_not() {
+    let rules = json!({"name": "own.pie", "format": "pie", "text": OWN_RULESET});
+    let settings = json!({ "rules": rules }).to_string();
+    let named = |view: &serde_json::Value| view["settings"]["reasoning"].clone();
+
+    let by_put = app(
+        StoreConfig::in_memory(),
+        server(ReasoningMode::Owl2Rl, true),
+    );
+    insert(&by_put).await;
+    let view = put_rules(&by_put, "own.pie", OWN_RULESET).await;
+    assert_eq!(named(&view), "custom", "{view}");
+    let view = put_rules(&by_put, "own.n3", OWN_RULES).await;
+    assert_eq!(named(&view), "custom", "{view}");
+    assert_eq!(derived(&by_put).await, ["own rules"], "{view}");
+
+    let by_settings = app(
+        StoreConfig::in_memory(),
+        server(ReasoningMode::Owl2Rl, true),
+    );
+    insert(&by_settings).await;
+    let view = patch(&by_settings, &settings).await;
+    assert!(named(&view).is_null(), "{view}");
+    let view = put_rules(&by_settings, "own.n3", OWN_RULES).await;
+    assert!(named(&view).is_null(), "{view}");
+    assert_eq!(
+        derived(&by_settings).await,
+        ["ruleset", "own rules"],
+        "{view}"
+    );
 }
 
 /// A repository with rules and no mode follows the server: started again, the server's new
@@ -183,24 +228,33 @@ async fn a_repository_with_rules_follows_the_servers_mode() {
     assert_eq!(derived(&app).await, ["ruleset", "own rules"]);
 }
 
-/// A repository that names its mode (a client's, or one an earlier `PUT …/rules` wrote) keeps
-/// it when its rules are deleted; `PATCH` with `"reasoning": null` gives it back to the
-/// server, whose rules then count again.
+/// A mode that an earlier version's `PUT …/rules` wrote into the repository (`custom`, on a
+/// server without reasoning) goes back to the server with `PATCH` and `"reasoning": null`.
+/// The rules stay, and join the mode the server is given next.
 #[tokio::test]
-async fn a_named_mode_stays_until_it_is_removed() {
-    let app = app(
-        StoreConfig::in_memory(),
-        server(ReasoningMode::Owl2Rl, true),
-    );
-    insert(&app).await;
-    patch(&app, r#"{"reasoning": "owl2-rl"}"#).await;
-    put_rules(&app, "own.n3", OWN_RULES).await;
+async fn a_mode_an_earlier_put_wrote_is_given_back_and_the_rules_stay() {
+    let dir = store_dir().unwrap();
+    let start = |mode| app(StoreConfig::on_disk(dir.path()), server(mode, false));
+    let rules = json!({"name": "own.n3", "format": "n3", "text": OWN_RULES});
+    {
+        let app = start(ReasoningMode::Disabled);
+        insert(&app).await;
+        // As that `PUT` left it.
+        let stored = json!({"reasoning": "custom", "rules": rules});
+        patch(&app, &stored.to_string()).await;
+    }
+    {
+        let app = start(ReasoningMode::Disabled);
+        assert_eq!(derived(&app).await, ["own rules"]);
+        let view = patch(&app, r#"{"reasoning": null}"#).await;
+        assert_eq!(view["settings"], json!({ "rules": rules }), "{view}");
+    }
+    let app = start(ReasoningMode::Rdfs);
     assert_eq!(derived(&app).await, ["ruleset", "own rules"]);
-    let (status, text) = send(&app, Method::DELETE, &format!("{BASE}/rules"), None, "").await;
-    assert_eq!(status, StatusCode::NO_CONTENT, "{text}");
-    assert_eq!(derived(&app).await, ["ruleset"]);
-    patch(&app, r#"{"reasoning": null}"#).await;
-    assert_eq!(derived(&app).await, ["ruleset", "server's rules"]);
+    let (status, text) = send(&app, Method::GET, &format!("{BASE}/rules"), None, "").await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let kept: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(kept, rules);
 }
 
 /// The `PUT`'s answer says in words what the repository reasons with: whose mode it is, that
