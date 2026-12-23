@@ -9,17 +9,6 @@ fn drawing(shape: &'static str) {
     assert_case(&generator::drawing(shape));
 }
 
-// A cell that the tree under test cannot run says so instead of failing.
-fn unsupported(available: bool, reason: &str) -> bool {
-    if !available {
-        println!("UNSUPPORTED: {reason}");
-    }
-    !available
-}
-
-const NO_VECTORS: &str = "the tree has no vector index";
-const NO_REWRITES: &str = "the tree's EXPLAIN reports no rewrites";
-
 // Each group evaluates its own expressions before its solutions join.
 #[test]
 fn one_blank_node_for_one_group_solution() {
@@ -93,17 +82,11 @@ fn a_path_filter_keeps_or_drops_both_copies_of_each_path() {
 
 #[test]
 fn vector_hits_copy_the_draw_from_an_unrelated_group() {
-    if unsupported(generator::VECTOR_INDEX, NO_VECTORS) {
-        return;
-    }
     drawing("vector-draw");
 }
 
 #[test]
 fn a_group_beside_a_vector_search_draws_once_for_all_hits() {
-    if unsupported(generator::VECTOR_INDEX, NO_VECTORS) {
-        return;
-    }
     drawing("vector-disjoint");
 }
 
@@ -169,26 +152,17 @@ fn assert_nearest(free: usize, draw: bool) -> Routes {
 
 #[test]
 fn a_drawing_group_beside_a_vector_search_keeps_the_hits_its_unbound_rows_join() {
-    if unsupported(generator::VECTOR_INDEX, NO_VECTORS) {
-        return;
-    }
     assert_nearest(50, true);
 }
 
 #[test]
 fn a_vector_search_beside_few_partly_unbound_rows_keeps_the_nearest() {
-    if unsupported(generator::VECTOR_INDEX, NO_VECTORS) {
-        return;
-    }
     // Below the probe-first cutoff: the pattern beside the search goes first.
     assert_nearest(2, false);
 }
 
 #[test]
 fn a_vector_search_probes_first_beside_many_partly_unbound_rows() {
-    if unsupported(generator::VECTOR_INDEX, NO_VECTORS) {
-        return;
-    }
     // The drawing cell's fixture without the draw takes the probe-first route.
     let routes = assert_nearest(50, false);
     let (_, text) = mixed_bound(50, false);
@@ -240,9 +214,6 @@ fn an_optional_filter_with_an_unbound_input_preserves_left_rows() {
 
 #[test]
 fn explain_distinguishes_a_rewrite_from_the_as_written_plan() {
-    if unsupported(generator::EXPLAIN_REWRITES, NO_REWRITES) {
-        return;
-    }
     // The join-groups rewrite joins a group holding an OPTIONAL to the triple
     // pattern beside it (the parser merges plain adjacent patterns itself).
     // Planned, EXPLAIN reports it; as written, nothing is rewritten. The one
@@ -276,9 +247,6 @@ fn explain_distinguishes_a_rewrite_from_the_as_written_plan() {
 
 #[test]
 fn explain_agrees_with_the_mode_of_a_cold_ql_request() {
-    if unsupported(generator::EXPLAIN_REWRITES, NO_REWRITES) {
-        return;
-    }
     // ASK carries an ask-limit rewrite only in planned mode. Under a 1 MiB
     // cap the disjoint chain is too large to close as written; planned, the
     // path reachable from a single starting node gives the one solution.

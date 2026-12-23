@@ -265,6 +265,88 @@ fn limits_stop_the_joins_early() {
     );
 }
 
+/// A LIMIT without ORDER BY computes an expression, and reads a pattern under an OPTIONAL, for
+/// the rows it gives alone.
+#[test]
+fn limits_stop_an_expression_and_the_pattern_under_an_optional() {
+    let engine = engine();
+    // The rows given, and those read and computed for them.
+    for (query, given, made, binds) in [
+        (
+            "SELECT ?s (STR(?l) AS ?t) WHERE { ?s e:label ?l } LIMIT 1",
+            1,
+            1,
+            true,
+        ),
+        (
+            "SELECT * WHERE { ?s e:label ?l BIND(STR(?l) AS ?t) } LIMIT 2 OFFSET 3",
+            2,
+            5,
+            true,
+        ),
+        ("ASK { ?s e:label ?l BIND(STR(?l) AS ?t) }", 1, 1, true),
+        (
+            "SELECT * WHERE { ?s e:label ?l OPTIONAL { ?s e:kind ?k } } LIMIT 1",
+            1,
+            1,
+            false,
+        ),
+    ] {
+        let text = format!("PREFIX e: <{EX}> {query}");
+        let parsed = SparqlParser::new().parse_query(&text).unwrap();
+        let explained =
+            explain_query(&engine.snapshot(), &parsed, &QueryOptions::default()).unwrap();
+        let steps = &explained.steps;
+        assert_eq!(explained.rows, given, "{query}: {steps:#?}");
+        let made_by = |operator: &str| {
+            let step = steps.iter().find(|s| s.operator == operator);
+            step.map(|s| s.rows)
+        };
+        assert_eq!(made_by("limit pushdown"), Some(made), "{query}: {steps:#?}");
+        assert_eq!(
+            made_by("bind"),
+            binds.then_some(made),
+            "{query}: {steps:#?}"
+        );
+        assert!(steps.iter().all(|s| s.rows <= made), "{query}: {steps:#?}");
+    }
+}
+
+/// docs/ops/config-reference.md, The result cache: a query that shares a part with an earlier one
+/// is answered from memory. So is a page far down, and one of a join, where making its rows anew
+/// would cost more.
+#[test]
+fn a_page_far_down_or_of_a_join_reuses_the_expressions_of_the_page_before() {
+    let engine = engine();
+    for (body, offset) in [
+        ("?s e:label ?l", 1000),
+        ("?s e:knows ?o . ?o e:label ?l", 0),
+    ] {
+        let cache = std::sync::Arc::new(nrese_sparql::ResultCache::new(16 << 20).admitting_all());
+        let options = QueryOptions {
+            result_cache: Some(cache),
+            ..QueryOptions::default()
+        };
+        let page = |offset: usize| {
+            let text = format!(
+                "PREFIX e: <{EX}> SELECT ?s (STR(?l) AS ?t) WHERE {{ {body} }} LIMIT 10 OFFSET {offset}"
+            );
+            let query = SparqlParser::new().parse_query(&text).unwrap();
+            explain_query(&engine.snapshot(), &query, &options).unwrap()
+        };
+        page(offset);
+        let next = page(offset + 10);
+        assert_eq!(next.rows, 10);
+        assert!(
+            next.steps
+                .iter()
+                .any(|s| s.operator == "bind" && s.cache == Some("hit")),
+            "{body}: {:#?}",
+            next.steps
+        );
+    }
+}
+
 /// Closures by components: `p+` and `p*` through strongly connected components; `COUNT`
 /// of a closure from the components' sizes (YAGO q08: 11,432 -> 24 ms).
 #[test]

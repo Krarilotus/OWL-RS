@@ -107,3 +107,5 @@ nrese-store:lib:dl::query::cancellation_tests::the_mark_by_the_indexes_is_the_ma
 # are compared and 20 unresolved (an existing clash given a new member, on which the semantics page is
 # silent: not compared; the writers refuse all 20).
 nrese-store:lib:mutation::pipeline::prepare_tests::equivalence::prepared_writes_replay_seeded_histories_against_rematerialisation
+nrese-store:lib:order_of_names_tests::a_restricted_reader_reads_the_closure_of_its_own_graphs_in_either_order
+nrese-store:lib:order_of_names_tests::changes_under_the_rules_validate_alike_in_either_order
