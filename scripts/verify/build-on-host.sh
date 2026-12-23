@@ -20,9 +20,10 @@
 #
 # The contract's one sweep, under the lock after every build or reuse: entries bin-* unused for 7
 # days and target-* and py-* unused for 14 go, then the least recently used until the cache fits
-# NRESE_HOST_CACHE_GB (40), by each entry's .last-used (written by whoever builds in or uses it);
-# never this commit's binary, never wt (but its legacy wt/target, an older gate tree's Miri build,
-# as the gates sweep it), bin, rustup or cargo. Exact
+# NRESE_HOST_CACHE_GB (100: two lanes of gates, each target within 40), by each entry's .last-used
+# (written by whoever builds in or uses it); never a gate's target for the budget, as its lane may only
+# be idle while this holds its lock; never this commit's binary, never wt (but its wt/target, a gate
+# tree's Miri build, by its age), bin, rustup or cargo. Exact
 # paths under the cache only. The entries of the cache /verify had before (~/fleet/cache/owlrs-verify)
 # go at every build, unless a build of the old kind holds that cache's lock, which stays.
 #
@@ -150,7 +151,7 @@ date +%s > "$bin/.last-used"
 kill "$sampler" 2> /dev/null || true
 
 VERIFY_SHA=$sha VERIFY_BIN=$bin VERIFY_CACHE=$cache VERIFY_BUILT=$built \
-  VERIFY_SECONDS=$(($(date +%s) - start)) VERIFY_CACHE_GB=${NRESE_HOST_CACHE_GB:-40} VERIFY_MIGRATED=$migrated \
+  VERIFY_SECONDS=$(($(date +%s) - start)) VERIFY_CACHE_GB=${NRESE_HOST_CACHE_GB:-100} VERIFY_MIGRATED=$migrated \
   VERIFY_RUSTC=$(rustc -vV | tr '\n' ';') VERIFY_HOST=$(hostname) VERIFY_CGROUP=$cgroup \
   VERIFY_PYTHON=$(python3 -c 'import sys; print(sys.version.split()[0])' 2>&1 || echo none) python3 - "$out" << 'EOF'
 import glob, json, os, shutil, sys, time
@@ -201,7 +202,8 @@ total = before
 for path in sorted(entries, key=last_used):  # least recently used first
     used = last_used(path)
     days = 7 if os.path.basename(path).startswith("bin-") else 14
-    why = "unused too long" if now - used > days * 86400 else "over the host's cache budget" if total > budget else None
+    over = total > budget and not os.path.basename(path).startswith("target")  # a gate's has its own budget
+    why = "unused too long" if now - used > days * 86400 else "over the host's cache budget" if over else None
     if why:
         freed = size(path)
         shutil.rmtree(path)

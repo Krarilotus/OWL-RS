@@ -19,7 +19,7 @@ use std::sync::Arc;
 use nrese_exec::{Budget, ChargedVec, Reservation};
 use smallvec::SmallVec;
 
-use super::ir::Violation;
+use super::ir::{RuleId, Violation};
 use crate::eval::{Poller, Stopped};
 
 /// A budget without a limit, for a report nothing charges yet.
@@ -30,12 +30,14 @@ pub(crate) fn unlimited() -> Arc<Budget> {
 /// The words a group's buffer starts with.
 const FIRST_WORDS: usize = 64;
 
-/// The violations of one rule (by name and arity): `records` of `stride` words each, flat.
+/// The violations of one rule (by id and arity): `records` of `stride` words each, flat.
 #[derive(Debug)]
 struct Group {
     name: String,
     /// The name's bytes, charged when the group is made.
     _name: Reservation,
+    /// The rule's place in its program ([`super::ir::Rule::source`]).
+    source: Option<u32>,
     stride: usize,
     /// Sections keep their order: an evaluation's violations, then the datatype checks'.
     section: u32,
@@ -163,6 +165,14 @@ impl<'v> Iterator for Iter<'v> {
     type Item = (&'v str, &'v [u64]);
 
     fn next(&mut self) -> Option<Self::Item> {
+        let ((name, _), record) = self.firing()?;
+        Some((name, record))
+    }
+}
+
+impl<'v> Iter<'v> {
+    /// The next violation, with the rule that fired.
+    fn firing(&mut self) -> Option<(RuleId<'v>, &'v [u64])> {
         loop {
             let run = &self.groups[self.start..self.end];
             let mut best: Option<(usize, &'v [u64])> = None;
@@ -176,7 +186,7 @@ impl<'v> Iterator for Iter<'v> {
             }
             if let Some((i, record)) = best {
                 self.at[i] += 1;
-                return Some((run[i].name.as_str(), record));
+                return Some(((run[i].name.as_str(), run[i].source), record));
             }
             // The run is done: the next one starts where it ended.
             self.start = self.end;
@@ -232,18 +242,23 @@ impl Violations {
         &self.budget
     }
 
-    /// The group of the rule `name` with `stride` variables, made if new; `None` once the
-    /// report has refused (it records nothing more). Not after [`Violations::finish`].
+    /// The group of the check `name`, no program's rule, with `stride` variables, made if new;
+    /// `None` once the report has refused (it records nothing more). Not after
+    /// [`Violations::finish`].
     pub fn group(&mut self, name: &str, stride: usize) -> Option<GroupId> {
+        self.group_of((name, None), stride)
+    }
+
+    /// [`Self::group`] of a rule: rules of one name have groups of their own.
+    pub(crate) fn group_of(&mut self, rule: RuleId<'_>, stride: usize) -> Option<GroupId> {
+        let (name, source) = rule;
         assert!(!self.finished, "a finished list records nothing more");
         if self.refused {
             return None;
         }
-        if let Some(i) = self
-            .groups
-            .iter()
-            .position(|g| g.section == self.section && g.stride == stride && g.name == name)
-        {
+        if let Some(i) = self.groups.iter().position(|g| {
+            (g.section, g.stride, g.source) == (self.section, stride, source) && g.name == name
+        }) {
             return Some(GroupId(i));
         }
         let made = (|| {
@@ -253,6 +268,7 @@ impl Violations {
             Some(Group {
                 name: name.to_owned(),
                 _name: charge,
+                source,
                 stride,
                 section: self.section,
                 records: 0,
@@ -298,7 +314,7 @@ impl Violations {
         true
     }
 
-    /// Sorts each section by rule name and each group's records, without duplicates; in
+    /// Sorts each section by rule and each group's records, without duplicates; in
     /// place, so it can't be refused.
     pub fn finish(&mut self) {
         if self.finished {
@@ -309,7 +325,7 @@ impl Violations {
             group.compact();
         }
         self.groups.sort_unstable_by(|a, b| {
-            (a.section, &a.name, a.stride).cmp(&(b.section, &b.name, b.stride))
+            (a.section, &a.name, a.stride, a.source).cmp(&(b.section, &b.name, b.stride, b.source))
         });
     }
 
@@ -360,7 +376,8 @@ impl Violations {
                 if poll.tick() {
                     return Err(Stopped);
                 }
-                if old.name == group.name && old.stride == group.stride {
+                if (&old.name, old.source, old.stride) == (&group.name, group.source, group.stride)
+                {
                     group.remove_previous(old, poll)?;
                 }
             }
@@ -386,7 +403,7 @@ impl Violations {
                 return Err(Stopped);
             }
             report.section = old.section;
-            let Some(group) = report.group(&old.name, old.stride) else {
+            let Some(group) = report.group_of((&old.name, old.source), old.stride) else {
                 break;
             };
             for i in 0..old.records {
@@ -435,20 +452,24 @@ impl Violations {
 
     /// The first listed violation, owned (for its explanation).
     pub fn first(&self) -> Option<Violation> {
-        self.iter().next().map(|(rule, bindings)| Violation {
-            rule: rule.to_owned(),
-            bindings: bindings.to_vec(),
-        })
+        self.owned().next()
     }
 
     /// The listed violations, owned: for oracles and tests.
     pub fn to_vec(&self) -> Vec<Violation> {
-        self.iter()
-            .map(|(rule, bindings)| Violation {
+        self.owned().collect()
+    }
+
+    fn owned(&self) -> impl Iterator<Item = Violation> + '_ {
+        let mut listed = self.iter();
+        std::iter::from_fn(move || {
+            let ((rule, source), bindings) = listed.firing()?;
+            Some(Violation {
                 rule: rule.to_owned(),
+                source,
                 bindings: bindings.to_vec(),
             })
-            .collect()
+        })
     }
 }
 

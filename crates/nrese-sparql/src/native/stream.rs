@@ -327,7 +327,7 @@ impl Context<'_> {
     }
 
     /// No rows, with the columns of `patterns`' variables.
-    fn empty_of(&self, patterns: &[TriplePattern]) -> Solutions {
+    pub(super) fn empty_of(&self, patterns: &[TriplePattern]) -> Solutions {
         let mut vars = Vec::new();
         for triple in patterns {
             for v in triple_variables(triple) {

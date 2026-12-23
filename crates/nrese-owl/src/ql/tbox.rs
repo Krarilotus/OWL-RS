@@ -749,8 +749,8 @@ impl Builder {
     /// own (the nesting depth is no call depth).
     fn lefts(&mut self, o: &Ontology, expr: ExprId, whole: &mut bool) -> Vec<(u32, bool)> {
         let mut out = Vec::new();
-        // Each expression with whether it is a union's branch, whose inclusion the
-        // materialisation applies only with the lists read.
+        // Each expression with whether it is read from a list (a union's branch), whose
+        // inclusion the materialisation applies only with the lists read.
         let mut stack = vec![(expr, false)];
         while let Some((expr, branch)) = stack.pop() {
             let (left, base) = match o.class(expr) {
@@ -769,8 +769,8 @@ impl Builder {
                     (self.basic(Basic::Exists(*property)), false)
                 }
                 ClassExpr::Min(0, ..) => (self.basic(Basic::Thing), false),
-                // OWL 2 QL allows a data existential on the left over `rdfs:Literal` only:
-                // with another range, having some value isn't enough.
+                // Read over `rdfs:Literal` only: with another range, which OWL 2 QL allows on the
+                // left too, having some value isn't enough.
                 ClassExpr::DataSome(property, range)
                     if matches!(o.range(*range), crate::model::DataRange::Literal) =>
                 {
@@ -779,6 +779,11 @@ impl Builder {
                 }
                 ClassExpr::Or(parts) => {
                     stack.extend(parts.iter().rev().map(|&part| (part, true)));
+                    continue;
+                }
+                // `⊓ C` is `C`, as the profile reads it: an intersection that names it twice.
+                ClassExpr::And(parts) if parts.len() == 1 => {
+                    stack.push((parts[0], true));
                     continue;
                 }
                 _ => {
