@@ -266,6 +266,24 @@ impl ReplicationState {
 mod verdict_tests {
     use super::{ReplicationConfig, ReplicationMode, ReplicationState};
 
+    /// Spec: a replica that stopped following has stopped until its restart: neither a round
+    /// that was under way and succeeds, nor one told late that the log is gone, changes that.
+    #[test]
+    fn a_replica_that_stopped_following_stays_so_whatever_a_late_round_brings() {
+        let state = ReplicationState::new(ReplicationConfig {
+            mode: ReplicationMode::Replica,
+            ..ReplicationConfig::default()
+        });
+        drop(state.diverge("ahead of its primary".to_owned()));
+        let stopped = || (state.stopped(), state.diverged());
+        let why = Some("ahead of its primary".to_owned());
+        assert_eq!(stopped(), (why.clone(), why.clone()));
+        state.settled();
+        assert_eq!(stopped(), (why.clone(), why.clone()), "after a success");
+        drop(state.out_of_line("the log is gone".to_owned(), true));
+        assert_eq!(stopped(), (why.clone(), why), "after a late 410");
+    }
+
     /// Spec: a replica's status gives its verdict whole: none before a round; while another
     /// thread sets the first verdict, never a reason without `checked`; a round that follows
     /// on, checked without a reason.

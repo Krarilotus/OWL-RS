@@ -515,6 +515,31 @@ async fn a_replica_told_once_that_the_log_is_gone_is_ready_after_the_next_answer
     );
 }
 
+/// Spec: a primary whose latest revision is after the replica's sends at least one record or
+/// says that its log is gone. An answer with none is an error of the round: after a 410 it
+/// doesn't make the replica ready.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_with_no_records_from_a_primary_ahead_clears_no_410() {
+    const GONE: &[StatusCode] = &[StatusCode::GONE];
+    let dirs = [(); 2].map(|()| tempfile::tempdir().expect("dir"));
+    let (_primary, base) = primary(dirs[0].path()).await;
+    update(&base, "INSERT DATA { ex:a ex:p ex:b }").await;
+    let (follows, _) = relay_after(base.clone(), GONE, |after, headers, body| {
+        set(headers, RECORDS, 0);
+        set(headers, LAST, after);
+        body.clear();
+    })
+    .await;
+    let replica = replica(&base, &follows, dirs[1].path()).await;
+    update(&base, "INSERT DATA { ex:c ex:p ex:d }").await;
+    let client = reqwest::Client::new();
+    let gone = replication::pull_once(&client, &follows, &replica).await;
+    assert!(gone.is_err(), "the 410: {gone:?}");
+    let empty = replication::pull_once(&client, &follows, &replica).await;
+    assert!(empty.is_err(), "no records, the primary ahead: {empty:?}");
+    assert_stopped(&replica, "after the empty answer").await;
+}
+
 /// Spec: the follower goes on by itself after a 410, and `last_error` is the last round's: a
 /// 500, two 410s, then the primary's records.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
