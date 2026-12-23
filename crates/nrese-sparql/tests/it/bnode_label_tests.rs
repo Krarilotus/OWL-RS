@@ -181,7 +181,7 @@ update, template's label | INSERT { ?s :made ?b . _:t :tag ?b } WHERE { ?s :p ?o
 ";
 
 /// The lines of `table`, each in its `N` parts.
-fn cases<const N: usize>(table: &str) -> impl Iterator<Item = [&str; N]> {
+fn lines_of<const N: usize>(table: &str) -> impl Iterator<Item = [&str; N]> {
     let lines = table
         .lines()
         .filter(|l| !l.is_empty() && !l.starts_with('#'));
@@ -216,7 +216,7 @@ fn a_label_is_one_node_within_a_solution_and_another_in_every_other() {
             wrong.push(format!("{name}, {side}: {got}, not {want}"));
         }
     };
-    for [name, text, want] in cases(QUERIES) {
+    for [name, text, want] in lines_of(QUERIES) {
         let query = parse(text);
         for (side, options) in &sides {
             let got = read(evaluate_query(&snapshot, &query, options));
@@ -228,7 +228,7 @@ fn a_label_is_one_node_within_a_solution_and_another_in_every_other() {
             judge(name, "reference", read(results), want);
         }
     }
-    for [name, update, text, want] in cases(UPDATES) {
+    for [name, update, text, want] in lines_of(UPDATES) {
         let engine = self::engine();
         let update = SparqlParser::new()
             .parse_update(&format!("PREFIX : <{EX}> {update}"))
