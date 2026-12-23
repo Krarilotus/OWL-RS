@@ -2094,6 +2094,31 @@ fn a_group_after_a_values_is_joined_whole() {
     assert_eq!(rows.map(|rows| rows.len()), Ok(n));
 }
 
+/// Spec: SPARQL 1.1 §18.6, within a query's memory: two searches under `GRAPH ?g` meet over the
+/// subjects they both find in a graph, not over the graph alone, whose 3,000 hits on each side
+/// are 9,000,000 pairs, in one group or in two.
+#[test]
+fn searches_under_a_graph_variable_meet_over_their_subjects() {
+    let n = 3000;
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let data: String = (0..n)
+        .map(|i| format!("ex:s{i} ex:l \"alpha {i}\", \"beta {i}\" . "))
+        .collect();
+    let text = format!("{PREFIXES}INSERT DATA {{ GRAPH ex:g {{ {data} }} }}");
+    let update = SparqlParser::new().parse_update(&text).unwrap();
+    let mut tx = engine.transaction();
+    nrese_sparql::apply_update(&mut tx, &update, &nrese_sparql::UpdateOptions::default()).unwrap();
+    tx.commit().unwrap();
+    for groups in [
+        "{ ?s text:query \"alpha\" } { ?s text:query \"beta\" }",
+        "?s text:query \"alpha\" . ?s text:query \"beta\"",
+    ] {
+        let query = format!("SELECT ?g ?s {{ GRAPH ?g {{ {groups} }} }}");
+        let rows = rows_within(&engine, 64 << 20, &query);
+        assert_eq!(rows.map(|rows| rows.len()), Ok(n), "{query}");
+    }
+}
+
 /// Spec: SPARQL 1.1 §18.5 Join: groups side by side in a part of the query that holds no search
 /// are joined as in any query, and so are those with a relation computed from geometries, which
 /// no statement holds. `ex:a`, labelled "needle", lies in `ex:box` and is a `ex:T` that `ex:p`

@@ -3866,13 +3866,13 @@ impl<'a> Context<'a> {
     /// The rows of a basic graph pattern as [`search::split`] took it apart, joined to those
     /// of `seed`; the variables made for the searches are dropped at the end. The searches run
     /// first, whatever the seed. Their tables and the seed's are then made one: two that share
-    /// a variable are joined; else, of the triple patterns on the way from one table to the
-    /// others, the one with the fewest statements is joined to its table. So tables that
-    /// patterns connect are never paired whole, but for a table of one row with another that
-    /// the next pattern touches. An empty table is joined with any: the group has no rows
-    /// then, and nothing more is read for it. A table nothing connects is joined to the
-    /// patterns it reaches, and paired last. The patterns are stored statements, a search's
-    /// lookup too, whatever its property.
+    /// a variable are joined, but not over the one of `GRAPH ?g` alone, which every table has;
+    /// else, of the triple patterns on the way from one table to the others, the one with the
+    /// fewest statements is joined to its table. So tables that patterns connect are never
+    /// paired whole, but for a table of one row with another that the next pattern touches. An
+    /// empty table is joined with any: the group has no rows then, and nothing more is read for
+    /// it. A table nothing connects is joined to the patterns it reaches, and paired last. The
+    /// patterns are stored statements, a search's lookup too, whatever its property.
     fn searched(
         &self,
         (searches, mut triples, private): (Vec<search::Search>, Vec<TriplePattern>, Vec<Variable>),
@@ -3902,12 +3902,19 @@ impl<'a> Context<'a> {
                 self.snapshot.estimate_in(self.model, &s.quad_pattern())
             })
         };
+        let graph = match &*self.graph.borrow() {
+            GraphScope::Variable(graph) => Some(graph.clone()),
+            _ => None,
+        };
         let mut apart = Vec::new();
         while tables.len() > 1 {
             let mut pairs = (1..tables.len()).flat_map(|b| (0..b).map(move |a| (a, b)));
             if let Some((a, b)) = pairs.find(|&(a, b)| {
                 let (a, b): (&Solutions, &Solutions) = (&tables[a], &tables[b]);
-                shares(a, &b.vars) || a.table.is_empty() || b.table.is_empty()
+                let mut shared = b.vars.iter().filter(|v| a.column(v).is_some());
+                shared.any(|v| Some(v) != graph.as_ref())
+                    || a.table.is_empty()
+                    || b.table.is_empty()
             }) {
                 let (right, left) = (tables.remove(b), tables.remove(a));
                 let joined = self.join(left, right)?;
