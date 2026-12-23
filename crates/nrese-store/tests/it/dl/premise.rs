@@ -306,9 +306,9 @@ fn descriptions_only_the_rules_equate_are_never_told_sound() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// The same for the names of two classes, of two properties, and of a built-in annotation
-/// property, an ontology header's property or its `owl:versionIRI` and an undeclared one,
-/// which an enumeration no axiom uses lists: the reader calls neither an individual, the
+/// The same for the names of two classes, of two properties, and of an undeclared name and a
+/// built-in annotation property, an ontology header's property, its `owl:versionIRI`,
+/// `rdf:type` or `owl:Thing`, which an enumeration no axiom uses lists: the reader calls neither an individual, the
 /// rules equate them. The data have a model without the pattern,
 /// and without the enumeration the answer is `false` and complete.
 #[test]
@@ -334,6 +334,12 @@ fn names_only_the_rules_equate_are_never_told_sound() {
             "owl:versionIRI :p",
             ":h :p :v",
         ),
+        (
+            ":A a owl:Class . :x a :A .",
+            "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type> :p",
+            ":x :p :A",
+        ),
+        (":A a owl:Class . :x a :A .", "owl:Thing :C", ":x a :C"),
     ] {
         exact(&committed(&format!("{data} {all}")).0, pattern, false);
         let listed = format!("{data} {all} [] a owl:Class ; owl:oneOf ( {names} ) .");
@@ -343,6 +349,29 @@ fn names_only_the_rules_equate_are_never_told_sound() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The same for the names of two datatypes, of the user's own or one built in: a range is
+/// copied along the equality.
+#[test]
+fn datatypes_only_the_rules_equate_are_never_told_sound() {
+    let all = ":f a owl:ObjectProperty , owl:InverseFunctionalProperty . owl:Thing \
+               rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :f ; owl:hasValue :o ] .";
+    for used in [":D", "xsd:integer"] {
+        let data = format!(
+            "{all} :D a rdfs:Datatype . :E a rdfs:Datatype . \
+             :d a owl:DatatypeProperty ; rdfs:range {used} ."
+        );
+        let ask = "ASK { :d rdfs:range :E }";
+        let (answers, status) = query(&committed(&data).0, ask);
+        assert_eq!(
+            (answers, status.shared.sound),
+            (vec!["false".into()], true),
+            "{used}"
+        );
+        let listed = format!("{data} [] a owl:Class ; owl:oneOf ( {used} :E ) .");
+        true_never_sound(&committed(&listed).0, ":d rdfs:range :E");
+    }
 }
 
 /// The same for data ranges: the rules type `:d`'s value by the range of `:e` and clash
