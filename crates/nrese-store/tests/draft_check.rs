@@ -272,6 +272,47 @@ fn reasoning_reports_consistency_and_unsatisfiable_classes() {
     assert_eq!(clash.logical_consistent, Some(false), "{clash:?}");
 }
 
+/// The domain is read of an object property and the restriction of a data property: one name, two
+/// kinds (*OWL 2 Structural Specification* §5.8.1), which the engines read as one. A class they
+/// find empty over it may have instances, so a draft lists none and says why. Declared a data
+/// property, the same name empties the class, which is listed.
+#[test]
+fn a_draft_lists_no_class_found_empty_over_a_name_of_two_kinds() {
+    let owl = |name: &str| format!("<http://www.w3.org/2002/07/owl#{name}>");
+    let schema = format!(
+        "{p} <http://www.w3.org/2000/01/rdf-schema#domain> {nothing} .\n\
+         {a} {SUBCLASS} _:r .\n_:r {RDF_TYPE} {restriction} .\n_:r {on} {p} .\n\
+         _:r {some} <http://www.w3.org/2001/XMLSchema#integer> .\n",
+        p = ex("p"),
+        a = ex("A"),
+        nothing = owl("Nothing"),
+        restriction = owl("Restriction"),
+        on = owl("onProperty"),
+        some = owl("someValuesFrom"),
+    );
+    let reasoned = |schema: String| {
+        let inputs = DraftInputs {
+            schema: Some(schema),
+            ..DraftInputs::default()
+        };
+        check(DraftOperation::Reasoning, inputs)
+    };
+    let joined = reasoned(schema.clone());
+    assert_eq!(joined.terminal_status, DraftStatus::Completed, "{joined:?}");
+    assert!(joined.unsatisfiable_classes.is_empty(), "{joined:?}");
+    assert!(!joined.complete, "{joined:?}");
+    let named = |why: &String| why.contains("two kinds") && why.contains("example.test/p");
+    assert!(joined.unsupported.iter().any(named), "{joined:?}");
+    let declared = format!(
+        "{schema}{} {RDF_TYPE} {} .\n",
+        ex("p"),
+        owl("DatatypeProperty")
+    );
+    let declared = reasoned(declared);
+    let empty = ["https://example.test/A".to_owned()];
+    assert_eq!(declared.unsatisfiable_classes, empty, "{declared:?}");
+}
+
 #[test]
 fn a_cancelled_check_times_out() {
     let cancellation = CancellationToken::new();

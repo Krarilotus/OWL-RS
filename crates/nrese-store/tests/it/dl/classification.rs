@@ -679,6 +679,37 @@ fn the_reports_list_what_is_found_beside_a_name_of_two_kinds() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// A name of two kinds makes the verdict unknown, whatever the engines find, so every reason why it
+/// is open is given: here also a datatype nothing judges, beside a store without a model. Asked
+/// again, both reports say the same.
+#[test]
+fn the_reports_name_every_reason_beside_a_name_of_two_kinds() {
+    let kinds = ":C a owl:Class , rdfs:Datatype . rdf:JSON a rdfs:Datatype .";
+    let mut wrong = Vec::new();
+    for more in ["", ":x a owl:Nothing ."] {
+        let dl = pipeline_without_gate();
+        insert(&dl, &format!("{kinds} {more}")).expect("a commit");
+        for asked in ["first", "again"] {
+            let classes = dl
+                .store()
+                .classify(&ReadScope::All)
+                .expect("classification");
+            let real = dl.store().realise(&ReadScope::All).expect("realisation");
+            for (claim, verdict) in [
+                (&classes.claim, &classes.consistency),
+                (&real.claim, &real.consistency),
+            ] {
+                let names = |n: &str| claim.reasons.iter().any(|r| r.text.contains(n));
+                let both = names("example.com/C") && names("rdf-syntax-ns#JSON");
+                if claim.as_str() != "unsound" || verdict.as_str() != "unknown" || !both {
+                    wrong.push(format!("{more} {asked}: {verdict:?}, {:?}", claim.reasons));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Structural Specification §11.2 rejects the hierarchy, while EL++ completion
 /// proves the subsumptions without a regular role order.
 #[test]
