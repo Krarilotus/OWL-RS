@@ -187,7 +187,7 @@ Startup skips rematerialisation only if the ruleset and the fingerprint match. A
 
 - Commits maintain the inferred stack incrementally: DRed with backward/forward proofs, transitive and equality modules. A store whose ontology uses an inverse property expression rebuilds it at every commit that changes its data. See [limits](../limits.md#reasoning) for cases in which a commit can still differ from a rebuild.
 - Every program axiom remains in the inferred closure after its last asserted copy is deleted.
-- It's equal to full rematerialisation on 84,000 random changes and 3,000 random engine commits (differential tests).
+- Tests compare the maintained inferences with a full rematerialisation after every change: random inserts and deletes on small random ontologies (`delta_equals_rematerialisation_under_random_changes`), random writes to a store (`owl2_rl_commits_keep_the_inferred_stack_exact`), and random histories of writes and restarts (`maintained_histories_equal_a_rebuild`). Each runs from fixed seeds. The push tier adds three new seeds for the first two when their crate changed, and the nightly form draws more cases for the first and the last.
 
 ## User rules (Notation3)
 
