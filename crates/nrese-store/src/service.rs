@@ -2234,10 +2234,25 @@ impl StoreService {
     /// pipeline running the reasoner's `owl2-dl` mode registers it, and whether user rules
     /// run with it. Registered again as it is, the mode's word on a state with violations stays.
     pub fn use_dl(&self, active: bool, user_rules: bool) {
-        // The writer slot covers the mode change and installation of its record.
+        self.switch_dl(active, user_rules, || true);
+    }
+
+    /// [`Self::use_dl`], and whether the inferences are right under the new settings, as `fit`
+    /// says. Where they aren't, the version vouches for nothing from the switch on, its hold
+    /// kept ([`Self::withheld`]), and the marker stays: it still describes them.
+    fn switch_dl(&self, active: bool, user_rules: bool, fit: impl FnOnce() -> bool) -> bool {
+        // The writer slot covers the question, the mode change and installation of its record.
         let tx = self.engine.transaction();
         let judged = active && self.dl.active() && self.dl.user_rules() == user_rules;
+        let fit = fit();
         self.dl.set_active(active, user_rules);
+        if !fit {
+            let writer = tx.writer().expect("a transaction holds the writer slot");
+            let reading = tx.reading();
+            let receipt = self.republication_receipt(reading, reading);
+            tx.install(reading, self.withheld(writer, receipt));
+            return false;
+        }
         // The record with the mode's route: on, no QL rewriting (the bounds give the answers
         // through existentials, see `ql_for`); off, the rewriting the closure and the setting
         // call for, whatever came first. A state with violations: whether `owl2-dl` decides
@@ -2256,6 +2271,7 @@ impl StoreService {
             },
             None,
         );
+        true
     }
 
     /// The `owl2-dl` mode's state.
@@ -4138,17 +4154,21 @@ impl StoreService {
     /// records and stay. The `owl2-dl` mode goes on or off first, so that the inferences are
     /// certified and assessed as `reasoning` reads them.
     ///
-    /// An error before the new inferences are published leaves those there were.
+    /// Until the new inferences are published, and after an error before that, reads have the
+    /// old ones, `not-certified`, and the store's hold stays; the next call tries again.
     /// [`InferencesNotRecorded`](crate::StoreError::InferencesNotRecorded) says that they are
     /// published, and right; the next open makes them again.
     pub fn settle_inferences(
         &self,
         reasoning: &nrese_reasoner::ReasonerConfig,
     ) -> StoreResult<SettledInferences> {
-        self.use_dl(reasoning.mode().is_dl(), reasoning.rules.is_some());
-        Ok(match &reasoning.materialised_program() {
+        let program = &reasoning.materialised_program();
+        let current = |program| self.reasoning_is_current(program);
+        let fit = || self.config.replica || program.as_ref().is_some_and(current);
+        let fit = self.switch_dl(reasoning.mode().is_dl(), reasoning.rules.is_some(), fit);
+        Ok(match program {
             _ if self.config.replica => SettledInferences::Replica,
-            Some(program) if self.reasoning_is_current(program) => SettledInferences::Current,
+            Some(_) if fit => SettledInferences::Current,
             Some(program) => {
                 self.rematerialise(program)?;
                 SettledInferences::Rebuilt
