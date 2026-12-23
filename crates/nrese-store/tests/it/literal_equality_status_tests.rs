@@ -221,14 +221,14 @@ fn an_equality_met_on_a_store_holding_data_is_withheld() {
 /// only through `:F`.
 const ALIASED: &str = ":F owl:sameAs owl:FunctionalProperty . :p a :F .";
 
-/// A library store reopened from disk without a rebuild: its marker doesn't record whether the
-/// rules equated two literals, so its reads of literals are withheld, whatever its data hold,
-/// until a rebuild (a rematerialisation) finds no such equality. The pair on a functional
+/// A store reopened from disk without a rebuild says of its reads of literals what it said before:
+/// they are withheld where the rules equated two literals, and told `complete` where its marker
+/// says that they equated none. The pair on a functional
 /// property; that property made functional through an equality ([`ALIASED`], `owl2-rl`); the
 /// pair written under compact equality and reopened with it off (rebuilt at the first write);
-/// and two spellings with nothing to equate them. Rebuilt, only the last is told `complete`.
+/// and two spellings with nothing to equate them, the one that is told `complete`.
 #[test]
-fn a_store_reopened_without_a_rebuild_withholds_the_word_until_one_finds_no_literal_equality() {
+fn a_store_reopened_without_a_rebuild_keeps_its_word_on_literals() {
     let words = |store: &StoreService| READS.map(|query| read(store, query).1);
     let pair = format!(":s :p {INTEGER} , {DECIMAL} .");
     // Name, axiom, the mode it is reopened in (else its own), whether the rules equate the pair.
@@ -267,7 +267,11 @@ fn a_store_reopened_without_a_rebuild_withholds_the_word_until_one_finds_no_lite
                     reopened.is_some() || store.last_materialisation().is_none(),
                     "{case}: the reopened store was rematerialised"
                 );
-                told_otherwise(store, &format!("{case} reopened"), &mut unmet);
+                if equated {
+                    told_otherwise(store, &format!("{case} reopened"), &mut unmet);
+                } else if words(store) != ["complete", "complete"] {
+                    unmet.push(format!("{case} reopened: {:?}", words(store)));
+                }
                 let rules = after.reasoner().config().materialised_program();
                 store.rematerialise(rules.expect("rules")).expect("rebuild");
                 if equated {
@@ -352,9 +356,8 @@ fn literal_read_over_reopened_subproperty(
     (rebuilt, reopened)
 }
 
-/// On reopen with matching rules, unrestricted OWL 2 QL reads stay complete with
-/// this data and restricted reads by support keep the grant cap. OWL 2 RL withholds both
-/// reads for possible literal equality until a rebuild.
+/// On reopen with matching rules, unrestricted reads stay complete with this data and restricted
+/// reads by support keep the grant cap, under OWL 2 QL and OWL 2 RL.
 #[test]
 fn reopened_literal_reads_by_support_follow_the_matching_program() {
     use nrese_reasoner::rulesets::Ruleset;
@@ -375,7 +378,7 @@ fn reopened_literal_reads_by_support_follow_the_matching_program() {
             ql_rewriting: ql,
             ..StoreConfig::on_disk(dir.path()).with_ql_consistency(nrese_store::QlConsistency::On)
         };
-        let reads = |store: &StoreService, phase: &str, reopened, unmet: &mut Vec<String>| {
+        let reads = |store: &StoreService, phase: &str, unmet: &mut Vec<String>| {
             [
                 ("unrestricted", ReadScope::All, false),
                 (
@@ -385,15 +388,10 @@ fn reopened_literal_reads_by_support_follow_the_matching_program() {
                 ),
             ]
             .map(|(reader, scope, capped)| {
-                let unknown = reopened && ruleset == Ruleset::Owl2Rl;
-                let expected = if capped || unknown {
-                    "sound-only"
-                } else {
-                    "complete"
-                };
+                let expected = if capped { "sound-only" } else { "complete" };
                 let (answer, word, reasons) = read_as(store, query, scope);
                 if word != expected
-                    || reasons.iter().any(|r| r.contains(REOPENED)) != unknown
+                    || reasons.iter().any(|r| r.contains(REOPENED))
                     || reasons.iter().any(|r| r.contains("can't read every graph")) != capped
                 {
                     unmet.push(format!("{regime} {reader} {phase}: {word} {reasons:?}"));
@@ -406,7 +404,7 @@ fn reopened_literal_reads_by_support_follow_the_matching_program() {
             (store.execute_update(&SparqlUpdateRequest::new(data.clone()))).expect("data");
             store.rematerialise(ruleset).expect("rebuild");
             store.use_reasoning_rules(Some(ruleset.into()));
-            reads(&store, "before reopen", false, &mut unmet)
+            reads(&store, "before reopen", &mut unmet)
         };
         let store = StoreService::new(config()).expect("reopen");
         store.use_reasoning_rules(Some(ruleset.into()));
@@ -414,14 +412,14 @@ fn reopened_literal_reads_by_support_follow_the_matching_program() {
             store.last_materialisation().is_none(),
             "{regime}: the reopened store was rematerialised"
         );
-        let reopened_answers = reads(&store, "reopened", true, &mut unmet);
+        let reopened_answers = reads(&store, "reopened", &mut unmet);
         if reopened_answers != rebuilt_answers {
             unmet.push(format!(
                 "{regime} reopened answers: {reopened_answers:?} != {rebuilt_answers:?}"
             ));
         }
         store.rematerialise(ruleset).expect("rebuild");
-        reads(&store, "rebuilt", false, &mut unmet);
+        reads(&store, "rebuilt", &mut unmet);
     }
     assert!(
         unmet.is_empty(),
@@ -607,4 +605,100 @@ fn an_equality_committed_while_certification_is_suspended_stays_withheld() {
         "an equality committed while certification was suspended is told complete after:\n{}",
         unmet.join("\n")
     );
+}
+
+const LINE: &str = "literals clear\n";
+
+fn marker(dir: &Path) -> String {
+    std::fs::read_to_string(dir.join("reasoning.state")).expect("a marker")
+}
+
+/// Spec (docs/spec/reasoning-semantics.md, freshness): the marker says `literals clear` where a rebuild
+/// equated no literals, and only in a store of the new format: an earlier version, which leaves a
+/// line it doesn't know, can't open that one.
+#[test]
+fn only_a_rebuild_without_a_literal_equality_in_a_raised_store_says_so() {
+    use nrese_store::StoreFormat;
+    for ruleset in RULESETS {
+        for mode in MODES {
+            for (axiom, equated) in [("", false), (SOURCES[0], true)] {
+                for (format, raised) in [(StoreFormat::Raised, true), (StoreFormat::AsFound, false)]
+                {
+                    let dir = tempfile::tempdir().expect("dir");
+                    let mut config = config(mode, Some(dir.path()));
+                    config.format = format;
+                    let pipeline = open(ruleset, config);
+                    insert(&pipeline, &format!("{axiom} :s :p {INTEGER} , {DECIMAL} ."));
+                    let rules = pipeline.reasoner().config().materialised_program();
+                    let store = pipeline.store();
+                    store.rematerialise(rules.expect("rules")).expect("rebuild");
+                    let text = marker(dir.path());
+                    let case = format!("{ruleset} {mode} {format:?} equated {equated}: {text}");
+                    assert_eq!(text.contains(LINE), raised && !equated, "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// Spec: a commit that equates two literals takes the marker's line back before it is logged. Where
+/// that can't be written, the commit is refused, nothing is changed, and the same commit goes
+/// through later. A stop between the two leaves a store that says less than it could, never
+/// more; a commit that equates none leaves the marker alone.
+#[test]
+fn a_commit_that_equates_literals_takes_the_markers_line_back_first() {
+    for ruleset in RULESETS {
+        let dirs = [(); 2].map(|()| tempfile::tempdir().expect("dir"));
+        let [dir, stopped] = &dirs;
+        let on_disk = |dir: &Path| config("representatives", Some(dir));
+        let equate = format!("INSERT DATA {{ :s :p {DECIMAL} }}");
+        {
+            let pipeline = open(ruleset, on_disk(dir.path()));
+            insert(&pipeline, &format!("{} :s :p {INTEGER} .", SOURCES[0]));
+            insert(&pipeline, &format!(":t :q {INTEGER} ."));
+            assert!(marker(dir.path()).contains(LINE), "{ruleset}: the setup");
+        }
+        crate::support::copy_dir(dir.path(), stopped.path());
+        let pipeline = open(ruleset, on_disk(dir.path()));
+        let revision = pipeline.store().current_revision();
+        // A directory where the marker is written first: its file can't be made.
+        let aside = dir.path().join("reasoning.state.tmp");
+        std::fs::create_dir(&aside).expect("a directory");
+        let command =
+            || MutationCommand::Update(SparqlUpdateRequest::new(format!("{PREFIXES}{equate}")));
+        let refused = pipeline.apply(command(), &Requester::all(), &MutationTicket::new());
+        assert!(refused.is_err(), "{ruleset}: committed without the marker");
+        assert_eq!(pipeline.store().current_revision(), revision, "{ruleset}");
+        assert!(marker(dir.path()).contains(LINE), "{ruleset}: as it was");
+        assert_eq!(read(pipeline.store(), READS[0]).1, "complete", "{ruleset}");
+        std::fs::remove_dir(&aside).expect("removed");
+        update(&pipeline, &equate);
+        assert_eq!(
+            pipeline.store().current_revision(),
+            revision + 1,
+            "{ruleset}"
+        );
+        assert!(!marker(dir.path()).contains(LINE), "{ruleset}: taken back");
+        drop(pipeline);
+
+        // What a stop after the marker's write and before the log's leaves.
+        std::fs::copy(
+            dir.path().join("reasoning.state"),
+            stopped.path().join("reasoning.state"),
+        )
+        .expect("copied");
+        for (what, dir, spellings) in [("after it", dir, 2), ("stopped before it", stopped, 1)] {
+            let pipeline = open(ruleset, on_disk(dir.path()));
+            let store = pipeline.store();
+            assert!(store.last_materialisation().is_none(), "{ruleset}, {what}");
+            let mut unmet = Vec::new();
+            told_otherwise(store, &format!("{ruleset}, {what}"), &mut unmet);
+            assert!(unmet.is_empty(), "{unmet:#?}");
+            let (answer, _, _) = read(store, "SELECT (COUNT(*) AS ?n) WHERE { :s :p ?v }");
+            assert!(
+                answer.contains(&format!("\"{spellings}\"")),
+                "{ruleset}, {what}: {answer}"
+            );
+        }
+    }
 }

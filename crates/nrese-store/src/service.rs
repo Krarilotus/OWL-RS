@@ -5551,11 +5551,13 @@ mod marker_tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
-    /// A reopened OWL 2 RL store knows its closure but cannot certify that its rules
-    /// derived no literal equality. A literal read is complete after a rebuild and
-    /// sound-only after a reopen, including after the rules register.
+    /// Spec (docs/spec/reasoning-semantics.md, freshness): a reopened OWL 2 RL store knows from its
+    /// marker's line that its rules derived no literal equality, once the rules that made the
+    /// closure are registered, and under those alone. A literal read is complete after a rebuild
+    /// and after a reopen. A marker without the line, as an earlier version wrote it, leaves it
+    /// unknown: the read is sound-only.
     #[test]
-    fn a_marker_read_from_disk_counts_a_literal_equality_as_unknown() {
+    fn a_marker_says_that_no_literals_were_equated_under_its_own_rules() {
         use nrese_reasoner::rulesets::Ruleset;
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data.nt");
@@ -5591,12 +5593,30 @@ mod marker_tests {
         let (rebuilt, reasons) = word(&store);
         assert_eq!(rebuilt, "complete", "the setup, rebuilt: {reasons:?}");
         drop(store);
-        let store = StoreService::new(config).unwrap();
+        let literal = |store: &StoreService| {
+            super::Certificate::of(&store.engine().snapshot()).map(|c| c.literal)
+        };
+        let rules = nrese_reasoner::RuleProgram::builtin(Ruleset::Owl2Rl);
+        let store = StoreService::new(config.clone()).unwrap();
         assert_eq!(
-            super::Certificate::of(&store.engine().snapshot()).map(|c| c.literal),
-            Some(super::Literal::Unknown)
+            literal(&store),
+            Some(super::Literal::Unknown),
+            "no rules yet"
         );
-        store.use_reasoning_rules(Some(Ruleset::Owl2Rl.into()));
+        store.use_reasoning_rules(Some(rules.clone().with_named_keys(true)));
+        assert_eq!(literal(&store), None, "other rules");
+        store.use_reasoning_rules(Some(rules.clone()));
+        assert_eq!(literal(&store), Some(super::Literal::Clear));
+        let (kept, reasons) = word(&store);
+        assert_eq!(kept, "complete", "after the reopen: {reasons:?}");
+        drop(store);
+        let marker = config.data_dir.join(super::REASONING_MARKER);
+        let text = std::fs::read_to_string(&marker).unwrap();
+        assert_eq!(text.matches("literals clear\n").count(), 1, "{text}");
+        std::fs::write(&marker, text.replace("literals clear\n", "")).unwrap();
+        let store = StoreService::new(config).unwrap();
+        store.use_reasoning_rules(Some(rules));
+        assert_eq!(literal(&store), Some(super::Literal::Unknown));
         // Certified, so `sound-only` (the closure alone), not `not-certified` or none.
         let (certified, reasons) = word(&store);
         assert_eq!(

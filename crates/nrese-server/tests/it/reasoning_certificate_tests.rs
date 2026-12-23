@@ -475,12 +475,12 @@ fn rewriting(dir: &Path) -> TestResult<AppState> {
     state_with(ReasoningMode::Owl2Rl, config)
 }
 
-/// A server restarted over a store its certificate keeps current skips the rebuild ([`start`]):
-/// whether the rules equated two literals since the last rebuild isn't recorded, so its reads
-/// of literals are told `sound-only`, with the reason, until a rebuild (`rematerialise`),
-/// which finds none here and gives `complete` back.
+/// A server restarted over a store its certificate keeps current skips the rebuild ([`start`]) and
+/// says of its reads of literals what it said before: `complete`, since the store records that
+/// the rules equated no two literals. Once a commit equates two, they are told `sound-only`,
+/// with the reason, after a restart too.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_restarted_server_withholds_reads_of_literals_until_a_rebuild() -> TestResult<()> {
+async fn a_restarted_server_keeps_its_word_on_reads_of_literals() -> TestResult<()> {
     let temp = tempfile::tempdir()?;
     {
         let state = rewriting(temp.path())?;
@@ -499,14 +499,21 @@ async fn a_restarted_server_withholds_reads_of_literals_until_a_rebuild() -> Tes
         "the restart rebuilt the inferences"
     );
     let (word, reasons) = literal_read(&state).await?;
-    assert_eq!(word, "sound-only", "after the restart: {reasons:?}");
+    assert_eq!(word, "complete", "after the restart: {reasons:?}");
+    let decimal = "\"1.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>";
+    let functional = "ex:p a <http://www.w3.org/2002/07/owl#FunctionalProperty> .";
+    update(&state, &format!("{functional} ex:s ex:p 1 , {decimal} .")).await?;
+    drop(state);
+    let state = rewriting(temp.path())?;
+    start(&state)?;
+    let (word, reasons) = literal_read(&state).await?;
+    assert_eq!(
+        word, "sound-only",
+        "after a commit that equates two: {reasons:?}"
+    );
     assert!(
         reasons.iter().any(|r| r.contains(REOPENED)),
-        "after the restart, the reason: {reasons:?}"
+        "after that restart, the reason: {reasons:?}"
     );
-    let program = state.pipeline().reasoner().config().materialised_program();
-    state.store().rematerialise(program.ok_or("rules")?)?;
-    let (word, reasons) = literal_read(&state).await?;
-    assert_eq!(word, "complete", "after the rebuild: {reasons:?}");
     Ok(())
 }
