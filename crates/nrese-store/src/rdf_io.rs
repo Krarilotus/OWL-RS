@@ -105,10 +105,11 @@ pub(crate) fn each_graph_quad_once(
     payload: impl Read,
     graph: GraphName,
     blank_nodes: BlankNodes,
+    repairs: &Repairs,
     each: impl FnMut(QuadRef<'_>) -> StoreResult<()>,
 ) -> StoreResult<()> {
-    let quads = parser(format.rdf_format(), base_iri, blank_nodes)?
-        .without_named_graphs()
+    let parser = parser(format.rdf_format(), base_iri, blank_nodes)?;
+    let quads = (repairs.of(parser, false, "").without_named_graphs())
         .with_default_graph(graph)
         .for_reader(payload);
     each_of(quads, each)

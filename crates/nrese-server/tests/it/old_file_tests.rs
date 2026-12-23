@@ -15,6 +15,15 @@ fn backup(datatype: &str) -> String {
     format!("<urn:s> <urn:p> \"a\" .\n<urn:s> <urn:q> \"x\"^^<{datatype}> .\n")
 }
 
+/// The same in RDF/XML.
+fn rdf_xml(datatype: &str) -> String {
+    format!(
+        "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:e=\"urn:e:\">\
+         <rdf:Description rdf:about=\"urn:s\"><e:p>a</e:p>\
+         <e:q rdf:datatype=\"{datatype}\">x</e:q></rdf:Description></rdf:RDF>"
+    )
+}
+
 fn load(config: &Path, file: &Path) -> std::io::Result<(bool, String)> {
     let output = Command::new(env!("CARGO_BIN_EXE_nrese-server"))
         .args(["load", "--replace", "--config"])
@@ -98,5 +107,25 @@ fn a_replacing_load_says_what_it_repaired() -> Result<(), Box<dyn std::error::Er
     let (loaded, errors) = load(&config, &file)?;
     assert!(loaded, "{errors}");
     assert_eq!(warned(&errors), [""; 0], "{errors}");
+    Ok(())
+}
+
+/// Spec: a server whose configured ontology file an earlier version started with starts, holds
+/// the plain string and its neighbour, and warns.
+#[tokio::test]
+async fn a_server_starts_with_the_ontology_file_it_had() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let config = configure(dir.path(), &dir.path().join("data"))?;
+    let ontology = dir.path().join("ontology.rdf");
+    std::fs::write(&ontology, rdf_xml(LANG_STRING))?;
+    let path = ontology.display().to_string();
+    let server = Server::start_with(&config, &[("NRESE_ONTOLOGY_PATH", &path)]).await?;
+    for (property, value) in [("p", "\"a\""), ("q", "\"x\"")] {
+        let query = format!("SELECT ?o {{ <urn:s> <urn:e:{property}> ?o }}");
+        assert_eq!(server.query("nrese", &query).await?, ["?o", value]);
+    }
+    let output = server.output();
+    let warned = |line: &&str| line.contains("WARN") && line.contains(LANG_STRING);
+    assert_eq!(output.lines().filter(warned).count(), 1, "{output}");
     Ok(())
 }

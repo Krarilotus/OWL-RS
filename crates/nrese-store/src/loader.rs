@@ -10,6 +10,7 @@ use crate::config::StoreConfig;
 use crate::error::{StoreError, StoreResult};
 use crate::query::GraphResultFormat;
 use crate::rdf_io::{BlankNodes, each_graph_quad_once, file_base_iri};
+use crate::repairs::Repairs;
 
 /// Loads the configured ontology file into the default graph, if one is configured. A
 /// configured but missing file is an error. Idempotent: the file's own blank-node labels
@@ -38,12 +39,14 @@ pub(crate) fn preload_ontology(
     // the file is read to its end. An error fails the store's opening, which drops this
     // engine with its dictionary: the terms a failed file interned go with it.
     let mut tx = engine.transaction();
+    let repairs = Repairs::default();
     each_graph_quad_once(
         infer_ontology_format(&ontology_path)?,
         Some(&file_base_iri(&ontology_path)?),
         BufReader::new(File::open(&ontology_path)?),
         GraphName::DefaultGraph,
         BlankNodes::AsWritten,
+        &repairs,
         |quad| {
             // A term nested past the store's limit fails the opening.
             tx.try_insert(quad)?;
@@ -59,6 +62,7 @@ pub(crate) fn preload_ontology(
         crate::metadata::remove(&config.data_dir.join(crate::service::REASONING_MARKER))?;
     }
     let summary = tx.commit()?;
+    repairs.finish("the ontology file");
     info!(
         ontology_path = %ontology_path.display(),
         added = summary.inserted,

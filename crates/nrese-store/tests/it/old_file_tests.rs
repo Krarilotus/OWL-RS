@@ -242,3 +242,20 @@ fn an_adding_load_counts_what_the_store_held() {
     assert_eq!((report.parsed, report.repaired.count), (6, 2));
     assert_eq!((report.merged, report.quad_count), (1, 2 + 6 - 1));
 }
+
+/// Spec: a configured ontology file that an earlier version started with is read repaired, at
+/// every start alike.
+#[test]
+fn a_store_opens_with_the_ontology_file_an_earlier_version_took() {
+    let dir = tempfile::tempdir().expect("dir");
+    let file = dir.path().join("ontology.rdf");
+    std::fs::write(&file, exported(RdfFormat::RdfXml, &older())).expect("a file");
+    let config = StoreConfig {
+        ontology_path: Some(file),
+        ..StoreConfig::on_disk(dir.path().join("store"))
+    };
+    for start in ["first", "second"] {
+        let store = StoreService::new(config.clone()).expect(start);
+        assert_eq!(held(&store), plain(&older()), "{start}");
+    }
+}
