@@ -1,5 +1,6 @@
 //! Read-only, point-in-time view of the dataset.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use nrese_rdf::{Quad, QuadRef, Term, TermRef};
@@ -1981,7 +1982,8 @@ impl Snapshot {
         let Some(plan) = self.range_plan(model, pattern, permutation, low, high) else {
             return Ok(None);
         };
-        self.columns_of_stacks(model, &plan, permutation, components, budget, stop)
+        let rows = 0..usize::MAX;
+        self.columns_of_stacks(model, &plan, permutation, components, rows, budget, stop)
     }
 
     /// Whether a statement read in `model` in a graph `graph` admits has a triple term (RDF
@@ -2343,17 +2345,23 @@ impl Snapshot {
     /// both stacks with columns that can't order them (`Self::columns_of_stacks`); or
     /// the plan needs a post-filter. Decided before anything is charged.
     ///
+    /// Of these quads only `rows`, counted in that order and clipped to the end: fewer than asked
+    /// for are the last. A quad's number holds in this snapshot alone. A part is also `None` where
+    /// both stacks have matches: `0..usize::MAX` may still answer there.
+    ///
     /// The columns are charged to `budget` before they are decoded (each stack's rows are
     /// known from its index first), and the result holds exactly their charge: a query's
     /// scan can't decode past its budget (D16-039 F1, F2). Refused, nothing is decoded
     /// beyond what was charged, and the budget is as it was. The same where `stop` turns true:
     /// [`PartStop::Cancelled`], never the columns read so far.
+    #[allow(clippy::too_many_arguments, reason = "the read, its part, its limits")]
     pub fn scan_columns_in<'b>(
         &self,
         model: ReadModel,
         pattern: &QuadPattern,
         permutation: Permutation,
         components: &[usize],
+        rows: Range<usize>,
         budget: &'b nrese_exec::Budget,
         stop: &(dyn Fn() -> bool + Sync),
     ) -> Result<Option<ScanColumns<'b>>, PartStop> {
@@ -2373,7 +2381,7 @@ impl Snapshot {
         }) {
             return Ok(None);
         }
-        self.columns_of_stacks(model, &plan, permutation, components, budget, stop)
+        self.columns_of_stacks(model, &plan, permutation, components, rows, budget, stop)
     }
 
     /// The columns `components` of the quads matching `plan` in each stack of `model`, each
@@ -2388,12 +2396,14 @@ impl Snapshot {
     /// Charged to `budget` before anything is decoded: each stack's part (its rows are
     /// its index range's), and where both have matches their merge too, which exists
     /// beside them until they are freed. Then the charge of exactly the result's columns.
+    #[allow(clippy::too_many_arguments, reason = "the read, its part, its limits")]
     fn columns_of_stacks<'b>(
         &self,
         model: ReadModel,
         plan: &AccessPlan,
         permutation: Permutation,
         components: &[usize],
+        part: Range<usize>,
         budget: &'b nrese_exec::Budget,
         stop: &(dyn Fn() -> bool + Sync),
     ) -> Result<Option<ScanColumns<'b>>, PartStop> {
@@ -2421,6 +2431,12 @@ impl Snapshot {
                 Some(scan) => scans.push(scan),
                 None => return Ok(None),
             }
+        }
+        // A part of the rows: only of one stack's, whose places are known before they are read.
+        match &mut scans[..] {
+            [scan] => scan.narrow(part),
+            [_, _] if part != (0..usize::MAX) => return Ok(None),
+            _ => {}
         }
         let width = components.len();
         let bytes = |rows: usize| rows.saturating_mul(width).saturating_mul(size_of::<u64>());

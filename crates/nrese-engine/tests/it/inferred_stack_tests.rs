@@ -1047,6 +1047,7 @@ fn merged_columns_keep_the_scan_order_or_are_refused() {
         &all,
         Permutation::Spog,
         &[2],
+        0..usize::MAX,
         &budget,
         NEVER_CANCELLED,
     ));
@@ -1074,17 +1075,19 @@ fn merged_columns_keep_the_scan_order_or_are_refused() {
         ..QuadPattern::all()
     };
     let in_order = vec![vec![o1.raw(), o100.raw()]];
-    assert_eq!(
-        columns(snapshot.scan_columns_in(
+    // Two stacks have matches: the whole is merged, a part refused.
+    for (rows, expected) in [(0..usize::MAX, Some(in_order.clone())), (0..1, None)] {
+        let read = snapshot.scan_columns_in(
             model,
             &by_predicate,
             Permutation::Posg,
             &[2],
+            rows,
             &budget,
-            NEVER_CANCELLED
-        )),
-        Some(in_order.clone())
-    );
+            NEVER_CANCELLED,
+        );
+        assert_eq!(columns(read), expected);
+    }
     assert_eq!(
         columns(snapshot.scan_range_columns_in(
             model,

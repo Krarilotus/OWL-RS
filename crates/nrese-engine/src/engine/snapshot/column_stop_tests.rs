@@ -53,7 +53,15 @@ fn a_stopped_column_read_ends_within_a_piece() {
         };
         let (all, order) = (QuadPattern::all(), Permutation::Spog);
         let answer = snapshot
-            .scan_columns_in(model, &all, order, &[0, 1, 2, 3], &budget, stop)
+            .scan_columns_in(
+                model,
+                &all,
+                order,
+                &[0, 1, 2, 3],
+                0..usize::MAX,
+                &budget,
+                stop,
+            )
             .map(|columns| columns.expect("one run a stack").columns()[0].len() as u64);
         (answer, done(), budget.used())
     };

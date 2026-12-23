@@ -4733,6 +4733,7 @@ impl<'a> Context<'a> {
             &scan.quad_pattern(),
             scan.permutation_for(Some(v)),
             &[position],
+            0..usize::MAX,
             optional,
             &self.read_stop(),
         );
@@ -5266,6 +5267,7 @@ impl<'a> Context<'a> {
                     &pattern,
                     permutation,
                     &components[..n_components],
+                    0..usize::MAX,
                     &self.budget,
                     &self.read_stop(),
                 )
