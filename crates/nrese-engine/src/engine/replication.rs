@@ -949,6 +949,15 @@ mod tests {
             let mut records = decoded(&batch.frames);
             records.truncate(1);
             edit(&mut records[0]);
+            // Its one statement names only an entry before every row's end (the image's
+            // predicate): the batch is what it says, and only doesn't continue the replica.
+            let p = records[0].inserts[0].predicate;
+            records[0].inserts = vec![crate::EncodedQuad::new(
+                p,
+                p,
+                p,
+                crate::TermId::DEFAULT_GRAPH,
+            )];
             encoded(&records)
         };
         let rows: [(&str, Vec<u8>); 3] = [
@@ -1123,6 +1132,207 @@ mod tests {
             wrong.push(format!("the boundary alone: {guard:?}"));
         }
         wrong.extend(changed.map(|changed| format!("the boundary alone: {changed}")));
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Spec: a record whose statements name a dictionary entry at or past its own dictionary
+    /// end (its start plus its keys) is refused as such (`EngineError::Corruption`, an error
+    /// retried), the replica's revision and dictionary as they were: an asserted statement's
+    /// object or graph, a deleted statement's subject, an inferred statement's subject, an
+    /// inferred deletion's object, a triple term's id; such a statement in the answer's second
+    /// record (its first record then unpublished too); and such a statement in an answer whose
+    /// dictionary entries also don't continue the replica's (corruption, not the mismatch that
+    /// stops a replica following its primary). Guards (pass before the check too): an inline
+    /// value, an entry before the record's start, and the answer as the log has it apply, the
+    /// replica then holding exactly the image's statements and those the answer's records
+    /// insert, each decoding. Every row is checked.
+    #[test]
+    fn a_record_naming_an_entry_at_or_past_its_dictionary_end_is_corruption() {
+        use std::collections::BTreeSet;
+
+        use crate::{EncodedQuad, EncodedTriple, QuadPattern, TermId, TermKind};
+        let (primary, image) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let batch = primary_and_image(primary.path(), image.path());
+        let all = decoded(&batch.frames);
+        let first_end = all[0].dictionary_start + all[0].keys.len() as u64;
+        let second_end = all[1].dictionary_start + all[1].keys.len() as u64;
+        let last_end = all[2].dictionary_start + all[2].keys.len() as u64;
+        let edited = |edit: &dyn Fn(&mut Vec<super::CommitRecord>)| {
+            let mut records = decoded(&batch.frames);
+            edit(&mut records);
+            encoded(&records)
+        };
+        let iri = |entry: u64| TermId::new(TermKind::Iri, entry);
+        let answer = batch.expectation(1);
+        // The answer with every record's dictionary range one entry later: what it says, but
+        // not continuing the replica (the primary's entry count not said: it no longer holds).
+        let later = super::LogExpectation {
+            terms: None,
+            ..answer
+        };
+        let refused: [(&str, Vec<u8>, &super::LogExpectation); 8] = [
+            (
+                "an object at its record's dictionary end",
+                edited(&|records| records[0].inserts[0].object = iri(first_end)),
+                &answer,
+            ),
+            (
+                "a graph past the answer's last entry",
+                edited(&|records| records[0].inserts[0].graph = iri(last_end + 5)),
+                &answer,
+            ),
+            (
+                "a deleted statement's subject at its record's end",
+                edited(&|records| {
+                    let mut quad = records[0].inserts[0];
+                    quad.subject = iri(first_end);
+                    records[0].deletes.push(quad);
+                }),
+                &answer,
+            ),
+            (
+                "an inferred statement's subject past its record's end",
+                edited(&|records| {
+                    let quad = records[0].inserts[0];
+                    records[0].inferred_inserts.push(EncodedTriple::new(
+                        iri(first_end + 1),
+                        quad.predicate,
+                        quad.object,
+                    ));
+                }),
+                &answer,
+            ),
+            (
+                "an inferred deletion's object past its record's end",
+                edited(&|records| {
+                    let quad = records[0].inserts[0];
+                    records[0].inferred_deletes.push(EncodedTriple::new(
+                        quad.subject,
+                        quad.predicate,
+                        iri(first_end + 1),
+                    ));
+                }),
+                &answer,
+            ),
+            (
+                "a triple term's id at its record's end",
+                edited(&|records| {
+                    records[0].inserts[0].object = TermId::new(TermKind::Triple, first_end);
+                }),
+                &answer,
+            ),
+            (
+                "an object at the second record's dictionary end",
+                edited(&|records| records[1].inserts[0].object = iri(second_end)),
+                &answer,
+            ),
+            (
+                "an object at its record's end, the entries not continuing the replica's",
+                edited(&|records| {
+                    for record in records.iter_mut() {
+                        record.dictionary_start += 1;
+                    }
+                    records[0].inserts[0].object = iri(first_end + 1);
+                }),
+                &later,
+            ),
+        ];
+        let applies: [(&str, Vec<u8>); 3] = [
+            (
+                "an inline value",
+                edited(&|records| {
+                    records[0].inserts[0].object = TermId::inline_integer(7).unwrap();
+                }),
+            ),
+            (
+                "an entry before the record's start",
+                edited(&|records| {
+                    records[0].inserts[0].object = records[0].inserts[0].predicate;
+                }),
+            ),
+            ("the answer as the log has it", batch.frames.clone()),
+        ];
+        let stop = nrese_exec::stop::StopSource::none();
+        // Every statement `engine` reads, each with its decoding (`None`: not decoded); `None`
+        // where the read panics.
+        let read = |engine: &Engine| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let snapshot = engine.snapshot();
+                snapshot
+                    .quads_for_pattern(&QuadPattern::all())
+                    .map(|quad| {
+                        (
+                            quad,
+                            snapshot.decode_quad(quad).map(|quad| quad.to_string()),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            }))
+            .ok()
+        };
+        // The answer `frames`, which `expected` describes, applied to a copy of the image in
+        // `dir`: its result, how the replica's revision and dictionary changed if they did,
+        // the statements it held before, and what it reads after.
+        let apply = |dir: &str, frames: &[u8], expected: &super::LogExpectation| {
+            let dir = primary.path().join(dir);
+            copy_dir(image.path(), &dir);
+            let config = EngineConfig {
+                replica: true,
+                ..durable()
+            };
+            let replica = Engine::open(&dir, config).unwrap();
+            let before = (replica.stats().revision, replica.stats().dictionary.terms);
+            let held: BTreeSet<EncodedQuad> = read(&replica)
+                .expect("the image reads")
+                .into_iter()
+                .map(|(quad, _)| quad)
+                .collect();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                replica.apply_log(frames, expected, &stop)
+            }))
+            .unwrap_or_else(|_| Err(EngineError::Configuration("panicked".to_owned())));
+            let after = (replica.stats().revision, replica.stats().dictionary.terms);
+            let changed = (after != before).then(|| format!("{before:?} became {after:?}"));
+            (result, changed, held, read(&replica))
+        };
+        let mut wrong = Vec::new();
+        for (index, (row, frames, expected)) in refused.iter().enumerate() {
+            let (result, changed, _, reads) = apply(&format!("replica-{index}"), frames, expected);
+            if !matches!(result, Err(EngineError::Corruption(_))) {
+                wrong.push(format!("{row}: {result:?}; then {reads:#?}"));
+            }
+            wrong.extend(changed.map(|changed| format!("{row}: {changed}")));
+        }
+        for (index, (row, frames)) in applies.iter().enumerate() {
+            let (result, _, held, reads) = apply(&format!("guard-{index}"), frames, &answer);
+            if !matches!(
+                result,
+                Ok(super::Applied {
+                    revision: 4,
+                    stopped: false
+                })
+            ) {
+                wrong.push(format!("{row}: {result:?}; then {reads:#?}"));
+            }
+            // It holds the image's statements and those the answer's records insert, no other.
+            let mut expected = held;
+            expected.extend(
+                decoded(frames)
+                    .iter()
+                    .flat_map(|record| record.inserts.iter().copied()),
+            );
+            let reads = reads.unwrap_or_default();
+            let holds: BTreeSet<EncodedQuad> = reads.iter().map(|(quad, _)| *quad).collect();
+            if holds != expected {
+                wrong.push(format!("{row}: holds {holds:?}, not {expected:?}"));
+            }
+            wrong.extend(
+                reads
+                    .iter()
+                    .filter(|(_, decoded)| decoded.is_none())
+                    .map(|(quad, _)| format!("{row}: {quad:?} doesn't decode")),
+            );
+        }
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
