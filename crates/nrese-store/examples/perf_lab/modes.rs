@@ -1206,6 +1206,26 @@ mod gate_tests {
         }
     }
 
+    /// Spec: an update that changes nothing is no commit, and the gate isn't asked about it. The
+    /// proof fails at the point that rests on it, whether the gate is on or off.
+    #[test]
+    fn an_update_that_changes_nothing_proves_nothing() {
+        let twice = "INSERT DATA { <e:a> <e:note> 1 }\n".repeat(2);
+        let there = "INSERT DATA { <e:a> <e:name> \"a\" }";
+        let proofs = [
+            ("twice-on", "enforce", twice.as_str(), REFUSED),
+            ("twice-off", "off", twice.as_str(), REFUSED),
+            ("probe", "off", TWO, ("--gate-probe", there)),
+            ("passes", "enforce", TWO, ("--gate-passes", there)),
+        ]
+        .map(|(name, policy, commits, probe)| {
+            let gate = gate(name, policy, "", commits, probe);
+            let proof = gate["proof"].as_str().expect("text");
+            proof.chars().take("failed: 1".len()).collect::<String>()
+        });
+        assert_eq!(proofs, ["failed: 1", "failed: 1", "failed: 2", "failed: 2"]);
+    }
+
     /// Spec: a proof that fails says which point did.
     #[test]
     fn a_proof_that_fails_names_the_point() {
