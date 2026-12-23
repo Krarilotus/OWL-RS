@@ -44,14 +44,14 @@
       "query": "SELECT ?games (AVG(?age) AS ?avg) (COUNT(?a) AS ?n) WHERE { ?a <http://example.org/games> ?games ; <http://example.org/age> ?age } GROUP BY ?games",
       "answer": {"head": {"vars": ["games", "avg", "n"]}, "results": {"bindings": [{"games": {"type": "uri", "value": "http://example.org/1896/Summer"}, "avg": {"type": "literal", "value": "26.186885245901639344262295", "datatype": "http://www.w3.org/2001/XMLSchema#decimal"}, "n": {"type": "literal", "value": "305", "datatype": "http://www.w3.org/2001/XMLSchema#int"}}]}},
       "reference": {"head": {"vars": ["games", "avg", "n"]}, "results": {"bindings": [{"games": {"type": "uri", "value": "http://example.org/1896/Summer"}, "avg": {"type": "literal", "value": "26.186885245901639344262295", "datatype": "http://www.w3.org/2001/XMLSchema#decimal"}, "n": {"type": "literal", "value": "305", "datatype": "http://www.w3.org/2001/XMLSchema#integer"}}]}},
-      "expected": {"verdict": "deviates", "level": "cross-type", "note": "COUNT not xsd:integer"}
+      "expected": {"verdict": "integer-type", "level": "integer", "note": "xsd:int for xsd:integer"}
     },
     {
-      "name": "a COUNT in xsd:int deviates even where the reference has the same term",
+      "name": "a COUNT in xsd:int is no xsd:integer even where the reference has the same term",
       "query": "SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o }",
       "answer": {"head": {"vars": ["n"]}, "results": {"bindings": [{"n": {"type": "literal", "value": "305", "datatype": "http://www.w3.org/2001/XMLSchema#int"}}]}},
       "reference": {"head": {"vars": ["n"]}, "results": {"bindings": [{"n": {"type": "literal", "value": "305", "datatype": "http://www.w3.org/2001/XMLSchema#int"}}]}},
-      "expected": {"verdict": "deviates", "level": "cross-type", "note": "COUNT not xsd:integer"}
+      "expected": {"verdict": "integer-type", "level": "integer", "note": "xsd:int for xsd:integer"}
     },
     {
       "name": "q13 AVG without an oracle: two conformant results differ, and nothing decides",
@@ -106,6 +106,34 @@
       "expected": {"verdict": "ok", "level": "value"}
     },
     {
+      "name": "integers of two integer types, in both directions",
+      "query": "SELECT ?n { ?s ?p ?n }",
+      "answer": {"head": {"vars": ["n"]}, "results": {"bindings": [{"n": {"type": "literal", "value": "7", "datatype": "http://www.w3.org/2001/XMLSchema#unsignedByte"}}, {"n": {"type": "literal", "value": "8", "datatype": "http://www.w3.org/2001/XMLSchema#integer"}}]}},
+      "reference": {"head": {"vars": ["n"]}, "results": {"bindings": [{"n": {"type": "literal", "value": "7", "datatype": "http://www.w3.org/2001/XMLSchema#integer"}}, {"n": {"type": "literal", "value": "8", "datatype": "http://www.w3.org/2001/XMLSchema#long"}}]}},
+      "expected": {"verdict": "integer-type", "level": "integer"}
+    },
+    {
+      "name": "another integer in another integer type is wrong",
+      "query": "SELECT ?n { ?s ?p ?n }",
+      "answer": {"head": {"vars": ["n"]}, "results": {"bindings": [{"n": {"type": "literal", "value": "7", "datatype": "http://www.w3.org/2001/XMLSchema#int"}}]}},
+      "reference": {"head": {"vars": ["n"]}, "results": {"bindings": [{"n": {"type": "literal", "value": "8", "datatype": "http://www.w3.org/2001/XMLSchema#integer"}}]}},
+      "expected": {"verdict": "wrong", "level": null}
+    },
+    {
+      "name": "one integer type beside one decimal for an integer: deviates",
+      "query": "SELECT ?n { ?s ?p ?n }",
+      "answer": {"head": {"vars": ["n"]}, "results": {"bindings": [{"n": {"type": "literal", "value": "7", "datatype": "http://www.w3.org/2001/XMLSchema#int"}}, {"n": {"type": "literal", "value": "8", "datatype": "http://www.w3.org/2001/XMLSchema#decimal"}}]}},
+      "reference": {"head": {"vars": ["n"]}, "results": {"bindings": [{"n": {"type": "literal", "value": "7", "datatype": "http://www.w3.org/2001/XMLSchema#integer"}}, {"n": {"type": "literal", "value": "8", "datatype": "http://www.w3.org/2001/XMLSchema#integer"}}]}},
+      "expected": {"verdict": "deviates", "level": "cross-type"}
+    },
+    {
+      "name": "a numeral that is no integer's isn't one in an integer type",
+      "query": "SELECT ?n { ?s ?p ?n }",
+      "answer": {"head": {"vars": ["n"]}, "results": {"bindings": [{"n": {"type": "literal", "value": "7.0", "datatype": "http://www.w3.org/2001/XMLSchema#int"}}]}},
+      "reference": {"head": {"vars": ["n"]}, "results": {"bindings": [{"n": {"type": "literal", "value": "7", "datatype": "http://www.w3.org/2001/XMLSchema#integer"}}]}},
+      "expected": {"verdict": "deviates", "level": "cross-type"}
+    },
+    {
       "name": "a different value is wrong",
       "query": "SELECT ?d WHERE { ?s <http://example.org/d> ?d }",
       "answer": {"head": {"vars": ["d"]}, "results": {"bindings": [{"d": {"type": "literal", "value": "2", "datatype": "http://www.w3.org/2001/XMLSchema#integer"}}]}},
@@ -120,12 +148,12 @@
       "expected": {"verdict": "unqualified", "level": null, "note": "without an exact oracle"}
     },
     {
-      "name": "q13 as QLever answered it, with the exact quotient: the AVG holds, the COUNT deviates (T8 Sol r1 S1)",
+      "name": "q13 as QLever answered it, with the exact quotient: the AVG holds, the COUNT is of another integer type (T8 Sol r1 S1)",
       "query": "SELECT ?games (AVG(?age) AS ?avg) (COUNT(?a) AS ?n) WHERE { ?a <http://example.org/games> ?games ; <http://example.org/age> ?age } GROUP BY ?games",
       "answer": {"head": {"vars": ["games", "avg", "n"]}, "results": {"bindings": [{"games": {"type": "uri", "value": "http://example.org/1896/Summer"}, "avg": {"type": "literal", "value": "26.1868852459", "datatype": "http://www.w3.org/2001/XMLSchema#decimal"}, "n": {"type": "literal", "value": "305", "datatype": "http://www.w3.org/2001/XMLSchema#int"}}]}},
       "reference": {"head": {"vars": ["games", "avg", "n"]}, "results": {"bindings": [{"games": {"type": "uri", "value": "http://example.org/1896/Summer"}, "avg": {"type": "literal", "value": "26.186885245901639344262295", "datatype": "http://www.w3.org/2001/XMLSchema#decimal"}, "n": {"type": "literal", "value": "305", "datatype": "http://www.w3.org/2001/XMLSchema#integer"}}]}},
       "oracle": {"avg": [{"row": {"games": {"type": "uri", "value": "http://example.org/1896/Summer"}, "n": {"type": "literal", "value": "305", "datatype": "http://www.w3.org/2001/XMLSchema#integer"}}, "quotient": "7987/305"}]},
-      "expected": {"verdict": "deviates", "level": "cross-type", "note": "COUNT not xsd:integer"}
+      "expected": {"verdict": "integer-type", "level": "integer", "note": "xsd:int for xsd:integer"}
     },
     {
       "name": "an AVG over doubles is a double, compared by value: a different one is wrong (T8 Sol r1 S2)",
@@ -201,7 +229,7 @@
   "known": [
     {"name": "a count by its integer value", "term": {"type": "literal", "value": "7", "datatype": "http://www.w3.org/2001/XMLSchema#integer"}, "known": 7, "expected": "value"},
     {"name": "a count as a decimal of the same value", "term": {"type": "literal", "value": "7", "datatype": "http://www.w3.org/2001/XMLSchema#decimal"}, "known": 7, "expected": "cross-type"},
-    {"name": "a count as an xsd:int", "term": {"type": "literal", "value": "7", "datatype": "http://www.w3.org/2001/XMLSchema#int"}, "known": "7", "expected": "cross-type"},
+    {"name": "a count as an xsd:int", "term": {"type": "literal", "value": "7", "datatype": "http://www.w3.org/2001/XMLSchema#int"}, "known": "7", "expected": "integer-type"},
     {"name": "another count", "term": {"type": "literal", "value": "8", "datatype": "http://www.w3.org/2001/XMLSchema#integer"}, "known": 7, "expected": null},
     {"name": "a string by its text", "term": {"type": "literal", "value": "Berlin"}, "known": "Berlin", "expected": "value"}
   ]

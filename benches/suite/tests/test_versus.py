@@ -187,11 +187,11 @@ def ahead_by(who: str, tie: bool = False) -> dict:
     return {s: {q: 1 if s == who or tie else 40 for q in ("q1", "q2")} for s in ("nrese", "qlever")}
 
 
-def answer(who: str, verdict: str | None):
+def answer(who: str, verdict: str | None, note: str = ""):
     """The timed server's own answer of WHO to q2 judged VERDICT; None: nobody judged it."""
     def change(d: Path):
         path = d / "prompt-answers.json"
-        kept = [v if (v["system"], v["query"]) != (who, "q2.rq") else verdict and {**v, "verdict": verdict}
+        kept = [v if (v["system"], v["query"]) != (who, "q2.rq") else verdict and {**v, "verdict": verdict, "note": note}
                 for v in json.loads(path.read_text(encoding="utf-8"))["verdicts"]]
         path.write_text(json.dumps({"verdicts": [v for v in kept if v]}), encoding="utf-8")
     return change
@@ -252,7 +252,7 @@ class Lead(unittest.TestCase):
     def test_a_lead_by_every_verdict_and_outcome_of_a_query(self):
         """A failure is on record in the rows, never in the verdict alone: an answer that is `incomplete` where every
         execution succeeded was never captured."""
-        right = {("ok", True), ("reference", True)}
+        right = {("ok", True), ("reference", True), ("integer-type", True)}
         for ahead, behind in (("nrese", "qlever"), ("qlever", "nrese")):
             for who, leads in ((ahead, right), (behind, right | {("wrong", True), ("incomplete", False), ("unsupported", False)})):
                 for verdict in (*answers.PRECEDENCE, "a verdict of no name here", None):
@@ -287,6 +287,12 @@ class Lead(unittest.TestCase):
             (Path(tmp) / "stopped" / "prompt-answers.json").unlink()
             self.assertEqual([versus.versus(d)[0]["verdict"] for d in (Path(tmp), Path(tmp) / "stopped", Path(tmp) / "whole")],
                              ["no-verdict", "no-verdict", "win"])
+
+    def test_an_integer_type_that_differs_is_named_beside_the_lead(self):
+        entry = self.entry(ahead_by("nrese"), answer("qlever", "integer-type", "xsd:int for xsd:integer"))
+        self.assertEqual((entry["lead"], entry["timed"], entry["answers"]), (True, "2/2", "ok"))
+        text = standings.render([{"id": "r", "started": "2026-12-23", "versus": [entry]}], {"nrese": {}, "qlever": {}}, Path("."))
+        self.assertEqual(["**win** (xsd:int for xsd:integer: qlever) |" in text, "| 1 / 0 / 0 |" in text], [True, True])
 
     def test_a_stopped_attempt_gives_no_verdict_with_or_without_a_plan(self):
         """A run killed after its last warm-up has rows but no receipt, so no plan either. One whose receipts are from
