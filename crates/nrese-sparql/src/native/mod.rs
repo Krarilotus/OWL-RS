@@ -3651,15 +3651,10 @@ impl<'a> Context<'a> {
         } else {
             None
         };
-        let buffer = match buffer {
-            Some((Buffer { values, held, .. }, rows)) => self
-                .read_solutions(&scans[first], values, held)?
-                .map(|result| (result, rows)),
-            None => None,
-        };
         let (mut result, joined) = match (reused, buffer) {
             (Some(prefix), _) => prefix,
-            (None, Some((result, rows))) => {
+            (None, Some((Buffer { values, held, .. }, rows))) => {
+                let result = self.read_solutions(&scans[first], values, held)?;
                 if self.trace.is_some() {
                     let detail = format!("{} (read at planning)", triples[first]);
                     self.note("scan", detail, estimate(0), rows, start);
@@ -3674,13 +3669,16 @@ impl<'a> Context<'a> {
             }
             (None, None) => {
                 let list = reads.borrow_mut().take(first);
-                let list = self.taken_over(&scans[first], list)?;
                 let read = list.is_some();
                 let result = match (ranged[first], list) {
                     (Some((permutation, ranges)), _) => {
-                        self.scan_ranges(&scans[first], permutation, ranges)?
+                        // One pattern has no count of its ranges.
+                        let counted = (scans.len() > 1).then(|| counts[first]);
+                        self.scan_ranges(&scans[first], permutation, ranges, counted)?
                     }
-                    (None, Some(listed)) => listed,
+                    (None, Some(List { values, held, .. })) => {
+                        self.read_solutions(&scans[first], values, held)?
+                    }
                     (None, None) => self.scan(&scans[first], join_var.as_ref())?,
                 };
                 if self.trace.is_some() {
@@ -3736,7 +3734,7 @@ impl<'a> Context<'a> {
                 // otherwise, so the list is released first.
                 let list = reads.borrow_mut().take(next);
                 let list = list.filter(|_| !triple && linked.is_none());
-                let mut read = list.is_some();
+                let read = list.is_some();
                 result = if let Some((link, rows)) = through {
                     self.triple_join(result, &scans[next], counts[next], &link, rows)?
                 } else if let Some((a, b, same_term)) = &linked {
@@ -3747,13 +3745,14 @@ impl<'a> Context<'a> {
                         None => self.probe_join(result, &scans[next], &shared)?,
                     }
                 } else {
-                    let list = self.taken_over(&scans[next], list)?;
-                    read = list.is_some();
                     let scanned = match (ranged[next], list) {
                         (Some((permutation, ranges)), _) => {
-                            self.scan_ranges(&scans[next], permutation, ranges)?
+                            let counted = Some(counts[next]);
+                            self.scan_ranges(&scans[next], permutation, ranges, counted)?
                         }
-                        (None, Some(listed)) => listed,
+                        (None, Some(List { values, held, .. })) => {
+                            self.read_solutions(&scans[next], values, held)?
+                        }
                         (None, None) => self.scan(&scans[next], shared.first())?,
                     };
                     self.join(result, scanned)?
@@ -5249,12 +5248,14 @@ impl<'a> Context<'a> {
     }
 
     /// Scans `scan` over `ranges` of its object (the first free component of
-    /// `permutation`), in increasing order, so the output is sorted like a full scan.
+    /// `permutation`), in increasing order, so the output is sorted like a full scan. `counted`
+    /// are its rows, where planning counted them ([`Self::count_ranges`]).
     fn scan_ranges(
         &self,
         scan: &ScanPattern,
         permutation: Permutation,
         ranges: &[(TermId, TermId)],
+        counted: Option<u64>,
     ) -> NativeResult<Solutions> {
         let pattern = scan.quad_pattern();
         let vars = scan.vars();
@@ -5284,16 +5285,16 @@ impl<'a> Context<'a> {
             });
         }
         // Each range a block and a column at a time where the index can, else quad by quad; what
-        // each range decodes and the table it goes into charged before they grow. With `rows`,
-        // the table is held for as many first, and they are all read quad by quad.
+        // each range decodes and the table it goes into charged before they grow. The table
+        // is held for `rows` first, where they are given; unless `by_column`, all quad by quad.
         let memory = QueryEvaluationError::MemoryLimit;
-        let read = |budget, rows: Option<u64>| {
+        let read = |budget, rows: Option<u64>, by_column: bool| {
             let mut out = scan_columns::Columns::new(budget, vars.len());
             out.reserve(rows.unwrap_or(0) as usize).map_err(memory)?;
             let mut row = vec![0u64; vars.len()];
             for &(low, high) in ranges {
                 self.check()?;
-                if rows.is_none()
+                if by_column
                     && let Some(decoded) = self
                         .snapshot
                         .scan_range_columns_in(
@@ -5334,21 +5335,21 @@ impl<'a> Context<'a> {
         // table held for exactly the rows to come (fewer than [`MANY_RANGES`] are counted
         // exactly) and nothing beside it: only a read near its limit pays for the count.
         let beside = self.memory.optional_part();
-        let mut held = Reservation::new(&*self.budget);
-        let mut table = match read(&beside, None) {
-            Ok(Some((table, part))) if held.charge_unrecorded(part.bytes()).is_ok() => Some(table),
+        let first = match read(&beside, counted, true) {
             Ok(None) => return self.scan(scan, None),
-            Ok(_) | Err(NativeError::Evaluation(QueryEvaluationError::MemoryLimit(_))) => None,
-            Err(error) => return Err(error),
+            Err(NativeError::Evaluation(QueryEvaluationError::MemoryLimit(_))) => None,
+            first => first?.map(|(table, part)| (table, part.moved_to(&*self.budget))),
         };
-        if table.is_none() {
-            self.check()?;
-            let rows = self.count_ranges(scan, permutation, ranges);
-            let again = read(&self.budget, Some(rows))?;
-            (table, held) = again
-                .map(|(table, held)| (Some(table), held))
-                .expect("ranges");
-        }
+        let (table, held) = match first {
+            Some(read) => read,
+            None => {
+                self.check()?;
+                let count = || self.count_ranges(scan, permutation, ranges);
+                let rows = counted.unwrap_or_else(count);
+                self.check()?;
+                read(&self.budget, Some(rows), false)?.expect("ranges, as at first")
+            }
+        };
         let object = vars
             .iter()
             .position(|v| scan.slots[2].is_var(v))
@@ -5357,7 +5358,7 @@ impl<'a> Context<'a> {
             held,
             Solutions {
                 vars,
-                table: table.expect("read").assume_sorted_by(vec![object]),
+                table: table.assume_sorted_by(vec![object]),
                 ordered: false,
             },
         )
@@ -5367,41 +5368,24 @@ impl<'a> Context<'a> {
     /// variable's sorted column (the table the scan on that variable makes), with their
     /// charge `held` on the optional part. The table's rows are released on the request's
     /// own part ([`Self::consumed`]): a charge is released on the part it was taken on, so
-    /// the bytes move there as the step's own scan would charge them. Charged on this part
-    /// first, then released on the optional one, so they are never allocated and charged
-    /// nowhere. `None` without room for both: the list is let go, no refusal recorded, and its
-    /// step reads the index as without one.
+    /// the bytes move there, held by the request throughout ([`Reservation::moved_to`]).
     fn read_solutions(
         &self,
         scan: &ScanPattern,
         values: Vec<u64>,
         optional: Reservation<Arc<Budget>>,
-    ) -> NativeResult<Option<Solutions>> {
-        let mut held = Reservation::new(&*self.budget);
-        if held.charge_unrecorded(optional.bytes()).is_err() {
-            return Ok(None);
-        }
-        drop(optional);
+    ) -> NativeResult<Solutions> {
+        let held = optional.moved_to(&*self.budget);
         let vars = scan.vars();
         let sorted = sorted_columns(scan, scan.permutation_for(vars.first()), &vars);
-        let listed = Solutions {
-            vars,
-            table: IdTable::from_columns(vec![values]).assume_sorted_by(sorted),
-            ordered: false,
-        };
-        self.holding(held, listed).map(Some)
-    }
-
-    /// [`Self::read_solutions`] of `scan`'s list, where planning read one.
-    fn taken_over(
-        &self,
-        scan: &ScanPattern,
-        list: Option<List>,
-    ) -> NativeResult<Option<Solutions>> {
-        match list {
-            Some(List { values, held, .. }) => self.read_solutions(scan, values, held),
-            None => Ok(None),
-        }
+        self.holding(
+            held,
+            Solutions {
+                vars,
+                table: IdTable::from_columns(vec![values]).assume_sorted_by(sorted),
+                ordered: false,
+            },
+        )
     }
 
     /// The index join of `result` with `scan` on `v`, from the pattern's list: the rows
@@ -5418,10 +5402,7 @@ impl<'a> Context<'a> {
         let List { values, held, .. } = list;
         let column = result.column(v).expect("shared");
         if has_undef(&result.table, &[column]) {
-            let scanned = match self.read_solutions(scan, values, held)? {
-                Some(listed) => listed,
-                None => self.scan(scan, Some(v))?,
-            };
+            let scanned = self.read_solutions(scan, values, held)?;
             return self.join(result, scanned);
         }
         // The retained rows' mask, a byte a row, charged as growth.

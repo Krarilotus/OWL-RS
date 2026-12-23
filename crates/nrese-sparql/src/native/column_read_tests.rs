@@ -319,7 +319,7 @@ fn a_range_read_without_room_for_columns_beside_its_table_is_answered_row_by_row
                 let read = |ctx: &Context<'_>, pattern: &ScanPattern| {
                     let object = Variable::new_unchecked("o");
                     let order = pattern.permutation_for(Some(&object));
-                    ctx.scan_ranges(pattern, order, ranges)
+                    ctx.scan_ranges(pattern, order, ranges, None)
                 };
                 let (whole, _) = within(&engine, None, read);
                 let whole = whole.expect("an unlimited read");
@@ -362,7 +362,7 @@ fn a_cancelled_range_read_ends_as_cancelled_before_it_is_refused() {
     let pattern = scan(&ctx.snapshot, "?s p ?o");
     let order = pattern.permutation_for(Some(&Variable::new_unchecked("o")));
     let iris = TermId::kind_range(nrese_engine::TermKind::Iri);
-    let answer = ctx.scan_ranges(&pattern, order, &[iris]).map(drop);
+    let answer = ctx.scan_ranges(&pattern, order, &[iris], None).map(drop);
     assert!(matches!(
         answer.map_err(QueryEvaluationError::from),
         Err(QueryEvaluationError::Cancelled)
@@ -428,7 +428,7 @@ fn a_range_read_with_room_to_spare_holds_its_table_once() {
     let pattern = scan(&ctx.snapshot, "?s p ?o");
     let order = pattern.permutation_for(Some(&Variable::new_unchecked("o")));
     let iris = TermId::kind_range(nrese_engine::TermKind::Iri);
-    let Ok(solutions) = ctx.scan_ranges(&pattern, order, &[iris]) else {
+    let Ok(solutions) = ctx.scan_ranges(&pattern, order, &[iris], None) else {
         panic!("an unlimited read")
     };
     assert_eq!(solutions.table.len(), 131_072);
