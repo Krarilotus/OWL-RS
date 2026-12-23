@@ -1297,10 +1297,10 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
         script = ""
         # `fresh_scratch`: every process starts with an empty scratch (a load into a new store
         # each repetition, never into the one an earlier process filled).
-        fresh = f"rm -rf {scratch} && mkdir -p {scratch} && " if case.get("fresh_scratch") else ""
+        fresh = f"rm -rf '{scratch}' && mkdir -p '{scratch}' && " if case.get("fresh_scratch") else ""
         if "setup" in case:
             setup = ["/target/release/examples/perf_lab", *substitute(case["setup"], data, scratch)]
-            script = f"rm -rf {scratch} && mkdir -p {scratch} && {' '.join(setup)} >/dev/null 2>&1 && "
+            script = f"rm -rf '{scratch}' && mkdir -p '{scratch}' && {' '.join(setup)} >/dev/null 2>&1 && "
         # A case that checks whole answers (`answers.NAME`) has each written, one more execution of the
         # query after its timed ones; no other case does.
         # The vector cases' recall is read from the written answers too.
@@ -1311,7 +1311,8 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
             command += ["--results", f"/out/results/{case['name']}"]
             # An earlier process's answers are never this one's. The container clears them: under Docker they are
             # its user's, not the host's to remove. Where it can't, the perf lab doesn't run and the case fails.
-            clear = f"rm -rf /out/results/{case['name']} && "
+            # Quoted, as every path of the command: natively it is the checkout's, which can hold a space.
+            clear = f"rm -rf '/out/results/{case['name']}' && "
         samples_runs = []
         code = 0
         err = ""
