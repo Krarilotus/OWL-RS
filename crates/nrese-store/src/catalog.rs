@@ -947,6 +947,9 @@ impl Catalog {
         let before = repository.settings.read().clone();
         let settings = edit(&before)?;
         check(&settings)?;
+        if settings.title != before.title {
+            check_title(&settings)?;
+        }
         let effective = Effective::of(&settings, &self.template)?;
         // A settings file in place but not made durable: neither the old state nor the new
         // one is known to survive, so the repository serves nothing until a restart, which
@@ -1293,6 +1296,13 @@ pub fn check(settings: &RepositorySettings) -> Result<(), CatalogError> {
     Ok(())
 }
 
+/// Refuses a title being set that XML 1.0 can't carry. Not part of [`check`], which stored
+/// settings must pass too: a repository that has such a title still opens.
+pub fn check_title(settings: &RepositorySettings) -> Result<(), CatalogError> {
+    let title = settings.title.as_deref().unwrap_or_default();
+    crate::namespaces::carried_by_xml("title", title).map_err(CatalogError::Invalid)
+}
+
 /// Writes `settings` to `file`, whole or not at all (`crate::metadata`; an error may
 /// still have put the new file in place, undurably: it says so).
 pub fn write_settings(
@@ -1373,6 +1383,7 @@ impl Catalog {
             )));
         }
         check(&settings)?;
+        check_title(&settings)?;
         let _reservation = self.reserve(id)?;
         // Ids differing only in case are one directory on Windows and macOS.
         let taken = |other: &str| other.eq_ignore_ascii_case(id);
