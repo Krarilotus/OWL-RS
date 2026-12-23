@@ -1226,6 +1226,153 @@ mod tests {
         );
     }
 
+    /// Spec: the keys a cache carries take an eighth of its budget more, at least 1 MiB and at
+    /// most 64 MiB.
+    #[test]
+    fn the_room_for_keys_follows_the_cache_s_size_within_bounds() {
+        for (capacity, room) in [(0, 1), (1, 1), (8, 1), (64, 8), (512, 64), (8 << 10, 64)] {
+            let cache = ResultCache::new(capacity << 20);
+            assert_eq!(cache.keys.limit(), room << 20, "{capacity} MiB");
+        }
+    }
+
+    /// Spec: a query that waits for a part another one computes holds a key of its own meanwhile,
+    /// and gives its room back once it is answered with that part.
+    #[test]
+    fn a_query_answered_by_another_s_computation_gives_its_key_back() {
+        let engine = nrese_engine::Engine::new(Default::default()).unwrap();
+        let mut tx = engine.transaction();
+        let node = |name: &str| NamedNode::new_unchecked(format!("urn:{name}"));
+        tx.insert(Quad::new(node("a"), node("p"), node("b"), GraphName::DefaultGraph).as_ref());
+        tx.commit().unwrap();
+        let snapshot = engine.snapshot();
+        let cache = std::sync::Arc::new(ResultCache::new(1 << 20).admitting_all());
+        let options = QueryOptions {
+            result_cache: Some(std::sync::Arc::clone(&cache)),
+            ..QueryOptions::default()
+        };
+        let text = "SELECT ?t { ?s <urn:p> ?o BIND(STR(?o) AS ?t) }";
+        let query = SparqlParser::new().parse_query(text).unwrap();
+        // The first query says that it holds its keys, and stops there until the second one
+        // waits for its root: then both hold some.
+        use std::sync::mpsc::{Receiver, Sender, channel};
+        static STOP: std::sync::Mutex<Option<(Sender<()>, Receiver<()>)>> =
+            std::sync::Mutex::new(None);
+        const PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
+        let (go, stop) = channel();
+        let (reached, at_stop) = channel();
+        *STOP.lock().unwrap() = Some((reached, stop));
+        let (cache, options, query, snapshot) = (&cache, &options, &query, &snapshot);
+        let rows = move || match evaluate_query(snapshot, query, options).unwrap() {
+            QueryResults::Solutions(solutions) => solutions.count(),
+            _ => unreachable!("a SELECT"),
+        };
+        std::thread::scope(|threads| {
+            let first = threads.spawn(move || {
+                super::AROUND_WEIGHING.with(|hook| {
+                    hook.set(Some(|_, _, _, before| {
+                        if before && let Some((reached, stop)) = &*STOP.lock().unwrap() {
+                            let _ = reached.send(());
+                            let _ = stop.recv_timeout(PATIENCE);
+                        }
+                    }));
+                });
+                rows()
+            });
+            at_stop
+                .recv_timeout(PATIENCE)
+                .expect("the first query computes");
+            let one = cache.keys.used();
+            assert!(one > 0, "the first query's keys");
+            let second = threads.spawn(rows);
+            let both = held_until(cache, |held| held > one);
+            assert!(
+                both > one,
+                "the second query holds a key too: {one}, {both}"
+            );
+            // Its key is charged right before it waits.
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            drop(go);
+            assert_eq!((first.join().unwrap(), second.join().unwrap()), (1, 1));
+        });
+        *STOP.lock().unwrap() = None;
+        assert!(cache.stats().shared > 0, "the second took the first's part");
+        assert_eq!(cache.keys.used(), 0, "both keys given back");
+    }
+
+    /// The bytes of keys `cache` carries once `enough` says so of them, or after ten seconds.
+    fn held_until(cache: &ResultCache, enough: impl Fn(usize) -> bool) -> usize {
+        for _ in 0..2_000 {
+            if enough(cache.keys.used()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        cache.keys.used()
+    }
+
+    /// Spec: after many queries at once, some answered, some refused for their memory, some
+    /// cancelled and some without room for their key, the cache carries no key.
+    #[test]
+    fn after_a_burst_of_queries_the_cache_carries_no_key() {
+        let engine = nrese_engine::Engine::new(Default::default()).unwrap();
+        let mut tx = engine.transaction();
+        let node = |name: String| NamedNode::new_unchecked(format!("urn:{name}"));
+        for i in 0..2_000 {
+            for p in ["p", "q"] {
+                let (s, o) = (node(format!("s{i}")), node(format!("o{}", i % 7)));
+                tx.insert(Quad::new(s, node(p.to_owned()), o, GraphName::DefaultGraph).as_ref());
+            }
+        }
+        tx.commit().unwrap();
+        let snapshot = engine.snapshot();
+        let cache = std::sync::Arc::new(ResultCache::new(1 << 20).admitting_all());
+        let options = QueryOptions {
+            result_cache: Some(std::sync::Arc::clone(&cache)),
+            ..QueryOptions::default()
+        };
+        let mut cancelled = options.clone();
+        let token = crate::CancellationToken::new();
+        token.cancel();
+        cancelled.resources.cancellation = Some(token);
+        let long = "x".repeat(300_000);
+        let run = |thread: usize| {
+            let mut ended = [0usize; 2];
+            for i in 0..40 {
+                let text = match (thread + i) % 5 {
+                    // Two of these at once have no room for both keys.
+                    0 => format!("SELECT * {{ ?s <urn:p> ?o FILTER(STR(?o) != \"{long}{i}\") }}"),
+                    1 => format!("ASK {{ ?s <urn:p> <urn:o{}> . ?s <urn:q> ?o }}", i % 9),
+                    2 => "SELECT * { ?s <urn:p> ?o . ?s <urn:q> ?o }".to_owned(),
+                    _ => {
+                        format!("SELECT * {{ ?s <urn:p> ?o BIND(CONCAT(STR(?o), \"{i}\") AS ?t) }}")
+                    }
+                };
+                let query = SparqlParser::new().parse_query(&text).unwrap();
+                let mut own = match (thread + i) % 7 {
+                    0 => cancelled.clone(),
+                    _ => options.clone(),
+                };
+                // A request's envelope is its own: every third has little.
+                let limit = ((thread + i) % 3 == 0).then_some(80 << 10);
+                own.resources.memory = nrese_exec::Envelope::new(limit, None);
+                ended[usize::from(evaluate_query(&snapshot, &query, &own).is_ok())] += 1;
+            }
+            ended
+        };
+        let ended = std::thread::scope(|threads| {
+            let runs: Vec<_> = (0..8).map(|t| threads.spawn(move || run(t))).collect();
+            let runs = runs.into_iter().map(|run| run.join().unwrap());
+            runs.fold([0, 0], |all, one| [all[0] + one[0], all[1] + one[1]])
+        });
+        assert!(
+            ended[0] > 0 && ended[1] > 0,
+            "refused and answered: {ended:?}"
+        );
+        assert!(cache.keys.peak() > 0, "keys were carried");
+        assert_eq!(cache.keys.used(), 0, "none is left");
+    }
+
     /// Spec: without room for its key among those the cache carries, a part is evaluated without
     /// the cache, a whole answer isn't kept, and the request isn't marked as refused.
     #[test]

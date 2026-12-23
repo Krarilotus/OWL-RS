@@ -26,7 +26,7 @@
 //! first and sets the clock, so entries that are not hit again age out. A new part that
 //! would have to evict entries ranked above it is not admitted. Beside its entries it carries
 //! the keys that queries hold while they look a part up and compute it, up to a share of the
-//! budget ([`KEY_SHARE`]): without room for its key, a part is evaluated without the cache.
+//! budget more ([`KEY_SHARE`]): without room for its key, a part is evaluated without the cache.
 //!
 //! **Computed once.** A part requested while another query computes it waits for that
 //! result instead of computing it again (QLever's `computeOnce`); a waiter gets the result
@@ -73,10 +73,10 @@ use nrese_rdf::Term;
 /// up costs. An answer's bytes have no such floor (a hit replaces the whole request).
 pub const MIN_COST: Duration = Duration::from_micros(20);
 
-/// The keys of parts looked up or computed take at most this fraction of the budget, but may
-/// take [`LEAST_KEYS`], so that a small cache is asked too.
+/// The keys of parts looked up or computed take at most this fraction of the budget beside it,
+/// within these bounds: a small cache is asked too, and a large one adds little to its size.
 const KEY_SHARE: usize = 8;
-const LEAST_KEYS: usize = 1 << 20;
+const KEY_BOUNDS: (usize, usize) = (1 << 20, 64 << 20);
 
 /// Bytes a hit copies per microsecond: a part must have taken longer to compute than its
 /// copy takes, twice over. 10 GB/s, a fifth of what the main PC measured copying a cached
@@ -607,7 +607,9 @@ impl ResultCache {
             capacity,
             admit_all: false,
             budget: None,
-            keys: Arc::new(Budget::new((capacity / KEY_SHARE).max(LEAST_KEYS))),
+            keys: Arc::new(Budget::new(
+                (capacity / KEY_SHARE).clamp(KEY_BOUNDS.0, KEY_BOUNDS.1),
+            )),
             state: Mutex::default(),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
