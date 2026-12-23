@@ -49,8 +49,10 @@ enum Floor {
     /// sides apart ([`Group::apart`]), or a search that isn't known before its values are put in;
     /// the solution outside the `EXISTS` leaves the variable unbound.
     Named(String),
-    /// That of the data alone: the label is a list's node, which no variable can stand for.
-    Stated,
+    /// That of the data alone to this oracle form, but for the rows the outside of a group has
+    /// through an anonymous individual ([`LEFT`]): the label is a list's node, which no variable can
+    /// stand for.
+    Stated(String),
 }
 
 /// A drawn query, its oracle form and header.
@@ -634,6 +636,12 @@ struct Around {
     turns: bool,
 }
 
+/// The outside of a group whose rows an anonymous `:p` may give, and the same rows by the data alone.
+const LEFT: [&str; 2] = [
+    "?x :p _:left .",
+    "{ ?x :p _:left } UNION { ?x a :C FILTER NOT EXISTS { ?x :p ?named } }",
+];
+
 /// Values a variable may be given: nodes, a node with stored search triples, scores, words.
 const VALUES: &[&str] = &[
     ":b",
@@ -740,7 +748,7 @@ fn around(r: &mut Rng, group: &Group, inside: &[String]) -> Around {
         &[
             "VALUES ?x { :a :b }",
             "?x :t ?left .",
-            "?x :p _:left .",
+            LEFT[0],
             "VALUES ?y { :a :s }",
             "?left bds:search \"alpha\", ?x .",
             "(?y ?score ?left ?x) text:query \"alpha\" .",
@@ -962,7 +970,8 @@ fn query(r: &mut Rng) -> Option<Query> {
     };
     let mut floors = Vec::new();
     if named && stated {
-        floors.push(Floor::Stated);
+        let form = form(&plain, &kept, false).replace(LEFT[0], LEFT[1]);
+        floors.push(Floor::Stated(form));
     } else if named {
         floors.push(floor(true, false));
         floors.extend(unsure.then(|| floor(true, true)));
@@ -1042,7 +1051,7 @@ fn judge(world: &World, query: &Query) -> Judged {
     };
     let floor = |floor: &Floor| match floor {
         Floor::Named(form) => world.expected(form, true, &query.header),
-        Floor::Stated => off.clone(),
+        Floor::Stated(form) => world.expected(form, false, &query.header),
     };
     let floors: Vec<Answer> = query.floors.iter().map(floor).collect();
     let told = told.split(';').next().unwrap_or_default();

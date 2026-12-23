@@ -1392,6 +1392,38 @@ fn a_label_across_a_bind_that_draws_is_one_existential() {
     assert_eq!(told("", text).0, 1);
 }
 
+/// The rows of `:a` and `:s` that `negation` leaves. `:a` has an anonymous `:p`, `:s` has none.
+fn left_by(negation: &str) -> usize {
+    let text = format!("SELECT ?x WHERE {{ VALUES ?x {{ :a :s }} {negation} }}");
+    told("", &text).0
+}
+
+/// Spec (docs/design/ql-rewriting.md §2, §7; SPARQL 1.1 §8): a label beside a path that may take no
+/// step is any node, an anonymous individual too, so the negation takes `:a` away.
+#[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+fn a_negation_reads_a_label_beside_a_path_as_one_existential() {
+    let loops = "FILTER NOT EXISTS { _:m (:q*|:t*) _:m . ?x :p _:m }";
+    let away = "MINUS { _:m :q* _:o . ?x :p _:m }";
+    assert_eq!([loops, away].map(left_by), [1, 1]);
+}
+
+/// Spec (the same): so is one on both sides of a `BIND` that draws a value nobody reads.
+#[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+fn a_negation_reads_a_label_across_a_bind_that_draws_as_one_existential() {
+    let text = "FILTER NOT EXISTS { :a :p _:m . BIND(RAND() AS ?k) ?x :p _:m }";
+    assert_eq!(left_by(text), 1);
+}
+
+/// Spec (the same): and one that neither side of the `BIND` can leave.
+#[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+fn a_negation_reads_a_label_neither_side_of_a_bind_can_leave_as_one_existential() {
+    let text = "MINUS { ?y :p _:m . BIND(?y AS ?x) ?x :p _:m }";
+    assert_eq!(left_by(text), 1);
+}
+
 /// Spec (OWL 2 QL, docs/ops/http-api.md, Full-text search): every individual has a `:q`, and the
 /// second object of `bds:search` binds nothing, so any individual may stand for it.
 #[test]
