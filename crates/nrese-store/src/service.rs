@@ -2232,10 +2232,11 @@ impl StoreService {
 
     /// Switches the `owl2-dl` mode's work on or off ([`crate::dl`]): the mutation
     /// pipeline running the reasoner's `owl2-dl` mode registers it, and whether user rules
-    /// run with it.
+    /// run with it. Registered again as it is, the mode's word on a state with violations stays.
     pub fn use_dl(&self, active: bool, user_rules: bool) {
         // The writer slot covers the mode change and installation of its record.
         let tx = self.engine.transaction();
+        let judged = active && self.dl.active() && self.dl.user_rules() == user_rules;
         self.dl.set_active(active, user_rules);
         // The record with the mode's route: on, no QL rewriting (the bounds give the answers
         // through existentials, see `ql_for`); off, the rewriting the closure and the setting
@@ -2247,7 +2248,7 @@ impl StoreService {
             &tx,
             self.supports.generation(),
             |state| {
-                if state.violations > 0 {
+                if state.violations > 0 && !judged {
                     state.undecided = task.as_ref().and_then(|task| {
                         self.dl.undecided(tx.base(), treatments, &|| task.reached())
                     });
