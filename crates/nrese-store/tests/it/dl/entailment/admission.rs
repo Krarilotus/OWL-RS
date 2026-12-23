@@ -441,6 +441,30 @@ fn a_misplaced_top_data_property_is_not_excused_by_the_premise() {
     ]);
 }
 
+/// A name used as two kinds (*OWL 2 Structural Specification* §5.8.1) has no part in these proofs: a
+/// stated type, and one that every choice gives, follow whatever the name is.
+#[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+fn a_name_of_two_kinds_withholds_no_entailment_it_has_no_part_in() {
+    let mut wrong = Vec::new();
+    for special in [
+        r#":r rdfs:domain :E . :x :r "x" . :x :r :y ."#,
+        ":E a rdfs:Datatype .",
+    ] {
+        let dl = unchecked(&format!("{CASES} {special}"));
+        for conclusion in [":x a :A .", ":x a :D ."] {
+            let told = dl
+                .store()
+                .entails_dl(&turtle(conclusion))
+                .expect("entails_dl");
+            if !told.holds() {
+                wrong.push(format!("{conclusion} beside {special}: {:?}", told.answer));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Structural Specification §§5.6.2 and 11.2: conclusion blanks are fresh
 /// individuals and repeats within a document name the same individual. Two
 /// named attachments on one conclusion blank fail admission, whereas two

@@ -313,6 +313,32 @@ fn a_draft_lists_no_class_found_empty_over_a_name_of_two_kinds() {
     assert_eq!(declared.unsatisfiable_classes, empty, "{declared:?}");
 }
 
+/// A class that is empty without a name used as two kinds (*OWL 2 Structural Specification* §5.8.1)
+/// has no instance whatever that name is, so a draft lists it.
+#[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+fn a_draft_lists_a_class_that_is_empty_without_a_name_of_two_kinds() {
+    let owl = |name: &str| format!("<http://www.w3.org/2002/07/owl#{name}>");
+    let datatype = "<http://www.w3.org/2000/01/rdf-schema#Datatype>";
+    let schema = format!(
+        "{a} {disjoint} {b} .\n{c} {SUBCLASS} {a} .\n{c} {SUBCLASS} {b} .\n\
+         {n} {RDF_TYPE} {class} .\n{n} {RDF_TYPE} {datatype} .\n{n} {SUBCLASS} {a} .\n",
+        a = ex("A"),
+        b = ex("B"),
+        c = ex("C"),
+        n = ex("N"),
+        class = owl("Class"),
+        disjoint = owl("disjointWith"),
+    );
+    let inputs = DraftInputs {
+        schema: Some(schema),
+        ..DraftInputs::default()
+    };
+    let told = check(DraftOperation::Reasoning, inputs);
+    let empty = "https://example.test/C".to_owned();
+    assert!(told.unsatisfiable_classes.contains(&empty), "{told:?}");
+}
+
 #[test]
 fn a_cancelled_check_times_out() {
     let cancellation = CancellationToken::new();
