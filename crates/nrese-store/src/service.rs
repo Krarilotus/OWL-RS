@@ -874,10 +874,11 @@ impl StoreService {
         // So are the owl2-dl bounds' U1 and read views (SYN-61), the same way.
         service.dl.bounds.set_kept(dl_kept);
         if service.engine.needs_conversion() && again {
-            tracing::warn!(
-                "the store in {} holds language strings without a language again, after they were made plain strings: another program wrote it meanwhile. It stays in the earlier format, and the next start converts it",
+            // That program may have begun a conversion of its own: half of one isn't served.
+            return Err(StoreError::Configuration(format!(
+                "the store in {} holds language strings without a language again, after they were made plain strings: another program wrote it meanwhile, and the next start converts it",
                 service.config.data_dir.display()
-            );
+            )));
         } else if service.engine.needs_conversion() {
             // Its shapes parse as deep as the kept ones, below.
             let width = rayon::current_num_threads();
