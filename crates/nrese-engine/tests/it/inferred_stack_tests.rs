@@ -1010,6 +1010,31 @@ fn emptiness_under_equality_makes_no_copies() {
     assert!(view.read_refused().is_none(), "nothing refused");
 }
 
+/// Spec: a part of a column read holds the rows from its start to its end: none where the end lies
+/// before the start, and nothing is charged for it.
+#[test]
+fn a_part_that_ends_before_it_starts_is_empty() {
+    let engine = engine();
+    let mut tx = engine.transaction();
+    for o in 5..8 {
+        assert!(tx.insert_encoded(triple(1, 4, o).in_default_graph()));
+    }
+    tx.commit().expect("commit");
+    let budget = nrese_exec::Budget::unlimited();
+    let snapshot = engine.snapshot();
+    let part = snapshot.scan_columns_in(
+        ReadModel::Asserted,
+        &QuadPattern::all(),
+        Permutation::Spog,
+        &[2],
+        std::ops::Range { start: 2, end: 1 },
+        &budget,
+        nrese_exec::NEVER_CANCELLED,
+    );
+    let columns = part.expect("an unlimited budget").expect("one run");
+    assert_eq!((columns.columns(), budget.used()), (&[vec![]][..], 0));
+}
+
 /// Columns of both stacks, merged, come in the order [`Snapshot::scan_sorted_in`] yields
 /// their quads, or not at all (the caller then reads quads): merged on the projected
 /// columns alone, rows whose order an unprojected column decides came out by the

@@ -377,6 +377,35 @@ fn a_small_limit_reads_a_few_rows_where_joining_them_is_cheap() {
     }
 }
 
+/// A pattern joined without a shared variable is scanned for each morsel: where a filter leaves four
+/// of the first pattern's 8,192 rows, they are one morsel, wherever they stand, and it is scanned
+/// once.
+#[test]
+fn a_filtered_limit_scans_a_pattern_without_a_shared_variable_once() {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let mut tx = engine.transaction();
+    let mut insert = |s: String, p: &str, o: String| {
+        tx.insert(Quad::new(ex(&s), ex(p), ex(&o), GraphName::DefaultGraph).as_ref());
+    };
+    for i in 0..8_192 {
+        let kept = [0, 1_024, 2_048, 4_096].contains(&i);
+        let subject = if kept {
+            format!("s{i}")
+        } else {
+            "drop".to_owned()
+        };
+        insert(subject, "p", format!("o{i}"));
+    }
+    for i in 0..10_000 {
+        insert(format!("t{i}"), "q", format!("u{i}"));
+    }
+    tx.commit().unwrap();
+    let query = "SELECT * WHERE { ?s e:p ?a . ?t e:q ?t FILTER(!sameTerm(?s, e:drop)) } LIMIT 10";
+    let steps = steps(&engine, query);
+    let scans = steps.iter().filter(|s| s.operator == "cross product");
+    assert_eq!(scans.count(), 1, "{steps:#?}");
+}
+
 /// Where the first rows bring too few, the pattern is read on in stages, as far as its rows are
 /// joined, and EXPLAIN shows each as a scan of its own, before the filter over it.
 #[test]
