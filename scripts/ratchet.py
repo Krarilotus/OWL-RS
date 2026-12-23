@@ -181,7 +181,7 @@ def reasons(files: dict[str, str]) -> tuple[Counter, set[str]]:
             if row and row[1] in GUARDED:
                 cover[row[1]] += int(row[2])
             else:
-                why = "no longer counted" if line.split("\t")[0] in GONE else \
+                why = "no longer counted" if row and row[1] in GONE else \
                     "covers nothing (not a measure, +n and a reason, one tab between them)"
                 bad.add(f"{why}: {path}: {line}")
     return cover, bad
@@ -244,7 +244,7 @@ def judge(tip: str, base: str, landing: bool) -> int:
         print(f"ratchet: {named(base)} isn't on the first-parent chain of {named(tip)}: rebuild on the line")
         return 2
     trees = {}
-    for commit in dict.fromkeys(c for step in steps for c in step):
+    for commit in dict.fromkeys(c for step in [*steps, (base, tip)] for c in step):
         rows = (row.split("\t", 1) for row in git("ls-tree", "-r", "-z", commit).decode().split("\0") if row)
         trees[commit] = {path: entry.split()[2] for entry, path in rows
                          if path.endswith(".rs") or path == SELF or path.startswith(REASONS)}
@@ -291,8 +291,9 @@ def judge(tip: str, base: str, landing: bool) -> int:
                   + (",\n  in the package, before its merge" if landing else "")
                   + "\n  (old reasons are deleted in a change of their own):")
             print("\n".join(asked))
-    held = blobs({f"{c}:{LIST_AT}": LIST_AT for c in (base, tip)})
-    old, new = (entries("\n".join(split_tests(held.get(f"{c}:{LIST_AT}", ""))[0])) for c in (base, tip))
+    lists = [trees[c].get(LIST_AT) for c in (base, tip)]
+    held = blobs({blob: LIST_AT for blob in lists if blob})  # one that git lacks is a KeyError, not an absent list
+    old, new = (entries("\n".join(split_tests(held[blob])[0])) if blob else None for blob in lists)
     if new is None and old is not None:
         raise ValueError(f"{LIST} is gone from {LIST_AT}; an empty one stays")
     if old is None and new is not None:
