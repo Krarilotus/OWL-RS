@@ -263,7 +263,7 @@ def suite_run(case: dict, semantics: str, systems: list[str], runs: int, stamp: 
     if stopped(ran):
         ran["log_end"] = "\n".join(log.read_text(encoding="utf-8", errors="replace").splitlines()[-20:])
         print(f"  the suite run ended with exit {code}, repetitions done of {runs}: {ran['runs_done']}; see {log}")
-    answered, prompt_answered = answer_verdicts(out) if rows else TimingVerdicts(), answer_verdicts(out, "prompt-answers.json")
+    answered, prompt_answered = (answer_verdicts(out, name) if rows else TimingVerdicts() for name in ("answers.json", "prompt-answers.json"))
     # The prompt view is checked by its own answers wherever the plain one has some, or it is left out.
     return rows, answered, ran, read_prompt(out) if bool(answered) == bool(prompt_answered) else [], prompt_answered
 

@@ -240,14 +240,14 @@ class BothViews(unittest.TestCase):
         self.assertEqual(self.cycle(settings={"PLAIN_CLIENT_ONLY": "1"})[2], [])
 
     def test_a_client_that_acknowledged_nothing_at_once_is_refused(self):
-        # Two queries are sent one after the other, 40 under 32 clients: fewer receipts acknowledged are no such view.
+        # Two queries are sent one after the other; one, then 40 under 32 clients: fewer receipts acknowledged are no such view.
         for received in (None, "", "0", "1"):
             with self.subTest(received=received):
                 _, rows, prompt, _ = self.cycle(received=received)
                 self.assertEqual({(r["item"], r["status"], r["ms"]) for r in prompt if r["task"] == "query"}, {("*", "failed", "")})
                 self.assertEqual({r["status"] for r in rows}, {"ok"})
         level = lambda received: {r["status"] for r in self.cycle(received=received, clients=(32,))[2] if r["item"] == "clients-32"}
-        self.assertEqual((level("39"), level("40")), ({"failed"}, {"ok"}))
+        self.assertEqual((level("40"), level("41")), ({"failed"}, {"ok"}))
 
 
 class Merged(unittest.TestCase):

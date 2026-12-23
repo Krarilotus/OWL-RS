@@ -106,7 +106,7 @@ class Versus(unittest.TestCase):
 
         def judged_wrong(d):
             record = json.loads((d / "prompt-answers.json").read_text(encoding="utf-8"))
-            next(v for v in record["verdicts"] if (v["system"], v["query"]) == ("nrese", "q1.rq"))["verdict"] = "wrong"
+            record["verdicts"] = [{**v, "verdict": "wrong"} if v["system"] == "nrese" else v for v in record["verdicts"]]
             (d / "prompt-answers.json").write_text(json.dumps(record), encoding="utf-8")
 
         def counts_only(d):
