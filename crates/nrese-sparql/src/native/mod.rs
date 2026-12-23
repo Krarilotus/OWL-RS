@@ -3967,7 +3967,10 @@ impl<'a> Context<'a> {
                 }
             };
             applied = Some(left);
-            rows += part.table.len();
+            // Any `limit` rows will do: no more are kept, nor copied into one table below.
+            let (brought, mut part) = (part.table.len(), part);
+            part.table.slice(0, Some(limit.saturating_sub(rows)));
+            rows += brought;
             parts.push(part);
             from = to;
             // Rows still needed over the fan-out so far, with a quarter to spare.
@@ -3982,10 +3985,7 @@ impl<'a> Context<'a> {
                 _ => wanted.clamp(MIN_MORSEL, size.max(MIN_MORSEL).saturating_mul(8)),
             };
         }
-        let first_rows = match partial {
-            true => format!("about {}", counts[first]),
-            false => result.table.len().to_string(),
-        };
+        let first_rows = result.table.len();
         // Its rows are in the morsels or not wanted: the first table goes, and its charge.
         self.consumed(result);
         if let Some(error) = failed {
@@ -3997,11 +3997,17 @@ impl<'a> Context<'a> {
         if let Some(applied) = applied {
             *filters = applied;
         }
-        let detail = format!(
-            "{limit} wanted: {} morsel(s), {from} of {first_rows} rows of the first pattern joined",
-            parts.len(),
-        );
-        limited(detail, rows, start);
+        if self.trace.is_some() {
+            let of = match partial {
+                true => format!("about {}", counts[first]),
+                false => first_rows.to_string(),
+            };
+            let detail = format!(
+                "{limit} wanted: {} morsel(s), {from} of {of} rows of the first pattern joined",
+                parts.len(),
+            );
+            limited(detail, rows, start);
+        }
         let vars = parts[0].vars.clone();
         let mut same = Vec::with_capacity(parts.len());
         let mut failed = None;
