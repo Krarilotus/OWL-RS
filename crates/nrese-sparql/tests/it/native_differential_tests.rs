@@ -1806,10 +1806,15 @@ fn year_bounds_equal_the_reference() {
 
 /// Open closures (`?a p+ ?b`, `?a p* ?b`) and their counts, which the native evaluator
 /// computes from the closure's size per node without building pairs, on random graphs with
-/// cycles and self-loops, in the default graph, a named graph and the merge of graphs.
+/// cycles and self-loops, in the default graph, a named graph and the merge of graphs. And
+/// between two known ends: as many solutions as the open path's bag holds the pair, and for
+/// `p*` the reference's own answer from a term to itself, which the graph may not have.
 #[test]
 fn open_closures_and_their_counts_equal_the_reference() {
     let mut rng = Rng::seeded(20_261_001);
+    // The ends' own draws: the graphs stay as they were.
+    let mut ends = Rng::seeded(20_261_222);
+    let (mut joined, mut apart) = (0, 0);
     for round in 0..12 {
         let engine = Engine::new(EngineConfig::default()).unwrap();
         let mut tx = engine.transaction();
@@ -1843,6 +1848,10 @@ fn open_closures_and_their_counts_equal_the_reference() {
             format!("(<{EX}next>|^<{EX}other>)+"),
             format!("(<{EX}next>/<{EX}next>)*"),
             format!("^<{EX}next>*"),
+            format!("^(<{EX}next>+)"),
+            format!("!<{EX}other>+"),
+            format!("<{EX}other>/<{EX}next>+"),
+            format!("<{EX}next>|<{EX}next>+"),
         ] {
             for (dataset, group, union) in [
                 (String::new(), format!("?a {path} ?b"), false),
@@ -1851,6 +1860,7 @@ fn open_closures_and_their_counts_equal_the_reference() {
                     format!("GRAPH <{EX}g> {{ ?a {path} ?b }}"),
                     false,
                 ),
+                (String::new(), format!("GRAPH ?g {{ ?a {path} ?b }}"), false),
                 (format!("FROM <{EX}g>"), format!("?a {path} ?b"), false),
                 (String::new(), format!("?a {path} ?b"), true),
             ] {
@@ -1869,9 +1879,57 @@ fn open_closures_and_their_counts_equal_the_reference() {
                     let context = format!("round {round}, union {union}: {text}");
                     assert_same_rows(&native, &expected, &context);
                 }
+                let count = |select: &str, group: &str, oracle: bool| {
+                    let text = format!("SELECT {select} {dataset} WHERE {{ {group} }}");
+                    let query = SparqlParser::new().parse_query(&text).unwrap();
+                    let results = match oracle {
+                        true => reference(&snapshot, &query, &options),
+                        false => evaluate_query(&snapshot, &query, &options),
+                    };
+                    rows(results.unwrap(), false)
+                };
+                let pairs = count("?a ?b", &group, true);
+                for _ in 0..16 {
+                    let mut end = || match ends.below(8) {
+                        0 => format!("<{EX}lone{}>", ends.below(5)),
+                        1 => format!("<{EX}nowhere>"),
+                        _ => format!("<{EX}n{}>", ends.below(nodes)),
+                    };
+                    let (mut a, mut b) = (end(), end());
+                    if ends.below(4) == 0 {
+                        b = a.clone();
+                    }
+                    // A third from the pairs the path connects (a literal is no subject): the
+                    // connected ones don't hang on the seed's luck.
+                    if !pairs.is_empty()
+                        && ends.below(3) == 0
+                        && let Some((from, to)) = ends.pick(&pairs).split_once('\t')
+                        && from.starts_with('<')
+                    {
+                        (a, b) = (from.to_owned(), to.to_owned());
+                    }
+                    let pair = format!("{a}\t{b}");
+                    let held = pairs.iter().filter(|&row| *row == pair).count();
+                    let between = group.replace("?a", &a).replace("?b", &b);
+                    let itself = match a == b && path.ends_with('*') {
+                        true => count("*", &between, true).len(),
+                        false => 0,
+                    };
+                    assert_eq!(
+                        count("*", &between, false).len(),
+                        held.max(itself),
+                        "round {round}, union {union}, {dataset}: {between}"
+                    );
+                    joined += usize::from(held > 0 && a != b);
+                    apart += usize::from(held.max(itself) == 0);
+                }
             }
         }
     }
+    assert!(
+        joined > 200 && apart > 200,
+        "{joined} pairs of two ends connected, {apart} not"
+    );
 }
 
 /// A path over the merge of graphs answers as it does over one graph that holds their
