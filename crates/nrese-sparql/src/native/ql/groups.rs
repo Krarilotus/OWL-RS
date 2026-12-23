@@ -294,7 +294,8 @@ pub(super) fn opened(pattern: &GraphPattern) -> HashSet<TriplePattern> {
                 p.each_child(|child| stack.push((child, given.clone(), around.clone())));
             }
             Node::Expression(Expression::Exists(p)) => {
-                if !super::exists::correlation_safe(p, &around) {
+                // With its filters: an `EXISTS` in one can get what the filter reads from outside.
+                if super::exists::puts_in(p, p.find(&mut super::pushdown::draw), &around) {
                     given.extend(around);
                 }
                 stack.push((Node::Pattern(p), given, Vec::new()));

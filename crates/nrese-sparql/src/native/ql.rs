@@ -1248,7 +1248,10 @@ impl Rewriter<'_> {
                             (triple, None) => triples.push(triple),
                         },
                         // An option no search takes stays a statement's, beside whatever search.
-                        _ if !free[*n] && !own[*n] && !self.open.contains(&patterns[*n]) => {
+                        NamedNodePattern::NamedNode(p)
+                            if !(free[*n] || own[*n] || search::names_call(p.as_str()))
+                                && !self.open.contains(&patterns[*n]) =>
+                        {
                             let (triple, bound) = stored(triple, made);
                             individuals.extend(bound);
                             triples.push(triple);
