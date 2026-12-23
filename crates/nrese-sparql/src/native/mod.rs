@@ -5279,19 +5279,16 @@ impl<'a> Context<'a> {
                 solutions
             });
         }
-        // Each range a block and a column at a time where the index can, else quad by quad;
-        // The table's room is held first, for every range's rows. What a range decodes is
-        // charged beside it, on an optional part: without room, it is read quad by quad.
+        // The table's room is held first, for exactly the rows to come: every quad of a range
+        // is a row, and fewer than [`MANY_RANGES`] are counted exactly, deletions and later
+        // runs included. A read the index can't count (`sameAs` expanded) has no range either:
+        // it counts 0, holds nothing here and goes to the scan below. Then each range a block
+        // and a column at a time where the index can and what it decodes, charged on an
+        // optional part, fits beside the table; else quad by quad.
         let memory = QueryEvaluationError::MemoryLimit;
         let mut out = scan_columns::Columns::new(&self.budget, vars.len());
-        let count = |&(low, high): &(TermId, TermId)| {
-            let count = self
-                .snapshot
-                .count_range_in(self.model, &pattern, permutation, low, high);
-            count.unwrap_or(0) as usize
-        };
-        out.reserve(ranges.iter().map(count).sum())
-            .map_err(memory)?;
+        let rows = self.count_ranges(scan, permutation, ranges) as usize;
+        out.reserve(rows).map_err(memory)?;
         let beside = self.memory.optional_part();
         let mut row = vec![0u64; vars.len()];
         for &(low, high) in ranges {
