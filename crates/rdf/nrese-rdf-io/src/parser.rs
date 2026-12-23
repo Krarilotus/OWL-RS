@@ -542,6 +542,13 @@ impl<R: Read> QuadParser<'_, R> {
             step => step,
         }
     }
+
+    /// The byte the reader had reached after the statement handed out last (JSON-LD: none). In
+    /// RDF/XML the end of the tag that completed it, so an error's own place tells which
+    /// statements stand before it.
+    pub fn reached(&self) -> Option<u64> {
+        self.inner.end()
+    }
 }
 
 /// The next quad of `inner`, in the graph the settings say.

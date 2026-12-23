@@ -358,3 +358,78 @@ fn version_directives_are_written_and_read() {
         .collect::<Result<Vec<_>, _>>();
     assert!(bad.is_err());
 }
+
+/// What a recovering parser skips, read again on its own and unchecked, gives the statements
+/// the document lost: those of the corrected text that weren't given out before the error. Where
+/// more than a term is wrong, that reading fails too, and says so. A table, a case a line.
+#[rustfmt::skip]
+#[test]
+fn a_skipped_statement_read_again_unchecked_gives_what_was_lost() {
+    use RdfFormat::{RdfXml, TriG, Turtle};
+    let xml = |element: &str| {
+        format!(
+            r#"<r:RDF xml:base="http://e/" xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:e="http://e/"><r:Description r:about="a" e:p="1"/>{element}<e:C r:about="z"/></r:RDF>"#
+        )
+    };
+    let turtle = |statement: &str| format!("@prefix e: <http://e/> .\ne:a e:p 1 .\n{statement}\ne:z a e:C .\n");
+    let trig = |statement: &str| format!("@prefix e: <http://e/> .\ne:g {{ e:a e:p 1 . {statement} e:z a e:C . }}\n");
+    let mut wrong = Vec::new();
+    for (format, document, lost) in [
+        // One statement is given out before the error, then the bad one and two after it.
+        (RdfXml, xml(r#"<r:Description r:about="s"><e:p>1</e:p><e:q r:resource="bad iri"/><e:r>3</e:r><e:t r:resource="o"/></r:Description>"#), Some(3)),
+        // The subject: its type and three properties.
+        (RdfXml, xml(r#"<e:C r:about="bad iri"><e:p>1</e:p><e:q>2</e:q><e:r r:resource="o"/></e:C>"#), Some(4)),
+        // Two bad terms, and a nested node's statements beside its link.
+        (RdfXml, xml(r#"<r:Description r:about="s"><e:p xml:lang="a/b">1</e:p><e:q><e:C r:about="bad iri"><e:r>2</e:r></e:C></e:q></r:Description>"#), Some(4)),
+        // A list of two: its link, and first and rest of each.
+        (RdfXml, xml(r#"<r:Description r:about="s"><e:p r:parseType="Collection"><e:C r:about="x"/><r:Description r:about="bad iri"/></e:p></r:Description>"#), Some(5)),
+        // No statement in it.
+        (RdfXml, xml(r#"<r:Description r:about="bad iri"/>"#), Some(0)),
+        (RdfXml, xml(r#"<r:Description r:about="s"><x:p>1</x:p></r:Description>"#), None),
+        (Turtle, turtle("e:s e:p 1 ; e:q 2 ; e:r <a%&b> ."), Some(3)),
+        (Turtle, turtle("e:s e:p 1, 2 ; e:q ( <a%&b> ) ; e:r [ e:p 3 ] ."), Some(7)),
+        (Turtle, turtle("e:s e:p 1 ; e:q <bad iri> ."), None),
+        (Turtle, turtle("e:s e:p 1 ; e:q 2 3 ."), None),
+        (TriG, trig("e:s e:p 1 ; e:r <a%&b> ."), Some(2)),
+    ] {
+        let errors = RdfParser::from_format(format)
+            .recovering()
+            .for_slice(document.as_bytes())
+            .filter_map(Result::err);
+        let errors: Vec<_> = errors
+            .map(|error| match error {
+                nrese_rdf_io::RdfParseError::Syntax(error) => error,
+                other => panic!("a syntax error, not {other}"),
+            })
+            .collect();
+        let [error] = &errors[..] else {
+            panic!("{document}: {errors:?}")
+        };
+        let skipped = error.statement().expect("a skipped statement");
+        let (from, to) = (skipped.span.start.offset, skipped.span.end.offset);
+        let (text, context) = (&document[from as usize..to as usize], &skipped.context);
+        let (again, before) = match (format, &skipped.graph) {
+            (RdfXml, _) => (
+                format!("{context}{text}</r:RDF>"),
+                context.len() as u64 + error.location().start.offset - from,
+            ),
+            (_, Some(graph)) => (format!("{context}{graph} {{ {text} }}"), 0),
+            _ => (format!("{context}{text}"), 0),
+        };
+        let mut quads = RdfParser::from_format(format)
+            .unchecked()
+            .for_slice(again.as_bytes());
+        let mut counted = Some(0);
+        while let Some(quad) = quads.next_ref() {
+            let given = quad.is_ok();
+            counted = match counted {
+                Some(n) if given => Some(n + u64::from(quads.reached() >= Some(before))),
+                _ => None,
+            };
+        }
+        if counted != lost {
+            wrong.push(format!("{format:?} {text}: {counted:?} for {lost:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
