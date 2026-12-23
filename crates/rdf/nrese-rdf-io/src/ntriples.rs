@@ -17,7 +17,7 @@ use nrese_rdf::{
 
 use crate::blank::BlankNodes;
 use crate::error::{RdfSyntaxError, SkippedStatement, TextPosition};
-use crate::repair::{LanguageStrings, read_datatype};
+use crate::repair::{LanguageStrings, UNTAGGED, read_datatype};
 use crate::text::{NOT_IN_IRI, unicode_escape};
 
 /// Text of a term: a range of the line, or one of the parser's scratch strings.
@@ -342,10 +342,7 @@ impl LineParser {
                         let datatype = self.iri(line, i, DATATYPE)?;
                         let iri = self.text(line, &datatype);
                         if self.language_strings.check(iri).is_err() {
-                            return Err((
-                                start..*i,
-                                "a language-string datatype without a language tag",
-                            ));
+                            return Err((start..*i, UNTAGGED));
                         }
                         LiteralKind::Typed(datatype)
                     }
@@ -698,7 +695,11 @@ fn syntax(
         };
         return RdfSyntaxError::too_deep(refused, location);
     }
-    RdfSyntaxError::new(message, location)
+    let error = RdfSyntaxError::new(message, location);
+    if message == UNTAGGED {
+        return error.untagged();
+    }
+    error
 }
 
 // ---------------------------------------------------------------------------------------

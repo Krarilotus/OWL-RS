@@ -7,7 +7,7 @@ use std::io::{self, BufReader, Read, Seek, SeekFrom, Take};
 use std::path::Path;
 
 use memchr::memchr2;
-use nrese_rdf::{GraphName, Iri, IriParseError, Quad, QuadRef};
+use nrese_rdf::{GraphName, Iri, IriParseError, Quad, QuadRef, Term};
 
 use crate::binary::BinaryParser;
 use crate::blank::BlankNodes;
@@ -18,7 +18,7 @@ use crate::jsonld::JsonLdOptions;
 use crate::jsonld::parser::{JsonLdParser, JsonLdSettings};
 use crate::ntriples::LineParser;
 use crate::rdfxml::{RdfXmlParser, RdfXmlSettings};
-use crate::repair::LanguageStrings;
+use crate::repair::{self, LanguageStrings};
 use crate::turtle::split::{Cut, Skim, Skimmer, directives_before};
 use crate::turtle::{TurtleParser, TurtleSettings};
 
@@ -121,11 +121,12 @@ impl RdfParser {
     /// For a file an earlier version wrote: `"x"^^rdf:langString` or `rdf:dirLangString`
     /// without its language tag, which is no literal and else a syntax error, is read as the
     /// plain string `"x"`, inside triple terms too. As the statement after it is asked for,
-    /// `report` gets each such statement as it was read, and the `("line", n)`, from 1, or
-    /// `("byte", n)` it ends at, where the format's reader knows it (JSON-LD's doesn't).
+    /// `report` gets each such statement as it was read, its subject, predicate and literal cut
+    /// where they are long, and the byte of the document it ends at (JSON-LD's reader doesn't
+    /// know it).
     pub fn repairing(
         mut self,
-        report: impl Fn(&Quad, Option<(&'static str, u64)>) + Send + Sync + 'static,
+        report: impl Fn(String, Option<u64>) + Send + Sync + 'static,
     ) -> Self {
         self.language_strings = LanguageStrings::repaired_with(Box::new(report));
         self
@@ -472,20 +473,17 @@ enum Inner<'a, R: Read> {
 }
 
 impl<R: Read> Inner<'_, R> {
-    /// Where the statement handed out last ends: its line, or its byte.
-    fn place(&self) -> Option<(&'static str, u64)> {
-        let (unit, at) = match self {
-            Self::Lines { lines, .. } => {
-                ("line", lines.lines_before().ok()? + lines.position().0 + 1)
-            }
-            Self::Turtle(parser) | Self::N3(parser, _) => ("line", parser.line() + 1),
-            Self::RdfXmlSlice(parser) => ("byte", parser.offset()),
-            Self::RdfXmlReader(parser) => ("byte", parser.offset()),
-            Self::BinarySlice(parser) => ("byte", parser.offset),
-            Self::BinaryReader(parser) => ("byte", parser.offset),
-            Self::JsonLd(_) | Self::JsonLdReader(..) | Self::Unsupported(_) => return None,
-        };
-        Some((unit, at))
+    /// The byte the statement handed out last ends at.
+    fn end(&self) -> Option<u64> {
+        match self {
+            Self::Lines { lines, .. } => Some(lines.end()),
+            Self::Turtle(parser) | Self::N3(parser, _) => Some(parser.offset()),
+            Self::RdfXmlSlice(parser) => Some(parser.offset()),
+            Self::RdfXmlReader(parser) => Some(parser.offset()),
+            Self::BinarySlice(parser) => Some(parser.offset),
+            Self::BinaryReader(parser) => Some(parser.offset),
+            Self::JsonLd(_) | Self::JsonLdReader(..) | Self::Unsupported(_) => None,
+        }
     }
 }
 
@@ -500,9 +498,9 @@ pub struct QuadParser<'a, R: Read> {
     /// After an error that stops the document: nothing more.
     done: bool,
     language_strings: LanguageStrings,
-    /// The current quad as it was read and as it is given out, where it was repaired
-    /// ([`RdfParser::repairing`]).
-    repaired: Option<(Quad, Quad)>,
+    /// Where the current quad was repaired ([`RdfParser::repairing`]): its start as it was
+    /// read, and the object it is given out with.
+    repaired: Option<(String, Term)>,
 }
 
 impl<R: Read> QuadParser<'_, R> {
@@ -519,8 +517,8 @@ impl<R: Read> QuadParser<'_, R> {
             language_strings,
             repaired,
         } = self;
-        if let Some((was, _)) = repaired {
-            language_strings.report(was, inner.place());
+        if let Some((start, _)) = repaired {
+            language_strings.report(std::mem::take(start), inner.end());
             *repaired = None;
         }
         if *done {
@@ -536,12 +534,9 @@ impl<R: Read> QuadParser<'_, R> {
             Some(Ok(quad)) if language_strings.found() => match quad.object.untagged_as_plain() {
                 None => Some(Ok(quad)),
                 Some(object) => {
-                    let was = quad.into_owned();
-                    let now = Quad {
-                        object,
-                        ..was.clone()
-                    };
-                    Some(Ok(repaired.insert((was, now)).1.as_ref()))
+                    let (_, object) = repaired.insert((repair::start(&quad), object));
+                    let object = object.as_ref();
+                    Some(Ok(QuadRef { object, ..quad }))
                 }
             },
             step => step,

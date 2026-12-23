@@ -361,7 +361,8 @@ impl<R: Read> BinaryParser<R> {
                 let label = self.string()?;
                 let datatype = self.string()?;
                 let datatype = self.language_strings.datatype(self.iri(datatype)?);
-                let datatype = datatype.map_err(|error| self.error(error.to_string()))?;
+                let datatype =
+                    datatype.map_err(|error| self.error(error.to_string()).untagged())?;
                 Literal::new_typed_literal(label, datatype).into()
             }
             TRIPLE_VALUE => {

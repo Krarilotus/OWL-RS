@@ -1216,7 +1216,8 @@ impl<R: BufRead> RdfXmlParser<R> {
                 Some("datatype") => {
                     let iri = self.resolve(&attribute.value)?;
                     let checked = self.settings.language_strings.datatype(iri);
-                    datatype = Some(checked.map_err(|error| self.error(error.to_string()))?);
+                    datatype =
+                        Some(checked.map_err(|error| self.error(error.to_string()).untagged())?);
                 }
                 Some("type") => properties.push((
                     rdf::TYPE.into_owned(),

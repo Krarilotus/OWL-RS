@@ -31,8 +31,8 @@ fn written(format: RdfFormat, quads: &[Quad]) -> Vec<u8> {
 }
 
 /// Spec: in every format each statement comes out in its place, the literal as a plain string,
-/// and the report has that statement alone, as it was read, with the line or the byte it ends
-/// at (none in JSON-LD). A document without such a literal is read as without the option, and
+/// and the report has that statement alone, as it was read, with the byte it ends at (none in
+/// JSON-LD). A document without such a literal is read as without the option, and
 /// nothing is reported.
 #[test]
 fn every_format_gives_the_plain_string_and_reports_the_statement() {
@@ -51,35 +51,28 @@ fn every_format_gives_the_plain_string_and_reports_the_statement() {
             let sink = Arc::clone(&reported);
             let document = written(format, &was);
             let read: Result<Vec<Quad>, RdfParseError> = RdfParser::from_format(format)
-                .repairing(move |was, place| sink.lock().unwrap().push((was.clone(), place)))
+                .repairing(move |start, end| sink.lock().unwrap().push((start, end)))
                 .for_slice(&document)
                 .collect();
             let expected = if broken { &now } else { &was };
             assert_eq!(read.unwrap(), expected, "{format}: {object}");
             let reported = reported.lock().unwrap();
-            let [(statement, place)] = reported.as_slice() else {
+            let [(start, end)] = reported.as_slice() else {
                 assert!(!broken && reported.is_empty(), "{format}: {reported:?}");
                 continue;
             };
-            assert!(broken, "{format}: {statement}");
-            assert_eq!(*statement, was[1], "{format}");
-            let end = document.len() as u64;
-            match (format, place) {
-                (RdfFormat::NTriples | RdfFormat::NQuads, place) => {
-                    assert_eq!(*place, Some(("line", 2)), "{format}");
-                }
-                (RdfFormat::Turtle | RdfFormat::TriG | RdfFormat::N3, Some(("line", _)))
-                | (RdfFormat::JsonLd, None) => {}
-                (RdfFormat::RdfXml | RdfFormat::BinaryRdf, Some(("byte", at))) => {
-                    let read = &document[..*at as usize];
-                    let holds = |text: &str| read.windows(text.len()).any(|w| w == text.as_bytes());
-                    assert!(
-                        holds("before") && holds("angString"),
-                        "{format}: {at} of {end}"
-                    );
-                    assert!(!holds("after"), "{format}: {at} of {end}");
-                }
-                other => panic!("{other:?}"),
+            assert!(broken, "{format}: {start}");
+            assert_eq!(*start, was[1].to_string(), "{format}");
+            assert_eq!(end.is_none(), format == RdfFormat::JsonLd, "{format}");
+            let Some(end) = *end else { continue };
+            let read = &document[..end as usize];
+            let holds = |text: &str| read.windows(text.len()).any(|w| w == text.as_bytes());
+            assert!(holds("before") && holds("angString"), "{format}: {end}");
+            // These writers put a subject's statements into one.
+            let one = matches!(format, RdfFormat::Turtle | RdfFormat::TriG | RdfFormat::N3);
+            assert_eq!(holds("after"), one, "{format}: {end}");
+            if !matches!(format, RdfFormat::RdfXml | RdfFormat::BinaryRdf) {
+                assert!(read.ends_with(b"."), "{format}: {end}");
             }
         }
     }
@@ -107,6 +100,60 @@ fn a_refusal_says_that_the_language_tag_is_missing() {
     }
 }
 
+/// Spec: the byte is the document's, whatever ends its lines and with a byte order mark (which
+/// Turtle allows), from a slice and a reader alike.
+#[test]
+fn the_byte_counts_every_byte_of_the_document() {
+    let bad = format!("<urn:s> <urn:p> \"x\"^^{} .", rdf::LANG_STRING);
+    for (format, mark) in [(RdfFormat::NQuads, ""), (RdfFormat::Turtle, "\u{FEFF}")] {
+        for line_end in ["\n", "\r\n", "\r"] {
+            let before = format!("{mark}# header{line_end}{bad}");
+            let document = format!("{before}{line_end}<urn:s> <urn:p> \"y\" .{line_end}");
+            let ends = Arc::new(Mutex::new(Vec::new()));
+            let parser = || {
+                let sink = Arc::clone(&ends);
+                RdfParser::from_format(format)
+                    .repairing(move |_, end| sink.lock().unwrap().push(end))
+            };
+            assert_eq!(parser().for_slice(document.as_bytes()).count(), 2);
+            assert_eq!(parser().for_reader(document.as_bytes()).count(), 2);
+            let end = Some(before.len() as u64);
+            assert_eq!(*ends.lock().unwrap(), [end, end], "{format} {line_end:?}");
+        }
+    }
+}
+
+/// Spec: the report shows the literal with its datatype whatever the statement's size: each
+/// term is cut after 100 characters, and what is around the literal is left out.
+#[test]
+fn a_report_is_short_and_shows_the_literal() {
+    let datatype = || Datatype::stored(rdf::LANG_STRING.into_owned());
+    let long = NamedNode::new_unchecked(format!("urn:{}", "s".repeat(500)));
+    let text = Literal::new_typed_literal("ä\n".repeat(5000), datatype());
+    let short = Literal::new_typed_literal("x", datatype());
+    let inner = Triple::new(long.clone(), long.clone(), short);
+    let quads = [
+        Quad::new(long, iri("p"), text, iri("graph")),
+        Quad::new(iri("s"), iri("p"), inner, GraphName::DefaultGraph),
+    ];
+    let starts = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&starts);
+    let parser = RdfParser::from_format(RdfFormat::NQuads)
+        .repairing(move |start, _| sink.lock().unwrap().push(start));
+    let document = written(RdfFormat::NQuads, &quads);
+    assert_eq!(parser.for_slice(&document).count(), 2);
+    let (cut, cut_text) = ("s".repeat(95), r"ä\n".repeat(50));
+    let expected = [
+        format!(
+            "<urn:{cut} {} \"{cut_text}\"^^{}",
+            iri("p"),
+            rdf::LANG_STRING
+        ),
+        format!("{} {} … \"x\"^^{}", iri("s"), iri("p"), rdf::LANG_STRING),
+    ];
+    assert_eq!(*starts.lock().unwrap(), expected);
+}
+
 /// Spec: the literal is found inside triple terms.
 #[test]
 fn a_literal_inside_a_triple_term_is_repaired() {
@@ -126,24 +173,31 @@ fn a_literal_inside_a_triple_term_is_repaired() {
     }
 }
 
-/// Spec: a line is the document's, also where it is read in chunks, and the statements before and
-/// after it stay in their chunks' order.
+/// Spec: read in chunks too, the byte is the document's, and every statement comes out in its
+/// place.
 #[test]
-fn a_chunks_line_is_the_documents() {
+fn a_chunks_byte_is_the_documents() {
     let bad = format!("<urn:s> <urn:p> \"x\"^^{} .\n", rdf::LANG_STRING);
     let good = "<urn:s> <urn:p> \"a\" .\n";
     for (format, lead) in [(RdfFormat::NTriples, ""), (RdfFormat::Turtle, "\n")] {
         let document = format!("{lead}{}{bad}{}", good.repeat(400), good.repeat(99));
-        let places = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&places);
+        let ends = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&ends);
         let chunks = RdfParser::from_format(format)
-            .repairing(move |_, place| sink.lock().unwrap().push(place))
+            .repairing(move |_, end| sink.lock().unwrap().push(end))
             .split_slice_for_parallel_parsing(document.as_bytes(), 4)
             .unwrap();
         assert!(chunks.len() > 1, "{format}");
-        let read = chunks.into_iter().flatten().filter(Result::is_ok).count();
-        assert_eq!(read, 500, "{format}");
-        let line = 401 + lead.len() as u64;
-        assert_eq!(*places.lock().unwrap(), [Some(("line", line))], "{format}");
+        let read: Result<Vec<Quad>, RdfParseError> = chunks.into_iter().flatten().collect();
+        let values: Vec<String> = read
+            .unwrap()
+            .iter()
+            .map(|quad| quad.object.to_string())
+            .collect();
+        let mut expected = vec!["\"a\""; 500];
+        expected[400] = "\"x\"";
+        assert_eq!(values, expected, "{format}");
+        let end = (lead.len() + 400 * good.len() + bad.len() - 1) as u64;
+        assert_eq!(*ends.lock().unwrap(), [Some(end)], "{format}");
     }
 }

@@ -36,7 +36,7 @@ use crate::blank::BlankNodes;
 use crate::error::{
     MAX_STATEMENT_TEXT, RdfParseError, RdfSyntaxError, SkippedStatement, TextPosition,
 };
-use crate::repair::{LanguageStrings, read_datatype};
+use crate::repair::{LanguageStrings, UNTAGGED, read_datatype};
 use crate::text::{NOT_IN_IRI, decode_iri, decode_string};
 
 mod n3;
@@ -465,9 +465,9 @@ impl<'a, R: Read> TurtleParser<'a, R> {
         }
     }
 
-    /// The line reached, from 0: the current statement's last.
-    pub(crate) fn line(&self) -> u64 {
-        self.input.line
+    /// The byte reached: past the current statement.
+    pub(crate) fn offset(&self) -> u64 {
+        self.input.here().offset
     }
 
     /// The next quad, borrowed until the next call; `None` at the end.
@@ -1737,10 +1737,7 @@ impl<'a, R: Read> TurtleParser<'a, R> {
                     let span = self.iri(&datatype)?;
                     let iri = &self.arena[span.start as usize..span.end as usize];
                     if self.settings.language_strings.check(iri).is_err() {
-                        return Err(self.error(
-                            datatype.start,
-                            "a language-string datatype without a language tag",
-                        ));
+                        return Err(self.error(datatype.start, UNTAGGED).untagged());
                     }
                     Lit::Typed(span)
                 }

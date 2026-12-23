@@ -9,10 +9,15 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use nrese_rdf::{Datatype, DatatypeRef, NamedNode, NamedNodeRef, Quad, TermParseError};
+use nrese_rdf::{
+    Datatype, DatatypeRef, LiteralRef, NamedNode, NamedNodeRef, QuadRef, TermParseError, TermRef,
+};
 
-/// Gets each repaired statement as it was read, and where: `("line", 12)`, `("byte", 318)`.
-type Report = dyn Fn(&Quad, Option<(&'static str, u64)>) + Send + Sync;
+/// The refusal of the readers whose messages are fixed texts.
+pub(crate) const UNTAGGED: &str = "a language-string datatype without a language tag";
+
+/// Gets the [`start`] of each repaired statement, and the byte it ends at.
+type Report = dyn Fn(String, Option<u64>) + Send + Sync;
 
 /// What a document's readers do with a language string that has no tag: refuse it, or repair it.
 #[derive(Debug, Clone, Default)]
@@ -59,11 +64,27 @@ impl LanguageStrings {
         self.0.as_ref().is_some_and(found)
     }
 
-    pub(crate) fn report(&self, was: &Quad, place: Option<(&'static str, u64)>) {
+    pub(crate) fn report(&self, start: String, end: Option<u64>) {
         if let Some(repair) = &self.0 {
-            (repair.report)(was, place);
+            (repair.report)(start, end);
         }
     }
+}
+
+/// What a report shows of a statement as it was read, whatever its size: 100 characters each of its
+/// subject, its predicate and the literal's text (after a `…`: inside triple terms).
+pub(crate) fn start(quad: &QuadRef<'_>) -> String {
+    let (mut object, mut within) = (quad.object, "");
+    while let TermRef::Triple(triple) = object {
+        (object, within) = (triple.object.as_ref(), "… ");
+    }
+    let TermRef::Literal(literal) = object else {
+        unreachable!("a language string was found")
+    };
+    let (subject, predicate) = (quad.subject.to_string(), quad.predicate.to_string());
+    let text = format!("{:.100}", literal.value());
+    let (text, datatype) = (LiteralRef::new_simple_literal(&text), literal.datatype());
+    format!("{subject:.100} {predicate:.100} {within}{text}^^{datatype}")
 }
 
 /// The datatype of a literal already read, by its text in the reader's buffer: checked where it

@@ -972,7 +972,7 @@ pub async fn import(
                     )
                 }
                 ImportIssue::Load(error @ nrese_store::StoreError::LoadPublished { .. }) => {
-                    ApiError::internal(error.to_string())
+                    ApiError::internal(format!("{error}{}", progress.repaired_note()))
                 }
                 ImportIssue::Load(error) if error.is_term_too_deep() => {
                     ApiError::bad_request(format!("{error} (rdf.max_triple_term_depth)"))
@@ -980,7 +980,7 @@ pub async fn import(
                 ImportIssue::Load(error) if error.is_request_error() => {
                     ApiError::bad_request(error.to_string())
                 }
-                ImportIssue::Load(_) => after_load(load, "send", None)
+                ImportIssue::Load(_) => after_load(&progress, "send", None)
                     .map_or_else(super::effect::unknown, ApiError::internal),
                 ImportIssue::Settle {
                     revision,
@@ -1000,14 +1000,15 @@ pub async fn import(
                         // sent again.
                         (None, None, Some(stopped)) => stopped,
                         _ => ApiError::internal(format!(
-                            "the load completed at published revision {revision}. Reasoning failed: {error}. Don't send it again."
+                            "the load completed at published revision {revision}. Reasoning failed: {error}. Don't send it again.{}",
+                            progress.repaired_note()
                         )),
                     }
                 }
             };
             error.render(Some(PublicationEffect::Import(load)))
         }
-        Err(error) => after_load(load, "send", None)
+        Err(error) => after_load(&progress, "send", None)
             .map_or(error, ApiError::internal)
             .render(Some(PublicationEffect::Import(load))),
     };
@@ -1015,14 +1016,15 @@ pub async fn import(
 }
 
 fn after_load(
-    load: WriteEffect,
+    progress: &LoadProgress,
     retry: &str,
     issue: Option<&nrese_store::StoreError>,
 ) -> Option<String> {
-    let revision = load.revision()?;
+    let revision = progress.load_effect().revision()?;
     let detail = issue.map_or_else(String::new, |issue| format!("{issue}. "));
     Some(format!(
-        "the load was published at revision {revision}, then the import stopped. {detail}Don't {retry} it again."
+        "the load was published at revision {revision}, then the import stopped. {detail}Don't {retry} it again.{}",
+        progress.repaired_note()
     ))
 }
 
@@ -1134,7 +1136,8 @@ fn start_import(
         let outcome = import_worker(&state, &request, job.progress(), remove, || {
             job.phase("reasoning")
         });
-        let load = job.progress().load_effect();
+        let progress = job.progress();
+        let load = progress.load_effect();
         let outcome = match outcome {
             Ok((loaded, reasoning)) => {
                 serde_json::to_value(import_report(&loaded, reasoning.as_ref(), load))
@@ -1146,10 +1149,10 @@ fn start_import(
                     reason.published_note()
                 );
                 Ok(
-                    serde_json::json!({ "revision": revision, "warning": warning, "load_effect": load }),
+                    serde_json::json!({ "revision": revision, "warning": warning, "load_effect": load, "repaired": { "count": progress.repaired() } }),
                 )
             }
-            Err(ImportIssue::Load(error)) => Err(match after_load(load, retry, Some(&error)) {
+            Err(ImportIssue::Load(error)) => Err(match after_load(progress, retry, Some(&error)) {
                 Some(detail) => JobFailure::Failed(detail),
                 None => JobFailure::of_load(error, retry, Some(state.repositories().data_dir())),
             }),

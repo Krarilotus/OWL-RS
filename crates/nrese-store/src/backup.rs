@@ -190,7 +190,7 @@ pub(crate) fn apply_restore(
         read,
         merged: read - quad_count,
         quad_count,
-        repaired: repairs.finish("the backup"),
+        repaired: repairs.finish(),
         replaced_existing,
         checksum_verified,
     })

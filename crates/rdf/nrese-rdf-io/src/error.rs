@@ -31,6 +31,8 @@ struct Detail {
     lines: bool,
     /// A triple term nested past the reader's limit: not a recoverable syntax error.
     too_deep: Option<nrese_rdf::TermTooDeep>,
+    /// A language string without its language tag.
+    untagged: bool,
 }
 
 /// The longest text of a skipped statement a consumer keeps whole (a quarantine), and so the
@@ -64,6 +66,7 @@ impl RdfSyntaxError {
             cut: false,
             lines: true,
             too_deep: None,
+            untagged: false,
         }))
     }
 
@@ -80,10 +83,16 @@ impl RdfSyntaxError {
         self.0.too_deep
     }
 
-    /// Whether the input has a language string without its language tag, which a repairing parser
-    /// reads ([`crate::RdfParser::repairing`]). Every reader's message says so in these words.
+    /// The error as the refusal of a language string without its language tag.
+    pub(crate) fn untagged(mut self) -> Self {
+        self.0.untagged = true;
+        self
+    }
+
+    /// Whether it is that refusal: a repairing parser reads the input
+    /// ([`crate::RdfParser::repairing`]).
     pub fn is_untagged_language_string(&self) -> bool {
-        self.0.message.contains("without a language tag")
+        self.0.untagged
     }
 
     /// The error with its location's offset only: no line or column it doesn't know.
@@ -162,6 +171,14 @@ impl RdfParseError {
     /// always): skipping it would take the document's first part for the whole.
     pub fn ends_document(&self) -> bool {
         !matches!(self, Self::Syntax(error) if !error.0.ends)
+    }
+
+    /// [`RdfSyntaxError::untagged`].
+    pub(crate) fn untagged(self) -> Self {
+        match self {
+            Self::Syntax(error) => Self::Syntax(error.untagged()),
+            other => other,
+        }
     }
 
     /// The error, as the document's last if `ends`; `cut`: the document ended inside the

@@ -52,9 +52,14 @@ first, as in the drill's first step.
 
 <a id="older-exports"></a>An export of version 1.5.0 or earlier can hold `"x"^^rdf:langString`
 or `"x"^^rdf:dirLangString`, which RDF doesn't have: these datatypes need a language tag. The
-restore and `load --replace` read the plain string `"x"` instead. They say how many they read
-so (`repaired`) and show the first five, each with its line. The originals stay in the file you
-sent, so keep it. Two statements can become the same one this way. The answer has all the counts:
+restore and `load --replace` read the plain string `"x"` instead. They say how many statements
+they read so (`repaired`) and show the first five: the byte each ends at in the file, its subject,
+its predicate and the literal, each cut after 100 characters. A blank node has the label the file
+gives it, or in a restore the one the repository does. A literal in a reified statement counts for
+each statement it is read into. The log gets the count and the file, nothing of the data. If a
+later step of the load fails after it was published, the error or the job's report has the count.
+The originals stay in the file you sent, so keep it. Two statements can become the same one this
+way. The answer has all the counts:
 
 | `POST …/restore` | `load --replace` (its log line) | |
 |---|---|---|
@@ -179,8 +184,8 @@ The drill passes when:
 - the two checksums of step 1 are the same;
 - the restore answers `200` with `"checksum_verified":true` and a `read` equal to the backup's
   `x-nrese-quad-count`;
-- its `quad_count` and both counts of step 3 are that number too. Only a server of an earlier
-  version can have `merged` statements, and then a higher count ([above](#older-exports)).
+- its `quad_count` and both counts of step 3 are that number less `merged`, which is 0 unless
+  the backup is of an earlier version ([above](#older-exports)).
 
 ## Scenarios to repeat
 

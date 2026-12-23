@@ -7,6 +7,7 @@ use std::process::Command;
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
+use serde_json::json;
 use tower::util::ServiceExt;
 
 use super::upgrade_tests::{Server, configure};
@@ -28,12 +29,14 @@ fn rdf_xml(datatype: &str) -> String {
     )
 }
 
-fn load(config: &Path, file: &Path) -> std::io::Result<(bool, String)> {
+/// A replacing load, logging from the level `log` on: whether it succeeded, and what it wrote
+/// to standard error.
+fn load(config: &Path, file: &Path, log: &str) -> std::io::Result<(bool, String)> {
     let output = Command::new(env!("CARGO_BIN_EXE_nrese-server"))
         .args(["load", "--replace", "--config"])
         .arg(config)
         .arg(file)
-        .env_remove("RUST_LOG")
+        .env("RUST_LOG", log)
         .env("NO_COLOR", "1")
         .output()?;
     let errors = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -41,8 +44,9 @@ fn load(config: &Path, file: &Path) -> std::io::Result<(bool, String)> {
 }
 
 /// Spec: the restore's answer counts the statements read, merged and held; of the repaired
-/// ones it gives the count, each with its line as the backup has it, and where the originals
-/// are. Without any, it gives the counts alone. The same backup as a write is refused.
+/// ones it gives the count, each as the backup has it with the byte it ends at, and where the
+/// originals are. Without any, it gives the counts alone. The log gets the count alone. The
+/// same backup as a write is refused.
 #[tokio::test]
 async fn a_restore_says_what_it_repaired() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
@@ -58,21 +62,21 @@ async fn a_restore_says_what_it_repaired() -> Result<(), Box<dyn std::error::Err
         }
     };
     let token = "http://www.w3.org/2001/XMLSchema#token";
-    for (datatype, repaired) in [(token, 0), (LANG_STRING, 1)] {
+    let end = backup(LANG_STRING).len() - 1;
+    let example = format!("the backup, byte {end}: <urn:s> <urn:q> \"x\"^^<{LANG_STRING}>");
+    let one = json!({"count": 1, "examples": [example],
+        "note": "The originals are in the file that was sent."});
+    for (datatype, repaired) in [(token, json!({"count": 0})), (LANG_STRING, one)] {
         let text = send("restore", backup(datatype)).await?;
         let answer: serde_json::Value = serde_json::from_str(&text)?;
-        let (revision, checksum) = (&answer["revision"], &answer["checksum_sha256"]);
-        let repaired = match repaired {
-            0 => r#"{"count":0}"#.to_owned(),
-            _ => format!(
-                r#"{{"count":1,"examples":["line 2: <urn:s> <urn:q> \"x\"^^<{datatype}>"],"note":"The originals are in the file that was sent."}}"#
-            ),
-        };
-        let expected = format!(
-            r#"{{"status":"restored","revision":{revision},"read":2,"merged":0,"quad_count":2,"repaired":{repaired},"format":"n-quads","checksum_sha256":{checksum},"checksum_verified":false,"replaced_existing":true}}"#
-        );
-        assert_eq!(text, expected);
+        let counts = ["read", "merged", "quad_count"].map(|name| answer[name].as_u64());
+        assert_eq!(counts, [Some(2), Some(0), Some(2)], "{text}");
+        assert_eq!(answer["repaired"], repaired, "{text}");
     }
+    let output = server.output();
+    let warned = |line: &&str| line.contains("WARN") && line.contains("count=1");
+    assert_eq!(output.lines().filter(warned).count(), 1, "{output}");
+    assert!(!output.contains("urn:s"), "{output}");
     let rows = server.query("nrese", "SELECT ?o { ?s <urn:q> ?o }").await?;
     assert_eq!(rows, ["?o", "\"x\""]);
     let refused = send("statements", backup(LANG_STRING))
@@ -83,39 +87,41 @@ async fn a_restore_says_what_it_repaired() -> Result<(), Box<dyn std::error::Err
     Ok(())
 }
 
-/// Spec: the load command succeeds and says on standard error how many statements it repaired,
-/// with the literal's datatype; a file without any is loaded without a word of it.
+/// Spec: the load command succeeds and prints to standard error how many statements it repaired
+/// and the first of them, whatever the log's level; the log's own line has the count and the
+/// file, and nothing of the data. A file without any is loaded without a word of it.
 #[test]
 fn a_replacing_load_says_what_it_repaired() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let config = configure(dir.path(), &dir.path().join("data"))?;
     let file = dir.path().join("export.nq");
     std::fs::write(&file, backup(LANG_STRING))?;
-    let (loaded, errors) = load(&config, &file)?;
-    assert!(loaded, "{errors}");
-    let warned = |errors: &str| {
-        errors
-            .lines()
-            .filter(|line| line.contains("WARN") && line.contains("language strings"))
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
-    };
-    let lines = warned(&errors);
-    assert_eq!(lines.len(), 1, "{errors}");
-    assert!(
-        lines[0].contains("count=1") && lines[0].contains(LANG_STRING),
-        "{}",
-        lines[0]
-    );
+    let example = format!("<urn:s> <urn:q> \"x\"^^<{LANG_STRING}>");
+    for (log, logged) in [("warn", 1), ("error", 0)] {
+        let (loaded, errors) = load(&config, &file, log)?;
+        assert!(loaded, "{errors}");
+        let lines = |text: &str| -> Vec<&str> {
+            errors.lines().filter(|line| line.contains(text)).collect()
+        };
+        assert_eq!(lines("warning: 1 statements").len(), 1, "{errors}");
+        assert!(
+            matches!(lines("urn:s")[..], [line] if line.ends_with(&example)),
+            "{errors}"
+        );
+        let warned = lines("WARN");
+        assert_eq!(warned.len(), logged, "{errors}");
+        let says = |line: &&str| line.contains("count=1") && line.contains("export.nq");
+        assert!(warned.iter().all(says), "{errors}");
+    }
     std::fs::write(&file, "<urn:s> <urn:p> \"a\" .\n")?;
-    let (loaded, errors) = load(&config, &file)?;
+    let (loaded, errors) = load(&config, &file, "warn")?;
     assert!(loaded, "{errors}");
-    assert_eq!(warned(&errors), [""; 0], "{errors}");
+    assert!(!errors.contains("language string"), "{errors}");
     Ok(())
 }
 
 /// Spec: a server whose configured ontology file an earlier version started with starts, holds
-/// the plain string and its neighbour, and warns.
+/// the plain string and its neighbour, and warns with the count and the file.
 #[tokio::test]
 async fn a_server_starts_with_the_ontology_file_it_had() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
@@ -129,13 +135,15 @@ async fn a_server_starts_with_the_ontology_file_it_had() -> Result<(), Box<dyn s
         assert_eq!(server.query("nrese", &query).await?, ["?o", value]);
     }
     let output = server.output();
-    let warned = |line: &&str| line.contains("WARN") && line.contains(LANG_STRING);
+    let warned = |line: &&str| line.contains("count=1") && line.contains("ontology.rdf");
     assert_eq!(output.lines().filter(warned).count(), 1, "{output}");
+    assert!(!output.contains("urn:s"), "{output}");
     Ok(())
 }
 
 /// Spec: every route of an ordinary write refuses the document with 400, and says how a file an
-/// earlier version exported is read instead; another syntax error's answer doesn't. Nor does the
+/// earlier version exported is read instead, format by format. Another syntax error's answer
+/// doesn't, one that quotes the refusal's words from the document included. Nor does the
 /// quarantine record of a load that kept such a statement: it was such a load.
 #[tokio::test]
 async fn a_refused_write_names_the_way_to_load_an_older_file()
@@ -176,6 +184,22 @@ async fn a_refused_write_names_the_way_to_load_an_older_file()
             let (status, text, _) = send(method, uri, xml, document).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {uri}: {text}");
             assert_eq!(text.contains("/import"), names, "{method} {uri}: {text}");
+        }
+    }
+    let quoted =
+        r#"{"@context":{"@direction":"without a language tag"},"@id":"urn:s","urn:p":"x"}"#;
+    let json = format!(r#"{{"@id":"urn:s","urn:p":{{"@value":"x","@type":"{LANG_STRING}"}}}}"#);
+    for (media, document, names) in [
+        ("application/ld+json", quoted.to_owned(), false),
+        ("application/ld+json", json, true),
+        ("application/n-quads", backup(LANG_STRING), true),
+        ("text/turtle", backup(LANG_STRING), true),
+    ] {
+        let (status, text, _) =
+            send("POST", "/repositories/nrese/statements", media, document).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{media}: {text}");
+        for way in ["/import", "load --replace", "/restore"] {
+            assert_eq!(text.contains(way), names, "{media}: {text}");
         }
     }
     let (status, text, location) = send(

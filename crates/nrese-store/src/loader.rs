@@ -46,7 +46,7 @@ pub(crate) fn preload_ontology(
         BufReader::new(File::open(&ontology_path)?),
         GraphName::DefaultGraph,
         BlankNodes::AsWritten,
-        &repairs,
+        (&repairs, &ontology_path.display().to_string()),
         |quad| {
             // A term nested past the store's limit fails the opening.
             tx.try_insert(quad)?;
@@ -62,7 +62,7 @@ pub(crate) fn preload_ontology(
         crate::metadata::remove(&config.data_dir.join(crate::service::REASONING_MARKER))?;
     }
     let summary = tx.commit()?;
-    repairs.finish("the ontology file");
+    repairs.finish();
     info!(
         ontology_path = %ontology_path.display(),
         added = summary.inserted,

@@ -150,7 +150,7 @@ impl<'a, R: Read> Lines<'a, R> {
     /// reads the document up to the chunk, and a recovering parse can meet an error on every
     /// line (D16-546: N-Quads named `.nt`, each line counted again, took time quadratic in
     /// the file).
-    pub(crate) fn lines_before(&self) -> io::Result<u64> {
+    fn lines_before(&self) -> io::Result<u64> {
         if let Some(lines) = self.counted.get() {
             return Ok(lines);
         }
@@ -164,6 +164,11 @@ impl<R: Read> Lines<'_, R> {
     /// The number of the line returned last (from 0 in this input), and its byte offset.
     pub(crate) fn position(&self) -> (u64, u64) {
         (self.line.saturating_sub(1), self.line_start)
+    }
+
+    /// The byte offset the line returned last ends at, before its terminator.
+    pub(crate) fn end(&self) -> u64 {
+        self.offset - u64::from(!self.unterminated)
     }
 
     /// The line `range` (from [`Lines::next`]).

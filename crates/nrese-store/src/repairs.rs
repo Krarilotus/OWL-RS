@@ -13,8 +13,8 @@ use serde::Serialize;
 pub struct Repaired {
     /// Language strings without a language tag, which are no literals: read as plain strings.
     pub count: u64,
-    /// The first of them as the input has them, at most five, each cut to 500 characters, with
-    /// the line or the byte its statement ends at where the format's reader knows it.
+    /// The first of them in the files' order, at most five: the file, the byte the statement
+    /// ends at (JSON-LD: none), and the statement as it was read, its long parts cut.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub examples: Vec<String>,
     #[serde(skip_serializing_if = "str::is_empty")]
@@ -27,58 +27,86 @@ pub(crate) struct Repairs(Arc<Mutex<Kept>>);
 
 #[derive(Default)]
 struct Kept {
-    count: u64,
-    files: u64,
+    /// The files, each with its count.
+    files: Vec<(String, u64)>,
     /// The first five by file and place.
-    first: Vec<((u64, u64), String)>,
+    first: Vec<((usize, u64), Box<str>)>,
 }
 
 impl Repairs {
     /// `parser` of the next file, repairing where it may be an earlier version's: a `backup`,
     /// or one of the formats whose readers took such a literal. The others' never did. `name`
-    /// says which file it is, where there may be several.
+    /// says which file it is.
     pub(crate) fn of(&self, parser: RdfParser, backup: bool, name: &str) -> RdfParser {
         use RdfFormat::{BinaryRdf, JsonLd, RdfXml};
         if !backup && !matches!(parser.format(), RdfXml | JsonLd | BinaryRdf) {
             return parser;
         }
-        let (kept, name) = (Arc::clone(&self.0), name.to_owned());
-        kept.lock().files += 1;
-        let file = kept.lock().files;
-        parser.repairing(move |was, place| {
-            let mut kept = kept.lock();
-            kept.count += 1;
-            let key = (file, place.map_or(kept.count, |(_, at)| at));
-            let at = kept.first.partition_point(|(other, _)| *other <= key);
+        let kept = Arc::clone(&self.0);
+        let file = kept.lock().files.len();
+        kept.lock().files.push((name.to_owned(), 0));
+        parser.repairing(move |start, end| {
+            let Kept { files, first } = &mut *kept.lock();
+            let (name, count) = &mut files[file];
+            *count += 1;
+            let key = (file, end.unwrap_or(*count));
+            let at = first.partition_point(|(other, _)| *other <= key);
             if at < 5 {
-                let place = place.map_or(String::new(), |(unit, at)| format!("{unit} {at}: "));
-                let mut text = format!("{name}{place}{was}");
-                if let Some((end, _)) = text.char_indices().nth(500) {
-                    text.replace_range(end.., "…");
-                }
-                kept.first.insert(at, (key, text));
-                kept.first.truncate(5);
+                let place = end.map_or(String::new(), |end| format!(", byte {end}"));
+                first.insert(at, (key, format!("{name}{place}: {start}").into()));
+                first.truncate(5);
             }
         })
     }
 
-    /// What was repaired of the `input`, with a warning if anything was.
-    pub(crate) fn finish(&self, input: &str) -> Repaired {
-        let kept = std::mem::take(&mut *self.0.lock());
-        let mut repaired = Repaired {
-            count: kept.count,
-            examples: kept.first.into_iter().map(|(_, text)| text).collect(),
-            note: "",
-        };
-        if repaired.count > 0 {
-            repaired.note = "The originals are in the file that was sent.";
+    /// What was repaired. The log gets each file's count, and nothing of its data.
+    pub(crate) fn finish(&self) -> Repaired {
+        let Kept { files, first } = std::mem::take(&mut *self.0.lock());
+        for (file, count) in files.iter().filter(|(_, count)| *count > 0) {
             tracing::warn!(
-                count = repaired.count,
-                examples = ?repaired.examples,
-                "{input} has language strings without a language tag; they were read as plain strings. {}",
-                repaired.note
+                file,
+                count,
+                "language strings without a language tag were read as plain strings"
             );
         }
-        repaired
+        let count = files.iter().map(|(_, count)| count).sum();
+        Repaired {
+            count,
+            examples: first.into_iter().map(|(_, text)| text.into()).collect(),
+            note: match count {
+                0 => "",
+                _ => "The originals are in the file that was sent.",
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Spec ([`Repaired::examples`]): the first five are the file's first five, whichever of its
+    /// lanes is read first and however many statements a line has.
+    #[test]
+    fn the_first_five_are_the_files_whichever_lane_comes_first() {
+        let untagged = |i| {
+            let datatype = nrese_rdf::vocab::rdf::LANG_STRING;
+            format!("<urn:s> <urn:p> \"{i}\"^^{datatype} .")
+        };
+        let document = (1..=6).map(untagged).collect::<Vec<_>>().join(" ");
+        let repairs = Repairs::default();
+        let parser = RdfParser::from_format(RdfFormat::Turtle);
+        let lanes = (repairs.of(parser, true, "f"))
+            .split_slice_for_parallel_parsing(document.as_bytes(), 2)
+            .unwrap();
+        assert_eq!(lanes.len(), 2);
+        let read: usize = lanes.into_iter().rev().map(Iterator::count).sum();
+        let repaired = repairs.finish();
+        assert_eq!((read, repaired.count), (6, 6));
+        let expected = [1, 2, 3, 4, 5].map(|i| {
+            let end = i * (untagged(i).len() + 1) - 1;
+            format!("f, byte {end}: {}", untagged(i).trim_end_matches(" ."))
+        });
+        assert_eq!(repaired.examples, expected);
     }
 }

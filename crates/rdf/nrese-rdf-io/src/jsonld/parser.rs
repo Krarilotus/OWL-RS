@@ -211,6 +211,7 @@ impl Core {
                             .with_base_url(self.base.clone())
                             .expand(&active, property, &element, false)
                             .map(|items| items.into_vec());
+                        let expanded = expanded.map_err(processing);
                         let emitted = expanded.and_then(|items| self.emit(&items));
                         // The element was read whole: a recovering parser skips it and
                         // goes on with the next.
@@ -221,7 +222,7 @@ impl Core {
                                 property,
                             };
                         }
-                        emitted.map_err(processing)?;
+                        emitted?;
                     }
                 }
             }
@@ -295,7 +296,7 @@ impl Core {
                 .expand(&active, Some("@graph"), &element, false)
                 .map_err(processing)?
                 .into_vec();
-            return self.emit(&items).map_err(processing);
+            return self.emit(&items);
         }
         let document = SliceJsonParser::value_at(text, start)
             .with_max_depth(self.max_depth)
@@ -306,11 +307,11 @@ impl Core {
             .with_base_url(self.base.clone())
             .expand_document(&initial, &document)
             .map_err(processing)?;
-        self.emit(&items).map_err(processing)
+        self.emit(&items)
     }
 
     /// The items' quads into the arena, or none of them and why they are refused.
-    fn emit(&mut self, items: &[Item]) -> Result<(), JsonLdError> {
+    fn emit(&mut self, items: &[Item]) -> Result<(), RdfParseError> {
         let mut emitter = Emitter {
             arena: &mut self.arena,
             names: &mut self.names,
@@ -325,7 +326,7 @@ impl Core {
             None => Ok(()),
             Some(refusal) => {
                 self.arena.clear();
-                Err(refusal)
+                Err(processing(refusal).untagged())
             }
         }
     }

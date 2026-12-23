@@ -122,6 +122,7 @@ pub struct LoadProgress {
     files_done: AtomicU64,
     files: AtomicU64,
     parsed: AtomicU64,
+    repaired: AtomicU64,
     cancelled: nrese_sparql::CancellationToken,
     latest: parking_lot::Mutex<Option<Arc<LoadCompletion>>>,
 }
@@ -173,6 +174,21 @@ impl LoadProgress {
                 run.publication.effect()
             })
     }
+
+    /// The latest load's repaired statements ([`BulkLoadReport::repaired`]), once the engine
+    /// answered it: what fails after that still tells them.
+    pub fn repaired(&self) -> u64 {
+        self.repaired.load(Ordering::Relaxed)
+    }
+
+    /// [`Self::repaired`] as a sentence after a space; nothing if there are none.
+    pub fn repaired_note(&self) -> String {
+        let count = self.repaired();
+        let told =
+            format!(" Language strings without a language tag read as plain strings: {count}.");
+        if count > 0 { told } else { String::new() }
+    }
+
     /// Files loaded, of how many.
     pub fn files(&self) -> (u64, u64) {
         (
@@ -266,7 +282,7 @@ pub(crate) fn bulk_load(
             .as_ref()
             .map(|collector| Skipping { collector, file });
         let set = |parser| {
-            let name = format!("{}, ", source.path.display());
+            let name = source.path.display().to_string();
             let parser = repairs.of(parser, request.replace, &name);
             match skipping {
                 Some(_) => parser.recovering(),
@@ -304,6 +320,9 @@ pub(crate) fn bulk_load(
     if !published && let Ok(summary) = &summary {
         *run.completion.unchanged.lock() = Some(summary.revision);
     }
+    let repaired = (published || summary.is_ok()).then(|| repairs.finish());
+    let repaired = repaired.unwrap_or_default();
+    progress.repaired.store(repaired.count, Ordering::Relaxed);
     memory::release_all();
     let summary = summary?;
     // A no-op load can still have a quarantine to record.
@@ -336,7 +355,7 @@ pub(crate) fn bulk_load(
             false => parsed - summary.inserted,
         },
         quad_count,
-        repaired: repairs.finish("the load"),
+        repaired,
         quarantined: quarantined.count,
         load: quarantined.load,
         examples: quarantined.examples,

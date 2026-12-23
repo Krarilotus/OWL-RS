@@ -1178,7 +1178,7 @@
             "type": "integer"
           },
           "examples": {
-            "description": "The first of them as the input has them, at most five, each cut to 500 characters, with\nthe line or the byte its statement ends at where the format's reader knows it.",
+            "description": "The first of them in the files' order, at most five: the file, the byte the statement\nends at (JSON-LD: none), and the statement as it was read, its long parts cut.",
             "items": {
               "type": "string"
             },

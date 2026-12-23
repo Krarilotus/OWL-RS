@@ -105,11 +105,11 @@ pub(crate) fn each_graph_quad_once(
     payload: impl Read,
     graph: GraphName,
     blank_nodes: BlankNodes,
-    repairs: &Repairs,
+    (repairs, file): (&Repairs, &str),
     each: impl FnMut(QuadRef<'_>) -> StoreResult<()>,
 ) -> StoreResult<()> {
     let parser = parser(format.rdf_format(), base_iri, blank_nodes)?;
-    let quads = (repairs.of(parser, false, "").without_named_graphs())
+    let quads = (repairs.of(parser, false, file).without_named_graphs())
         .with_default_graph(graph)
         .for_reader(payload);
     each_of(quads, each)
@@ -170,7 +170,10 @@ pub(crate) fn each_backup_quad(
     each: impl FnMut(QuadRef<'_>) -> StoreResult<()>,
 ) -> StoreResult<()> {
     let parser = parser(format, None, BlankNodes::Fresh)?;
-    each_of(repairs.of(parser, true, "").for_slice(payload), each)
+    each_of(
+        repairs.of(parser, true, "the backup").for_slice(payload),
+        each,
+    )
 }
 
 /// The quads of a request payload that must be kept (a repository's configuration, read in

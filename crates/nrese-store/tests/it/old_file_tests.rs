@@ -56,6 +56,20 @@ fn older() -> Vec<Quad> {
     ]
 }
 
+/// The example a report from `file` has of line `line` (from 1) of `payload`, N-Quads in the
+/// default graph.
+fn example(file: &str, payload: &[u8], line: usize) -> String {
+    let lines = String::from_utf8_lossy(payload);
+    let before: usize = lines
+        .split_inclusive('\n')
+        .take(line - 1)
+        .map(str::len)
+        .sum();
+    let text = lines.lines().nth(line - 1).expect("the line");
+    let start = text.trim_end_matches(" .");
+    format!("{file}, byte {}: {start}", before + text.len())
+}
+
 /// What the store holds, in N-Quads, sorted.
 fn held(store: &StoreService) -> Vec<String> {
     let export = store
@@ -154,7 +168,8 @@ fn an_older_export_loads_back_whole() {
 }
 
 /// Spec: a restore reads such literals too, at any depth of triple terms and in named graphs,
-/// and its report gives them as the backup has them.
+/// and its report gives them as the backup has them, less the graph and what is around the
+/// literal.
 #[test]
 fn an_older_backup_restores_whole() {
     let mut quads = older();
@@ -162,23 +177,30 @@ fn an_older_backup_restores_whole() {
     quads.push(quad("c", "p", Triple::new(iri("t"), iri("p"), inner)));
     quads[4].graph_name = iri("g").into();
     let store = store();
+    let payload = exported(RdfFormat::NQuads, &quads);
     let report = store
         .restore_dataset(&DatasetRestoreRequest {
             format: DatasetBackupFormat::NQuads,
-            payload: exported(RdfFormat::NQuads, &quads),
+            payload: payload.clone(),
         })
         .expect("restored");
     assert_eq!(held(&store), plain(&quads));
     assert_eq!((report.read, report.merged, report.quad_count), (7, 0, 7));
     assert_eq!(report.repaired.count, 3);
-    let examples = [2, 5, 7].map(|line| format!("line {line}: {}", quads[line - 1]));
+    let end = payload.len() - 1;
+    let deep = untagged("deep", rdf::LANG_STRING);
+    let examples = [
+        example("the backup", &payload, 2),
+        example("the backup", &payload, 5).replace(&format!(" {}", iri("g")), ""),
+        format!("the backup, byte {end}: {} {} … {deep}", iri("c"), iri("p")),
+    ];
     assert_eq!(report.repaired.examples, examples);
 }
 
 /// Spec: `"x"`, `"x"^^rdf:langString` and `"x"^^rdf:dirLangString` with one subject, predicate
 /// and graph are three statements in the file and one in the store, two merged. The numbers add
 /// up beside a line that can't be read: the file's lines are those quarantined and those parsed,
-/// and the parsed ones those merged and those the store holds. Each example has its line.
+/// and the parsed ones those merged and those the store holds. Each example has its byte.
 #[test]
 fn the_reports_numbers_add_up_to_the_files_statements() {
     let quads = [
@@ -192,8 +214,9 @@ fn the_reports_numbers_add_up_to_the_files_statements() {
         "t> <http://example.com/p> \"y\" .",
     ]
     .map(|rest| format!("<http://example.com/{rest}"));
-    let examples = [2, 3, 4].map(|line| format!("line {line}: {}", quads[line - 1]));
     let mut payload = exported(RdfFormat::NQuads, &quads);
+    let examples = |file: &str| [2, 3, 4].map(|line| example(file, &payload, line));
+    let restored_examples = examples("the backup");
 
     let restored = store();
     let report = restored
@@ -205,11 +228,12 @@ fn the_reports_numbers_add_up_to_the_files_statements() {
     assert_eq!(held(&restored), expected);
     assert_eq!((report.read, report.merged, report.quad_count), (4, 2, 2));
     assert_eq!(report.repaired.count, 3);
-    assert_eq!(report.repaired.examples, examples);
+    assert_eq!(report.repaired.examples, restored_examples);
 
-    payload.extend_from_slice(b"<urn:no object> .\n");
     let dir = tempfile::tempdir().expect("dir");
     let file = dir.path().join("old.nq");
+    let named = examples(&file.display().to_string());
+    payload.extend_from_slice(b"<urn:no object> .\n");
     std::fs::write(&file, payload).expect("a file");
     let loaded = store();
     let report = loaded
@@ -218,8 +242,37 @@ fn the_reports_numbers_add_up_to_the_files_statements() {
     assert_eq!(held(&loaded), expected);
     assert_eq!((report.parsed, report.quarantined), (4, 1));
     assert_eq!((report.merged, report.quad_count), (2, 2));
-    let named = examples.map(|example| format!("{}, {example}", file.display()));
     assert_eq!(report.repaired.examples, named);
+}
+
+/// Spec: of several files, the examples are the first in the files' order, each with its file;
+/// the count is of them all.
+#[test]
+fn two_files_examples_come_in_the_files_order() {
+    let dir = tempfile::tempdir().expect("dir");
+    let quads = ["1", "2", "3"].map(|value| quad("s", "p", untagged(value, rdf::LANG_STRING)));
+    let payload = exported(RdfFormat::NQuads, &quads);
+    let files = ["later.nq", "earlier.nq"].map(|name| dir.path().join(name));
+    for file in &files {
+        std::fs::write(file, &payload).expect("a file");
+    }
+    let report = store()
+        .bulk_load(&BulkLoadRequest {
+            files: files.to_vec(),
+            ..request(&files[0], true, InvalidStatements::Strict)
+        })
+        .expect("loaded");
+    let [first, second] = files.map(|file| file.display().to_string());
+    let expected = [
+        (&first, 1),
+        (&first, 2),
+        (&first, 3),
+        (&second, 1),
+        (&second, 2),
+    ]
+    .map(|(file, line)| example(file, &payload, line));
+    assert_eq!(report.repaired.examples, expected);
+    assert_eq!((report.repaired.count, report.merged), (6, 3));
 }
 
 /// Spec: a load that adds to a store counts as merged what the store held already, and the
