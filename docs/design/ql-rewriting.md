@@ -137,8 +137,10 @@ after them or read it while it may be unbound. A `BIND` whose variable nobody re
 expression holds no `EXISTS`, otherwise keeps nothing apart; it isn't left out, as an `EXISTS` that
 draws has values put into it. A variable is read where the query returns it or names it again, and
 by `COUNT(DISTINCT *)`, which names none; one that an expression with an `EXISTS` binds counts as
-read, for such an expression may call, search or fail by the values it is given. Before a `BIND`
-that draws a value and counts as read, a path goes only beside a triple that stands before it too.
+read, for such an expression may call, search or fail by the values it is given. Passing over a
+`BIND` loses no call to an endpoint and no failure of one; a failure of the store's own vector
+search may go where its row isn't needed. Before a `BIND` that draws a value and counts as read, a
+path goes only beside a triple that stands before it too.
 
 **A text search in the pattern** stays in it, its options and lists with it. Whether a triple is part
 of one can change after the rewriting, when a `LATERAL` puts in what its left side binds, or an
