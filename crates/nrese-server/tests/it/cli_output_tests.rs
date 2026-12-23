@@ -537,6 +537,46 @@ fn published_load_names_its_kept_quarantine() -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
+/// Spec (docs/design/owl2-dl.md, `dl.answers`): with `dl.answers = exact`, `query` refuses what
+/// the server refuses: an answer OWL 2 DL doesn't certify, here one the rules derive from an
+/// annotation property's domain. Nothing is printed on standard output.
+#[test]
+fn query_refuses_an_answer_that_isnt_exact_under_owl2_dl() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("annotations.ttl");
+    std::fs::write(
+        &source,
+        "@prefix : <http://example.com/> .
+         @prefix owl: <http://www.w3.org/2002/07/owl#> .
+         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+         :note a owl:AnnotationProperty ; rdfs:domain :C .
+         :C a owl:Class . :x a owl:NamedIndividual ; :note :v . :v a owl:NamedIndividual .\n",
+    )?;
+    let data = dir.path().join("data");
+    let command = |answers: &str| {
+        let mut command = nrese(dir.path(), &data);
+        command
+            .env("NRESE_REASONING_MODE", "owl2-dl")
+            .env("NRESE_DL_ANSWERS", answers);
+        command
+    };
+    let loaded = run(command("exact").arg("load").arg(&source))?;
+    assert!(loaded.status.success(), "{}", loaded.stderr);
+    let ask = "ASK { <http://example.com/x> a <http://example.com/C> }";
+    let refused = run(command("exact").args(["query", "--format", "json", ask]))?;
+    assert!(!refused.status.success(), "answered: {}", refused.stdout);
+    assert!(refused.stdout.is_empty(), "{}", refused.stdout);
+    assert!(
+        refused.stderr.contains("proven complete"),
+        "{}",
+        refused.stderr
+    );
+    let sound = run(command("sound").args(["query", "--format", "json", "ASK {}"]))?;
+    assert!(sound.status.success(), "{}", sound.stderr);
+    Ok(())
+}
+
 /// `query --format json`: standard output is one SPARQL 1.1 JSON results document (`ASK {}`
 /// is true), nothing before or after it; the INFO lines are on standard error.
 #[test]

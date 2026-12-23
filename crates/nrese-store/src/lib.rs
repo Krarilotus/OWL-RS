@@ -52,6 +52,9 @@ mod query_executor;
 mod rdf_io;
 pub mod reasoning;
 pub mod reasoning_state;
+mod removal;
+#[cfg(test)]
+mod removal_tests;
 pub mod running;
 mod runtime;
 pub mod scope;
@@ -145,8 +148,8 @@ pub use scope::{EntryPoint, ReadContext, ReadScope, Requester, WriteScope};
 #[cfg(feature = "fault-points")]
 pub use service::LoadPanic;
 pub use service::{
-    Publication, QueryRun, Receipt, ReceiptKind, RecordPublication, ShaclCause, StoreService,
-    SystemStore, WriteEffect,
+    Publication, QueryRun, Receipt, ReceiptKind, RecordPublication, SettledInferences, ShaclCause,
+    StoreService, SystemStore, WriteEffect,
 };
 pub use sessions::{SESSION_IDLE, Sessions};
 pub use shacl::{

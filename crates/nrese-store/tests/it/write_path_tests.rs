@@ -279,6 +279,45 @@ fn ql_setting_has_one_decider() {
     }
 }
 
+/// `text` without its test modules, `#[cfg(test)] mod x { … }` at the margin.
+fn product(text: &str) -> String {
+    let mut lines = text.lines().peekable();
+    let mut kept = String::new();
+    while let Some(line) = lines.next() {
+        let module = |line: &&str| line.starts_with("mod ") && line.ends_with('{');
+        if line == "#[cfg(test)]" && lines.peek().is_some_and(module) {
+            lines.by_ref().find(|line| *line == "}");
+            continue;
+        }
+        kept.push_str(line);
+        kept.push('\n');
+    }
+    kept
+}
+
+/// The product builds a write path with `MutationPipeline::open`, which brings the inferences
+/// in line first. `MutationPipeline::new`, which doesn't, is called only by the catalogue's
+/// change of a repository's rules, twice: after the new inferences, or the old ones again,
+/// were made.
+#[test]
+fn only_a_change_of_rules_builds_a_pipeline_without_settling_the_inferences() {
+    let crates = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut calls = Vec::new();
+    for krate in ["nrese-store", "nrese-server"] {
+        let root = crates.join(krate);
+        let mut files = Vec::new();
+        sources(&root, &root.join("src"), &mut files);
+        for (name, text) in files {
+            let tests = name.ends_with("tests.rs") || name.contains("/tests/");
+            let count = product(&text).matches("MutationPipeline::new(").count();
+            if !tests && count > 0 {
+                calls.push((format!("{krate}/{name}"), count));
+            }
+        }
+    }
+    assert_eq!(calls, [("nrese-store/src/catalog.rs".to_owned(), 2)]);
+}
+
 /// The signature line of the function around line `at` of `lines`.
 fn enclosing_fn<'a>(lines: &[&'a str], at: usize) -> &'a str {
     lines[..=at]

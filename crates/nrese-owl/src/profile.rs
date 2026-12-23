@@ -165,6 +165,9 @@ pub(crate) struct Walk<'o, 'p, 's> {
     stopped: Option<Stop>,
     ranges: HashMap<RangeId, Profiles, foldhash::fast::RandomState>,
     admitted: HashMap<(ExprId, Rule), bool, foldhash::fast::RandomState>,
+    /// Whether QL's left data existential is asked for as the closure and the rewriting answer
+    /// it, `∃D.Literal` alone, not as the grammar has it, over any of its ranges ([`covered`]).
+    answered: bool,
     /// Whether an expression names a built-in property ([`Walk::names_builtin`]).
     builtin: HashMap<(ExprId, ()), bool, foldhash::fast::RandomState>,
 }
@@ -177,6 +180,7 @@ impl<'o, 'p, 's> Walk<'o, 'p, 's> {
             stopped: None,
             ranges: HashMap::default(),
             admitted: HashMap::default(),
+            answered: false,
             builtin: HashMap::default(),
         }
     }
@@ -253,7 +257,7 @@ pub(crate) enum Rule {
     /// intersections of them, `∃R.C` over a named `R`, values, a single nominal, `∃D` over
     /// an EL range.
     El,
-    /// QL's `subClassExpression` (§3.2.3): a class, `∃R.⊤`, `∃D.Literal`.
+    /// QL's `subClassExpression` (§3.2.3): a class, `∃R.⊤`, `∃D` over a QL range.
     QlSub,
     QlSuper,
     /// A class of a QL class assertion: a class only.
@@ -299,7 +303,10 @@ impl Walk<'_, '_, '_> {
                 (Rule::QlSub, expr) => match expr {
                     ClassExpr::Class(_) | ClassExpr::Thing | ClassExpr::Nothing => Is(true),
                     ClassExpr::Some(_, f) => Is(thing(f)),
-                    ClassExpr::DataSome(_, r) => Is(matches!(o.range(*r), DataRange::Literal)),
+                    ClassExpr::DataSome(_, r) if self.answered => {
+                        Is(matches!(o.range(*r), DataRange::Literal))
+                    }
+                    ClassExpr::DataSome(_, r) => Is(self.range(*r).ql),
                     _ => Is(false),
                 },
                 (Rule::QlClass, expr) => Is(matches!(
@@ -358,8 +365,16 @@ fn walked<R>(o: &ReadView, f: impl FnOnce(&mut Walk<'_, '_, '_>) -> R) -> R {
     f(&mut Walk::new(o, &mut Poll::unstopped()))
 }
 
+/// `f` in a walk that asks what is answered ([`Walk::answered`]).
+fn answered<R>(o: &ReadView, f: impl FnOnce(&mut Walk<'_, '_, '_>) -> R) -> R {
+    walked(o, |w| {
+        w.answered = true;
+        f(w)
+    })
+}
+
 fn admits(o: &ReadView, e: ExprId, rule: Rule) -> bool {
-    walked(o, |w| w.admits(e, rule))
+    answered(o, |w| w.admits(e, rule))
 }
 
 fn ql_sub(o: &ReadView, e: ExprId) -> bool {
@@ -591,9 +606,9 @@ pub fn of(o: &ReadView, axiom: &Axiom) -> Profiles {
     walked(o, |w| w.of(axiom))
 }
 
-/// The profiles whose grammar admits `axiom`.
+/// The profiles whose grammar admits `axiom`, as far as it is answered ([`Walk::answered`]).
 fn grammar(o: &ReadView, axiom: &Axiom) -> Profiles {
-    walked(o, |w| w.grammar(axiom))
+    answered(o, |w| w.grammar(axiom))
 }
 
 impl Walk<'_, '_, '_> {
@@ -1230,7 +1245,9 @@ pub fn signature_within(o: &ReadView, poll: &mut Poll<'_>) -> Result<Signature, 
 }
 
 /// The names `o` puns (OWL 2 Structural Specification §5.9): each read both as a named
-/// individual and as a class or a property ([`Signature::names`]). Theorem PR1 (OWL 2
+/// individual and as a class or a property ([`Signature::names`]), and the blank nodes read
+/// both as an individual and as the description of one
+/// ([`crate::mapping::OntologyData::described_individuals`]). Theorem PR1 (OWL 2
 /// Profiles §4.3) needs none, and an equality the RL rules carry to such a name (eq-rep-p,
 /// eq-rep-o) equates the class or property, which the Direct Semantics doesn't. Sorted.
 pub fn punned(o: &ReadView) -> Vec<Term> {
@@ -1240,7 +1257,12 @@ pub fn punned(o: &ReadView) -> Vec<Term> {
 /// [`punned`], its walks polled by `poll`.
 fn punned_within(o: &ReadView, poll: &mut Poll<'_>) -> Result<Vec<Term>, Stop> {
     let names = signature_within(o, poll)?.names;
-    o.named_individuals_within(&|t| names.contains(&t), poll)
+    let mut punned = o.named_individuals_within(&|t| names.contains(&t), poll)?;
+    if !o.described_individuals.is_empty() {
+        punned.extend_from_slice(&o.described_individuals);
+        poll.canonical(&mut punned)?;
+    }
+    Ok(punned)
 }
 
 /// Whether the OWL 2 RL rules over the source read what OWL 2 DL reads of the ontology read:
@@ -1312,6 +1334,8 @@ pub fn premise_within(o: &ReadView, poll: &mut Poll<'_>) -> Result<Premise, Stop
         qualified_data_max: _,
         rules_unread: _,
         list_cell_outside: _,
+        // Among the puns, which `rules_read_differently` reads.
+        described_individuals: _,
         // Values that name a hazard's term, not axioms.
         values: _,
     } = o;
