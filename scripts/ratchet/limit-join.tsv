@@ -1,0 +1,2 @@
+large-file-lines	+61	a LIMIT over a join stops in the loop that joins the first pattern's rows by morsels, so what it reads first is decided there, in native/mod.rs
+file-steps	+1	the same lines take native/mod.rs past another 600; the loop they stand in is not split here
