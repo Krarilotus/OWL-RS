@@ -3863,111 +3863,6 @@ impl<'a> Context<'a> {
         })
     }
 
-    /// The rows of a basic graph pattern as [`search::split`] took it apart, joined to those
-    /// of `seed`; the variables made for the searches are dropped at the end. The searches run
-    /// first, whatever the seed. Their tables and the seed's are then made one: two that share
-    /// a variable are joined, but not over the one of `GRAPH ?g` alone, which every table has;
-    /// else, of the triple patterns on the way from one table to the others, the one with the
-    /// fewest statements is joined to its table. So tables that patterns connect are never
-    /// paired whole, but for a table of one row with another that the next pattern touches. An
-    /// empty table is joined with any: the group has no rows then, and nothing more is read for
-    /// it. A table nothing connects is joined to the patterns it reaches, and paired last. The
-    /// patterns are stored statements, a search's lookup too, whatever its property.
-    fn searched(
-        &self,
-        (searches, mut triples, private): (Vec<search::Search>, Vec<TriplePattern>, Vec<Variable>),
-        seed: Option<Solutions>,
-        filters: &mut Vec<(&Expression, Vec<Variable>)>,
-    ) -> NativeResult<Solutions> {
-        let mut tables = Vec::with_capacity(searches.len() + 1);
-        for search in &searches {
-            let start = Instant::now();
-            let found = self.search(search)?;
-            if self.trace.is_some() {
-                let rows = found.table.len();
-                self.note("text search", format!("{search:?}"), None, rows, start);
-            }
-            tables.push(self.filter_bound(found, filters)?);
-            triples.extend(search.lookup.clone());
-        }
-        tables.extend(seed);
-        // Each with its variables.
-        let mut patterns: Vec<(Vec<Variable>, TriplePattern)> =
-            (triples.into_iter().map(|t| (triple_variables(&t), t))).collect();
-        let shares =
-            |rows: &Solutions, vars: &[Variable]| vars.iter().any(|v| rows.column(v).is_some());
-        let statements = |triple: &TriplePattern| {
-            let scan = self.scan_pattern(triple);
-            scan.map_or(0, |s| {
-                self.snapshot.estimate_in(self.model, &s.quad_pattern())
-            })
-        };
-        let graph = match &*self.graph.borrow() {
-            GraphScope::Variable(graph) => Some(graph.clone()),
-            _ => None,
-        };
-        let mut apart = Vec::new();
-        while tables.len() > 1 {
-            let mut pairs = (1..tables.len()).flat_map(|b| (0..b).map(move |a| (a, b)));
-            if let Some((a, b)) = pairs.find(|&(a, b)| {
-                let (a, b): (&Solutions, &Solutions) = (&tables[a], &tables[b]);
-                let mut shared = b.vars.iter().filter(|v| a.column(v).is_some());
-                shared.any(|v| Some(v) != graph.as_ref())
-                    || a.table.is_empty()
-                    || b.table.is_empty()
-            }) {
-                let (right, left) = (tables.remove(b), tables.remove(a));
-                let joined = self.join(left, right)?;
-                tables.push(self.filter_bound(joined, filters)?);
-                continue;
-            }
-            // Each table's nearest pattern to the others; of equals, the longest waiting table's.
-            let nearest = |at: usize| {
-                let others = tables.iter().enumerate().filter(|&(other, _)| other != at);
-                let others = others.flat_map(|(_, t)| &t.vars).collect();
-                let near = search::outwards(others, &patterns);
-                let next = (near.into_iter()).find(|&p| shares(&tables[at], &patterns[p].0))?;
-                Some((at, next))
-            };
-            let mut steps: Vec<_> = (0..tables.len()).filter_map(nearest).collect();
-            steps.dedup_by_key(|(_, next)| *next);
-            let step = (steps.into_iter()).min_by_key(|&(_, next)| statements(&patterns[next].1));
-            if let Some((at, next)) = step {
-                let (vars, next) = patterns.remove(next);
-                let mut table = tables.remove(at);
-                if table.table.len() == 1
-                    && let Some(other) = tables.iter().position(|t| shares(t, &vars))
-                {
-                    table = self.join(table, tables.remove(other))?;
-                }
-                tables.push(self.stated_from(table, &[next], filters)?);
-            } else {
-                let table = tables.remove(0);
-                let mut near = search::outwards(table.vars.iter().collect(), &patterns);
-                near.sort_unstable();
-                let near = near.into_iter().rev().map(|p| patterns.remove(p).1);
-                let near: Vec<TriplePattern> = near.collect();
-                apart.push(self.stated_from(table, &near, filters)?);
-            }
-        }
-        let last = tables.pop().expect("a search's table");
-        let rest: Vec<_> = patterns.into_iter().map(|(_, triple)| triple).collect();
-        let mut result = self.stated_from(last, &rest, filters)?;
-        for table in apart {
-            result = self.join(table, result)?;
-        }
-        if private.is_empty() {
-            return Ok(result);
-        }
-        let named: Vec<Variable> = result
-            .vars
-            .iter()
-            .filter(|v| !private.contains(v))
-            .cloned()
-            .collect();
-        self.project(result, &named)
-    }
-
     /// Joins `triples` to `result`, a pattern connected to what is bound first, each by
     /// probing the index where the running result is small. No text search is among them:
     /// [`Self::bgp`] splits those off ([`Self::searched`]), and no other caller runs for a
@@ -5654,31 +5549,46 @@ impl<'a> Context<'a> {
     // --- joins ---------------------------------------------------------------------------
 
     fn join(&self, left: Solutions, right: Solutions) -> NativeResult<Solutions> {
-        let (lk, rk) = shared_columns(&left, &right);
-        let vars = joined_vars(&left, &right, &rk);
-        let hash_table = self.charge_hash_table(left.table.len().min(right.table.len()))?;
-        let max_rows = self.row_limit(vars.len());
-        let table = if has_undef(&left.table, &lk) || has_undef(&right.table, &rk) {
-            if left.ordered {
-                outer_join_with_undef(&left.table, &right.table, &lk, &rk, None, false, max_rows)
-            } else {
-                join_with_undef(&left.table, &right.table, &lk, &rk, max_rows)
-            }
-        } else if left.ordered {
-            join_keeping_left_order(&left.table, &right.table, &lk, &rk, max_rows)
-        } else {
-            join(&left.table, &right.table, &lk, &rk, max_rows)
-        }
-        .map_err(|e| self.join_stopped(e, vars.len()))?;
-        drop(hash_table);
-        let ordered = left.ordered;
+        let joined = self.joined(&left, &right, usize::MAX)?;
         self.consumed(left);
         self.consumed(right);
-        self.produced(Solutions {
+        self.produced(joined.expect("no limit but the budget's"))
+    }
+
+    /// The rows of [`Self::join`], not charged yet; `None`, both sides as they were, where
+    /// they are more than `most`, if that is a limit.
+    fn joined(
+        &self,
+        left: &Solutions,
+        right: &Solutions,
+        most: usize,
+    ) -> NativeResult<Option<Solutions>> {
+        let (lk, rk) = shared_columns(left, right);
+        let vars = joined_vars(left, right, &rk);
+        let _hash_table = self.charge_hash_table(left.table.len().min(right.table.len()))?;
+        let mut limit = self.row_limit(vars.len());
+        limit.max_rows = limit.max_rows.min(most);
+        let table = if has_undef(&left.table, &lk) || has_undef(&right.table, &rk) {
+            if left.ordered {
+                outer_join_with_undef(&left.table, &right.table, &lk, &rk, None, false, limit)
+            } else {
+                join_with_undef(&left.table, &right.table, &lk, &rk, limit)
+            }
+        } else if left.ordered {
+            join_keeping_left_order(&left.table, &right.table, &lk, &rk, limit)
+        } else {
+            join(&left.table, &right.table, &lk, &rk, limit)
+        };
+        if most < usize::MAX && matches!(table, Err(JoinStop::Rows(_))) {
+            self.check()?;
+            return Ok(None);
+        }
+        let table = table.map_err(|e| self.join_stopped(e, vars.len()))?;
+        Ok(Some(Solutions {
             vars,
             table,
-            ordered,
-        })
+            ordered: left.ordered,
+        }))
     }
 
     fn left_join(
