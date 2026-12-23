@@ -8,6 +8,7 @@ use nrese_sparql_syntax::algebra::{Expression, Function};
 use super::super::expr::{Evaluator, Refused};
 use super::super::{FilterMask, Solutions, fast};
 use super::*;
+use crate::QueryEvaluationError;
 
 fn patterns(limit: usize) -> (Envelope, Patterns) {
     let envelope = Envelope::new(Some(limit), None);
@@ -204,6 +205,30 @@ fn a_filter_matches_no_text_after_the_stop() {
         assert_eq!(rows(), [false; 2], "{ahead}");
         assert!(matches!(evaluator.refusal(), Some(Refused::Stopped)));
     }
+}
+
+/// Spec: a stopped query ends as stopped, whatever it was refused before; any other error gives
+/// way to the refusal that led to it.
+#[test]
+fn a_stop_stays_the_error_of_a_query_refused_before() {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let query = nrese_sparql_syntax::SparqlParser::new()
+        .parse_query("ASK {}")
+        .unwrap();
+    let snapshot = engine.snapshot();
+    let context = super::super::Context::for_query(&snapshot, &query, &Default::default());
+    context
+        .evaluator
+        .refuse(Refused::Pattern(PatternLimit::Text));
+    let ends = |error: QueryEvaluationError| context.cause(error.into()).into();
+    let stopped = ends(QueryEvaluationError::Cancelled);
+    assert!(
+        matches!(stopped, QueryEvaluationError::Cancelled),
+        "{stopped:?}"
+    );
+    let other = ends(QueryEvaluationError::Argument("another".to_owned()));
+    let refused = QueryEvaluationError::Pattern(PatternLimit::Text);
+    assert_eq!(QueryEvaluationError::to_string(&other), refused.to_string());
 }
 
 /// Spec: a pattern past a limit of the engine is refused by that limit's name, and only one

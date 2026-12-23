@@ -161,6 +161,36 @@ fn a_query_stopped_between_two_patterns_publishes_no_short_result() {
     );
 }
 
+/// Spec: a query ends with what it was refused, not with an error that the missing value led to,
+/// answered or explained. The pattern is past the limit of its length, and what stands in for it
+/// has no room.
+#[test]
+fn a_query_ends_with_its_first_refusal_answered_or_explained() {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let query = parse(&format!(
+        "SELECT (COUNT(COALESCE(REGEX(\"x\", CONCAT(?b, ?b, ?b, ?b, ?b)), CONCAT({}?b))) AS ?n)
+         WHERE {{ VALUES ?b {{ \"{}\" }} }}",
+        "?b, ".repeat(299),
+        "b".repeat(64 << 10)
+    ));
+    let options = || QueryOptions {
+        resources: nrese_sparql::Resources {
+            memory: nrese_exec::Envelope::new(Some(16 << 20), None),
+            ..nrese_sparql::Resources::default()
+        },
+        ..QueryOptions::default()
+    };
+    let snapshot = engine.snapshot();
+    let answered = answered(&snapshot, &query, &options()).map(drop);
+    let explained = nrese_sparql::explain_query(&snapshot, &query, &options()).map(drop);
+    for (route, ended) in [("answered", answered), ("explained", explained)] {
+        assert!(
+            matches!(ended, Err(QueryEvaluationError::Pattern(_))),
+            "{route}: {ended:?}"
+        );
+    }
+}
+
 /// How many rows `query` gives.
 fn answered(
     snapshot: &nrese_engine::Snapshot,

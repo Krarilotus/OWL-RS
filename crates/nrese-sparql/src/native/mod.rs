@@ -2427,11 +2427,18 @@ impl<'a> Context<'a> {
         }
     }
 
+    /// `error`, or what the evaluator refused before it ([`Evaluator::refuse`]), which led to
+    /// it: a value was missing. A stop stays a stop.
+    fn cause(&self, error: NativeError) -> NativeError {
+        match error {
+            NativeError::Evaluation(QueryEvaluationError::Cancelled) => error,
+            error => self.built_within().err().unwrap_or(error),
+        }
+    }
+
     fn eval(&self, pattern: &GraphPattern) -> NativeResult<Solutions> {
         let Some(trace) = &self.trace else {
-            // What the evaluator refused before an error made it: values were missing.
-            let first = |error| self.built_within().err().unwrap_or(error);
-            return self.eval_cached(pattern, None).map_err(first);
+            return (self.eval_cached(pattern, None)).map_err(|error| self.cause(error));
         };
         let depth = self.depth.get();
         // The plan's estimate of what this operator gives (`estimate`), as `plan_query`
@@ -2461,7 +2468,7 @@ impl<'a> Context<'a> {
         }
         self.depth.set(depth + 1);
         let start = Instant::now();
-        let result = self.eval_cached(pattern, Some(index));
+        let result = (self.eval_cached(pattern, Some(index))).map_err(|error| self.cause(error));
         self.bgp_line.set(None);
         self.depth.set(depth);
         if let Ok(solutions) = &result {
