@@ -63,7 +63,7 @@ def competed(case: dict, runs: int, run_case=None, docker=None, suite=None, fail
         (root / "scratch").mkdir()
         code = compete.compete(args)
         report = json.loads(next(root.glob("*/compete.json")).read_text(encoding="utf-8"))
-    return {**report["cases"][case["name"]], "exit": code, "nrese": report.get("nrese")}, suites
+    return {**report["cases"][case["name"]], "exit": code, "nrese": report.get("nrese"), "cores": report.get("cores")}, suites
 
 
 class TheSameWork(unittest.TestCase):
@@ -601,10 +601,11 @@ class TimedBuild(unittest.TestCase):
             return subprocess.run(["git", "-C", str(fast.ROOT), *argv], capture_output=True, text=True, check=True).stdout.strip()
 
         revision = git("rev-parse", "HEAD")
-        with patch.dict("os.environ", {"NRESE_FAST_REVISION": revision}):
+        with patch.dict("os.environ", {"NRESE_FAST_REVISION": revision, "NRESE_STEP_CORES": "8"}):
             found, _ = competed({**DL, "systems": ["hermit:dl"]}, 1, *(lambda s: (s.run_case, s.docker))(
                 Sides([("ok", 2.0, "consistent")], hermit=[("consistent", 30)])))
         self.assertEqual(found["nrese"], {"commit": revision, "tree": git("rev-parse", "HEAD^{tree}")})
+        self.assertEqual(found["cores"], "8")  # the CPUs its job found
 
     def test_a_build_without_a_stated_revision_is_never_said_to_be_the_harness_s(self):
         with patch.dict("os.environ", {"NRESE_FAST_REVISION": ""}):
