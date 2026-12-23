@@ -1912,7 +1912,7 @@ fn open_closures_and_their_counts_equal_the_reference() {
                         "round {round}, union {union}, {dataset}: {between}"
                     );
                     joined += usize::from(held > 0 && a != b);
-                    apart += usize::from(held == 0);
+                    apart += usize::from(held.max(itself) == 0);
                 }
             }
         }
