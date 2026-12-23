@@ -1022,8 +1022,8 @@ fn witnesses_answer_their_rows_by_hand() {
 /// A label on both sides of a path or a `VALUES` is one existential (SPARQL 1.1 Query's erratum
 /// query-17): `:a`, whose `:p` successor is anonymous, answers, and completely, as within one
 /// pattern. So is one on both sides of a `BIND`, unless somebody reads its value, and it draws
-/// that or neither side can move across it (design §3). There, and where a path leads from the label
-/// to another node, it matches stored terms only, and the answer says so: `sound-only`, and
+/// that or neither side can move across it (design §3). There, and where a path that says something
+/// leads from the label to another node, it matches stored terms only, and the answer says so: `sound-only`, and
 /// `unsound` where it is subtracted. With the rewriting off there is no such status.
 #[test]
 fn a_shared_label_answers_completely_or_says_that_it_does_not() {
@@ -1078,7 +1078,16 @@ fn a_shared_label_answers_completely_or_says_that_it_does_not() {
             "complete",
         ),
         ("?x :p _:m . _:m :q+ _:m", None, "sound-only"),
-        ("?x :p :n MINUS { ?x :p _:m . _:m :q* ?y }", None, "unsound"),
+        (
+            "?x :p :n MINUS { ?x :p _:m . _:m :q* ?y }",
+            None,
+            "complete",
+        ),
+        (
+            "?x :p :n MINUS { ?x :p _:m . _:m :q+ ?y }",
+            Some(":b"),
+            "unsound",
+        ),
     ] {
         let request = SparqlQueryRequest::all(format!("{PREFIXES}SELECT ?x WHERE {{ {pattern} }}"));
         let result = world.on.execute_query(&request).unwrap();
@@ -1406,7 +1415,6 @@ fn left_by(negation: &str) -> usize {
 /// Spec (docs/design/ql-rewriting.md §2, §7; SPARQL 1.1 §8): a label beside a path that may take no
 /// step is any node, an anonymous individual too, so the negation takes `:a` away.
 #[test]
-#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
 fn a_negation_reads_a_label_beside_a_path_as_one_existential() {
     let loops = "FILTER NOT EXISTS { _:m (:q*|:t*) _:m . ?x :p _:m }";
     let away = "MINUS { _:m :q* _:o . ?x :p _:m }";

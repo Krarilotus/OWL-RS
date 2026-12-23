@@ -273,7 +273,6 @@ fn a_bind_of_an_unbound_variable_gives_no_other_name() {
 /// Spec (docs/design/ql-rewriting.md §2): a path from the label to itself that may take no step
 /// says nothing beside a triple that holds the label, also with a `BIND` between them.
 #[test]
-#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
 fn a_loop_before_a_bind_leaves_the_label_one_existential() {
     let text = "SELECT ?x WHERE { _:m :t? _:m . BIND(1 AS ?j) ?x :p _:m }";
     let wrong = wrong(&[(text.to_owned(), "(:a) (:b) (:d)")]);

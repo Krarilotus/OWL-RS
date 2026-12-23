@@ -19,12 +19,6 @@ both-ends/label-across-optional store/off # refused: carried: a label across OPT
 both-ends/label-across-optional store/on # refused: carried: a label across OPTIONAL or MINUS
 both-ends/label-across-optional written/off # refused: carried: a label across OPTIONAL or MINUS
 both-ends/label-across-optional written/on # refused: carried: a label across OPTIONAL or MINUS
-brackets/minus native/on # beyond: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-brackets/minus store/on # beyond: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-brackets/minus written/on # beyond: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-brackets/not-exists native/on # beyond: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-brackets/not-exists store/on # beyond: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-brackets/not-exists written/on # beyond: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
 collection/block print/on # refused: the printer states it can't express it: rdf:first and rdf:rest are of the schema vocabulary
 object/label-across-minus native/off # refused: carried: a label across OPTIONAL or MINUS
 object/label-across-minus native/on # refused: carried: a label across OPTIONAL or MINUS
@@ -50,12 +44,6 @@ path-end/label-across-optional store/off # refused: carried: a label across OPTI
 path-end/label-across-optional store/on # refused: carried: a label across OPTIONAL or MINUS
 path-end/label-across-optional written/off # refused: carried: a label across OPTIONAL or MINUS
 path-end/label-across-optional written/on # refused: carried: a label across OPTIONAL or MINUS
-path-end/minus native/on # beyond: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-path-end/minus store/on # beyond: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-path-end/minus written/on # beyond: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-path-end/not-exists native/on # beyond: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-path-end/not-exists store/on # beyond: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-path-end/not-exists written/on # beyond: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
 path-start/label-across-minus native/off # refused: carried: a label across OPTIONAL or MINUS
 path-start/label-across-minus native/on # refused: carried: a label across OPTIONAL or MINUS
 path-start/label-across-minus store/off # refused: carried: a label across OPTIONAL or MINUS
@@ -68,12 +56,6 @@ path-start/label-across-optional store/off # refused: carried: a label across OP
 path-start/label-across-optional store/on # refused: carried: a label across OPTIONAL or MINUS
 path-start/label-across-optional written/off # refused: carried: a label across OPTIONAL or MINUS
 path-start/label-across-optional written/on # refused: carried: a label across OPTIONAL or MINUS
-path-start/minus native/on # beyond: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-path-start/minus store/on # beyond: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-path-start/minus written/on # beyond: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-path-start/not-exists native/on # beyond: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-path-start/not-exists store/on # beyond: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-path-start/not-exists written/on # beyond: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
 subject/label-across-minus native/off # refused: carried: a label across OPTIONAL or MINUS
 subject/label-across-minus native/on # refused: carried: a label across OPTIONAL or MINUS
 subject/label-across-minus store/off # refused: carried: a label across OPTIONAL or MINUS

@@ -124,7 +124,8 @@ generalisations):
 triples of the group connected with it are read as one basic graph pattern, before a triple
 term's parts are taken out; the others stay where they are, a text search and its options
 among them. A path from the label to itself that may take no step says nothing beside a triple
-that holds the label, and goes. In three cases the label matches stored terms only, and the
+that holds the label, and goes; in an `EXISTS` or on `MINUS`'s right side, where copies don't count,
+also one with an alternative, and one to an end nobody reads. In three cases the label matches stored terms only, and the
 answer says so (§7): another path uses it, or a text search binds it, or could once values are
 put in; a `BIND` between draws a value that somebody reads; or neither side can move across the
 `BIND`s between, which read a variable of the triples before them, and bind one of those after them

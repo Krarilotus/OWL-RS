@@ -146,6 +146,9 @@ struct Group {
     named: bool,
     /// The places of the paths from the label to itself.
     loops: Vec<usize>,
+    /// A path from the label to itself may count twice; the other ends of its paths to a node.
+    twice: bool,
+    away: Vec<&'static str>,
     subject: &'static str,
 }
 
@@ -188,20 +191,14 @@ impl Group {
             let before = before(bind);
             bind.reads.iter().any(|v| before.contains(v))
         });
-        // A path from the label to itself goes only beside a triple that holds the label before
-        // the next `BIND`, and stays there.
+        // A path that says nothing goes only beside a triple that holds the label, which a `BIND`
+        // somebody reads may keep from it.
         let holds = |(_, text): &(Kind, String)| {
             let ends = [":p _:m", ":t _:m", "_:m :p", "_:m :q "];
             !text.starts_with("_:m (") && ends.iter().any(|end| text.contains(end))
         };
-        let alone = |&at: &usize| {
-            let next = self
-                .binds
-                .iter()
-                .map(|bind| bind.at)
-                .find(|&bind| bind > at);
-            next.is_some_and(|next| up || !self.parts[..next].iter().any(holds))
-        };
+        let held = self.parts.iter().any(holds);
+        let alone = |&at: &usize| !held || up && binds.iter().any(|bind| bind.at > at);
         binds.iter().any(|bind| bind.draws) || up && down || self.loops.iter().any(alone)
     }
 
@@ -401,17 +398,18 @@ impl Group {
             4 => {
                 let path = one(r, &[":q*", ":t?", "(:q|:t)*", "(:q*|:t*)", ":q+", ":l*"]);
                 // Without a step it says nothing beside a triple; an alternative may count twice.
-                self.named |= [":q+", "(:q*|:t*)"].contains(&path);
+                self.named |= path == ":q+";
+                self.twice |= path == "(:q*|:t*)";
                 self.loops.push(i);
                 format!("_:m {path} _:m .")
             }
             5 => {
-                self.named = true;
-                format!(
-                    "_:m {} {} .",
-                    one(r, &[":q*", ":q+"]),
-                    one(r, &["?x", "?z", "_:o"])
-                )
+                let path = one(r, &[":q*", ":q+"]);
+                let end = one(r, &["?x", "?z", "_:o"]);
+                self.named |= path == ":q+";
+                self.away.push(end);
+                self.loops.push(i);
+                format!("_:m {path} {end} .")
             }
             6 => {
                 let parts = one(r, &["VALUES ?j { 1 }", "_:g :q* _:g ."]);
@@ -961,7 +959,14 @@ fn query(r: &mut Rng) -> Option<Query> {
             .filter(|(_, text)| variables(text).contains(&v));
         shown.contains(&v) || texts.count() > 1
     };
-    let named = group.named || predicate || group.apart(open, read);
+    // Where copies don't count, a path to an end nobody reads says nothing either.
+    let counts = group.twice || !group.away.is_empty();
+    let away = |end: &&str| {
+        let end = format!("{end} ");
+        parts.iter().filter(|(_, text)| text.contains(&end)).count() > 1 || read(end.trim_end())
+    };
+    let path = counts && !filtered || group.away.iter().any(away);
+    let named = group.named || predicate || path || group.apart(open, read);
     let named = named || open && label(&group.text());
     let stated = predicate || plain.contains("; text:query");
     let floor = |labels: bool, exists: bool| {
