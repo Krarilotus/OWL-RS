@@ -958,13 +958,15 @@ fn query(r: &mut Rng) -> Option<Query> {
             .filter(|(_, text)| variables(text).contains(&v));
         shown.contains(&v) || texts.count() > 1
     };
-    // Where copies don't count, a path to an end nobody reads says nothing either.
+    // Where copies don't count, a path to an end nobody reads says nothing either. A draw sees each.
+    let mut draws = ["RAND()", "UUID()", "BNODE()"].iter();
+    let set = filtered && !draws.any(|draw| body.contains(draw));
     let counts = group.twice || !group.away.is_empty();
     let away = |end: &&str| {
         let end = format!("{end} ");
         parts.iter().filter(|(_, text)| text.contains(&end)).count() > 1 || read(end.trim_end())
     };
-    let path = counts && !filtered || group.away.iter().any(away);
+    let path = counts && !set || group.away.iter().any(away);
     let named = group.named || predicate || path || group.apart(open, read);
     let named = named || open && label(&group.text());
     let stated = predicate || plain.contains("; text:query");

@@ -123,16 +123,18 @@ generalisations):
 (SPARQL 1.1 Query's erratum query-17 lets a label be reused across property paths). The
 triples of the group connected with it are read as one basic graph pattern, before a triple
 term's parts are taken out; the others stay where they are, a text search and its options
-among them. A path from the label to itself that may take no step says nothing beside a triple
-that holds the label, and goes; in an `EXISTS` or on `MINUS`'s right side, where copies don't count,
-also one with an alternative, and one to an end nobody reads. Before a `BIND` that draws a value
-somebody reads it stays, as each copy draws. In three cases the label matches stored terms only,
-and the answer says so (§7): another path uses it, or a text search binds it, or could once values are
-put in; a `BIND` between draws a value that somebody reads; or neither side can move across the
-`BIND`s between, which read a variable of the triples before them, and bind one of those after them
-or read it while it may be unbound. A `BIND` whose variable nobody reads keeps nothing apart. It
-stays, last: an `EXISTS` that draws has values put into it. A variable is read where the query
-returns it or names it again, and by `COUNT(DISTINCT *)`, which names none.
+among them. A path from the label to itself, `*` or `?`, says nothing beside a triple that holds the
+label, and goes. In an `EXISTS` or on `MINUS`'s right side so do an alternative with such an arm, and
+one to an end nobody reads, whose copies nobody counts there: not under a `LIMIT`, an `OFFSET` or an
+aggregate, nor where anything in the `EXISTS` or on that side draws a value or calls an endpoint, for
+each copy does. In three cases the label matches stored terms only, and the answer says so (§7):
+another path uses it, or a text search binds it, or could once values are put in; a `BIND` between
+draws a value that somebody reads, or calls an endpoint, and so keeps its place and every path before
+it; or neither side can move across the `BIND`s between, which read a variable of the triples before
+them, and bind one of those after them or read it while it may be unbound. Any other `BIND` whose
+variable nobody reads keeps nothing apart; it isn't left out, as an `EXISTS` that draws has values
+put into it. A variable is read where the query returns it or names it again, and by
+`COUNT(DISTINCT *)`, which names none.
 
 **A text search in the pattern** stays in it, its options and lists with it. Whether a triple is part
 of one can change after the rewriting, when a `LATERAL` puts in what its left side binds, or an
