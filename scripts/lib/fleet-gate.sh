@@ -49,7 +49,8 @@
 # 75 no verdict: no FLEET_OWNER, the fleet refused or didn't answer, no host started it within
 # NRESE_GATE_START_S (default 180 s; again after a host stopped it; longer while the fleet expects it
 # to start in time for the tier's estimate to end within the limit), it ran past NRESE_GATE_MAX_S
-# (default 10800 s), or its result is missing or for something else. The job is cancelled then,
+# (default 10800 s), or its result is missing or for something else. For push without a terminal the
+# defaults are 14400 and 18000 s. The job is cancelled then,
 # and nothing runs here instead: no verdict, no push. For windows the start window is 1800 s and
 # the ask 4 cores, measured: a 4-core run took 899 s and started within 11 min, where a 6-core
 # one hadn't started in 25 (PR #66's, 31 Oct 2026: the host's console cap gives the fleet 8 of its
@@ -89,7 +90,11 @@ os=linux kind=owlrs.gate confirm_list=gate_confirm
 reason="the $mode gate of a pushed commit (scripts/check.sh); no push without it"
 deadline=""
 case $mode in
-  push) cores=${NRESE_GATE_CORES:-8} ram=${NRESE_GATE_RAM_GB:-12} est=${NRESE_GATE_EST_MIN:-40} ;;
+  push)
+    cores=${NRESE_GATE_CORES:-8} ram=${NRESE_GATE_RAM_GB:-12} est=${NRESE_GATE_EST_MIN:-40}
+    # A gate withdrawn from the fleet's queue loses its place there: four hours for its start, five in
+    # all. At a terminal someone waits: the limits above.
+    [ -t 2 ] || { start_s=${NRESE_GATE_START_S:-14400} max_s=${NRESE_GATE_MAX_S:-18000}; } ;;
   quick)
     cores=${NRESE_GATE_CORES:-8} ram=${NRESE_GATE_RAM_GB:-12} est=${NRESE_GATE_EST_MIN:-10} deadline=30
     max_s=${NRESE_GATE_MAX_S:-2400}
