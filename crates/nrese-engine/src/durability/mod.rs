@@ -25,6 +25,8 @@ pub(crate) mod fault;
 #[cfg(test)]
 mod first_use_tests;
 #[cfg(test)]
+mod last_commit_tests;
+#[cfg(test)]
 mod link_tests;
 mod lock;
 #[cfg(test)]
@@ -148,6 +150,30 @@ pub struct DurabilityConfig {
 
 /// Present while a point-in-time restore is placing and cutting a copy of a store.
 pub const RESTORE_PENDING: &str = "restore.pending";
+
+/// The last change of the store in `dir`, read from its files, the store not opened (no lock,
+/// nothing written): the revision of its newest whole log record or of its newest checkpoint,
+/// the higher, and that one's time where its formats keep it (µs since 1970); `None` where
+/// there is neither. A revision is any commit: a write, a bulk load, a rebuild of the
+/// inferences, a start's. A close makes none, and a checkpoint keeps its revision's time. A
+/// log file is read whole into memory: for a one-off look, never per request.
+pub fn last_commit(dir: &Path) -> EngineResult<Option<(u64, Option<u64>)>> {
+    let segments = match wal::list_segments(&wal::wal_dir(dir)) {
+        Err(EngineError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        listed => listed?,
+    };
+    // The newest file may hold no record yet: back file by file to one that does.
+    let logged = segments
+        .iter()
+        .rev()
+        .map(|(_, path)| wal::read_segment(path).map(|mut read| read.records.pop()))
+        .find_map(Result::transpose)
+        .transpose()?
+        .map(|record| (record.revision, record.committed_micros));
+    let image = checkpoint::newest_time(dir)?;
+    let newest = logged.into_iter().chain(image);
+    Ok(newest.max_by_key(|c| (c.0, c.1.is_some())))
+}
 
 /// Refuses a directory marked as an unfinished point-in-time restore.
 pub fn check_unfinished_restore(root: &Path) -> EngineResult<()> {

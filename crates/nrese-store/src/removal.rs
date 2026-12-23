@@ -9,6 +9,7 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::catalog::Removal;
 
@@ -134,6 +135,34 @@ pub(crate) fn unmovable(root: &Path, id: &str) -> String {
     )
 }
 
+/// A held repository's last change and its mark's time, its store not opened, and "the change is
+/// later than the mark" where it is (by the commit's own time: a close makes none). Times only,
+/// which never decide anything. Called once a held id at a start: it reads a log file whole.
+fn held_facts(root: &Path, id: &str) -> String {
+    let micros = |t: SystemTime| {
+        t.duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_micros() as u64)
+    };
+    let now = micros(SystemTime::now());
+    let ago = |at: u64| format!("{:.1} h ago", now.saturating_sub(at) as f64 / 3.6e9);
+    let made = std::fs::symlink_metadata(mark_path(root, id)).and_then(|meta| meta.modified());
+    let (commit, at) = match nrese_engine::last_commit(&root.join(id)) {
+        Ok(Some((revision, Some(at)))) => (format!("revision {revision}, {}", ago(at)), at),
+        Ok(Some((revision, None))) => (format!("revision {revision}, its time not kept"), 0),
+        Ok(None) => ("none in its files".to_owned(), 0),
+        Err(error) => (format!("can't be read ({error})"), 0),
+    };
+    let mark = match &made {
+        Ok(made) => format!("made {}", ago(micros(*made))),
+        Err(error) => format!("its time can't be read ({error})"),
+    };
+    let flag = match made.is_ok_and(|made| at > micros(made)) {
+        true => ": the change is later than the mark",
+        false => "",
+    };
+    format!("Its last change: {commit}; its mark: {mark}{flag}")
+}
+
 /// What a start does with id `id` ([`decide`]).
 pub(crate) enum Decision {
     Open,
@@ -163,8 +192,9 @@ pub(crate) fn decide(root: &Path, id: &str, synced: bool) -> Decision {
             _ => Decision::Gone,
         },
         Ok((Mark::Other, true)) => Decision::Unavailable(format!(
-            "held: {} lies beside it without the word a removal writes (an earlier version's mark, or a failed write), so it is neither opened nor deleted. To keep the repository, stop the server, move {0} out of the folder, and start the server. To remove it, DELETE it; if {0} is a directory, which a DELETE can't replace, move it out and start the server first",
-            mark_file.display()
+            "held: {0} lies beside it without the word a removal writes (an earlier version's mark, or a failed write), so it is neither opened nor deleted. {1}. These are times only: a write can have ended during the removal, and clocks can differ. Check your own record of removals before you delete. To keep the repository, stop the server, move {0} out of the folder, and start the server. To remove it, DELETE it; if {0} is a directory, which a DELETE can't replace, move it out and start the server first",
+            mark_file.display(),
+            held_facts(root, id)
         )),
         // No directory: cleared once that is durable. After the start's good sync any move
         // is durable, and trash alone is never opened.

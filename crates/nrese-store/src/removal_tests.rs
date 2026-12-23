@@ -2,6 +2,7 @@
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 use crate::catalog::{Catalog, CatalogError, Removal, RepositorySettings};
 use crate::removal::{TRASH, mark_path, marked, staging_path};
@@ -303,4 +304,82 @@ fn a_mark_of_no_directory_is_cleared() {
     assert!(!mark_path(&root, &long).exists());
     assert!(!mark_path(&root, "gone").exists());
     assert!(catalog.unavailable_list().is_empty());
+}
+
+/// What the next start lists for repository `live` (one statement), held by an empty mark whose
+/// time is `marked` of the time just after its commit.
+fn held_message(marked: fn(SystemTime) -> SystemTime) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    with_statement(&on_disk(dir.path()), "live");
+    let root = dir.path().join("repositories");
+    let mark = std::fs::File::create(mark_path(&root, "live")).unwrap();
+    mark.set_modified(marked(SystemTime::now())).unwrap();
+    drop(mark);
+    on_disk(dir.path()).unavailable("live").expect("held")
+}
+
+const FLAG: &str = ": the change is later than the mark";
+
+/// A held repository committed to after its mark was made is flagged "the change is later than
+/// the mark", with the sentence that says these are times only.
+#[test]
+fn a_held_repository_written_after_its_mark_is_flagged() {
+    let why = held_message(|commit| commit - Duration::from_secs(7200));
+    assert!(why.contains("Its last change: revision"), "{why}");
+    assert!(why.contains(FLAG), "not flagged: {why}");
+    assert!(
+        why.contains("These are times only: a write can have ended during the removal, and clocks can differ. Check your own record of removals before you delete."),
+        "{why}"
+    );
+}
+
+/// The newest time of a file under `dir`.
+fn newest_file(dir: &Path) -> SystemTime {
+    let mut newest = SystemTime::UNIX_EPOCH;
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let meta = entry.metadata().unwrap();
+        let time = match meta.is_dir() {
+            true => newest_file(&entry.path()),
+            false => meta.modified().unwrap(),
+        };
+        newest = newest.max(time);
+    }
+    newest
+}
+
+/// The flag goes by the commit's own time, not by file times: the mark made after the last
+/// commit, then a checkpoint written (a close may write one), the order checked, the
+/// repository isn't flagged.
+#[test]
+fn a_checkpoint_after_the_mark_doesnt_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    with_statement(&on_disk(dir.path()), "live");
+    let committed = SystemTime::now();
+    let root = dir.path().join("repositories");
+    std::thread::sleep(Duration::from_millis(50));
+    std::fs::write(mark_path(&root, "live"), b"").unwrap();
+    let marked = std::fs::metadata(mark_path(&root, "live"))
+        .and_then(|meta| meta.modified())
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    let store = crate::StoreService::new(crate::StoreConfig::on_disk(root.join("live"))).unwrap();
+    store.engine().checkpoint().unwrap();
+    drop(store);
+    assert!(
+        committed < marked && newest_file(&root.join("live")) > marked,
+        "the premise: commit, mark, checkpoint in that order"
+    );
+    let why = on_disk(dir.path()).unavailable("live").expect("held");
+    assert!(why.contains("Its last change: revision"), "{why}");
+    assert!(!why.contains(FLAG), "flagged by a checkpoint: {why}");
+}
+
+/// A held repository whose last commit is before its mark may be live: it is listed without any
+/// word that calls it removed (the mark's own name aside).
+#[test]
+fn a_held_repository_is_never_called_removed() {
+    let why = held_message(|commit| commit + Duration::from_secs(60));
+    let text = why.replace("~removed-live", "");
+    assert!(!text.contains("removed"), "called removed: {why}");
+    assert!(!why.contains(FLAG), "{why}");
 }
