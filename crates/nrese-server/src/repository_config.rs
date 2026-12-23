@@ -326,6 +326,14 @@ mod tests {
         let settings = from_config("x", &file, RulesetFile::Read).unwrap();
         assert_eq!(settings.reasoning_mode(), Some(ReasoningMode::Custom));
         assert_eq!(settings.rules.as_ref().unwrap().format, "pie");
+        // Beside rules in the configuration it is a second set, and a repository has one:
+        // refused, naming both, not one of them dropped.
+        let both = vec![file[0].clone(), quad("r", CONFIG_RULES, literal(rule))];
+        let refused = from_config("x", &both, RulesetFile::Read).unwrap_err();
+        assert!(
+            refused.contains("family.pie") && refused.contains("nrc:rules"),
+            "{refused}"
+        );
         let missing = vec![quad(
             "s",
             "http://www.ontotext.com/config/graphdb#ruleset",
