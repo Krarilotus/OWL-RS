@@ -7576,6 +7576,11 @@ impl FilterMask<'_> {
     fn rows(&self, rows: Range<usize>, term: &dyn Fn(u64) -> Option<Term>) -> Vec<bool> {
         let table = &self.solutions.table;
         self.snapshot.with_views_and_components(|view, components| {
+            let with = fast::Lookups {
+                components,
+                snapshot: self.snapshot,
+                evaluator: self.evaluator,
+            };
             rows.map(|row| {
                 let decided = self.compiled.map(|fast| {
                     let value = |v: &Variable| {
@@ -7583,7 +7588,7 @@ impl FilterMask<'_> {
                             .column(v)
                             .map_or(UNDEF, |c| table.get(row, c))
                     };
-                    fast.eval(&value, view, components, self.snapshot, self.evaluator)
+                    fast.eval(&value, view, &with)
                 });
                 match decided {
                     Some(fast::Tri::True) => true,

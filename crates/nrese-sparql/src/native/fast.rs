@@ -96,6 +96,16 @@ pub(crate) enum IdTerm {
     Triple(Box<[IdTerm; 3]>, bool),
 }
 
+/// What triple terms are read and built with, the same for all rows of a filter. By one reference a
+/// row: more words than the six that fit into registers would be written to the stack for each.
+pub(crate) struct Lookups<'a> {
+    /// Triple-term parts, under the filter's one read lock ([`Snapshot::with_views_and_components`]).
+    pub(crate) components: &'a dyn Fn(TermId) -> Option<[TermId; 3]>,
+    pub(crate) snapshot: &'a Snapshot,
+    /// Records a triple term built past the ceiling ([`IdTerm::value`]).
+    pub(crate) evaluator: &'a Evaluator,
+}
+
 /// An [`IdTerm`]'s value in one row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Id {
@@ -139,18 +149,17 @@ impl IdTerm {
         snapshot: &Snapshot,
         evaluator: &Evaluator,
     ) -> Id {
-        self.value_with(value, &|id| snapshot.components(id), snapshot, evaluator)
+        let lookups = Lookups {
+            components: &|id| snapshot.components(id),
+            snapshot,
+            evaluator,
+        };
+        self.value_with(value, &lookups)
     }
 
-    /// As [`Self::value`], reading triple-term parts through `components` (under a mask's
-    /// existing dictionary guard).
-    fn value_with(
-        &self,
-        value: &dyn Fn(&Variable) -> u64,
-        components: &dyn Fn(TermId) -> Option<[TermId; 3]>,
-        snapshot: &Snapshot,
-        evaluator: &Evaluator,
-    ) -> Id {
+    /// As [`Self::value`], reading triple-term parts through `with` (under a mask's existing
+    /// dictionary guard).
+    fn value_with(&self, value: &dyn Fn(&Variable) -> u64, with: &Lookups<'_>) -> Id {
         match self {
             Self::Var(v) => match value(v) {
                 UNDEF => Id::Error,
@@ -158,23 +167,21 @@ impl IdTerm {
                 id => Id::Stored(TermId::from_raw(id)),
             },
             Self::Const(id) => *id,
-            Self::Part(inner, at) => {
-                match inner.value_with(value, components, snapshot, evaluator) {
-                    Id::Stored(id) if id.kind() != TermKind::Triple => Id::Error,
-                    Id::Stored(id) => {
-                        components(id).map_or(Id::Unknown, |parts| Id::Stored(parts[*at]))
-                    }
-                    Id::Error => Id::Error,
-                    Id::Absent | Id::Unknown => Id::Unknown,
+            Self::Part(inner, at) => match inner.value_with(value, with) {
+                Id::Stored(id) if id.kind() != TermKind::Triple => Id::Error,
+                Id::Stored(id) => {
+                    (with.components)(id).map_or(Id::Unknown, |parts| Id::Stored(parts[*at]))
                 }
-            }
+                Id::Error => Id::Error,
+                Id::Absent | Id::Unknown => Id::Unknown,
+            },
             Self::Triple(parts, matching) => {
                 // In the general evaluator's order (`TRIPLE()`): the subject, the predicate,
                 // then the object, each checked before the next is evaluated (RDF 1.2: an IRI
                 // or blank node subject, an IRI predicate). A part not decided on ids leaves
                 // the term to the general evaluator, before any later part is evaluated.
                 let part = |i: usize, valid: fn(TermKind) -> bool| -> Result<TermId, Id> {
-                    match parts[i].value_with(value, components, snapshot, evaluator) {
+                    match parts[i].value_with(value, with) {
                         Id::Stored(id) if valid(id.kind()) => Ok(id),
                         Id::Stored(_) | Id::Error => Err(Id::Error),
                         Id::Absent | Id::Unknown => Err(Id::Unknown),
@@ -195,10 +202,10 @@ impl IdTerm {
                 // above its object, counted to one past the ceiling).
                 let rest = nrese_rdf::MAX_TRIPLE_TERM_DEPTH - 1;
                 if !matching && o.kind() == TermKind::Triple {
-                    match snapshot.triple_depth_within(o, rest) {
+                    match with.snapshot.triple_depth_within(o, rest) {
                         Ok(_) => {}
                         Err(nrese_engine::EngineError::TermTooDeep(object)) => {
-                            evaluator.refuse(nrese_rdf::TermTooDeep {
+                            with.evaluator.refuse(nrese_rdf::TermTooDeep {
                                 depth: object.depth + 1,
                                 limit: nrese_rdf::MAX_TRIPLE_TERM_DEPTH,
                             });
@@ -207,7 +214,8 @@ impl IdTerm {
                         Err(_) => return Id::Error,
                     }
                 }
-                snapshot.triple_term(s, p, o).map_or(Id::Absent, Id::Stored)
+                let term = with.snapshot.triple_term(s, p, o);
+                term.map_or(Id::Absent, Id::Stored)
             }
         }
     }
@@ -461,17 +469,13 @@ impl Fast {
         }
     }
 
-    /// Evaluates for one row; `value(v)` is the row's id for `v` (UNDEF if unbound), `view`
-    /// and `components` look up dictionary terms and triple-term parts under one read lock
-    /// ([`Snapshot::with_views_and_components`]), `evaluator` records a triple term built past
-    /// the ceiling ([`IdTerm::value`]).
+    /// Evaluates for one row; `value(v)` is the row's id for `v` (UNDEF if unbound), `view` looks
+    /// up dictionary terms under the filter's one read lock.
     pub(crate) fn eval<'v>(
         &self,
         value: &dyn Fn(&Variable) -> u64,
         view: &'v dyn Fn(TermId) -> Option<TermView<'v>>,
-        components: &dyn Fn(TermId) -> Option<[TermId; 3]>,
-        snapshot: &Snapshot,
-        evaluator: &Evaluator,
+        with: &Lookups<'_>,
     ) -> Tri {
         // The stored id of `v` in this row. `Err` is the answer without one: an error for
         // an unbound variable, and "not decided here" for a term the query computed.
@@ -502,13 +506,11 @@ impl Fast {
         // which evaluates both sides and may refuse the term: the other side's value never
         // stands in for it.
         let built = |[a, b]: [bool; 2], x: Tri, y: Tri| {
-            (a && x == Tri::Unknown) || (b && y == Tri::Unknown)
+            [a, b] != [false; 2] && ((a && x == Tri::Unknown) || (b && y == Tri::Unknown))
         };
         match self {
-            Self::And(a, b, builds) => match (
-                a.eval(value, view, components, snapshot, evaluator),
-                b.eval(value, view, components, snapshot, evaluator),
-            ) {
+            Self::And(a, b, builds) => match (a.eval(value, view, with), b.eval(value, view, with))
+            {
                 (x, y) if built(*builds, x, y) => Tri::Unknown,
                 (Tri::False, _) | (_, Tri::False) => Tri::False,
                 (Tri::True, Tri::True) => Tri::True,
@@ -516,10 +518,7 @@ impl Fast {
                 _ => Tri::Error,
             },
             Self::Or(a, b, builds) => {
-                match (
-                    a.eval(value, view, components, snapshot, evaluator),
-                    b.eval(value, view, components, snapshot, evaluator),
-                ) {
+                match (a.eval(value, view, with), b.eval(value, view, with)) {
                     (x, y) if built(*builds, x, y) => Tri::Unknown,
                     (Tri::True, _) | (_, Tri::True) => Tri::True,
                     (Tri::False, Tri::False) => Tri::False,
@@ -527,7 +526,7 @@ impl Fast {
                     _ => Tri::Error,
                 }
             }
-            Self::Not(a) => match a.eval(value, view, components, snapshot, evaluator) {
+            Self::Not(a) => match a.eval(value, view, with) {
                 Tri::True => Tri::False,
                 Tri::False => Tri::True,
                 other => other,
@@ -579,16 +578,12 @@ impl Fast {
             },
             // In the general evaluator's order: `b` only where `a` has a value; `a` undecided
             // here, the general evaluator decides both.
-            Self::SameTerm(a, b) => match a.value_with(value, components, snapshot, evaluator) {
+            Self::SameTerm(a, b) => match a.value_with(value, with) {
                 Id::Error => Tri::Error,
                 Id::Unknown => Tri::Unknown,
-                x => same_term_with(
-                    x,
-                    b.value_with(value, components, snapshot, evaluator),
-                    components,
-                ),
+                x => same_term_with(x, b.value_with(value, with), with.components),
             },
-            Self::IsTriple(a) => match a.value_with(value, components, snapshot, evaluator) {
+            Self::IsTriple(a) => match a.value_with(value, with) {
                 Id::Stored(id) => Tri::of(id.kind() == TermKind::Triple),
                 Id::Error => Tri::Error,
                 Id::Absent | Id::Unknown => Tri::Unknown,
