@@ -18,6 +18,7 @@ mod draft_check_tests;
 mod engine_api_tests;
 mod explanation_limit_tests;
 mod explanation_refusal_tests;
+mod fault_log_tests;
 mod federation_tests;
 mod generated_views_tests;
 mod graph_store_api_tests;

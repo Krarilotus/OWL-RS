@@ -1,0 +1,234 @@
+//! The server's log at `ERROR` over its whole router: a 500 under the id its answer carries,
+//! and nothing for the answers a server in quarantine gives. The quarantine itself is told
+//! once, by the rebuild that finds it or at the start of a repository that is in it.
+
+use std::sync::{Arc, Mutex};
+
+use axum::body::Body;
+use axum::http::{HeaderValue, Method, Request, StatusCode};
+use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
+use nrese_server::policy::PolicyConfig;
+use nrese_store::catalog::RepositorySettings;
+use nrese_store::{MutationPipeline, QlConsistency, StoreConfig, StoreService, UndecidedPolicy};
+use tower::util::ServiceExt;
+
+use crate::support::{body_text, test_state_with_store_config};
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+const IMPORT: &str = "/api/v1/repositories/nrese/import";
+/// An upload with a statement that can't be read: the import keeps it aside.
+const MIXED_UPLOAD: &str = "<urn:a> <urn:p> \"one\" .\nthis is not a statement\n";
+/// A member of two disjoint classes.
+const CLASH: &str = "INSERT DATA { <urn:A> <http://www.w3.org/2002/07/owl#disjointWith> <urn:B> .
+    <urn:x> a <urn:A> , <urn:B> }";
+/// Outside OWL 2 QL, with no clash of the rules; the disjoint classes leave its consistency
+/// undecided.
+const UNDECIDED: &str = "PREFIX : <urn:ex:> PREFIX owl: <http://www.w3.org/2002/07/owl#>
+    INSERT DATA {
+        :Student a owl:Class ; owl:equivalentClass [ owl:intersectionOf ( :Person
+            [ a owl:Restriction ; owl:onProperty :takes ; owl:someValuesFrom :Course ] ) ] .
+        :Person a owl:Class . :Course a owl:Class . :takes a owl:ObjectProperty .
+        :partOf a owl:TransitiveProperty .
+        :A a owl:Class ; owl:disjointWith :B . :B a owl:Class .
+        :alice a :Student . :bob a :Person ; :takes :c . :c a :Course }";
+
+/// What this thread logs at `ERROR`, on which the test's runtime runs every task.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("the log").extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Log {
+    fn start() -> (Self, tracing::subscriber::DefaultGuard) {
+        let log = Self::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::ERROR)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        (log, guard)
+    }
+
+    /// The lines since the last call.
+    fn lines(&self) -> Vec<String> {
+        let bytes = std::mem::take(&mut *self.0.lock().expect("the log"));
+        let text = String::from_utf8(bytes).expect("the log is text");
+        text.lines().map(str::to_owned).collect()
+    }
+}
+
+fn get(path: &str) -> Request<Body> {
+    Request::get(path).body(Body::empty()).expect("a request")
+}
+
+/// An import whose upload the store fails to commit, a fault of the server's.
+fn failing_import(id: Option<HeaderValue>) -> Request<Body> {
+    let mut request = Request::builder()
+        .method(Method::POST)
+        .uri(IMPORT)
+        .header("content-type", "application/n-triples")
+        .body(Body::from(MIXED_UPLOAD))
+        .expect("a request");
+    if let Some(id) = id {
+        request.headers_mut().insert("x-request-id", id);
+    }
+    request
+}
+
+/// Runs `update` on `store` without reasoning.
+fn unreasoned(store: Arc<StoreService>, update: &str) {
+    let off = ReasonerService::new(ReasonerConfig::for_mode(ReasoningMode::Disabled));
+    MutationPipeline::new(store, Arc::new(off))
+        .execute_update_str(update)
+        .expect("written");
+}
+
+/// Spec (docs/ops/http-api.md, the 500 row): a server's fault is one line of the log, under the
+/// id its answer carries, the client's or one the server makes. A client's id is written
+/// escaped and at most 128 bytes of it, so that it can start no line and fill no log.
+#[tokio::test]
+async fn a_500_is_one_line_with_the_id_its_answer_carries() -> TestResult {
+    let state = test_state_with_store_config(
+        StoreConfig::in_memory(),
+        PolicyConfig::default(),
+        ReasonerConfig::default(),
+    )?;
+    let app = nrese_server::build_app(state.clone());
+    let (log, _guard) = Log::start();
+    let long = "0123456789".repeat(500);
+    // The id sent, and how it is logged; `None`: as the answer carries it.
+    let ids: [(Option<&[u8]>, Option<&str>); 6] = [
+        (None, None),
+        (Some(b"log-id-1"), Some("\"log-id-1\"")),
+        (Some(br"a\nERROR b"), Some(r#""a\\nERROR b""#)),
+        (Some(b"a\tb\"c"), Some(r#""a\tb\"c""#)),
+        (Some(long.as_bytes()), Some(&long[..128])),
+        // Not text: the answer carries an id of the server's instead.
+        (Some(b"caf\xe9"), None),
+    ];
+    for (sent, logged) in ids {
+        state.store().quarantine().fail_next_commit();
+        let id = sent.map(HeaderValue::from_bytes).transpose()?;
+        let response = app.clone().oneshot(failing_import(id)).await?;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let answered = response.headers()["x-request-id"].clone();
+        let lines = log.lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let line = &lines[0];
+        let logged = match logged {
+            Some(logged) => logged.to_owned(),
+            None => format!("\"{}\"", answered.to_str()?),
+        };
+        assert!(line.contains(&logged), "{logged}: {line}");
+        assert!(!line.contains(&long[..129]), "cut: {line}");
+        let document = body_text(response).await?;
+        let document: serde_json::Value = serde_json::from_str(&document)?;
+        assert_eq!(document["request_id"], answered.to_str()?);
+    }
+    Ok(())
+}
+
+/// Spec: what a server in quarantine answers its probes is expected, so ten of them log
+/// nothing, and a fault beside them is the one line there is.
+#[tokio::test]
+async fn a_quarantined_servers_probes_leave_a_fault_alone_in_the_log() -> TestResult {
+    let state = test_state_with_store_config(
+        StoreConfig::in_memory(),
+        PolicyConfig::default(),
+        ReasonerConfig::for_mode(ReasoningMode::Owl2Rl),
+    )?;
+    unreasoned(state.store(), CLASH);
+    let rules = nrese_reasoner::rulesets::Ruleset::Owl2Rl;
+    state.store().rematerialise(rules)?;
+    let app = nrese_server::build_app(state.clone());
+    let (log, _guard) = Log::start();
+    for n in 0..10 {
+        let path = ["/readyz", "/api/v1/health"][n % 2];
+        let status = app.clone().oneshot(get(path)).await?.status();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
+    }
+    assert_eq!(log.lines(), Vec::<String>::new());
+    state.store().quarantine().fail_next_commit();
+    let id = Some(HeaderValue::from_static("log-id-2"));
+    let status = app.oneshot(failing_import(id)).await?.status();
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    let lines = log.lines();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("log-id-2"), "{lines:?}");
+    Ok(())
+}
+
+/// Spec: a repository in quarantine is told in the log once, with the cause, by the rebuild
+/// that finds it and by each later start, which rebuilds nothing: for a clash of the rules and
+/// for an OWL 2 QL assessment that stays undecided where that is refused, for the default
+/// repository and for another.
+#[tokio::test]
+async fn a_quarantine_is_told_once_by_the_rebuild_and_once_by_a_later_start() -> TestResult {
+    let rl = ReasoningMode::Owl2Rl;
+    let mut wrong = Vec::new();
+    for (what, id, mode, data, cause) in [
+        ("a clash", "nrese", rl, CLASH, "inconsistent"),
+        ("another's clash", "other", rl, CLASH, "inconsistent"),
+        (
+            "an undecided assessment",
+            "nrese",
+            ReasoningMode::Owl2Ql,
+            UNDECIDED,
+            "undecided",
+        ),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let config = StoreConfig {
+            gates_undecided: UndecidedPolicy::Refuse,
+            ..StoreConfig::on_disk(dir.path())
+        };
+        let config = config.with_ql_consistency(QlConsistency::On);
+        let start = || {
+            let reasoner = ReasonerConfig::for_mode(mode);
+            test_state_with_store_config(config.clone(), PolicyConfig::default(), reasoner)
+        };
+        let store = |state: &nrese_server::AppState| {
+            let repository = state.repositories().get(id).expect(id);
+            let pipeline = Arc::clone(&*repository.pipeline.read());
+            Arc::clone(pipeline.store())
+        };
+        {
+            let state = start()?;
+            if id != "nrese" {
+                state
+                    .repositories()
+                    .create(id, RepositorySettings::default())?;
+            }
+            unreasoned(store(&state), data);
+        }
+        let (log, _guard) = Log::start();
+        for (when, rebuilds) in [("the rebuild", true), ("the next start", false)] {
+            let state = start()?;
+            let store = store(&state);
+            assert!(store.is_quarantined(), "setup: {what}, {when}");
+            assert_eq!(store.last_materialisation().is_some(), rebuilds, "setup");
+            let lines = log.lines();
+            let told = lines.len() == 1
+                && lines[0].contains("in quarantine")
+                && lines[0].to_lowercase().contains(cause)
+                && (rebuilds || lines[0].contains(id));
+            if !told {
+                wrong.push(format!("{what}, {when}: {lines:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
