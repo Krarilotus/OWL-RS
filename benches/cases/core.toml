@@ -2088,6 +2088,23 @@ home_turf = "virtuoso"
 # --- services ----------------------------------------------------------------------------------
 
 [[case]]
+name = "shacl-gate-commit"
+area = "maintenance"
+what = "a small commit with the SHACL commit gate off and on, on 20,000 people: 50 commits a process, each adding one string to a student, a note that no shape reads (unread.ru) or a nickname that one does (read.ru); with the gate on also under 150 shapes, 149 of them on classes without instances (gate-150-empty), and under 5 shapes on the same students (gate-5-people). The time is the median commit alone, its update's parsing included. On minus off is the whole gate, compiling the shapes at each commit included"
+semantics = "none"
+data = "churn people=20000 changes=0"
+args = ["--runs", "1", "--shapes", "/src/benches/fast/shapes/gate-1.ttl", "--gate-probe", "/src/benches/fast/updates/shacl-gate/violating.ru"]
+sweep = [["--shacl-gate", "off", "--commits", "/src/benches/fast/updates/shacl-gate/unread.ru"], ["--shacl-gate", "off", "--commits", "/src/benches/fast/updates/shacl-gate/read.ru"], ["--shacl-gate", "enforce", "--commits", "/src/benches/fast/updates/shacl-gate/unread.ru"], ["--shacl-gate", "enforce", "--commits", "/src/benches/fast/updates/shacl-gate/read.ru"], ["--shacl-gate", "enforce", "--commits", "/src/benches/fast/updates/shacl-gate/read.ru", "--shapes", "/src/benches/fast/shapes/gate-150-empty.ttl"], ["--shacl-gate", "enforce", "--commits", "/src/benches/fast/updates/shacl-gate/read.ru", "--shapes", "/src/benches/fast/shapes/gate-5-people.ttl"]]
+repeat = 3
+metric = "commits.p50_ms"
+# The proof: the gate on or off as the row says, really asked, and the data conforming still (README.md, `gate.proof`).
+check = { "gate.proof" = "held", "commits.commits" = 50, "shacl.results" = 0 }
+route = {}
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
 name = "shacl-lubm"
 area = "service"
 what = "SHACL Core and SHACL-SPARQL over LUBM 10's asserted data"
