@@ -114,9 +114,16 @@ fn a_request_without_room_lets_unused_patterns_go_before_it_is_refused() {
 /// Spec: an ordinary pattern needs no more memory than a small query has.
 #[test]
 fn a_small_query_has_room_for_an_ordinary_pattern() {
-    for text in ["^a", r"\w+ing", r"^\d{4}-\d{2}-\d{2}$", r"(\w+)@(\w+)\.org"] {
+    let literal = "a".repeat(63);
+    for (text, flags) in [
+        ("^a", "i"),
+        (r"\w+ing", "i"),
+        (r"^\d{4}-\d{2}-\d{2}$", "i"),
+        (r"(\w+)@(\w+)\.org", "i"),
+        (&literal, "q"),
+    ] {
         let (_, patterns) = patterns(8 << 20);
-        let built = patterns.get(text, "i", true);
+        let built = patterns.get(text, flags, true);
         assert!(built.is_ok(), "{text}: {built:?}");
     }
 }
@@ -128,12 +135,17 @@ fn a_text_past_the_limit_is_refused_before_it_takes_memory() {
     let (envelope, patterns) = patterns(16 << 20);
     let kept = patterns.get("^a", "", false).expect("compiles");
     let peak = envelope.peak();
-    let refused = patterns.get(&"a".repeat(build::TEXT + 1), "", false);
-    let refused = refused.unwrap_err();
-    assert!(
-        matches!(refused, PatternError::Limit(PatternLimit::Text)),
-        "{refused:?}"
-    );
+    // The second is as long once each `.` is escaped.
+    for (text, flags) in [
+        ("a".repeat(build::TEXT + 1), ""),
+        (".".repeat(build::TEXT / 2 + 1), "q"),
+    ] {
+        let refused = patterns.get(&text, flags, false).unwrap_err();
+        assert!(
+            matches!(refused, PatternError::Limit(PatternLimit::Text)),
+            "{flags}: {refused:?}"
+        );
+    }
     assert_eq!(envelope.peak(), peak);
     assert!(Arc::ptr_eq(&kept, &patterns.get("^a", "", false).unwrap()));
 }
@@ -257,7 +269,8 @@ fn each_limit_refuses_by_its_name() {
 }
 
 /// Spec: a list of dates or fields is no list of large classes under the flag `i` either: a digit,
-/// a space or a word character has no other case to look up.
+/// a space or a word character has no other case to look up. A flag counts where it holds: not
+/// after its group, nor once it is switched off, and without `u` a class is of ASCII.
 #[test]
 fn a_long_list_of_dates_is_accepted_whatever_the_case() {
     let (_, patterns) = patterns(1 << 30);
@@ -266,12 +279,21 @@ fn a_long_list_of_dates_is_accepted_whatever_the_case() {
     let dates = Vec::from_iter(dates).join("|");
     let fields = r"\S\s".repeat(80);
     let bracketed = r"[\d.][\s,]".repeat(80);
-    for (text, yes) in [
-        (&dates, "D7 2026-12-23".to_owned()),
-        (&fields, "é ".repeat(80)),
-        (&bracketed, "1,".repeat(80)),
+    let ascii = format!(r"(?-u){}(?u)\w", r"\w".repeat(165));
+    let ascii_bracketed = format!("(?-u){}", r"[\w]".repeat(35));
+    let grouped = format!("(?i:a){}", r"[\S]".repeat(44));
+    let switched_off = format!("(?i)a(?-i){}", r"[\S]".repeat(44));
+    let after = format!("A{}", "x".repeat(44));
+    for (text, flags, yes) in [
+        (&dates, "i", "D7 2026-12-23".to_owned()),
+        (&fields, "i", "é ".repeat(80)),
+        (&bracketed, "i", "1,".repeat(80)),
+        (&ascii, "", format!("{}é", "a".repeat(165))),
+        (&ascii_bracketed, "i", "a".repeat(35)),
+        (&grouped, "", after.clone()),
+        (&switched_off, "", after),
     ] {
-        let built = patterns.get(text, "i", false);
+        let built = patterns.get(text, flags, false);
         let matches = built.as_ref().is_ok_and(|p| p.is_match(&yes));
         assert!(matches, "{}: {built:?}", &text[..20]);
     }

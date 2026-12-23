@@ -66,7 +66,7 @@ pub(super) fn build(
         })?;
     let classes = Classes {
         text,
-        folds: false,
+        flags: vec![(false, true)],
         ranges: 0,
         folded: 0,
         open: vec![0],
@@ -143,8 +143,8 @@ fn small_tables(mut hir: &Hir) -> bool {
 /// is expanded once here, by itself.
 struct Classes<'a> {
     text: &'a str,
-    /// Whether the flag `i` has been set anywhere so far: it holds only for what follows it.
-    folds: bool,
+    /// Whether the flags `i` and `u` hold, in each open group.
+    flags: Vec<(bool, bool)>,
     ranges: usize,
     folded: usize,
     /// The characters in each open `[…]` that may have cases.
@@ -159,8 +159,24 @@ const ALL: usize = 0x11_0000;
 const CASES: usize = 3034;
 
 impl Classes<'_> {
+    fn flags(&mut self) -> &mut (bool, bool) {
+        self.flags.last_mut().expect("the outermost")
+    }
+
+    fn set(&mut self, written: &ast::Flags) {
+        let (i, u) = *self.flags();
+        *self.flags() = (
+            written.flag_state(Flag::CaseInsensitive).unwrap_or(i),
+            written.flag_state(Flag::Unicode).unwrap_or(u),
+        );
+    }
+
     /// The ranges and characters of a class with a name.
     fn named(&mut self, span: ast::Span, class: Ast) -> Result<(usize, usize), PatternError> {
+        // Without `u` it is of ASCII.
+        if !self.flags().1 {
+            return Ok((4, 128));
+        }
         let written = &self.text[span.start.offset..span.end.offset];
         match self.seen.get(written) {
             Some(&seen) => Ok(seen),
@@ -207,7 +223,7 @@ impl Classes<'_> {
     }
 
     fn fold(&mut self, characters: usize) -> Result<(), PatternError> {
-        if self.folds {
+        if self.flags().0 {
             self.folded += characters.min(ALL);
             self.ranges += (3 * characters).min(CASES);
         }
@@ -245,12 +261,13 @@ impl ast::Visitor for Classes<'_> {
                 Ok(())
             }
             Ast::Flags(set) => {
-                self.folds |= set.flags.flag_state(Flag::CaseInsensitive) == Some(true);
+                self.set(&set.flags);
                 Ok(())
             }
             Ast::Group(group) => {
-                let set = group.flags();
-                self.folds |= set.and_then(|f| f.flag_state(Flag::CaseInsensitive)) == Some(true);
+                let outer = *self.flags();
+                self.flags.push(outer);
+                group.flags().into_iter().for_each(|flags| self.set(flags));
                 Ok(())
             }
             _ => Ok(()),
@@ -260,6 +277,10 @@ impl ast::Visitor for Classes<'_> {
     fn visit_post(&mut self, ast: &Ast) -> Result<(), PatternError> {
         match ast {
             Ast::ClassBracketed(c) => self.close(c.negated),
+            Ast::Group(_) => {
+                self.flags.pop();
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -297,7 +318,7 @@ impl ast::Visitor for Classes<'_> {
         _: &ast::ClassSetBinaryOp,
     ) -> Result<(), PatternError> {
         // Both sides are folded again, and dropped.
-        self.folded += 2 * ALL * usize::from(self.folds);
+        self.folded += 2 * ALL * usize::from(self.flags().0);
         self.within()
     }
 }

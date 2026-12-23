@@ -288,7 +288,13 @@ impl Patterns {
                 .as_ref()
                 .map_or(Err(PatternError::Invalid), |p| Ok(Arc::clone(p)));
         }
-        if text.len() > build::TEXT {
+        // As it is built: each flag that applies as `(?i)` in front, and escaped under q.
+        let literal = flags.contains('q');
+        let applied = |&f: &char| f == 'i' || (f != 'q' && !literal);
+        let escaped = |&c: &char| literal && regex_syntax::is_meta_character(c);
+        let applied = 4 * flags.chars().filter(applied).count();
+        let built = text.len() + applied + text.chars().filter(escaped).count();
+        if built > build::TEXT {
             return Err(PatternError::Limit(PatternLimit::Text));
         }
         let budget = match &self.budget {
@@ -297,14 +303,15 @@ impl Patterns {
         };
         // Its key, its fixed text and its place in the map, which grows to twice its size.
         let kept = 2 * (text.len() + flags.len()) + 4 * size_of::<(Written, Known)>();
-        // With each flag as `(?i)` in front, and escaped under q.
-        let built = text.len() * (1 + usize::from(flags.contains('q'))) + 4 * flags.len();
         // A short text is built small first: few need more, and a small query has room for it.
         let mut program = match built <= build::SHORT {
             true => build::SMALL,
             false => build::PROGRAM,
         };
         let compiled = loop {
+            if self.stopped() {
+                return Err(PatternError::Stopped);
+            }
             let ceiling = build::ceiling(built, program) + 2 * built + kept;
             if budget.remaining() < ceiling {
                 forget_unused(&mut known);
