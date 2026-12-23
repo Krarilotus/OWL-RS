@@ -41,7 +41,8 @@ its primary's is a repository's). The restore removes a
 ([data directories](server-setup.md#store-role)); it refuses a directory whose file says `role system`.
 An image that holds only the server's own three graphs is the server's own store's. It is restored,
 and then opens as that alone: to open it as a repository, write the line `role repository` into
-`store.role`. A copy of a whole directory carries the file with it.
+`store.role`. Restored into a directory with a `repository.json`, it opens as neither until
+`store.role` says which it is. A copy of a whole directory carries the file with it.
 
 ## N-Quads exports
 
