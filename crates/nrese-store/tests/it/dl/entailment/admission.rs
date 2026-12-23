@@ -265,6 +265,41 @@ fn an_undefined_datatype_of_the_premise_withholds_no_answer() {
     ]);
 }
 
+/// Beside a datatype of the premise nothing judges (`rdf:JSON`), or one defined twice, what is
+/// proved from the axioms read holds, an inconsistency too; a model of them settles nothing, so
+/// "doesn't follow" is undecided, and the reason names the datatype.
+#[test]
+fn a_datatype_in_doubt_of_the_premise_leaves_what_is_proved() {
+    let json = format!("{CASES} :born rdfs:range rdf:JSON .");
+    let twice = format!(
+        "{CASES} :T a rdfs:Datatype ; owl:equivalentClass xsd:integer , xsd:string .
+         :born rdfs:range :T ."
+    );
+    let clash = format!("{INCONSISTENT} :born a owl:DatatypeProperty ; rdfs:range rdf:JSON .");
+    let undefined = ":born a owl:DatatypeProperty ; rdfs:range :Undefined .";
+    answers(&[
+        (&json, ":x a :A .", "entailed", "unknown"),
+        (&json, ":x a :E .", "entailed", "unknown"),
+        (&json, ":x a :D .", "entailed", "unknown"),
+        (&json, ":x a :B .", "unknown", "unknown"),
+        (&json, undefined, "unknown", "unknown"),
+        (&twice, ":x a :D .", "entailed", "unknown"),
+        (&twice, ":x a :B .", "unknown", "unknown"),
+        (&clash, ":y a :Q .", "entailed", "inconsistent"),
+    ]);
+    let dl = preloaded(&json);
+    let result = dl
+        .store()
+        .entails_dl(&turtle(":x a :B ."))
+        .expect("entails_dl");
+    let named = |why: Option<&str>| why.is_some_and(|w| w.contains("rdf-syntax-ns#JSON"));
+    let why = match &result.answer {
+        Entailed::Unknown(why) => Some(why.as_str()),
+        _ => None,
+    };
+    assert!(named(why) && named(result.premise.reason()), "{result:?}");
+}
+
 /// Structural Specification §§5.6.2 and 11.2: conclusion blanks are fresh
 /// individuals and repeats within a document name the same individual. Two
 /// named attachments on one conclusion blank fail admission, whereas two
