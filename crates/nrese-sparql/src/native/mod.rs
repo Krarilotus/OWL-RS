@@ -1441,6 +1441,17 @@ fn contains_any_exists(expression: &Expression) -> bool {
     expression.find(&mut is_exists)
 }
 
+/// Whether a LIMIT given to `pattern` reaches a UNION, and may leave out arms of it.
+fn limits_a_union(pattern: &GraphPattern) -> bool {
+    match pattern {
+        GraphPattern::Union { .. } => true,
+        GraphPattern::Project { inner, .. }
+        | GraphPattern::Extend { inner, .. }
+        | GraphPattern::LeftJoin { left: inner, .. } => limits_a_union(inner),
+        _ => false,
+    }
+}
+
 fn is_exists(node: nrese_sparql_syntax::visit::Node<'_>) -> bool {
     use nrese_sparql_syntax::visit::Node;
     matches!(node, Node::Expression(Expression::Exists(_)))
@@ -2512,7 +2523,19 @@ impl<'a> Context<'a> {
                         || right.find(&mut is_exists)))
                 && !matches!(&**right, GraphPattern::Service { name, .. } if vectors::is_search(name)) =>
             {
-                let mut left = self.eval_limited(left, limit)?;
+                // A call inside a group on the right gets its rows from that group only where the
+                // left may lack a variable they share, as a UNION's arms may: all of them then.
+                // (Goes once such a call gets them always.)
+                let whole = !matches!(**right, GraphPattern::Service { .. })
+                    && limits_a_union(left)
+                    && right.find(&mut |node| {
+                        use nrese_sparql_syntax::visit::Node;
+                        matches!(node, Node::Pattern(GraphPattern::Service { .. }))
+                    });
+                let mut left = match whole {
+                    true => self.eval(left)?,
+                    false => self.eval_limited(left, limit)?,
+                };
                 // A call is given the rows it is asked for, and no more.
                 if let GraphPattern::Service {
                     name,
@@ -2566,8 +2589,9 @@ impl<'a> Context<'a> {
     }
 
     /// Whether `limit` rows, its OFFSET's included, are few of those of `pattern`, one triple
-    /// pattern, expressions over one, or a UNION such an arm starts: no more than the root of its
-    /// count. What is evaluated
+    /// pattern, expressions over one, or a UNION such an arm starts: no more than the root of the
+    /// statements the pattern may match (counted before a variable that repeats, or the arms
+    /// after it, are looked at). What is evaluated
     /// whole is kept in the result cache for the next page, what stops is evaluated anew for
     /// each: up to there, pages of ten evaluate about a twentieth of the pattern's rows between
     /// them (550 of 10,000). That bounds the rows evaluated, not the scan: where a variable
