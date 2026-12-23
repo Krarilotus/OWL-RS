@@ -537,6 +537,35 @@ fn after_an_unknown_outcome_no_write_touches_the_reasoning_record() {
     }
 }
 
+/// An invalidation asked for on a Rayon pool thread while the writer slot is held is refused
+/// (`EngineError::SlotBusy`), on a read replica's store too: waiting could hang, and an answer
+/// isn't a panic. With the slot free it succeeds there.
+#[test]
+fn an_invalidation_on_a_pool_thread_is_refused_while_the_slot_is_held() {
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build();
+    let pool = pool.expect("a pool");
+    for replica in [false, true] {
+        let config = StoreConfig {
+            replica,
+            ..StoreConfig::in_memory()
+        };
+        let store = StoreService::new(config).expect("a store");
+        #[allow(clippy::disallowed_methods)] // a holder of the slot, on a replica too
+        let held = store.engine().transaction_for_record();
+        let answer = pool.install(|| store.invalidate_reasoning());
+        assert!(
+            matches!(&answer, Err(StoreError::Engine(EngineError::SlotBusy(_)))),
+            "replica: {replica}: {answer:?}"
+        );
+        drop(held);
+        let answer = pool.install(|| store.invalidate_reasoning());
+        assert!(
+            answer.is_ok(),
+            "replica: {replica}, the slot free: {answer:?}"
+        );
+    }
+}
+
 /// A repository whose log takes no more writes refuses a change of its rules, and goes on
 /// serving its data and its inferences.
 #[test]
