@@ -1520,7 +1520,8 @@ impl StoreService {
         mode: crate::QlRewritingMode,
         publication: Option<&RecordPublication>,
     ) {
-        let tx = self.engine.transaction();
+        #[allow(clippy::disallowed_methods)] // the record alone
+        let tx = self.engine.transaction_for_record();
         *self.ql_mode.write().unwrap_or_else(|p| p.into_inner()) = mode;
         #[cfg(test)]
         hooks::run(&hooks::AFTER_QL_READ);
@@ -1801,7 +1802,7 @@ impl StoreService {
     /// rematerialisation certifies it meanwhile. Never call it under the slot (it isn't
     /// reentrant): a holder calls `Self::invalidate_held`.
     pub fn invalidate_reasoning(&self) -> StoreResult<()> {
-        let tx = self.engine.transaction();
+        let tx = self.engine.try_transaction()?;
         let writer = tx.writer().expect("a transaction holds the writer slot");
         // The stack stays, read as it was; the version vouches for nothing, its hold kept.
         let reading = Certificate::record(tx.base())
@@ -1886,7 +1887,7 @@ impl StoreService {
         publication: Option<&RecordPublication>,
     ) -> StoreResult<u64> {
         self.refuse_on_replica()?;
-        let mut rematerialisation = self.engine.rematerialisation();
+        let mut rematerialisation = self.engine.try_rematerialisation()?;
         self.forget_marker(rematerialisation.writer())?;
         #[cfg(test)]
         hooks::run(&hooks::BEFORE_CLEAR_PUBLICATION);
@@ -2194,7 +2195,8 @@ impl StoreService {
     /// slot, as every change of the certificate: it waits for a write, a bulk load or a
     /// rematerialisation running meanwhile, and must not be called by a holder of the slot.
     pub fn use_reasoning_rules(&self, rules: Option<nrese_reasoner::RuleProgram>) {
-        let tx = self.engine.transaction();
+        #[allow(clippy::disallowed_methods)] // the record alone
+        let tx = self.engine.transaction_for_record();
         // The record made under the new rules is installed before the slot goes back; a
         // reader judges each version by its own record.
         let generation = self
@@ -2219,7 +2221,8 @@ impl StoreService {
     /// run with it.
     pub fn use_dl(&self, active: bool, user_rules: bool) {
         // The writer slot covers the mode change and installation of its record.
-        let tx = self.engine.transaction();
+        #[allow(clippy::disallowed_methods)] // the record alone
+        let tx = self.engine.transaction_for_record();
         self.dl.set_active(active, user_rules);
         // The record with the mode's route: on, no QL rewriting (the bounds give the answers
         // through existentials, see `ql_for`); off, the rewriting the closure and the setting
@@ -3617,7 +3620,7 @@ impl StoreService {
         requester: &crate::Requester,
     ) -> StoreResult<MutationCommitReport> {
         self.refuse_on_replica()?;
-        let mut tx = self.engine.transaction();
+        let mut tx = self.engine.try_transaction()?;
         let receipt = self.ungated_receipt();
         let withheld = self.invalidate_held(
             tx.writer().expect("a transaction holds the writer slot"),
@@ -4099,7 +4102,10 @@ impl StoreService {
         let memory = self.memory_stop();
         let (stop, room) = (|| memory.exceeded(), || memory.room());
         let operation = nrese_reasoner::eval::OperationStop::new(&stop).within(&room);
-        let tx = self.engine.transaction();
+        let tx = match self.engine.try_transaction() {
+            Ok(tx) => tx,
+            Err(error) => return format!("equality: {error}"),
+        };
         let program = crate::reasoning::Program::compile(&self.program(program.into()), &|term| {
             tx.intern(term)
         });
@@ -4163,7 +4169,7 @@ impl StoreService {
         self.refuse_on_replica()?;
         let rules = &self.program(program.into());
         let started = std::time::Instant::now();
-        let mut rematerialisation = self.engine.rematerialisation();
+        let mut rematerialisation = self.engine.try_rematerialisation()?;
         let asserted = rematerialisation
             .base()
             .len_in(nrese_engine::ReadModel::Asserted);

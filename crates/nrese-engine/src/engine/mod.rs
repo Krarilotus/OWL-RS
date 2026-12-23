@@ -111,12 +111,15 @@ fn on_the_pool(instead: &str) -> ! {
     )
 }
 
-/// The infallible bulk forms' answer to a refusal: a read replica's
-/// ([`EngineError::ReplicaWrite`], the caller's error), or the pool's ([`on_the_pool`]).
+/// The infallible writer forms' answer to a refusal: a read replica's
+/// ([`EngineError::ReplicaWrite`], the caller's error), a poisoned log's, or the pool's
+/// ([`on_the_pool`]).
 #[cold]
 fn refused(error: EngineError, instead: &str) -> ! {
     match error {
-        EngineError::ReplicaWrite => panic!("{error}: use Engine::{instead}"),
+        EngineError::ReplicaWrite | EngineError::WalPoisoned => {
+            panic!("{error}: use Engine::{instead}")
+        }
         _ => on_the_pool(instead),
     }
 }
@@ -1330,6 +1333,15 @@ impl Engine {
         self.inner.shared.acknowledge_unchanged()
     }
 
+    /// The writer slot, for a holder that may write: refused on a poisoned log, to a writer
+    /// that waited for the slot too. What it does before its commit (a file removed, a term
+    /// interned) would stand though the log refuses the commit.
+    fn admit_writer(&self) -> EngineResult<MutexGuard<'_, ()>> {
+        let slot = admit(&self.inner.writer, "writer")?;
+        self.check_writable()?;
+        Ok(slot)
+    }
+
     /// Starts a transaction, waiting for the writer slot. Dropping it without
     /// [`commit`](Transaction::commit) aborts it. On a read replica's engine its commit is
     /// refused ([`EngineError::ReplicaWrite`]).
@@ -1337,22 +1349,36 @@ impl Engine {
     /// Contract (here, for [`Self::bulk_load`] and for [`Self::rematerialisation`]): a Rayon
     /// pool thread never waits for the writer slot, whose holder runs parallel work on its
     /// caller's pool. On a pool thread that finds it held, this panics, naming
-    /// [`Self::try_transaction`], which returns [`EngineError::SlotBusy`] instead.
+    /// [`Self::try_transaction`], which returns [`EngineError::SlotBusy`] instead. So it does
+    /// on a poisoned log ([`EngineError::WalPoisoned`]).
     pub fn transaction(&self) -> Transaction<'_> {
         self.try_transaction()
-            .unwrap_or_else(|_| on_the_pool("try_transaction"))
+            .unwrap_or_else(|error| refused(error, "try_transaction"))
     }
 
     /// [`Self::transaction`], or [`EngineError::SlotBusy`] on a Rayon pool thread while the
-    /// writer slot is held.
+    /// writer slot is held, or [`EngineError::WalPoisoned`] once the log takes no more writes.
     pub fn try_transaction(&self) -> EngineResult<Transaction<'_>> {
-        let slot = admit(&self.inner.writer, "writer")?;
+        let slot = self.admit_writer()?;
         Ok(Transaction::new(&self.inner, Some(slot)))
     }
 
-    /// Opens a writer only if its slot is free, including outside the Rayon pool.
+    /// The writer slot for a change of the served version's record alone
+    /// ([`Transaction::install`]): the rules registered, a query setting. It reaches no file, so
+    /// a poisoned log doesn't refuse it, and a store that takes no more writes is still read
+    /// under its settings. A commit is refused there all the same. Every caller is named in the
+    /// workspace `clippy.toml`; on a Rayon pool thread, the contract of [`Self::transaction`].
+    pub fn transaction_for_record(&self) -> Transaction<'_> {
+        let slot =
+            admit(&self.inner.writer, "writer").unwrap_or_else(|_| on_the_pool("try_transaction"));
+        Transaction::new(&self.inner, Some(slot))
+    }
+
+    /// Opens a writer only if its slot is free and the log takes writes, including outside the
+    /// Rayon pool.
     pub fn transaction_if_idle(&self) -> Option<Transaction<'_>> {
         let slot = self.inner.writer.try_lock()?;
+        self.check_writable().ok()?;
         Some(Transaction::new(&self.inner, Some(slot)))
     }
 
@@ -1424,7 +1450,7 @@ impl Engine {
     /// ([`EngineError::ReplicaWrite`]) before anything is read, interned or spilled.
     pub fn try_bulk_load(&self, mode: BulkMode) -> EngineResult<BulkLoad<'_>> {
         self.inner.refuse_local_content()?;
-        let slot = admit(&self.inner.writer, "writer")?;
+        let slot = self.admit_writer()?;
         Ok(BulkLoad::new(&self.inner, slot, mode))
     }
 
@@ -1442,7 +1468,7 @@ impl Engine {
     /// ([`EngineError::ReplicaWrite`]) before anything is interned, computed or written.
     pub fn try_rematerialisation(&self) -> EngineResult<Rematerialisation<'_>> {
         self.inner.refuse_local_content()?;
-        let slot = admit(&self.inner.writer, "writer")?;
+        let slot = self.admit_writer()?;
         Ok(Rematerialisation::new(&self.inner, slot))
     }
 

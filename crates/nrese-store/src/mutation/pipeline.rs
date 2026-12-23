@@ -315,7 +315,8 @@ impl MutationPipeline {
             }
             #[cfg(test)]
             crate::service::hooks::run(&crate::service::hooks::AFTER_PREFLIGHT);
-            let tx = self.store.engine().transaction();
+            let tx = (self.store.engine().try_transaction())
+                .map_err(|error| store_error(error.into()))?;
             let held_since = trace_ql.then(std::time::Instant::now);
             let Some(rules) = &rules else {
                 break (tx, None, held_since);
@@ -326,12 +327,6 @@ impl MutationPipeline {
             }
             let entry = preparation.entry.lock();
             let covered = cached(&entry, ground_key(tx.base())).is_some();
-            if !covered {
-                self.store
-                    .engine()
-                    .check_writable()
-                    .map_err(|error| store_error(error.into()))?;
-            }
             if covered || self.store.config().replica || rayon::current_thread_index().is_some() {
                 break (tx, Some(entry), held_since);
             }

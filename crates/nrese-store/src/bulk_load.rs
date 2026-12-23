@@ -226,7 +226,7 @@ pub(crate) fn bulk_load(
         true => BulkMode::Replace,
         false => BulkMode::Append,
     };
-    let mut load = engine.bulk_load(mode);
+    let mut load = engine.try_bulk_load(mode)?;
     load.note_publication(run.publication.note(receipt));
     #[cfg(test)]
     crate::service::hooks::run(&crate::service::hooks::BEFORE_LOAD_READS);
