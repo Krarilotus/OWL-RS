@@ -88,7 +88,8 @@ impl MutationPipeline {
     /// The write path of `store` under `reasoner`'s rules, the inferences brought in line with
     /// them first ([`StoreService::settle_inferences`]): how a program that embeds the store
     /// opens it. After a write that didn't finish, or a change of rules, that is a rebuild, and
-    /// its error (the process's memory limit, say) is returned.
+    /// its error (the process's memory limit, say) is returned. A store has one pipeline at a
+    /// time: opening another replaces its rules and mode.
     pub fn open(store: Arc<StoreService>, reasoner: Arc<ReasonerService>) -> StoreResult<Self> {
         store.settle_inferences(reasoner.config())?;
         Ok(Self::new(store, reasoner))

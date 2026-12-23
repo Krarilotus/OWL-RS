@@ -2261,8 +2261,16 @@ impl StoreService {
     /// pipeline running the reasoner's `owl2-dl` mode registers it, and whether user rules
     /// run with it. Registered again as it is, the mode's word on a state with violations stays.
     pub fn use_dl(&self, active: bool, user_rules: bool) {
-        // The writer slot covers the mode change and installation of its record.
+        self.use_dl_where(active, user_rules, || true);
+    }
+
+    /// [`Self::use_dl`] where the inferences `fit` it, else nothing; which it was.
+    fn use_dl_where(&self, active: bool, user_rules: bool, fit: impl FnOnce() -> bool) -> bool {
+        // The writer slot covers the question, the mode change and installation of its record.
         let tx = self.engine.transaction();
+        if !fit() {
+            return false;
+        }
         let judged = active && self.dl.active() && self.dl.user_rules() == user_rules;
         self.dl.set_active(active, user_rules);
         // The record with the mode's route: on, no QL rewriting (the bounds give the answers
@@ -2283,6 +2291,7 @@ impl StoreService {
             },
             None,
         );
+        true
     }
 
     /// The `owl2-dl` mode's state.
@@ -4195,17 +4204,19 @@ impl StoreService {
         &self,
         reasoning: &nrese_reasoner::ReasonerConfig,
     ) -> StoreResult<SettledInferences> {
-        let settled = match &reasoning.materialised_program() {
+        let program = &reasoning.materialised_program();
+        let current = |program| self.reasoning_is_current(program);
+        let fit = || self.config.replica || program.as_ref().is_some_and(current);
+        let fits = self.use_dl_where(reasoning.mode().is_dl(), reasoning.rules.is_some(), fit);
+        Ok(match program {
             _ if self.config.replica => SettledInferences::Replica,
-            Some(program) if self.reasoning_is_current(program) => SettledInferences::Current,
+            Some(_) if fits => SettledInferences::Current,
             Some(program) => {
                 self.rematerialise(program)?;
                 SettledInferences::Rebuilt
             }
             None => SettledInferences::Cleared(self.clear_inferred()?),
-        };
-        self.use_dl(reasoning.mode().is_dl(), reasoning.rules.is_some());
-        Ok(settled)
+        })
     }
 
     /// Replaces the inferred stack with `program`'s closure over the asserted data, as one
