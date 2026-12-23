@@ -7,6 +7,8 @@ use nrese_rdf::{GraphName, Literal, NamedNode, Quad, Term};
 use nrese_sparql::{GraphAccess, QueryOptions, QueryResults, evaluate_query, explain_query};
 use nrese_sparql_syntax::SparqlParser;
 
+use crate::native_differential_tests::Rng;
+
 const EX: &str = "http://example.com/";
 const PREFIXES: &str = "PREFIX bds: <http://www.bigdata.com/rdf/search#> \
                         PREFIX text: <http://jena.apache.org/text#> \
@@ -1691,4 +1693,212 @@ fn a_search_holds_the_subjects_of_a_literal_once() {
         let got = rows_within(&engine, bytes, &format!("ASK {{ {body} }}"));
         assert_eq!(got, Ok(vec![vec![holds.to_owned()]]), "{body}");
     }
+}
+
+/// What ties the two searches of a drawn query: a statement between their subjects, a chain
+/// of two, one subject, a `BIND`, one rank variable, or nothing. Not a path or a `VALUES` row:
+/// the basic graph pattern with both searches is evaluated before either is seen, so their
+/// matches are paired whole.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Tie {
+    Statement,
+    Chain,
+    Subject,
+    Bind,
+    Rank,
+    Nothing,
+}
+
+/// A drawn query's data, text, answers where the drawing knows them, and how many subjects
+/// its searches match.
+struct Drawn {
+    engine: Engine,
+    query: String,
+    want: Option<Vec<Vec<String>>>,
+    hits: usize,
+    shape: String,
+}
+
+/// Two searches, or three, whose subjects are `a0`, `a1`, … and `b0`, `b1`, …, tied by `tie`:
+/// few or many subjects a side, over one literal, three, or one each. Every subject has
+/// statements of the tie's properties that lead nowhere, so none is rare, and a few lead
+/// from one side to the other. Of a tie's `round`s, every other is under `GRAPH ?g` where
+/// the tie can be, and half have many subjects a side with a literal each: many matches
+/// before a subject is known.
+fn drawn(rng: &mut Rng, tie: Tie, round: usize) -> Drawn {
+    let few = matches!(tie, Tie::Nothing);
+    let sizes: &[u64] = if few { &[1, 3, 20] } else { &[1, 3, 300, 300] };
+    let many = round % 4 < 2;
+    let sides = [(); 2].map(|()| match many {
+        true => sizes[sizes.len() - 1],
+        false => *rng.pick(sizes),
+    });
+    let literals = sides.map(|n| match many || tie == Tie::Rank {
+        true => n,
+        false => *rng.pick(&[1, 3, n]),
+    });
+    let in_graph =
+        matches!(tie, Tie::Statement | Tie::Chain | Tie::Subject) && round.is_multiple_of(2);
+    let third = rng.below(4) == 0;
+    let graph: GraphName = match in_graph {
+        true => ex("g").into(),
+        false => GraphName::DefaultGraph,
+    };
+    let mut quads = Vec::new();
+    let mut state = |s: String, p: &str, o: Term| {
+        quads.push(Quad::new(ex(&s), ex(p), o, graph.clone()));
+    };
+    // The one subject both sides have, where the tie is one: the first of each.
+    let one = matches!(tie, Tie::Subject | Tie::Bind);
+    let right = |i: u64| match one && i == 0 {
+        true => "a0".to_owned(),
+        false => format!("b{i}"),
+    };
+    for i in 0..sides[0] {
+        let text = format!("alpha {}", i % literals[0]);
+        state(
+            format!("a{i}"),
+            "p",
+            Literal::new_simple_literal(text).into(),
+        );
+        state(format!("a{i}"), "link", ex(&format!("n{i}")).into());
+        if i < 2 {
+            state(
+                format!("a{i}"),
+                "r",
+                Literal::new_simple_literal("gamma").into(),
+            );
+        }
+    }
+    for i in 0..sides[1] {
+        let text = format!("beta {}", i % literals[1]);
+        state(right(i), "q", Literal::new_simple_literal(text).into());
+        let step = if tie == Tie::Chain { "next" } else { "link" };
+        state(format!("m{i}"), step, ex(&right(i)).into());
+    }
+    let mut pairs: Vec<(u64, u64)> = Vec::new();
+    match tie {
+        Tie::Subject | Tie::Bind => pairs.push((0, 0)),
+        Tie::Rank => {}
+        Tie::Nothing => {
+            pairs.extend((0..sides[0]).flat_map(|a| (0..sides[1]).map(move |b| (a, b))));
+        }
+        _ => pairs.extend((0..sides[0].min(sides[1]).min(1 + rng.below(3))).map(|i| (i, i))),
+    }
+    for &(a, b) in &pairs {
+        match tie {
+            Tie::Statement => state(format!("a{a}"), "link", ex(&right(b)).into()),
+            Tie::Chain => {
+                state(format!("a{a}"), "link", ex(&format!("k{a}")).into());
+                state(format!("k{a}"), "next", ex(&right(b)).into());
+            }
+            _ => {}
+        }
+    }
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let mut tx = engine.transaction();
+    for quad in &quads {
+        tx.insert(quad.as_ref());
+    }
+    tx.commit().unwrap();
+    let mut search = |subject: &str, property: &str, word: &str, rank: &str| {
+        let own = format!("?{word}");
+        match tie == Tie::Rank || rng.below(2) == 0 {
+            true => format!("{own} bds:search \"{word}\"{rank} . {subject} ex:{property} {own} ."),
+            false => format!("{subject} text:query (ex:{property} \"{word}\") ."),
+        }
+    };
+    let rank = if tie == Tie::Rank {
+        " ; bds:rank ?rank"
+    } else {
+        ""
+    };
+    let first = search("?a", "p", "alpha", rank);
+    let second = search(
+        if tie == Tie::Subject { "?a" } else { "?b" },
+        "q",
+        "beta",
+        rank,
+    );
+    let more = match third {
+        true => search("?a", "r", "gamma", ""),
+        false => String::new(),
+    };
+    let between = match tie {
+        Tie::Statement => "?a ex:link ?b .".to_owned(),
+        Tie::Chain => "?a ex:link ?via . ?via ex:next ?b .".to_owned(),
+        Tie::Bind => "BIND(?a AS ?b)".to_owned(),
+        _ => String::new(),
+    };
+    let body = match tie {
+        Tie::Bind => format!("{first} {more} {between} {second}"),
+        _ => format!("{first} {second} {between} {more}"),
+    };
+    let body = if in_graph {
+        format!("GRAPH ?g {{ {body} }}")
+    } else {
+        body
+    };
+    let ends = if tie == Tie::Subject { "?a" } else { "?a ?b" };
+    let row = |&(a, b): &(u64, u64)| match tie {
+        Tie::Subject => vec![format!("a{a}")],
+        _ => vec![format!("a{a}"), right(b)],
+    };
+    pairs.retain(|&(a, _)| !third || a < 2);
+    let hits = sides[0] + sides[1] + if third { sides[0].min(2) } else { 0 };
+    Drawn {
+        engine,
+        query: format!("SELECT {ends} {{ {body} }}"),
+        want: (tie != Tie::Rank).then(|| sorted(pairs.iter().map(row).collect())),
+        hits: usize::try_from(hits).unwrap(),
+        shape: format!("{tie:?}, in a graph: {in_graph}, {sides:?} subjects over {literals:?}"),
+    }
+}
+
+/// Spec: a query of two or three text searches needs memory in proportion to the subjects
+/// they match and to its answer, whatever [`Tie`] they have: `PER_ROW` bytes each beside a fixed
+/// part. So no two searches' matches are paired whole while something still ties them. Its
+/// rows are those the drawing knows, and those of the evaluation without a limit.
+#[test]
+fn searches_need_memory_in_proportion_to_their_matches_and_answers() {
+    const PER_ROW: usize = 256;
+    const FIXED: usize = 64 << 10;
+    let ties = [
+        Tie::Statement,
+        Tie::Chain,
+        Tie::Subject,
+        Tie::Bind,
+        Tie::Rank,
+        Tie::Nothing,
+    ];
+    let mut rng = Rng::seeded(0x5ea2c4);
+    let mut wrong = Vec::new();
+    for case in 0..120 {
+        let tie = ties[case % ties.len()];
+        let drawn = drawn(&mut rng, tie, case / ties.len());
+        let free = QueryOptions {
+            as_written: true,
+            ..QueryOptions::default()
+        };
+        let free = sorted(rows(&drawn.engine, &drawn.query, &free));
+        let bytes = FIXED + PER_ROW * (drawn.hits + free.len());
+        let within = rows_within(&drawn.engine, bytes, &drawn.query).map(|rows| {
+            let local = |value: &String| value.trim_matches(['<', '>']).replace(EX, "");
+            sorted(
+                rows.iter()
+                    .map(|row| row.iter().map(local).collect())
+                    .collect(),
+            )
+        });
+        if drawn.want.as_ref().is_some_and(|want| *want != free) {
+            wrong.push(format!("ANSWER {}: {}", drawn.shape, drawn.query));
+        } else if within.as_ref() != Ok(&free) {
+            let got = within.map(|rows| rows.len());
+            wrong.push(format!(
+                "MEMORY {}, {bytes} bytes: {}: {got:?}",
+                drawn.shape, drawn.query
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{} of 120: {wrong:#?}", wrong.len());
 }
