@@ -1,8 +1,10 @@
 //! The upgrade of a store (`docs/ops/server-setup.md`, upgrading), stopped at each change it makes
 //! on disk, and each change refused.
 //!
-//! This binary has its own definitions of libc's functions that change files, so it sees every such call of the
-//! store, wherever it is made. It names no step of the upgrade: one added later is stopped too.
+//! This binary has its own definitions of the libc functions listed under `in_front_of_libc!`, so it sees each
+//! call of them, wherever the store makes it, and a step added later that uses them is stopped too.
+//! Not watched are the bytes of a copied file (`std::fs::copy`) and the removal of a directory with
+//! all in it (`std::fs::remove_dir_all`), which go by other functions.
 //! That needs a binary of its own, and Linux, whose names these are.
 #![cfg(all(target_os = "linux", target_env = "gnu"))]
 #![allow(clippy::disallowed_methods)] // an earlier version's literals
