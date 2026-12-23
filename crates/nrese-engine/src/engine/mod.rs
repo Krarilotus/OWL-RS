@@ -1165,7 +1165,7 @@ impl Engine {
     /// Opens (or creates) a durable engine in `dir`, recovering its last committed revision.
     /// The directory is locked for the lifetime of the engine.
     pub fn open(dir: impl AsRef<Path>, config: EngineConfig) -> EngineResult<Self> {
-        Self::open_under(dir.as_ref(), None, config, None)
+        Self::open_under(dir.as_ref(), None, config)
     }
 
     /// [`Self::open`] under `lock`, which the caller took on `dir` and under which it checked
@@ -1177,14 +1177,13 @@ impl Engine {
         config: EngineConfig,
         judge: Option<crate::Judge<'_>>,
     ) -> EngineResult<Self> {
-        Self::open_under(dir.as_ref(), Some(lock), config, judge)
+        Self::open_under(dir.as_ref(), Some((lock, judge)), config)
     }
 
     fn open_under(
         dir: &Path,
-        lock: Option<crate::StoreLock>,
+        lock: Option<(crate::StoreLock, Option<crate::Judge<'_>>)>,
         mut config: EngineConfig,
-        judge: Option<crate::Judge<'_>>,
     ) -> EngineResult<Self> {
         if config.replica {
             config.durability.format = crate::StoreFormat::Earlier;
@@ -1198,7 +1197,6 @@ impl Engine {
             config.durability,
             lock,
             false,
-            judge,
         )?;
         let version = recovered.version;
         dictionary.set_derived_dir(dir.join("derived"));

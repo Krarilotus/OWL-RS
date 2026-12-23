@@ -296,19 +296,18 @@ pub(crate) struct Recovered {
 impl Durable {
     /// Locks `root`, recovers checkpoint + WAL into `dictionary`, and opens the WAL for
     /// appending. The replay merges runs per `policy` within `compaction_memory`. Under `lock`,
-    /// the caller has locked `root` and checked it. `restoring`: a restore's replay, which
-    /// refuses a log with revisions missing. `judge` is asked with what was recovered before
-    /// anything but the lock file is written; its `false` ends the open
-    /// ([`EngineError::Refused`]).
+    /// the caller has locked `root` and checked it; the judge it may give is asked with what was
+    /// recovered before anything but the lock file is written, and its `false` ends the open
+    /// ([`EngineError::Refused`]). `restoring`: a restore's replay, which refuses a log with
+    /// revisions missing.
     pub(crate) fn open(
         root: &Path,
         dictionary: &std::sync::Arc<Dictionary>,
         policy: &CompactionPolicy,
         compaction_memory: Option<u64>,
         config: DurabilityConfig,
-        lock: Option<StoreLock>,
+        lock: Option<(StoreLock, Option<Judge<'_>>)>,
         restoring: bool,
-        judge: Option<Judge<'_>>,
     ) -> EngineResult<Recovered> {
         // Durably named, every level of it: commits acknowledged in it must
         // not lose the directory that holds them. A root found: its holders' syncs are left to
@@ -324,12 +323,12 @@ impl Durable {
         // Whether the open changes the store on disk: then what it changed, and the names
         // with it, are synced before it returns, as before.
         let mut changed = !found;
-        let lock = match lock {
-            Some(lock) => lock,
+        let (lock, judge) = match lock {
+            Some(locked) => locked,
             None => {
                 let lock = StoreLock::acquire(root)?;
                 check_unfinished_restore(root)?;
-                lock
+                (lock, None)
             }
         };
         let clock = std::time::Instant::now();
