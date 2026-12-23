@@ -212,7 +212,7 @@ pub(super) fn calls(pattern: &GraphPattern) -> (bool, bool, bool) {
         if let Node::Pattern(service @ GraphPattern::Service { name, silent, .. }) = node {
             any = true;
             required |= !silent && !super::vectors::is_search(name);
-            draws |= service.find(&mut pushdown::draw);
+            draws = draws || service.find(&mut pushdown::draw);
         }
         (required && draws).then_some(())
     });
