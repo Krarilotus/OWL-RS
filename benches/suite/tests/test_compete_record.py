@@ -78,6 +78,12 @@ class TheSameWork(unittest.TestCase):
         self.assertNotIn("data_alt", timed)
         self.assertEqual((timed["data"], timed["check"]), (case["data"], {"answer": "expect.answer"}))
 
+    def test_the_record_names_the_file_both_sides_read(self):
+        sides = Sides([("ok", 2.0, "consistent")], hermit=[("consistent", 30)])
+        case = {**DL, "systems": ["hermit:dl"], "data_alt": "another file"}
+        found = competed(case, 1, sides.run_case, sides.docker)[0]["comparisons"]["dl"]
+        self.assertEqual((found.get("data"), sides.cases[0]["data"]), (DL["data"], DL["data"]))
+
 
 class FailedStart(unittest.TestCase):
     def test_a_container_docker_refuses_to_start_keeps_docker_s_whole_error(self):
