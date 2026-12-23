@@ -2069,6 +2069,13 @@ impl<'a> Reader<'a> {
         if self.twice(node) || self.forms(node, &self.expression_forms()) {
             return None;
         }
+        if self.context.rdfs_datatypes.contains(&node) || self.has_type(node, v.owl_data_range) {
+            self.report(Diagnostic::Malformed {
+                node,
+                what: "a data range where a class expression belongs",
+            });
+            return None;
+        }
         for operator in set_operators {
             if let Some(operand) = self.one(node, operator) {
                 return self.set_operator(operator?, operand);
@@ -2905,10 +2912,11 @@ impl<'a> Reader<'a> {
             self.annotations += count;
             return Ok(());
         }
-        if !self.reified_main(node).is_some_and(|main| {
+        let annotates = self.reified_main(node).is_some_and(|main| {
             count(self.subjects.counter, |work| work.main_probes += 1);
             mains[&main]
-        }) {
+        });
+        if !annotates {
             self.report(Diagnostic::Malformed {
                 node,
                 what: "a reified axiom or annotation whose main triple is absent",
@@ -2918,16 +2926,43 @@ impl<'a> Reader<'a> {
         let group = self.subjects.rows(node);
         let rows = group.len();
         if rows != 0 {
+            // Whether it states an axiom or an assertion too, which isn't read.
+            let mut loses = false;
+            let axioms = [
+                v.rdfs_sub_class_of,
+                v.owl_equivalent_class,
+                v.owl_disjoint_with,
+                v.owl_disjoint_union_of,
+                v.owl_has_key,
+                v.rdfs_sub_property_of,
+                v.owl_property_chain_axiom,
+                v.owl_equivalent_property,
+                v.owl_property_disjoint_with,
+                v.rdfs_domain,
+                v.rdfs_range,
+                v.owl_same_as,
+                v.owl_different_from,
+            ];
             for &(p, o, _) in group {
                 poll.tick(1)?;
                 self.context.structural.insert([node, p, o]);
                 self.annotations += 1;
+                loses |= match is(p, v.rdf_type) {
+                    true => !self.types_no_individual(o),
+                    false => axioms.contains(&Some(p)),
+                };
                 // Its annotations' properties; its typing and roles are vocabulary.
                 if !is(p, v.rdf_type) && !self.is_vocabulary(p) {
                     self.annotation_uses.insert(p);
                 }
             }
             reifications.insert(node, rows);
+            if annotates && loses {
+                self.report(Diagnostic::Malformed {
+                    node,
+                    what: "an axiom on an annotation's node, not read",
+                });
+            }
         }
         Ok(())
     }
@@ -3206,7 +3241,20 @@ impl<'a> Reader<'a> {
             }
             return;
         }
-        let header = [
+        if self.types_no_individual(o) {
+            self.annotations += 1;
+            return;
+        }
+        if let Some(class) = self.class(o) {
+            self.add(Axiom::ClassAssertion(class, s), triple);
+        }
+    }
+
+    /// Whether `rdf:type class` says nothing of its subject as an individual or a property: a
+    /// declaration, or the type of a header, an expression, a list or an axiom's node.
+    fn types_no_individual(&self, class: Term) -> bool {
+        let v = self.v;
+        [
             v.owl_ontology,
             v.owl_restriction,
             v.owl_all_disjoint_classes,
@@ -3221,14 +3269,9 @@ impl<'a> Reader<'a> {
             // semantics (a property is typed by its declaration or its use).
             v.rdf_property,
             v.rdf_list,
-        ];
-        if header.iter().any(|&c| is(o, c)) {
-            self.annotations += 1;
-            return;
-        }
-        if let Some(class) = self.class(o) {
-            self.add(Axiom::ClassAssertion(class, s), triple);
-        }
+        ]
+        .contains(&Some(class))
+            || (self.declaration_kinds.iter()).any(|&(kind, _)| is(class, kind))
     }
 
     fn is_vocabulary(&self, predicate: Term) -> bool {
