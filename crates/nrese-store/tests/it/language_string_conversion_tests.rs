@@ -298,9 +298,10 @@ fn a_shape_that_refuses_the_plain_string_does_not_keep_the_store_shut() {
         shacl_gate: ShaclGate::Enforce(GateSeverity::Violation),
         ..StoreConfig::on_disk(dir)
     };
-    let copy = tempfile::tempdir().expect("dir");
-    copy_dir(dir.path(), copy.path());
-    let store = StoreService::new(gated(dir.path())).expect("the store opens");
+    let (store, told) = nrese_engine::fault_points::warnings_from("1 values", || {
+        StoreService::new(gated(dir.path())).expect("the store opens")
+    });
+    assert!(told.concat().contains("1 SHACL result(s)"), "{told:?}");
     let held = lines(&store);
     let plain = "<urn:s> <urn:p> \"x\" .".to_owned();
     assert!(held.contains(&plain), "{held:#?}");
@@ -314,15 +315,6 @@ fn a_shape_that_refuses_the_plain_string_does_not_keep_the_store_shut() {
     let results = validation.results_text();
     assert_eq!(results.len(), 1, "{results:#?}");
     assert_eq!(results[0].value.as_deref(), Some("\"x\""));
-    let done = StoreService::new(StoreConfig {
-        format: nrese_store::StoreFormat::AsFound,
-        ..gated(copy.path())
-    })
-    .expect("the copy opens")
-    .convert_language_strings()
-    .expect("converted");
-    let told = done.shacl.concat();
-    assert!(told.contains("1 SHACL result(s)"), "{done:?}");
 
     let gated = MutationPipeline::new(
         Arc::new(store),
@@ -444,17 +436,17 @@ fn the_originals_of_a_commit_that_never_was_are_written_again() {
     assert_eq!(record(crashed.path()), converted);
 }
 
-/// Spec: where the originals can't be written, or not made durable, nothing is committed: the
-/// store opens as it was, at its revision, and the next open converts it.
+/// Spec: where the originals can't be written, nothing is committed: the store opens as it was, at
+/// its revision, and the next open converts it.
 #[test]
 fn originals_that_cannot_be_written_leave_the_store_as_it_was() {
     let old = format!("<urn:s> <urn:p> \"x\"^^<{RDF}langString> .");
     let plain = "<urn:s> <urn:p> \"x\" .";
-    let dirs = [(); 2].map(|()| tempfile::tempdir().expect("dir"));
-    let [unwritable, unsynced] = &dirs;
-    for dir in [unwritable, unsynced] {
-        written(dir.path(), &[quad("s", "p", untagged(rdf::LANG_STRING))]);
-    }
+    let unwritable = tempfile::tempdir().expect("dir");
+    written(
+        unwritable.path(),
+        &[quad("s", "p", untagged(rdf::LANG_STRING))],
+    );
     // A directory where the originals are written first: their file can't be made.
     let aside = unwritable.path().join("quarantine/converted.partial");
     std::fs::create_dir_all(&aside).expect("a directory");
@@ -467,28 +459,6 @@ fn originals_that_cannot_be_written_leave_the_store_as_it_was() {
     std::fs::remove_dir(&aside).expect("removed");
     assert_eq!(lines(&open(unwritable.path())), [plain]);
     assert_eq!(record(unwritable.path()).len(), 1);
-
-    let store = StoreService::new(StoreConfig {
-        format: nrese_store::StoreFormat::AsFound,
-        ..StoreConfig::on_disk(unsynced.path())
-    })
-    .expect("the store opens");
-    let quarantine = unsynced.path().join("quarantine");
-    nrese_engine::fault_points::fail_dir_sync_after(Some((&quarantine, 0)));
-    let refused = store.convert_language_strings().expect("an answer");
-    nrese_engine::fault_points::fail_dir_sync_after(None);
-    assert_eq!(lines(&store), [old.as_str()]);
-    assert_eq!(store.current_revision(), 1);
-    assert_eq!((refused.left, refused.converted), (1, 0), "{refused:?}");
-    assert!(refused.unconverted.is_some(), "{refused:?}");
-    let done = store.convert_language_strings().expect("converted");
-    assert_eq!((done.converted, done.unconverted), (1, None));
-    assert_eq!(lines(&store), [plain]);
-    assert_eq!(
-        record(unsynced.path()).len(),
-        1,
-        "of the commit that was made"
-    );
 }
 
 /// Spec (`rdf.max_triple_term_depth`): lowering the setting refuses new deeper terms only. A

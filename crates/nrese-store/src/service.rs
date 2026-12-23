@@ -787,6 +787,9 @@ impl StoreService {
             (config.mode == StoreMode::OnDisk).then_some(config.data_dir.as_path()),
             before,
         )?;
+        if config.mode == StoreMode::OnDisk {
+            crate::language_strings::settle_originals(&config.data_dir, before)?;
+        }
         let preloaded_ontology = preload_ontology(&engine, &config)?;
         let ql_mode = config.ql_rewriting;
         let outside_profile = config.dl.outside_profile;
@@ -878,7 +881,7 @@ impl StoreService {
         } else if service.engine.needs_conversion() {
             // Its shapes parse as deep as the kept ones, below.
             let width = rayon::current_num_threads();
-            let done = on_stack(width, || service.convert_language_strings())??;
+            let done = on_stack(width, || service.make_plain())??;
             tracing::warn!("{done}");
             if done.converted > 0 {
                 // Closed and opened again, which raises it. The new open asks for itself: between

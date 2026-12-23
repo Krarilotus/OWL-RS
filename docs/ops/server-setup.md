@@ -411,8 +411,9 @@ versions can't open it after that:** take the copy in step 1 before it.
   `print-query` leave a store in the format it has.
 - If the memory doesn't hold the change, or the disk its originals, the store opens as it was and
   the log says why; the next start tries again. A conversion too large for one commit is made in
-  several. If one after the first fails, the server stops with the cause, and the next start
-  goes on from there.
+  several. Once one of them is made, the store opens only when the rest is too: until then the
+  server doesn't start, or, for a repository other than the default one, runs on without it. The log
+  names the cause, and the next start goes on from there.
 - A store with a checkpoint of a format before 9, which only development builds wrote, opens as it
   is and is brought over by the first start after its next checkpoint.
 

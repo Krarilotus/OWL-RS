@@ -345,7 +345,8 @@ pub fn place_image(
         )));
     }
     // Nor another store's originals for this one's.
-    if crate::language_strings::has_originals(data_dir) {
+    let left = crate::language_strings::settle_originals(data_dir, u64::MAX);
+    if left.map_err(|e| io(e, data_dir))? {
         return Err(StoreError::Configuration(format!(
             "{} keeps the originals of a removed store's conversion (quarantine/converted-*): \
              move them away, or restore into an empty data directory",

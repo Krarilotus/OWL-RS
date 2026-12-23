@@ -95,7 +95,6 @@ pub use image_backup::{
     ImageManifest, prune_wal_archive, read_manifest, restore_image, restore_until,
     restore_until_within,
 };
-pub use language_strings::LanguageStringConversion;
 pub use mutation::{
     DeltaPlanner, MutationCommand, MutationCommitReport, MutationError, MutationKind,
     MutationPipeline, MutationReject, MutationTicket, ReasoningRunRecord, RejectAttribution,

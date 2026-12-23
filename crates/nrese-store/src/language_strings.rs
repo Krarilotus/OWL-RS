@@ -1,11 +1,12 @@
 //! The language strings without a language that a store of an earlier version may hold,
 //! `"x"^^rdf:langString` and `"x"^^rdf:dirLangString`: no literals (RDF 1.2 Concepts §3.3).
-//! [`StoreService::convert_language_strings`] makes them plain strings; the open that raises a
-//! store to the new format ([`crate::StoreFormat`]) calls it first, once in the store's life.
+//! `StoreService::make_plain` makes them plain strings; the open that raises a store to the new
+//! format ([`crate::StoreFormat`]) calls it first, once in the store's life.
 //!
 //! What each changed statement was is kept in `quarantine/converted-<revision>-<time>.jsonl` of
-//! the data directory, one [`Entry`] a line, on disk before the commit of that revision. Nothing
-//! replaces or removes such a file: after a crash or a failed try, two can list one statement.
+//! the data directory, one [`Entry`] a line, on disk before the commit of that revision. The next
+//! open removes a file whose commit never was. The others stay: beside a store that isn't raised
+//! yet, they say that its conversion has begun.
 //! These statements aren't quarantined: the quarantine lists only its loads' files.
 
 use std::fmt;
@@ -37,7 +38,7 @@ struct Entry {
     joined: bool,
 }
 
-/// What [`StoreService::convert_language_strings`] did; its `Display` tells an operator.
+/// What the conversion did; its `Display` tells an operator.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LanguageStringConversion {
     /// The values that are plain strings now: literals, and triple terms that hold one.
@@ -97,20 +98,24 @@ impl StoreService {
     /// Makes every language string without a language a plain string, in one commit that no gate
     /// refuses, or in several where one would be larger than the log a store writes between two
     /// checkpoints ([`crate::StoreConfig::checkpoint_after_wal_bytes`], from 1 MiB to 64 MiB, by
-    /// which a commit's memory is bounded). The inferences are to be derived again after it, as after a bulk load. Where the memory
-    /// doesn't hold the first commit's change, the disk doesn't hold its originals or the shapes
-    /// can't be read, nothing changes and the answer says why; a later refusal, and any failure
-    /// of a commit, is an error, and calling it again goes on from there. Refused on a replica,
-    /// which takes the change from its primary's log; nothing in a store in memory, which no
-    /// earlier version wrote.
-    pub fn convert_language_strings(&self) -> StoreResult<LanguageStringConversion> {
+    /// which a commit's memory is bounded). The inferences are to be derived again after it, as after
+    /// a bulk load. Where the memory doesn't hold the first commit's change, the disk doesn't hold
+    /// its originals or the shapes can't be read, nothing changes and the answer says why. A
+    /// refusal after a commit, this call's or an earlier one's, and any failure of a commit, is
+    /// an error, and the next open goes on from there. Refused on a replica, which gets the
+    /// change with a new image; nothing in a store in memory, which no earlier version wrote.
+    pub(crate) fn make_plain(&self) -> StoreResult<LanguageStringConversion> {
         self.refuse_on_replica()?;
         let mut done = LanguageStringConversion::default();
         let mut more = self.config().mode == StoreMode::OnDisk;
+        let settled = || settle_originals(&self.config().data_dir, self.current_revision());
+        let begun = more && settled()?;
         while more {
             more = match self.convert_piece(&mut done) {
                 Ok(more) => more,
-                Err((false, why)) if done.originals.is_empty() => {
+                Err((false, why)) if !begun && done.originals.is_empty() => {
+                    // Later commits aren't this one's; a file that stays says too much, no less.
+                    let _ = settled();
                     return Ok(LanguageStringConversion {
                         left: self.untagged_language_strings(),
                         unconverted: Some(why.to_string()),
@@ -120,8 +125,7 @@ impl StoreService {
                 Err((_, why)) => {
                     return Err(StoreError::Configuration(format!(
                         "making language strings without a language plain strings stopped part \
-                         way, after {} commits: {why}. The next start goes on from there",
-                        done.originals.len()
+                         way: {why}. The next start goes on from there"
                     )));
                 }
             };
@@ -259,31 +263,47 @@ impl StoreService {
     }
 }
 
-/// Names the originals written `aside` for the commit of `revision`, durably, by a name no file
-/// has. The caller holds the writer slot, so no other conversion takes it meanwhile.
+/// Names the originals written `aside` for the commit of `revision`, durably. No commit of that
+/// revision was made, so no file of one is there ([`settle_originals`]).
 fn place(aside: &Path, revision: u64) -> io::Result<PathBuf> {
     let dir = aside.parent().expect("in the data directory");
     let time = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
-    let stem = format!("converted-{revision:020}-{}", time.as_millis());
-    let mut placed = dir.join(format!("{stem}.jsonl"));
-    let mut taken = 0;
-    while placed.try_exists()? {
-        taken += 1;
-        placed = dir.join(format!("{stem}-{taken}.jsonl"));
-    }
+    let name = format!("converted-{revision:020}-{}.jsonl", time.as_millis());
+    let placed = dir.join(name);
     nrese_engine::place::rename(aside, &placed)?;
     nrese_engine::place::sync_dir(dir)?;
     Ok(placed)
 }
 
-/// Whether `data_dir` holds originals of a conversion.
-pub(crate) fn has_originals(data_dir: &Path) -> bool {
-    fs::read_dir(data_dir.join(DIR)).is_ok_and(|files| {
-        let mut names = files.flatten().map(|file| file.file_name());
-        names.any(|name| name.to_string_lossy().starts_with("converted-"))
-    })
+/// Whether `data_dir` holds originals of a commit up to revision `reached`, the store's. Those of a
+/// later one are of a commit that never was: they are removed, durably.
+pub(crate) fn settle_originals(data_dir: &Path, reached: u64) -> io::Result<bool> {
+    let dir = data_dir.join(DIR);
+    let files = match fs::read_dir(&dir) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        files => files?,
+    };
+    let (mut kept, mut removed) = (false, false);
+    for file in files {
+        let path = file?.path();
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let revision = name
+            .strip_prefix("converted-")
+            .and_then(|rest| rest.split('-').next());
+        match revision.map(str::parse::<u64>) {
+            Some(Ok(revision)) if revision > reached => {
+                fs::remove_file(&path)?;
+                removed = true;
+            }
+            revision => kept |= revision.is_some(),
+        }
+    }
+    if removed {
+        nrese_engine::place::sync_dir(&dir)?;
+    }
+    Ok(kept)
 }
 
 #[cfg(test)]

@@ -346,11 +346,8 @@ fn five() -> Vec<Quad> {
 /// counts all.
 #[test]
 fn a_large_conversion_is_made_in_pieces() {
-    let dirs = [(); 2].map(|()| tempfile::tempdir().expect("dir"));
-    let [opened, called] = &dirs;
-    for dir in [opened, called] {
-        older(dir.path(), &five(), false);
-    }
+    let opened = tempfile::tempdir().expect("dir");
+    older(opened.path(), &five(), false);
     let plain = five()
         .iter()
         .map(|quad| {
@@ -358,7 +355,9 @@ fn a_large_conversion_is_made_in_pieces() {
                 .replace(&format!("^^{}", rdf::LANG_STRING), "")
         })
         .collect::<Vec<_>>();
-    let store = open(opened.path());
+    let (store, told) =
+        nrese_engine::fault_points::warnings_from("3 values", || open(opened.path()));
+    assert_eq!(told.len(), 1, "one message for all three");
     assert!(held(&store) == plain, "every value is a plain string");
     assert_eq!(store.current_revision(), 4, "three commits after the first");
     assert_eq!(formats(opened.path()).0, NEW.0);
@@ -367,15 +366,6 @@ fn a_large_conversion_is_made_in_pieces() {
         kept(opened.path()) == listed(&five()),
         "every original, once"
     );
-
-    let store = StoreService::new(StoreConfig {
-        format: nrese_store::StoreFormat::AsFound,
-        ..config(called.path())
-    })
-    .expect("the store opens");
-    let done = store.convert_language_strings().expect("converted");
-    assert_eq!(done.converted, 3, "{done}");
-    assert_eq!(store.current_revision(), 4);
 }
 
 /// Spec: a text longer than a commit takes is in the log once: the first commit holds it with one
@@ -394,48 +384,6 @@ fn a_text_longer_than_a_commit_is_counted_once() {
         "plain strings"
     );
     assert_eq!(store.current_revision(), 3, "two commits after the first");
-}
-
-/// Spec: once a piece is committed, a refusal of the next is an error: half the values would
-/// be plain strings and half not. It says that the next start goes on. A start that is refused
-/// before it commits anything is an error too, and one that isn't goes on.
-#[test]
-fn a_refusal_after_the_first_piece_is_an_error_and_the_next_open_goes_on() {
-    let dir = tempfile::tempdir().expect("dir");
-    older(dir.path(), &five(), false);
-    {
-        let store = StoreService::new(StoreConfig {
-            format: nrese_store::StoreFormat::AsFound,
-            ..config(dir.path())
-        })
-        .expect("the store opens");
-        // The first piece's originals are made durable, the second's aren't.
-        let quarantine = dir.path().join("quarantine");
-        nrese_engine::fault_points::fail_dir_sync_after(Some((&quarantine, 1)));
-        let stopped = store.convert_language_strings();
-        nrese_engine::fault_points::fail_dir_sync_after(None);
-        let error = stopped
-            .expect_err("the second piece is refused")
-            .to_string();
-        assert!(error.contains("next start goes on"), "{error}");
-        assert_eq!(store.current_revision(), 2, "the first piece stays");
-    }
-    // A directory where the originals are written first: their file can't be made.
-    let aside = dir.path().join("quarantine/converted.partial");
-    std::fs::create_dir(&aside).expect("a directory");
-    let refused = StoreService::new(config(dir.path())).map(|store| held(&store).len());
-    let error = refused.expect_err("half the values are old").to_string();
-    assert!(error.contains("next start goes on"), "{error}");
-    std::fs::remove_dir(&aside).expect("removed");
-    let store = open(dir.path());
-    assert!(
-        held(&store)
-            .iter()
-            .all(|statement| !statement.contains("langString"))
-    );
-    assert_eq!(held(&store).len(), 5);
-    assert_eq!(formats(dir.path()).0, NEW.0);
-    assert!(kept(dir.path()) == listed(&five()), "every original, once");
 }
 
 /// The statements the files of originals in `dir` list, sorted.

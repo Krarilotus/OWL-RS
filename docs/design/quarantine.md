@@ -119,8 +119,9 @@ the commit of that revision changed when it made the store's language strings wi
 language plain ones ([limits](../limits.md#language-datatypes)). A line has `was` and `now`, whole
 statements in N-Quads, the `reason`, and `joined` where the store held `now` already; lines with
 one `now` became one statement. The file is written aside, synced and named before the commit is
-made, and nothing replaces or removes it: after a crash or a failed try, a later file can list the
-same statements again. Neither image backups nor replicas carry it: archive it with them.
+made. If that commit never was, after a crash or a failed try, the next open removes the file; the
+others stay. While a store isn't in the new format yet, such a file says that a part of it is
+converted, and the store opens only once the rest is. Neither image backups nor replicas carry it: archive it with them.
 
 Both survive restarts; checkpoints and the WAL don't touch them. Image backups and
 restores carry the engine's files only, as for the namespaces: a restored store starts
