@@ -2,7 +2,10 @@
 //!
 //! Segments live in `<dir>/wal/` and are named after the revision of their first record
 //! (`00000000000000000042.wal`), so a segment's revision range ends where the next one
-//! starts. Only the newest segment is appended to.
+//! starts. Only the newest segment is appended to. A new one is named after every one there,
+//! also where a log restored with revisions missing starts late: so it replaces none that holds
+//! a record, and a segment's records all come before the next one's name, which is what every
+//! reader of the names relies on.
 //!
 //! With archiving, the segments a checkpoint covers move to `<dir>/wal-archive/` instead of
 //! being deleted: with an image backup they replay a store to any later revision
@@ -287,22 +290,29 @@ impl Wal {
             }
         }
         // The newest segment is appended to if it is of the format written now; otherwise
-        // (a store from before version 6) a new segment starts.
-        let newest = list_segments(dir)?.pop().filter(|(_, path)| {
+        // (a store from before version 6) a new segment starts, after it, or in its place where
+        // it holds no record.
+        let newest = list_segments(dir)?.pop();
+        let written_now = |path: &Path| {
             let mut head = [0u8; 8];
             File::open(path)
                 .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut head))
                 .is_ok_and(|()| &head == magic)
-        });
+        };
         let (first_revision, active, active_bytes) = match newest {
-            Some((first_revision, path)) => {
+            Some((first_revision, path)) if written_now(&path) => {
                 let mut file = OpenOptions::new().append(true).open(&path)?;
                 let len = file.seek(SeekFrom::End(0))?;
                 (first_revision, file, len)
             }
-            None => {
-                let file = create_segment(dir, next_revision, magic)?;
-                (next_revision, file, SEGMENT_MAGIC.len() as u64)
+            older => {
+                let mut first = next_revision;
+                if let Some((name, path)) = older {
+                    let holds = fs::metadata(path)?.len() > SEGMENT_MAGIC.len() as u64;
+                    first = first.max(name.saturating_add(u64::from(holds)));
+                }
+                let file = create_segment(dir, first, magic)?;
+                (first, file, SEGMENT_MAGIC.len() as u64)
             }
         };
         Ok(Self {
@@ -420,8 +430,9 @@ impl Wal {
     }
 
     /// Starts a new segment for the records from `next_revision` on (a lower bound: a bulk
-    /// load rotates before it knows whether it commits). No-op if the active segment is
-    /// still empty; refused once the log is poisoned.
+    /// load rotates before it knows whether it commits), named after it, or after the active
+    /// segment where that has the name or a later one. No-op if the active segment is still
+    /// empty; refused once the log is poisoned.
     ///
     /// A failure that leaves the log as it was is only returned. One that leaves its state
     /// unknown poisons it: the active segment's sync (its records may not be on disk), or a
@@ -439,21 +450,19 @@ impl Wal {
         }
         #[cfg(test)]
         super::fault::check(&super::fault::FAIL_ROTATE, "rotation")?;
+        let first = next_revision.max(self.active_first_revision.saturating_add(1));
         self.poisoned = true;
         self.active.sync_all()?;
-        match create_segment(&self.dir, next_revision, self.magic) {
+        match create_segment(&self.dir, first, self.magic) {
             Ok(file) => {
                 self.active = file;
-                self.active_first_revision = next_revision;
+                self.active_first_revision = first;
                 self.active_bytes = SEGMENT_MAGIC.len() as u64;
                 self.poisoned = false;
                 Ok(())
             }
             Err(error) => {
-                self.poisoned = !matches!(
-                    segment_path(&self.dir, next_revision).try_exists(),
-                    Ok(false)
-                );
+                self.poisoned = !matches!(segment_path(&self.dir, first).try_exists(), Ok(false));
                 Err(error)
             }
         }

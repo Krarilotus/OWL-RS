@@ -1858,6 +1858,7 @@ fn store_directories_are_made_through_the_placement_owner() {
         "nrese-engine/src/durability/checkpoint.rs",
         "nrese-store/src/image_backup.rs",
         "nrese-store/src/catalog.rs",
+        "nrese-store/src/removal.rs",
         "nrese-store/src/metadata.rs",
         "nrese-server/src/replication.rs",
         "nrese-server/src/http/admin_dataset.rs",
@@ -1866,9 +1867,6 @@ fn store_directories_are_made_through_the_placement_owner() {
         "nrese-store/src/quarantine.rs",
         "nrese-store/src/service.rs",
     ];
-    // A rename recovery doesn't read: the catalogue moves a removed repository aside to delete
-    // it (a lost move leaves it to its tombstone, which is synced).
-    let exempt = ["std::fs::rename(&dir, &trash)"];
     let mut found = Vec::new();
     for file in files {
         let text = std::fs::read_to_string(crates.join(file)).unwrap();
@@ -1894,7 +1892,7 @@ fn store_directories_are_made_through_the_placement_owner() {
                 && !["tmp", "temporary", "staged", "partial", "placing"]
                     .iter()
                     .any(|temporary| line.contains(temporary));
-            if (makes || writes) && !exempt.iter().any(|exempt| line.contains(exempt)) {
+            if makes || writes {
                 found.push(format!("{file}:{}: {}", n + 1, line.trim()));
             }
         }

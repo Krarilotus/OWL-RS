@@ -1183,6 +1183,7 @@ impl Engine {
             config.compaction_memory,
             config.durability,
             lock,
+            false,
         )?;
         let version = recovered.version;
         dictionary.set_derived_dir(dir.join("derived"));

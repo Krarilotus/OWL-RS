@@ -50,23 +50,31 @@ impl From<WriteError> for crate::StoreError {
 /// beside it, synced, renamed over `file`, and the directory synced ([`nrese_engine::place`]).
 /// A path that can't be named refuses the write before anything is written.
 pub(crate) fn write(file: &Path, bytes: &[u8]) -> Result<(), WriteError> {
+    let mut staged = file.as_os_str().to_owned();
+    staged.push(STAGING);
+    write_staged(file, Path::new(&staged), bytes)
+}
+
+/// [`write`], staged at `staged` (beside `file`): for a file whose name plus [`STAGING`] can be
+/// another's final name (a removal's mark, `crate::removal`).
+pub(crate) fn write_staged(file: &Path, staged: &Path, bytes: &[u8]) -> Result<(), WriteError> {
     let dir = file.parent().unwrap_or_else(|| Path::new("."));
     name(dir).map_err(|error| WriteError {
         error,
         renamed: false,
     })?;
-    let mut staged = file.as_os_str().to_owned();
-    staged.push(STAGING);
-    let staged = std::path::PathBuf::from(staged);
     let result = (|| {
-        let mut out = File::create(&staged)?;
+        // Unlinked, never written through (it may be a link to another file); what can't be
+        // unlinked makes `create_new` fail here, before the rename.
+        let _ = fs::remove_file(staged);
+        let mut out = File::create_new(staged)?;
         out.write_all(bytes)?;
         out.sync_all()?;
         drop(out);
-        nrese_engine::place::rename(&staged, file)
+        nrese_engine::place::rename(staged, file)
     })();
     if let Err(error) = result {
-        let _ = fs::remove_file(&staged);
+        let _ = fs::remove_file(staged);
         return Err(WriteError {
             error,
             renamed: false,
@@ -92,6 +100,10 @@ pub(crate) fn remove(file: &Path) -> std::io::Result<()> {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
+    }
+    #[cfg(test)]
+    if tests::FAIL_SYNC_AFTER_REMOVE.get() {
+        return Err(std::io::Error::other("sync failed (a test's)"));
     }
     sync_dir(dir)
 }
@@ -136,6 +148,9 @@ pub(crate) mod tests {
         pub(crate) static FAIL_DIR_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// Makes this thread's removals fail: a test's held or protected file.
         pub(crate) static FAIL_REMOVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Makes the sync after this thread's removals fail, the file unlinked.
+        pub(crate) static FAIL_SYNC_AFTER_REMOVE: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
         /// Makes naming this directory's path fail, as when a directory holding one of its
         /// levels can't be synced (an I/O error other than `PermissionDenied`).
         pub(crate) static FAIL_NAMING_OF: std::cell::RefCell<Option<std::path::PathBuf>> =
