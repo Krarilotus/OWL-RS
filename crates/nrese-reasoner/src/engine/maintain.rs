@@ -1151,6 +1151,7 @@ mod tests {
     use super::*;
     use nrese_engine::{Engine, EngineConfig};
     use nrese_rdf::{BlankNodeRef, NamedNodeRef};
+    use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
@@ -1502,6 +1503,46 @@ mod tests {
     /// both store modes (every copy, or over representatives). Varied by `NRESE_FUZZ_SEED`.
     #[test]
     fn every_maintenance_plan_keeps_the_stack_equal_to_recomputation() {
+        let (_, failures) = plans_keep_the_stack(false, false, (6, 12));
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// The same over statements in named graphs, some in two, and with the terms' ids given in
+    /// another order: each order equals its recomputation, and both leave the same by name.
+    /// By default one history of 4 commits for each plan and store mode; with
+    /// `NRESE_CHECK_TIER=nightly` or `NRESE_FUZZ_SEED` set, 6 of 12.
+    #[test]
+    fn every_maintenance_plan_keeps_the_stack_over_graphs_in_either_order_of_names() {
+        let size = match crate::tests::test_cases(1, 6) {
+            1 => (1, 4),
+            histories => (histories, 12),
+        };
+        let (one, mut failures) = plans_keep_the_stack(true, false, size);
+        let (other, drawn) = plans_keep_the_stack(true, true, size);
+        failures.extend(
+            drawn
+                .iter()
+                .map(|failure| format!("names drawn: {failure}")),
+        );
+        for (at, one) in &one {
+            // A run ends at its first failure.
+            let Some(other) = other.get(at) else { continue };
+            let only: Vec<&String> = one.symmetric_difference(other).collect();
+            if !only.is_empty() {
+                failures.push(format!("{at}: by the order of names {only:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// `histories` of `commits` random commits under each plan, in the default graph or in `graphs`,
+    /// the names given their ids as they occur or in a `drawn` order. Returns what each commit left,
+    /// by name, and each run's first commit that left something else than its recomputation.
+    fn plans_keep_the_stack(
+        graphs: bool,
+        drawn: bool,
+        (histories, commits): (u64, usize),
+    ) -> (BTreeMap<String, BTreeSet<String>>, Vec<String>) {
         use crate::delta::policy::Plan;
         let fuzz: u64 = std::env::var("NRESE_FUZZ_SEED")
             .ok()
@@ -1513,12 +1554,13 @@ mod tests {
             Some(Plan::Recompute),
             Some(Plan::Rebuild),
         ];
-        let mut failures: Vec<String> = Vec::new();
+        let (mut left, mut failures) = (BTreeMap::new(), Vec::new());
         for compact in [false, true] {
             for plan in plans {
                 let mut taken: HashSet<Plan> = HashSet::new();
-                for seed in 1..=6u64 {
-                    let mut state = (seed ^ fuzz.wrapping_mul(0x9e37_79b9_7f4a_7c15)).max(1);
+                for seed in 1..=histories {
+                    let start = (seed ^ fuzz.wrapping_mul(0x9e37_79b9_7f4a_7c15)).max(1);
+                    let mut state = start;
                     let mut below = move |n: usize| {
                         state ^= state << 13;
                         state ^= state >> 7;
@@ -1531,6 +1573,16 @@ mod tests {
                     })
                     .unwrap();
                     let mut tx = engine.transaction();
+                    let entities = || (0..8).map(|i| format!("e{i}"));
+                    if drawn {
+                        let own = ["p", "q", "f", "i", "C", "D", "g1", "g2"].map(str::to_owned);
+                        let own = own.into_iter().chain(entities());
+                        let own = own.map(|name| format!("http://example.com/{name}"));
+                        let names = own.chain(VOCABULARY.map(str::to_owned));
+                        for name in crate::tests::ontology_generator::drawn_order(names, start) {
+                            tx.intern(NamedNodeRef::new_unchecked(&name).into());
+                        }
+                    }
                     let program =
                         Program::compile(&crate::rulesets::Ruleset::Owl2Rl.into(), &|t| {
                             tx.intern(t)
@@ -1544,18 +1596,15 @@ mod tests {
                         let name = format!("http://example.com/{s}");
                         tx.intern(NamedNodeRef::new_unchecked(&name).into()).raw()
                     };
-                    let entities: Vec<u64> = (0..8).map(|i| iri(&format!("e{i}"))).collect();
+                    let entities: Vec<u64> = entities().map(|name| iri(&name)).collect();
+                    // Drawn for each statement: the default graph, a named one or the other.
+                    let named = [TermId::DEFAULT_GRAPH.raw(), iri("g1"), iri("g2")];
                     let [p, q, f, i, c, d] = ["p", "q", "f", "i", "C", "D"].map(iri);
                     let same_as = program.same_as.unwrap();
                     let vocabulary =
                         |s: &str| tx.intern(NamedNodeRef::new_unchecked(s).into()).raw();
-                    let rdf_type = vocabulary("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
-                    let functional = vocabulary("http://www.w3.org/2002/07/owl#FunctionalProperty");
-                    let inverse =
-                        vocabulary("http://www.w3.org/2002/07/owl#InverseFunctionalProperty");
-                    let sub_property =
-                        vocabulary("http://www.w3.org/2000/01/rdf-schema#subPropertyOf");
-                    let sub_class = vocabulary("http://www.w3.org/2000/01/rdf-schema#subClassOf");
+                    let [rdf_type, functional, inverse, sub_property, sub_class, _] =
+                        VOCABULARY.map(vocabulary);
                     let schema = [
                         [f, rdf_type, functional],
                         [i, rdf_type, inverse],
@@ -1572,37 +1621,51 @@ mod tests {
                         };
                         [entities[below(entities.len())], predicate, object]
                     };
-                    let mut asserted: Vec<Triple> = schema.to_vec();
+                    let place = |below: &mut dyn FnMut(usize) -> usize, fact: Triple| {
+                        let graph = named[if graphs { below(named.len()) } else { 0 }];
+                        (fact, TermId::from_raw(graph))
+                    };
+                    let quad = |(fact, graph): (Triple, TermId)| {
+                        let [s, p, o] = fact.map(TermId::from_raw);
+                        EncodedQuad::new(s, p, o, graph)
+                    };
+                    // The schema stands in the default graph.
+                    let mut asserted: Vec<(Triple, TermId)> =
+                        schema.map(|fact| (fact, TermId::DEFAULT_GRAPH)).to_vec();
                     for _ in 0..14 {
-                        asserted.push(fact(&mut below));
+                        let fact = fact(&mut below);
+                        asserted.push(place(&mut below, fact));
+                        if graphs && below(3) == 0 {
+                            asserted.push(place(&mut below, fact));
+                        }
                     }
                     for &fact in &asserted {
-                        tx.insert_encoded(encode(fact).in_default_graph());
+                        tx.insert_encoded(quad(fact));
                     }
                     tx.commit().unwrap();
                     let remat = engine.rematerialisation();
                     let closure = super::super::materialise(&program, remat.base());
                     remat.finish(closure.inferred).unwrap();
                     let mut ground = program.ground_program(&engine.snapshot());
-                    for step in 0..12 {
+                    for step in 0..commits {
                         // Every other commit deletes only (what a rebuild is offered for).
-                        let changes: Vec<(Triple, bool)> = (0..1 + below(3))
+                        let changes: Vec<((Triple, TermId), bool)> = (0..1 + below(3))
                             .map(|_| match step % 2 == 0 && !asserted.is_empty() {
                                 true => (asserted[below(asserted.len())], false),
                                 false => {
                                     let fact = fact(&mut below);
+                                    let fact = place(&mut below, fact);
                                     (fact, !asserted.contains(&fact))
                                 }
                             })
                             .collect();
                         let mut tx = engine.transaction();
                         for &(fact, insert) in &changes {
-                            let quad = encode(fact).in_default_graph();
                             if insert {
-                                tx.insert_encoded(quad);
+                                tx.insert_encoded(quad(fact));
                                 asserted.push(fact);
                             } else {
-                                tx.remove_encoded(quad);
+                                tx.remove_encoded(quad(fact));
                                 asserted.retain(|&a| a != fact);
                             }
                         }
@@ -1630,21 +1693,33 @@ mod tests {
                                         .contains_in(ReadModel::Asserted, &t.in_default_graph())
                                 })
                                 .collect();
+                        let name =
+                            |id| super::super::decoded(snapshot.decode(TermId::from_raw(id)), id);
+                        let text = |t: &EncodedTriple| {
+                            let [s, p, o] = triple(t.in_default_graph()).map(name);
+                            format!("{s} {p} {o}")
+                        };
+                        // As reads see it: a compact stack's own form follows the ids.
+                        let shown = snapshot
+                            .quads_for_pattern_in(ReadModel::Inferred, &QuadPattern::all())
+                            .map(|quad| text(&quad.into()))
+                            .collect();
+                        let at =
+                            format!("compact {compact}, plan {plan:?}, seed {seed}, step {step}");
+                        left.insert(at, shown);
                         if stored != fresh {
-                            let text = |t: &EncodedTriple| {
-                                let [s, p, o] = triple(t.in_default_graph()).map(|id| {
-                                    super::super::decoded(snapshot.decode(TermId::from_raw(id)), id)
-                                });
-                                format!("{s} {p} {o}")
-                            };
                             let extra: Vec<String> = stored.difference(&fresh).map(text).collect();
                             let missing: Vec<String> =
                                 fresh.difference(&stored).map(text).collect();
                             let changes: Vec<String> = changes
                                 .iter()
-                                .map(|(fact, insert)| {
+                                .map(|((fact, graph), insert)| {
                                     let sign = if *insert { "+" } else { "-" };
-                                    format!("{sign}{}", text(&encode(*fact)))
+                                    let graph = match *graph == TermId::DEFAULT_GRAPH {
+                                        true => String::new(),
+                                        false => format!(" in {}", name(graph.raw())),
+                                    };
+                                    format!("{sign}{}{graph}", text(&encode(*fact)))
                                 })
                                 .collect();
                             failures.push(format!(
@@ -1663,15 +1738,18 @@ mod tests {
                 }
             }
         }
-        assert!(
-            failures.is_empty(),
-            "{}",
-            failures.join(
-                "
-"
-            )
-        );
+        (left, failures)
     }
+
+    /// The vocabulary of [`plans_keep_the_stack`]'s facts.
+    const VOCABULARY: [&str; 6] = [
+        "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+        "http://www.w3.org/2002/07/owl#FunctionalProperty",
+        "http://www.w3.org/2002/07/owl#InverseFunctionalProperty",
+        "http://www.w3.org/2000/01/rdf-schema#subPropertyOf",
+        "http://www.w3.org/2000/01/rdf-schema#subClassOf",
+        "http://www.w3.org/2002/07/owl#sameAs",
+    ];
 
     /// A rebuild runs no delta, and still reports the list axioms a deletion leaves
     /// unusable, as the delta does. A deletion that leaves a list unread is rebuilt whatever

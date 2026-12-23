@@ -136,8 +136,8 @@ impl Rule {
     }
 }
 
-/// The terms U1 adds to the source's: fresh classes, Skolem constants, the clash
-/// predicate, and the OWL terms it uses.
+/// The terms U1 adds to the source's, its Skolem constants apart: fresh classes,
+/// projections, the clash predicate, and the OWL terms it uses.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Names {
     pub rdf_type: Term,
@@ -148,8 +148,6 @@ pub struct Names {
     pub clash: Term,
     /// The class of each fresh name of the clauses, by its number.
     pub fresh: Vec<Term>,
-    /// The Skolem constants, in the order they were made.
-    pub skolems: Vec<Term>,
     /// The classes that say a part of a rule body is satisfiable (the exact rewriting of
     /// `project`, against cross products of independent successors).
     pub projections: Vec<Term>,
@@ -348,11 +346,6 @@ impl Program {
         self.internal.insert(id);
     }
 
-    pub(crate) fn add_skolem(&mut self, id: Term) {
-        self.names.skolems.push(id);
-        self.internal.insert(id);
-    }
-
     /// Whether `term` is one of U1's own (a fresh class, a Skolem constant, a projection,
     /// the clash predicate): facts over it are U1's machinery, never answers.
     pub fn is_internal(&self, term: Term) -> bool {
@@ -488,13 +481,6 @@ impl Program {
         // An invented value removes no atom, and what could fix it is in `unchecked`.
         let invented = |&(_, why): &(usize, &str)| why == INVENTED_VALUE;
         self.incomplete.iter().all(invented) && self.unchecked.is_empty() && !self.left_out
-    }
-
-    /// The rules of an origin.
-    pub fn rules_of(&self, origin: Origin) -> impl Iterator<Item = &Rule> {
-        self.rules
-            .iter()
-            .filter(move |r| r.provenance.origin == origin)
     }
 
     /// Notation3, the store's user-rule language: one `{ body } => { head } .` per rule,

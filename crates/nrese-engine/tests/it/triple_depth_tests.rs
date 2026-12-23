@@ -117,14 +117,6 @@ fn the_dictionarys_intern_past_the_bound_is_a_callers_error() {
 
 #[test]
 #[should_panic(expected = "deeper than the limit")]
-fn the_dictionarys_intern_all_past_the_bound_is_a_callers_error() {
-    let dictionary = Dictionary::default();
-    let terms = [deep(1, "a"), deep(B + 1, "past")];
-    dictionary.intern_all(terms.iter().map(Term::as_ref));
-}
-
-#[test]
-#[should_panic(expected = "deeper than the limit")]
 fn a_bulk_loads_intern_past_the_bound_is_a_callers_error() {
     let engine = engine();
     let load = engine.bulk_load(BulkMode::Append);

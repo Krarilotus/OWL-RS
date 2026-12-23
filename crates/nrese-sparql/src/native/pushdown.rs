@@ -19,6 +19,9 @@
 //! | `Extend(P, ?v)`, `Graph(?v, P)` | below it | `?v` is not in `V` |
 //! | `Project(P, vars)` | below it | `V` is within `vars` |
 //!
+//! From outside, no conjunct goes into a group whose vector search ranks its rows ([`ranks`]):
+//! the search would rank fewer. It stays on top of that group.
+//!
 //! "Certainly bound": bound in every solution ([`certain`]). A variable that may be
 //! unbound (from an OPTIONAL, a `BIND` that can fail, one branch of a UNION) keeps its
 //! filter above, where the solution is complete.
@@ -174,13 +177,54 @@ fn place(
     pattern: GraphPattern,
     charge: Charge<'_>,
 ) -> GraphPattern {
-    sink(conjunct, variables, pattern, charge).unwrap_or_else(|back| {
-        let (expr, inner) = *back;
-        GraphPattern::Filter {
-            expr,
-            inner: Box::new(inner),
+    sink(conjunct, variables, pattern, charge).unwrap_or_else(|back| on_top(back.0, back.1))
+}
+
+/// `conjunct` on top of `pattern`: in the filter there, if there is one. Balanced (ADR-0012):
+/// thousands of conjuncts ending here, each added as `And(filter, conjunct)` or as a filter of
+/// its own, made a chain as deep as they were many.
+fn on_top(conjunct: Expression, pattern: GraphPattern) -> GraphPattern {
+    let (mut all, inner) = match pattern {
+        GraphPattern::Filter { expr, inner } => (conjuncts(expr), inner),
+        inner => (Vec::new(), Box::new(inner)),
+    };
+    all.push(conjunct);
+    GraphPattern::Filter {
+        expr: conjunction(all).expect("a conjunct"),
+        inner,
+    }
+}
+
+/// [`place`] in a group of its own inside the one `conjunct` stands in: on top of the group if
+/// a vector search ranks its rows.
+fn enter(
+    conjunct: Expression,
+    variables: &[Variable],
+    group: GraphPattern,
+    charge: Charge<'_>,
+) -> GraphPattern {
+    match ranks(&group) {
+        true => on_top(conjunct, group),
+        false => place(conjunct, variables, group, charge),
+    }
+}
+
+/// Whether a vector search ranks the rows of `group`'s own patterns: one joined to them, or the
+/// OPTIONAL of them. Braces alone make no group of their own; a subquery, a UNION or a GRAPH in
+/// it is asked when it is entered.
+fn ranks(group: &GraphPattern) -> bool {
+    match group {
+        GraphPattern::Service { name, .. } => super::vectors::is_search(name),
+        GraphPattern::Join { inputs } => inputs.iter().any(ranks),
+        GraphPattern::LeftJoin { left, right, .. } => {
+            ranks(left) || matches!(**right, GraphPattern::Service { .. }) && ranks(right)
         }
-    })
+        GraphPattern::Filter { inner, .. }
+        | GraphPattern::Extend { inner, .. }
+        | GraphPattern::OrderBy { inner, .. }
+        | GraphPattern::Minus { left: inner, .. } => ranks(inner),
+        _ => false,
+    }
 }
 
 /// A conjunct and the pattern it must stay above.
@@ -196,6 +240,8 @@ fn sink(
 ) -> Result<GraphPattern, Unmoved> {
     let placed =
         |inner: Box<GraphPattern>, conjunct| Box::new(place(conjunct, variables, *inner, charge));
+    let entered =
+        |inner: Box<GraphPattern>, conjunct| Box::new(enter(conjunct, variables, *inner, charge));
     // A copy per input it goes into.
     let copies =
         |inputs: usize| charge(inputs.saturating_mul(Node::Expression(&conjunct).held_bytes()));
@@ -238,7 +284,7 @@ fn sink(
         GraphPattern::Union { inputs } => Ok(GraphPattern::Union {
             inputs: inputs
                 .into_iter()
-                .map(|input| place(conjunct.clone(), variables, input, charge))
+                .map(|input| enter(conjunct.clone(), variables, input, charge))
                 .collect(),
         }),
         // Conjuncts that end at the same place make one filter: the executor reads the
@@ -249,16 +295,10 @@ fn sink(
                     expr,
                     inner: Box::new(inner),
                 },
-                // Balanced (ADR-0012): thousands of conjuncts ending here, each added as
-                // `And(filter, conjunct)`, made a chain as deep as they were many.
                 Err(back) => {
                     let (conjunct, inner) = *back;
-                    let mut all = conjuncts(expr);
-                    all.push(conjunct);
-                    GraphPattern::Filter {
-                        expr: Expression::balanced(all, Expression::And).expect("two conjuncts"),
-                        inner: Box::new(inner),
-                    }
+                    let inner = Box::new(inner);
+                    on_top(conjunct, GraphPattern::Filter { expr, inner })
                 }
             })
         }
@@ -275,14 +315,14 @@ fn sink(
         GraphPattern::Graph { name, inner } if !matches!(&name, NamedNodePattern::Variable(v) if variables.contains(v)) => {
             Ok(GraphPattern::Graph {
                 name,
-                inner: placed(inner, conjunct),
+                inner: entered(inner, conjunct),
             })
         }
         GraphPattern::Project {
             inner,
             variables: projected,
         } if variables.iter().all(|v| projected.contains(v)) => Ok(GraphPattern::Project {
-            inner: placed(inner, conjunct),
+            inner: entered(inner, conjunct),
             variables: projected,
         }),
         GraphPattern::Distinct { inner } => Ok(GraphPattern::Distinct {
@@ -614,6 +654,72 @@ mod tests {
             pushed(hidden),
             written("{ SELECT ?a WHERE { ?a :p ?b } } { ?b :q+ ?c FILTER(?b = :x) }")
         );
+    }
+
+    /// Spec: SPARQL 1.1 §18.5: a filter outside a group changes no solution the group has, so it
+    /// stays on top of one whose vector search would rank fewer rows, and goes on into the arm
+    /// and the pattern beside it, and past an endpoint's SERVICE, which ranks nothing.
+    #[test]
+    fn a_filter_from_outside_stays_on_top_of_a_group_with_a_vector_search() {
+        let search = "SERVICE <urn:nrese:vector:search> { ?v <urn:nrese:vector:near> \"[1]\" }";
+        let group = format!("?a :e ?v . {search}");
+        let (filter, other) = ("FILTER(?a = :x)", "?a :p ?b . ?b :q+ ?c");
+        let below = format!("{{ ?a :p ?b {filter} }} ?b :q+ ?c");
+        for (from, to) in [
+            (
+                format!("{{ {group} }} UNION {{ {other} }} {filter}"),
+                format!("{{ {{ {group} }} {filter} }} UNION {{ {below} }}"),
+            ),
+            (
+                format!("{{ SELECT ?a WHERE {{ {group} }} }} {other} {filter}"),
+                format!("{{ SELECT ?a WHERE {{ {{ {group} }} {filter} }} }} {below}"),
+            ),
+            (
+                format!("GRAPH :g {{ {group} }} {filter}"),
+                format!("GRAPH :g {{ {{ {group} }} {filter} }}"),
+            ),
+            (
+                "{ SELECT ?a WHERE { ?a :e ?v . SERVICE :far { ?v :p ?w } } } FILTER(?a = :x)"
+                    .into(),
+                "{ SELECT ?a WHERE { { ?a :e ?v FILTER(?a = :x) } SERVICE :far { ?v :p ?w } } }"
+                    .into(),
+            ),
+            // Its own group's filter goes to what binds its variables.
+            (
+                format!("{group} {filter}"),
+                format!("{{ ?a :e ?v {filter} }} {search}"),
+            ),
+        ] {
+            assert_eq!(pushed(&from), written(&to), "{from}");
+        }
+    }
+
+    /// Spec (ADR-0012): the length of a query is not depth. Of 200 filters outside a group with
+    /// a vector search, all of which stay on top of it, the plan is as deep as of the balanced
+    /// tree of their conditions, not as their number.
+    #[test]
+    fn many_filters_stay_on_top_of_a_group_as_one() {
+        let group = "?a :e ?v . SERVICE <urn:nrese:vector:search> { ?v :near ?q }";
+        for apart in [
+            format!("{{ SELECT ?a WHERE {{ {group} }} }}"),
+            format!("{{ {group} }} UNION {{ ?a :p ?b }}"),
+            format!("GRAPH :g {{ {group} }}"),
+        ] {
+            let depth = |filters: usize| {
+                let filters = "FILTER(?a != :x) ".repeat(filters);
+                let query = format!(
+                    "PREFIX : <http://example.com/> SELECT * WHERE {{ {apart} {filters} }}"
+                );
+                let Query::Select { pattern, .. } =
+                    SparqlParser::new().parse_query(&query).unwrap()
+                else {
+                    panic!("not a SELECT");
+                };
+                push_filters(pattern).depth()
+            };
+            // Eight levels of `&&` hold 256 conditions.
+            assert!(depth(200) <= depth(1) + 8, "{apart}: {}", depth(200));
+        }
     }
 
     #[test]

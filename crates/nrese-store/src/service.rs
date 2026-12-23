@@ -713,9 +713,23 @@ impl StoreService {
         config: StoreConfig,
         runtime: std::sync::Arc<crate::Runtime>,
     ) -> StoreResult<Self> {
+        Self::open_as(config, runtime, crate::StoreRole::Repository)
+    }
+
+    /// [`Self::with_runtime`], a store on disk in the directory of a store of `role`.
+    fn open_as(
+        config: StoreConfig,
+        runtime: std::sync::Arc<crate::Runtime>,
+        role: crate::StoreRole,
+    ) -> StoreResult<Self> {
         config.validate()?;
         let process_memory = config.process_memory_bytes;
         process_memory.supported(nrese_exec::memory::READS_MEMORY)?;
+        // First: a directory refused leaves the process's settings to the first store accepted.
+        let lock = match config.mode {
+            StoreMode::InMemory => None,
+            StoreMode::OnDisk => Some(crate::store_role::claim(&config.data_dir, role)?),
+        };
         // The process's settings, set once (D16-489): a later store's differ and are left.
         crate::process_settings::apply_process_settings(&config);
         // Read once; both constructors take the same limit.
@@ -726,9 +740,9 @@ impl StoreService {
             compaction_memory: config.compaction_memory(),
             ..EngineConfig::default()
         };
-        let engine = match config.mode {
-            StoreMode::InMemory => Engine::new(defaults)?,
-            StoreMode::OnDisk => {
+        let engine = match lock {
+            None => Engine::new(defaults)?,
+            Some(lock) => {
                 let engine_config = EngineConfig {
                     durability: nrese_engine::DurabilityConfig {
                         verify_on_open: config.verify_on_open,
@@ -743,7 +757,7 @@ impl StoreService {
                     },
                     ..defaults
                 };
-                Engine::open(&config.data_dir, engine_config)?
+                Engine::open_locked(&config.data_dir, lock, engine_config)?
             }
         };
         engine.watch_graph(nrese_rdf::NamedNode::new_unchecked(
@@ -2022,7 +2036,9 @@ impl StoreService {
     pub fn prepare_query(&self, request: &SparqlQueryRequest) -> StoreResult<PreparedQuery> {
         let memory = self.settings.envelope(request.memory_limit);
         let namespaces = self.namespaces.all();
-        let mut prepared = PreparedQuery::parse_in(request, Some(&namespaces), Some(&memory))?;
+        // A refused parse is told as a run's refusal is.
+        let mut prepared = PreparedQuery::parse_in(request, Some(&namespaces), Some(&memory))
+            .map_err(|error| request.scope.told_refusal(error, &memory))?;
         prepared.hand_over(&self.settings.runtime, memory);
         if PreparedQuery::uses_rdf12(prepared.query()) {
             prepared.announce_rdf12();
@@ -2468,7 +2484,7 @@ impl StoreService {
         Option<nrese_sparql::ql::QlReport>,
     )> {
         let run = self.run_reporting_whole(prepared, memory, cancellation, out, report);
-        for_its_reader(prepared, crate::EntryPoint::Run, run, |_| {})
+        for_its_reader(prepared, crate::EntryPoint::Run, memory, run, |_| {})
     }
 
     fn run_reporting_whole(
@@ -2866,6 +2882,7 @@ impl StoreService {
         for_its_reader(
             prepared,
             crate::EntryPoint::Explain,
+            memory,
             self.explain_whole(prepared, memory, cancellation),
             |explanation| {
                 explanation.steps.clear();
@@ -2978,6 +2995,7 @@ impl StoreService {
         for_its_reader(
             prepared,
             crate::EntryPoint::Plan,
+            memory,
             self.plan_whole(prepared, memory, cancellation),
             |planned| {
                 planned.steps.clear();
@@ -3095,7 +3113,11 @@ impl StoreService {
             let view = self.read_snapshot_for(read)?;
             write_graph(&view, request, read.model(), &read.cancel, out)
         };
-        read.scope.told(crate::EntryPoint::GraphRead, whole())
+        read.scope.told(
+            crate::EntryPoint::GraphRead,
+            &self.read_memory(read),
+            whole(),
+        )
     }
 
     /// Whether a graph exists as the read sees it (Graph Store Protocol `HEAD`), as
@@ -3111,7 +3133,11 @@ impl StoreService {
             }
             graph_exists(&self.read_snapshot_for(read)?, target, read.model())
         };
-        read.scope.told(crate::EntryPoint::GraphExists, whole())
+        read.scope.told(
+            crate::EntryPoint::GraphExists,
+            &self.read_memory(read),
+            whole(),
+        )
     }
 
     /// Whether the read's scope reads `target`: a graph it doesn't read doesn't exist for it.
@@ -3167,8 +3193,8 @@ impl StoreService {
             return read(&view, keeps_record);
         }
         // Never committed: no writer slot, so other clients commit meanwhile. The operations
-        // read as the reader may; what they change is checked at the commit (the view is
-        // the reader's own, and shows the graphs it may read only). A private transaction
+        // read and change the graphs the reader may read: one on another graph is refused, as
+        // the commit refuses it. The right to write is checked at the commit. A private transaction
         // (dictionary lifecycle V1): the operations' own terms and pending changes are charged
         // to the reading query's envelope, and none enters the dictionary; the commit replays
         // the operations, never these ids. One budget for the request, so its pending snapshot
@@ -3178,7 +3204,8 @@ impl StoreService {
             .engine
             .speculative_over(&base, std::sync::Arc::clone(&budget))?;
         let context = self.update_context(memory.clone(), cancellation);
-        let requester = crate::Requester::new(scope.clone(), crate::WriteScope::All);
+        let writes = crate::WriteScope::of(scope.access().cloned());
+        let requester = crate::Requester::new(scope.clone(), writes);
         crate::statements::apply_statements(
             &mut tx,
             pending,
@@ -3281,7 +3308,7 @@ impl StoreService {
             .register(prepared.text(), prepared.origin(), cancellation);
         let scope = crate::ReadScope::of(prepared.access().cloned());
         let shared = || self.settings.runtime.query_memory();
-        let adds = |all: bool, op| StoreResult::Ok(all && adds_only(op, shared(), memory)?);
+        let adds = |all: bool, op| StoreResult::Ok(all && adds_only(op, shared(), memory, &scope)?);
         let deletes = !pending.ops.iter().try_fold(true, adds)?;
         let memory = memory.clone();
         // Announced on the committed view, as outside a transaction: what the transaction
@@ -3290,7 +3317,13 @@ impl StoreService {
         let committed = self.view_of(&latest, prepared.access(), &memory, Some(cancellation));
         if let Err(error) = committed.map(|view| prepared.announce_on(&view)) {
             let run = Err(error);
-            return for_its_reader(prepared, crate::EntryPoint::RunPending, run, |_| {});
+            return for_its_reader(
+                prepared,
+                crate::EntryPoint::RunPending,
+                &memory,
+                run,
+                |_| {},
+            );
         }
         let run = self.with_pending_record(
             latest.clone(),
@@ -3328,7 +3361,13 @@ impl StoreService {
                 .map(|_| ())
             },
         );
-        for_its_reader(prepared, crate::EntryPoint::RunPending, run, |_| {})
+        for_its_reader(
+            prepared,
+            crate::EntryPoint::RunPending,
+            &memory,
+            run,
+            |_| {},
+        )
     }
 
     /// The queries running now ([`crate::running`]).
@@ -3470,7 +3509,7 @@ impl StoreService {
                 read,
             ),
         };
-        context.scope.told(entry, whole)
+        context.scope.told(entry, &self.read_memory(context), whole)
     }
 
     /// Writes an image backup of the latest snapshot into `dir` ([`crate::image_backup`]).
@@ -4507,6 +4546,7 @@ fn adds_only(
     op: &crate::StatementOp,
     shared: Option<std::sync::Arc<nrese_exec::SharedBudget>>,
     memory: &nrese_exec::Envelope,
+    scope: &crate::ReadScope,
 ) -> StoreResult<bool> {
     use nrese_sparql_syntax::GraphUpdateOperation as Op;
     let request = match op {
@@ -4517,7 +4557,8 @@ fn adds_only(
     let insert = |op: &Op| matches!(op, Op::InsertData { .. });
     let own = request.memory_limit;
     let own = own.map(|limit| nrese_exec::Envelope::exact(Some(limit), shared));
-    let charge = crate::query_executor::ParseCharge::on(own.as_ref().unwrap_or(memory));
+    let own = own.as_ref().unwrap_or(memory);
+    let charge = crate::query_executor::ParseCharge::on(own);
     // Read as its run reads it (`nrese_sparql::compat`), the charge held until the update
     // is freed.
     let parsed = nrese_sparql::compat::parse_update_charged(
@@ -4527,7 +4568,10 @@ fn adds_only(
     );
     match parsed {
         Ok(parsed) => Ok(parsed.operations.iter().all(insert)),
-        Err(error) if error.memory_refusal().is_some() => Err(parse_error(error)),
+        // Told as the read's refusal is, with the limit that refused it.
+        Err(error) if error.memory_refusal().is_some() => {
+            Err(scope.told_refusal(parse_error(error), own))
+        }
         Err(_) => Ok(false),
     }
 }
@@ -4572,11 +4616,12 @@ fn context_outside_dl(status: Option<&nrese_sparql::Completeness>, rewritten: bo
 fn for_its_reader<T>(
     prepared: &PreparedQuery,
     entry: crate::EntryPoint,
+    memory: &nrese_exec::Envelope,
     whole: StoreResult<T>,
     redact: impl FnOnce(&mut T),
 ) -> StoreResult<T> {
     let scope = crate::ReadScope::of(prepared.access().cloned());
-    let mut whole = scope.told(entry, whole)?;
+    let mut whole = scope.told(entry, memory, whole)?;
     if !scope.reads_everything() || prepared.inference_scope.is_some() {
         redact(&mut whole);
     }

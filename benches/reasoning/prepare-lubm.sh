@@ -37,7 +37,7 @@ export MSYS_NO_PATHCONV=1
 export DOCKER_BUILDKIT=1
 native() { cygpath -m "$1" 2>/dev/null || echo "$1"; }
 HERE=$(native "$(cd "$(dirname "$0")" && pwd)")
-JENA_IMAGE=${JENA_IMAGE:-nrese-bench/jena:6.2.0}
+JENA_IMAGE=${JENA_IMAGE:-nrese-bench/jena:6.3.0}
 # The pinned Jena image (benches/competitors/jena), built here if missing.
 docker image inspect "$JENA_IMAGE" >/dev/null 2>&1 ||
   docker build -q -t "$JENA_IMAGE" "$HERE/../competitors/jena" >/dev/null
@@ -54,7 +54,7 @@ if ! docker run --rm "${NS_ARGS[@]}" -v "$DATA_VOLUME":/data alpine test -s /dat
     sed 's#http://swat.cse.lehigh.edu/onto/univ-bench.owl#http://www.lehigh.edu/~zhp2/2004/0401/univ-bench.owl#g' \
       /tmp/univ-bench.owl > /data/univ-bench.owl"
   docker run --rm "${NS_ARGS[@]}" -v "$DATA_VOLUME":/data --entrypoint sh "$JENA_IMAGE" -c \
-    '/opt/apache-jena-6.2.0/bin/riot --quiet --output=nt /data/univ-bench.owl > /data/univ-bench.nt &&
+    '/opt/apache-jena-6.3.0/bin/riot --quiet --output=nt /data/univ-bench.owl > /data/univ-bench.nt &&
      rm /data/univ-bench.owl'
 fi
 

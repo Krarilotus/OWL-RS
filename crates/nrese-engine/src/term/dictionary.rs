@@ -29,11 +29,9 @@
 //! take their index, then `inner`). The dictionary's locks come after every lock of the
 //! engine, and no dictionary lock is held while code the dictionary doesn't own runs, except
 //! [`Dictionary::with_views`]', [`Dictionary::with_views_and_components`]' and
-//! [`Dictionary::for_each_key`]'s callbacks, which take no lock but `inner`'s recursive read,
-//! and [`Dictionary::intern_all`]'s iterator, run under
-//! `inner`'s write lock, which must not use the dictionary at all. A vector search's `accept`
-//! runs with none ([`super::vectors::SearchInput`]). Parallel work under these locks goes through
-//! [`nrese_exec::slices`], never Rayon.
+//! [`Dictionary::for_each_key`]'s callbacks, which take no lock but `inner`'s recursive read.
+//! A vector search's `accept` runs with none ([`super::vectors::SearchInput`]). Parallel work under
+//! these locks goes through [`nrese_exec::slices`], never Rayon.
 
 use std::cell::OnceCell;
 
@@ -852,22 +850,6 @@ impl Dictionary {
         self.intern_locked(&mut self.inner.write(), &mut Vec::with_capacity(64), term)
     }
 
-    /// Interns a batch of terms under one lock acquisition. `terms` is consumed before the
-    /// write lock is taken, each checked as [`Self::intern`] checks its term: past the limit
-    /// is the caller's error, a panic with nothing of the batch interned.
-    pub fn intern_all<'a>(&self, terms: impl IntoIterator<Item = TermRef<'a>>) -> Vec<TermId> {
-        let terms: Vec<TermRef<'a>> = terms.into_iter().collect();
-        for &term in &terms {
-            self.assert_within_bound(term);
-        }
-        let mut key = Vec::with_capacity(64);
-        let mut inner = self.inner.write();
-        terms
-            .into_iter()
-            .map(|term| self.intern_locked(&mut inner, &mut key, term))
-            .collect()
-    }
-
     /// The one interning path: inline value, or arena entry (reusing `key` as scratch).
     fn intern_locked(&self, inner: &mut Inner, key: &mut Vec<u8>, term: TermRef<'_>) -> TermId {
         if let Some(id) = self.inline_id(term) {
@@ -1187,11 +1169,6 @@ impl Dictionary {
                 start = stop;
             }
         }
-    }
-
-    /// Bytes of the vector index.
-    pub fn vector_index_bytes(&self) -> usize {
-        self.vectors.read().memory_bytes()
     }
 
     /// The IRIs whose local name's words match `query`, best first; the index first takes
@@ -3268,13 +3245,14 @@ mod tests {
         roundtrip(LiteralRef::new_typed_literal("01", xsd::INTEGER).into());
         roundtrip(LiteralRef::new_typed_literal("7", xsd::INTEGER).into());
         let dict = Dictionary::default();
-        let ids = dict.intern_all([
+        let terms: [TermRef<'_>; 5] = [
             NamedNodeRef::new_unchecked("x:a").into(),
             LiteralRef::new_simple_literal("x:a").into(),
             BlankNodeRef::new_unchecked("a").into(),
             LiteralRef::new_typed_literal("01", xsd::INTEGER).into(),
             LiteralRef::new_typed_literal("1", xsd::INTEGER).into(),
-        ]);
+        ];
+        let ids = terms.map(|term| dict.intern(term));
         let unique: std::collections::HashSet<_> = ids.iter().collect();
         assert_eq!(unique.len(), ids.len());
     }
@@ -3335,47 +3313,49 @@ mod tests {
     #[test]
     fn views_expose_text_kind_language_and_datatype() {
         let dict = Dictionary::default();
-        let view = |term: TermRef<'_>| {
-            let id = dict.intern(term);
-            dict.with_view(id, |v| format!("{v:?}"))
+        let lang = |direction| TermView::LangString {
+            value: "Haus",
+            language: "de",
+            direction,
         };
-        assert_eq!(
-            view(NamedNodeRef::new_unchecked("http://e/a").into()).unwrap(),
-            "Iri(\"http://e/a\")"
-        );
-        assert_eq!(
-            view(BlankNodeRef::new_unchecked("b0").into()).unwrap(),
-            "BlankNode(\"b0\")"
-        );
-        assert_eq!(
-            view(LiteralRef::new_simple_literal("plain").into()).unwrap(),
-            "String(\"plain\")"
-        );
-        assert_eq!(
-            view(LiteralRef::new_language_tagged_literal_unchecked("Haus", "de").into()).unwrap(),
-            "LangString { value: \"Haus\", language: \"de\", direction: None }"
-        );
-        assert_eq!(
-            view(
-                LiteralRef::new_directional_language_tagged_literal_unchecked(
-                    "Haus",
-                    "de",
-                    nrese_rdf::BaseDirection::Rtl
-                )
-                .into()
-            )
-            .unwrap(),
-            "LangString { value: \"Haus\", language: \"de\", direction: Some(Rtl) }"
-        );
-        assert_eq!(
-            view(LiteralRef::new_typed_literal("01", xsd::INTEGER).into()).unwrap(),
-            "Typed { value: \"01\", datatype: \"http://www.w3.org/2001/XMLSchema#integer\" }"
-        );
+        let rtl = BaseDirection::Rtl;
+        let cases: [(TermRef<'_>, TermView<'_>); 6] = [
+            (
+                NamedNodeRef::new_unchecked("http://e/a").into(),
+                TermView::Iri("http://e/a"),
+            ),
+            (
+                BlankNodeRef::new_unchecked("b0").into(),
+                TermView::BlankNode("b0"),
+            ),
+            (
+                LiteralRef::new_simple_literal("plain").into(),
+                TermView::String("plain"),
+            ),
+            (
+                LiteralRef::new_language_tagged_literal_unchecked("Haus", "de").into(),
+                lang(None),
+            ),
+            (
+                LiteralRef::new_directional_language_tagged_literal_unchecked("Haus", "de", rtl)
+                    .into(),
+                lang(Some(rtl)),
+            ),
+            (
+                LiteralRef::new_typed_literal("01", xsd::INTEGER).into(),
+                TermView::Typed {
+                    value: "01",
+                    datatype: "http://www.w3.org/2001/XMLSchema#integer",
+                },
+            ),
+        ];
+        for (term, expected) in cases {
+            let seen = dict.with_view(dict.intern(term), |view| assert_eq!(view, expected));
+            assert!(seen.is_some(), "no view of {term}");
+        }
         // Inline ids carry their value; there is no dictionary text to view.
-        assert_eq!(
-            view(LiteralRef::new_typed_literal("7", xsd::INTEGER).into()),
-            None
-        );
+        let seven = dict.intern(LiteralRef::new_typed_literal("7", xsd::INTEGER).into());
+        assert_eq!(dict.with_view(seven, |_| ()), None);
         let id =
             dict.intern(LiteralRef::new_language_tagged_literal_unchecked("Haus", "de").into());
         assert_eq!(

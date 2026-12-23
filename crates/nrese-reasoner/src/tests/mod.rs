@@ -13,14 +13,15 @@ use super::vocabulary::LocalVocabulary;
 mod attempted;
 mod boundaries;
 mod commit_cost;
+mod denials;
 mod equality_shapes;
 mod list_tables;
-mod ontology_generator;
+pub(crate) mod ontology_generator;
 mod sources;
 mod stops;
 mod support_refusal;
 
-use ontology_generator::{ontology_with, random_ontology, rng};
+use ontology_generator::{drawn_order, equivalence_cycles, ontology_with, random_ontology, rng};
 
 /// The check tier (`NRESE_CHECK_TIER`): `landing` (the default) or `nightly`.
 pub(crate) fn nightly() -> bool {
@@ -3263,15 +3264,244 @@ pub(super) fn support_set_updates_against_recomputation() {
     }
 }
 
+/// What [`delta_through_changes`] did: the facts it changed, and by name what holds after each change
+/// and which rules clash.
+#[derive(Default)]
+struct Followed {
+    inserted: u64,
+    removed: u64,
+    states: Vec<std::collections::BTreeSet<String>>,
+}
+
+/// Chooses among all the statements (told first): those asserted at the start (told `None`), then each
+/// change's inserted and deleted ones (told what is asserted).
+type Choose<'a> = dyn FnMut(&[Triple], Option<&[Triple]>) -> [Vec<Triple>; 2] + 'a;
+
+/// Four changes to the statements `lines`, each followed by the delta executor and by a
+/// rematerialisation, which must agree. `names` get their ids first. `at` names the run.
+fn delta_through_changes(
+    at: &str,
+    lines: &[String],
+    names: &[String],
+    (ruleset, recompute, cached): (Ruleset, bool, bool),
+    edit: &mut Choose<'_>,
+) -> Followed {
+    use super::delta::policy::{Plan, Policy};
+    use super::delta::{MemoryBase, Rules, update_with};
+
+    let mut vocabulary = LocalVocabulary::default();
+    for name in names {
+        load(&mut vocabulary, &format!("{name} {name} {name}"));
+    }
+    let pool = load(&mut vocabulary, &lines.join("\n"));
+    let mut done = Followed::default();
+    let rules = ruleset.rules(&mut vocabulary).unwrap();
+    let lists = ListVocabulary::new(&mut vocabulary);
+    let lists = ruleset.has_list_rules().then_some(&lists);
+    let schema = Schema::owl(&mut vocabulary);
+    let closure = |asserted: &[Triple]| batch::materialise(asserted, &rules, lists, &schema);
+    let [mut asserted, _] = edit(&pool, None);
+    asserted.sort_unstable();
+    asserted.dedup();
+    let mut before = closure(&asserted);
+    let mut inferred = before.derived.clone();
+    // Odd cases carry the ground program from change to change, even ones rebuild it.
+    let mut cache: Option<super::eval::GroundProgram> = None;
+    let compiled = Rules {
+        rules: &rules,
+        lists,
+        schema: &schema,
+        equality: crate::representatives::same_as(&rules, schema.same_as()),
+    };
+    for step in 0..4 {
+        let [insert, delete] = edit(&pool, Some(&asserted));
+        let mut after: Vec<Triple> = asserted
+            .iter()
+            .copied()
+            .filter(|f| !delete.contains(f))
+            .chain(insert.iter().copied())
+            .collect();
+        after.sort_unstable();
+        after.dedup();
+        // Facts new to the state: neither asserted nor inferred before.
+        let insert: Vec<Triple> = insert
+            .into_iter()
+            .filter(|f| !delete.contains(f) && inferred.binary_search(f).is_err())
+            .collect();
+        // The engine drops inferred statements that become asserted.
+        let stack: Vec<Triple> = inferred
+            .iter()
+            .copied()
+            .filter(|f| after.binary_search(f).is_err())
+            .collect();
+        let base = MemoryBase::new(&after, &stack);
+        // Every other run of rulesets recomputes each class a deletion touches.
+        let policy = if recompute {
+            Policy::forcing(Plan::Recompute)
+        } else {
+            Policy::default()
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            update_with(
+                &base,
+                &insert,
+                &delete,
+                compiled,
+                cache.as_ref(),
+                crate::eval::NEVER,
+                policy,
+            )
+            .expect("never stopped")
+        }));
+        let context = || {
+            let text = |t: &Triple| {
+                let [s, p, o] = t.map(|id| vocabulary.text(id).to_owned());
+                format!("{s} {p} {o}")
+            };
+            format!(
+                "{at} ({}) step {step}\ninsert {:#?}\ndelete {:#?}\nasserted before {:#?}",
+                ruleset.name(),
+                insert.iter().map(text).collect::<Vec<_>>(),
+                delete.iter().map(text).collect::<Vec<_>>(),
+                asserted.iter().map(text).collect::<Vec<_>>()
+            )
+        };
+        let Ok(result) = result else {
+            panic!("{}", context());
+        };
+        let expected = closure(&after);
+        if cached {
+            if let Some(program) = &result.program {
+                cache = Some(program.clone());
+            }
+        } else {
+            cache = None;
+        }
+        {
+            let removal: HashSet<Triple> = result.remove.iter().copied().collect();
+            let mut maintained: Vec<Triple> = stack
+                .iter()
+                .copied()
+                .filter(|f| !removal.contains(f))
+                .chain(result.insert.iter().copied())
+                .collect();
+            maintained.sort_unstable();
+            maintained.dedup();
+            if maintained != expected.derived {
+                let text = |t: &Triple| {
+                    let [s, p, o] = t.map(|id| vocabulary.text(id).to_owned());
+                    format!("{s} {p} {o}")
+                };
+                let missing: Vec<String> = expected
+                    .derived
+                    .iter()
+                    .filter(|f| maintained.binary_search(f).is_err())
+                    .map(text)
+                    .collect();
+                let extra: Vec<String> = maintained
+                    .iter()
+                    .filter(|f| expected.derived.binary_search(f).is_err())
+                    .map(text)
+                    .collect();
+                panic!("{}\nmissing {missing:#?}\nextra {extra:#?}", context());
+            }
+            done.inserted += result.insert.len() as u64;
+            done.removed += result.remove.len() as u64;
+            // Reported violations: all of them are violations of the new state,
+            // and every violation the old state didn't have is reported.
+            let new_state: HashSet<(&str, &[u64])> = expected.violations.iter().collect();
+            let old_state: HashSet<(&str, &[u64])> = before.violations.iter().collect();
+            let reported: HashSet<(&str, &[u64])> = result.violations.iter().collect();
+            assert!(
+                reported.is_subset(&new_state),
+                "{}\n{reported:?}",
+                context()
+            );
+            for violation in new_state.difference(&old_state) {
+                let (rule, bindings) = *violation;
+                let terms: Vec<&str> = bindings.iter().map(|&id| vocabulary.text(id)).collect();
+                assert!(
+                    reported.contains(violation),
+                    "{}\nunreported {rule} {terms:?}",
+                    context(),
+                );
+            }
+            inferred = maintained;
+        }
+        // By name; a list's internal statements have none.
+        let named = |t: &&Triple| !t.iter().any(|&id| super::lists::internal(id));
+        let text = |t: &Triple| t.map(|id| vocabulary.text(id).to_owned()).join(" ");
+        let holds = expected.derived.iter().filter(named).map(text);
+        let clashes = expected.violations.iter().map(|(rule, _)| rule.to_owned());
+        done.states.push(holds.chain(clashes).collect());
+        asserted = after;
+        before = expected;
+    }
+    done
+}
+
+/// The same with cycles of equivalent classes and properties among the statements, and with the
+/// names given their ids in another order: the same changes leave the same by name. Of the clashes
+/// the two orders compare the rules alone, not the individuals; each order's clashes are held whole
+/// to its own rematerialisation.
+/// By default 12 cases; with `NRESE_CHECK_TIER=nightly` or `NRESE_FUZZ_SEED` set, 150.
+#[test]
+fn delta_equals_rematerialisation_over_cycles_in_either_order_of_names() {
+    for case in 0..test_cases(12, 150) {
+        let seed = 0x5EC0_4D04_DE40_F1D5 ^ case;
+        let mut next = rng(seed);
+        let mut lines = random_ontology(&mut next);
+        for line in equivalence_cycles(&mut next) {
+            lines.insert(next(lines.len() + 1), line);
+        }
+        let mut seen = HashSet::new();
+        lines.retain(|line| seen.insert(line.clone()));
+        let names = lines
+            .iter()
+            .flat_map(|line| line.split(' ').map(str::to_owned));
+        let names = drawn_order(names, next(1 << 31) as u64);
+        // Every ruleset meets both policies in 12 cases, and both with and without the cache in 24.
+        let ruleset = super::rulesets::ALL[case as usize % super::rulesets::ALL.len()];
+        let recipe = (ruleset, (case / 6) % 2 == 1, (case + case / 12) % 2 == 1);
+        let states = [("as they occur", &[][..]), ("drawn", &names[..])].map(|(order, names)| {
+            // Drawn by place among the statements, so that both orders see the same changes.
+            let mut next = rng(!seed);
+            let mut active = std::collections::BTreeSet::new();
+            let mut edit = |pool: &[Triple], asserted: Option<&[Triple]>| {
+                let mut change = [Vec::new(), Vec::new()];
+                for (place, &fact) in pool.iter().enumerate() {
+                    if active.contains(&place) {
+                        if next(6) == 0 {
+                            active.remove(&place);
+                            change[1].push(fact);
+                        }
+                    } else if (asserted.is_none() && next(10) < 7) || next(4) == 0 {
+                        active.insert(place);
+                        change[0].push(fact);
+                    }
+                }
+                change
+            };
+            let at = format!("case {case}, names {order}");
+            delta_through_changes(&at, &lines, names, recipe, &mut edit).states
+        });
+        let [one, other] = &states;
+        for (step, (one, other)) in one.iter().zip(other).enumerate() {
+            let only: Vec<&String> = one.symmetric_difference(other).collect();
+            assert!(
+                only.is_empty(),
+                "case {case} step {step}: by the order of names {only:#?}\n{lines:#?}"
+            );
+        }
+    }
+}
+
 /// Random ontologies under random insert/delete sequences: after every change, the
 /// inferred facts the delta executor maintains equal a rematerialisation, and the
 /// violations it reports are exactly the new ones.
 /// By default, this test replays the failing case and witnesses for each profile, policy and cache choice. With `NRESE_CHECK_TIER=nightly` or `NRESE_FUZZ_SEED` set, it draws 300.
 #[test]
 fn delta_equals_rematerialisation_under_random_changes() {
-    use super::delta::policy::{Plan, Policy};
-    use super::delta::{MemoryBase, Rules, update_with};
-
     // NRESE_FUZZ_CASES and NRESE_FUZZ_SEED widen the sweep locally.
     let env = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
     const SEED: u64 = 0x2545_F491_4F6C_DD1D;
@@ -3311,152 +3541,26 @@ fn delta_equals_rematerialisation_under_random_changes() {
             next = rng(SEED ^ case);
         }
         let lines = families.input(&mut next, pinned);
-        let mut vocabulary = LocalVocabulary::default();
-        let pool = load(&mut vocabulary, &lines.join("\n"));
-        let (ruleset, recompute, cached) = recipe(case);
-        let rules = ruleset.rules(&mut vocabulary).unwrap();
-        let lists = ListVocabulary::new(&mut vocabulary);
-        let lists = ruleset.has_list_rules().then_some(&lists);
-        let schema = Schema::owl(&mut vocabulary);
-        let closure = |asserted: &[Triple]| batch::materialise(asserted, &rules, lists, &schema);
-        let mut asserted: Vec<Triple> = pool.iter().copied().filter(|_| next(10) < 7).collect();
-        asserted.sort_unstable();
-        asserted.dedup();
-        let mut before = closure(&asserted);
-        let mut inferred = before.derived.clone();
-        // Odd cases carry the ground program from change to change, even ones rebuild it.
-        let mut cache: Option<super::eval::GroundProgram> = None;
-        let compiled = Rules {
-            rules: &rules,
-            lists,
-            schema: &schema,
-            equality: crate::representatives::same_as(&rules, schema.same_as()),
-        };
-        for step in 0..4 {
-            // Insert some facts of the pool, delete some asserted ones.
-            let insert: Vec<Triple> = pool
-                .iter()
-                .copied()
-                .filter(|f| asserted.binary_search(f).is_err() && next(4) == 0)
-                .collect();
-            let delete: Vec<Triple> = asserted.iter().copied().filter(|_| next(6) == 0).collect();
-            let mut after: Vec<Triple> = asserted
-                .iter()
-                .copied()
-                .filter(|f| !delete.contains(f))
-                .chain(insert.iter().copied())
-                .collect();
-            after.sort_unstable();
-            after.dedup();
-            // Facts new to the state: neither asserted nor inferred before.
-            let insert: Vec<Triple> = insert
-                .into_iter()
-                .filter(|f| !delete.contains(f) && inferred.binary_search(f).is_err())
-                .collect();
-            // The engine drops inferred statements that become asserted.
-            let stack: Vec<Triple> = inferred
-                .iter()
-                .copied()
-                .filter(|f| after.binary_search(f).is_err())
-                .collect();
-            let base = MemoryBase::new(&after, &stack);
-            // Every other run of rulesets recomputes each class a deletion touches.
-            let policy = if recompute {
-                Policy::forcing(Plan::Recompute)
-            } else {
-                Policy::default()
-            };
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                update_with(
-                    &base,
-                    &insert,
-                    &delete,
-                    compiled,
-                    cache.as_ref(),
-                    crate::eval::NEVER,
-                    policy,
-                )
-                .expect("never stopped")
-            }));
-            let context = || {
-                let text = |t: &Triple| {
-                    let [s, p, o] = t.map(|id| vocabulary.text(id).to_owned());
-                    format!("{s} {p} {o}")
-                };
-                format!(
-                    "case {case} ({}) step {step}\ninsert {:#?}\ndelete {:#?}\nasserted before {:#?}",
-                    ruleset.name(),
-                    insert.iter().map(text).collect::<Vec<_>>(),
-                    delete.iter().map(text).collect::<Vec<_>>(),
-                    asserted.iter().map(text).collect::<Vec<_>>()
-                )
-            };
-            let Ok(result) = result else {
-                panic!("{}", context());
-            };
-            changes += 1;
-            let expected = closure(&after);
-            if cached {
-                if let Some(program) = &result.program {
-                    cache = Some(program.clone());
-                }
-            } else {
-                cache = None;
-            }
-            {
-                let removal: HashSet<Triple> = result.remove.iter().copied().collect();
-                let mut maintained: Vec<Triple> = stack
-                    .iter()
+        let recipe = recipe(case);
+        // Insert some facts of the pool, delete some asserted ones.
+        let mut edit = |pool: &[Triple], asserted: Option<&[Triple]>| match asserted {
+            None => [
+                pool.iter().copied().filter(|_| next(10) < 7).collect(),
+                Vec::new(),
+            ],
+            Some(asserted) => [
+                pool.iter()
                     .copied()
-                    .filter(|f| !removal.contains(f))
-                    .chain(result.insert.iter().copied())
-                    .collect();
-                maintained.sort_unstable();
-                maintained.dedup();
-                if maintained != expected.derived {
-                    let text = |t: &Triple| {
-                        let [s, p, o] = t.map(|id| vocabulary.text(id).to_owned());
-                        format!("{s} {p} {o}")
-                    };
-                    let missing: Vec<String> = expected
-                        .derived
-                        .iter()
-                        .filter(|f| maintained.binary_search(f).is_err())
-                        .map(text)
-                        .collect();
-                    let extra: Vec<String> = maintained
-                        .iter()
-                        .filter(|f| expected.derived.binary_search(f).is_err())
-                        .map(text)
-                        .collect();
-                    panic!("{}\nmissing {missing:#?}\nextra {extra:#?}", context());
-                }
-                inserted += result.insert.len() as u64;
-                removed += result.remove.len() as u64;
-                // Reported violations: all of them are violations of the new state,
-                // and every violation the old state didn't have is reported.
-                let new_state: HashSet<(&str, &[u64])> = expected.violations.iter().collect();
-                let old_state: HashSet<(&str, &[u64])> = before.violations.iter().collect();
-                let reported: HashSet<(&str, &[u64])> = result.violations.iter().collect();
-                assert!(
-                    reported.is_subset(&new_state),
-                    "{}\n{reported:?}",
-                    context()
-                );
-                for violation in new_state.difference(&old_state) {
-                    let (rule, bindings) = *violation;
-                    let terms: Vec<&str> = bindings.iter().map(|&id| vocabulary.text(id)).collect();
-                    assert!(
-                        reported.contains(violation),
-                        "{}\nunreported {rule} {terms:?}",
-                        context(),
-                    );
-                }
-                inferred = maintained;
-            }
-            asserted = after;
-            before = expected;
-        }
+                    .filter(|f| asserted.binary_search(f).is_err() && next(4) == 0)
+                    .collect(),
+                asserted.iter().copied().filter(|_| next(6) == 0).collect(),
+            ],
+        };
+        let done = delta_through_changes(&format!("case {case}"), &lines, &[], recipe, &mut edit);
+        changes += done.states.len() as u64;
+        inserted += done.inserted;
+        removed += done.removed;
+        let (ruleset, recompute, cached) = recipe;
         witnessed.insert((ruleset.name(), recompute, cached));
     }
     // Four changes a case, for every case drawn (at least the planned ones).

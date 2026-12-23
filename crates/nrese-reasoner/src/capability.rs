@@ -9,7 +9,6 @@ pub enum ReasonerFeature {
     RdfsDomainRangeTyping,
     OwlEqualityReasoning,
     OwlPropertyChainAxioms,
-    OwlClassSatisfiability,
     OwlConsistencyCheck,
     IncrementalRefresh,
     ExplanationTrace,
@@ -17,9 +16,7 @@ pub enum ReasonerFeature {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CapabilityMaturity {
-    Experimental,
     Mvp,
-    Target,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -32,6 +29,5 @@ pub struct ReasonerCapability {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ReasonerRunStatus {
     Completed,
-    Skipped,
     Rejected,
 }

@@ -595,10 +595,8 @@ class DockerRuntime(Runtime):
         # Every system on the same CPUs when a run asks for it (DOCKER_CPUS, e.g. "8"), given once, by
         # ns.run_args, as its memory: in a fleet job that declares CPUs, those (fleet Spec 9).
         cpus = os.environ.get("DOCKER_CPUS") or None
+        # Under a quiet slot, ns.run_args labels it the measurement's own (the watcher pauses the others).
         args = [ns.executable(), *ns.run_args(ROOT, OWNER, spec.name, spec.memory, cpus=cpus), "--init"]
-        # A measurement's own container: the quiet slot's watcher pauses the others.
-        if os.environ.get("NRESE_QUIET_TOKEN"):
-            args += ["--label", f"nrese.quiet={os.environ['NRESE_QUIET_TOKEN']}"]
         # A queue job's containers: its host's guard stops them with the job (the measurement queue before the fleet).
         if os.environ.get("QUEUE_JOB"):
             args += ["--label", f"nrese.queue={os.environ['QUEUE_JOB']}"]
@@ -657,6 +655,14 @@ class DockerRuntime(Runtime):
         if server.log:
             hosts.evidence_path(server.log).write_text(self.logs(server), encoding="utf-8", errors="replace")
 
+    @staticmethod
+    def launched(argv, name):
+        """`docker run -d`. One Docker refuses raises with its whole error, never the command, which holds the
+        container's environment."""
+        out = hosts.launch(subprocess.run, argv, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if out.returncode:
+            raise RuntimeError(f"{name}: docker run exited {out.returncode}: {(out.stderr or out.stdout).strip()}")
+
     def run(self, spec, log, timeout_s):
         if spec.name in self.containers or spec.name in self.names("container"):
             raise FileExistsError(spec.name)
@@ -664,7 +670,7 @@ class DockerRuntime(Runtime):
         server = self.containers[spec.name] = Server(spec, spec.name, log)
         started = time.monotonic()
         try:
-            hosts.launch(subprocess.run, argv, check=True, capture_output=True)
+            self.launched(argv, spec.name)
             sampler = server.sampler = self.sample(spec.name)
             server.memory = self.memory(spec.name)
             timed_out = False
@@ -686,7 +692,7 @@ class DockerRuntime(Runtime):
             raise FileExistsError(spec.name)
         argv = self.args(spec, detached=True)
         server = self.containers[spec.name] = Server(spec, spec.name, log)
-        hosts.launch(subprocess.run, argv, check=True, capture_output=True)
+        self.launched(argv, spec.name)
         server.sampler = self.sample(spec.name)
         server.memory = self.memory(spec.name)
         return server

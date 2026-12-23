@@ -622,6 +622,7 @@ fn rule(name: &str, body: Vec<Atom>, guards: Vec<Guard>, head: Head) -> Rule {
         body,
         guards,
         head,
+        source: None,
     }
 }
 
