@@ -396,6 +396,22 @@ fn beside_an_invented_value_a_link_proved_by_cases_is_returned() {
     proves(&dl, BY_CASES_READ, &[&["a0"], &["a1"], &["a2"]]);
 }
 
+/// A key compares the date `a9` has, which U1 can't read, so U1 may miss an equality and bounds
+/// no answer. What it adds is still put to the exact engines: the links by cases are returned,
+/// and the read says why it isn't complete.
+#[test]
+fn beside_a_key_value_the_bound_cant_read_a_link_proved_by_cases_is_returned() {
+    let unread = "f:C9 rdf:type owl:Class ; owl:hasKey ( f:d1 ) .
+        f:a9 a f:C9 ; f:d1 \"2020-01-01\"^^xsd:date .";
+    let dl = committed(&[DECLARATIONS], &[unread, BY_CASES]);
+    let (got, status) = read(&dl, BY_CASES_READ);
+    let reasons = status.reasons();
+    assert_eq!(got, rows(&[&["a0"], &["a1"], &["a2"]]), "{reasons:?}");
+    assert_eq!(status.shared.as_str(), "sound-only", "{reasons:?}");
+    let why = "a data value the upper bound compares can't be read";
+    assert!(reasons.iter().any(|r| r.contains(why)), "{reasons:?}");
+}
+
 #[test]
 fn beside_an_invented_value_a_link_through_an_inverse_subproperty_is_returned() {
     let dl = committed(&[DECLARATIONS], &[INVENTED, INVERSE_SUB]);
