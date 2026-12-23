@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use nrese_engine::{EncodedQuad, Engine, EngineConfig, QuadPattern, ReadModel, Transaction};
 use nrese_exec::Envelope;
-use nrese_rdf::{Literal, NamedNode, Quad};
+use nrese_rdf::{Literal, NamedNode, Quad, Term};
 use nrese_sparql::{
     QueryEvaluationError, Resources, UpdateError, UpdateOptions, apply_update,
     apply_update_with_writes,
@@ -145,18 +145,31 @@ fn a_transfers_charge_lasts_as_long_as_its_pending_statements() {
     assert_eq!(committed(&engine).0, before.0 + N as u64);
 }
 
-/// Spec: a right the requester lacks is told before the memory a change would take. With
-/// writes held to a quarter of what they need, and `<d>` not writable, a transfer into `<d>`
-/// and a `DELETE`/`INSERT … WHERE` that reaches `<d>` at its first solution are refused for
-/// `<d>`, nothing committed or left charged. Guards, the same answers whatever the memory:
-/// a transfer from a graph that holds nothing, or that the requester doesn't see, changes
-/// nothing and succeeds; of several graphs an update may not change, a deletion's is named;
-/// into a graph that is writable the memory is what refuses. Every row is checked.
+/// Spec: an update that reaches a graph it may not change, or a triple term its template nests
+/// too deep, before what it has kept uses up its writes' memory is refused for that, not for
+/// the memory; `<d>` and `<e>` aren't writable. Of several graphs a deletion's is named, also
+/// where an earlier solution makes only the refused insertion; a term nested too deep comes
+/// before a refused graph, with one byte for the writes as without a limit. A `MOVE` empties
+/// its source, so it asks for that graph too, after its target. Guards: a transfer from a
+/// graph that holds nothing, or that the requester doesn't see, adds nothing to `<d>`, which
+/// is empty, and succeeds; into a writable graph the memory is what refuses. After every row
+/// here the transaction holds no change, nothing is committed, and nothing stays charged.
 #[test]
 fn a_missing_right_is_told_before_the_memory() {
     let engine = store();
+    // One statement in `<deep>`, its object as deep as a term may be.
+    let mut deepest = Term::from(ex("o"));
+    for _ in 0..nrese_rdf::MAX_TRIPLE_TERM_DEPTH {
+        deepest = nrese_rdf::Triple::new(ex("s"), ex("p"), deepest).into();
+    }
+    let mut tx = engine.transaction();
+    assert!(tx.insert(Quad::new(ex("s"), ex("p"), deepest, ex("deep")).as_ref()));
+    // `<e>` holds what `<a>` does.
+    let fill = update("ADD <ex:a> TO <ex:e>");
+    apply_update(&mut tx, &fill, &UpdateOptions::default()).unwrap();
+    tx.commit().unwrap();
     let all_but = |names: &[&str]| {
-        let seen = ["a", "b", "c", "d", "e", "none"].into_iter();
+        let seen = ["a", "b", "c", "d", "e", "none", "deep"].into_iter();
         Some(Arc::new(nrese_sparql::GraphAccess {
             patterns: nrese_sparql::GraphPatterns {
                 graphs: (seen.filter(|name| !names.contains(name)))
@@ -169,10 +182,16 @@ fn a_missing_right_is_told_before_the_memory() {
     };
     let from_a = |change: &str| format!("{change} WHERE {{ GRAPH <ex:a> {{ ?s ?p ?o }} }}");
     let into = |graph: &str| from_a(&format!("INSERT {{ GRAPH <ex:{graph}> {{ ?s ?p ?o }} }}"));
+    let too_deep = "DELETE { GRAPH <ex:d> { ?s ?p ?t } } \
+                    INSERT { GRAPH <ex:c> { ?s ?p <<( ?s ?p ?t )>> } } \
+                    WHERE { GRAPH <ex:deep> { ?s ?p ?t } }";
+    let quarter = N * size_of::<EncodedQuad>() / 4;
     let rows = [
         ("ADD <ex:a> TO <ex:d>".to_owned(), "d"),
         ("COPY <ex:a> TO <ex:d>".to_owned(), "d"),
         ("MOVE <ex:a> TO <ex:d>".to_owned(), "d"),
+        ("MOVE <ex:e> TO <ex:c>".to_owned(), "e"),
+        ("MOVE <ex:e> TO <ex:d>".to_owned(), "d"),
         (into("d"), "d"),
         (
             from_a("DELETE { GRAPH <ex:a> { ?s ?p ?o } } INSERT { GRAPH <ex:d> { ?s ?p ?o } }"),
@@ -182,15 +201,24 @@ fn a_missing_right_is_told_before_the_memory() {
             from_a("DELETE { GRAPH <ex:e> { ?s ?p ?o } } INSERT { GRAPH <ex:d> { ?s ?p ?o } }"),
             "e",
         ),
+        (
+            "DELETE { GRAPH <ex:e> { <ex:s> <ex:p> ?x } } INSERT { GRAPH <ex:d> { <ex:s> <ex:p> ?y } } \
+             WHERE { VALUES (?x ?y) { (UNDEF 1) (2 UNDEF) } }"
+                .to_owned(),
+            "e",
+        ),
         ("ADD <ex:none> TO <ex:d>".to_owned(), "nothing"),
         ("COPY <ex:b> TO <ex:d>".to_owned(), "nothing"),
         ("ADD <ex:a> TO <ex:c>".to_owned(), "memory"),
         (into("c"), "memory"),
-    ];
+    ]
+    .map(|(text, expected)| (text, Some(quarter), expected))
+    .into_iter()
+    .chain([Some(1), None].map(|limit| (too_deep.to_owned(), limit, "depth")));
     let before = committed(&engine);
     let mut wrong = Vec::new();
-    for (text, expected) in rows {
-        let writes = Envelope::new(Some(N * size_of::<EncodedQuad>() / 4), None);
+    for (text, limit, expected) in rows {
+        let writes = Envelope::new(limit, None);
         let mut tx = charged(&engine, &writes);
         let options = UpdateOptions {
             access: all_but(&["b"]),
@@ -199,10 +227,7 @@ fn a_missing_right_is_told_before_the_memory() {
         };
         let result = apply_update_with_writes(&mut tx, &update(&text), &options, &writes);
         let told = match &result {
-            Ok(()) => match tx.pending() {
-                (0, 0) => "nothing".to_owned(),
-                changes => format!("{changes:?}"),
-            },
+            Ok(()) => "nothing".to_owned(),
             Err(UpdateError::Forbidden(graph)) => (graph.to_string())
                 .trim_matches(['<', '>'])
                 .trim_start_matches(EX)
@@ -210,13 +235,17 @@ fn a_missing_right_is_told_before_the_memory() {
             Err(UpdateError::Evaluation(QueryEvaluationError::MemoryLimit(_))) => {
                 "memory".to_owned()
             }
+            Err(UpdateError::Evaluation(QueryEvaluationError::TermTooDeep(_))) => {
+                "depth".to_owned()
+            }
             Err(error) => error.to_string(),
         };
+        let pending = tx.pending();
         drop(tx);
-        if told != expected || committed(&engine) != before || writes.used() != 0 {
+        let left = (pending, writes.used());
+        if told != expected || left != ((0, 0), 0) || committed(&engine) != before {
             wrong.push(format!(
-                "{text}: {told}, not {expected}; {} bytes left charged",
-                writes.used()
+                "{text}, {limit:?} bytes: {told}, not {expected}; left {left:?}"
             ));
         }
     }

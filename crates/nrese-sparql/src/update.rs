@@ -337,7 +337,7 @@ fn apply_operation<T: UpdateTarget>(
             if *op != TransferOp::Add {
                 clear(tx, &target(to), options, budget)?;
             }
-            add(tx, from, to, options, budget, writes)?;
+            add(tx, op, from, to, options, budget, writes)?;
             if *op == TransferOp::Move {
                 clear(tx, &target(from), options, budget)?;
             }
@@ -361,6 +361,7 @@ fn apply_operation<T: UpdateTarget>(
 /// interned only once nothing but that interning can be refused.
 fn add<T: UpdateTarget>(
     tx: &mut T,
+    op: &TransferOp,
     from: &GraphName,
     to: &GraphName,
     options: &UpdateOptions,
@@ -384,9 +385,13 @@ fn add<T: UpdateTarget>(
     let mut quads = nrese_exec::ChargedVec::new(Arc::new(writes.part()));
     for quad in tx.quads_for_pattern_in(ReadModel::Asserted, &QuadPattern::in_graph(source)) {
         ticker.tick(1).map_err(cancelled)?;
-        // At the first statement, before it is kept: a graph that holds none changes nothing.
+        // At the first statement, before it is kept: a graph that holds none adds nothing.
         if quads.is_empty() {
             options.check_writable(&to)?;
+            // Its statements are the source's to lose once they are copied.
+            if *op == TransferOp::Move {
+                options.check_writable(&graph_name(from))?;
+            }
         }
         quads.push(quad).map_err(memory)?;
     }
