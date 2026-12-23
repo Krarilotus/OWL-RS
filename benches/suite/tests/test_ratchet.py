@@ -344,6 +344,9 @@ class Ratchet(unittest.TestCase):
     def test_a_package_is_judged_from_where_it_left_the_line(self):
         self.on_line(self.commit({SRC + "old.rs": None}, self.base))
         self.passes("behind the line", self.commit({"a.txt": "a\n"}, self.base))
+        landed = self.commit({SRC + "l.rs": grown(1)}, self.base)
+        self.on_line(self.merge(landed, self.commit({"old.txt": "an older package\n"}, self.base)))
+        self.passes("an older package landed since", self.commit({"a.txt": "a\n"}, landed))
         self.on_line(self.base)
         self.commit({SRC + "old.rs": None}, self.base)  # its first push; the second brings the file back
         out = self.passes("pushed twice", self.commit({SRC + "old.rs": grown(1)}))
