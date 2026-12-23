@@ -263,23 +263,24 @@ const FIND_INLINE: usize = 32;
 
 /// Depth first and left to right, with a stack of its own: any tree can be searched.
 fn find<'a, T>(
-    node: Node<'a>,
+    mut node: Node<'a>,
     mut f: impl FnMut(Node<'a>) -> Option<T>,
     service_bodies: bool,
 ) -> Option<T> {
-    let mut stack: smallvec::SmallVec<[Node<'a>; FIND_INLINE]> = smallvec::smallvec![node];
-    while let Some(node) = stack.pop() {
+    let mut stack: smallvec::SmallVec<[Node<'a>; FIND_INLINE]> = smallvec::SmallVec::new();
+    loop {
         if let Some(found) = f(node) {
             return Some(found);
         }
-        if !service_bodies && matches!(node, Node::Pattern(GraphPattern::Service { .. })) {
-            continue;
+        if service_bodies || !matches!(node, Node::Pattern(GraphPattern::Service { .. })) {
+            let first = stack.len();
+            node.each_child(|child| stack.push(child));
+            if stack.len() > first + 1 {
+                stack[first..].reverse();
+            }
         }
-        let first = stack.len();
-        node.each_child(|child| stack.push(child));
-        stack[first..].reverse();
+        node = stack.pop()?;
     }
-    None
 }
 
 /// What a copy of `t` takes: its slot and the text of its terms.
@@ -337,6 +338,10 @@ fn path_bytes(path: &PropertyPathExpression) -> usize {
 impl Node<'_> {
     /// What a copy of this node takes, its sub-nodes included ([`Self::own_bytes`]).
     pub fn held_bytes(self) -> usize {
+        // The plainest pattern has no sub-nodes to walk.
+        if let Node::Pattern(GraphPattern::Bgp { .. }) = self {
+            return self.own_bytes();
+        }
         let mut bytes = 0usize;
         let add = |node: Node<'_>| {
             bytes = bytes.saturating_add(node.own_bytes());
@@ -529,6 +534,29 @@ mod tests {
         match SparqlParser::new().parse_query(text).unwrap() {
             Query::Select { pattern, .. } => pattern,
             _ => unreachable!(),
+        }
+    }
+
+    /// Spec ([`Node::held_bytes`]): a copy's size is each node's own, added up over the pattern; a
+    /// basic graph pattern alone gives the same without the walk.
+    #[test]
+    fn a_patterns_bytes_are_its_nodes_own_added_up() {
+        for body in [
+            "?s <urn:p> \"a text of some length\"@en",
+            "?s ?p <urn:o> ; <urn:q> << ?a <urn:r> _:b >>",
+            "",
+            "?s ?p ?o FILTER(?o > 7) OPTIONAL { ?s <urn:q> ?t } VALUES ?o { 1 2 }",
+        ] {
+            let GraphPattern::Project { inner, .. } = pattern(&format!("SELECT * {{ {body} }}"))
+            else {
+                panic!("no projection: {body}");
+            };
+            let mut walked = 0;
+            inner.find(&mut |node| {
+                walked += node.own_bytes();
+                false
+            });
+            assert_eq!(Node::Pattern(&inner).held_bytes(), walked, "{body}");
         }
     }
 
