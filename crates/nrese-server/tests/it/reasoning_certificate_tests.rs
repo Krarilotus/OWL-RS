@@ -222,8 +222,9 @@ async fn cut_cell(
     };
     {
         // Nothing for the rematerialisation to add: it publishes no revision and certifies.
-        let state = state(dir, mode)?;
-        let at = state.store().current_revision();
+        let store = StoreService::new(StoreConfig::on_disk(dir))?;
+        let at = store.current_revision();
+        let state = state_over(mode, store)?;
         start(&state)?;
         assert_eq!(
             state.store().current_revision(),

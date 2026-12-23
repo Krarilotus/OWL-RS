@@ -222,6 +222,8 @@ fn an_open_changes_the_inferences_only_where_they_are_out_of_line() {
         let pipeline = embedded(config, mode).unwrap();
         assert_eq!(pipeline.store().current_revision(), revision, "{what}");
         assert_eq!(animals(pipeline.store()), fido, "{what}");
+        let rebuilt = pipeline.store().last_materialisation();
+        assert!(rebuilt.is_none(), "{what}: {rebuilt:?}");
     }
     let pipeline = opened(dir.path(), ReasoningMode::Disabled);
     assert_eq!(animals(pipeline.store()), BTreeSet::new(), "reasoning off");
