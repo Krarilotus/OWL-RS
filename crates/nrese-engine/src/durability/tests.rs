@@ -2350,7 +2350,9 @@ fn a_logged_record_deleting_more_than_there_is_refuses_the_open() {
         };
         match open(config()) {
             Ok(Err(EngineError::Corruption(why)))
-                if why.contains("record 3 ") && why.contains("--until-revision 2") => {}
+                if ["record 3 ", "empty data directory", "--until-revision 2"]
+                    .iter()
+                    .all(|part| why.contains(part)) => {}
             Ok(Ok(engine)) => wrong.push(format!("{row}: opens at {}", engine.stats().revision)),
             Ok(Err(error)) => wrong.push(format!("{row}: {error}")),
             Err(panic) => wrong.push(format!("{row}: panicked: {panic}")),
@@ -2361,8 +2363,14 @@ fn a_logged_record_deleting_more_than_there_is_refuses_the_open() {
         let mut until = config();
         until.durability.recover_until = Some(2);
         match open(until) {
-            Ok(Ok(engine)) if contents(&engine) == HashSet::from([quad(1), quad(2)]) => {}
-            Ok(Ok(engine)) => wrong.push(format!("{row}, restored: {:?}", contents(&engine))),
+            Ok(Ok(engine))
+                if engine.stats().revision == 2
+                    && contents(&engine) == HashSet::from([quad(1), quad(2)]) => {}
+            Ok(Ok(engine)) => wrong.push(format!(
+                "{row}, restored: {}, {:?}",
+                engine.stats().revision,
+                contents(&engine)
+            )),
             Ok(Err(error)) => wrong.push(format!("{row}, restored: {error}")),
             Err(panic) => wrong.push(format!("{row}, restored: panicked: {panic}")),
         }

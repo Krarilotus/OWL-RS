@@ -1472,8 +1472,16 @@ mod tests {
                 wrong.push(format!("{row}: the replica doesn't open again"));
                 continue;
             };
+            if held(&replica) != before {
+                wrong.push(format!("{row}: opened again, {:?}", held(&replica)));
+            }
             let result = apply(&replica, &right);
-            if held(&replica) != (4, 4, 0, 6) {
+            let whole = super::Applied {
+                revision: 4,
+                stopped: false,
+            };
+            if !matches!(result, Ok(applied) if applied == whole) || held(&replica) != (4, 4, 0, 6)
+            {
                 wrong.push(format!(
                     "{row}, then the right answer: {result:?}, {:?}",
                     held(&replica)
