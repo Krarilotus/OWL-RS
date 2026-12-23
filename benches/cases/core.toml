@@ -371,7 +371,8 @@ repeat = 5
 metric = "first_reads.p99_ms"
 # The rows of the 1,000 reads after the adding commits, and of the 1,000 after the removing ones, are the
 # generator's counts of the members each commit leaves. Reads that lag behind their commits, or miss what
-# follows from them, change one or both. What two sums can't show: errors within a half that cancel out.
+# follows from them, change one or both. What two sums can't show: errors within a half that cancel out, and most
+# rare, single late reads: only one commit in 50 changes this club, so after the others an old answer is a right one.
 check = { "commits.commits" = 2000, "first_reads.rows_after_adding" = "expect.club7_read_after_adding", "first_reads.rows_after_removing" = "expect.club7_read_after_removing", "closure_after_commits.equal" = "true" }
 route = { "commits.incremental" = "== true" }
 cap_gb = 2
