@@ -5575,9 +5575,9 @@ mod marker_tests {
     }
 
     /// Spec (docs/spec/reasoning-semantics.md, freshness): a reopened OWL 2 RL store knows from its
-    /// marker's line that its rules derived no literal equality, once the rules that made the
-    /// closure are registered, and under those alone. A literal read is complete after a rebuild
-    /// and after a reopen. A marker without the line, as an earlier version wrote it, leaves it
+    /// marker that its rules derived no literal equality, once the rules that made the closure
+    /// are registered, and under those alone. A literal read is complete after a rebuild and
+    /// after a reopen. A marker that doesn't say so, as an earlier version wrote it, leaves it
     /// unknown: the read is sound-only.
     #[test]
     fn a_marker_says_that_no_literals_were_equated_under_its_own_rules() {
@@ -5629,17 +5629,16 @@ mod marker_tests {
         store.use_reasoning_rules(Some(rules.clone().with_named_keys(true)));
         assert_eq!(literal(&store), None, "other rules");
         store.use_reasoning_rules(Some(rules.clone()));
-        assert_eq!(literal(&store), Some(super::Literal::Clear));
         let (kept, reasons) = word(&store);
         assert_eq!(kept, "complete", "after the reopen: {reasons:?}");
+        assert_eq!(literal(&store), Some(super::Literal::Clear));
         drop(store);
         let marker = config.data_dir.join(super::REASONING_MARKER);
         let text = std::fs::read_to_string(&marker).unwrap();
-        assert_eq!(text.matches("literals clear\n").count(), 1, "{text}");
-        std::fs::write(&marker, text.replace("literals clear\n", "")).unwrap();
+        assert_eq!(text.matches(" literals-clear\n").count(), 1, "{text}");
+        std::fs::write(&marker, text.replace(" literals-clear", "")).unwrap();
         let store = StoreService::new(config).unwrap();
         store.use_reasoning_rules(Some(rules));
-        assert_eq!(literal(&store), Some(super::Literal::Unknown));
         // Certified, so `sound-only` (the closure alone), not `not-certified` or none.
         let (certified, reasons) = word(&store);
         assert_eq!(

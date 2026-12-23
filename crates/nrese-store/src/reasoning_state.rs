@@ -328,6 +328,22 @@ mod tests {
         );
         // The marker before semantic fingerprints: just the name.
         assert_eq!(ReasoningState::from_text("owl2-rl"), None);
+        // That no literals were equated stands with the fingerprint, on the one line every
+        // version reads as a hexadecimal number: an earlier one, which would keep a line of its
+        // own while it equates two, finds no state there and rebuilds.
+        let clear = format!(
+            "ruleset owl2-rl\nfingerprint {:016x} literals-clear\nviolations 3\nlists nil-class\n",
+            state.fingerprint
+        );
+        let read = ReasoningState::from_text(&clear).map(|read| read.to_text());
+        assert_eq!(read, Some(clear.clone()));
+        assert_ne!(clear, state.to_text());
+        let value = clear.lines().nth(1).unwrap().split_once(' ').unwrap().1;
+        assert!(u64::from_str_radix(value, 16).is_err());
+        for other in ["other", "literals-clear literals-clear"] {
+            let text = clear.replace("literals-clear", other);
+            assert_eq!(ReasoningState::from_text(&text), None, "{other}");
+        }
         // A line or a value this version doesn't know may change what the rest says: the store
         // rebuilds rather than trust it.
         for unknown in ["equality other\n", "lists other\n", "later yes\n"] {
