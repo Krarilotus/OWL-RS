@@ -1662,34 +1662,37 @@ impl StoreService {
         (claim.consistency(), report, quarantined)
     }
 
-    /// The one line that tells a quarantine, and why: at the end of the rebuild that finds it,
-    /// or at the start of `repository` where no rebuild since the store's open has. By the
-    /// assessment itself, as [`Self::quarantined_at`] once the rules are registered, which a
-    /// change of them does only after its rebuild. A scratch store's clash is no repository's.
-    pub(crate) fn tell_quarantine(&self, repository: Option<&str>) {
-        let rebuilt = self.last_materialisation();
+    /// Tells at the start of `repository` that it is in quarantine, unless a rebuild since the
+    /// store's open has.
+    pub(crate) fn log_quarantine(&self, repository: &str) {
         let snapshot = self.engine.snapshot();
-        let state = Self::reasoning_state_at(&snapshot)
-            .filter(|_| self.role == crate::StoreRole::Repository)
-            .filter(|_| repository.is_none() || rebuilt.is_none());
-        let Some(state) = state else { return };
-        let (ruleset, violations) = (&state.ruleset, state.violations);
-        let (status, causes) = match PublicationBasis::ql_at(&snapshot) {
-            Some(ql) if self.ql_quarantines(ql.status()) => (ql.status(), &ql.report().causes[..]),
-            Some(_) if !ruleset.contains("+custom:") => return,
-            _ if violations == 0 => return,
-            _ => (state.consistency(), &[][..]),
+        if self.last_materialisation().is_none() && self.is_quarantined_in(&snapshot) {
+            self.tell_quarantine(&snapshot, Some(repository), None);
+        }
+    }
+
+    /// The one line that tells the quarantine of `snapshot`'s version, and why.
+    fn tell_quarantine(
+        &self,
+        snapshot: &Snapshot,
+        repository: Option<&str>,
+        at_least: Option<bool>,
+    ) {
+        let Some(state) = Self::reasoning_state_at(snapshot) else {
+            return;
         };
-        let text = match status {
+        let ql = PublicationBasis::ql_at(snapshot).filter(|ql| self.ql_quarantines(ql.status()));
+        let causes = ql.map(|ql| &ql.report().causes);
+        let (ruleset, violations) = (&state.ruleset, state.violations);
+        let text = match ql.map_or(state.consistency(), |ql| ql.status()) {
             crate::ConsistencyStatus::Undecided { why, .. } => why.text(violations),
             _ => "the data is inconsistent".to_owned(),
         };
-        let violations_at_least = rebuilt.map(|report| report.violations_at_least);
         tracing::error!(
             repository,
             ruleset,
             violations,
-            violations_at_least,
+            violations_at_least = at_least,
             ?causes,
             "{text}; the store is in quarantine until it is repaired"
         );
@@ -1786,12 +1789,15 @@ impl StoreService {
     /// version's record holds a rules clash, or the consistency policy quarantines its
     /// undecided OWL 2 QL verdict.
     pub fn is_quarantined(&self) -> bool {
-        let snapshot = self.engine.snapshot();
-        if PublicationBasis::ql_at(&snapshot).is_none() {
-            return Certificate::assessment(&snapshot, self.config.replica).held;
+        self.is_quarantined_in(&self.engine.snapshot())
+    }
+
+    fn is_quarantined_in(&self, snapshot: &Snapshot) -> bool {
+        if PublicationBasis::ql_at(snapshot).is_none() {
+            return Certificate::assessment(snapshot, self.config.replica).held;
         }
-        let claim = self.assess(Revision::Committed(&snapshot), Evidence::Publication(None));
-        self.quarantined_at(&snapshot, &claim)
+        let claim = self.assess(Revision::Committed(snapshot), Evidence::Publication(None));
+        self.quarantined_at(snapshot, &claim)
     }
 
     /// The answer and metadata for repository information, from a single held publication.
@@ -4400,7 +4406,6 @@ impl StoreService {
         let consistency = self
             .assess(Revision::Committed(&published), Evidence::Publication(None))
             .consistency_report();
-        drop(published);
         nrese_exec::heap::phase("store: done");
         nrese_engine::memory::release_all();
         #[cfg(test)]
@@ -4412,6 +4417,14 @@ impl StoreService {
         drop(finished);
         #[cfg(test)]
         hooks::run(&hooks::AFTER_REBUILD);
+        // Of what this rebuild published. As `quarantined_at` has it once the rules are
+        // registered, which a change of them does only after its rebuild.
+        let by_ql = PublicationBasis::ql_at(&published).map(|ql| self.ql_quarantines(ql.status()));
+        let by_rules = violations > 0 && (by_ql.is_none() || rules.user().is_some());
+        if self.role == crate::StoreRole::Repository && (by_rules || by_ql == Some(true)) {
+            self.tell_quarantine(&published, None, Some(violations_at_least));
+        }
+        drop(published);
         tracing::info!(
             ruleset = %rules.name(),
             revision = summary.revision,
@@ -4444,7 +4457,6 @@ impl StoreService {
             .last_materialisation
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = Some(report.clone());
-        self.tell_quarantine(None);
         // A rematerialisation isn't reported to the sets as commits are: readers that
         // use them would wait for a computation.
         if self.supports.in_use() {
