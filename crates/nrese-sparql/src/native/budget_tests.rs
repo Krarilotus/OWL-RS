@@ -950,6 +950,37 @@ fn a_limit_over_several_patterns_leaves_nothing_charged() {
     );
 }
 
+/// Spec: a query that has room for its evaluation answers, whatever room the key of its part in
+/// the result cache would take beside it: the request doesn't hold that key. Its pattern holds a
+/// literal of 200,000 bytes, and the scan takes 65,536 bytes for a chunk of its rows.
+#[test]
+fn the_key_of_a_part_takes_no_room_from_its_evaluation() {
+    const LONG: usize = 200_000;
+    let engine = default_store((0..10).map(|i| (format!("s{i}"), "p".to_owned(), format!("o{i}"))));
+    let snapshot = engine.snapshot();
+    let filter = format!("?s <urn:p> ?o FILTER(?o != \"{}\")", "x".repeat(LONG));
+    let mut refused = Vec::new();
+    for form in [
+        format!("ASK {{ {filter} }}"),
+        format!("SELECT * {{ {filter} }} LIMIT 1"),
+    ] {
+        let query = SparqlParser::new().parse_query(&form).unwrap();
+        for spare in (0..64).step_by(8) {
+            let limit = own_bytes(&snapshot) + 2 * LONG + (spare << 10);
+            let mut options = QueryOptions {
+                result_cache: Some(Arc::new(crate::ResultCache::new(1 << 26))),
+                ..QueryOptions::default()
+            };
+            options.resources.memory = Envelope::new(Some(limit), None);
+            if let Err(error) = crate::evaluate_query(&snapshot, &query, &options) {
+                refused.push(format!("{}, {spare} KiB spare: {error}", &form[..6]));
+            }
+            assert!(!options.resources.memory.refused(), "{spare} KiB spare");
+        }
+    }
+    assert!(refused.is_empty(), "{refused:#?}");
+}
+
 /// Spec: an ASK's pattern is copied where values are put in, and the copy, held while it is
 /// evaluated, is charged; without values nothing is copied, nor charged. Here the pattern holds a
 /// literal of 64 KiB.
