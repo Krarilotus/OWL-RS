@@ -218,6 +218,42 @@ fn a_stored_date_costs_no_pair_and_no_explanation() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// A name used as two kinds (*OWL 2 Structural Specification* §5.8.1) that has no part in a proof
+/// takes no explanation away: the five axioms here prove the statement whatever `:r` is.
+#[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+fn a_statement_beside_a_name_of_two_kinds_is_explained() {
+    let dl = pipeline();
+    insert(
+        &dl,
+        r#":A rdfs:subClassOf :B . :B rdfs:subClassOf [ owl:unionOf ( :D :E ) ] .
+           :D rdfs:subClassOf :F . :E rdfs:subClassOf :F . :a a :A .
+           :r a owl:ObjectProperty , owl:DatatypeProperty . :a :r "x" . :a :r :b ."#,
+    )
+    .expect("data");
+    let rdf_type = NamedNode::new_unchecked("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
+    let (a, f) = (named("a"), named("F"));
+    let statement = [
+        a.as_ref().into(),
+        rdf_type.as_ref().into(),
+        f.as_ref().into(),
+    ];
+    let explained = dl.store().explain_dl(&ReadScope::All, statement);
+    let explained = explained.expect("decided").expect("a F holds");
+    let axioms: Vec<String> = (explained.axioms.iter())
+        .map(|axiom| axiom.axiom.replace(EX, ":"))
+        .collect();
+    for axiom in [
+        "ClassAssertion(<:A> <:a>)",
+        "SubClassOf(<:A> <:B>)",
+        "SubClassOf(<:B> ObjectUnionOf(<:D> <:E>))",
+        "SubClassOf(<:D> <:F>)",
+        "SubClassOf(<:E> <:F>)",
+    ] {
+        assert!(axioms.iter().any(|a| a == axiom), "{axiom} in {axioms:#?}");
+    }
+}
+
 /// Spec (C-501): a budget that stops the first entailment test leaves the explanation
 /// undecided, an incomplete answer naming the budget, never "doesn't hold" (w a D holds:
 /// the test above).
