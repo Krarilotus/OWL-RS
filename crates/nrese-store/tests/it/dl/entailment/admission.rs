@@ -384,6 +384,42 @@ fn a_conclusion_that_defines_a_datatype_twice_is_not_excused_by_the_premise() {
     ]);
 }
 
+/// The same where the conclusion gives one definition more, by a range the premise has already:
+/// it adds to what the premise breaks, wherever the axioms' order puts its definition. A
+/// conclusion that defines nothing breaks none of it.
+#[test]
+fn a_conclusion_that_defines_a_datatype_once_more_is_not_excused_by_the_premise() {
+    let define =
+        |name: &str, by: &str| format!("{name} a rdfs:Datatype ; owl:equivalentClass {by} .");
+    let premise = format!(
+        "{INCONSISTENT} {} {} {}",
+        define(":T", "xsd:integer , xsd:string"),
+        define(":U", "xsd:boolean , xsd:string"),
+        define(":V", "xsd:boolean , xsd:integer")
+    );
+    answers(&[
+        (
+            &premise,
+            &define(":T", "xsd:boolean , xsd:integer"),
+            "unknown",
+            "inconsistent",
+        ),
+        (
+            &premise,
+            &define(":U", "xsd:integer , xsd:string"),
+            "unknown",
+            "inconsistent",
+        ),
+        (
+            &premise,
+            &define(":V", "xsd:string , xsd:boolean"),
+            "unknown",
+            "inconsistent",
+        ),
+        (&premise, ":y a :Q .", "entailed", "inconsistent"),
+    ]);
+}
+
 /// Structural Specification §§5.6.2 and 11.2: conclusion blanks are fresh
 /// individuals and repeats within a document name the same individual. Two
 /// named attachments on one conclusion blank fail admission, whereas two
