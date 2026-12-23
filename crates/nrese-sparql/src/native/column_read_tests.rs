@@ -369,15 +369,14 @@ fn a_cancelled_range_read_ends_as_cancelled_before_it_is_refused() {
     ));
 }
 
-/// Spec: a list planning read is a gain its step can do without: where the step hasn't room for
-/// it beside the copy planning holds, its pattern is scanned.
+/// Spec: a list planning read is held once, also while its step takes it over.
 ///
 /// - Input: `a p ?x`, `b p ?x` and `c p ?x` over 128, 2,048 and 3,072 values, none shared: `a`'s
 ///   in two commits, `c`'s half inferred; within 30,000 bytes. Planning gets a list of `b` alone,
 ///   whose 16,384 bytes don't fit twice.
 /// - Expected: no row, as without a limit, and no error.
 #[test]
-fn a_list_its_step_has_no_room_to_take_over_is_scanned_instead() {
+fn a_list_its_step_takes_over_is_held_once() {
     let engine = loaded(false);
     let values = |s: &'static str, range: std::ops::Range<usize>| {
         range.map(move |i| (s.to_owned(), "r", format!("{s}{i}")))
@@ -408,7 +407,93 @@ fn a_list_its_step_has_no_room_to_take_over_is_scanned_instead() {
             Ok(_) => unreachable!("a SELECT"),
             Err(error) => Err(error),
         };
+        assert!(matches!(rows, Ok(0)), "{limit:?}: {rows:?}");
         assert!(LIST_READS.get() > lists, "{limit:?}: planning read no list");
+    }
+}
+
+/// Spec: a read over ranges holds its table once: with room to spare, its peak is what the table
+/// takes as it grows row by row.
+///
+/// - Input: 131,072 rows of `?s p ?o` in one range of the objects, two runs of the index, without
+///   a limit.
+/// - Expected: a peak within the smallest limit at which release 1.5.0 answers such a read.
+#[test]
+fn a_range_read_with_room_to_spare_holds_its_table_once() {
+    let engine = loaded(false);
+    commit(&engine, false, (N..131_072).map(numbered), true);
+    let snapshot = engine.snapshot();
+    let options = QueryOptions::default();
+    let ctx = Context::new(&snapshot, &options, None, None);
+    let pattern = scan(&ctx.snapshot, "?s p ?o");
+    let order = pattern.permutation_for(Some(&Variable::new_unchecked("o")));
+    let iris = TermId::kind_range(nrese_engine::TermKind::Iri);
+    let Ok(solutions) = ctx.scan_ranges(&pattern, order, &[iris]) else {
+        panic!("an unlimited read")
+    };
+    assert_eq!(solutions.table.len(), 131_072);
+    ctx.consumed(solutions);
+    let peak = ctx.memory.peak();
+    assert!(peak <= 2_621_536, "{peak} bytes");
+}
+
+/// Spec: a pattern read over ranges hands its join a table without spare room, where planning
+/// counted its rows.
+///
+/// - Input: 24,576 subjects with the integer 1 and 8,192 with the decimal 1.5 for `p2`, 32,768
+///   others with a value for `q2`, and a commit elsewhere; the join of the two over `?s`, `p2`'s
+///   value at least 0, within 2,250,000 bytes. Two tables of 32,768 rows and the join's own need
+///   2,097,152; with the first grown to 49,152 rows, 2,359,296.
+/// - Expected: no row, as without a limit, and no error.
+#[test]
+fn a_range_read_hands_its_join_a_table_without_spare_room() {
+    let engine = loaded(false);
+    let mut tx = engine.transaction();
+    let iri = |tx: &Transaction<'_>, name: String| {
+        tx.intern(
+            NamedNode::new_unchecked(format!("http://e/{name}"))
+                .as_ref()
+                .into(),
+        )
+    };
+    let number = |tx: &Transaction<'_>, text: &str, kind: &str| {
+        let kind = format!("http://www.w3.org/2001/XMLSchema#{kind}");
+        let kind = NamedNode::new_unchecked(kind);
+        let number = nrese_rdf::Literal::new_typed_literal(text, kind);
+        tx.intern(number.as_ref().into())
+    };
+    let (one, more) = (number(&tx, "1", "integer"), number(&tx, "1.5", "decimal"));
+    let (p, q) = (iri(&tx, "p2".into()), iri(&tx, "q2".into()));
+    for i in 0..65_536 {
+        let subject = iri(&tx, format!("j{i}"));
+        let triple = match i {
+            0..24_576 => EncodedTriple::new(subject, p, one),
+            24_576..32_768 => EncodedTriple::new(subject, p, more),
+            _ => EncodedTriple::new(subject, q, one),
+        };
+        assert!(tx.insert_encoded(triple.in_default_graph()));
+    }
+    tx.commit().unwrap();
+    commit(&engine, false, [elsewhere()], true);
+    let text = "SELECT * WHERE { ?s <http://e/p2> ?o . ?s <http://e/q2> ?z FILTER(?o >= 0) }";
+    let query = nrese_sparql_syntax::SparqlParser::new()
+        .parse_query(text)
+        .unwrap();
+    for limit in [None, Some(2_250_000)] {
+        let options = QueryOptions {
+            resources: crate::Resources {
+                memory: nrese_exec::Envelope::new(limit, None),
+                ..crate::Resources::default()
+            },
+            ..QueryOptions::default()
+        };
+        let rows = match crate::evaluate_query(&engine.snapshot(), &query, &options) {
+            Ok(QueryResults::Solutions(solutions)) => {
+                solutions.collect::<Result<Vec<_>, _>>().map(|s| s.len())
+            }
+            Ok(_) => unreachable!("a SELECT"),
+            Err(error) => Err(error),
+        };
         assert!(matches!(rows, Ok(0)), "{limit:?}: {rows:?}");
     }
 }
