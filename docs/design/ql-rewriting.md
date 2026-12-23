@@ -126,7 +126,8 @@ term's parts are taken out; the others stay where they are, a text search and it
 among them. A path from the label to itself that may take no step says nothing beside a triple
 that holds the label, and goes. In three cases the label matches stored terms only, and the
 answer says so (§7): another path uses it, or a text search binds it, or could once values are
-put in; a `BIND` between draws a value; or neither side can move across the `BIND`s between,
+put in; a `BIND` between draws a value, or stands in a query that calls an endpoint, whose calls
+are made for the solutions before each `BIND`; or neither side can move across the `BIND`s between,
 which read a variable of the triples before them, and bind one of those after them or read it
 while it may be unbound.
 

@@ -26,6 +26,11 @@ pub(crate) fn gathered(pattern: &GraphPattern) -> Option<GraphPattern> {
     if labels.is_empty() {
         return None;
     }
+    // A call in a `BIND` is made for the solutions before it: no triple crosses one then.
+    let calls = pattern.find(&mut |n| {
+        matches!(n, Node::Pattern(GraphPattern::Service { name, .. })
+            if !crate::native::vectors::is_search(name))
+    });
     let mut copy = pattern.clone();
     let mut stack = vec![NodeMut::Pattern(&mut copy)];
     while let Some(node) = stack.pop() {
@@ -38,7 +43,9 @@ pub(crate) fn gathered(pattern: &GraphPattern) -> Option<GraphPattern> {
             NodeMut::Pattern(p) => {
                 if let GraphPattern::Join { inputs } = p {
                     drop_loops(inputs, open);
-                    across_bind(inputs, &labels, open);
+                    if !calls {
+                        across_bind(inputs, &labels, open);
+                    }
                     gather(inputs, &labels, open);
                     *p = GraphPattern::join_all(std::mem::take(inputs));
                 }
