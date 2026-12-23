@@ -97,7 +97,7 @@ fn sorted_iris(snapshot: &Snapshot, ids: &[u64]) -> Vec<String> {
 
 impl StoreService {
     /// `engines`, but unknown where the store holds a literal of no value, which they need not read.
-    fn judged(&self, at: &Snapshot, engines: Verdict, stop: Stop<'_>) -> Verdict {
+    pub(crate) fn judged(&self, at: &Snapshot, engines: Verdict, stop: Stop<'_>) -> Verdict {
         if engines != Verdict::Consistent || crate::service::Certificate::of(at).is_none() {
             return engines;
         }

@@ -654,9 +654,12 @@ impl StoreService {
             });
         }
         let inconsistent = checked.verdict == Verdict::Inconsistent;
-        if let (false, Some(why)) = (inconsistent, &doubt) {
-            checked.verdict = Verdict::Unknown(why.clone());
+        if let (false, Some(why)) = (inconsistent, doubt) {
+            checked.verdict = Verdict::Unknown(why);
         }
+        checked.verdict = self.judged(snapshot, checked.verdict, &|| task.reached());
+        // A model settles nothing beside what leaves the premise's consistency open.
+        let doubt = checked.verdict.reason().map(str::to_owned);
         #[cfg(test)]
         crate::service::hooks::run(&crate::service::hooks::AFTER_DL_PREMISE);
         // Over an inconsistent premise too, the answer waits for the conclusion's admission,
