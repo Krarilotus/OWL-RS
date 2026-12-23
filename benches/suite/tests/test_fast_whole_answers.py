@@ -188,6 +188,15 @@ class VectorRecall(unittest.TestCase):
         record = self.record(files=missed)
         self.assertEqual((record["status"], record["result"]["recall"]), ("wrong", 0.98))
 
+    def test_one_query_that_loses_its_answers_shows_beside_the_four_that_keep_theirs(self):
+        # 46 of 50 pass a share of 0.9; the one query found 6 of its 10.
+        case = {**self.CASE, "check": {"recall": ">= 0.9", "recall_worst": ">= 0.7"}}
+        lines = self.FILES["knn-3"].splitlines(keepends=True)
+        for lost, status in ((3, "ok"), (4, "wrong")):
+            with self.subTest(lost=lost), patch.object(self, "CASE", case):
+                record = self.record(files={**self.FILES, "knn-3": "".join(lines[:-lost])})
+                self.assertEqual((record["status"], record["result"]["recall_worst"]), (status, (10 - lost) / 10))
+
     def test_a_query_without_an_answer_leaves_the_recall_unjudged(self):
         for error, status in (("timeout after 120 s", "failed"), (REFUSAL, "query-memory-limit")):
             for stale in ({}, self.FILES):
