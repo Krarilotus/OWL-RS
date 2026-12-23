@@ -223,10 +223,10 @@ impl Context<'_> {
         // The key writes the pattern out, and is held while the part is evaluated: weighed
         // and charged before it is written, twice over for its growth. Without room for it,
         // the part is evaluated without the cache, as a whole answer is; a pin is refused.
-        // Optional work, unless pinned: its refusal is recorded on its own part alone.
+        // The cache carries it, unless it is pinned.
         let budget = match pin {
             Some(_) => Arc::clone(&self.budget),
-            None => Arc::new(self.memory.optional_part()),
+            None => Arc::clone(&scope.cache.keys),
         };
         let mut key_held = nrese_exec::Reservation::new(budget);
         let weight = nrese_sparql_syntax::visit::Node::Pattern(pattern).held_bytes();
@@ -256,7 +256,10 @@ impl Context<'_> {
             };
         }
         match scope.cache.claim(token, &key, pin.as_ref()) {
-            Claim::Hit(part) => self.solutions_of(&part, &vars, step, "hit"),
+            Claim::Hit(part) => {
+                drop((key, key_held));
+                self.solutions_of(&part, &vars, step, "hit")
+            }
             Claim::Wait(flight) => match flight.wait(|| self.cancelled()) {
                 Err(()) => Err(QueryEvaluationError::Cancelled.into()),
                 Ok(Some(part)) => {
@@ -593,7 +596,7 @@ pub(super) struct PrefixKeys {
     numbered: Vec<usize>,
     /// The prefix length from which each variable is bound.
     bound_at: HashMap<Variable, usize>,
-    /// The keys' charge, optional work on the request's memory.
+    /// The keys' charge, which the cache carries.
     held: nrese_exec::Reservation,
 }
 
@@ -635,7 +638,7 @@ impl Context<'_> {
                     vars: Vec::new(),
                     numbered: Vec::with_capacity(joins.order.len()),
                     bound_at,
-                    held: nrese_exec::Reservation::new(Arc::new(self.memory.optional_part())),
+                    held: nrese_exec::Reservation::new(Arc::clone(&scope.cache.keys)),
                 };
                 let applies: Vec<Option<usize>> = joins
                     .filters
@@ -649,7 +652,7 @@ impl Context<'_> {
                 let mut keyed = true;
                 for (step, &i) in joins.order.iter().enumerate() {
                     let length = step + 1;
-                    // Weighed and charged before it is written, as optional work, twice over
+                    // Weighed and charged before it is written, twice over
                     // (the encoder's bytes and the key's): without room, no longer prefix is.
                     let applied = joins.filters.iter().zip(&applies);
                     let conjuncts = applied.filter(|(_, from)| **from == Some(length));
@@ -992,12 +995,10 @@ mod tests {
             result_cache: Some(std::sync::Arc::clone(&cache)),
             ..QueryOptions::default()
         };
-        let mut little = cached.clone();
-        little.resources.memory = nrese_exec::Envelope::new(Some(120 << 10), None);
         let plain = "?s <urn:p> ?o BIND(STR(?o) AS ?t)";
         let draws = "?s <urn:p> ?o BIND(RAND() AS ?t)";
-        // Its key is weighed twice over, more than the memory allows.
-        let long = format!("?s <urn:p> ?o FILTER(?o != \"{}\")", "x".repeat(1 << 16));
+        // Its key is weighed twice over, more than this cache carries.
+        let long = format!("?s <urn:p> ?o FILTER(?o != \"{}\")", "x".repeat(1 << 20));
         let ask = |body: &str| {
             let text = format!("ASK {{ {body} }}");
             SparqlParser::new().parse_query(&text).unwrap()
@@ -1017,7 +1018,7 @@ mod tests {
             ("computed", plain, &snapshot, &cached),
             ("found", plain, &snapshot, &cached),
             ("no key", draws, &snapshot, &cached),
-            ("no room for the key", long.as_str(), &snapshot, &little),
+            ("no room for the key", long.as_str(), &snapshot, &cached),
             ("outdated", plain, &outdated, &cached),
         ] {
             let hits = cache.stats().hits;
@@ -1120,6 +1121,156 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Spec: what the cache carries of a query's keys is given back whichever way the query goes:
+    /// a part computed, found, without a key, refused for its rows' memory, cancelled, and ended
+    /// by a panic; a join's chain of keys; a whole answer's, found, offered or not; and an
+    /// unpublished version's, which the store's cache never carries.
+    #[test]
+    fn the_bytes_of_a_key_are_given_back_on_every_way_out() {
+        let engine = nrese_engine::Engine::new(Default::default()).unwrap();
+        let mut tx = engine.transaction();
+        let node = |name: String| NamedNode::new_unchecked(format!("urn:{name}"));
+        let quad = |i: usize, p: &str| {
+            let (s, o) = (node(format!("s{i}")), node(format!("o{}", i % 7)));
+            Quad::new(s, node(p.to_owned()), o, GraphName::DefaultGraph)
+        };
+        for i in 0..2_000 {
+            for p in ["p", "q", "r"] {
+                tx.insert(quad(i, p).as_ref());
+            }
+        }
+        tx.commit().unwrap();
+        let snapshot = engine.snapshot();
+        let cache = std::sync::Arc::new(ResultCache::new(1 << 24).admitting_all());
+        let options = QueryOptions {
+            result_cache: Some(std::sync::Arc::clone(&cache)),
+            ..QueryOptions::default()
+        };
+        let mut little = options.clone();
+        little.resources.memory = nrese_exec::Envelope::new(Some(80 << 10), None);
+        let mut cancelled = options.clone();
+        let token = crate::CancellationToken::new();
+        token.cancel();
+        cancelled.resources.cancellation = Some(token);
+        let parsed = |text: &str| SparqlParser::new().parse_query(text).unwrap();
+        // Whether it answered, after which nothing is held; and what was held at the most before.
+        let run = |text: &str, options: &QueryOptions| {
+            let answered = match evaluate_query(&snapshot, &parsed(text), options) {
+                Ok(QueryResults::Solutions(solutions)) => solutions.count() > 0,
+                Ok(_) => true,
+                Err(_) => false,
+            };
+            assert_eq!(cache.keys.used(), 0, "{text}");
+            answered
+        };
+        let part = "SELECT * { ?s <urn:p> ?o BIND(STR(?o) AS ?t) }";
+        let other = "SELECT * { ?s <urn:q> ?o BIND(STR(?o) AS ?t) }";
+        let drawn = "SELECT * { ?s <urn:p> ?o BIND(RAND() AS ?t) }";
+        let joined = "SELECT * { ?s <urn:p> ?o . ?s <urn:q> ?o . ?s <urn:r> ?o }";
+        assert_eq!(cache.keys.peak(), 0);
+        for (text, options, answered) in [
+            (part, &options, true),
+            (part, &options, true),
+            (drawn, &options, true),
+            (joined, &options, true),
+            (joined, &options, true),
+            (other, &little, false),
+            (other, &cancelled, false),
+        ] {
+            assert_eq!(run(text, options), answered, "{text}");
+        }
+        assert!(cache.keys.peak() > 0, "a key was carried");
+        // A panic while the claimed part is weighed.
+        super::AROUND_WEIGHING.with(|hook| hook.set(Some(|_, _, _, _| panic!("on purpose"))));
+        let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(other, &options)));
+        super::AROUND_WEIGHING.with(|hook| hook.set(None));
+        assert!(ended.is_err(), "the hook panics");
+        assert_eq!(cache.keys.used(), 0, "after a panic");
+        assert!(run(other, &options), "the claim went too");
+        // Whole answers: a slot holds its key until it is offered or dropped.
+        let query = parsed(part);
+        let output = || crate::cached_output(&snapshot, &query, &options, "text/csv", b"");
+        for offered in [false, true] {
+            let crate::CachedOutput::Miss(slot) = output() else {
+                panic!("not offered yet")
+            };
+            assert!(cache.keys.used() > 0, "the slot's key");
+            match offered {
+                true => slot.offer(b"s".to_vec(), None, std::time::Duration::from_millis(9)),
+                false => drop(slot),
+            }
+            assert_eq!(cache.keys.used(), 0, "offered: {offered}");
+        }
+        assert!(matches!(output(), crate::CachedOutput::Hit(..)));
+        assert_eq!(cache.keys.used(), 0, "a whole answer found");
+        // An unpublished version's cache is its own, and so are its keys.
+        let peak = cache.keys.peak();
+        let mut tx = engine.transaction();
+        tx.insert(quad(2_000, "p").as_ref());
+        let pending = tx.pending_snapshot();
+        let long = format!(
+            "SELECT * {{ ?s <urn:p> ?o FILTER(STR(?o) != \"{}\") }}",
+            "x".repeat(1 << 18)
+        );
+        let answer = evaluate_query(&pending, &parsed(&long), &options).unwrap();
+        let QueryResults::Solutions(solutions) = answer else {
+            unreachable!("a SELECT")
+        };
+        assert_eq!(solutions.count(), 2_001);
+        assert_eq!(
+            (cache.keys.used(), cache.keys.peak()),
+            (0, peak),
+            "the store's"
+        );
+    }
+
+    /// Spec: without room for its key among those the cache carries, a part is evaluated without
+    /// the cache, a whole answer isn't kept, and the request isn't marked as refused.
+    #[test]
+    fn a_query_whose_key_the_cache_has_no_room_for_goes_without_it() {
+        let engine = nrese_engine::Engine::new(Default::default()).unwrap();
+        let mut tx = engine.transaction();
+        for name in ["a", "b", "c"] {
+            let node = |name: &str| NamedNode::new_unchecked(format!("urn:{name}"));
+            tx.insert(
+                Quad::new(node(name), node("p"), node(name), GraphName::DefaultGraph).as_ref(),
+            );
+        }
+        tx.commit().unwrap();
+        let snapshot = engine.snapshot();
+        let cache = std::sync::Arc::new(ResultCache::new(1 << 20).admitting_all());
+        let mut options = QueryOptions {
+            result_cache: Some(std::sync::Arc::clone(&cache)),
+            ..QueryOptions::default()
+        };
+        options.resources.memory = nrese_exec::Envelope::new(Some(1 << 24), None);
+        let text = "SELECT * { ?s <urn:p> ?o . ?s <urn:p> ?q BIND(STR(?o) AS ?t) }";
+        let query = SparqlParser::new().parse_query(text).unwrap();
+        // Other queries' keys, up to the last byte.
+        let others = cache.keys.remaining();
+        cache.keys.charge(others).unwrap();
+        let answer = evaluate_query(&snapshot, &query, &options).unwrap();
+        let QueryResults::Solutions(solutions) = answer else {
+            unreachable!("a SELECT")
+        };
+        assert_eq!(solutions.count(), 3);
+        let output = crate::cached_output(&snapshot, &query, &options, "text/csv", b"");
+        assert!(matches!(output, crate::CachedOutput::Off));
+        assert_eq!(cache.stats().stored, 0, "nothing is kept");
+        assert_eq!(
+            cache.keys.used(),
+            others,
+            "nothing of the others' given back"
+        );
+        assert!(
+            !options.resources.memory.refused(),
+            "the request isn't marked"
+        );
+        cache.keys.release(others);
+        evaluate_query(&snapshot, &query, &options).unwrap();
+        assert!(cache.stats().stored > 0, "with room it is kept");
     }
 
     #[test]
