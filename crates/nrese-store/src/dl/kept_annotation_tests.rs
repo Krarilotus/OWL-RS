@@ -146,7 +146,7 @@ fn after_a_publications_first_read_its_reads_probe_no_asserted_statement() {
 /// either order of the two reads tells each what deciding anew tells.
 #[test]
 fn a_reader_by_support_and_a_reader_of_every_graph_are_each_told_their_own_mark() {
-    let pun = "<urn:test:Dog> is a class or property name and an individual equal to another";
+    let pun = "<urn:test:Dog> names a class, a property or a datatype and is an individual equal to another";
     let mut wrong = Vec::new();
     for first in ["by support", "every graph"] {
         let (store, full, support) = w1("");

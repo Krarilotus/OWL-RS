@@ -884,7 +884,7 @@ fn by_ontology_within(
     equal: bool,
     stop: &dyn Fn() -> bool,
 ) -> Option<Option<String>> {
-    use nrese_owl::vocab::OWL;
+    use nrese_owl::{Vocabulary, vocab::DATA_IRIS};
     if let Some(why) = left_out(ontology, &consistency::nameless) {
         return Some(Some(why));
     }
@@ -914,14 +914,16 @@ fn by_ontology_within(
             }
         }
     }
-    // Every name, an annotation's and the header's too: the rules alone may call one an
-    // individual.
+    // Every name, an annotation's, the header's and OWL 2's own too: the rules alone may call
+    // one an individual, and copy what is said with it.
     let names = nrese_owl::profile::signature_within(ontology, &mut poll).ok()?;
-    let id = |iri: &str| snapshot.lookup(NamedNodeRef::new_unchecked(iri).into());
-    let header = ["imports", "versionIRI"].map(|p| id(&format!("{OWL}{p}")).map(TermId::raw));
-    let names = (names.names.into_iter())
+    let own = (Vocabulary::IRIS.iter().map(|&(_, iri)| iri))
+        .chain(DATA_IRIS.iter().copied())
+        .chain(["http://www.w3.org/2002/07/owl#versionIRI"]);
+    let own = own.filter_map(|iri| snapshot.lookup(NamedNodeRef::new_unchecked(iri).into()));
+    let names = (names.names.into_iter().chain(names.datatypes))
         .chain(ontology.annotation_uses.iter().copied())
-        .chain(header.into_iter().flatten());
+        .chain(own.map(TermId::raw));
     let mut names: Vec<u64> = poll.collect(names).ok()?;
     poll.sort(&mut names).ok()?;
     for name in names {
@@ -930,7 +932,8 @@ fn by_ontology_within(
             let term = snapshot.decode(TermId::from_raw(name));
             let name = term.map_or_else(|| format!("term {name}"), |term| term.to_string());
             return Some(Some(format!(
-                "{name} is a class or property name and an individual equal to another, which \
+                "{name} names a class, a property or a datatype and is an individual equal to \
+                 another, which \
                  OWL 2 DL equates as individuals only: {ONLY}, or give the individual its own IRI"
             )));
         }
