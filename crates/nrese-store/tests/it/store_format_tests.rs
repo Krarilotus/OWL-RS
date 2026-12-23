@@ -317,31 +317,22 @@ fn conv_below_9() {
     assert_eq!(formats(dir.path()).0, NEW.0);
 }
 
-/// Five statements with three old literals: `"x"` in three of them, `"y"` and `"z"` in one each.
+/// Five statements with three old literals, a long one in three of them, `"y"` and `"z"` in one
+/// each. In commits of 1 MiB the long text leaves room for two of its three statements.
 fn five() -> Vec<Quad> {
-    [
-        ("s1", "x"),
-        ("s2", "x"),
-        ("s3", "x"),
-        ("s4", "y"),
-        ("s5", "z"),
-    ]
-    .map(|(subject, value)| quad(subject, untagged(value)))
-    .into()
-}
-
-/// A store whose log is due for a checkpoint after 150 bytes, room for two changed statements.
-fn small(dir: &Path) -> StoreConfig {
-    StoreConfig {
-        checkpoint_after_wal_bytes: 150,
-        ..StoreConfig::on_disk(dir)
-    }
+    let long = "x".repeat((1 << 20) - 102);
+    let values = [&long, &long, &long, "y", "z"];
+    let subjects = ["s1", "s2", "s3", "s4", "s5"];
+    std::iter::zip(subjects, values)
+        .map(|(subject, value)| quad(subject, untagged(value)))
+        .collect()
 }
 
 /// Spec: a conversion larger than the log a store writes between two checkpoints
 /// (`store.checkpoint_after_wal`) is made in several commits, each with its own file of originals,
-/// before the store is raised. One value's statements may fall into two of them. Every original
-/// is kept once, and the message counts all.
+/// before the store is raised; a commit takes 1 MiB at least, however small the setting. One
+/// value's statements may fall into two of them. Every original is kept once, and the message
+/// counts all.
 #[test]
 fn a_large_conversion_is_made_in_pieces() {
     let dirs = [(); 2].map(|()| tempfile::tempdir().expect("dir"));
@@ -356,8 +347,8 @@ fn a_large_conversion_is_made_in_pieces() {
                 .replace(&format!("^^{}", rdf::LANG_STRING), "")
         })
         .collect::<Vec<_>>();
-    let store = StoreService::new(small(opened.path())).expect("the store opens");
-    assert_eq!(held(&store), plain);
+    let store = open(opened.path());
+    assert!(held(&store) == plain, "every value is a plain string");
     assert_eq!(store.current_revision(), 4, "three commits after the first");
     assert_eq!(formats(opened.path()).0, NEW.0);
     assert_eq!(converted_files(opened.path()), 3);
@@ -371,11 +362,11 @@ fn a_large_conversion_is_made_in_pieces() {
     }
     was.sort_unstable();
     let originals: Vec<String> = five().iter().map(|quad| format!("{quad} .")).collect();
-    assert_eq!(was, originals);
+    assert!(was == originals, "{} originals", was.len());
 
     let store = StoreService::new(StoreConfig {
         format: nrese_store::StoreFormat::AsFound,
-        ..small(called.path())
+        ..config(called.path())
     })
     .expect("the store opens");
     let done = store.convert_language_strings().expect("converted");
@@ -392,7 +383,7 @@ fn a_refusal_after_the_first_piece_is_an_error_and_the_next_open_goes_on() {
     {
         let store = StoreService::new(StoreConfig {
             format: nrese_store::StoreFormat::AsFound,
-            ..small(dir.path())
+            ..config(dir.path())
         })
         .expect("the store opens");
         // The first piece's originals are made durable, the second's aren't.
@@ -406,7 +397,7 @@ fn a_refusal_after_the_first_piece_is_an_error_and_the_next_open_goes_on() {
         assert!(error.contains("next start goes on"), "{error}");
         assert_eq!(store.current_revision(), 2, "the first piece stays");
     }
-    let store = StoreService::new(small(dir.path())).expect("the store opens");
+    let store = open(dir.path());
     assert!(
         held(&store)
             .iter()
