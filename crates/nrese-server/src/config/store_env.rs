@@ -261,18 +261,6 @@ mod tests {
         assert_eq!(cap(Some(usize::MAX.to_string().as_str())), usize::MAX);
     }
 
-    /// Spec: docs/ops/config-reference.md, `store.quarantine_context_bytes`: a size, `0` too,
-    /// reaches the store.
-    #[test]
-    fn the_quarantines_context_bound_reaches_the_store() {
-        for (text, bytes) in [("1MiB", 1 << 20), ("0", 0)] {
-            let mut source = KeyValueSource::default();
-            source.insert(settings::QUARANTINE_CONTEXT_BYTES.env, text);
-            let set = parse_store_config(&source, Ok(16 << 30)).unwrap();
-            assert_eq!(set.quarantine_context_bytes, bytes);
-        }
-    }
-
     /// Spec: docs/ops/config-reference.md, `store.reader_corpus_bytes` (default 256 MiB, a
     /// size), `store.reader_walk_slice` (default 1024, at least 1) and
     /// `store.reader_documents_per_probe` (default 10, at least 1): each reaches the store; a

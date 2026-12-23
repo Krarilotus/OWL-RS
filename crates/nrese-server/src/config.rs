@@ -129,7 +129,8 @@ impl ServerConfig {
             ),
             (
                 "store.quarantine_context_bytes",
-                size(store.quarantine_context_bytes as usize),
+                // 0 keeps none.
+                units::format_size(store.quarantine_context_bytes),
             ),
             (
                 "store.ontology_path",
@@ -413,6 +414,30 @@ mod tests {
             for source in [&file, &environment] {
                 let config = ServerConfig::from_source(source).expect("server config");
                 assert_eq!(config.store.shacl_reject_results, expected, "{value}");
+            }
+        }
+    }
+
+    /// Spec: docs/ops/config-reference.md, `store.quarantine_context_bytes`: a size, `0` for
+    /// none, from the file or the environment; `check-config` shows the value in effect.
+    #[test]
+    fn the_quarantines_context_bound_is_read_and_shown_as_set() {
+        for (value, bytes, shown) in [
+            ("0", 0, "0 B"),
+            ("1MiB", 1 << 20, "1 MiB"),
+            ("4GiB", 4 << 30, "4 GiB"),
+        ] {
+            let document = format!("[store]\nquarantine_context_bytes = \"{value}\"")
+                .parse::<toml::Table>()
+                .expect("setting");
+            let file = super::settings::from_file(&document).expect("recognised setting");
+            let environment = env(&[("NRESE_QUARANTINE_CONTEXT_BYTES", value)]);
+            for source in [&file, &environment] {
+                let config = ServerConfig::from_source(source).expect("server config");
+                assert_eq!(config.store.quarantine_context_bytes, bytes, "{value}");
+                let summary = config.summary();
+                let line = format!("store.quarantine_context_bytes = {shown}");
+                assert!(summary.lines().any(|shown| shown == line), "{summary}");
             }
         }
     }
