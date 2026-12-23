@@ -2027,7 +2027,11 @@ impl Generation {
 /// here: a view of the inferences a reader's graphs support needs rules to be made at all, so
 /// that reader is refused, and after any registration clearing the rules also stops vouching
 /// for an existing reasoned stack ([`Generation::vouches_for`]).
-fn made_with_other_rules(generation: &Generation, snapshot: &Snapshot, hide: bool) -> bool {
+pub(crate) fn made_with_other_rules(
+    generation: &Generation,
+    snapshot: &Snapshot,
+    hide: bool,
+) -> bool {
     let rules = generation.rules.as_ref();
     match crate::service::Certificate::of(snapshot) {
         Some(made) => rules.is_none_or(|rules| !made.state.made_by(rules, hide)),
@@ -2164,17 +2168,6 @@ impl Supports {
     pub(crate) fn generation_at(&self, snapshot: &Snapshot) -> Generation {
         crate::service::PublicationBasis::of(snapshot)
             .map_or_else(Generation::default, |basis| basis.generation.clone())
-    }
-
-    /// Whether the rules `snapshot` was published with vouch for no closure of it
-    /// ([`made_with_other_rules`]).
-    pub(crate) fn made_with_other_rules(
-        &self,
-        snapshot: &Snapshot,
-        compilation: Compilation,
-    ) -> bool {
-        let generation = self.generation_at(snapshot);
-        made_with_other_rules(&generation, snapshot, compilation.hide_unnamed_classes)
     }
 
     /// The rules registered here ([`Self::use_rules`]), if any.

@@ -1,12 +1,12 @@
 //! The reasoning scopes: which graphs are reasoned together, and which inferences a read
-//! sees. One function decides it ([`resolve`]), from the reader's rights and the request;
-//! every read of a revision, of a transaction's pending state and every update's `WHERE`
-//! asks it, and nothing else does (`write_path_tests`,
-//! `what_a_read_sees_is_decided_in_scopes_alone`).
+//! sees. One function decides it ([`resolve`]), from the reader's rights and the request:
+//! for every read of a revision or of a transaction's pending state, and every update's
+//! `WHERE`. The sizes per graph and the list of graphs don't ask it: they read asserted
+//! statements by the reader's rights and select no inferences.
 //!
 //! - **[`Resolved`]** is the answer: the statements a read may see at most, and the layer of
-//!   inferences it reads, if any. It is made without the store, so
-//!   no graph a reader can't read has a part in it.
+//!   inferences it reads, if any. It is made without the store, so no graph a reader can't
+//!   read has a part in it.
 //! - **A [`Layer`]** is one closure a read sees: the graphs it is computed from (its
 //!   premises), named by patterns, and the rules. There is one scope today, over every
 //!   graph; a layer is that scope cut to a reader's graphs, or to a query's dataset
@@ -26,7 +26,9 @@ use nrese_engine::{
 use nrese_exec::{Budget, ChargedVec, Envelope};
 use nrese_sparql::{CancellationToken, GraphAccess, GraphPatterns, PendingRead};
 
-use crate::support::{Compilation, Kept, Supports, Unavailable, Work, dedup};
+use crate::support::{
+    Compilation, Kept, Supports, Unavailable, Work, dedup, made_with_other_rules,
+};
 
 /// What a layer's closure is made with: the store's support sets and settings, the envelope
 /// that making it is charged to, and the read's cancellation, which stops it.
@@ -65,7 +67,6 @@ pub(crate) fn resolve(
         supports: Arc::clone(means.supports),
         compilation: means.compilation,
         premises: Arc::clone(premises),
-        of_dataset: dataset.is_some(),
         reader_of_some_graphs: !rights.reads_everything(),
         memory: means.memory.clone(),
         cancellation: means.cancellation.cloned(),
@@ -93,13 +94,13 @@ pub(crate) fn of_dataset(mut graphs: Vec<String>, rights: &crate::ReadScope) -> 
 }
 
 /// The layer of a query asked with `inference-scope=dataset`; `None` for any other query.
-pub(crate) fn of_dataset_query(
-    means: &Means<'_>,
+pub(crate) fn of_dataset_query<'a>(
+    means: impl FnOnce() -> Means<'a>,
     prepared: &crate::query_executor::PreparedQuery,
 ) -> Option<Layer> {
     let dataset = prepared.inference_scope.as_ref()?;
     let rights = crate::ReadScope::of(prepared.access().cloned());
-    resolve(means, &rights, Some(dataset)).layer
+    resolve(&means(), &rights, Some(dataset)).layer
 }
 
 /// One closure a read sees: of a committed revision ([`Self::committed`], [`Self::scoped`]) or
@@ -110,8 +111,8 @@ pub(crate) struct Layer {
     compilation: Compilation,
     /// The graphs it is computed from, and whether by support or every inference.
     premises: Arc<GraphAccess>,
-    /// Asked for by the query ([`of_dataset`]), not the reader's rights alone.
-    of_dataset: bool,
+    /// False only for a query's own dataset ([`of_dataset`]) asked by a reader of every graph,
+    /// who has no other layer.
     reader_of_some_graphs: bool,
     memory: Envelope,
     cancellation: Option<CancellationToken>,
@@ -150,18 +151,17 @@ impl Layer {
     /// on no graph, and is told as it is. A dataset's layer asked by a reader of every graph
     /// is told whole: the selector is the query's, not the reader's.
     pub(crate) fn committed(&self, snapshot: &Snapshot) -> Result<Snapshot, Unavailable> {
-        let class_only = !self.of_dataset || self.reader_of_some_graphs;
-        if self
-            .supports
-            .made_with_other_rules(snapshot, self.compilation)
-        {
+        let generation = self.supports.generation_at(snapshot);
+        if made_with_other_rules(&generation, snapshot, self.compilation.hide_unnamed_classes) {
             return Err(Unavailable::OtherProgram(self.compilation.replica));
         }
         match self.through_view(snapshot) {
             true => self
                 .fetch(snapshot)
                 .map_err(|unavailable| match unavailable {
-                    Unavailable::Memory(exceeded) if class_only && !exceeded.unread => {
+                    Unavailable::Memory(exceeded)
+                        if self.reader_of_some_graphs && !exceeded.unread =>
+                    {
                         Unavailable::QueryMemoryInUse
                     }
                     unavailable => unavailable,
@@ -187,9 +187,11 @@ impl Layer {
         if replica
             || Certificate::of(snapshot).is_none()
             || (generation.ever
-                && self
-                    .supports
-                    .made_with_other_rules(snapshot, self.compilation))
+                && made_with_other_rules(
+                    &generation,
+                    snapshot,
+                    self.compilation.hide_unnamed_classes,
+                ))
         {
             return Err(StoreError::NotRematerialised { replica });
         }

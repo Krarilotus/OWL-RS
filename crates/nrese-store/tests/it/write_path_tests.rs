@@ -441,9 +441,10 @@ fn a_write_past_the_gates_outside_the_system_store_is_found() {
 
 /// Which statements and inferences a read sees is decided in one place, `scopes/`
 /// (docs/ARCHITECTURE.md §2.1): a rule repeated elsewhere is a route that can answer a reader
-/// from graphs another route withholds. The places that still ask a reader's or a query's
-/// kind for themselves are listed with their number; they choose a status, a refusal or a
-/// way to compute, never the data, and the list only gets shorter.
+/// from graphs another route withholds. This counts three spellings per file, against the uses
+/// known to choose a status, a refusal or a way to compute, whose list only gets shorter. It
+/// supports a review and doesn't replace one: a use swapped for another in the same file, or an
+/// accessor of another name, gets past it.
 #[test]
 fn what_a_read_sees_is_decided_in_scopes_alone() {
     const LEFT: [(&str, &str, usize); 5] = [

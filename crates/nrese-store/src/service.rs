@@ -2150,8 +2150,8 @@ impl StoreService {
         if let Some(view) = hooks::QUERY_VIEW.with_borrow_mut(Option::take) {
             return Ok(view(base));
         }
-        let means = self.means(memory, Some(cancel));
-        let Some(layer) = crate::scopes::of_dataset_query(&means, prepared) else {
+        let means = || self.means(memory, Some(cancel));
+        let Some(layer) = crate::scopes::of_dataset_query(means, prepared) else {
             return self.view_of(base, prepared.access(), memory, Some(cancel));
         };
         let view = layer.scoped(base, prepared.read_model())?;
