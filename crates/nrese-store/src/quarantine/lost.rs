@@ -10,12 +10,15 @@ use nrese_rdf_io::{RdfFormat, RdfParseError, RdfParser, RdfSyntaxError};
 use super::{LoadFile, MAX_TEXT, percent_encode_iris, rdf_end_tag};
 use crate::error::StoreResult;
 
-/// Whether `text` is a line of N-Triples or N-Quads that starts with `VERSION`: a directive, which
-/// holds no statement. None starts with a letter there.
-pub(super) fn is_version_line(format: RdfFormat, text: &str) -> bool {
+/// What `text`, a line of N-Triples or N-Quads refused at its byte `at`, held: one statement. There
+/// may be more if one ended before that byte, as where files are joined without a line end. A line
+/// that starts with `VERSION`, a directive, holds none itself: no statement starts with a letter.
+pub(super) fn of_line(text: &str, at: u64) -> (u64, bool) {
     let word = text.trim_start().get(..7);
-    matches!(format, RdfFormat::NTriples | RdfFormat::NQuads)
-        && word.is_some_and(|word| word.eq_ignore_ascii_case("version"))
+    let directive = word.is_some_and(|word| word.eq_ignore_ascii_case("version"));
+    let before = usize::try_from(at).ok().and_then(|at| text.get(..at));
+    let ended = before.is_none_or(|before| before.trim_end().ends_with('.'));
+    (u64::from(!directive), directive || ended)
 }
 
 /// Whether `text`, of Turtle or TriG, starts with a directive.
@@ -32,8 +35,7 @@ fn starts_with_directive(text: &str) -> bool {
 pub(super) fn count(source: &LoadFile, error: &RdfSyntaxError) -> StoreResult<(u64, bool)> {
     let skipped = match (error.statement(), source.format) {
         (Some(skipped), RdfFormat::RdfXml | RdfFormat::Turtle | RdfFormat::TriG) => skipped,
-        (_, RdfFormat::NTriples | RdfFormat::NQuads) => return Ok((1, false)),
-        // A JSON-LD element counts as one.
+        // A JSON-LD element counts as one; a line is for [`of_line`].
         _ => return Ok((1, true)),
     };
     let (from, context) = (skipped.span.start.offset, &skipped.context);

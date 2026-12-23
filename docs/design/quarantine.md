@@ -51,7 +51,9 @@ The statements lost are the ones that the corrected file would add: what is skip
 only what is wrong in it. The count is exact only where that is certain; elsewhere the report says
 "at least":
 
-- **N-Triples, N-Quads:** exact. A line is one statement, one that starts with `VERSION` none.
+- **N-Triples, N-Quads:** a line is one statement, exact unless the error is behind a finished one
+  (two on one line, as where files are joined without a line end). A line that starts with
+  `VERSION` counts as none, "at least".
 - **RDF/XML, Turtle, TriG:** the skipped text is read once more, as it stands but with its IRIs and
   language tags unchecked. If it reads to its end, only such a term was wrong and the count is
   exact. If not, it is what that reading gave, or one; for Turtle and TriG the text is read again
@@ -59,6 +61,8 @@ only what is wrong in it. The count is exact only where that is certain; elsewhe
   counted by its first 1 MiB, and one that starts with a directive as none, though it may have
   taken a statement with it. RDF/XML's statements before the error were loaded and don't count.
 - **JSON-LD:** never exact. A skipped element counts as one.
+
+What can't be read to its end counts as one at least, though it may hold none.
 
 ## 2. What is kept
 

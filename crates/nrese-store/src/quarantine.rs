@@ -1304,10 +1304,14 @@ impl Collector<'_> {
                 (Some(text), length > MAX_TEXT, not_utf8)
             }
         };
-        let line = text.as_deref().unwrap_or_default();
-        if !lost::is_version_line(source.format, line) {
-            inner.lost = (inner.lost.0 + counted.0, inner.lost.1 || counted.1);
-        }
+        let counted = match (source.format, &text) {
+            (RdfFormat::NTriples | RdfFormat::NQuads, Some(line)) => {
+                let at = error.location().start.offset;
+                lost::of_line(line, at.saturating_sub(start.offset))
+            }
+            _ => counted,
+        };
+        inner.lost = (inner.lost.0 + counted.0, inner.lost.1 || counted.1);
         let mut context = skipped.map_or("", |s| s.context.as_str());
         let length = context.len() as u64;
         // Left out whole: part of an RDF/XML or JSON-LD one reads as nothing.
