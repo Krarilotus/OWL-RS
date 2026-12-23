@@ -206,7 +206,7 @@ for entry in "${used[@]}"; do mkdir -p "$entry" && echo "$EPOCHSECONDS" > "$entr
 # build in the worktree (wt/target) is an entry too. This mode's entries only (push's at the root,
 # quick's in quick/), under its lock; the whole cache counts against the budget.
 sweep() {
-  GATE_KEEP=$(IFS=:; echo "${used[*]}") python3 - "$cache" "$home" "${NRESE_HOST_CACHE_GB:-40}" << 'EOF'
+  GATE_KEEP=$(IFS=:; echo "${used[*]}") python3 - "$cache" "$home" "${NRESE_HOST_CACHE_GB:-100}" << 'EOF'
 import glob, os, shutil, sys, time
 cache, home, budget, now = sys.argv[1], sys.argv[2], float(sys.argv[3]) * 2**30, time.time()
 keep = set(os.environ["GATE_KEEP"].split(":"))
