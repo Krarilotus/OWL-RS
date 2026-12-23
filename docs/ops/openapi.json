@@ -1,5 +1,331 @@
 {
   "components": {
+    "headers": {
+      "Deprecation": {
+        "description": "Since when (RFC 9745)",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "Link": {
+        "description": "The route to use instead",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "Location": {
+        "description": "The path of what was made",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "NRESE-Completeness": {
+        "description": "Whether answers may be missing",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "NRESE-SHACL": {
+        "description": "What the SHACL gate didn't check",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "Retry-After": {
+        "description": "Seconds, where it may then succeed",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "Trailer": {
+        "description": "Names the trailer with the SHA-256",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "Upgrade": {
+        "description": "`HTTP/1.1`",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "WWW-Authenticate": {
+        "description": "The credentials taken",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "x-nrese-backup-format": {
+        "description": "`n-quads`",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "x-nrese-image-manifest": {
+        "description": "The image's manifest, as JSON",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "x-nrese-last-revision": {
+        "description": "The last record's revision",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "x-nrese-latest-inferred": {
+        "description": "Its inferred statements",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "x-nrese-latest-quads": {
+        "description": "The latest revision's statements",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "x-nrese-latest-revision": {
+        "description": "The primary's latest revision",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "x-nrese-latest-terms": {
+        "description": "Its dictionary's terms",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "x-nrese-quad-count": {
+        "description": "The statements in the backup",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "x-nrese-records": {
+        "description": "How many records follow",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "x-nrese-source-revision": {
+        "description": "The backup's revision",
+        "schema": {
+          "type": "string"
+        }
+      }
+    },
+    "requestBodies": {
+      "RdfDocument": {
+        "content": {
+          "application/ld+json": {
+            "schema": {
+              "$ref": "#/components/schemas/RdfDocument"
+            }
+          },
+          "application/n-quads": {
+            "schema": {
+              "$ref": "#/components/schemas/RdfDocument"
+            }
+          },
+          "application/n-triples": {
+            "schema": {
+              "$ref": "#/components/schemas/RdfDocument"
+            }
+          },
+          "application/rdf+xml": {
+            "schema": {
+              "$ref": "#/components/schemas/RdfDocument"
+            }
+          },
+          "application/trig": {
+            "schema": {
+              "$ref": "#/components/schemas/RdfDocument"
+            }
+          },
+          "application/x-binary-rdf": {
+            "schema": {
+              "$ref": "#/components/schemas/RdfDocument"
+            }
+          },
+          "application/x-trig": {
+            "schema": {
+              "$ref": "#/components/schemas/RdfDocument"
+            }
+          },
+          "application/x-turtle": {
+            "schema": {
+              "$ref": "#/components/schemas/RdfDocument"
+            }
+          },
+          "text/nquads": {
+            "schema": {
+              "$ref": "#/components/schemas/RdfDocument"
+            }
+          },
+          "text/turtle": {
+            "schema": {
+              "$ref": "#/components/schemas/RdfDocument"
+            }
+          },
+          "text/x-nquads": {
+            "schema": {
+              "$ref": "#/components/schemas/RdfDocument"
+            }
+          }
+        },
+        "required": true
+      }
+    },
+    "responses": {
+      "Graph": {
+        "content": {
+          "application/ld+json": {},
+          "application/n-quads": {},
+          "application/n-triples": {},
+          "application/rdf+xml": {},
+          "application/trig": {},
+          "application/x-binary-rdf": {},
+          "application/x-trig": {},
+          "application/x-turtle": {},
+          "text/nquads": {},
+          "text/plain": {},
+          "text/turtle": {},
+          "text/x-nquads": {}
+        },
+        "description": "The graph, in the format `Accept` asks for (N-Triples by default)"
+      },
+      "NotAllowed": {
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            }
+          }
+        },
+        "description": "The requester may not do this"
+      },
+      "NotAuthenticated": {
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            }
+          }
+        },
+        "description": "No valid credentials",
+        "headers": {
+          "WWW-Authenticate": {
+            "$ref": "#/components/headers/WWW-Authenticate"
+          }
+        }
+      },
+      "NotFound": {
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            }
+          }
+        },
+        "description": "No such repository or surface"
+      },
+      "QueryResults": {
+        "content": {
+          "application/json": {},
+          "application/ld+json": {},
+          "application/n-quads": {},
+          "application/n-triples": {},
+          "application/rdf+xml": {},
+          "application/sparql-results+json": {},
+          "application/sparql-results+xml": {},
+          "application/trig": {},
+          "application/x-binary-rdf": {},
+          "application/x-trig": {},
+          "application/x-turtle": {},
+          "text/csv": {},
+          "text/nquads": {},
+          "text/plain": {},
+          "text/tab-separated-values": {},
+          "text/turtle": {},
+          "text/x-nquads": {}
+        },
+        "description": "`SELECT` and `ASK`: SPARQL results (JSON by default; no CSV or TSV for `ASK`). `CONSTRUCT` and `DESCRIBE`: RDF (N-Triples by default). With `explain`: JSON. Without a query, where it is optional: the service description (Turtle)",
+        "headers": {
+          "NRESE-Completeness": {
+            "$ref": "#/components/headers/NRESE-Completeness"
+          }
+        }
+      },
+      "ServerFault": {
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            }
+          }
+        },
+        "description": "A fault of the server"
+      },
+      "Timeout": {
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            }
+          }
+        },
+        "description": "Timed out; nothing committed"
+      },
+      "TooLarge": {
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            }
+          }
+        },
+        "description": "Past a size or memory budget"
+      },
+      "TooManyRequests": {
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            }
+          }
+        },
+        "description": "Rate limited"
+      },
+      "Unavailable": {
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            }
+          }
+        },
+        "description": "Not ready, or full; try again",
+        "headers": {
+          "Retry-After": {
+            "$ref": "#/components/headers/Retry-After"
+          }
+        }
+      },
+      "ValidationReport": {
+        "content": {
+          "application/json": {},
+          "application/ld+json": {},
+          "application/n-quads": {},
+          "application/n-triples": {},
+          "application/rdf+xml": {},
+          "application/trig": {},
+          "text/turtle": {}
+        },
+        "description": "The validation report, whether the data conforms or not: RDF (Turtle by default), or JSON with `conforms`, `revision`, `shapes`, `results` and `failures`"
+      }
+    },
     "schemas": {
       "CacheView": {
         "description": "The result cache's counts and pins.",
@@ -921,18 +1247,45 @@
       "Problem": {
         "description": "An error, as every endpoint reports one (RFC 9457 problem details,\n`application/problem+json`).",
         "properties": {
+          "bounds": {
+            "description": "For `incomplete-answer`: the counts `lower`, `upper` and `unresolved`, where known."
+          },
+          "consistency": {
+            "description": "For a commit refused on its consistency: the `verdict` and its `causes`."
+          },
           "detail": {
             "type": "string"
+          },
+          "load_effect": {
+            "description": "Of an import that failed: what its load published, if anything."
           },
           "reasoner_reject": {
             "description": "For a rejected commit (type `reasoner-reject`, `rule-reject`, `undecided-reject`,\n`shacl-reject` or `commit-reject`): the rule or constraint and any statements shown. For\n`shacl-reject`, the first listed result's component and focus node, with an empty evidence list."
           },
-          "request_id": {
-            "description": "The request's id, as in the `x-request-id` header and the server's log.",
+          "reasons": {
+            "description": "For `incomplete-answer`: why, each with its `source` and `text`.",
+            "items": {},
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "regime": {
+            "description": "For `incomplete-answer`: what `complete` would refer to (`owl2-dl`, …).",
             "type": [
               "string",
               "null"
             ]
+          },
+          "request_id": {
+            "description": "The request's id, as in the `x-request-id` header.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rule_reject": {
+            "description": "For `rule-reject`: the rule's explanation, in the form of `reasoner_reject`."
           },
           "shacl": {
             "description": "For `shacl-reject`, the refusing `results` in the validation report's JSON form, with\nsorted messages, the validation `failures`, and the counts `results_omitted` and\n`failures_omitted` for items left out by the count or memory limit."
@@ -950,7 +1303,20 @@
             "type": "string"
           },
           "undecided": {
-            "description": "For an undecided OWL 2 QL refusal, the gate, causes and deciding profile."
+            "description": "For `undecided-reject`: the gate, the causes, and the profile that would decide."
+          },
+          "unresolved": {
+            "description": "For `incomplete-answer`: the first candidates neither proved nor refuted.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "write_effect": {
+            "description": "Of a rebuild or a change of settings or rules that failed after it published: what."
           }
         },
         "required": [
@@ -1080,6 +1446,10 @@
           "query"
         ],
         "type": "object"
+      },
+      "RdfDocument": {
+        "description": "An RDF document in the format its `Content-Type` names: a graph format of [`GRAPHS`], but\nnot `text/plain`, which says nothing about RDF.",
+        "type": "string"
       },
       "ReasoningConsistency": {
         "properties": {
@@ -1971,6 +2341,9 @@
             },
             "description": "The whole state"
           },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
           "403": {
             "content": {
               "application/problem+json": {
@@ -1979,7 +2352,16 @@
                 }
               }
             },
-            "description": "The requester may not make this change"
+            "description": "Administrators only"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "The whole state (administrators): settings, roles, users, workspaces.",
@@ -2002,6 +2384,9 @@
             },
             "description": "The policy file"
           },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
           "403": {
             "content": {
               "application/problem+json": {
@@ -2010,7 +2395,16 @@
                 }
               }
             },
-            "description": "The requester may not make this change"
+            "description": "Administrators only"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "The role rules and fallbacks as a policy file (TOML; administrators).",
@@ -2048,6 +2442,19 @@
             },
             "description": "The changes, the latest first"
           },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "`limit` isn't a number"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
           "403": {
             "content": {
               "application/problem+json": {
@@ -2056,7 +2463,16 @@
                 }
               }
             },
-            "description": "The requester may not make this change"
+            "description": "Administrators only"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "The latest changes (`limit`, 100 by default), the latest first (administrators).",
@@ -2111,6 +2527,9 @@
             },
             "description": "Invalid, or no reason"
           },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
           "403": {
             "content": {
               "application/problem+json": {
@@ -2120,6 +2539,21 @@
               }
             },
             "description": "The requester may not make this change"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "Replaces the role rules and fallbacks with the policy file in the body (TOML) and\nturns enforcement on (administrators); `reason` as a query parameter.",
@@ -2152,6 +2586,16 @@
             },
             "description": "A session"
           },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not such JSON"
+          },
           "401": {
             "content": {
               "application/problem+json": {
@@ -2160,7 +2604,25 @@
                 }
               }
             },
-            "description": "Wrong user name or password"
+            "description": "Wrong user name or password",
+            "headers": {
+              "WWW-Authenticate": {
+                "$ref": "#/components/headers/WWW-Authenticate"
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Local logins are off"
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
           },
           "429": {
             "content": {
@@ -2171,8 +2633,26 @@
               }
             },
             "description": "Too many failed logins"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many logins at once",
+            "headers": {
+              "Retry-After": {
+                "$ref": "#/components/headers/Retry-After"
+              }
+            }
           }
         },
+        "security": [
+          {}
+        ],
         "summary": "Logs a local user in: a session token for the following requests. 401 for a wrong\nuser name or password, 429 after too many; 404 with local logins off.",
         "tags": [
           "access"
@@ -2186,6 +2666,21 @@
           "204": {
             "description": "Ended"
           },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "No session token sent",
+            "headers": {
+              "WWW-Authenticate": {
+                "$ref": "#/components/headers/WWW-Authenticate"
+              }
+            }
+          },
           "404": {
             "content": {
               "application/problem+json": {
@@ -2197,6 +2692,9 @@
             "description": "No such session"
           }
         },
+        "security": [
+          {}
+        ],
         "summary": "Ends the session whose token the request carries.",
         "tags": [
           "access"
@@ -2216,6 +2714,21 @@
               }
             },
             "description": "Who the requester is"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "Who the requester is: its user name, roles, personal space and workspaces.",
@@ -2267,6 +2780,9 @@
             },
             "description": "Invalid, or no reason"
           },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
           "403": {
             "content": {
               "application/problem+json": {
@@ -2286,6 +2802,15 @@
               }
             },
             "description": "No such role"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "Removes role `name`'s rule (administrators).",
@@ -2336,6 +2861,9 @@
             },
             "description": "Invalid, or no reason"
           },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
           "403": {
             "content": {
               "application/problem+json": {
@@ -2345,6 +2873,21 @@
               }
             },
             "description": "The requester may not make this change"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "Sets role `name`'s rule (administrators).",
@@ -2387,6 +2930,9 @@
             },
             "description": "Invalid, or no reason"
           },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
           "403": {
             "content": {
               "application/problem+json": {
@@ -2396,6 +2942,21 @@
               }
             },
             "description": "The requester may not make this change"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "Changes the settings given (administrators).",
@@ -2447,6 +3008,9 @@
             },
             "description": "Invalid, or no reason"
           },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
           "403": {
             "content": {
               "application/problem+json": {
@@ -2466,6 +3030,15 @@
               }
             },
             "description": "No such user"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "Removes user `name` with its memberships (administrators).",
@@ -2516,6 +3089,9 @@
             },
             "description": "Invalid, or no reason"
           },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
           "403": {
             "content": {
               "application/problem+json": {
@@ -2525,6 +3101,21 @@
               }
             },
             "description": "The requester may not make this change"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "Creates or changes user `name` (administrators).",
@@ -2549,6 +3140,21 @@
               }
             },
             "description": "The requester's workspaces, its personal space first"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "The workspaces the requester is in (administrators: every one recorded).",
@@ -2600,6 +3206,9 @@
             },
             "description": "Invalid, or no reason"
           },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
           "403": {
             "content": {
               "application/problem+json": {
@@ -2619,6 +3228,15 @@
               }
             },
             "description": "No such workspace"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "Removes workspace `name` (its owners; for a personal space: who sees it).",
@@ -2649,6 +3267,12 @@
             },
             "description": "The workspace"
           },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
           "404": {
             "content": {
               "application/problem+json": {
@@ -2658,6 +3282,15 @@
               }
             },
             "description": "None the requester is in"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "One workspace, for its members and administrators.",
@@ -2708,6 +3341,9 @@
             },
             "description": "Invalid, or no reason"
           },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
           "403": {
             "content": {
               "application/problem+json": {
@@ -2717,6 +3353,21 @@
               }
             },
             "description": "The requester may not make this change"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "Creates workspace `name` (the requester owns it) or changes it (its owners).",
@@ -2776,6 +3427,9 @@
             },
             "description": "Invalid, or no reason"
           },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
           "403": {
             "content": {
               "application/problem+json": {
@@ -2786,6 +3440,16 @@
             },
             "description": "The requester may not make this change"
           },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "No such workspace"
+          },
           "409": {
             "content": {
               "application/problem+json": {
@@ -2795,6 +3459,15 @@
               }
             },
             "description": "The workspace would have no owner"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "Removes `user` from workspace `name` (its owners).",
@@ -2853,6 +3526,9 @@
             },
             "description": "Invalid, or no reason"
           },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
           "403": {
             "content": {
               "application/problem+json": {
@@ -2863,6 +3539,19 @@
             },
             "description": "The requester may not make this change"
           },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "No such workspace"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
           "409": {
             "content": {
               "application/problem+json": {
@@ -2872,6 +3561,18 @@
               }
             },
             "description": "The workspace would have no owner"
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "Makes `user` a member of workspace `name` at a level (its owners).",
@@ -2889,7 +3590,7 @@
               "schema": {}
             }
           },
-          "description": "What the user asks for, in words",
+          "description": "`prompt`: what the user asks for, in words; optional `locale` and `current_query`",
           "required": true
         },
         "responses": {
@@ -2901,7 +3602,23 @@
             },
             "description": "Suggested SPARQL queries"
           },
-          "503": {
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not JSON"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
+          "404": {
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -2910,6 +3627,48 @@
               }
             },
             "description": "Suggestions are off"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Another `Content-Type` than `application/json`"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "JSON without a `prompt`, or with a member of another type"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Suggestions are on, and their provider can't be reached or failed"
           }
         },
         "tags": [
@@ -2928,6 +3687,21 @@
               }
             },
             "description": "Whether AI query suggestions are on, and their provider"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "tags": [
@@ -2946,6 +3720,31 @@
               }
             },
             "description": "What the server offers: protocols, reasoning modes, features"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The operator surface is off in this deployment"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "tags": [
@@ -2964,6 +3763,31 @@
               }
             },
             "description": "How the server runs: version, deployment posture, readiness, revision, quad and graph counts, store mode, durability, reasoning mode, profile and read model, and which surfaces are enabled"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The operator surface is off in this deployment"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "tags": [
@@ -3005,6 +3829,15 @@
             },
             "description": "Not a draft-check request"
           },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
           "413": {
             "content": {
               "application/problem+json": {
@@ -3014,6 +3847,15 @@
               }
             },
             "description": "The request is larger than the upload limit"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "Runs one isolated draft check over the inputs in the request.",
@@ -3035,6 +3877,21 @@
               }
             },
             "description": "What the server's draft checks offer"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "The operations, profiles and semantics of draft checks, and this build.",
@@ -3053,7 +3910,37 @@
                 "schema": {}
               }
             },
-            "description": "Readiness and the state of every part: store, reasoning, access, jobs"
+            "description": "Readiness (`status`, `ready`), the default repository's revision and counts, how the server runs, and `degraded`: what doesn't work"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The operator surface is off in this deployment"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Not ready: the same document, its `status` saying why"
           }
         },
         "tags": [
@@ -3077,6 +3964,31 @@
               }
             },
             "description": "The jobs"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The operator surface is off in this deployment"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "The jobs (imports) running and the latest finished, the latest first (operators).",
@@ -3104,6 +4016,22 @@
           "204": {
             "description": "Cancelling"
           },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not a job's number"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
           "404": {
             "content": {
               "application/problem+json": {
@@ -3113,6 +4041,15 @@
               }
             },
             "description": "No such job running"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "Cancels a running job (administrators): an import stops before its next file and\ncommits nothing.",
@@ -3145,6 +4082,22 @@
             },
             "description": "The job"
           },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not a job's number"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
           "404": {
             "content": {
               "application/problem+json": {
@@ -3154,6 +4107,15 @@
               }
             },
             "description": "No such job"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "One job: its state, progress and, when done, its report (operators).",
@@ -3175,6 +4137,9 @@
             "description": "The OpenAPI description"
           }
         },
+        "security": [
+          {}
+        ],
         "summary": "This description.",
         "tags": [
           "repositories"
@@ -3192,7 +4157,30 @@
                 "schema": {}
               }
             },
-            "description": "As `GET /api/v1/saved-queries`"
+            "description": "As `GET /api/v1/saved-queries`",
+            "headers": {
+              "Deprecation": {
+                "$ref": "#/components/headers/Deprecation"
+              },
+              "Link": {
+                "$ref": "#/components/headers/Link"
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "tags": [
@@ -3224,7 +4212,40 @@
         ],
         "responses": {
           "204": {
-            "description": "As `DELETE /api/v1/saved-queries/{space}/{name}`"
+            "description": "As `DELETE /api/v1/saved-queries/{space}/{name}`",
+            "headers": {
+              "Deprecation": {
+                "$ref": "#/components/headers/Deprecation"
+              },
+              "Link": {
+                "$ref": "#/components/headers/Link"
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "None the requester may read"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "tags": [
@@ -3259,7 +4280,40 @@
                 "schema": {}
               }
             },
-            "description": "As `GET /api/v1/saved-queries/{space}/{name}`"
+            "description": "As `GET /api/v1/saved-queries/{space}/{name}`",
+            "headers": {
+              "Deprecation": {
+                "$ref": "#/components/headers/Deprecation"
+              },
+              "Link": {
+                "$ref": "#/components/headers/Link"
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "None the requester may read"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "tags": [
@@ -3287,6 +4341,16 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/QueryDraft"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "content": {
@@ -3294,7 +4358,56 @@
                 "schema": {}
               }
             },
-            "description": "As `PUT /api/v1/saved-queries/{space}/{name}`"
+            "description": "As `PUT /api/v1/saved-queries/{space}/{name}`",
+            "headers": {
+              "Deprecation": {
+                "$ref": "#/components/headers/Deprecation"
+              },
+              "Link": {
+                "$ref": "#/components/headers/Link"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not a SPARQL query or update, or a bad name"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "No such space or repository"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "tags": [
@@ -3307,7 +4420,21 @@
         "operationId": "image",
         "responses": {
           "200": {
-            "description": "An image of the latest revision (a checkpoint file); its manifest, as JSON, in `x-nrese-image-manifest`"
+            "content": {
+              "application/octet-stream": {}
+            },
+            "description": "An image of the latest revision (a checkpoint file)",
+            "headers": {
+              "x-nrese-image-manifest": {
+                "$ref": "#/components/headers/x-nrese-image-manifest"
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
           },
           "404": {
             "content": {
@@ -3328,6 +4455,15 @@
               }
             },
             "description": "A compact primary serves no replica"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "A replica's start: an image of the latest revision, streamed. Administrators only; a\nprimary's.",
@@ -3342,7 +4478,7 @@
         "parameters": [
           {
             "description": "The last revision the replica has.",
-            "in": "path",
+            "in": "query",
             "name": "after",
             "required": true,
             "schema": {
@@ -3352,22 +4488,58 @@
             }
           },
           {
-            "description": "About how many bytes to send at most (at least one record); default 8 MiB.",
-            "in": "path",
+            "description": "About how many bytes to send at most (at least one record): 8 MiB\nby default, 1 KiB to 256 MiB.",
+            "in": "query",
             "name": "max_bytes",
-            "required": true,
+            "required": false,
             "schema": {
               "minimum": 0,
-              "type": [
-                "integer",
-                "null"
-              ]
+              "type": "integer"
             }
           }
         ],
         "responses": {
           "200": {
-            "description": "The committed records after `after`, back to back (`application/vnd.nrese.log`); headers `x-nrese-records`, `x-nrese-last-revision`, `x-nrese-latest-revision`, and what the latest revision holds: `x-nrese-latest-quads`, `x-nrese-latest-inferred`, `x-nrese-latest-terms`"
+            "content": {
+              "application/vnd.nrese.log": {}
+            },
+            "description": "The committed records after `after`, back to back",
+            "headers": {
+              "x-nrese-last-revision": {
+                "$ref": "#/components/headers/x-nrese-last-revision"
+              },
+              "x-nrese-latest-inferred": {
+                "$ref": "#/components/headers/x-nrese-latest-inferred"
+              },
+              "x-nrese-latest-quads": {
+                "$ref": "#/components/headers/x-nrese-latest-quads"
+              },
+              "x-nrese-latest-revision": {
+                "$ref": "#/components/headers/x-nrese-latest-revision"
+              },
+              "x-nrese-latest-terms": {
+                "$ref": "#/components/headers/x-nrese-latest-terms"
+              },
+              "x-nrese-records": {
+                "$ref": "#/components/headers/x-nrese-records"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "`after` missing, or a parameter that isn't a number"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
           },
           "404": {
             "content": {
@@ -3398,6 +4570,15 @@
               }
             },
             "description": "The log no longer holds the records after `after`: start from an image"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "A replica's feed: the committed records after revision `after`, from the write-ahead\nlog. Administrators only; a primary's.",
@@ -3419,6 +4600,31 @@
               }
             },
             "description": "This server's part in replication and, on a replica, how far behind it is"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The operator surface is off in this deployment"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "This server's replication: its mode, its revision and, on a replica, the primary's\nrevision when last asked, the lag, and the last error.",
@@ -3443,6 +4649,21 @@
               }
             },
             "description": "The repositories, the default one first, then the others, those unavailable included"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "The repositories: the default one first, then the others, with those that didn't open.",
@@ -3479,6 +4700,12 @@
             },
             "description": "The default repository stays"
           },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
           "404": {
             "content": {
               "application/problem+json": {
@@ -3488,6 +4715,25 @@
               }
             },
             "description": "No such repository"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "It is being created or removed"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "Removes repository `id` and its data; the default repository stays.",
@@ -3519,6 +4765,12 @@
             },
             "description": "The repository"
           },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
           "404": {
             "content": {
               "application/problem+json": {
@@ -3528,6 +4780,15 @@
               }
             },
             "description": "No such repository"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "One repository: its title, reasoning and settings; 404 if there is none.",
@@ -3568,7 +4829,12 @@
                 }
               }
             },
-            "description": "Changed"
+            "description": "Changed",
+            "headers": {
+              "NRESE-SHACL": {
+                "$ref": "#/components/headers/NRESE-SHACL"
+              }
+            }
           },
           "400": {
             "content": {
@@ -3580,6 +4846,12 @@
             },
             "description": "Invalid settings"
           },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
           "404": {
             "content": {
               "application/problem+json": {
@@ -3589,6 +4861,21 @@
               }
             },
             "description": "No such repository"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "Changes repository `id`'s settings (administrators): the fields given replace the\ncurrent ones (`null` removes one); a change of `reasoning` or `rules` takes effect at\nonce, the inferences recomputed. The repository as it is then.",
@@ -3628,7 +4915,17 @@
         },
         "responses": {
           "201": {
-            "description": "Created; `Location` is its path"
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Created: its `id` and `path`",
+            "headers": {
+              "Location": {
+                "$ref": "#/components/headers/Location"
+              }
+            }
           },
           "400": {
             "content": {
@@ -3640,6 +4937,25 @@
             },
             "description": "Invalid id or settings"
           },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Administration is switched off in this deployment"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
           "409": {
             "content": {
               "application/problem+json": {
@@ -3648,7 +4964,19 @@
                 }
               }
             },
-            "description": "It exists already"
+            "description": "It exists already, or is being created or removed"
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "Creates repository `id`, empty, with the settings in the JSON body (`title`,\n`reasoning` by mode name, `rules`; an empty body for the server's): 201 with its path,\n409 if it exists.",
@@ -3678,6 +5006,26 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "How many at most (10)",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "maximum": 1000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "`false`: asserted statements only (default true)",
+            "in": "query",
+            "name": "infer",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -3687,7 +5035,35 @@
                 "schema": {}
               }
             },
-            "description": "Resources whose IRI or label starts so"
+            "description": "`suggestions`, the best first: resources a word of whose label or local name starts so"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An empty `q`, or a `limit` that isn't between 1 and 1000"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "tags": [
@@ -3718,7 +5094,59 @@
                 }
               }
             },
-            "description": "Every statement"
+            "description": "Every asserted statement; its SHA-256 closes it as a comment",
+            "headers": {
+              "Trailer": {
+                "$ref": "#/components/headers/Trailer"
+              },
+              "x-nrese-backup-format": {
+                "$ref": "#/components/headers/x-nrese-backup-format"
+              },
+              "x-nrese-quad-count": {
+                "$ref": "#/components/headers/x-nrese-quad-count"
+              },
+              "x-nrese-source-revision": {
+                "$ref": "#/components/headers/x-nrese-source-revision"
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "408": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "No output within `budgets.graph_read_timeout`"
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Over HTTP/1.0, which gets the answer whole: past `budgets.query_memory`"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "tags": [
@@ -3743,6 +5171,24 @@
         "responses": {
           "204": {
             "description": "Every result that isn't pinned dropped"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "Drops every cached result that isn't pinned (administrators).",
@@ -3773,6 +5219,24 @@
               }
             },
             "description": "The result cache's counts and pinned queries"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "The result cache: its budget and use, hits and misses since the start, the pinned\nqueries (operators).",
@@ -3808,6 +5272,12 @@
           "204": {
             "description": "Unpinned; the result stays cached like any other"
           },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
           "404": {
             "content": {
               "application/problem+json": {
@@ -3817,6 +5287,15 @@
               }
             },
             "description": "Nothing is pinned under the name"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "Unpins `name`'s result (administrators).",
@@ -3874,9 +5353,38 @@
                 "schema": {
                   "$ref": "#/components/schemas/Problem"
                 }
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
               }
             },
-            "description": "Not a query, a query that can't be cached (RAND, NOW, UUID, STRUUID, BNODE, SERVICE), a result larger than the budget leaves beside the other pins, or the cache is off"
+            "description": "Not a query, a query that can't be cached (RAND, NOW, UUID, STRUUID, BNODE, SERVICE), a result larger than the budget leaves beside the other pins, or the cache is off (a syntax error as `text/plain` where the server is set so)"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "Runs the query in the body with the requester's access and pins its result under\n`name`, replacing what `name` pinned before (administrators).",
@@ -3904,9 +5412,43 @@
             "content": {
               "application/json": {
                 "schema": {}
+              },
+              "application/n-triples": {}
+            },
+            "description": "The class hierarchy under OWL 2 DL, with whether it is complete: JSON, or N-Triples where `Accept` names `application/n-triples` or `text/plain`",
+            "headers": {
+              "NRESE-Completeness": {
+                "$ref": "#/components/headers/NRESE-Completeness"
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "408": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
               }
             },
-            "description": "The class hierarchy under OWL 2 DL, with whether it is complete"
+            "description": "Timed out (`budgets.query_timeout`)"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "tags": [
@@ -3916,7 +5458,7 @@
     },
     "/api/v1/repositories/{id}/data": {
       "delete": {
-        "operationId": "data",
+        "operationId": "data_delete",
         "parameters": [
           {
             "description": "The repository's id (`nrese` is the default one)",
@@ -3928,7 +5470,7 @@
             }
           },
           {
-            "description": "The graph's IRI",
+            "description": "The graph's IRI; the default graph without",
             "in": "query",
             "name": "graph",
             "required": false,
@@ -3937,7 +5479,7 @@
             }
           },
           {
-            "description": "The default graph",
+            "description": "The default graph; not together with `graph`",
             "in": "query",
             "name": "default",
             "required": false,
@@ -3946,26 +5488,30 @@
             }
           }
         ],
-        "requestBody": {
-          "content": {
-            "text/plain": {
-              "schema": {
-                "type": "string"
+        "responses": {
+          "204": {
+            "description": "The graph's statements removed",
+            "headers": {
+              "NRESE-SHACL": {
+                "$ref": "#/components/headers/NRESE-SHACL"
               }
             }
           },
-          "description": "A graph (`PUT` replaces, `POST` adds), in any RDF format NRESE reads",
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "The graph (`GET`), or replaced"
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "As for a read; or a commit a consistency check or the SHACL gate rejects"
           },
-          "201": {
-            "description": "Created"
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
           },
-          "204": {
-            "description": "Added or removed"
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
           },
           "404": {
             "content": {
@@ -3975,7 +5521,36 @@
                 }
               }
             },
-            "description": "No such graph"
+            "description": "No such named graph, or no such repository"
+          },
+          "408": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Timed out (`budgets.graph_write_timeout`); nothing committed"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The SHACL gate's stored shapes don't compile (`shacl-shapes-unusable`); nothing committed. Repair or clear the shapes graph"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "tags": [
@@ -3983,7 +5558,7 @@
         ]
       },
       "get": {
-        "operationId": "data",
+        "operationId": "data_get",
         "parameters": [
           {
             "description": "The repository's id (`nrese` is the default one)",
@@ -3995,7 +5570,7 @@
             }
           },
           {
-            "description": "The graph's IRI",
+            "description": "The graph's IRI; the default graph without",
             "in": "query",
             "name": "graph",
             "required": false,
@@ -4004,7 +5579,7 @@
             }
           },
           {
-            "description": "The default graph",
+            "description": "The default graph; not together with `graph`",
             "in": "query",
             "name": "default",
             "required": false,
@@ -4013,26 +5588,25 @@
             }
           }
         ],
-        "requestBody": {
-          "content": {
-            "text/plain": {
-              "schema": {
-                "type": "string"
-              }
-            }
-          },
-          "description": "A graph (`PUT` replaces, `POST` adds), in any RDF format NRESE reads",
-          "required": true
-        },
         "responses": {
           "200": {
-            "description": "The graph (`GET`), or replaced"
+            "$ref": "#/components/responses/Graph"
           },
-          "201": {
-            "description": "Created"
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not an IRI, more than one graph, or `graph` together with `default`"
           },
-          "204": {
-            "description": "Added or removed"
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
           },
           "404": {
             "content": {
@@ -4042,7 +5616,61 @@
                 }
               }
             },
-            "description": "No such graph"
+            "description": "No such graph that the requester may read, or no such repository"
+          },
+          "406": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "No format the `Accept` header takes"
+          },
+          "408": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "No output within `budgets.graph_read_timeout`"
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Over HTTP/1.0, which gets the answer whole: past `budgets.query_memory`"
+          },
+          "426": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An HTTP/1.0 request of a reader who may not read every graph: use HTTP/1.1 or HTTP/2",
+            "headers": {
+              "Upgrade": {
+                "$ref": "#/components/headers/Upgrade"
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "tags": [
@@ -4050,7 +5678,8 @@
         ]
       },
       "head": {
-        "operationId": "data",
+        "description": "Whether the graph exists, without its statements.",
+        "operationId": "data_head",
         "parameters": [
           {
             "description": "The repository's id (`nrese` is the default one)",
@@ -4062,7 +5691,7 @@
             }
           },
           {
-            "description": "The graph's IRI",
+            "description": "The graph's IRI; the default graph without",
             "in": "query",
             "name": "graph",
             "required": false,
@@ -4071,7 +5700,7 @@
             }
           },
           {
-            "description": "The default graph",
+            "description": "The default graph; not together with `graph`",
             "in": "query",
             "name": "default",
             "required": false,
@@ -4080,26 +5709,25 @@
             }
           }
         ],
-        "requestBody": {
-          "content": {
-            "text/plain": {
-              "schema": {
-                "type": "string"
-              }
-            }
-          },
-          "description": "A graph (`PUT` replaces, `POST` adds), in any RDF format NRESE reads",
-          "required": true
-        },
         "responses": {
           "200": {
-            "description": "The graph (`GET`), or replaced"
+            "$ref": "#/components/responses/Graph"
           },
-          "201": {
-            "description": "Created"
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not an IRI, more than one graph, or `graph` together with `default`"
           },
-          "204": {
-            "description": "Added or removed"
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
           },
           "404": {
             "content": {
@@ -4109,7 +5737,36 @@
                 }
               }
             },
-            "description": "No such graph"
+            "description": "No such graph that the requester may read, or no such repository"
+          },
+          "406": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "No format the `Accept` header takes"
+          },
+          "408": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "No output within `budgets.graph_read_timeout`"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "tags": [
@@ -4117,7 +5774,7 @@
         ]
       },
       "post": {
-        "operationId": "data",
+        "operationId": "data_post",
         "parameters": [
           {
             "description": "The repository's id (`nrese` is the default one)",
@@ -4129,7 +5786,7 @@
             }
           },
           {
-            "description": "The graph's IRI",
+            "description": "The graph's IRI; the default graph without",
             "in": "query",
             "name": "graph",
             "required": false,
@@ -4138,7 +5795,7 @@
             }
           },
           {
-            "description": "The default graph",
+            "description": "The default graph; not together with `graph`",
             "in": "query",
             "name": "default",
             "required": false,
@@ -4148,27 +5805,35 @@
           }
         ],
         "requestBody": {
-          "content": {
-            "text/plain": {
-              "schema": {
-                "type": "string"
-              }
-            }
-          },
-          "description": "A graph (`PUT` replaces, `POST` adds), in any RDF format NRESE reads",
-          "required": true
+          "$ref": "#/components/requestBodies/RdfDocument",
+          "description": "Statements to add to the graph"
         },
         "responses": {
           "200": {
-            "description": "The graph (`GET`), or replaced"
+            "description": "Added to the named graph",
+            "headers": {
+              "NRESE-SHACL": {
+                "$ref": "#/components/headers/NRESE-SHACL"
+              }
+            }
           },
           "201": {
-            "description": "Created"
+            "description": "The named graph created",
+            "headers": {
+              "NRESE-SHACL": {
+                "$ref": "#/components/headers/NRESE-SHACL"
+              }
+            }
           },
           "204": {
-            "description": "Added or removed"
+            "description": "Added to the default graph",
+            "headers": {
+              "NRESE-SHACL": {
+                "$ref": "#/components/headers/NRESE-SHACL"
+              }
+            }
           },
-          "404": {
+          "400": {
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -4176,7 +5841,51 @@
                 }
               }
             },
-            "description": "No such graph"
+            "description": "RDF that can't be read; not an IRI, more than one graph, or `graph` together with `default`; a commit a consistency check or the SHACL gate rejects"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The SHACL gate's stored shapes don't compile (`shacl-shapes-unusable`); nothing committed. Repair or clear the shapes graph"
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Another `Content-Type`, `text/plain` or none"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "tags": [
@@ -4184,7 +5893,7 @@
         ]
       },
       "put": {
-        "operationId": "data",
+        "operationId": "data_put",
         "parameters": [
           {
             "description": "The repository's id (`nrese` is the default one)",
@@ -4196,7 +5905,7 @@
             }
           },
           {
-            "description": "The graph's IRI",
+            "description": "The graph's IRI; the default graph without",
             "in": "query",
             "name": "graph",
             "required": false,
@@ -4205,7 +5914,7 @@
             }
           },
           {
-            "description": "The default graph",
+            "description": "The default graph; not together with `graph`",
             "in": "query",
             "name": "default",
             "required": false,
@@ -4215,27 +5924,35 @@
           }
         ],
         "requestBody": {
-          "content": {
-            "text/plain": {
-              "schema": {
-                "type": "string"
-              }
-            }
-          },
-          "description": "A graph (`PUT` replaces, `POST` adds), in any RDF format NRESE reads",
-          "required": true
+          "$ref": "#/components/requestBodies/RdfDocument",
+          "description": "The statements that replace the graph's"
         },
         "responses": {
           "200": {
-            "description": "The graph (`GET`), or replaced"
+            "description": "The named graph replaced",
+            "headers": {
+              "NRESE-SHACL": {
+                "$ref": "#/components/headers/NRESE-SHACL"
+              }
+            }
           },
           "201": {
-            "description": "Created"
+            "description": "The named graph created",
+            "headers": {
+              "NRESE-SHACL": {
+                "$ref": "#/components/headers/NRESE-SHACL"
+              }
+            }
           },
           "204": {
-            "description": "Added or removed"
+            "description": "The default graph replaced",
+            "headers": {
+              "NRESE-SHACL": {
+                "$ref": "#/components/headers/NRESE-SHACL"
+              }
+            }
           },
-          "404": {
+          "400": {
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -4243,7 +5960,51 @@
                 }
               }
             },
-            "description": "No such graph"
+            "description": "RDF that can't be read; not an IRI, more than one graph, or `graph` together with `default`; a commit a consistency check or the SHACL gate rejects"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The SHACL gate's stored shapes don't compile (`shacl-shapes-unusable`); nothing committed. Repair or clear the shapes graph"
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Another `Content-Type`, `text/plain` or none"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "tags": [
@@ -4306,7 +6067,7 @@
             "name": "k",
             "required": false,
             "schema": {
-              "minimum": 0,
+              "minimum": 1,
               "type": "integer"
             }
           }
@@ -4320,7 +6081,12 @@
                 }
               }
             },
-            "description": "`{\"steps\": [...]}`: the statement first, each step with its premises; with `justifications`, `{\"mode\", \"justifications\" | \"statements\", \"complete\", \"verified\"}`"
+            "description": "`{\"steps\": [...]}`: the statement first, each step with its premises; with `justifications`, `{\"mode\", \"justifications\" | \"statements\", \"complete\", \"verified\"}`",
+            "headers": {
+              "NRESE-Completeness": {
+                "$ref": "#/components/headers/NRESE-Completeness"
+              }
+            }
           },
           "400": {
             "content": {
@@ -4330,7 +6096,10 @@
                 }
               }
             },
-            "description": "An unknown `justifications` mode"
+            "description": "`subj`, `pred` or `obj` missing or not an N-Triples term, an unknown `justifications` mode, or a `k` that isn't a positive number"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
           },
           "403": {
             "content": {
@@ -4361,6 +6130,15 @@
               }
             },
             "description": "The statement holds and the search found no derivation within its limits (4,096 inferred statements examined, up to 16 ordinary derivations kept of each, plus any axiom candidate) nor, under `owl2-dl`, an OWL 2 DL justification; or under `owl2-dl` OWL 2 DL doesn't decide it (problem type `https://nrese.dev/problems/incomplete-answer`)"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "Why the statement `subj pred obj` (N-Triples terms, as RDF4J's parameters) holds: a\nderivation from asserted statements, the statement first. 404 if it doesn't hold or\nreasoning is off; 403 for users whose grant covers only some graphs.",
@@ -4396,6 +6174,24 @@
               }
             },
             "description": "The graphs"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "The graphs with statements the requester may read, each with its number of asserted\nstatements: the default graph first, then the named graphs in IRI order.",
@@ -4427,6 +6223,9 @@
             },
             "description": "An image backup written to `backups/` of the data directory"
           },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
           "403": {
             "content": {
               "application/problem+json": {
@@ -4436,6 +6235,18 @@
               }
             },
             "description": "Administrators only"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "tags": [
@@ -4482,18 +6293,38 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "The older form of `invalid=strict`",
+            "in": "query",
+            "name": "strict",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "The older form of `invalid=quarantine`",
+            "in": "query",
+            "name": "skip_errors",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Load as a job: 202 at once",
+            "in": "query",
+            "name": "async",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "requestBody": {
-          "content": {
-            "text/plain": {
-              "schema": {
-                "type": "string"
-              }
-            }
-          },
-          "description": "An RDF document (`Content-Type` names its format)",
-          "required": true
+          "$ref": "#/components/requestBodies/RdfDocument",
+          "description": "The document to load"
         },
         "responses": {
           "200": {
@@ -4504,7 +6335,27 @@
                 }
               }
             },
-            "description": "Loaded, inferences recomputed"
+            "description": "Loaded, inferences recomputed",
+            "headers": {
+              "NRESE-SHACL": {
+                "$ref": "#/components/headers/NRESE-SHACL"
+              }
+            }
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobStarted"
+                }
+              }
+            },
+            "description": "With `async=true`: started",
+            "headers": {
+              "Location": {
+                "$ref": "#/components/headers/Location"
+              }
+            }
           },
           "400": {
             "content": {
@@ -4514,7 +6365,35 @@
                 }
               }
             },
-            "description": "Unreadable data"
+            "description": "Data that can't be read, a parameter value it doesn't take, or a SHACL gate that refuses unchecked loads"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Another `Content-Type`, `text/plain` or none"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
           },
           "500": {
             "content": {
@@ -4525,6 +6404,9 @@
               }
             },
             "description": "Server error during import"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "Bulk-loads the RDF document in the body (its format from `Content-Type`): into the\ngraph `graph` for triple formats (the default graph without), replacing the\nrepository's statements with `replace=true`. Statements with syntax errors go into the\nrepository's quarantine, or stop the load with `invalid=strict` (the repository's\n`store.invalid_statements` without). Then the inferences are recomputed. For large loads: the\nloader's parallel path, not one commit's; administrators only, since a bulk load\nreplaces whole indexes and passes no commit gate.",
@@ -4561,6 +6443,12 @@
             },
             "description": "The files"
           },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
           "404": {
             "content": {
               "application/problem+json": {
@@ -4570,6 +6458,15 @@
               }
             },
             "description": "No import directory"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "The files administrators may import from the server's import directory.",
@@ -4609,7 +6506,12 @@
                 }
               }
             },
-            "description": "Started; `Location` is the job"
+            "description": "Started",
+            "headers": {
+              "Location": {
+                "$ref": "#/components/headers/Location"
+              }
+            }
           },
           "400": {
             "content": {
@@ -4619,7 +6521,13 @@
                 }
               }
             },
-            "description": "A file outside the directory, or none"
+            "description": "A file outside the directory, or none; not such JSON; or a SHACL gate that refuses unchecked loads"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
           },
           "404": {
             "content": {
@@ -4630,6 +6538,21 @@
               }
             },
             "description": "No import directory, or no such file"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "Imports files from the server's import directory as a job (administrators): no upload,\nno size limit; formats from the files' extensions.",
@@ -4660,6 +6583,24 @@
               }
             },
             "description": "Readiness, sizes and settings; whole-dataset readers or administrators only"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "tags": [
@@ -4697,6 +6638,24 @@
               }
             },
             "description": "Prefix to IRI"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "The repository's namespace prefixes, as a JSON object of prefix to IRI.",
@@ -4731,6 +6690,12 @@
           "204": {
             "description": "Unbound"
           },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
           "404": {
             "content": {
               "application/problem+json": {
@@ -4740,6 +6705,15 @@
               }
             },
             "description": "Not bound"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "Removes the prefix; 404 if it isn't bound.",
@@ -4782,6 +6756,40 @@
         "responses": {
           "204": {
             "description": "Bound"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not a prefix, or not an IRI"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "Binds the prefix to the IRI in the body (plain text).",
@@ -4817,6 +6825,24 @@
               }
             },
             "description": "The running queries"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "The queries running on the repository now, the longest-running first (operators).",
@@ -4853,6 +6879,22 @@
           "204": {
             "description": "Cancelled"
           },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not a query's number"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
           "404": {
             "content": {
               "application/problem+json": {
@@ -4861,7 +6903,16 @@
                 }
               }
             },
-            "description": "Not running"
+            "description": "Not running, or no such repository"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "Cancels running query `query` (administrators): it stops at its next check and answers\nits client with an error.",
@@ -4953,7 +7004,7 @@
         ],
         "responses": {
           "200": {
-            "description": "SPARQL results (JSON, XML, CSV, TSV, binary) or RDF, as `Accept` asks"
+            "$ref": "#/components/responses/QueryResults"
           },
           "400": {
             "content": {
@@ -4961,19 +7012,17 @@
                 "schema": {
                   "$ref": "#/components/schemas/Problem"
                 }
-              }
-            },
-            "description": "A syntax error; an empty or repeated query, or one in both the URL and the body; a parameter value it doesn't take; `inference-scope` with `infer=false`, a pseudo-graph or no graph in the dataset, a `FROM NAMED` graph that isn't also a `FROM` graph, or inside a transaction with operations pending"
-          },
-          "401": {
-            "content": {
-              "application/problem+json": {
+              },
+              "text/plain": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "type": "string"
                 }
               }
             },
-            "description": "Not authenticated"
+            "description": "A syntax error (as `text/plain` where the server is set so); an empty or repeated query, or one in the URL beside one that is the body; a parameter value it doesn't take; `inference-scope` with `infer=false`, a pseudo-graph or no graph in the dataset, a `FROM NAMED` graph that isn't also a `FROM` graph, or inside a transaction with operations pending"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
           },
           "403": {
             "content": {
@@ -5035,7 +7084,7 @@
             },
             "description": "`dl-answers=exact`, and the answers can't be proven complete"
           },
-          "429": {
+          "426": {
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -5043,7 +7092,18 @@
                 }
               }
             },
-            "description": "Rate limited"
+            "description": "An HTTP/1.0 request of a reader who may not read every graph: use HTTP/1.1 or HTTP/2",
+            "headers": {
+              "Upgrade": {
+                "$ref": "#/components/headers/Upgrade"
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
           },
           "501": {
             "content": {
@@ -5063,7 +7123,12 @@
                 }
               }
             },
-            "description": "Not ready or unavailable, or `budgets.total_query_memory` taken; try again. A reader of some graphs whose view of the inferred statements has no room, by either budget, is told only that the server's query memory is in use, with no limit"
+            "description": "Not ready or unavailable, or `budgets.total_query_memory` taken; try again. A reader of some graphs whose view of the inferred statements has no room, by either budget, is told only that the server's query memory is in use, with no limit",
+            "headers": {
+              "Retry-After": {
+                "$ref": "#/components/headers/Retry-After"
+              }
+            }
           }
         },
         "tags": [
@@ -5161,7 +7226,7 @@
         },
         "responses": {
           "200": {
-            "description": "SPARQL results (JSON, XML, CSV, TSV, binary) or RDF, as `Accept` asks"
+            "$ref": "#/components/responses/QueryResults"
           },
           "400": {
             "content": {
@@ -5169,19 +7234,17 @@
                 "schema": {
                   "$ref": "#/components/schemas/Problem"
                 }
-              }
-            },
-            "description": "A syntax error; an empty or repeated query, or one in both the URL and the body; a parameter value it doesn't take; `inference-scope` with `infer=false`, a pseudo-graph or no graph in the dataset, a `FROM NAMED` graph that isn't also a `FROM` graph, or inside a transaction with operations pending"
-          },
-          "401": {
-            "content": {
-              "application/problem+json": {
+              },
+              "text/plain": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "type": "string"
                 }
               }
             },
-            "description": "Not authenticated"
+            "description": "A syntax error (as `text/plain` where the server is set so); an empty or repeated query, or one in the URL beside one that is the body; a parameter value it doesn't take; `inference-scope` with `infer=false`, a pseudo-graph or no graph in the dataset, a `FROM NAMED` graph that isn't also a `FROM` graph, or inside a transaction with operations pending"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
           },
           "403": {
             "content": {
@@ -5243,7 +7306,7 @@
             },
             "description": "`dl-answers=exact`, and the answers can't be proven complete"
           },
-          "429": {
+          "426": {
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -5251,7 +7314,18 @@
                 }
               }
             },
-            "description": "Rate limited"
+            "description": "An HTTP/1.0 request of a reader who may not read every graph: use HTTP/1.1 or HTTP/2",
+            "headers": {
+              "Upgrade": {
+                "$ref": "#/components/headers/Upgrade"
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
           },
           "501": {
             "content": {
@@ -5271,7 +7345,12 @@
                 }
               }
             },
-            "description": "Not ready or unavailable, or `budgets.total_query_memory` taken; try again. A reader of some graphs whose view of the inferred statements has no room, by either budget, is told only that the server's query memory is in use, with no limit"
+            "description": "Not ready or unavailable, or `budgets.total_query_memory` taken; try again. A reader of some graphs whose view of the inferred statements has no room, by either budget, is told only that the server's query memory is in use, with no limit",
+            "headers": {
+              "Retry-After": {
+                "$ref": "#/components/headers/Retry-After"
+              }
+            }
           }
         },
         "tags": [
@@ -5298,9 +7377,43 @@
             "content": {
               "application/json": {
                 "schema": {}
+              },
+              "application/n-triples": {}
+            },
+            "description": "Each named individual's types under OWL 2 DL, with whether they are complete: JSON, or N-Triples where `Accept` names `application/n-triples` or `text/plain`",
+            "headers": {
+              "NRESE-Completeness": {
+                "$ref": "#/components/headers/NRESE-Completeness"
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "408": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
               }
             },
-            "description": "Each named individual's types under OWL 2 DL, with whether they are complete"
+            "description": "Timed out (`budgets.query_timeout`)"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "tags": [
@@ -5330,6 +7443,24 @@
               }
             },
             "description": "The ruleset, the last run, consistency, diagnostics"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "tags": [
@@ -5360,7 +7491,18 @@
                 }
               }
             },
-            "description": "The run"
+            "description": "The run",
+            "headers": {
+              "NRESE-SHACL": {
+                "$ref": "#/components/headers/NRESE-SHACL"
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
           },
           "404": {
             "content": {
@@ -5370,7 +7512,16 @@
                 }
               }
             },
-            "description": "Reasoning is off"
+            "description": "Reasoning is off, or no such repository"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "Recomputes the repository's inferences from its asserted statements under its\nruleset (after a change of ontology files or rules outside the store, or to leave\nquarantine after a repair). 404 without reasoning.",
@@ -5401,6 +7552,7 @@
               }
             }
           },
+          "description": "A backup",
           "required": true
         },
         "responses": {
@@ -5410,7 +7562,46 @@
                 "schema": {}
               }
             },
-            "description": "Restored"
+            "description": "Restored",
+            "headers": {
+              "NRESE-SHACL": {
+                "$ref": "#/components/headers/NRESE-SHACL"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Another `Content-Type`, or none; N-Quads that can't be read; or a checksum that doesn't match. Nothing changed"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "tags": [
@@ -5434,7 +7625,18 @@
         ],
         "responses": {
           "204": {
-            "description": "Removed; the inferences recomputed"
+            "description": "Removed; the inferences recomputed",
+            "headers": {
+              "NRESE-SHACL": {
+                "$ref": "#/components/headers/NRESE-SHACL"
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
           },
           "404": {
             "content": {
@@ -5445,6 +7647,15 @@
               }
             },
             "description": "No user rules"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "Removes the repository's user rules (administrators); its reasoning stays, but a\n`custom` repository (the rules alone) returns to the server's.",
@@ -5476,6 +7687,12 @@
             },
             "description": "The repository's user rules"
           },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
           "404": {
             "content": {
               "application/problem+json": {
@@ -5485,6 +7702,15 @@
               }
             },
             "description": "No user rules"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "The repository's user rules (Notation3 or a GraphDB ruleset), as they were stored.",
@@ -5543,7 +7769,12 @@
                 }
               }
             },
-            "description": "Stored; the inferences recomputed"
+            "description": "Stored; the inferences recomputed",
+            "headers": {
+              "NRESE-SHACL": {
+                "$ref": "#/components/headers/NRESE-SHACL"
+              }
+            }
           },
           "400": {
             "content": {
@@ -5553,7 +7784,31 @@
                 }
               }
             },
-            "description": "Rules that don't compile: the first problem, with its line and column; nothing changed"
+            "description": "Rules that don't compile: the first problem, with its line and column; or another `format`. Nothing changed"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "Replaces the repository's user rules (administrators). They are compiled before they are\nstored, and take effect at once (the inferences recomputed). A GraphDB ruleset is the\nwhole program; Notation3 rules add to the repository's ruleset. A repository without\nreasoning of its own gets what the rules need: `custom` for a ruleset, else the\nreasoning it has now.",
@@ -5586,6 +7841,24 @@
               }
             },
             "description": "The SPARQL service description"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "tags": [
@@ -5617,6 +7890,24 @@
               }
             },
             "description": "Opened"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "Opens a client transaction ([`nrese_store::Sessions`]): writes collected over requests\nand committed as one.",
@@ -5652,6 +7943,12 @@
           "204": {
             "description": "Closed without committing"
           },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
           "404": {
             "content": {
               "application/problem+json": {
@@ -5660,7 +7957,16 @@
                 }
               }
             },
-            "description": "No such session"
+            "description": "No such session, or it expired"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "Closes the session without committing.",
@@ -5694,7 +8000,12 @@
         ],
         "responses": {
           "204": {
-            "description": "Committed as one transaction"
+            "description": "Committed as one transaction",
+            "headers": {
+              "NRESE-SHACL": {
+                "$ref": "#/components/headers/NRESE-SHACL"
+              }
+            }
           },
           "400": {
             "content": {
@@ -5702,9 +8013,20 @@
                 "schema": {
                   "$ref": "#/components/schemas/Problem"
                 }
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
               }
             },
-            "description": "Rejected (a consistency or SHACL gate), with an explanation"
+            "description": "An update with a syntax error (as `text/plain` where the server is set so), RDF that can't be read, or a commit a consistency check or the SHACL gate rejects"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
           },
           "404": {
             "content": {
@@ -5714,7 +8036,46 @@
                 }
               }
             },
-            "description": "No such session"
+            "description": "No such session, or it expired"
+          },
+          "408": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Timed out (`budgets.update_timeout`); nothing committed"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The requester's rights changed meanwhile: begin a new session; or the SHACL gate's stored shapes don't compile (`shacl-shapes-unusable`). Nothing committed"
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An update's memory past `budgets.query_memory`"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "Commits the session's operations as one transaction, through the same gates as any\nwrite.",
@@ -5756,19 +8117,28 @@
           }
         ],
         "requestBody": {
-          "content": {
-            "text/plain": {
-              "schema": {
-                "type": "string"
-              }
-            }
-          },
-          "description": "RDF in any format NRESE reads (`Content-Type`)",
-          "required": true
+          "$ref": "#/components/requestBodies/RdfDocument",
+          "description": "The statements, as RDF"
         },
         "responses": {
           "204": {
-            "description": "Collected: added (`POST`) or removed (`DELETE`) at the commit"
+            "description": "Collected: read, and added (`POST`) or removed (`DELETE`), at the commit"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "`graph` isn't an IRI"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
           },
           "404": {
             "content": {
@@ -5780,6 +8150,28 @@
             },
             "description": "No such session, or it expired"
           },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Another `Content-Type`, `text/plain` or none"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
           "503": {
             "content": {
               "application/problem+json": {
@@ -5788,7 +8180,12 @@
                 }
               }
             },
-            "description": "No room in the memory queries and sessions share; the operations collected so far are kept"
+            "description": "No room in the memory queries and sessions share; the operations collected so far are kept",
+            "headers": {
+              "Retry-After": {
+                "$ref": "#/components/headers/Retry-After"
+              }
+            }
           }
         },
         "summary": "RDF data to add (`POST`) or remove (`DELETE`) at the commit: into the graph `graph`\nif given (an IRI), else into the graphs the data names.",
@@ -5828,19 +8225,28 @@
           }
         ],
         "requestBody": {
-          "content": {
-            "text/plain": {
-              "schema": {
-                "type": "string"
-              }
-            }
-          },
-          "description": "RDF in any format NRESE reads (`Content-Type`)",
-          "required": true
+          "$ref": "#/components/requestBodies/RdfDocument",
+          "description": "The statements, as RDF"
         },
         "responses": {
           "204": {
-            "description": "Collected: added (`POST`) or removed (`DELETE`) at the commit"
+            "description": "Collected: read, and added (`POST`) or removed (`DELETE`), at the commit"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "`graph` isn't an IRI"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
           },
           "404": {
             "content": {
@@ -5852,6 +8258,28 @@
             },
             "description": "No such session, or it expired"
           },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Another `Content-Type`, `text/plain` or none"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
           "503": {
             "content": {
               "application/problem+json": {
@@ -5860,7 +8288,12 @@
                 }
               }
             },
-            "description": "No room in the memory queries and sessions share; the operations collected so far are kept"
+            "description": "No room in the memory queries and sessions share; the operations collected so far are kept",
+            "headers": {
+              "Retry-After": {
+                "$ref": "#/components/headers/Retry-After"
+              }
+            }
           }
         },
         "summary": "RDF data to add (`POST`) or remove (`DELETE`) at the commit: into the graph `graph`\nif given (an IRI), else into the graphs the data names.",
@@ -5871,7 +8304,8 @@
     },
     "/api/v1/repositories/{id}/sessions/{session}/query": {
       "get": {
-        "operationId": "session_query",
+        "description": "A query on the data as the session's operations would leave it.",
+        "operationId": "session_query_get",
         "parameters": [
           {
             "description": "The repository's id (`nrese` is the default one)",
@@ -5890,11 +8324,88 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "The query, once",
+            "in": "query",
+            "name": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "default-graph-uri",
+            "required": false,
+            "schema": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          {
+            "in": "query",
+            "name": "named-graph-uri",
+            "required": false,
+            "schema": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          {
+            "in": "query",
+            "name": "infer",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "`dataset`: the inferred statements are those that follow from the dataset's graphs alone (`FROM` and `FROM NAMED`, or `default-graph-uri` and `named-graph-uri`), without the store's default graph; answers are `not-certified`",
+            "in": "query",
+            "name": "inference-scope",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "dl-answers",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
           "200": {
-            "description": "The results on the data as the session would leave it"
+            "$ref": "#/components/responses/QueryResults"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "A syntax error (as `text/plain` where the server is set so); an empty or repeated query, or one in the URL beside one that is the body; a parameter value it doesn't take; `inference-scope` with `infer=false`, a pseudo-graph or no graph in the dataset, a `FROM NAMED` graph that isn't also a `FROM` graph, or inside a transaction with operations pending"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
           },
           "404": {
             "content": {
@@ -5904,16 +8415,90 @@
                 }
               }
             },
-            "description": "No such session"
+            "description": "No such session, or it expired"
+          },
+          "406": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "No format the `Accept` header takes"
+          },
+          "408": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Timed out (`budgets.query_timeout`), or an operator cancelled it"
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Past `budgets.query_text`, or the query's memory past `budgets.query_memory`"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "`dl-answers=exact`, and the answers can't be proven complete"
+          },
+          "426": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An HTTP/1.0 request of a reader who may not read every graph: use HTTP/1.1 or HTTP/2",
+            "headers": {
+              "Upgrade": {
+                "$ref": "#/components/headers/Upgrade"
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "501": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "`inference-scope=dataset` where this server can't serve it: `reasoner.equality = \"compact\"`, `reasoner.unnamed_classes = \"skip\"`, no support sets for the rules in force, a text or vector search, ranked globally or by the reader (`store.search_scope`), or a computed spatial relation"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
-        "summary": "A query on the data as the session's operations would leave it.",
         "tags": [
           "sessions"
         ]
       },
       "post": {
-        "operationId": "session_query",
+        "description": "A query on the data as the session's operations would leave it.",
+        "operationId": "session_query_post",
         "parameters": [
           {
             "description": "The repository's id (`nrese` is the default one)",
@@ -5932,11 +8517,117 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "The query, where the request has no body",
+            "in": "query",
+            "name": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "With a SPARQL body; a form carries it in the body instead",
+            "in": "query",
+            "name": "default-graph-uri",
+            "required": false,
+            "schema": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          {
+            "description": "With a SPARQL body; a form carries it in the body instead",
+            "in": "query",
+            "name": "named-graph-uri",
+            "required": false,
+            "schema": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          {
+            "description": "With a SPARQL body; a form carries it in the body instead",
+            "in": "query",
+            "name": "infer",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "With a SPARQL body; a form carries it in the body instead",
+            "in": "query",
+            "name": "inference-scope",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "With a SPARQL body; a form carries it in the body instead",
+            "in": "query",
+            "name": "dl-answers",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/sparql-query": {
+              "schema": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/QueryForm"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          },
+          "description": "The query, as for `…/query`; or no body, and the query in the URL"
+        },
         "responses": {
           "200": {
-            "description": "The results on the data as the session would leave it"
+            "$ref": "#/components/responses/QueryResults"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "A syntax error (as `text/plain` where the server is set so); an empty or repeated query, or one in the URL beside one that is the body; a parameter value it doesn't take; `inference-scope` with `infer=false`, a pseudo-graph or no graph in the dataset, a `FROM NAMED` graph that isn't also a `FROM` graph, or inside a transaction with operations pending"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
           },
           "404": {
             "content": {
@@ -5946,10 +8637,83 @@
                 }
               }
             },
-            "description": "No such session"
+            "description": "No such session, or it expired"
+          },
+          "406": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "No format the `Accept` header takes"
+          },
+          "408": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Timed out (`budgets.query_timeout`), or an operator cancelled it"
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Past `budgets.query_text`, or the query's memory past `budgets.query_memory`"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "`dl-answers=exact`, and the answers can't be proven complete"
+          },
+          "426": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An HTTP/1.0 request of a reader who may not read every graph: use HTTP/1.1 or HTTP/2",
+            "headers": {
+              "Upgrade": {
+                "$ref": "#/components/headers/Upgrade"
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "501": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "`inference-scope=dataset` where this server can't serve it: `reasoner.equality = \"compact\"`, `reasoner.unnamed_classes = \"skip\"`, no support sets for the rules in force, a text or vector search, ranked globally or by the reader (`store.search_scope`), or a computed spatial relation"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
-        "summary": "A query on the data as the session's operations would leave it.",
         "tags": [
           "sessions"
         ]
@@ -5976,6 +8740,30 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "With a SPARQL body; a form carries it in the body instead",
+            "in": "query",
+            "name": "using-graph-uri",
+            "required": false,
+            "schema": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          {
+            "description": "With a SPARQL body; a form carries it in the body instead",
+            "in": "query",
+            "name": "using-named-graph-uri",
+            "required": false,
+            "schema": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
           }
         ],
         "requestBody": {
@@ -5984,13 +8772,40 @@
               "schema": {
                 "type": "string"
               }
+            },
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateForm"
+              }
+            },
+            "text/plain": {
+              "schema": {
+                "type": "string"
+              }
             }
           },
+          "description": "The update, as for `…/update`",
           "required": true
         },
         "responses": {
           "204": {
-            "description": "Collected for the commit"
+            "description": "Collected for the commit, which reads it"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An empty or repeated update, or one in the URL beside one that is the body"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
           },
           "404": {
             "content": {
@@ -6002,6 +8817,28 @@
             },
             "description": "No such session, or it expired"
           },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Another `Content-Type`"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
           "503": {
             "content": {
               "application/problem+json": {
@@ -6010,7 +8847,12 @@
                 }
               }
             },
-            "description": "No room in the memory queries and sessions share; the operations collected so far are kept"
+            "description": "No room in the memory queries and sessions share; the operations collected so far are kept",
+            "headers": {
+              "Retry-After": {
+                "$ref": "#/components/headers/Retry-After"
+              }
+            }
           }
         },
         "summary": "A SPARQL update (as the update endpoint takes it), applied at the commit.",
@@ -6021,7 +8863,8 @@
     },
     "/api/v1/repositories/{id}/shacl": {
       "get": {
-        "operationId": "shacl",
+        "description": "Validates the data against the repository's stored shapes.",
+        "operationId": "shacl_get",
         "parameters": [
           {
             "description": "The repository's id (`nrese` is the default one)",
@@ -6033,34 +8876,103 @@
             }
           },
           {
-            "description": "Validate this graph only",
+            "description": "Validate this graph only; every graph but those of shapes without",
             "in": "query",
             "name": "graph",
             "required": false,
             "schema": {
               "type": "string"
             }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "text/plain": {
-              "schema": {
-                "type": "string"
-              }
+          },
+          {
+            "description": "Validate the default graph only; not together with `graph`",
+            "in": "query",
+            "name": "default",
+            "required": false,
+            "schema": {
+              "type": "string"
             }
           },
-          "description": "`POST`: shapes to validate with instead of the stored ones",
-          "required": true
-        },
+          {
+            "description": "The graph that holds the shapes; the configured one without",
+            "in": "query",
+            "name": "shapes-graph",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "`false`: asserted statements only (default true)",
+            "in": "query",
+            "name": "infer",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
         "responses": {
           "200": {
+            "$ref": "#/components/responses/ValidationReport"
+          },
+          "400": {
             "content": {
-              "application/json": {
-                "schema": {}
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
               }
             },
-            "description": "A validation report (JSON with `conforms`, `results`; or RDF)"
+            "description": "Ill-formed shapes, or a parameter value it doesn't take"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "406": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "No format the `Accept` header takes"
+          },
+          "408": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Timed out (`budgets.query_timeout`), or an operator cancelled it"
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Past `budgets.query_memory`"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "tags": [
@@ -6068,7 +8980,8 @@
         ]
       },
       "post": {
-        "operationId": "shacl",
+        "description": "Validates the data against the shapes in the body, which aren't stored.",
+        "operationId": "shacl_post",
         "parameters": [
           {
             "description": "The repository's id (`nrese` is the default one)",
@@ -6080,34 +8993,94 @@
             }
           },
           {
-            "description": "Validate this graph only",
+            "description": "Validate this graph only; every graph but those of shapes without",
             "in": "query",
             "name": "graph",
             "required": false,
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "Validate the default graph only; not together with `graph`",
+            "in": "query",
+            "name": "default",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "`false`: asserted statements only (default true)",
+            "in": "query",
+            "name": "infer",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "requestBody": {
-          "content": {
-            "text/plain": {
-              "schema": {
-                "type": "string"
-              }
-            }
-          },
-          "description": "`POST`: shapes to validate with instead of the stored ones",
-          "required": true
+          "$ref": "#/components/requestBodies/RdfDocument",
+          "description": "The shapes to validate against"
         },
         "responses": {
           "200": {
+            "$ref": "#/components/responses/ValidationReport"
+          },
+          "400": {
             "content": {
-              "application/json": {
-                "schema": {}
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
               }
             },
-            "description": "A validation report (JSON with `conforms`, `results`; or RDF)"
+            "description": "Ill-formed shapes, or a parameter value it doesn't take"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "406": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "No format the `Accept` header takes"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Another `Content-Type`, `text/plain` or none"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "tags": [
@@ -6131,7 +9104,18 @@
         ],
         "responses": {
           "204": {
-            "description": "Removed"
+            "description": "Removed",
+            "headers": {
+              "NRESE-SHACL": {
+                "$ref": "#/components/headers/NRESE-SHACL"
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
           },
           "404": {
             "content": {
@@ -6141,7 +9125,26 @@
                 }
               }
             },
-            "description": "No shapes"
+            "description": "No shapes, or no such repository"
+          },
+          "408": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Timed out (`budgets.graph_write_timeout`); nothing committed"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "Removes the repository's shapes.",
@@ -6164,7 +9167,13 @@
         ],
         "responses": {
           "200": {
-            "description": "The shapes graph, in the format the request accepts (Turtle by default)"
+            "$ref": "#/components/responses/Graph"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
           },
           "404": {
             "content": {
@@ -6174,7 +9183,61 @@
                 }
               }
             },
-            "description": "No shapes"
+            "description": "No shapes, or no such repository"
+          },
+          "406": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "No format the `Accept` header takes"
+          },
+          "408": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "No output within `budgets.graph_read_timeout`"
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Over HTTP/1.0, which gets the answer whole: past `budgets.query_memory`"
+          },
+          "426": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An HTTP/1.0 request of a reader who may not read every graph: use HTTP/1.1 or HTTP/2",
+            "headers": {
+              "Upgrade": {
+                "$ref": "#/components/headers/Upgrade"
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "The repository's SHACL shapes: its shapes graph (`shacl.shapes_graph`), as the Graph\nStore Protocol reads it.",
@@ -6196,22 +9259,25 @@
           }
         ],
         "requestBody": {
-          "content": {
-            "text/plain": {
-              "schema": {
-                "type": "string"
-              }
-            }
-          },
-          "description": "Shapes in any RDF format NRESE reads (`Content-Type`)",
-          "required": true
+          "$ref": "#/components/requestBodies/RdfDocument",
+          "description": "The shapes, as RDF"
         },
         "responses": {
           "200": {
-            "description": "Replaced"
+            "description": "Replaced",
+            "headers": {
+              "NRESE-SHACL": {
+                "$ref": "#/components/headers/NRESE-SHACL"
+              }
+            }
           },
           "201": {
-            "description": "Stored (the graph was empty)"
+            "description": "Stored (the graph was empty)",
+            "headers": {
+              "NRESE-SHACL": {
+                "$ref": "#/components/headers/NRESE-SHACL"
+              }
+            }
           },
           "400": {
             "content": {
@@ -6221,7 +9287,41 @@
                 }
               }
             },
-            "description": "Shapes that don't compile, one message per problem; nothing stored"
+            "description": "Shapes that can't be read or don't compile, one message per problem; nothing stored"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Another `Content-Type`, `text/plain` or none"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "Replaces the repository's shapes. They are checked before they are stored: shapes that\ndon't compile are refused with every problem, and the shapes graph stays as it was (as\nfor every write to it, whatever the protocol).",
@@ -6309,7 +9409,7 @@
         ],
         "responses": {
           "200": {
-            "description": "With `query`, as `GET …/query`; without, the service description (Turtle)"
+            "$ref": "#/components/responses/QueryResults"
           },
           "400": {
             "content": {
@@ -6317,19 +9417,17 @@
                 "schema": {
                   "$ref": "#/components/schemas/Problem"
                 }
-              }
-            },
-            "description": "A syntax error; an empty or repeated query, or one in both the URL and the body; a parameter value it doesn't take; `inference-scope` with `infer=false`, a pseudo-graph or no graph in the dataset, a `FROM NAMED` graph that isn't also a `FROM` graph, or inside a transaction with operations pending"
-          },
-          "401": {
-            "content": {
-              "application/problem+json": {
+              },
+              "text/plain": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "type": "string"
                 }
               }
             },
-            "description": "Not authenticated"
+            "description": "A syntax error (as `text/plain` where the server is set so); an empty or repeated query, or one in the URL beside one that is the body; a parameter value it doesn't take; `inference-scope` with `infer=false`, a pseudo-graph or no graph in the dataset, a `FROM NAMED` graph that isn't also a `FROM` graph, or inside a transaction with operations pending"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
           },
           "403": {
             "content": {
@@ -6391,7 +9489,7 @@
             },
             "description": "`dl-answers=exact`, and the answers can't be proven complete"
           },
-          "429": {
+          "426": {
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -6399,7 +9497,18 @@
                 }
               }
             },
-            "description": "Rate limited"
+            "description": "An HTTP/1.0 request of a reader who may not read every graph: use HTTP/1.1 or HTTP/2",
+            "headers": {
+              "Upgrade": {
+                "$ref": "#/components/headers/Upgrade"
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
           },
           "501": {
             "content": {
@@ -6419,7 +9528,12 @@
                 }
               }
             },
-            "description": "Not ready or unavailable, or `budgets.total_query_memory` taken; try again. A reader of some graphs whose view of the inferred statements has no room, by either budget, is told only that the server's query memory is in use, with no limit"
+            "description": "Not ready or unavailable, or `budgets.total_query_memory` taken; try again. A reader of some graphs whose view of the inferred statements has no room, by either budget, is told only that the server's query memory is in use, with no limit",
+            "headers": {
+              "Retry-After": {
+                "$ref": "#/components/headers/Retry-After"
+              }
+            }
           }
         },
         "tags": [
@@ -6436,6 +9550,90 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "With a SPARQL body; a form carries it in the body instead",
+            "in": "query",
+            "name": "default-graph-uri",
+            "required": false,
+            "schema": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          {
+            "description": "With a SPARQL body; a form carries it in the body instead",
+            "in": "query",
+            "name": "named-graph-uri",
+            "required": false,
+            "schema": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          {
+            "description": "With a SPARQL body; a form carries it in the body instead",
+            "in": "query",
+            "name": "infer",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "With a SPARQL body; a form carries it in the body instead",
+            "in": "query",
+            "name": "inference-scope",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "With a SPARQL body; a form carries it in the body instead",
+            "in": "query",
+            "name": "explain",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "With a SPARQL body; a form carries it in the body instead",
+            "in": "query",
+            "name": "dl-answers",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "With a SPARQL body; a form carries it in the body instead",
+            "in": "query",
+            "name": "using-graph-uri",
+            "required": false,
+            "schema": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          {
+            "description": "With a SPARQL body; a form carries it in the body instead",
+            "in": "query",
+            "name": "using-named-graph-uri",
+            "required": false,
+            "schema": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             }
           }
         ],
@@ -6462,10 +9660,15 @@
         },
         "responses": {
           "200": {
-            "description": "A query's results, as `POST …/query`"
+            "$ref": "#/components/responses/QueryResults"
           },
           "204": {
-            "description": "An update committed, as `POST …/update`"
+            "description": "An update committed, as `POST …/update`",
+            "headers": {
+              "NRESE-SHACL": {
+                "$ref": "#/components/headers/NRESE-SHACL"
+              }
+            }
           },
           "400": {
             "content": {
@@ -6473,19 +9676,17 @@
                 "schema": {
                   "$ref": "#/components/schemas/Problem"
                 }
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
               }
             },
             "description": "As `…/query` or `…/update`; a form with both `query` and `update`, or neither"
           },
           "401": {
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            },
-            "description": "Not authenticated"
+            "$ref": "#/components/responses/NotAuthenticated"
           },
           "403": {
             "content": {
@@ -6567,7 +9768,7 @@
             },
             "description": "`dl-answers=exact`, and the answers can't be proven complete"
           },
-          "429": {
+          "426": {
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -6575,7 +9776,28 @@
                 }
               }
             },
-            "description": "Rate limited"
+            "description": "An HTTP/1.0 request of a reader who may not read every graph: use HTTP/1.1 or HTTP/2",
+            "headers": {
+              "Upgrade": {
+                "$ref": "#/components/headers/Upgrade"
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "501": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "`inference-scope=dataset` where this server can't serve it: `reasoner.equality = \"compact\"`, `reasoner.unnamed_classes = \"skip\"`, no support sets for the rules in force, a text or vector search, ranked globally or by the reader (`store.search_scope`), or a computed spatial relation"
           },
           "503": {
             "content": {
@@ -6585,7 +9807,12 @@
                 }
               }
             },
-            "description": "Not ready or unavailable, or `budgets.total_query_memory` taken; try again. A reader of some graphs whose view of the inferred statements has no room, by either budget, is told only that the server's query memory is in use, with no limit"
+            "description": "Not ready or unavailable, or `budgets.total_query_memory` taken; try again. A reader of some graphs whose view of the inferred statements has no room, by either budget, is told only that the server's query memory is in use, with no limit",
+            "headers": {
+              "Retry-After": {
+                "$ref": "#/components/headers/Retry-After"
+              }
+            }
           }
         },
         "tags": [
@@ -6614,7 +9841,25 @@
                 "schema": {}
               }
             },
-            "description": "Statistics: statements, graphs, classes, properties"
+            "description": "As `…/info`, for operators"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "tags": [
@@ -6634,27 +9879,92 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "The graph's IRI; the default graph without",
+            "in": "query",
+            "name": "graph",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The default graph; not together with `graph`",
+            "in": "query",
+            "name": "default",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "requestBody": {
-          "content": {
-            "text/plain": {
-              "schema": {
-                "type": "string"
+          "$ref": "#/components/requestBodies/RdfDocument",
+          "description": "Statements to add, as RDF"
+        },
+        "responses": {
+          "204": {
+            "description": "Added",
+            "headers": {
+              "NRESE-SHACL": {
+                "$ref": "#/components/headers/NRESE-SHACL"
               }
             }
           },
-          "description": "Statements to add, as RDF",
-          "required": true
-        },
-        "responses": {
-          "200": {
+          "400": {
             "content": {
-              "application/json": {
-                "schema": {}
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
               }
             },
-            "description": "Added; what the reasoner derived from them"
+            "description": "RDF that can't be read; not an IRI, more than one graph, or `graph` together with `default`; a commit a consistency check or the SHACL gate rejects"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The SHACL gate's stored shapes don't compile (`shacl-shapes-unusable`); nothing committed. Repair or clear the shapes graph"
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Another `Content-Type`, `text/plain` or none"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "tags": [
@@ -6723,7 +10033,12 @@
         },
         "responses": {
           "204": {
-            "description": "Committed and synced"
+            "description": "Committed and synced",
+            "headers": {
+              "NRESE-SHACL": {
+                "$ref": "#/components/headers/NRESE-SHACL"
+              }
+            }
           },
           "400": {
             "content": {
@@ -6731,19 +10046,17 @@
                 "schema": {
                   "$ref": "#/components/schemas/Problem"
                 }
-              }
-            },
-            "description": "A syntax error; an empty or repeated update, or one in both the URL and the body; a commit a consistency check or the SHACL gate rejects"
-          },
-          "401": {
-            "content": {
-              "application/problem+json": {
+              },
+              "text/plain": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "type": "string"
                 }
               }
             },
-            "description": "Not authenticated"
+            "description": "A syntax error (as `text/plain` where the server is set so); an empty or repeated update, or one in the URL beside one that is the body; a commit a consistency check or the SHACL gate rejects"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
           },
           "403": {
             "content": {
@@ -6806,14 +10119,10 @@
             "description": "Another `Content-Type`"
           },
           "429": {
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            },
-            "description": "Rate limited"
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
           },
           "503": {
             "content": {
@@ -6823,7 +10132,12 @@
                 }
               }
             },
-            "description": "Not ready or unavailable, or `budgets.total_query_memory` taken; try again. A reader of some graphs whose view of the inferred statements has no room, by either budget, is told only that the server's query memory is in use, with no limit"
+            "description": "Not ready or unavailable, or `budgets.total_query_memory` taken; try again. A reader of some graphs whose view of the inferred statements has no room, by either budget, is told only that the server's query memory is in use, with no limit",
+            "headers": {
+              "Retry-After": {
+                "$ref": "#/components/headers/Retry-After"
+              }
+            }
           }
         },
         "tags": [
@@ -6847,6 +10161,21 @@
               }
             },
             "description": "The saved queries the requester may read, by space and name"
+          },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "The saved queries in the spaces the requester reads: its personal space, those shared\nwith it, its workspaces (administrators: all).",
@@ -6880,6 +10209,9 @@
           "204": {
             "description": "Removed"
           },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
           "403": {
             "content": {
               "application/problem+json": {
@@ -6899,6 +10231,15 @@
               }
             },
             "description": "None the requester may read"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "Removes a saved query (the space's editors and owners).",
@@ -6938,6 +10279,12 @@
             },
             "description": "The saved query"
           },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/NotAllowed"
+          },
           "404": {
             "content": {
               "application/problem+json": {
@@ -6947,6 +10294,15 @@
               }
             },
             "description": "None the requester may read"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "One saved query.",
@@ -7007,6 +10363,9 @@
             },
             "description": "Not a SPARQL query or update, or a bad name"
           },
+          "401": {
+            "$ref": "#/components/responses/NotAuthenticated"
+          },
           "403": {
             "content": {
               "application/problem+json": {
@@ -7025,7 +10384,22 @@
                 }
               }
             },
-            "description": "No such space"
+            "description": "No such space or repository"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         },
         "summary": "Saves a query (or update) under `name` in `space` (its editors and owners), replacing\none of that name. It is checked to parse first; a prefix it doesn't declare means what\nits repository's namespaces (the default repository's without one) bind it to.",

@@ -136,8 +136,9 @@ fn repository_view(
 
 #[utoipa::path(put, path = "/api/v1/repositories/{id}", tag = "repositories", params(("id" = String, Path, description = "The repository's id (`nrese` is the default one)")),
     request_body(content = Option<crate::repository_config::RepositorySettings>, description = "Its settings; none for the server's"),
-    responses((status = 201, description = "Created; `Location` is its path"),
-        (status = 400, description = "Invalid id or settings", body = crate::http::openapi::Problem), (status = 409, description = "It exists already", body = crate::http::openapi::Problem)))]
+    responses((status = 201, description = "Created: its `id` and `path`", body = serde_json::Value, headers(("Location"))),
+        (status = 400, description = "Invalid id or settings", body = crate::http::openapi::Problem), (status = 404, description = "Administration is switched off in this deployment", body = crate::http::openapi::Problem),
+        (status = 409, description = "It exists already, or is being created or removed", body = crate::http::openapi::Problem)))]
 /// Creates repository `id`, empty, with the settings in the JSON body (`title`,
 /// `reasoning` by mode name, `rules`; an empty body for the server's): 201 with its path,
 /// 409 if it exists.
@@ -170,7 +171,8 @@ pub async fn repository_put(
 
 #[utoipa::path(delete, path = "/api/v1/repositories/{id}", tag = "repositories", params(("id" = String, Path, description = "The repository's id (`nrese` is the default one)")),
     responses((status = 204, description = "Removed with its data"),
-        (status = 400, description = "The default repository stays", body = crate::http::openapi::Problem), (status = 404, description = "No such repository", body = crate::http::openapi::Problem)))]
+        (status = 400, description = "The default repository stays", body = crate::http::openapi::Problem), (status = 404, description = "No such repository", body = crate::http::openapi::Problem),
+        (status = 409, description = "It is being created or removed", body = crate::http::openapi::Problem)))]
 /// Removes repository `id` and its data; the default repository stays.
 pub async fn repository_delete(
     authenticated: crate::auth::Authenticated,
@@ -196,7 +198,7 @@ pub async fn namespaces_get(
 #[utoipa::path(put, path = "/api/v1/repositories/{id}/namespaces/{prefix}", tag = "namespaces",
     params(("id" = String, Path, description = "The repository's id (`nrese` is the default one)"), ("prefix" = String, Path)),
     request_body(content = String, content_type = "text/plain", description = "The namespace IRI"),
-    responses((status = 204, description = "Bound")))]
+    responses((status = 204, description = "Bound"), (status = 400, description = "Not a prefix, or not an IRI", body = crate::http::openapi::Problem)))]
 /// Binds the prefix to the IRI in the body (plain text).
 pub async fn namespace_put(
     authenticated: crate::auth::Authenticated,
@@ -294,10 +296,16 @@ fn add(
 }
 
 #[utoipa::path(post, path = "/api/v1/repositories/{id}/sessions/{session}/update", tag = "sessions",
-    params(("id" = String, Path, description = "The repository's id (`nrese` is the default one)"), ("session" = String, Path, description = "The session's id")),
-    request_body(content = String, content_type = "application/sparql-update"),
-    responses((status = 204, description = "Collected for the commit"), (status = 404, description = "No such session, or it expired", body = crate::http::openapi::Problem),
-        (status = 503, description = "No room in the memory queries and sessions share; the operations collected so far are kept", body = crate::http::openapi::Problem)))]
+    params(("id" = String, Path, description = "The repository's id (`nrese` is the default one)"), ("session" = String, Path, description = "The session's id"),
+        ("using-graph-uri" = Option<Vec<String>>, Query, description = crate::http::openapi::AFTER_BODY),
+        ("using-named-graph-uri" = Option<Vec<String>>, Query, description = crate::http::openapi::AFTER_BODY)),
+    request_body(description = "The update, as for `…/update`",
+        content((String = "application/sparql-update"), (String = "text/plain"),
+            (crate::http::openapi::UpdateForm = "application/x-www-form-urlencoded"))),
+    responses((status = 204, description = "Collected for the commit, which reads it"),
+        (status = 400, description = "An empty or repeated update, or one in the URL beside one that is the body", body = crate::http::openapi::Problem),
+        (status = 404, description = crate::http::openapi::NO_SESSION, body = crate::http::openapi::Problem), (status = 415, description = "Another `Content-Type`", body = crate::http::openapi::Problem),
+        (status = 503, description = "No room in the memory queries and sessions share; the operations collected so far are kept", body = crate::http::openapi::Problem, headers(("Retry-After")))))]
 /// A SPARQL update (as the update endpoint takes it), applied at the commit.
 pub async fn session_update(
     authenticated: crate::auth::Authenticated,
@@ -319,10 +327,11 @@ pub async fn session_update(
 
 #[utoipa::path(method(post, delete), path = "/api/v1/repositories/{id}/sessions/{session}/data", tag = "sessions",
     params(("id" = String, Path, description = "The repository's id (`nrese` is the default one)"), ("session" = String, Path, description = "The session's id"), ("graph" = Option<String>, Query, description = "The graph (an IRI); else the graphs the data names")),
-    request_body(content = String, description = "RDF in any format NRESE reads (`Content-Type`)"),
-    responses((status = 204, description = "Collected: added (`POST`) or removed (`DELETE`) at the commit"),
-        (status = 404, description = "No such session, or it expired", body = crate::http::openapi::Problem),
-        (status = 503, description = "No room in the memory queries and sessions share; the operations collected so far are kept", body = crate::http::openapi::Problem)))]
+    request_body(content = crate::http::openapi::RdfDocument, description = "The statements, as RDF"),
+    responses((status = 204, description = "Collected: read, and added (`POST`) or removed (`DELETE`), at the commit"),
+        (status = 400, description = "`graph` isn't an IRI", body = crate::http::openapi::Problem), (status = 404, description = crate::http::openapi::NO_SESSION, body = crate::http::openapi::Problem),
+        (status = 415, description = crate::http::openapi::NOT_RDF, body = crate::http::openapi::Problem),
+        (status = 503, description = "No room in the memory queries and sessions share; the operations collected so far are kept", body = crate::http::openapi::Problem, headers(("Retry-After")))))]
 /// RDF data to add (`POST`) or remove (`DELETE`) at the commit: into the graph `graph`
 /// if given (an IRI), else into the graphs the data names.
 pub async fn session_data(
@@ -354,11 +363,8 @@ pub async fn session_data(
     add(&state, &session, &access, vec![op])
 }
 
-#[utoipa::path(method(get, post), path = "/api/v1/repositories/{id}/sessions/{session}/query", tag = "sessions",
-    params(("id" = String, Path, description = "The repository's id (`nrese` is the default one)"), ("session" = String, Path, description = "The session's id")),
-    responses((status = 200, description = "The results on the data as the session would leave it"),
-        (status = 404, description = "No such session", body = crate::http::openapi::Problem)))]
-/// A query on the data as the session's operations would leave it.
+/// A query on the data as the session's operations would leave it (described in
+/// [`super::openapi`], each method by itself).
 pub async fn session_query(
     authenticated: crate::auth::Authenticated,
     Repository(state): Repository,
@@ -393,9 +399,13 @@ pub async fn session_query(
 
 #[utoipa::path(post, path = "/api/v1/repositories/{id}/sessions/{session}/commit", tag = "sessions",
     params(("id" = String, Path, description = "The repository's id (`nrese` is the default one)"), ("session" = String, Path, description = "The session's id")),
-    responses((status = 204, description = "Committed as one transaction"),
-        (status = 400, description = "Rejected (a consistency or SHACL gate), with an explanation", body = crate::http::openapi::Problem),
-        (status = 404, description = "No such session", body = crate::http::openapi::Problem)))]
+    responses((status = 204, description = "Committed as one transaction", headers(("NRESE-SHACL"))),
+        (status = 400, description = "An update with a syntax error (as `text/plain` where the server is set so), RDF that can't be read, or a commit a consistency check or the SHACL gate rejects",
+            content((crate::http::openapi::Problem = "application/problem+json"), (String = "text/plain"))),
+        (status = 404, description = crate::http::openapi::NO_SESSION, body = crate::http::openapi::Problem),
+        (status = 408, description = "Timed out (`budgets.update_timeout`); nothing committed", body = crate::http::openapi::Problem),
+        (status = 409, description = "The requester's rights changed meanwhile: begin a new session; or the SHACL gate's stored shapes don't compile (`shacl-shapes-unusable`). Nothing committed", body = crate::http::openapi::Problem),
+        (status = 413, description = "An update's memory past `budgets.query_memory`", body = crate::http::openapi::Problem)))]
 /// Commits the session's operations as one transaction, through the same gates as any
 /// write.
 pub async fn session_commit(
@@ -415,7 +425,7 @@ pub async fn session_commit(
 
 #[utoipa::path(delete, path = "/api/v1/repositories/{id}/sessions/{session}", tag = "sessions",
     params(("id" = String, Path, description = "The repository's id (`nrese` is the default one)"), ("session" = String, Path, description = "The session's id")),
-    responses((status = 204, description = "Closed without committing"), (status = 404, description = "No such session", body = crate::http::openapi::Problem)))]
+    responses((status = 204, description = "Closed without committing"), (status = 404, description = crate::http::openapi::NO_SESSION, body = crate::http::openapi::Problem)))]
 /// Closes the session without committing.
 pub async fn session_rollback(
     authenticated: crate::auth::Authenticated,
@@ -514,9 +524,9 @@ struct ExplanationStep {
     params(("id" = String, Path, description = "The repository's id (`nrese` is the default one)"), ("subj" = String, Query, description = "N-Triples term"),
         ("pred" = String, Query, description = "N-Triples term"), ("obj" = String, Query, description = "N-Triples term"),
         ("justifications" = Option<String>, Query, description = "Instead of one derivation, minimal sets of asserted statements the statement follows from: `one`, `core` (in every set), `union` (in some set), `top-k` (the `k` smallest), `all` (smallest first)"),
-        ("k" = Option<usize>, Query, description = "For `justifications=top-k`: how many (default 3)")),
-    responses((status = 200, description = "`{\"steps\": [...]}`: the statement first, each step with its premises; with `justifications`, `{\"mode\", \"justifications\" | \"statements\", \"complete\", \"verified\"}`", body = Explanation),
-        (status = 400, description = "An unknown `justifications` mode", body = crate::http::openapi::Problem),
+        ("k" = Option<usize>, Query, minimum = 1, description = "For `justifications=top-k`: how many (default 3)")),
+    responses((status = 200, description = "`{\"steps\": [...]}`: the statement first, each step with its premises; with `justifications`, `{\"mode\", \"justifications\" | \"statements\", \"complete\", \"verified\"}`", body = Explanation, headers(("NRESE-Completeness"))),
+        (status = 400, description = "`subj`, `pred` or `obj` missing or not an N-Triples term, an unknown `justifications` mode, or a `k` that isn't a positive number", body = crate::http::openapi::Problem),
         (status = 403, description = "Statement explanations require a grant to read every graph (problem type `https://nrese.dev/problems/explanation-needs-every-graph`)", body = crate::http::openapi::Problem),
         (status = 404, description = "The statement doesn't hold, or reasoning is off; under `owl2-dl`, a statement the rules don't derive is explained by `owl2_dl` (a minimal set of axioms) if OWL 2 DL entails it", body = crate::http::openapi::Problem),
         (status = 422, description = "The statement holds and the search found no derivation within its limits (4,096 inferred statements examined, up to 16 ordinary derivations kept of each, plus any axiom candidate) nor, under `owl2-dl`, an OWL 2 DL justification; or under `owl2-dl` OWL 2 DL doesn't decide it (problem type `https://nrese.dev/problems/incomplete-answer`)", body = crate::http::openapi::Problem)))]
@@ -740,7 +750,7 @@ impl From<&nrese_store::MaterialisationReport> for ReasoningRun {
 }
 
 #[utoipa::path(post, path = "/api/v1/repositories/{id}/reasoning/rematerialise", tag = "reasoning", params(("id" = String, Path, description = "The repository's id (`nrese` is the default one)")),
-    responses((status = 200, description = "The run", body = ReasoningRun), (status = 404, description = "Reasoning is off", body = crate::http::openapi::Problem)))]
+    responses((status = 200, description = "The run", body = ReasoningRun, headers(("NRESE-SHACL"))), (status = 404, description = "Reasoning is off, or no such repository", body = crate::http::openapi::Problem)))]
 /// Recomputes the repository's inferences from its asserted statements under its
 /// ruleset (after a change of ontology files or rules outside the store, or to leave
 /// quarantine after a repair). 404 without reasoning.
@@ -858,10 +868,15 @@ fn invalid_statements(
 #[utoipa::path(post, path = "/api/v1/repositories/{id}/import", tag = "data",
     params(("id" = String, Path, description = "The repository's id (`nrese` is the default one)"), ("graph" = Option<String>, Query, description = "The graph for triple formats"),
         ("replace" = Option<bool>, Query, description = "Replace the repository's statements"),
-        ("invalid" = Option<String>, Query, description = "Statements with syntax errors: `quarantine` (the rest loads) or `strict` (the load stops); the repository's setting without")),
-    request_body(content = String, description = "An RDF document (`Content-Type` names its format)"),
-    responses((status = 200, description = "Loaded, inferences recomputed", body = ImportReport),
-        (status = 400, description = "Unreadable data", body = crate::http::openapi::Problem),
+        ("invalid" = Option<String>, Query, description = "Statements with syntax errors: `quarantine` (the rest loads) or `strict` (the load stops); the repository's setting without"),
+        ("strict" = Option<bool>, Query, description = "The older form of `invalid=strict`"),
+        ("skip_errors" = Option<bool>, Query, description = "The older form of `invalid=quarantine`"),
+        ("async" = Option<bool>, Query, description = "Load as a job: 202 at once")),
+    request_body(content = crate::http::openapi::RdfDocument, description = "The document to load"),
+    responses((status = 200, description = "Loaded, inferences recomputed", body = ImportReport, headers(("NRESE-SHACL"))),
+        (status = 202, description = "With `async=true`: started", body = JobStarted, headers(("Location"))),
+        (status = 400, description = "Data that can't be read, a parameter value it doesn't take, or a SHACL gate that refuses unchecked loads", body = crate::http::openapi::Problem),
+        (status = 415, description = crate::http::openapi::NOT_RDF, body = crate::http::openapi::Problem),
         (status = 500, description = "Server error during import", body = crate::http::openapi::Problem)))]
 /// Bulk-loads the RDF document in the body (its format from `Content-Type`): into the
 /// graph `graph` for triple formats (the default graph without), replacing the
@@ -1255,8 +1270,8 @@ struct ServerImport {
 #[utoipa::path(post, path = "/api/v1/repositories/{id}/import/files", tag = "data",
     params(("id" = String, Path, description = "The repository's id")),
     request_body = ServerImport,
-    responses((status = 202, description = "Started; `Location` is the job", body = JobStarted),
-        (status = 400, description = "A file outside the directory, or none", body = crate::http::openapi::Problem),
+    responses((status = 202, description = "Started", body = JobStarted, headers(("Location"))),
+        (status = 400, description = "A file outside the directory, or none; not such JSON; or a SHACL gate that refuses unchecked loads", body = crate::http::openapi::Problem),
         (status = 404, description = "No import directory, or no such file", body = crate::http::openapi::Problem)))]
 pub async fn import_server_files(
     authenticated: crate::auth::Authenticated,
@@ -1328,7 +1343,8 @@ pub async fn import_server_files(
 
 /// The jobs (imports) running and the latest finished, the latest first (operators).
 #[utoipa::path(get, path = "/api/v1/jobs", tag = "data",
-    responses((status = 200, description = "The jobs", body = Vec<nrese_store::jobs::JobView>)))]
+    responses((status = 200, description = "The jobs", body = Vec<nrese_store::jobs::JobView>),
+        (status = 404, description = crate::http::openapi::OPERATOR_OFF, body = crate::http::openapi::Problem)))]
 pub async fn jobs(
     State(state): State<AppState>,
     authenticated: crate::auth::Authenticated,
@@ -1340,7 +1356,7 @@ pub async fn jobs(
 /// One job: its state, progress and, when done, its report (operators).
 #[utoipa::path(get, path = "/api/v1/jobs/{job}", tag = "data", params(("job" = u64, Path)),
     responses((status = 200, description = "The job", body = nrese_store::jobs::JobView),
-        (status = 404, description = "No such job", body = crate::http::openapi::Problem)))]
+        (status = 400, description = "Not a job's number", body = crate::http::openapi::Problem), (status = 404, description = "No such job", body = crate::http::openapi::Problem)))]
 pub async fn job(
     authenticated: crate::auth::Authenticated,
     State(state): State<AppState>,
@@ -1358,7 +1374,7 @@ pub async fn job(
 /// commits nothing.
 #[utoipa::path(delete, path = "/api/v1/jobs/{job}", tag = "data", params(("job" = u64, Path)),
     responses((status = 204, description = "Cancelling"),
-        (status = 404, description = "No such job running", body = crate::http::openapi::Problem)))]
+        (status = 400, description = "Not a job's number", body = crate::http::openapi::Problem), (status = 404, description = "No such job running", body = crate::http::openapi::Problem)))]
 pub async fn job_cancel(
     authenticated: crate::auth::Authenticated,
     State(state): State<AppState>,
@@ -1388,7 +1404,7 @@ pub async fn running_queries(
 #[utoipa::path(delete, path = "/api/v1/repositories/{id}/queries/{query}", tag = "sparql",
     params(("id" = String, Path, description = "The repository's id"), ("query" = u64, Path)),
     responses((status = 204, description = "Cancelled"),
-        (status = 404, description = "Not running", body = crate::http::openapi::Problem)))]
+        (status = 400, description = "Not a query's number", body = crate::http::openapi::Problem), (status = 404, description = "Not running, or no such repository", body = crate::http::openapi::Problem)))]
 pub async fn cancel_query(
     authenticated: crate::auth::Authenticated,
     Repository(state): Repository,
@@ -1445,7 +1461,7 @@ pub async fn graphs(
     params(("id" = String, Path, description = "The repository's id")),
     request_body(content = crate::repository_config::RepositorySettings,
         description = "The settings to change; absent fields stay"),
-    responses((status = 200, description = "Changed", body = RepositoryView),
+    responses((status = 200, description = "Changed", body = RepositoryView, headers(("NRESE-SHACL"))),
         (status = 400, description = "Invalid settings", body = crate::http::openapi::Problem),
         (status = 404, description = "No such repository", body = crate::http::openapi::Problem)))]
 pub async fn repository_patch(
@@ -1540,8 +1556,10 @@ fn shapes_target(state: &AppState) -> Result<axum::extract::RawQuery, ApiError> 
 
 #[utoipa::path(get, path = "/api/v1/repositories/{id}/shapes", tag = "shacl",
     params(("id" = String, Path, description = "The repository's id")),
-    responses((status = 200, description = "The shapes graph, in the format the request accepts (Turtle by default)"),
-        (status = 404, description = "No shapes", body = crate::http::openapi::Problem)))]
+    responses((status = 200, response = crate::http::openapi::Graph), (status = 404, description = "No shapes, or no such repository", body = crate::http::openapi::Problem),
+        (status = 406, description = crate::http::openapi::NO_FORMAT, body = crate::http::openapi::Problem), (status = 408, description = crate::http::openapi::READ_408, body = crate::http::openapi::Problem),
+        (status = 413, description = crate::http::openapi::HELD_413, body = crate::http::openapi::Problem),
+        (status = 426, description = crate::http::openapi::HTTP_1_0, body = crate::http::openapi::Problem, headers(("Upgrade")))))]
 /// The repository's SHACL shapes: its shapes graph (`shacl.shapes_graph`), as the Graph
 /// Store Protocol reads it.
 pub async fn shapes_get(
@@ -1555,9 +1573,10 @@ pub async fn shapes_get(
 
 #[utoipa::path(put, path = "/api/v1/repositories/{id}/shapes", tag = "shacl",
     params(("id" = String, Path, description = "The repository's id")),
-    request_body(content = String, description = "Shapes in any RDF format NRESE reads (`Content-Type`)"),
-    responses((status = 201, description = "Stored (the graph was empty)"), (status = 200, description = "Replaced"),
-        (status = 400, description = "Shapes that don't compile, one message per problem; nothing stored", body = crate::http::openapi::Problem)))]
+    request_body(content = crate::http::openapi::RdfDocument, description = "The shapes, as RDF"),
+    responses((status = 201, description = "Stored (the graph was empty)", headers(("NRESE-SHACL"))), (status = 200, description = "Replaced", headers(("NRESE-SHACL"))),
+        (status = 415, description = crate::http::openapi::NOT_RDF, body = crate::http::openapi::Problem),
+        (status = 400, description = "Shapes that can't be read or don't compile, one message per problem; nothing stored", body = crate::http::openapi::Problem)))]
 /// Replaces the repository's shapes. They are checked before they are stored: shapes that
 /// don't compile are refused with every problem, and the shapes graph stays as it was (as
 /// for every write to it, whatever the protocol).
@@ -1573,7 +1592,8 @@ pub async fn shapes_put(
 
 #[utoipa::path(delete, path = "/api/v1/repositories/{id}/shapes", tag = "shacl",
     params(("id" = String, Path, description = "The repository's id")),
-    responses((status = 204, description = "Removed"), (status = 404, description = "No shapes", body = crate::http::openapi::Problem)))]
+    responses((status = 204, description = "Removed", headers(("NRESE-SHACL"))), (status = 404, description = "No shapes, or no such repository", body = crate::http::openapi::Problem),
+        (status = 408, description = "Timed out (`budgets.graph_write_timeout`); nothing committed", body = crate::http::openapi::Problem)))]
 /// Removes the repository's shapes.
 pub async fn shapes_delete(
     authenticated: crate::auth::Authenticated,
@@ -1604,8 +1624,8 @@ pub async fn rules_get(
         ("format" = Option<String>, Query, description = "`n3` or `pie`; else from `name`'s extension, else `n3`"),
         ("name" = Option<String>, Query, description = "Shown in errors and diagnostics (default `rules`)")),
     request_body(content = String, description = "The rules: a Notation3 document or a GraphDB ruleset (`.pie`)"),
-    responses((status = 200, description = "Stored; the inferences recomputed", body = RepositoryView),
-        (status = 400, description = "Rules that don't compile: the first problem, with its line and column; nothing changed", body = crate::http::openapi::Problem)))]
+    responses((status = 200, description = "Stored; the inferences recomputed", body = RepositoryView, headers(("NRESE-SHACL"))),
+        (status = 400, description = "Rules that don't compile: the first problem, with its line and column; or another `format`. Nothing changed", body = crate::http::openapi::Problem)))]
 /// Replaces the repository's user rules (administrators). They are compiled before they are
 /// stored, and take effect at once (the inferences recomputed). A GraphDB ruleset is the
 /// whole program; Notation3 rules add to the repository's ruleset. A repository without
@@ -1658,7 +1678,7 @@ pub async fn rules_put(
 
 #[utoipa::path(delete, path = "/api/v1/repositories/{id}/rules", tag = "reasoning",
     params(("id" = String, Path, description = "The repository's id")),
-    responses((status = 204, description = "Removed; the inferences recomputed"),
+    responses((status = 204, description = "Removed; the inferences recomputed", headers(("NRESE-SHACL"))),
         (status = 404, description = "No user rules", body = crate::http::openapi::Problem)))]
 /// Removes the repository's user rules (administrators); its reasoning stays, but a
 /// `custom` repository (the rules alone) returns to the server's.
