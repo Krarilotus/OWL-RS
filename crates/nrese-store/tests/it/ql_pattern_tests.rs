@@ -39,6 +39,8 @@ use nrese_store::{BulkLoadRequest, GraphTarget, SparqlQueryRequest, StoreConfig,
 
 use crate::ql_rewriting_tests::{Basic, Chase, Extras, QAtom, Query, Role, T, Tbox};
 
+#[path = "ql_pattern/borders.rs"]
+mod borders;
 #[path = "ql_pattern/draws.rs"]
 mod draws;
 
@@ -1019,9 +1021,9 @@ fn witnesses_answer_their_rows_by_hand() {
 /// Spec (docs/design/ql-rewriting.md §7): an answer that may miss rows never says `complete`.
 /// A label on both sides of a path or a `VALUES` is one existential (SPARQL 1.1 Query's erratum
 /// query-17): `:a`, whose `:p` successor is anonymous, answers, and completely, as within one
-/// pattern. So is one on both sides of a `BIND`, unless the `BIND` draws a value, or neither side
-/// can move across it (design §3). There, and where a path leads from the label
-/// to another node, it matches stored terms only, and the answer says so: `sound-only`, and
+/// pattern. So is one on both sides of a `BIND`, unless somebody reads its value, and it draws
+/// that or neither side can move across it (design §3). There, and where a path that says something
+/// leads from the label to another node, it matches stored terms only, and the answer says so: `sound-only`, and
 /// `unsound` where it is subtracted. With the rewriting off there is no such status.
 #[test]
 fn a_shared_label_answers_completely_or_says_that_it_does_not() {
@@ -1057,6 +1059,11 @@ fn a_shared_label_answers_completely_or_says_that_it_does_not() {
         (
             "?x :p _:m . BIND(RAND() AS ?k) :b :p _:m",
             Some(":b"),
+            "complete",
+        ),
+        (
+            "?x :p _:m . BIND(RAND() AS ?k) :b :p _:m . FILTER(?k < 2)",
+            Some(":b"),
             "sound-only",
         ),
         ("?x :p _:m . _:m :q* ?y", Some(":b"), "sound-only"),
@@ -1071,7 +1078,16 @@ fn a_shared_label_answers_completely_or_says_that_it_does_not() {
             "complete",
         ),
         ("?x :p _:m . _:m :q+ _:m", None, "sound-only"),
-        ("?x :p :n MINUS { ?x :p _:m . _:m :q* ?y }", None, "unsound"),
+        (
+            "?x :p :n MINUS { ?x :p _:m . _:m :q* ?y }",
+            None,
+            "complete",
+        ),
+        (
+            "?x :p :n MINUS { ?x :p _:m . _:m :q+ ?y }",
+            Some(":b"),
+            "unsound",
+        ),
     ] {
         let request = SparqlQueryRequest::all(format!("{PREFIXES}SELECT ?x WHERE {{ {pattern} }}"));
         let result = world.on.execute_query(&request).unwrap();
@@ -1303,7 +1319,6 @@ fn a_label_among_the_outputs_of_a_call_a_lateral_completes_is_free_elsewhere() {
 /// Spec (docs/design/ql-rewriting.md §2): a label on both sides of a `BIND` is one existential. The
 /// `BIND` reads a rank that every hit has, whatever word the `LATERAL` puts in.
 #[test]
-#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
 fn a_label_across_a_bind_that_reads_a_rank_a_lateral_completes_is_one_existential() {
     let text = "SELECT ?x WHERE { VALUES ?w { \"alpha\" } LATERAL { ?l bds:search ?w ;
         bds:rank ?r . ?x :p _:m . BIND(BOUND(?x) && BOUND(?r) AS ?k) ?x :p _:m ; :rank ?r } }";
@@ -1386,7 +1401,6 @@ fn two_searches_of_one_node_each_read_their_own_score() {
 /// Spec (docs/design/ql-rewriting.md §2): a label on both sides of a `BIND` is one existential, also
 /// where the `BIND` draws a value, which neither side reads.
 #[test]
-#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
 fn a_label_across_a_bind_that_draws_is_one_existential() {
     let text = "SELECT ?x WHERE { ?x :p _:m . BIND(RAND() AS ?k) ?x :p _:m }";
     assert_eq!(told("", text).0, 1);
@@ -1401,7 +1415,6 @@ fn left_by(negation: &str) -> usize {
 /// Spec (docs/design/ql-rewriting.md §2, §7; SPARQL 1.1 §8): a label beside a path that may take no
 /// step is any node, an anonymous individual too, so the negation takes `:a` away.
 #[test]
-#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
 fn a_negation_reads_a_label_beside_a_path_as_one_existential() {
     let loops = "FILTER NOT EXISTS { _:m (:q*|:t*) _:m . ?x :p _:m }";
     let away = "MINUS { _:m :q* _:o . ?x :p _:m }";
@@ -1410,7 +1423,6 @@ fn a_negation_reads_a_label_beside_a_path_as_one_existential() {
 
 /// Spec (the same): so is one on both sides of a `BIND` that draws a value nobody reads.
 #[test]
-#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
 fn a_negation_reads_a_label_across_a_bind_that_draws_as_one_existential() {
     let text = "FILTER NOT EXISTS { :a :p _:m . BIND(RAND() AS ?k) ?x :p _:m }";
     assert_eq!(left_by(text), 1);
@@ -1721,4 +1733,28 @@ fn a_call_in_a_bind_is_made_whatever_a_label_after_it_matches() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Spec (docs/design/ql-rewriting.md §2): a `SERVICE` written as the vector search calls no
+/// endpoint, so a label on both sides of a `BIND` beside it is one existential.
+#[test]
+fn a_vector_search_keeps_no_label_apart_at_a_bind() {
+    let vector = "\"[1,0]\"^^<urn:nrese:vector:vector>";
+    let data = format!("{}{DATA}:v :vec {vector} .", restrictions(AXIOMS));
+    let world = World::new(&data, AXIOMS);
+    let search =
+        format!("SERVICE <urn:nrese:vector:search> {{ ?v <urn:nrese:vector:near> {vector} }}");
+    for group in [
+        format!("{search} ?x :p _:m . BIND(1 AS ?k) :a :p _:m ."),
+        format!("?x :p _:m . BIND(EXISTS {{ {search} }} AS ?k) :a :p _:m ."),
+    ] {
+        let text = format!("SELECT ?x WHERE {{ {group} }}");
+        for (route, got) in world.routes(&text, true) {
+            let got = got.map(|got| got.short());
+            assert!(
+                got.as_ref().is_ok_and(|got| got.ends_with("rows: (:a)")),
+                "{route}: {got:?}: {text}"
+            );
+        }
+    }
 }

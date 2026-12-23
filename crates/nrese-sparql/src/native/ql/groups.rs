@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use nrese_rdf::{BlankNode, Variable, vocab::rdf};
-use nrese_sparql_syntax::algebra::{Expression, GraphPattern};
+use nrese_sparql_syntax::algebra::{AggregateExpression, Expression, GraphPattern};
 use nrese_sparql_syntax::internal;
 use nrese_sparql_syntax::term::{NamedNodePattern, TermPattern, TriplePattern};
 use nrese_sparql_syntax::visit::{Node, NodeMut};
@@ -17,8 +17,12 @@ use super::{mentioned, used};
 /// `pattern` as the rewriting reads it where patterns of one group share a blank node (`None` if
 /// none do): a label on both sides of a path, a `VALUES` or a `BIND` is one existential (SPARQL
 /// 1.1 Query's erratum query-17: a label may be reused across property paths), so the triples
-/// connected with it are brought into one basic graph pattern, one conjunctive query.
-pub(crate) fn gathered(pattern: &GraphPattern) -> Option<GraphPattern> {
+/// connected with it are brought into one basic graph pattern, one conjunctive query. The query
+/// returns `returned`, or what `pattern` binds.
+pub(crate) fn gathered(
+    pattern: &GraphPattern,
+    returned: Option<&[Variable]>,
+) -> Option<GraphPattern> {
     let open = &opened(pattern);
     let labels: HashSet<Variable> = (shared_blanks(pattern, open).0.iter())
         .map(internal::blank_variable)
@@ -26,35 +30,76 @@ pub(crate) fn gathered(pattern: &GraphPattern) -> Option<GraphPattern> {
     if labels.is_empty() {
         return None;
     }
+    let read = read(pattern, returned);
     // A call in a `BIND` is made for the solutions before it: no triple crosses one then.
     let calls = pattern.find(&mut |n| {
         matches!(n, Node::Pattern(GraphPattern::Service { name, .. })
             if !crate::native::vectors::is_search(name))
     });
+    // What is evaluated anew for each solution, a copy too.
+    let mut anew = |n: Node<'_>| calls || super::pushdown::draw(n);
     let mut copy = pattern.clone();
-    let mut stack = vec![NodeMut::Pattern(&mut copy)];
-    while let Some(node) = stack.pop() {
+    // Each with whether it is asked for a set, in which nothing tells copies apart.
+    let mut stack = vec![(NodeMut::Pattern(&mut copy), false)];
+    while let Some((node, set)) = stack.pop() {
         match node {
             NodeMut::Pattern(p) if !entered(p) => {}
             // An aggregate's `EXISTS` isn't read.
             NodeMut::Pattern(GraphPattern::Group { inner, .. }) => {
-                stack.push(NodeMut::Pattern(inner));
+                stack.push((NodeMut::Pattern(inner), false));
             }
             NodeMut::Pattern(p) => {
                 if let GraphPattern::Join { inputs } = p {
-                    drop_loops(inputs, open);
+                    drop_paths(inputs, &labels, &read, open, set);
                     if !calls {
-                        across_bind(inputs, &labels, open);
+                        across_bind(inputs, &labels, &read, open);
                     }
                     gather(inputs, &labels, open);
                     *p = GraphPattern::join_all(std::mem::take(inputs));
                 }
-                stack.extend(p.children_mut());
+                let set = set && !matches!(p, GraphPattern::Slice { .. });
+                let minus =
+                    matches!(p, GraphPattern::Minus { right, .. } if !right.find(&mut anew));
+                let children = p.children_mut().into_iter().enumerate();
+                stack.extend(children.map(|(i, node)| (node, set || minus && i == 1)));
             }
-            NodeMut::Expression(e) => stack.extend(e.children_mut()),
+            NodeMut::Expression(e) => {
+                let set = matches!(e, Expression::Exists(p) if !p.find(&mut anew));
+                stack.extend(e.children_mut().into_iter().map(|node| (node, set)));
+            }
         }
     }
     Some(copy)
+}
+
+/// The variables of `pattern` that somebody may read: `returned` ([`gathered`]) or mentioned twice.
+/// `COUNT(DISTINCT *)` reads all of them, and names none. What an expression with an `EXISTS` binds
+/// counts as read: such a one may call, search or fail by the values it is given.
+fn read(pattern: &GraphPattern, returned: Option<&[Variable]>) -> HashSet<Variable> {
+    let (mut seen, mut read) = (HashSet::new(), HashSet::new());
+    match returned {
+        Some(returned) => read.extend(returned.iter().cloned()),
+        None => pattern.on_in_scope_variable(|v| read.extend([v.clone()])),
+    }
+    pattern.on_used_variable(&mut |v| read.extend(seen.replace(v.clone())));
+    let all = AggregateExpression::CountSolutions { distinct: true };
+    let counts = |n: Node<'_>| {
+        matches!(n, Node::Pattern(GraphPattern::Group { aggregates, .. })
+        if aggregates.iter().any(|(_, a)| *a == all))
+    };
+    if pattern.find(&mut { counts }) {
+        read.extend(seen);
+    }
+    pattern.find(&mut |n| {
+        if let Node::Pattern(GraphPattern::Extend { bindings, .. }) = n {
+            let asks = bindings
+                .iter()
+                .filter(|(_, e)| crate::native::contains_any_exists(e));
+            read.extend(asks.map(|(v, _)| v.clone()));
+        }
+        false
+    });
+    read
 }
 
 /// Whether the rewriting reads what `pattern` holds: not a `SERVICE`'s, nor a named graph's.
@@ -68,11 +113,18 @@ pub(super) fn entered(pattern: &GraphPattern) -> bool {
     }
 }
 
-/// Leaves out each path from a blank node to itself that may take no step, where a triple of
-/// the group holds the node: it pairs every node of the graph with itself, once (SPARQL 1.1
-/// §18.4, `*` and `?`; an alternative may count twice).
-fn drop_loops(inputs: &mut Vec<GraphPattern>, open: &HashSet<TriplePattern>) {
-    use nrese_sparql_syntax::algebra::PropertyPathExpression::{ZeroOrMore, ZeroOrOne};
+/// Leaves out each path that says nothing of a blank node a triple of the group holds, for it may
+/// take no step (SPARQL 1.1 §18.4: `*` and `?` pair every node of the graph with itself, once): one
+/// from the node to itself; in a `set` also one to an end nobody reads, or with an alternative,
+/// which may count twice. One before a draw that somebody reads stays, for each copy draws.
+fn drop_paths(
+    inputs: &mut Vec<GraphPattern>,
+    labels: &HashSet<Variable>,
+    read: &HashSet<Variable>,
+    open: &HashSet<TriplePattern>,
+    set: bool,
+) {
+    use nrese_sparql_syntax::algebra::PropertyPathExpression as Path;
     let mut held: Vec<TermPattern> = Vec::new();
     let mut stack: Vec<&GraphPattern> = inputs.iter().collect();
     while let Some(p) = stack.pop() {
@@ -85,22 +137,49 @@ fn drop_loops(inputs: &mut Vec<GraphPattern>, open: &HashSet<TriplePattern>) {
             _ => {}
         }
     }
-    inputs.retain(|p| {
-        !matches!(p, GraphPattern::Path {
-            subject: subject @ TermPattern::BlankNode(_),
-            path: ZeroOrMore(_) | ZeroOrOne(_),
-            object,
-        } if subject == object && held.contains(subject))
-    });
+    let alone = |t: &TermPattern| match t {
+        TermPattern::BlankNode(b) => !labels.contains(&internal::blank_variable(b)),
+        TermPattern::Variable(v) => !read.contains(v),
+        _ => false,
+    };
+    let idle = |path: &Path| matches!(path, Path::ZeroOrMore(_) | Path::ZeroOrOne(_));
+    let silent = |s: &TermPattern, path: &Path, o: &TermPattern| {
+        let one = matches!(path, Path::Alternative(paths) if paths.iter().any(idle));
+        let says_nothing = |s: &TermPattern, o: &TermPattern| {
+            matches!(s, TermPattern::BlankNode(_))
+                && held.contains(s)
+                && (s == o && (set || idle(path)) || set && alone(o))
+        };
+        (idle(path) || set && one) && (says_nothing(s, o) || says_nothing(o, s))
+    };
+    let draws = |e: &Expression| e.find(&mut super::pushdown::draw);
+    let each = |(v, e): &(Variable, Expression)| read.contains(v) && draws(e);
+    let mut stack: Vec<&mut GraphPattern> = inputs.iter_mut().collect();
+    while let Some(p) = stack.pop() {
+        match p {
+            GraphPattern::Extend { bindings, .. } if bindings.iter().any(each) => {}
+            GraphPattern::Extend { inner, .. } => stack.push(inner),
+            GraphPattern::Join { inputs } => stack.extend(inputs),
+            GraphPattern::Path {
+                subject,
+                path,
+                object,
+            } if silent(subject, path, object) => *p = GraphPattern::default(),
+            _ => {}
+        }
+    }
+    inputs.retain(|p| *p != GraphPattern::default());
 }
 
 /// Brings the triples connected with a label on both sides of the group's `BIND`s to one side:
 /// those after them before, unless they name a variable the `BIND`s bind or may read unbound;
 /// else those before them after, unless the `BIND`s read a variable of theirs. Not across an
-/// expression that draws, which has a value for each solution before it.
+/// expression that draws, which has a value for each solution before it. A `BIND` nobody reads
+/// (`read`) stops nothing, but stays: an `EXISTS` that draws has values put into it.
 fn across_bind(
     inputs: &mut Vec<GraphPattern>,
     labels: &HashSet<Variable>,
+    read: &HashSet<Variable>,
     open: &HashSet<TriplePattern>,
 ) {
     let [GraphPattern::Extend { inner, bindings }, after @ ..] = &mut inputs[..] else {
@@ -122,12 +201,14 @@ fn across_bind(
         .cloned()
         .collect();
     let draws = |e: &Expression| e.find(&mut super::pushdown::draw);
-    if both.is_empty() || bindings.iter().any(|(_, e)| draws(e)) {
+    let is_read = |(v, _): &&(Variable, Expression)| read.contains(v);
+    let binds = || bindings.iter().filter(is_read);
+    if both.is_empty() || binds().any(|(_, e)| draws(e)) {
         return;
     }
     let certain = super::pushdown::certain(&as_bound(inner, open));
-    let mut late: HashSet<Variable> = bindings.iter().map(|(v, _)| v.clone()).collect();
-    late.extend(bindings.iter().flat_map(|(_, e)| used(e)));
+    let mut late: HashSet<Variable> = binds().map(|(v, _)| v.clone()).collect();
+    late.extend(binds().flat_map(|(_, e)| used(e)));
     late.retain(|v| !certain.contains(v));
     let after = after.iter_mut().map(|p| (p, late.clone())).collect();
     if let Some(mut up) = taken(after, &both, open) {
@@ -143,8 +224,9 @@ fn across_bind(
                 stack.extend(inputs.iter_mut().map(|p| (p, read.clone())));
             }
             GraphPattern::Extend { inner, bindings } => {
-                if !bindings.iter().any(|(_, e)| draws(e)) {
-                    read.extend(bindings.iter().flat_map(|(_, e)| used(e)));
+                if !bindings.iter().filter(is_read).any(|(_, e)| draws(e)) {
+                    let binds = bindings.iter().filter(is_read);
+                    read.extend(binds.flat_map(|(_, e)| used(e)));
                     stack.push((&mut **inner, read));
                 }
             }
