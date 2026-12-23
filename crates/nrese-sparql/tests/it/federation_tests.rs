@@ -879,6 +879,24 @@ fn a_union_read_whole_for_a_later_call_leaves_an_earlier_ones_rows_limited() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Spec: as `a_call_in_an_optionals_group_keeps_its_rows_above_a_union_under_a_limit`. The same
+/// where the OPTIONALs stand in an arm of a UNION whose first arm seems to be enough and isn't.
+#[test]
+fn a_call_in_an_optionals_group_keeps_its_rows_in_an_arm_under_a_limit() {
+    let quad = |s: &str, p: &str, o: Term| Quad::new(ex(s), ex(p), o, GraphName::DefaultGraph);
+    let number = |n: i32| Term::from(Literal::from(n));
+    let up = NamedNode::new_unchecked("http://up.example/");
+    let local = engine(&[quad("a", "p", number(1)), quad("a", "ep", up.into())]);
+    let endpoints = Arc::new(Asked {
+        data: engine(&[quad("a", "q", number(7))]),
+        calls: Mutex::default(),
+    });
+    let query = "SELECT ?x ?z { { ?u :p ?u } UNION { { ?x :p 1 } UNION { VALUES ?y { 2 } } OPTIONAL { SERVICE <http://up.example/> { ?t :q ?v } } OPTIONAL { ?x :ep ?e . SERVICE ?e { ?x :q ?z } } } } LIMIT 1";
+    let (answer, calls) = asked(&local, &endpoints, query);
+    assert_eq!(answer, Ok(vec![format!("<a> {}", number(7))]));
+    assert_eq!(calls, [1, 1]);
+}
+
 /// Endpoints by name, each with data of its own.
 struct Named(Vec<(&'static str, Asked)>);
 
