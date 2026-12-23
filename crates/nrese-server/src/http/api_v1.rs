@@ -437,6 +437,15 @@ pub async fn session_rollback(
     }
 }
 
+/// What `explain` answers: a derivation, or with `justifications` the sets.
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code)]
+#[serde(untagged)]
+enum ExplainAnswer {
+    Derivation(Explanation),
+    Sets(Justified),
+}
+
 /// Why a statement holds.
 #[derive(Serialize, utoipa::ToSchema)]
 struct Explanation {
@@ -519,7 +528,7 @@ struct ExplanationStep {
         ("pred" = String, Query, description = "N-Triples term"), ("obj" = String, Query, description = "N-Triples term"),
         ("justifications" = Option<String>, Query, description = "Instead of one derivation, minimal sets of asserted statements the statement follows from: `one`, `core` (in every set), `union` (in some set), `top-k` (the `k` smallest), `all` (smallest first)"),
         ("k" = Option<usize>, Query, minimum = 1, description = "For `justifications=top-k`: how many (default 3)")),
-    responses((status = 200, description = "`{\"steps\": [...]}`: the statement first, each step with its premises; with `justifications`, `{\"mode\", \"justifications\" | \"statements\", \"complete\", \"verified\"}`", body = Explanation, headers(("NRESE-Completeness"))),
+    responses((status = 200, description = "`{\"steps\": [...]}`: the statement first, each step with its premises; with `justifications`, `{\"mode\", \"justifications\" | \"statements\", \"complete\", \"verified\"}`", body = ExplainAnswer, headers(("NRESE-Completeness"))),
         (status = 400, description = "`subj`, `pred` or `obj` missing or not an N-Triples term, an unknown `justifications` mode, or a `k` that isn't a positive number", body = crate::http::openapi::Problem),
         (status = 403, description = "Statement explanations require a grant to read every graph (problem type `https://nrese.dev/problems/explanation-needs-every-graph`)", body = crate::http::openapi::Problem),
         (status = 404, description = "The statement doesn't hold, or reasoning is off; under `owl2-dl`, a statement the rules don't derive is explained by `owl2_dl` (a minimal set of axioms) if OWL 2 DL entails it", body = crate::http::openapi::Problem),
@@ -1549,7 +1558,8 @@ fn shapes_target(state: &AppState) -> Result<axum::extract::RawQuery, ApiError> 
 
 #[utoipa::path(get, path = "/api/v1/repositories/{id}/shapes", tag = "shacl",
     params(("id" = String, Path, description = "The repository's id")),
-    responses((status = 200, response = crate::http::openapi::Graph), (status = 404, description = "No shapes, or no such repository", body = crate::http::openapi::Problem),
+    responses((status = 200, response = crate::http::openapi::Graph), (status = 400, description = "A graph the asked format can't write (RDF/XML: a predicate that doesn't end in an XML name)", body = crate::http::openapi::Problem),
+        (status = 404, description = "No shapes, or no such repository", body = crate::http::openapi::Problem),
         (status = 406, description = crate::http::openapi::NO_FORMAT, body = crate::http::openapi::Problem), (status = 408, description = crate::http::openapi::READ_408, body = crate::http::openapi::Problem),
         (status = 413, description = crate::http::openapi::HELD_413, body = crate::http::openapi::Problem),
         (status = 426, description = crate::http::openapi::HTTP_1_0, body = crate::http::openapi::Problem, headers(("Upgrade")))))]
@@ -1568,6 +1578,7 @@ pub async fn shapes_get(
     params(("id" = String, Path, description = "The repository's id")),
     request_body(content = crate::http::openapi::RdfDocument, description = "The shapes, as RDF"),
     responses((status = 201, description = "Stored (the graph was empty)", headers(("NRESE-SHACL"))), (status = 200, description = "Replaced", headers(("NRESE-SHACL"))),
+        (status = 204, description = "Stored, where `shacl.shapes_graph` names the default graph", headers(("NRESE-SHACL"))),
         (status = 415, description = crate::http::openapi::NOT_RDF, body = crate::http::openapi::Problem),
         (status = 400, description = "Shapes that can't be read or don't compile, one message per problem; nothing stored", body = crate::http::openapi::Problem)))]
 /// Replaces the repository's shapes. They are checked before they are stored: shapes that

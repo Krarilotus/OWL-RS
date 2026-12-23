@@ -271,6 +271,7 @@ struct SettingsBody {
     inferred: Option<Inferred>,
     users_create_workspaces: Option<bool>,
     #[serde(default)]
+    #[schema(required = true, min_length = 1)]
     reason: String,
 }
 
@@ -317,6 +318,7 @@ struct RoleBody {
     #[serde(default)]
     service: bool,
     #[serde(default)]
+    #[schema(required = true, min_length = 1)]
     reason: String,
 }
 
@@ -368,6 +370,7 @@ struct UserBody {
     /// A local login's password; empty removes it. Users set their own.
     password: Option<String>,
     #[serde(default)]
+    #[schema(required = true, min_length = 1)]
     reason: String,
 }
 
@@ -422,6 +425,7 @@ struct WorkspaceBody {
     /// Graphs it takes in besides its prefix (administrators only).
     graphs: Option<Vec<String>>,
     #[serde(default)]
+    #[schema(required = true, min_length = 1)]
     reason: String,
 }
 
@@ -473,6 +477,7 @@ pub async fn workspace_delete(
 struct MemberBody {
     level: Level,
     #[serde(default)]
+    #[schema(required = true, min_length = 1)]
     reason: String,
 }
 
@@ -639,7 +644,7 @@ pub async fn login(
 
 #[utoipa::path(post, path = "/api/v1/access/logout", tag = "access", security(()),
     responses((status = 204, description = "Ended"), (status = 401, description = "No session token sent", body = crate::http::openapi::Problem, headers(("WWW-Authenticate"))),
-        (status = 404, description = "No such session", body = crate::http::openapi::Problem)))]
+        (status = 404, description = "A token the server doesn't know", body = crate::http::openapi::Problem)))]
 /// Ends the session whose token the request carries.
 pub async fn logout(
     State(state): State<AppState>,

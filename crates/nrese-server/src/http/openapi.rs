@@ -312,14 +312,14 @@ pub(super) struct UpdateForm {
     using_named_graph_uri: Option<Vec<String>>,
 }
 
-/// A query or an update sent as a form to the combined endpoint: exactly one of `query`
-/// (with [`QueryForm`]'s parameters) or `update` (with [`UpdateForm`]'s); both, or neither,
-/// is a 400.
+/// A form sent to the combined endpoint: a query's or an update's; one with both `query` and
+/// `update`, or neither, is a 400.
 #[derive(utoipa::ToSchema)]
 #[expect(dead_code)]
-struct SparqlForm {
-    query: Option<String>,
-    update: Option<String>,
+#[serde(untagged)]
+enum SparqlForm {
+    Query(QueryForm),
+    Update(UpdateForm),
 }
 
 const ID: &str = "The repository's id (`nrese` is the default one)";
@@ -370,8 +370,12 @@ protocol!(
         (status = 404, description = OPERATOR_OFF, body = Problem),
         (
             status = 503,
-            description = "Not ready: the same document, its `status` saying why",
-            body = serde_json::Value
+            description = "Not ready: the same document, its `status` saying why; or a problem document, too many logins at once",
+            content(
+                (serde_json::Value = "application/json"),
+                (Problem = "application/problem+json")
+            ),
+            headers(("Retry-After"))
         )
     )
 );
@@ -434,8 +438,9 @@ protocol!(
         ),
         (
             status = 503,
-            description = "Suggestions are on, and their provider can't be reached or failed",
-            body = Problem
+            description = "Suggestions are on, and their provider can't be reached or failed; or not ready, or full",
+            body = Problem,
+            headers(("Retry-After"))
         )
     )
 );
@@ -594,7 +599,8 @@ const SHAPES_UNUSABLE: &str = "The SHACL gate's stored shapes don't compile \
 const QUERY_408: &str = "Timed out (`budgets.query_timeout`), or an operator cancelled it";
 const QUERY_413: &str =
     "Past `budgets.query_text`, or the query's memory past `budgets.query_memory`";
-const QUERY_422: &str = "`dl-answers=exact`, and the answers can't be proven complete";
+pub(super) const QUERY_422: &str = "Exact answers asked for, by `dl-answers=exact` or the server's \
+    `dl.answers`, that can't be proven complete";
 const QUERY_501: &str = "`inference-scope=dataset` where this server can't serve it: \
     `reasoner.equality = \"compact\"`, `reasoner.unnamed_classes = \"skip\"`, no support sets \
     for the rules in force, a text or vector search, ranked globally or by the reader \
@@ -704,7 +710,7 @@ protocol!(sparql_post, post, path = "/api/v1/repositories/{id}/sparql", tag = "s
 const SESSION: &str = "The session's id";
 pub(super) const NO_SESSION: &str = "No such session, or it expired";
 protocol!(session_query_get, get, path = "/api/v1/repositories/{id}/sessions/{session}/query", tag = "sessions",
-    description = "A query on the data as the session's operations would leave it.",
+    description = "A query on the data as the session's operations would leave it. A session refuses `explain` (400).",
     params(("id" = String, Path, description = ID), ("session" = String, Path, description = SESSION),
         ("query" = String, Query, description = "The query, once"),
         ("default-graph-uri" = Option<Vec<String>>, Query), ("named-graph-uri" = Option<Vec<String>>, Query),
@@ -717,7 +723,7 @@ protocol!(session_query_get, get, path = "/api/v1/repositories/{id}/sessions/{se
         (status = 422, description = QUERY_422, body = Problem),
         (status = 426, description = HTTP_1_0, body = Problem, headers(("Upgrade"))), (status = 501, description = QUERY_501, body = Problem)));
 protocol!(session_query_post, post, path = "/api/v1/repositories/{id}/sessions/{session}/query", tag = "sessions",
-    description = "A query on the data as the session's operations would leave it.",
+    description = "A query on the data as the session's operations would leave it. A session refuses `explain` (400).",
     params(("id" = String, Path, description = ID), ("session" = String, Path, description = SESSION),
         ("query" = Option<String>, Query, description = "The query, where the request has no body"),
         ("default-graph-uri" = Option<Vec<String>>, Query, description = AFTER_BODY),
@@ -736,6 +742,8 @@ protocol!(session_query_post, post, path = "/api/v1/repositories/{id}/sessions/{
 const GRAPH: &str = "The graph's IRI; the default graph without";
 const DEFAULT: &str = "The default graph; not together with `graph`";
 const GRAPH_400: &str = "Not an IRI, more than one graph, or `graph` together with `default`";
+const READ_400: &str = "Not an IRI, more than one graph, or `graph` together with `default`; \
+    or a graph the asked format can't write (RDF/XML: a predicate that doesn't end in an XML name)";
 const WRITE_400: &str = "RDF that can't be read; not an IRI, more than one graph, or `graph` \
     together with `default`; a commit a consistency check or the SHACL gate rejects";
 pub(super) const NOT_RDF: &str = "Another `Content-Type`, `text/plain` or none";
@@ -750,7 +758,7 @@ protocol!(tell, post, path = "/api/v1/repositories/{id}/tell", tag = "data",
         (status = 409, description = SHAPES_UNUSABLE, body = Problem), (status = 415, description = NOT_RDF, body = Problem)));
 protocol!(data_get, get, path = "/api/v1/repositories/{id}/data", tag = "data",
     params(("id" = String, Path, description = ID), ("graph" = Option<String>, Query, description = GRAPH), ("default" = Option<String>, Query, description = DEFAULT)),
-    responses((status = 200, response = Graph), (status = 400, description = GRAPH_400, body = Problem),
+    responses((status = 200, response = Graph), (status = 400, description = READ_400, body = Problem),
         (status = 404, description = NO_GRAPH, body = Problem), (status = 406, description = NO_FORMAT, body = Problem),
         (status = 408, description = READ_408, body = Problem), (status = 413, description = HELD_413, body = Problem),
         (status = 426, description = HTTP_1_0, body = Problem, headers(("Upgrade")))));
@@ -787,7 +795,7 @@ protocol!(data_delete, delete, path = "/api/v1/repositories/{id}/data", tag = "d
 protocol!(session_data_post, post, path = "/api/v1/repositories/{id}/sessions/{session}/data", tag = "sessions",
     description = "RDF data to add at the commit.",
     params(("id" = String, Path, description = ID), ("session" = String, Path, description = SESSION),
-        ("graph" = Option<String>, Query, description = "The graph (an IRI); else the graphs the data names")),
+        ("graph" = Option<Vec<String>>, Query, description = "The graphs (IRIs); else those the data names")),
     request_body(content = RdfDocument, description = "The statements to add, as RDF"),
     responses((status = 204, description = "Collected: read and added at the commit"),
         (status = 400, description = "`graph` isn't an IRI", body = Problem), (status = 404, description = NO_SESSION, body = Problem),
@@ -796,7 +804,7 @@ protocol!(session_data_post, post, path = "/api/v1/repositories/{id}/sessions/{s
 protocol!(session_data_delete, delete, path = "/api/v1/repositories/{id}/sessions/{session}/data", tag = "sessions",
     description = "RDF data to remove at the commit.",
     params(("id" = String, Path, description = ID), ("session" = String, Path, description = SESSION),
-        ("graph" = Option<String>, Query, description = "The graph (an IRI); else the graphs the data names")),
+        ("graph" = Option<Vec<String>>, Query, description = "The graphs (IRIs); else those the data names")),
     request_body(content = RdfDocument, description = "The statements to remove, as RDF"),
     responses((status = 204, description = "Collected: read and removed at the commit"),
         (status = 400, description = "`graph` isn't an IRI", body = Problem), (status = 404, description = NO_SESSION, body = Problem),

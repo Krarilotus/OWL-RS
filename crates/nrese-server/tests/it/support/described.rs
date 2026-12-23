@@ -16,16 +16,18 @@ use nrese_server::AppState;
 use serde_json::Value;
 use utoipa::OpenApi;
 
-/// Routes the description leaves out, by their path or the path they are under. It describes
-/// the engine API (`/api/v1`); these are:
-const NOT_DESCRIBED: [&str; 11] = [
+/// Routes the description leaves out: a path, or with a `/` at its end every path under it.
+/// It describes the engine API (`/api/v1`); these are:
+const NOT_DESCRIBED: [&str; 13] = [
     // the RDF4J REST protocol and GraphDB's repository calls, described by those projects;
     "/protocol",
     "/repositories",
-    "/rest",
+    "/repositories/",
+    "/rest/",
     // pages for a browser;
     "/",
     "/console",
+    "/console/",
     "/ops",
     "/ui",
     // what a supervisor or a metrics collector reads (docs/ops/http-api.md).
@@ -86,6 +88,50 @@ fn described_path(route: &str) -> String {
     earlier.map_or_else(|| route.to_owned(), |(_, to)| format!("/api/v1/{to}"))
 }
 
+fn description() -> &'static Value {
+    static DESCRIPTION: OnceLock<Value> = OnceLock::new();
+    DESCRIPTION.get_or_init(|| {
+        let description = nrese_server::http::openapi::ApiDoc::openapi();
+        serde_json::to_value(description).expect("the description is JSON")
+    })
+}
+
+/// Whether `body`, a 200's JSON to `GET` on the described `path`, has the form the description
+/// gives it: every required member, none it doesn't name, each of its type.
+pub fn body_is_as_described(path: &str, body: &Value) -> bool {
+    let answer = &description()["paths"][path]["get"]["responses"]["200"];
+    fits(&answer["content"]["application/json"]["schema"], body)
+}
+
+fn fits(schema: &Value, body: &Value) -> bool {
+    if let Some(to) = schema["$ref"].as_str() {
+        let named = description().pointer(to.trim_start_matches('#'));
+        return fits(named.expect("a reference names a schema"), body);
+    }
+    if let Some(forms) = schema["oneOf"].as_array() {
+        return forms.iter().filter(|form| fits(form, body)).count() == 1;
+    }
+    let is = |kind: &str| match &schema["type"] {
+        Value::Array(kinds) => kinds.iter().any(|one| one == kind),
+        one => one == kind,
+    };
+    match body {
+        Value::Null => is("null"),
+        Value::Bool(_) => is("boolean"),
+        Value::Number(_) => is("integer"),
+        Value::String(_) => is("string"),
+        Value::Array(items) => is("array") && items.iter().all(|item| fits(&schema["items"], item)),
+        Value::Object(members) => {
+            let mut required = schema["required"].as_array().into_iter().flatten();
+            let member = |name: &String| schema["properties"].get(name);
+            is("object")
+                && required.all(|name| members.contains_key(name.as_str().unwrap_or_default()))
+                && (members.iter())
+                    .all(|(name, value)| member(name).is_some_and(|s| fits(s, value)))
+        }
+    }
+}
+
 /// Whether the description lists an answer of `status` as `media` to `method` on `route`; if
 /// not, what is missing.
 fn described(
@@ -94,17 +140,12 @@ fn described(
     status: StatusCode,
     media: Option<&str>,
 ) -> Result<(), String> {
-    static DESCRIPTION: OnceLock<Value> = OnceLock::new();
-    let description = DESCRIPTION.get_or_init(|| {
-        let description = nrese_server::http::openapi::ApiDoc::openapi();
-        serde_json::to_value(description).expect("the description is JSON")
-    });
+    let description = description();
     let path = described_path(route);
     let answer = format!("{method} {route}: {status} as {media:?}");
     let Some(item) = description["paths"].get(&path) else {
         let left_out = NOT_DESCRIBED.iter().any(|root| {
-            let under = path.strip_prefix(root);
-            under.is_some_and(|rest| rest.is_empty() || (*root != "/" && rest.starts_with('/')))
+            path == *root || (*root != "/" && root.ends_with('/') && path.starts_with(root))
         });
         return match left_out {
             true => Ok(()),

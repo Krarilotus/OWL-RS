@@ -633,6 +633,10 @@ async fn explanations_through_the_engine_api() {
     let (status, text) = send(&app, Method::GET, &explain("D"), None, "").await;
     assert_eq!(status, StatusCode::OK, "{text}");
     let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+    // Each of the two bodies has the form the description gives it.
+    let described =
+        |body| crate::support::body_is_as_described("/api/v1/repositories/{id}/explain", body);
+    assert!(described(&body), "{text}");
     let steps = body["steps"].as_array().unwrap();
     assert_eq!(steps[0]["origin"], "inferred");
     assert_eq!(
@@ -648,6 +652,7 @@ async fn explanations_through_the_engine_api() {
     let (status, text) = send(&app, Method::GET, &justify("all"), None, "").await;
     assert_eq!(status, StatusCode::OK, "{text}");
     let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert!(described(&body), "{text}");
     assert_eq!(body["mode"], "all");
     assert_eq!(body["complete"], true);
     assert_eq!(body["verified"], true);
@@ -664,6 +669,7 @@ async fn explanations_through_the_engine_api() {
     let (status, text) = send(&app, Method::GET, &justify("core"), None, "").await;
     assert_eq!(status, StatusCode::OK, "{text}");
     let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert!(described(&body), "{text}");
     assert_eq!(body["statements"].as_array().unwrap().len(), 2, "{text}");
     assert!(body.get("verified").is_none());
     let (status, text) = send(
