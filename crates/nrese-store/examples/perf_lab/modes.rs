@@ -286,11 +286,11 @@ pub fn gate(
     }
     let (results, outcome) = (left.len(), outcomes.join("; "));
     let proof = verdict(&failed, kept);
-    eprintln!("SHACL gate {}: {proof}", policy.name());
+    let policy = if on { "enforce" } else { "off" };
+    eprintln!("SHACL gate {policy}: {proof}");
     Ok(format!(
-        "{{\"policy\": {:?}, \"commits\": {commits}, \"checked\": {checked}, \"results\": {results}, \
-         \"probe\": {outcome:?}, \"proof\": {proof:?}}}",
-        policy.name()
+        "{{\"policy\": {policy:?}, \"commits\": {commits}, \"checked\": {checked}, \"results\": {results}, \
+         \"probe\": {outcome:?}, \"proof\": {proof:?}}}"
     ))
 }
 
