@@ -747,10 +747,7 @@ impl StoreService {
             Some(lock) => {
                 let engine_config = EngineConfig {
                     durability: nrese_engine::DurabilityConfig {
-                        format: match config.replica {
-                            true => nrese_engine::StoreFormat::Earlier,
-                            false => config.format,
-                        },
+                        format: config.format,
                         verify_on_open: config.verify_on_open,
                         map_checkpoints: config.map_checkpoints,
                         checkpoint_after_wal_bytes: config.checkpoint_after_wal_bytes,

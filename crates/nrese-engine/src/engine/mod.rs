@@ -1181,8 +1181,11 @@ impl Engine {
     fn open_under(
         dir: &Path,
         lock: Option<crate::StoreLock>,
-        config: EngineConfig,
+        mut config: EngineConfig,
     ) -> EngineResult<Self> {
+        if config.replica {
+            config.durability.format = crate::StoreFormat::Earlier;
+        }
         let dictionary = Arc::new(Dictionary::default());
         let recovered = Durable::open(
             dir,

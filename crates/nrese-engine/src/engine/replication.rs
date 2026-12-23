@@ -269,6 +269,12 @@ impl Engine {
     ) -> EngineResult<Applied> {
         let _slot = super::admit(&self.inner.writer, "writer")?;
         let shared = &self.inner.shared;
+        if shared.dictionary.raised() {
+            // Nothing checks what a log brings against what a raised store promises.
+            return Err(EngineError::Configuration(
+                "a store in the new format takes no primary's log: open it as a replica".to_owned(),
+            ));
+        }
         // Asked once for every answer: an empty or all-skipped one publishes no record, so no
         // append asks the log.
         shared.acknowledge_unchanged()?;
