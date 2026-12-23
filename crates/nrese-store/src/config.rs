@@ -155,9 +155,9 @@ pub struct StoreConfig {
     pub invalid_statements: crate::quarantine::InvalidStatements,
     /// On disk: the format the open writes the store in from then on. `Raised`, the default, makes
     /// the language strings without a language that an earlier version stored plain strings
-    /// first, once in a store's life; earlier versions can't open it after that. The application
-    /// derives the inferences again after such an open, as after the ontology's preload: until
-    /// then reads see the old ones, not certified. A command that only reads takes `AsFound`; a replica always has `Earlier`.
+    /// first, once in a store's life; earlier versions can't open it after that. The inferences
+    /// are derived again after such an open, as after the ontology's preload, by
+    /// [`crate::MutationPipeline::open`]: until then reads see the old ones, not certified. A command that only reads takes `AsFound`; a replica always has `Earlier`.
     pub format: nrese_engine::StoreFormat,
     /// On disk: keep the WAL segments checkpoints cover in `wal-archive/` of the data
     /// directory (point-in-time restore; see `nrese_engine::DurabilityConfig::wal_archive`).

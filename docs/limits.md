@@ -142,7 +142,8 @@ come with. What is in is on
   `DELETE { ?s ?p ?o } WHERE { ?s ?p ?o FILTER(DATATYPE(?o) = rdf:langString && LANG(?o) = "") }`.
   A stored ruleset that names such a
   literal keeps its meaning and can still derive it. An application that embeds the store derives
-  the inferences again after such an open, as after an ontology preload: until it does, reads see
+  the inferences again after such an open, as after an ontology preload
+  (`MutationPipeline::open` does it): until then, reads see
   the old ones, not certified.
 - N3 has no form for a triple term, so the library's two N3 writers (`n3::N3Serializer`,
   and `RdfSerializer` for `RdfFormat::N3`) refuse a graph that holds one, and the error names
