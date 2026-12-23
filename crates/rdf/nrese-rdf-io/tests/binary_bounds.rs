@@ -222,6 +222,83 @@ fn declared_values_are_held_within_a_bound() {
     }
 }
 
+/// A term that can't stand where it is, or a triple term that isn't whole, is refused before any
+/// declared value is copied for it: with those read before, the refusal takes less than half of
+/// one that it names, however often it names it.
+#[test]
+fn a_refused_term_copies_no_declared_value() {
+    if !measure::alone() {
+        return;
+    }
+    const LARGE: usize = 64 << 10;
+    const SUBJECT: &str = "a subject that is no IRI or blank node";
+    const PREDICATE: &str = "a predicate that is no IRI";
+    // Value 0 is large, an IRI (type 1), a blank node (2) or a literal (3).
+    let large = |kind| {
+        let mut records = vec![3, 0, kind];
+        varint(LARGE as u32, &mut records);
+        records.extend(b"http://example.com/".iter().chain(&[b'x'; LARGE - 19]));
+        records
+    };
+    // A triple term as deep as may be, each subject and predicate value 0, `object` inmost.
+    let nested = |object: &[u8]| {
+        let mut term = [7, 6, 0, 6, 0].repeat(MAX_TRIPLE_TERM_DEPTH);
+        term.extend(object);
+        term
+    };
+    let declared = [large(1), vec![3, 1], nested(&[6, 0])].concat();
+    let mut subject = vec![1];
+    iri("r", &mut subject);
+    let mut object = subject.clone();
+    iri("p", &mut object);
+    let accepted = [&object[..], &[6, 0, 0]].concat();
+    let ended = "the document ends in the middle of a record";
+    for (declarations, statement, message) in [
+        (declared, vec![1, 6, 1], SUBJECT),
+        (large(1), [vec![1], nested(&[6, 0])].concat(), SUBJECT),
+        (
+            large(1),
+            [object.clone(), nested(&[0])].concat(),
+            "a triple term without an object",
+        ),
+        (large(1), [object, nested(&[])].concat(), ended),
+        (large(2), [subject.clone(), vec![6, 0]].concat(), PREDICATE),
+        (large(3), [subject, vec![6, 0]].concat(), PREDICATE),
+    ] {
+        // A statement between them, so that the declarations are read before the measurement.
+        let bytes = document(&[declarations, accepted.clone(), statement].concat());
+        let mut parser = RdfParser::from_format(RdfFormat::BinaryRdf).for_slice(&bytes);
+        assert!(matches!(parser.next_ref(), Some(Ok(_))), "{message}");
+        let (outcome, peak) = measure::measure(|| parser.next_ref().map(|quad| quad.map(|_| ())));
+        match outcome {
+            Some(Err(RdfParseError::Syntax(error))) => assert_eq!(error.message(), message),
+            other => panic!("{message}: {other:?}"),
+        }
+        assert!(peak < LARGE / 2, "{message}: {peak} bytes held");
+    }
+}
+
+/// A long term is held at its own size: of a statement of four, the first three and, as the
+/// last is read, three times its size (a buffer that grows, and its copy), but no spare room
+/// beside each.
+#[test]
+fn a_long_term_keeps_no_spare_room() {
+    if !measure::alone() {
+        return;
+    }
+    // Just past a power of two, where a buffer that doubles is half empty.
+    const LONG: usize = (64 << 10) + 1;
+    let mut statement = vec![1];
+    for _ in 0..4 {
+        iri(&"x".repeat(LONG - 19), &mut statement);
+    }
+    let bytes = document(&statement);
+    let mut parser = RdfParser::from_format(RdfFormat::BinaryRdf).for_slice(&bytes);
+    let (read, peak) = measure::measure(|| matches!(parser.next_ref(), Some(Ok(_))));
+    assert!(read, "a statement");
+    assert!(peak < 7 * LONG, "{peak} bytes held");
+}
+
 /// A triple term written inline reads back to the ceiling, and one level past it is refused.
 #[test]
 fn inline_triple_terms_read_to_the_ceiling_and_no_deeper() {
