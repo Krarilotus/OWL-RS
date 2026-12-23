@@ -1380,10 +1380,10 @@ impl StoreService {
         self.read_basis(None, self.supports.generation(), None, None, receipt)
     }
 
-    /// `state`'s record of an exact stack under the store's settings and the mode, with `facts`. Whether the recorded
-    /// reasoning closes the data under `owl:sameAs` (a ruleset with the equality rules):
-    /// queries may then rely on it. Its ill-typed literal isn't looked for until a need asks
-    /// ([`Certificate::ill_typed`]).
+    /// `state`'s record of an exact stack under the store's settings and the `owl2-dl` mode
+    /// passed in, with `facts`. Whether the recorded reasoning closes the data under
+    /// `owl:sameAs` (a ruleset with the equality rules): queries may then rely on it. Its
+    /// ill-typed literal isn't looked for until a need asks ([`Certificate::ill_typed`]).
     fn certificate(
         &self,
         state: crate::ReasoningState,
@@ -4180,7 +4180,7 @@ impl StoreService {
             })
     }
 
-    /// Brings the inferred stack in line with `program` before the first read of whatever reads
+    /// Brings the inferred stack in line with `reasoning` before the first read of whatever reads
     /// inferences ([`crate::MutationPipeline::open`], the server's start): rebuilt unless the
     /// recorded state says it is current (same rules and semantics), and without reasoning
     /// cleared, so that no read sees leftover inferences. A replica's come with its primary's
