@@ -3315,47 +3315,49 @@ mod tests {
     #[test]
     fn views_expose_text_kind_language_and_datatype() {
         let dict = Dictionary::default();
-        let view = |term: TermRef<'_>| {
-            let id = dict.intern(term);
-            dict.with_view(id, |v| format!("{v:?}"))
+        let lang = |direction| TermView::LangString {
+            value: "Haus",
+            language: "de",
+            direction,
         };
-        assert_eq!(
-            view(NamedNodeRef::new_unchecked("http://e/a").into()).unwrap(),
-            "Iri(\"http://e/a\")"
-        );
-        assert_eq!(
-            view(BlankNodeRef::new_unchecked("b0").into()).unwrap(),
-            "BlankNode(\"b0\")"
-        );
-        assert_eq!(
-            view(LiteralRef::new_simple_literal("plain").into()).unwrap(),
-            "String(\"plain\")"
-        );
-        assert_eq!(
-            view(LiteralRef::new_language_tagged_literal_unchecked("Haus", "de").into()).unwrap(),
-            "LangString { value: \"Haus\", language: \"de\", direction: None }"
-        );
-        assert_eq!(
-            view(
-                LiteralRef::new_directional_language_tagged_literal_unchecked(
-                    "Haus",
-                    "de",
-                    nrese_rdf::BaseDirection::Rtl
-                )
-                .into()
-            )
-            .unwrap(),
-            "LangString { value: \"Haus\", language: \"de\", direction: Some(Rtl) }"
-        );
-        assert_eq!(
-            view(LiteralRef::new_typed_literal("01", xsd::INTEGER).into()).unwrap(),
-            "Typed { value: \"01\", datatype: \"http://www.w3.org/2001/XMLSchema#integer\" }"
-        );
+        let rtl = BaseDirection::Rtl;
+        let cases: [(TermRef<'_>, TermView<'_>); 6] = [
+            (
+                NamedNodeRef::new_unchecked("http://e/a").into(),
+                TermView::Iri("http://e/a"),
+            ),
+            (
+                BlankNodeRef::new_unchecked("b0").into(),
+                TermView::BlankNode("b0"),
+            ),
+            (
+                LiteralRef::new_simple_literal("plain").into(),
+                TermView::String("plain"),
+            ),
+            (
+                LiteralRef::new_language_tagged_literal_unchecked("Haus", "de").into(),
+                lang(None),
+            ),
+            (
+                LiteralRef::new_directional_language_tagged_literal_unchecked("Haus", "de", rtl)
+                    .into(),
+                lang(Some(rtl)),
+            ),
+            (
+                LiteralRef::new_typed_literal("01", xsd::INTEGER).into(),
+                TermView::Typed {
+                    value: "01",
+                    datatype: "http://www.w3.org/2001/XMLSchema#integer",
+                },
+            ),
+        ];
+        for (term, expected) in cases {
+            let seen = dict.with_view(dict.intern(term), |view| assert_eq!(view, expected));
+            assert!(seen.is_some(), "no view of {term}");
+        }
         // Inline ids carry their value; there is no dictionary text to view.
-        assert_eq!(
-            view(LiteralRef::new_typed_literal("7", xsd::INTEGER).into()),
-            None
-        );
+        let seven = dict.intern(LiteralRef::new_typed_literal("7", xsd::INTEGER).into());
+        assert_eq!(dict.with_view(seven, |_| ()), None);
         let id =
             dict.intern(LiteralRef::new_language_tagged_literal_unchecked("Haus", "de").into());
         assert_eq!(

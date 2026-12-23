@@ -123,6 +123,29 @@ fn the_byte_counts_every_byte_of_the_document() {
     }
 }
 
+/// Spec: so it is in RDF/XML, whose XML reader leaves the mark out.
+#[test]
+fn a_byte_order_mark_counts_in_rdf_xml() {
+    let document = format!(
+        "\u{FEFF}<r:RDF xmlns:r=\"{}\" xmlns:e=\"urn:e:\"><r:Description r:about=\"urn:s\">\
+         <e:p r:datatype=\"{}\">x</e:p><e:q>y</e:q></r:Description></r:RDF>",
+        rdf::NAMESPACE,
+        rdf::LANG_STRING.as_str()
+    );
+    let ends = Arc::new(Mutex::new(Vec::new()));
+    let parser = || {
+        let sink = Arc::clone(&ends);
+        RdfParser::from_format(RdfFormat::RdfXml)
+            .repairing(move |_, end| sink.lock().unwrap().push(end))
+    };
+    assert_eq!(parser().for_slice(document.as_bytes()).count(), 2);
+    assert_eq!(parser().for_reader(document.as_bytes()).count(), 2);
+    let end = document
+        .find("</e:p>")
+        .map(|at| (at + "</e:p>".len()) as u64);
+    assert_eq!(*ends.lock().unwrap(), [end, end]);
+}
+
 /// Spec: the report shows the literal with its datatype whatever the statement's size: each
 /// term is cut after 100 characters, and what is around the literal is left out.
 #[test]
@@ -152,6 +175,37 @@ fn a_report_is_short_and_shows_the_literal() {
         format!("{} {} … \"x\"^^{}", iri("s"), iri("p"), rdf::LANG_STRING),
     ];
     assert_eq!(*starts.lock().unwrap(), expected);
+}
+
+/// Spec: a recovering JSON-LD parser without the option skips an element with such a literal as it
+/// skips one it can't expand: in either order, each error has its own element's text and place,
+/// and the elements around them are read.
+#[test]
+fn each_skipped_array_element_comes_with_its_own_text() {
+    let untagged = format!(
+        r#"{{"@id": "urn:u", "urn:p": {{"@value": "x", "@type": "{}"}}}}"#,
+        rdf::LANG_STRING.as_str()
+    );
+    let unexpanded = r#"{"@id": "urn:t", "@type": 5}"#;
+    let good = |name: &str| format!(r#"{{"@id": "urn:{name}", "urn:p": "{name}"}}"#);
+    for skipped in [[untagged.as_str(), unexpanded], [unexpanded, &untagged]] {
+        let [first, second] = skipped;
+        let document = format!("[{}, {first},{}, {second} ]", good("a"), good("b"));
+        let parser = RdfParser::from_format(RdfFormat::JsonLd).recovering();
+        let (mut read, mut texts) = (0, Vec::new());
+        for quad in parser.for_slice(document.as_bytes()) {
+            match quad {
+                Ok(_) => read += 1,
+                Err(RdfParseError::Syntax(error)) => {
+                    let span = &error.statement().expect("its text").span;
+                    let span = span.start.offset as usize..span.end.offset as usize;
+                    texts.push(document[span].to_owned());
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
+        assert_eq!((read, texts), (2, skipped.map(str::to_owned).to_vec()));
+    }
 }
 
 /// Spec: the literal is found inside triple terms.

@@ -185,7 +185,9 @@ fn graph_results_keep_shared_capacity_through_conversion_and_early_drop() {
 
 #[test]
 fn update_where_uses_shared_capacity_and_reads_earlier_operations() {
-    use nrese_sparql::{QueryResults, UpdateOptions, apply_update};
+    use nrese_sparql::{
+        QueryEvaluationError, QueryResults, UpdateError, UpdateOptions, apply_update,
+    };
     let engine = Engine::new(EngineConfig::default()).unwrap();
     let update = SparqlParser::new()
         .parse_update(
@@ -206,7 +208,13 @@ fn update_where_uses_shared_capacity_and_reads_earlier_operations() {
         let result = apply_update(&mut tx, &update, &options);
         if bytes == 1 {
             let error = result.unwrap_err();
-            assert!(error.to_string().contains("memory"), "{error}");
+            assert!(
+                matches!(
+                    error,
+                    UpdateError::Evaluation(QueryEvaluationError::MemoryLimit(_))
+                ),
+                "{error:?}"
+            );
             drop(tx);
         } else {
             result.unwrap();

@@ -392,14 +392,10 @@ fn seeded_queries() {
     let mut found = BTreeMap::<(&str, &str, String), usize>::new();
     let mut answered = BTreeSet::<(&str, &str)>::new();
     let mut reach = BTreeMap::<String, usize>::new();
-    let (mut hits, mut skipped, mut disjoint) = (0, 0, 0);
+    let (mut hits, mut disjoint) = (0, 0);
     let count = seeds.end - seeds.start;
     for seed in seeds {
         let case = tree::generated(seed);
-        if case.vector && !generator::VECTOR_INDEX {
-            skipped += 1;
-            continue;
-        }
         for label in &case.labels {
             *checked.entry(label).or_default() += 1;
         }
@@ -448,18 +444,16 @@ fn seeded_queries() {
         }
     }
     println!(
-        "SWEEP {count} seeds {} ms; {hits} cache hits; {skipped} skipped without a vector index; checked {checked:?}",
+        "SWEEP {count} seeds {} ms; {hits} cache hits; checked {checked:?}",
         start.elapsed().as_millis()
     );
     for ((site, property, label), n) in &found {
         println!("WITNESSES {site} {property} {label}: {n}");
     }
-    if generator::VECTOR_INDEX {
-        // Seeds whose drawing request's own EXPLAIN shows the search first,
-        // per store route, of those whose group shares no variable with the hit.
-        let head = ["VECTOR", "NOT COVERED vector:"][usize::from(reach.is_empty())];
-        println!("{head} search first by EXPLAIN in {reach:?} of {disjoint} seeds");
-    }
+    // Seeds whose drawing request's own EXPLAIN shows the search first,
+    // per store route, of those whose group shares no variable with the hit.
+    let head = ["VECTOR", "NOT COVERED vector:"][usize::from(reach.is_empty())];
+    println!("{head} search first by EXPLAIN in {reach:?} of {disjoint} seeds");
     if red.is_some() {
         let missing: Vec<_> = required
             .iter()
