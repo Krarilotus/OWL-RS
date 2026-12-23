@@ -1520,9 +1520,10 @@ fn as_path(pattern: &GraphPattern) -> Option<PathPattern<'_>> {
     }
 }
 
+/// The variables in scope of `pattern`: not what a run of BINDs makes for itself alone.
 fn bound_variables(pattern: &GraphPattern, out: &mut Vec<Variable>) {
     pattern.on_in_scope_variable(|v| {
-        if !out.contains(v) {
+        if !out.contains(v) && !substitute::compares(v) {
             out.push(v.clone());
         }
     });
@@ -2559,10 +2560,12 @@ impl<'a> Context<'a> {
             {
                 Ok(solutions)
             }
+            // A run that compares ([`substitute::compares`]) drops rows itself: its input isn't cut.
             GraphPattern::Extend { bindings, .. }
                 if self.as_written
                     || !self.few_of(limit, pattern)
-                    || bindings.iter().any(|(_, e)| contains_any_exists(e)) =>
+                    || (bindings.iter())
+                        .any(|(v, e)| substitute::compares(v) || contains_any_exists(e)) =>
             {
                 self.eval(pattern)
             }
@@ -2591,6 +2594,26 @@ impl<'a> Context<'a> {
         }
     }
 
+    /// [`Self::extend`] by each of `bindings`: a row is one solution in all of them.
+    fn extend_all(
+        &self,
+        mut solutions: Solutions,
+        bindings: &[(Variable, Expression)],
+    ) -> NativeResult<Solutions> {
+        let first = self.evaluator.number(solutions.table.len());
+        for (variable, expression) in bindings {
+            solutions = self.extend(solutions, variable, expression, first)?;
+        }
+        // Rows go only now: until here a row's place is its solution's number.
+        for (fits, _) in bindings.iter().filter(|(v, _)| substitute::compares(v)) {
+            solutions = self.filter(solutions, &Expression::Variable(fits.clone()))?;
+            let mut own = solutions.vars.clone();
+            own.retain(|v| v != fits);
+            solutions = self.project(solutions, &own)?;
+        }
+        Ok(solutions)
+    }
+
     /// Whether `limit` rows, its OFFSET's included, are few of those of `pattern`, one triple
     /// pattern, expressions over one, or a UNION such an arm starts: no more than the root of the
     /// statements the pattern may match (counted before a variable that repeats, or the arms
@@ -2614,12 +2637,14 @@ impl<'a> Context<'a> {
     }
 
     /// `BIND(expression AS variable)`: a column with the expression's value per row, unbound
-    /// where it is an error.
+    /// where it is an error. The rows are solutions `first` and on ([`Evaluator::number`]); 0 only
+    /// for an expression that draws nothing.
     fn extend(
         &self,
         solutions: Solutions,
         variable: &Variable,
         expression: &Expression,
+        first: u64,
     ) -> NativeResult<Solutions> {
         // BIND(?x AS ?y) copies the column: the same terms, nothing to evaluate (the
         // aggregates of a SELECT come out this way).
@@ -2657,7 +2682,7 @@ impl<'a> Context<'a> {
                     fast::Id::Absent | fast::Id::Unknown => {}
                 }
             }
-            let term = self.evaluator.in_solution(row as u64, || {
+            let term = self.evaluator.in_solution(first + row as u64, || {
                 self.evaluator.eval(&plain, &self.binding(&solutions, row))
             });
             term.map_or(Ok(UNDEF), |term| self.id(&term))
@@ -2832,7 +2857,7 @@ impl<'a> Context<'a> {
                 united.map_or_else(|| self.unit(), Ok)
             }
             GraphPattern::Extend { inner, bindings } => {
-                let mut solutions = match self.limit.take() {
+                let solutions = match self.limit.take() {
                     Some(limit) => {
                         let mut kept = self.eval_limited(inner, limit)?;
                         kept.table.slice(0, Some(limit));
@@ -2840,10 +2865,7 @@ impl<'a> Context<'a> {
                     }
                     None => self.eval(inner)?,
                 };
-                for (variable, expression) in bindings {
-                    solutions = self.extend(solutions, variable, expression)?;
-                }
-                Ok(solutions)
+                self.extend_all(solutions, bindings)
             }
             GraphPattern::Minus { left, right } => {
                 let left = self.eval(left)?;
@@ -6108,6 +6130,7 @@ impl<'a> Context<'a> {
         solutions: &Solutions,
         members: &[Vec<usize>],
         aggregates: &[(Variable, AggregateExpression)],
+        first: u64,
     ) -> NativeResult<(Vec<Vec<Agg>>, Vec<Reservation>)> {
         let shared: &Arc<Budget> = &self.budget;
         // The aggregates of `groups`, with their results' charge; the refusal that ended
@@ -6139,6 +6162,7 @@ impl<'a> Context<'a> {
                 memo: RefCell::default(),
                 numbers: RefCell::default(),
                 kept: Some(&kept),
+                first,
             };
             let out = aggregate(&aggregator, &kept, members)
                 .map_err(QueryEvaluationError::MemoryLimit)?;
@@ -6179,6 +6203,7 @@ impl<'a> Context<'a> {
                 memo: RefCell::default(),
                 numbers: RefCell::default(),
                 kept: Some(&kept),
+                first,
             };
             let out = aggregate(&aggregator, &kept, &members[start..end]);
             drop(aggregator);
@@ -7203,6 +7228,7 @@ impl<'a> Context<'a> {
                         memo: RefCell::default(),
                         numbers: RefCell::default(),
                         kept: None,
+                        first: 0,
                     };
                     missing
                         .iter()
@@ -7235,6 +7261,7 @@ impl<'a> Context<'a> {
                             memo: RefCell::default(),
                             numbers: RefCell::default(),
                             kept: None,
+                            first: 0,
                         };
                         part.iter()
                             .map(|&(id, row)| (id, number(&aggregator, row)))
