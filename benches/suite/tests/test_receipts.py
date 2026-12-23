@@ -25,7 +25,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from suitekit import driver, ledger, manifest, receipts, schema  # noqa: E402
+from suitekit import coverage, driver, ledger, manifest, receipts, schema  # noqa: E402
 from suitekit.workloads import Plan  # noqa: E402
 
 READS = ("benches/competitors/millenniumdb/Dockerfile", "benches/hosts.toml",
@@ -401,6 +401,27 @@ class Driver(unittest.TestCase):
         cells = self.cells(suite)
         self.assertEqual(cells["w/1/x"]["answers"]["worst"], "wrong")  # its counts since F2 (below)
         self.assertNotIn("answers", cells.get("w/2/x", {}))
+
+    def test_what_a_cell_was_to_do_stands_beside_its_receipt(self):
+        """From the plan, never from the rows: a query that wrote none is seen to be missing. The receipt's own fields stay
+        as coverage reads them."""
+        (self.root / "q").mkdir()
+        for name in ("b", "a"):
+            (self.root / "q" / f"{name}.rq").write_text("ASK {}", encoding="utf-8")
+        for plan, repeats, asked in ((Plan("w", "1", queries=self.root / "q"), 3, "captured"),
+                                     (Plan("w", "1", queries=self.root / "q", replay=True), 1, "counts")):
+            suite = self.suite(runs=1, results=asked)
+            suite.answers = Mock()
+            suite.offered = {"w/1/x": [True]}
+            self.run_tiers(suite, [plan], self.system())
+            self.assertEqual(suite.manifest.entry["plans"]["w/1/x"], {
+                "queries": ["a", "b"], "repeats": repeats, "views": ["plain", "prompt"], "answers": asked})
+            self.assertEqual(set(self.cells(suite)["w/1/x"]), coverage.RECEIPT)
+            # Coverage judges what the ledger records, and that is the same with the plan and without it.
+            path, record = suite.results / "manifest.json", ledger.from_results(suite.results, self.root)
+            path.write_text(json.dumps({"invocations": [{k: v for k, v in i.items() if k != "plans"} for i in json.loads(
+                path.read_text(encoding="utf-8"))["invocations"]]}), encoding="utf-8")
+            self.assertEqual(ledger.from_results(suite.results, self.root), record)
 
     def test_a_cell_s_answers_qualify_only_if_every_query_s_do(self):
         """P2 design review F2: the receipt kept one worst verdict, and `deviates` ranks above
