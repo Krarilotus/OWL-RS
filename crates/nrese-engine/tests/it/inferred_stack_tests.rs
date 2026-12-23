@@ -1100,6 +1100,75 @@ fn merged_columns_keep_the_scan_order_or_are_refused() {
     );
 }
 
+/// Spec: a range read gives the pattern's matches whose first unbound component lies in the
+/// range. Of `AnyNamed` in a graph-first order that is a range of graphs, and the default graph
+/// is none of the pattern's, also where the range names it.
+///
+/// - Input: `1 2 3` in the graph 20, then `4 5 6` in the default graph, two runs of the index;
+///   the graphs from the default one to itself, and from it to 20.
+/// - Expected, as rows, count and columns: nothing; the one quad in 20.
+#[test]
+fn a_range_of_named_graphs_leaves_the_default_graph_out() {
+    let engine = Engine::new(EngineConfig {
+        background_maintenance: false,
+        compaction: nrese_engine::CompactionPolicy {
+            fanout: 0,
+            ..nrese_engine::CompactionPolicy::default()
+        },
+        ..EngineConfig::default()
+    })
+    .expect("engine");
+    intern_terms(&engine);
+    let (default, named) = (TermId::DEFAULT_GRAPH, id(20));
+    let in_named = EncodedQuad::new(id(1), id(2), id(3), named);
+    for quad in [in_named, triple(4, 5, 6).in_default_graph()] {
+        let mut tx = engine.transaction();
+        assert!(tx.insert_encoded(quad));
+        tx.commit().expect("commit");
+    }
+    let snapshot = engine.snapshot();
+    let (model, order) = (ReadModel::Asserted, Permutation::Gspo);
+    let pattern = QuadPattern {
+        graph: GraphSelector::AnyNamed,
+        ..QuadPattern::all()
+    };
+    let budget = nrese_exec::Budget::unlimited();
+    for (high, expected) in [(default, vec![]), (named, vec![in_named])] {
+        let rows: Vec<EncodedQuad> = snapshot
+            .scan_range_in(model, &pattern, order, default, high)
+            .expect("a range of graphs")
+            .collect();
+        assert_eq!(rows, expected, "rows up to {high:?}");
+        assert_eq!(
+            snapshot.count_range_in(model, &pattern, order, default, high),
+            Some(expected.len() as u64),
+            "count up to {high:?}"
+        );
+        let stop = nrese_exec::NEVER_CANCELLED;
+        let columns = snapshot
+            .scan_range_columns_in(
+                model,
+                &pattern,
+                order,
+                default,
+                high,
+                &[0, 3],
+                &budget,
+                stop,
+            )
+            .expect("an unlimited budget")
+            .expect("one run at most in the range");
+        let of = |value: fn(&EncodedQuad) -> TermId| -> Vec<u64> {
+            expected.iter().map(|quad| value(quad).raw()).collect()
+        };
+        assert_eq!(
+            columns.columns(),
+            [of(|quad| quad.subject), of(|quad| quad.graph)],
+            "columns up to {high:?}"
+        );
+    }
+}
+
 /// What `Snapshot::asserted_identity` says (P2-C1; DUR's and NUM's conditions): a commit of
 /// inferred statements only keeps it, as does a restricted view; a commit of asserted
 /// statements gives a new one, as does a transaction's pending state, even unchanged, and
