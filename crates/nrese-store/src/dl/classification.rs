@@ -264,9 +264,9 @@ fn run<T>(
 /// below one through the property hierarchy. The classifier applies a range on the edges
 /// class axioms create, not on those a chain composes; the EL++ update's condition on the
 /// ranges above a chain's superproperty is taken conservatively, refusing every such range.
-/// Nor a restriction [`consistency::set_aside`] sets aside. O(axioms + property inclusions).
+/// O(axioms + property inclusions).
 fn el_complete_for(o: &Ontology) -> bool {
-    if o.axioms.iter().any(Axiom::is_assertion) || o.diagnostics.iter().any(consistency::aside) {
+    if o.axioms.iter().any(Axiom::is_assertion) {
         return false;
     }
     let mut chained: Vec<Term> = Vec::new();
@@ -369,8 +369,8 @@ impl nrese_reasoner::ir::Vocabulary for Lookup<'_> {
 pub(crate) struct El {
     pub classification: Classification,
     pub consistency: Verdict,
-    /// Why subsumptions may be missing: an object-property range, whose completeness the
-    /// cited proof doesn't cover ([`el_outside`]).
+    /// Why subsumptions may be missing: a restriction set aside ([`consistency::set_aside`]), or
+    /// an object-property range, whose completeness the cited proof doesn't cover ([`el_outside`]).
     pub unproven: Option<String>,
     /// What the answer says about itself ([`el_outside`]).
     pub outside: nrese_sparql::Outside,
@@ -403,9 +403,9 @@ pub(crate) fn el_outside(left_out: &Omissions) -> nrese_sparql::Outside {
         what,
         by: "el",
         guaranteed: "Every subsumption listed holds under the OWL 2 Direct Semantics. Where \
-             the input states no object-property range, none is missing (the EL++ completion \
-             rules, Baader, Brandt and Lutz 2005, Lemma 3). These rules need no regular role \
-             hierarchy.",
+             the input states no object-property range and no datatype is in doubt, none is \
+             missing (the EL++ completion rules, Baader, Brandt and Lutz 2005, Lemma 3). These \
+             rules need no regular role hierarchy.",
         not_guaranteed: match irregular {
             true => {
                 "That other OWL 2 DL reasoners give this answer: the input breaks OWL 2 DL's \
@@ -494,7 +494,7 @@ pub(crate) fn el_answer(
             None if task.deadline.passed() => ElRoute::Stopped(None),
             None => ElRoute::Cancelled,
         };
-    let ontology = match source::read_snapshot(snapshot, treatments, &stop) {
+    let mut ontology = match source::read_snapshot(snapshot, treatments, &stop) {
         Ok(ontology) => ontology,
         Err(_) => {
             return Some(stopped(nrese_reasoner::delta::Interrupted::default()));
@@ -515,6 +515,8 @@ pub(crate) fn el_answer(
         }
         _ => None,
     });
+    let doubt = consistency::set_aside(&mut ontology, snapshot);
+    let unproven = doubt.clone().or(unproven);
     drop(ontology);
     let room = || memory_stop.room();
     if stop() {
@@ -575,7 +577,7 @@ pub(crate) fn el_answer(
     }
     let consistency = match classification.unsatisfiable.contains(&probe) {
         true => Verdict::Inconsistent,
-        false => Verdict::Consistent,
+        false => doubt.map_or(Verdict::Consistent, Verdict::Unknown),
     };
     classification.unsatisfiable.retain(|&c| c != probe);
     classification.top.retain(|&c| c != probe);
