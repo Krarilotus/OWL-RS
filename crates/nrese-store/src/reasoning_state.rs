@@ -16,6 +16,9 @@
 
 use nrese_reasoner::RuleProgram;
 
+/// What the fingerprint's line ends in where [`ReasoningState::literals_clear`].
+const CLEAR: &str = " literals-clear";
+
 /// The persisted reasoning state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReasoningState {
@@ -37,8 +40,8 @@ pub struct ReasoningState {
     /// store whose data does rebuilds, once.
     pub nil_lists: bool,
     /// The rules have equated no literal with another term, from the rebuild that wrote this
-    /// on: a commit that equates two takes it back before it is logged. Only a raised store's
-    /// marker says so: a version before leaves a line it doesn't know.
+    /// on: a commit that equates two takes it back before it is logged. The marker says so on the
+    /// fingerprint's line, which a version that doesn't know it can't read: it rebuilds.
     pub literals_clear: bool,
 }
 
@@ -245,17 +248,17 @@ impl ReasoningState {
     /// The file form: `key value` lines.
     pub(crate) fn to_text(&self) -> String {
         let mut text = format!(
-            "ruleset {}\nfingerprint {:016x}\nviolations {}\n",
-            self.ruleset, self.fingerprint, self.violations
+            "ruleset {}\nfingerprint {:016x}{}\nviolations {}\n",
+            self.ruleset,
+            self.fingerprint,
+            if self.literals_clear { CLEAR } else { "" },
+            self.violations
         );
         if self.compact_equality {
             text.push_str("equality compact\n");
         }
         if self.nil_lists {
             text.push_str("lists nil-class\n");
-        }
-        if self.literals_clear {
-            text.push_str("literals clear\n");
         }
         text
     }
@@ -270,11 +273,14 @@ impl ReasoningState {
             let (key, value) = line.split_once(' ')?;
             match key {
                 "ruleset" => ruleset = Some(value.to_owned()),
-                "fingerprint" => fingerprint = u64::from_str_radix(value, 16).ok(),
+                "fingerprint" => {
+                    let clear = value.strip_suffix(CLEAR);
+                    literals_clear = clear.is_some();
+                    fingerprint = u64::from_str_radix(clear.unwrap_or(value), 16).ok();
+                }
                 "violations" => violations = value.parse().ok(),
                 "equality" if value == "compact" => compact_equality = true,
                 "lists" if value == "nil-class" => nil_lists = true,
-                "literals" if value == "clear" => literals_clear = true,
                 _ => return None,
             }
         }

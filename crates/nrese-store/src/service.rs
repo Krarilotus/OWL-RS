@@ -1919,20 +1919,20 @@ impl StoreService {
     }
 
     /// Takes back what the marker says of literals, before a commit over `base` that equates two is
-    /// logged: a failure fails the commit.
+    /// logged: a failure fails the commit. A marker that was removed stays so.
     pub(crate) fn literals_equated(
         &self,
         writer: nrese_engine::WriterHeld<'_>,
         base: &Snapshot,
     ) -> StoreResult<()> {
-        match Certificate::record(base).filter(|c| c.exact && c.state.literals_clear) {
-            Some(record) => {
-                let mut state = record.state.clone();
-                state.literals_clear = false;
-                self.record_reasoning(writer, &state)
-            }
-            None => Ok(()),
-        }
+        let marked = self.marker.load(std::sync::atomic::Ordering::Acquire);
+        let record = Certificate::record(base).filter(|c| c.exact && c.state.literals_clear);
+        let Some(record) = record.filter(|_| marked) else {
+            return Ok(());
+        };
+        let mut state = record.state.clone();
+        state.literals_clear = false;
+        self.record_reasoning(writer, &state)
     }
 
     /// Writes the marker for the inferred stack just published with `state`'s record, still
@@ -4390,7 +4390,7 @@ impl StoreService {
         // publication that fails installs nothing, so there is nothing to put back.
         let state = crate::ReasoningState {
             undecided,
-            literals_clear: !closure.literal_equality && self.engine.is_raised(),
+            literals_clear: !closure.literal_equality,
             ..crate::ReasoningState::of_with(
                 rules,
                 self.config.hide_unnamed_classes,
