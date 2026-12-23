@@ -407,6 +407,8 @@ impl crate::StoreService {
                 "the proof search stopped before proving minimality and verification".to_owned(),
             );
         }
+        // An axiom the engines don't read may do alone what the set is found to need.
+        let minimal = justification.minimal && doubt.is_none();
         if let Some(why) = doubt {
             status.incomplete("dl", why);
         }
@@ -419,7 +421,7 @@ impl crate::StoreService {
         );
         Ok(Some(DlExplanation {
             axioms: explained(&ontology, &justification, &decode, &snapshot),
-            minimal: justification.minimal,
+            minimal,
             verified: justification.verified,
             tests: justification.tests,
             micros: started.elapsed().as_micros() as u64,
