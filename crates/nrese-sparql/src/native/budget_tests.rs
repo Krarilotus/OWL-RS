@@ -948,7 +948,7 @@ fn a_limit_over_several_patterns_leaves_nothing_charged() {
         let ctx = Context::new(&snapshot, &options, None, None);
         let before = ctx.budget.used();
         let answer = ctx.eval(&pattern).ok().expect("room");
-        assert!(answer.table.len() >= given, "the limit's rows");
+        assert_eq!(answer.table.len(), given, "{text}: the limit's rows");
         ctx.consumed(answer);
         let held = ctx.budget.used() as i64 - before as i64;
         assert_eq!(
@@ -959,6 +959,63 @@ fn a_limit_over_several_patterns_leaves_nothing_charged() {
             ROWS * 2 * 8
         );
     }
+}
+
+/// Spec: a small LIMIT whose first rows bring too few reads the first pattern whole with nothing
+/// of them held but the rows they gave. That read takes twice the pattern's bytes for a moment
+/// (asserted and inferred statements, merged); with room for that and little more the query
+/// answers. Here the first subject has 4,000 partners, none of which its filter keeps, and the
+/// ten rows come from subjects behind the first 64.
+#[test]
+fn a_limit_that_reads_the_whole_after_its_first_rows_has_let_them_go() {
+    use nrese_sparql_syntax::Query;
+    const ROWS: usize = 20_000;
+    let mut statements = vec![];
+    for i in 0..ROWS {
+        statements.push((format!("s{i}"), "p", format!("a{i}")));
+    }
+    for i in 0..4_000 {
+        statements.push(("s0".to_owned(), "q", format!("b{i}")));
+    }
+    for i in 65..75 {
+        statements.push((format!("s{i}"), "q", format!("a{i}")));
+    }
+    for i in 0..ROWS {
+        statements.push((format!("z{i}"), "q", "b".to_owned()));
+    }
+    let engine = default_store([]);
+    let mut tx = engine.transaction();
+    for (i, (s, p, o)) in statements.iter().enumerate() {
+        // Half of the first pattern is inferred.
+        if *p == "p" && i % 2 == 1 {
+            let [s, p, o] =
+                [s.as_str(), *p, o.as_str()].map(|name| tx.intern(node(name).as_ref().into()));
+            assert!(tx.insert_inferred(nrese_engine::EncodedTriple::new(s, p, o)));
+        } else {
+            let quad = Quad::new(node(s), node(p), node(o), GraphName::DefaultGraph);
+            tx.insert(quad.as_ref());
+        }
+    }
+    tx.commit().unwrap();
+    engine.compact();
+    let snapshot = engine.snapshot();
+    let text = "SELECT * WHERE { ?s <urn:p> ?a . ?s <urn:q> ?b FILTER(sameTerm(?a, ?b)) } LIMIT 10";
+    let Query::Select { pattern, .. } = SparqlParser::new().parse_query(text).unwrap() else {
+        panic!("a SELECT")
+    };
+    let whole = 2 * ROWS * 2 * 8;
+    let limit = own_bytes(&snapshot) + whole + (32 << 10);
+    let mut options = QueryOptions {
+        index_joins: Some(true),
+        ..QueryOptions::default()
+    };
+    options.resources.memory = Envelope::new(Some(limit), None);
+    let ctx = Context::new(&snapshot, &options, None, None);
+    let found = match ctx.eval(&pattern).map_err(QueryEvaluationError::from) {
+        Ok(answer) => Ok(answer.table.len()),
+        Err(error) => Err(error.to_string()),
+    };
+    assert_eq!(found, Ok(10), "within {limit} bytes");
 }
 
 /// Spec (D16-579): the same LIMIT's morsels hold no more than they are charged at any moment

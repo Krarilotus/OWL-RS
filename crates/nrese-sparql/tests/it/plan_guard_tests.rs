@@ -292,7 +292,131 @@ fn a_small_limit_reads_a_few_rows_of_the_first_pattern() {
         };
         assert_eq!(rows("scan"), Some(scanned), "{query}: {steps:#?}");
         assert_eq!(rows("limit pushdown"), Some(read), "{query}: {steps:#?}");
+        // The rows of a pattern that wasn't read whole are an estimate.
+        let of = if scanned < 3000 {
+            "of about 3000 rows"
+        } else {
+            "of 3000 rows"
+        };
+        assert!(
+            steps.iter().any(|s| s.detail.contains(of)),
+            "{query}: {steps:#?}"
+        );
     }
+}
+
+/// Without being told to probe: where each pattern has more than 98,304 statements (three first
+/// morsels of 1,024 rows, 32 statements a probe), a small LIMIT reads 64 rows of the first; where
+/// one has 98,304, it reads that pattern whole.
+#[test]
+fn a_small_limit_reads_a_few_rows_of_a_large_pattern() {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let mut tx = engine.transaction();
+    for i in 0..98_305 {
+        for (p, held) in [("above", true), ("at", i > 0)] {
+            if held {
+                let node = ex(&format!("n{i}"));
+                tx.insert(Quad::new(node, ex(p), ex("x"), GraphName::DefaultGraph).as_ref());
+            }
+        }
+    }
+    tx.commit().unwrap();
+    for (other, scanned) in [("above", 64), ("at", 98_304)] {
+        let query = format!("SELECT * WHERE {{ ?s e:above ?o . ?s e:{other} ?x }} LIMIT 10");
+        let steps = steps(&engine, &query);
+        let scan = steps.iter().find(|s| s.operator == "scan");
+        assert_eq!(scan.map(|s| s.rows), Some(scanned), "{query}: {steps:#?}");
+    }
+}
+
+/// The first pattern's first rows are not read alone where finding them may take the whole
+/// pattern (a variable that repeats, a merge of listed graphs, which skips the others'), or where
+/// joining them reads another pattern whole (no variable shared with one before it).
+#[test]
+fn a_small_limit_reads_the_first_pattern_once_where_a_few_rows_cost_as_much() {
+    let engine = engine();
+    let mut tx = engine.transaction();
+    for i in 0..300 {
+        let node = ex(&format!("n{i}"));
+        tx.insert(
+            Quad::new(
+                node.clone(),
+                ex("same"),
+                node.clone(),
+                GraphName::DefaultGraph,
+            )
+            .as_ref(),
+        );
+        for graph in ["g1", "g2"] {
+            for p in ["name", "sort"] {
+                tx.insert(Quad::new(node.clone(), ex(p), ex("x"), ex(graph)).as_ref());
+            }
+        }
+    }
+    tx.commit().unwrap();
+    let named = "?s e:name ?o . ?s e:sort ?k";
+    for (from, body, union_default_graph, scanned) in [
+        ("", "?s e:same ?s . ?s e:kind ?k", false, 300),
+        ("FROM e:g1 FROM e:g2", named, false, 300),
+        // The merge of all graphs skips only copies, which stand together.
+        ("", named, true, 64),
+        ("", "?s e:label ?o . ?t e:knows ?u", false, 3000),
+    ] {
+        let text = format!("PREFIX e: <{EX}> SELECT * {from} WHERE {{ {body} }} LIMIT 5");
+        let query = SparqlParser::new().parse_query(&text).unwrap();
+        let options = QueryOptions {
+            index_joins: Some(true),
+            union_default_graph,
+            ..QueryOptions::default()
+        };
+        let steps = explain_query(&engine.snapshot(), &query, &options)
+            .unwrap()
+            .steps;
+        let scan = steps.iter().find(|s| s.operator == "scan");
+        assert_eq!(scan.map(|s| s.rows), Some(scanned), "{text}: {steps:#?}");
+    }
+}
+
+/// Where the first rows bring too few, EXPLAIN shows the read of the whole pattern as a scan of
+/// its own, with the rows it read, before the filter over them.
+#[test]
+fn a_pattern_read_whole_after_its_first_rows_is_explained() {
+    let engine = engine();
+    let mut tx = engine.transaction();
+    for i in 0..3010 {
+        // The last ten nodes, and 3,000 others.
+        let node = ex(&match i {
+            0..10 => format!("n{}", 2990 + i),
+            _ => format!("m{i}"),
+        });
+        tx.insert(Quad::new(node, ex("late"), ex("x"), GraphName::DefaultGraph).as_ref());
+    }
+    tx.commit().unwrap();
+    let text = format!(
+        "PREFIX e: <{EX}> SELECT * WHERE {{ ?s e:label ?l . ?s e:late ?x FILTER(?s != e:n0) }} LIMIT 10"
+    );
+    let query = SparqlParser::new().parse_query(&text).unwrap();
+    let options = QueryOptions {
+        index_joins: Some(true),
+        ..QueryOptions::default()
+    };
+    let steps = explain_query(&engine.snapshot(), &query, &options)
+        .unwrap()
+        .steps;
+    // From the first scan on: the operators around the joins stand before it.
+    let read: Vec<(&str, u64)> = steps
+        .iter()
+        .skip_while(|s| s.operator != "scan")
+        .filter(|s| ["scan", "filter"].contains(&s.operator.as_str()))
+        .map(|s| (s.operator.as_str(), s.rows))
+        .collect();
+    let expected = [
+        ("scan", 64),
+        ("filter", 63),
+        ("scan", 3000),
+        ("filter", 2999),
+    ];
+    assert_eq!(read, expected, "{steps:#?}");
 }
 
 /// A LIMIT without ORDER BY computes an expression, and reads a pattern under an OPTIONAL, for

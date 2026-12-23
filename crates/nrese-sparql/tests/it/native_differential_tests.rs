@@ -1602,8 +1602,10 @@ fn limits_stop_early_with_rows_of_the_full_result() {
         for quad in &quads {
             tx.insert(quad.as_ref());
         }
-        // Of the first 9,000 only the last 1,000 have a partner in the larger pattern.
-        for (p, held) in [("early", i < 9_000), ("late", i >= 8_000)] {
+        // Of the first 9,000 only the last 1,000 have a partner in the larger pattern, and in
+        // another only three: one among the first rows, two at the end.
+        let few = i == 3 || i >= 8_998;
+        for (p, held) in [("early", i < 9_000), ("late", i >= 8_000), ("few", few)] {
             if held {
                 let quad = Quad::new(s.clone(), ex(p), ex("x"), GraphName::DefaultGraph);
                 tx.insert(quad.as_ref());
@@ -1627,6 +1629,7 @@ fn limits_stop_early_with_rows_of_the_full_result() {
         format!("?s <{EX}type> ?c ; <{EX}link> ?t . ?t <{EX}value> ?v FILTER(?v > 500)"),
         format!("?s <{EX}value> ?v ; <{EX}link> ?t FILTER(?v < 3)"),
         format!("?s <{EX}early> ?a . ?s <{EX}late> ?b"),
+        format!("?s <{EX}early> ?a . ?s <{EX}few> ?b"),
         format!("?s <{EX}early> ?a . ?s <{EX}late> ?b FILTER(STR(?s) > \"{EX}s85\")"),
         format!("?s <{EX}type> ?c ; <{EX}value> ?v OPTIONAL {{ ?s <{EX}extra> ?t }}"),
         format!(
