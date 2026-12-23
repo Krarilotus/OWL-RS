@@ -248,8 +248,7 @@ pub struct OntologyData<A: ?Sized> {
     /// it and read sequences the graph doesn't write.
     pub list_cell_outside: Option<Term>,
     /// The anonymous individuals whose blank node also describes a class, a data range or an
-    /// inverse property an axiom names: as punned as a name that is both
-    /// ([`crate::profile::punned`]). Sorted.
+    /// inverse property an axiom names: as punned as a name that is both. Sorted.
     pub described_individuals: Vec<Term>,
     /// The text a reader is told of each term a QL hazard may name, by id ([`QlTerms::text`],
     /// [`UNREADABLE`]); none for a blank node. By it the QL hazards choose which term a reason

@@ -946,7 +946,7 @@
             "description": "For a rejected commit (type `reasoner-reject`, `rule-reject`, `undecided-reject`,\n`shacl-reject` or `commit-reject`): the rule or constraint and any statements shown. For\n`shacl-reject`, the first listed result's component and focus node, with an empty evidence list."
           },
           "request_id": {
-            "description": "The request's id, as in the `x-request-id` header and the server's log.",
+            "description": "The request's id, as in the `x-request-id` header; a 500 is in the server's log under it.",
             "type": [
               "string",
               "null"

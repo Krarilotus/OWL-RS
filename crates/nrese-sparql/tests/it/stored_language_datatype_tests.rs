@@ -24,7 +24,10 @@ fn stored(datatype: NamedNodeRef<'_>) -> Term {
 /// `<urn:s0>` to `<urn:s3>` with the value `"x"`: of each language datatype without a tag, as
 /// a string, and tagged.
 fn engine() -> Engine {
-    let engine = Engine::new(EngineConfig::default()).unwrap();
+    filled(Engine::new(EngineConfig::default()).unwrap())
+}
+
+fn filled(engine: Engine) -> Engine {
     let mut tx = engine.transaction();
     let values = [
         stored(rdf::LANG_STRING),
@@ -250,4 +253,35 @@ fn a_copied_literal_needs_the_graphs_right() {
             assert_eq!(statements(&engine), before, "{graph}");
         }
     }
+}
+
+/// Spec: a commit logs as deleted only statements the store held, so a store opened again from
+/// its log is what it was, however its stored literals were changed: moved onto a plain string
+/// that is there already (two statements become one), deleted, or not found by a `DELETE DATA`
+/// of the plain string, which is another literal.
+#[test]
+fn a_store_whose_stored_literals_changed_opens_from_its_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || Engine::open(dir.path(), EngineConfig::default()).unwrap();
+    let mut held = statements(&filled(open()));
+    for (update, left) in [
+        ("DELETE DATA { <urn:s0> <urn:p> \"x\" }", 4),
+        ("INSERT DATA { <urn:s0> <urn:p> \"x\" }", 5),
+        (
+            "DELETE { ?s ?p ?o } INSERT { ?s ?p ?o } WHERE { ?s ?p ?o }",
+            4,
+        ),
+        ("DELETE WHERE { ?s ?p ?o }", 0),
+        ("DELETE DATA { <urn:s0> <urn:p> \"x\" }", 0),
+    ] {
+        let engine = open();
+        assert_eq!(statements(&engine), held, "opened before {update}");
+        let parsed = SparqlParser::new().parse_update(update).unwrap();
+        let mut tx = engine.transaction();
+        apply_update(&mut tx, &parsed, &UpdateOptions::default()).expect(update);
+        tx.commit().unwrap();
+        held = statements(&engine);
+        assert_eq!(held.len(), left, "{update}: {held:?}");
+    }
+    assert_eq!(statements(&open()), held, "opened at the end");
 }

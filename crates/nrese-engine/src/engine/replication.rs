@@ -241,7 +241,9 @@ impl Engine {
     /// was. Then the first record this engine doesn't have must start the dictionary where
     /// its published version ends: an answer that doesn't is refused
     /// ([`EngineError::LogMismatch`]) with the engine as it was, and the replica starts again
-    /// from an image. Then the batch's dictionary entries are restored at once, all or none,
+    /// from an image. Then no record this engine doesn't have may delete more statements than
+    /// its stack then holds (refused as corruption, the engine as it was). Then the batch's
+    /// dictionary entries are restored at once, all or none,
     /// each checked as `Dictionary::restore_key` takes one (an entry this dictionary holds
     /// must be the same key; refused as corruption, the engine as it was). Then the records
     /// are published one by one. `stop` is checked before each:
@@ -304,6 +306,17 @@ impl Engine {
                  ends at {published}",
                 next.revision, next.dictionary_start
             )));
+        }
+        // A primary's record deletes only what is there: checked before anything is logged.
+        let counts = LogCounts::of(&shared.versions.load());
+        let mut held = [counts.quads, counts.inferred];
+        for record in records.iter().filter(|record| record.revision > reached) {
+            held = record.counts_after(held).ok_or_else(|| {
+                EngineError::Corruption(format!(
+                    "a replicated batch has record {} deleting more statements than there are",
+                    record.revision
+                ))
+            })?;
         }
         shared
             .dictionary
@@ -1363,6 +1376,159 @@ mod tests {
                     .filter(|(_, decoded)| decoded.is_none())
                     .map(|(quad, _)| format!("{row}: {quad:?} doesn't decode")),
             );
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Spec: an answer in which a record deletes more statements than its stack then holds is
+    /// refused as such (`EngineError::Corruption`, an error retried), before anything is applied:
+    /// the replica's revision, statements and dictionary are as they were, it opens again, and
+    /// it then takes the answer as the log has it. Each stack counts by itself: an inferred
+    /// deletion with no inference held; three stated deletions with two statements; an inferred
+    /// deletion in the answer's second record. Every id is one the record may name. Guards (pass
+    /// before the check too): a record deletes what the record before it inserted, stated and
+    /// inferred; and an answer that deletes the replica's only statement, taken twice, the
+    /// second time skipped. Every row is checked.
+    #[test]
+    fn a_record_deleting_more_than_there_is_is_corruption() {
+        use crate::{EncodedQuad, EncodedTriple};
+        type Answer = (Vec<u8>, super::LogExpectation);
+        let (primary, image) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let batch = primary_and_image(primary.path(), image.path());
+        // The answer after revision 1, its records edited.
+        let answer = |edit: &dyn Fn(&mut Vec<super::CommitRecord>)| -> Answer {
+            let mut records = decoded(&batch.frames);
+            edit(&mut records);
+            let expected = super::LogExpectation {
+                records: records.len() as u64,
+                last: 1 + records.len() as u64,
+                terms: None,
+                ..batch.expectation(1)
+            };
+            (encoded(&records), expected)
+        };
+        let first = decoded(&batch.frames)[0].inserts[0];
+        let triple = EncodedTriple::from(first);
+        // Three more statements of the first record's terms, none of them held.
+        let [s, p, o] = [first.subject, first.predicate, first.object];
+        let absent = [[p, p, s], [o, p, s], [o, p, p]]
+            .map(|[s, p, o]| EncodedQuad::new(s, p, o, first.graph));
+        let stop = nrese_exec::stop::StopSource::none();
+        let open = |dir: &std::path::Path| {
+            let config = EngineConfig {
+                replica: true,
+                ..durable()
+            };
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                Engine::open(dir, config).unwrap()
+            }))
+            .ok()
+        };
+        let apply = |replica: &Engine, (frames, expected): &Answer| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                replica.apply_log(frames, expected, &stop)
+            }))
+            .unwrap_or_else(|_| Err(EngineError::Configuration("panicked".to_owned())))
+        };
+        let held = |replica: &Engine| {
+            let stats = replica.stats();
+            (
+                stats.revision,
+                stats.quads,
+                stats.inferred,
+                stats.dictionary.terms,
+            )
+        };
+        let right = answer(&|_| {});
+        let refused = [
+            (
+                "an inferred deletion, no inference held",
+                answer(&|records| records[0].inferred_deletes.push(triple)),
+            ),
+            (
+                "three stated deletions, two statements",
+                answer(&|records| records[0].deletes.extend(absent)),
+            ),
+            (
+                "an inferred deletion in the second record",
+                answer(&|records| records[1].inferred_deletes.push(triple)),
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (row, malformed) in &refused {
+            let dir = tempfile::tempdir().unwrap();
+            copy_dir(image.path(), dir.path());
+            let replica = open(dir.path()).expect("the image opens");
+            let before = held(&replica);
+            let result = apply(&replica, malformed);
+            if !matches!(result, Err(EngineError::Corruption(_))) {
+                wrong.push(format!("{row}: {result:?}"));
+            }
+            if held(&replica) != before {
+                wrong.push(format!("{row}: {before:?} became {:?}", held(&replica)));
+            }
+            drop(replica);
+            let Some(replica) = open(dir.path()) else {
+                wrong.push(format!("{row}: the replica doesn't open again"));
+                continue;
+            };
+            if held(&replica) != before {
+                wrong.push(format!("{row}: opened again, {:?}", held(&replica)));
+            }
+            let result = apply(&replica, &right);
+            let whole = super::Applied {
+                revision: 4,
+                stopped: false,
+            };
+            if !matches!(result, Ok(applied) if applied == whole) || held(&replica) != (4, 4, 0, 6)
+            {
+                wrong.push(format!(
+                    "{row}, then the right answer: {result:?}, {:?}",
+                    held(&replica)
+                ));
+            }
+        }
+        let copy = tempfile::tempdir().unwrap();
+        copy_dir(image.path(), copy.path());
+        let only = open(copy.path())
+            .expect("the image opens")
+            .snapshot()
+            .quads_for_pattern(&crate::QuadPattern::all())
+            .next()
+            .expect("the image's statement");
+        let applies = [
+            (
+                "deletions of what the record before inserted",
+                answer(&|records| {
+                    records[0].inferred_inserts.push(absent[0].into());
+                    records[1].inferred_deletes.push(absent[0].into());
+                    records[1].deletes.push(first);
+                }),
+                (4, 3, 0, 6),
+            ),
+            (
+                "the only statement deleted, the answer taken twice",
+                answer(&|records| {
+                    records.truncate(1);
+                    records[0].inserts.clear();
+                    records[0].deletes.push(only);
+                }),
+                (2, 0, 0, 4),
+            ),
+        ];
+        for (row, answer, after) in &applies {
+            let dir = tempfile::tempdir().unwrap();
+            copy_dir(image.path(), dir.path());
+            let replica = open(dir.path()).expect("the image opens");
+            for time in ["first", "second"] {
+                let result = apply(&replica, answer);
+                if result.is_err() || held(&replica) != *after {
+                    wrong.push(format!(
+                        "{row}, the {time} time: {result:?}, {:?}",
+                        held(&replica)
+                    ));
+                }
+            }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
     }

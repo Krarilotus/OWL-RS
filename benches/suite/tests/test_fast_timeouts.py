@@ -72,7 +72,7 @@ class CaseTimeouts(unittest.TestCase):
         scratch = f"{fast.VOLUME_SCRATCH}/timeout-contract"
         for call in calls[:3]:
             shell = call.args[2][-1]
-            self.assertTrue(shell.startswith(f"rm -rf {scratch} && mkdir -p {scratch} && "), shell)
+            self.assertTrue(shell.startswith(f"rm -rf '{scratch}' && mkdir -p '{scratch}' && "), shell)
             self.assertIn(f"'{scratch}/store'", shell)
         self.assertEqual(len(calls), 4)  # three processes, then the scratch removed
         self.assertEqual(calls[-1].args[2], ["rm", "-rf", scratch])
