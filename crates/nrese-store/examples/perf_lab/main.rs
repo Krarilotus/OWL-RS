@@ -75,7 +75,8 @@
 //!   `--then-commits FILE` (repeatable) measures the query set again on a store that took
 //!   commits: after the measurement above, FILE's updates are applied, one commit per line, and
 //!   every query measured as `NAME@STEM` (FILE's stem); a second file goes on from there. The
-//!   report's `states` tell what each measurement ran on (`modes::State`).
+//!   report's `states` tell what each measurement ran on (`modes::State`). `--after-only` leaves
+//!   out the first measurement, on the loaded store.
 //!   `--cache-bytes N` gives the store a result cache (0, the lab's default: none; `default`: the
 //!   one a store has that sets none). `--cache-hits` reports what it answered in each query's
 //!   measured runs (`cache_hits`). The reading walks the whole cache just before them, outside
@@ -89,7 +90,8 @@
 //!   writes the store's statements, inferred ones included, as N-Triples (the closure the
 //!   stores without reasoning load). `--canonicalize` canonicalises blank nodes.
 //!   `--parse-turtle FILE` parses a Turtle file `--runs` times on one thread, nothing stored
-//!   (the Turtle parser alone); `--split-turtle FILE:PARTS` cuts it into up to PARTS chunks
+//!   (the Turtle parser alone); `--read FILE` reads a file of any format as a bulk load reads
+//!   Binary RDF or RDF/XML; `--split-turtle FILE:PARTS` cuts a Turtle file into up to PARTS chunks
 //!   as bulk load does, nothing parsed (the skim alone). The file comes first: the native
 //!   bench runtime maps a container path only at the start of a word.
 //!   `--prepare-vector-graph 64:cosine` synchronously prepares that vector space before
@@ -482,6 +484,7 @@ struct Args {
     commits: Option<PathBuf>,
     first_read: bool,
     then_commits: Vec<PathBuf>,
+    after_only: bool,
     readers: usize,
     clients: Vec<usize>,
     cache_bytes: usize,
@@ -497,6 +500,7 @@ struct Args {
     parse_only: bool,
     kernel: Option<String>,
     parse_turtle: Option<PathBuf>,
+    read: Option<PathBuf>,
     split_turtle: Option<(usize, PathBuf)>,
     replication: Option<String>,
     replication_probe: bool,
@@ -547,6 +551,7 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
         commits: None,
         first_read: false,
         then_commits: Vec::new(),
+        after_only: false,
         readers: 0,
         clients: Vec::new(),
         cache_bytes: 0,
@@ -561,6 +566,7 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
         parse_only: false,
         kernel: None,
         parse_turtle: None,
+        read: None,
         split_turtle: None,
         replication: None,
         replication_probe: false,
@@ -632,6 +638,7 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
             "--commits" => args.commits = Some(value()?.into()),
             "--first-read" => args.first_read = true,
             "--then-commits" => args.then_commits.push(value()?.into()),
+            "--after-only" => args.after_only = true,
             "--readers" => {
                 args.readers = value()?.parse().map_err(|e| format!("--readers: {e}"))?
             }
@@ -671,6 +678,7 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
             "--parse-only" => args.parse_only = true,
             "--kernel" => args.kernel = Some(value()?),
             "--parse-turtle" => args.parse_turtle = Some(value()?.into()),
+            "--read" => args.read = Some(value()?.into()),
             "--split-turtle" => {
                 let spec = value()?;
                 let (file, parts) = spec
@@ -1505,6 +1513,12 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
             .push(("parse_turtle", modes::parse_turtle(file, args.runs)?));
         return Ok(());
     }
+    if let Some(file) = &args.read {
+        report
+            .sections
+            .push(("read", modes::read(file, args.runs)?));
+        return Ok(());
+    }
     if let Some((parts, file)) = &args.split_turtle {
         report.sections.push((
             "split_turtle",
@@ -1985,6 +1999,9 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
                 &args.then_commits[round - 1],
             )?);
         }
+        if round == 0 && args.after_only {
+            continue;
+        }
         let query = file.file_stem().unwrap().to_string_lossy().into_owned();
         let name = match round {
             0 => query.clone(),
@@ -2235,6 +2252,19 @@ mod results_tests {
             let state = (state, &states[state]["runs"], &states[state]["removed"]);
             assert_eq!(state, (state.0, &runs.into(), &removed.into()));
         }
+    }
+
+    /// Spec: with `--after-only` the queries never run on the loaded store, whose answer may need
+    /// more than the one after the commits; what came before each measurement is told all the same.
+    #[test]
+    fn after_only_leaves_the_loaded_store_unmeasured() {
+        let one = [("one", "INSERT DATA { <e:n0> <e:p> <e:o> }\n")];
+        let (ended, queries, states) = lab("after-only", &[LOADED], &["--after-only"], &one);
+        assert_eq!(ended, Ok(()));
+        let rows: Vec<_> = queries.iter().map(|q| (&q["name"], &q["rows"])).collect();
+        assert_eq!(rows, [(&"q@one".into(), &101.into())]);
+        let runs = [&states["loaded"]["runs"], &states["one"]["runs"]];
+        assert_eq!(runs, [&serde_json::json!(1), &serde_json::json!(2)]);
     }
 
     /// Spec: a state is what its commits made it, so a refused one ends the run.
