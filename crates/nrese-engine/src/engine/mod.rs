@@ -1225,6 +1225,11 @@ impl Engine {
         Ok(engine)
     }
 
+    /// Whether the store is raised ([`crate::StoreFormat`]).
+    pub fn is_raised(&self) -> bool {
+        self.inner.shared.dictionary.raised()
+    }
+
     /// Whether the store holds language strings without a language that keep it from being raised
     /// ([`crate::StoreFormat::Raised`]): once they are plain strings, the next open raises it.
     pub fn needs_conversion(&self) -> bool {

@@ -36,6 +36,10 @@ pub struct ReasoningState {
     /// is current only for data that doesn't equate `rdf:nil` with another term, so only a
     /// store whose data does rebuilds, once.
     pub nil_lists: bool,
+    /// The rules have equated no literal with another term, from the rebuild that wrote this
+    /// on: a commit that equates two takes it back before it is logged. Only a raised store's
+    /// marker says so: a version before leaves a line it doesn't know.
+    pub literals_clear: bool,
 }
 
 /// Whether the stored data is consistent under the configured ruleset.
@@ -195,6 +199,7 @@ impl ReasoningState {
             undecided: None,
             compact_equality,
             nil_lists: !compact_equality,
+            literals_clear: false,
         }
     }
 
@@ -249,6 +254,9 @@ impl ReasoningState {
         if self.nil_lists {
             text.push_str("lists nil-class\n");
         }
+        if self.literals_clear {
+            text.push_str("literals clear\n");
+        }
         text
     }
 
@@ -257,7 +265,7 @@ impl ReasoningState {
     /// then rematerialises once).
     pub(crate) fn from_text(text: &str) -> Option<Self> {
         let (mut ruleset, mut fingerprint, mut violations) = (None, None, None);
-        let (mut compact_equality, mut nil_lists) = (false, false);
+        let (mut compact_equality, mut nil_lists, mut literals_clear) = (false, false, false);
         for line in text.lines() {
             let (key, value) = line.split_once(' ')?;
             match key {
@@ -266,6 +274,7 @@ impl ReasoningState {
                 "violations" => violations = value.parse().ok(),
                 "equality" if value == "compact" => compact_equality = true,
                 "lists" if value == "nil-class" => nil_lists = true,
+                "literals" if value == "clear" => literals_clear = true,
                 _ => return None,
             }
         }
@@ -276,6 +285,7 @@ impl ReasoningState {
             undecided: None,
             compact_equality,
             nil_lists,
+            literals_clear,
         })
     }
 }
