@@ -36,6 +36,7 @@ use quick_xml::events::{BytesStart, Event};
 
 use crate::blank::BlankNodes;
 use crate::error::{RdfParseError, RdfSyntaxError, TextPosition};
+use crate::repair::LanguageStrings;
 
 const RDF: &str = rdf::NAMESPACE;
 const XML: &str = "http://www.w3.org/XML/1998/namespace";
@@ -47,6 +48,7 @@ pub(crate) struct RdfXmlSettings {
     pub(crate) base: Option<Iri<String>>,
     pub(crate) blank_nodes: BlankNodes,
     pub(crate) unchecked: bool,
+    pub(crate) language_strings: LanguageStrings,
     /// After a syntax error, go on after the outermost node element it is in
     /// ([`crate::RdfParser::recovering`]).
     pub(crate) recover: bool,
@@ -302,8 +304,13 @@ impl<R: BufRead> RdfXmlParser<R> {
         true
     }
 
+    /// The byte reached: past the element the current quad came from.
+    pub(crate) fn offset(&self) -> u64 {
+        self.reader.buffer_position()
+    }
+
     fn error(&self, message: impl Into<String>) -> RdfParseError {
-        let offset = self.reader.buffer_position();
+        let offset = self.offset();
         let at = TextPosition {
             line: 0,
             column: 0,
@@ -1208,8 +1215,8 @@ impl<R: BufRead> RdfXmlParser<R> {
                 Some("nodeID") => node_id = Some(self.labelled(&attribute.value)?),
                 Some("datatype") => {
                     let iri = self.resolve(&attribute.value)?;
-                    datatype =
-                        Some(Datatype::new(iri).map_err(|error| self.error(error.to_string()))?);
+                    let checked = self.settings.language_strings.datatype(iri);
+                    datatype = Some(checked.map_err(|error| self.error(error.to_string()))?);
                 }
                 Some("type") => properties.push((
                     rdf::TYPE.into_owned(),

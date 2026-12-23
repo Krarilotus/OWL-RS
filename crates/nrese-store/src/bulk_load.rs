@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
-use nrese_engine::{BulkLoad, BulkMode, Engine, memory};
+use nrese_engine::{BulkLoad, BulkMode, Engine, ReadModel, memory};
 use nrese_rdf::{BlankNode, GraphName, NamedOrBlankNode, Quad, Term};
 use nrese_rdf_io::{RdfFormat, RdfParseError, RdfParser};
 use rayon::prelude::*;
@@ -35,6 +35,7 @@ use crate::error::{StoreError, StoreResult};
 use crate::graph_store::GraphTarget;
 use crate::quarantine::{Collector, InvalidStatements, LoadFile, Quarantine, QuarantinedStatement};
 use crate::rdf_io::file_base_iri;
+use crate::repairs::{Repaired, Repairs};
 use crate::{Publication, RecordPublication, WriteEffect};
 
 /// Quads per interning batch: large enough to amortise the dictionary lock, small enough
@@ -73,6 +74,13 @@ pub struct BulkLoadReport {
     /// Asserted quads added and removed.
     pub inserted: u64,
     pub deleted: u64,
+    /// Of the quads parsed, those that were the same as another one: of the files, or, adding
+    /// to a store, one it held.
+    pub merged: u64,
+    /// Asserted quads the store holds after the load: the others parsed and, adding to a
+    /// store, what it held.
+    pub quad_count: u64,
+    pub repaired: Repaired,
     /// Statements quarantined for syntax errors ([`crate::quarantine`]).
     pub quarantined: u64,
     /// The load's id in the quarantine, if it quarantined any.
@@ -241,7 +249,8 @@ pub(crate) fn bulk_load(
             ),
         ),
     };
-    let mut parsed = 0;
+    let (mut parsed, mut quad_count) = (0, 0);
+    let repairs = Repairs::default();
     // Chunks are numbered in input order over all files, from 1 (the engine's own `add`
     // numbers chunk 0): new terms take their ids in the order they first occur.
     let mut next_chunk = 1;
@@ -256,7 +265,16 @@ pub(crate) fn bulk_load(
         let skipping = collector
             .as_ref()
             .map(|collector| Skipping { collector, file });
-        let quads = source.load_into(&load, &mut next_chunk, &graph, &blank_nodes, skipping)?;
+        let set = |parser| {
+            let name = format!("{}, ", source.path.display());
+            let parser = repairs.of(parser, request.replace, &name);
+            match skipping {
+                Some(_) => parser.recovering(),
+                None => parser,
+            }
+        };
+        let quads =
+            source.load_into(&load, &mut next_chunk, &graph, &blank_nodes, set, skipping)?;
         parsed += quads;
         progress.parsed.fetch_add(quads, Ordering::Relaxed);
         progress.files_done.fetch_add(1, Ordering::Relaxed);
@@ -278,6 +296,7 @@ pub(crate) fn bulk_load(
     let summary = prepared
         .and_then(|load| {
             let certificate = load.snapshot().certificate().cloned();
+            quad_count = load.snapshot().len_in(ReadModel::Asserted);
             load.adopt(certificate)
         })
         .map(|finished| finished.summary());
@@ -312,6 +331,12 @@ pub(crate) fn bulk_load(
         parsed,
         inserted: summary.inserted,
         deleted: summary.deleted,
+        merged: match request.replace {
+            true => parsed - quad_count,
+            false => parsed - summary.inserted,
+        },
+        quad_count,
+        repaired: repairs.finish("the load"),
         quarantined: quarantined.count,
         load: quarantined.load,
         examples: quarantined.examples,
@@ -339,20 +364,17 @@ impl<'a> Source<'a> {
         Ok(Self { path, format })
     }
 
-    /// Parses the file into `load`, its chunks numbered from `next_chunk` on (which moves
-    /// past them); returns the number of quads parsed.
+    /// Parses the file into `load` with a parser `set` up, its chunks numbered from
+    /// `next_chunk` on (which moves past them); returns the number of quads parsed.
     fn load_into(
         &self,
         load: &BulkLoad<'_>,
         next_chunk: &mut u32,
         graph: &GraphName,
         blank_nodes: &BlankNodeScope,
+        set: impl Fn(RdfParser) -> RdfParser,
         skipping: Option<Skipping<'_, '_>>,
     ) -> StoreResult<u64> {
-        let recovering = |parser: RdfParser| match skipping {
-            Some(_) => parser.recovering(),
-            None => parser,
-        };
         match self.format {
             // Split exactly (Turtle and TriG at statement ends, by a skim of the file) and
             // parsed on its lanes, a thread each.
@@ -368,8 +390,7 @@ impl<'a> Source<'a> {
                     true => parser,
                     false => parser.with_default_graph(graph.clone()),
                 };
-                let chunks =
-                    recovering(parser).split_file_for_parallel_parsing(self.path, parts)?;
+                let chunks = set(parser).split_file_for_parallel_parsing(self.path, parts)?;
                 let first = *next_chunk;
                 *next_chunk += u32::try_from(chunks.len()).expect("fewer than 2^32 chunks");
                 chunks
@@ -389,7 +410,7 @@ impl<'a> Source<'a> {
                     true => parser,
                     false => parser.with_default_graph(graph.clone()),
                 };
-                let quads = recovering(parser).for_reader(BufReader::new(File::open(self.path)?));
+                let quads = set(parser).for_reader(BufReader::new(File::open(self.path)?));
                 // Parse here, intern on the pool; one chunk, its batches in order.
                 let chunk = *next_chunk;
                 *next_chunk += 1;

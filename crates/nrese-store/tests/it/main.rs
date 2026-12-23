@@ -34,6 +34,7 @@ mod language_datatype_tests;
 mod literal_equality_status_tests;
 mod mutation_pipeline_tests;
 mod mutation_safety_tests;
+mod old_file_tests;
 mod ql_assertion_tests;
 mod ql_consistency_cases_tests;
 mod ql_consistency_setting_tests;

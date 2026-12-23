@@ -28,6 +28,7 @@ mod import_rules_change_tests;
 mod lifecycle_tests;
 mod list_limit_tests;
 mod maintenance_tests;
+mod old_file_tests;
 mod openapi_tests;
 mod packaging_tests;
 mod point_in_time_restore_tests;

@@ -150,7 +150,7 @@ impl<'a, R: Read> Lines<'a, R> {
     /// reads the document up to the chunk, and a recovering parse can meet an error on every
     /// line (D16-546: N-Quads named `.nt`, each line counted again, took time quadratic in
     /// the file).
-    fn lines_before(&self) -> io::Result<u64> {
+    pub(crate) fn lines_before(&self) -> io::Result<u64> {
         if let Some(lines) = self.counted.get() {
             return Ok(lines);
         }

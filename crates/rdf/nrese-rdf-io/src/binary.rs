@@ -29,12 +29,13 @@ use std::io::{self, Read};
 use std::sync::Arc;
 
 use nrese_rdf::{
-    BlankNode, Datatype, GraphName, Literal, NamedNode, NamedOrBlankNode, Quad, QuadRef, Term,
-    TermRef, Triple,
+    BlankNode, GraphName, Literal, NamedNode, NamedOrBlankNode, Quad, QuadRef, Term, TermRef,
+    Triple,
 };
 
 use crate::blank::BlankNodes;
 use crate::error::{RdfParseError, RdfSyntaxError, TextPosition};
+use crate::repair::LanguageStrings;
 
 const MAGIC: &[u8; 4] = b"BRDF";
 const NAMESPACE_DECL: u8 = 0;
@@ -144,18 +145,24 @@ enum Charset {
 pub(crate) struct BinaryParser<R: Read> {
     reader: R,
     /// Bytes read so far, for error positions.
-    offset: u64,
+    pub(crate) offset: u64,
     version: Option<i32>,
     charset: Charset,
     declared: Declared,
     blank_nodes: BlankNodes,
     unchecked: bool,
+    language_strings: LanguageStrings,
     pub(crate) current: Option<Quad>,
     done: bool,
 }
 
 impl<R: Read> BinaryParser<R> {
-    pub(crate) fn new(reader: R, blank_nodes: BlankNodes, unchecked: bool) -> Self {
+    pub(crate) fn new(
+        reader: R,
+        blank_nodes: BlankNodes,
+        unchecked: bool,
+        language_strings: LanguageStrings,
+    ) -> Self {
         Self {
             reader,
             offset: 0,
@@ -164,6 +171,7 @@ impl<R: Read> BinaryParser<R> {
             declared: Declared::default(),
             blank_nodes,
             unchecked,
+            language_strings,
             current: None,
             done: false,
         }
@@ -352,8 +360,8 @@ impl<R: Read> BinaryParser<R> {
             DATATYPE_LITERAL_VALUE => {
                 let label = self.string()?;
                 let datatype = self.string()?;
-                let datatype = Datatype::new(self.iri(datatype)?)
-                    .map_err(|error| self.error(error.to_string()))?;
+                let datatype = self.language_strings.datatype(self.iri(datatype)?);
+                let datatype = datatype.map_err(|error| self.error(error.to_string()))?;
                 Literal::new_typed_literal(label, datatype).into()
             }
             TRIPLE_VALUE => {

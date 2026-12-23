@@ -36,7 +36,7 @@ use crate::blank::BlankNodes;
 use crate::error::{
     MAX_STATEMENT_TEXT, RdfParseError, RdfSyntaxError, SkippedStatement, TextPosition,
 };
-use crate::ntriples::read_datatype;
+use crate::repair::{LanguageStrings, read_datatype};
 use crate::text::{NOT_IN_IRI, decode_iri, decode_string};
 
 mod n3;
@@ -48,6 +48,7 @@ pub(crate) struct TurtleSettings {
     pub(crate) base: Option<Iri<String>>,
     pub(crate) blank_nodes: BlankNodes,
     pub(crate) unchecked: bool,
+    pub(crate) language_strings: LanguageStrings,
     pub(crate) max_depth: usize,
     /// Notation3 rather than Turtle or TriG.
     pub(crate) n3: bool,
@@ -462,6 +463,11 @@ impl<'a, R: Read> TurtleParser<'a, R> {
             triple_terms: Vec::new(),
             owned_triple_terms: Vec::new(),
         }
+    }
+
+    /// The line reached, from 0: the current statement's last.
+    pub(crate) fn line(&self) -> u64 {
+        self.input.line
     }
 
     /// The next quad, borrowed until the next call; `None` at the end.
@@ -1730,7 +1736,7 @@ impl<'a, R: Read> TurtleParser<'a, R> {
                     let datatype = self.take()?;
                     let span = self.iri(&datatype)?;
                     let iri = &self.arena[span.start as usize..span.end as usize];
-                    if DatatypeRef::new(NamedNodeRef::new_unchecked(iri)).is_err() {
+                    if self.settings.language_strings.check(iri).is_err() {
                         return Err(self.error(
                             datatype.start,
                             "a language-string datatype without a language tag",

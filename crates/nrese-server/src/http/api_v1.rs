@@ -773,6 +773,11 @@ struct ImportReport {
     parsed: u64,
     inserted: u64,
     deleted: u64,
+    /// Of those parsed, the same as another one, in the files or held before.
+    merged: u64,
+    /// All the repository asserts after the load, what it held before included.
+    quad_count: u64,
+    repaired: nrese_store::Repaired,
     /// Statements quarantined for syntax errors (the repository's quarantine).
     quarantined: u64,
     /// The same count, by its older name.
@@ -1074,6 +1079,9 @@ fn import_report(
         parsed: loaded.parsed,
         inserted: loaded.inserted,
         deleted: loaded.deleted,
+        merged: loaded.merged,
+        quad_count: loaded.quad_count,
+        repaired: loaded.repaired.clone(),
         quarantined: loaded.quarantined,
         skipped: loaded.quarantined,
         load: loaded.load.clone(),

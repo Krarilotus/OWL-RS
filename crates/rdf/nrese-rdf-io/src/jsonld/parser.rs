@@ -21,12 +21,14 @@ use super::to_rdf::{BlankNames, Emitter, QuadArena};
 use super::{JsonLdError, JsonLdErrorCode, JsonLdOptions};
 use crate::blank::BlankNodes;
 use crate::error::{RdfParseError, RdfSyntaxError, TextPosition};
+use crate::repair::LanguageStrings;
 
 /// The settings of [`crate::RdfParser`] JSON-LD uses.
 pub(crate) struct JsonLdSettings {
     pub(crate) base: Option<Iri<String>>,
     pub(crate) blank_nodes: BlankNodes,
     pub(crate) unchecked: bool,
+    pub(crate) language_strings: LanguageStrings,
     pub(crate) max_depth: usize,
     pub(crate) options: JsonLdOptions,
     /// After an element of a streamed top-level array (or `@graph` array) fails to
@@ -59,6 +61,7 @@ struct Core {
     names: BlankNames,
     base: Option<Arc<Iri<String>>>,
     unchecked: bool,
+    language_strings: LanguageStrings,
     max_depth: usize,
     recover: bool,
     arena: QuadArena,
@@ -114,6 +117,7 @@ impl<'a> JsonLdParser<'a> {
                 names: BlankNames::new(settings.blank_nodes),
                 base: settings.base.map(Arc::new),
                 unchecked: settings.unchecked,
+                language_strings: settings.language_strings,
                 max_depth: settings.max_depth,
                 recover: settings.recover,
                 arena: QuadArena::default(),
@@ -312,6 +316,7 @@ impl Core {
             names: &mut self.names,
             rdf_direction: self.processor.options.rdf_direction,
             unchecked: self.unchecked,
+            language_strings: &self.language_strings,
             scratch: String::new(),
             refused: None,
         };
