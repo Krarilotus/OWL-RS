@@ -2746,6 +2746,22 @@ systems = []
 est_min = 1
 
 [[case]]
+name = "fits"
+area = "memory"
+what = "131,072 rows of one pattern, half stated and half inferred, read after a commit elsewhere under a memory limit of 2.76 MB: the least that v1.5.0 answers under, and 5 %. The case passes where the query is answered; its time says little. The loaded store isn't asked, as it needs 4.2 MB"
+semantics = "rdfs"
+data = "pages rows=0 both=131072"
+args = ["--reason", "rdfs", "--runs", "5", "--threads", "1", "--then-commits", "/src/benches/fast/updates/after-load/one.ru", "--after-only"]
+env = { NRESE_MAX_QUERY_MEMORY_BYTES = "2760000" }
+queries = "fits"
+metric = "sum_p50_ms"
+check = { "q.both@one.rows" = 131072, "states.one.runs" = ">= 2" }
+route = {}
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
 name = "parse-turtle-flat"
 area = "parse"
 what = "the Turtle parser alone, one thread, from memory: 1 M flat IRI triples (250,000 subjects, four each, no brackets), the parser's per-token cost"
