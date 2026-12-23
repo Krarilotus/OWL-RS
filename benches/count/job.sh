@@ -31,10 +31,17 @@ dpkg -x "$work"/deb/*.deb "$work/valgrind"
   echo "valgrind $VALGRIND"
   echo "flags none (the architecture's baseline CPU)"; } > "$out/host.txt"
 
-# The features of our own crates that PACKAGE's normal build turns on.
+# features PACKAGE: our own crates in its normal build and their features, in $work/features-PACKAGE. By
+# files, so that a cargo tree that fails stops the job.
 features() {
-  cargo tree --locked -e normal,features --prefix none -p "$1" \
-    | grep -oE '^nrese-[a-z-]+ feature "[^"]+"' | grep -v '^nrese-\(count\|server\) ' | sort -u
+  cargo tree --locked -e normal,features --prefix none -p "$1" > "$work/tree"
+  grep -oE '^nrese-[a-z-]+ (v|feature "[^"]+")' "$work/tree" | sort -u > "$work/features-$1"
+}
+# The features that only the runner or only the server turns on, of the crates both have.
+apart() {
+  awk '{ of = FILENAME == ARGV[1] ? "r" : "s"; crate[$1] = crate[$1] of; if ($2 == "feature") on[$0] = on[$0] of }
+    END { for (f in on) { split(f, word, " "); if (length(on[f]) == 1 && crate[word[1]] ~ /rs/)
+      print (on[f] == "r" ? "runner only: " : "server only: ") f } }' "$work/features-nrese-count" "$work/features-nrese-server"
 }
 # A lock file without the runner's own entry.
 others() { awk -v RS= -v ORS='\n\n' '!/name = "nrese-count"/' "$1"; }
@@ -59,9 +66,12 @@ build() {
   timeout -k 10 600 cargo metadata --format-version 1 > /dev/null 2> "$out/logs/lock-$side.log"
   [ "$(others Cargo.lock)" = "$(others "$work/lock")" ] || refuse "$side: the runner changes its lock file"
   { rustc -vV; cargo -V; cc --version | head -1; cat .cargo/config.toml
-    sed -n '/^\[profile.release\]/,/^$/p' Cargo.toml; } > "$out/tools-$side.txt"
-  comm -23 <(features nrese-count) <(features nrese-server) > "$work/extra"
-  [ ! -s "$work/extra" ] || refuse "$side: features its server doesn't have: $(tr '\n' ' ' < "$work/extra")"
+    # The release profile with its overrides, without comments.
+    awk '/^\[/ { on = /^\[profile\.release/ } on && !/^(#|$)/' Cargo.toml; } > "$out/tools-$side.txt"
+  features nrese-count
+  features nrese-server
+  apart | sort > "$work/apart"
+  [ ! -s "$work/apart" ] || refuse "$side: the runner's features aren't its server's: $(paste -sd ',' "$work/apart")"
   # No gate builds the runner: its tests and lints run here, in a target of their own.
   if [ "$side" = after ]; then
     CARGO_TARGET_DIR=$work/check cargo clippy --locked -p nrese-count --all-targets -- -D warnings \

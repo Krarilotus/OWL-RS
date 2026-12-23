@@ -36,9 +36,10 @@ first loss found that way brings its case in.
 
 ## What a row says
 
-- **no count**: a run failed, is missing or answered wrongly, the runner fails its own tests or clippy, or
-  the job didn't end well.
-- **not comparable**: the runner doesn't build on a side, or the sides' tools, features or answers differ.
+- **no count**: a run failed or answered wrongly, the runner fails its own tests or clippy, the job didn't
+  end well, or one of its files is missing or damaged (then all five).
+- **not comparable**: the runner doesn't build on a side, the sides' tools, release settings or answers
+  differ, or a side's runner and server turn on different features of our crates.
 - **not compared**: both sides are one program.
 - **within the spread**: no larger than equal runs differ.
 - **below the threshold**: more than the spread, at most 0.25 %; for the two classifications at most 1 %.

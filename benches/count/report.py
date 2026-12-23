@@ -11,6 +11,7 @@ unlucky seed costs a run up to 2 %.
 from __future__ import annotations
 
 import json
+import re
 import statistics
 import sys
 from pathlib import Path
@@ -31,29 +32,27 @@ def plan() -> list[str]:
     return [f"{run} {case} {calls}" for run in range(1, RUNS + 1) for case, sizes in CASES.items() for calls in sizes]
 
 
-def work(counts: list[list[str]], side: str, case: str) -> tuple[int, float, list[str]] | str:
+def work(counts: dict, side: str, case: str) -> tuple[int, float, list[str]] | str:
     """The case's work and spread at SIDE with its answers, or why there is none."""
     medians, ranges, answers = [], [], []
     for calls in CASES[case]:
-        rows = [r for r in counts if r[:3] == [side, case, str(calls)]]
-        if sorted(r[3] for r in rows) != [str(n) for n in range(1, RUNS + 1)]:
-            return f"{side} has {len(rows)} runs of {calls} calls, not {RUNS}"
-        failed = [r for r in rows if r[5] != "0" or int(r[4]) <= 0 or not r[6]]
-        if failed:
-            return f"{side}, {calls} calls, run {failed[0][3]}: exit {failed[0][5]}, {failed[0][4]} instructions"
-        if len({r[6] for r in rows}) != 1:
+        runs = [counts[side, case, calls, run] for run in range(1, RUNS + 1)]
+        for run, (ir, code, answer) in enumerate(runs, 1):
+            if code != 0 or ir <= 0 or not answer:
+                return f"{side}, {calls} calls, run {run}: exit {code}, {ir} instructions"
+        if len({answer for _, _, answer in runs}) != 1:
             return f"{side}, {calls} calls: runs answered differently"
-        values = sorted(int(r[4]) for r in rows)
+        values = sorted(ir for ir, _, _ in runs)
         medians.append(statistics.median(values))
         ranges.append(values[-2] - values[1])
-        answers.append(rows[0][6])
+        answers.append(runs[0][2])
     done = medians[1] - medians[0]
     if done <= 0:
         return f"{side} counts no more for more calls"
     return done, sum(ranges) / done, answers
 
 
-def row(counts: list[list[str]], case: str) -> tuple[bool, str]:
+def row(counts: dict, case: str) -> tuple[bool, str]:
     """Whether the case was compared, and what its row says."""
     sides = {side: work(counts, side, case) for side in ("before", "after")}
     missing = [why for why in sides.values() if isinstance(why, str)]
@@ -62,53 +61,76 @@ def row(counts: list[list[str]], case: str) -> tuple[bool, str]:
     (old, old_spread, old_answers), (new, new_spread, new_answers) = sides["before"], sides["after"]
     if old_answers != new_answers:
         return False, f"not comparable: the sides answer differently ({old_answers[1]}; {new_answers[1]})"
-    step, spread = new / old - 1, old_spread + new_spread
+    step, spread = (new - old) / old, old_spread + new_spread
     threshold = SEARCH_THRESHOLD if case in SEARCH else THRESHOLD
     label = "within the spread" if abs(step) <= spread else "below the threshold" if abs(step) <= threshold else "**a step**"
     said = f"{label}: {100 * step:+.2f} % (spread {100 * spread:.2f} %, {old / 1e6:,.0f} M to {new / 1e6:,.0f} M)"
     return True, said + (f"; threshold {100 * threshold:g} %: {SEARCH[case]}" if case in SEARCH else "")
 
 
-def lines(path: Path) -> list[str]:
-    return path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+def alike(said: str) -> dict[str, tuple[bool, str]]:
+    return dict.fromkeys(CASES, (False, said))
 
 
-def report(job: str, result: dict) -> str:
-    """The report of JOB from its fleet result: only a job that ended well (`done`), by that attempt's own files."""
-    state = (result.get("result") or {}).get("state")
-    out = Path(result.get("run_path") or "missing")
-    pair = [x[:9] for x in " ".join(lines(out / "pair.txt")).split()]
-    refused, broken = lines(out / "refused.txt"), lines(out / "broken.txt")
-    sums = [x.split()[0] for x in lines(out / "sha256.txt")]
+def finished(out: Path) -> tuple[str, dict[str, tuple[bool, str]], str]:
+    """A finished job's pair, rows and tools, from files that are whole: OSError or ValueError for any that isn't."""
+    def lines(name: str, form: str = r"(?s).*\n") -> list[str]:
+        text = (out / name).read_text(encoding="utf-8")
+        if not re.fullmatch(form, text):
+            raise ValueError(name)
+        return text.splitlines()
+
+    (out / "complete").read_bytes()
+    pair = " to ".join(x[:9] for x in lines("pair.txt", r"[0-9a-f]{40} [0-9a-f]{40}\n")[0].split())
+    where = "; ".join(lines("host.txt") + [x for x in lines("tools-after.txt") if x.startswith(("release: ", "Linker: "))])
+    for name, said in (("broken.txt", "no count: failed on AFTER"), ("refused.txt", "not comparable")):
+        if (out / name).exists():
+            return pair, alike(f"{said}: {'; '.join(lines(name))}"), where
+    before, after = lines("sha256.txt", r"[0-9a-f]{64}  before\n[0-9a-f]{64}  after\n")
+    if before[:64] == after[:64]:
+        return pair, alike("not compared: both sides are one program"), where
+    counts, read = {}, lines("counts.tsv")
+    for line in read:
+        side, case, calls, run, ir, code, answer = line.split("\t")
+        counts[side, case, int(calls), int(run)] = int(ir), int(code), answer
+    planned = {(side, case, calls, run) for side in ("before", "after") for case, sizes in CASES.items()
+               for calls in sizes for run in range(1, RUNS + 1)}
+    if counts.keys() != planned or len(read) != len(planned):
+        raise ValueError("counts.tsv")
+    return pair, {case: row(counts, case) for case in CASES}, where
+
+
+def report(job: str, given: object) -> str:
+    """The report of JOB from the fleet's answer: only a job that ended well (`done`) has figures, from that
+    attempt's own files, and only where every one of them is whole."""
+    pair, where = "", ""
+    try:
+        state = given["result"]["state"]
+    except (KeyError, TypeError):
+        state = None
     if state != "done":
-        rows = dict.fromkeys(CASES, (False, f"no count: the job is {state or 'not known'}"))
-    elif not (out / "complete").exists() or len(pair) != 2:
-        rows = dict.fromkeys(CASES, (False, "no count: the job's result isn't complete"))
-    elif broken:
-        rows = dict.fromkeys(CASES, (False, f"no count: failed on AFTER: {', '.join(broken)}"))
-    elif refused:
-        rows = dict.fromkeys(CASES, (False, f"not comparable: {'; '.join(refused)}"))
-    elif len(sums) != 2:
-        rows = dict.fromkeys(CASES, (False, "no count: a side's program has no hash"))
-    elif sums[0] == sums[1]:
-        rows = dict.fromkeys(CASES, (False, "not compared: both sides are one program"))
+        rows = alike(f"no count: the job is {state or 'not known'}")
     else:
-        counts = [x.split("\t") for x in lines(out / "counts.tsv")]
-        rows = {case: row(counts, case) for case in CASES}
-    text = [HEAD, "", f"{' to '.join(pair) or 'Unknown commits'}, job {job}: "
+        try:
+            pair, rows, where = finished(Path(given["run_path"]))
+        except (OSError, ValueError, KeyError, TypeError):
+            rows = alike("no count: the job's result isn't complete or can't be read")
+    text = [HEAD, "", f"{pair}{', ' if pair else ''}job {job}: "
             f"{sum(compared for compared, _ in rows.values())} of {len(CASES)} cases compared.", "",
             "| case | instructions of its calls |", "|---|---|"]
     text += [f"| {case} | {said} |" for case, (_, said) in rows.items()]
-    where = lines(out / "host.txt") + [x for x in lines(out / "tools-after.txt") if x.startswith(("release: ", "Linker: "))]
-    return "\n".join(text + ["", "; ".join(where)]).rstrip() + "\n"
+    return "\n".join([*text, "", where]).rstrip() + "\n"
 
 
 def main(argv: list[str]) -> int:
     if argv == ["plan"]:
         print("\n".join(plan()))
     elif len(argv) == 2 and argv[0] == "report":
-        given = sys.stdin.read()
-        sys.stdout.write(report(argv[1], json.loads(given) if given.strip() else {}))
+        try:
+            given = json.load(sys.stdin)
+        except ValueError:
+            given = None
+        sys.stdout.write(report(argv[1], given))
     else:
         print(__doc__, file=sys.stderr)
         return 2
