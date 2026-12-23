@@ -2,7 +2,7 @@
 //! opened again and removed without a server.
 
 use crate::support::Writes;
-use nrese_reasoner::{ReasonerConfig, ReasonerService};
+use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode, UserRules};
 use nrese_store::catalog::{Catalog, CatalogError, DEFAULT_REPOSITORY, RepositorySettings};
 use nrese_store::{StoreConfig, StoreService};
 use std::sync::Arc;
@@ -401,7 +401,7 @@ fn a_removed_repository_stays_removed() {
 }
 
 /// Settings that would be silently ignored are refused: unknown fields, an unknown rules
-/// format, rules without a reasoning mode.
+/// format, with a reasoning mode or without.
 #[test]
 fn settings_that_would_be_ignored_are_refused() {
     assert!(serde_json::from_str::<RepositorySettings>(r#"{"reasonning": "rdfs"}"#).is_err());
@@ -429,9 +429,9 @@ fn settings_that_would_be_ignored_are_refused() {
             },
         ),
         (
-            "rules without a mode",
+            "unknown format without a mode",
             RepositorySettings {
-                rules: Some(rules("n3")),
+                rules: Some(rules("turtle")),
                 ..RepositorySettings::default()
             },
         ),
@@ -452,6 +452,73 @@ fn settings_that_would_be_ignored_are_refused() {
             },
         )
         .expect("created");
+}
+
+/// Rules without a reasoning mode join the server's mode, in place of the server's own rules;
+/// where it has none to join (`custom` is rules alone, `disabled` nothing) they run alone. So
+/// it is when they are set and when the repository is opened again, for the default repository
+/// and another.
+#[test]
+fn rules_without_a_mode_join_the_servers_mode() {
+    let user = |name: &str, relation: &str| {
+        let text = format!("@prefix : <urn:> . {{ ?x :p ?y }} => {{ ?y :{relation} ?x }} .");
+        UserRules::n3(name, text).expect("rules")
+    };
+    let server_rules = Arc::new(user("server.n3", "server"));
+    let own = user("own.n3", "own");
+    let settings = RepositorySettings {
+        rules: Some(nrese_store::catalog::RepositoryRules {
+            name: own.name().to_owned(),
+            format: "n3".to_owned(),
+            text: own.text().to_owned(),
+        }),
+        ..RepositorySettings::default()
+    };
+    let own = Arc::new(own);
+    let with = |mode, rules: Option<&Arc<UserRules>>| {
+        ReasonerConfig::for_mode(mode)
+            .with_rules(rules.cloned())
+            .expect("a configuration")
+    };
+    for (server, joined) in [
+        (
+            with(ReasoningMode::Owl2Rl, Some(&server_rules)),
+            ReasoningMode::Owl2Rl,
+        ),
+        (with(ReasoningMode::Rdfs, None), ReasoningMode::Rdfs),
+        (
+            with(ReasoningMode::Custom, Some(&server_rules)),
+            ReasoningMode::Custom,
+        ),
+        (with(ReasoningMode::Disabled, None), ReasoningMode::Custom),
+    ] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let open = || {
+            let store = StoreService::new(StoreConfig::on_disk(dir.path())).expect("store");
+            Catalog::open(store, ReasonerService::new(server.clone())).expect("catalogue")
+        };
+        let expected = with(joined, Some(&own));
+        let reasoning = |catalog: &Catalog, id: &str| {
+            let (_, pipeline) = catalog.observe(id).expect("it serves");
+            pipeline.reasoner().config().clone()
+        };
+        {
+            let catalog = open();
+            catalog.create("r", settings.clone()).expect("created");
+            catalog
+                .change(DEFAULT_REPOSITORY, settings.clone())
+                .expect("changed");
+            assert_eq!(reasoning(&catalog, "r"), expected);
+            assert_eq!(reasoning(&catalog, DEFAULT_REPOSITORY), expected);
+        }
+        let catalog = open();
+        assert_eq!(reasoning(&catalog, "r"), expected, "opened again");
+        assert_eq!(
+            reasoning(&catalog, DEFAULT_REPOSITORY),
+            expected,
+            "opened again"
+        );
+    }
 }
 
 /// A removal whose files are held (Windows: its directory open without delete sharing, so
