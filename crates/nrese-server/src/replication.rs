@@ -595,7 +595,8 @@ pub async fn bootstrap(config: &ReplicationConfig, data_dir: &Path) -> anyhow::R
         file.sync_all()?;
     }
     // Checks the image against its manifest and places it.
-    let placed = nrese_store::image_backup::place_image(&staged, manifest, data_dir)
+    let role = Some(nrese_store::StoreRole::Repository);
+    let placed = nrese_store::image_backup::place_image(&staged, manifest, data_dir, role)
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     Ok(Some(placed.revision))
 }

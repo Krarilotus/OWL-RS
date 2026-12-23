@@ -254,7 +254,7 @@ fn a_replica_takes_the_conversion_from_its_primary() {
         .replication_image(image_dir.path())
         .expect("an image");
     let image = image_dir.path().join(&manifest.file);
-    nrese_store::image_backup::place_image(&image, manifest, again.path()).expect("placed");
+    nrese_store::image_backup::place_image(&image, manifest, again.path(), None).expect("placed");
     let replica = StoreService::new(StoreConfig {
         replica: true,
         ..StoreConfig::on_disk(again.path())

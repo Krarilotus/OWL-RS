@@ -35,7 +35,8 @@ To restore, stop the server and run `nrese-server restore DIR` with the target's
 It checks the image against its manifest and places it in the data directory, which must hold no
 store. The server then opens at the image's revision.
 
-An image doesn't say whether it is a repository's or the server's own store's. The restore removes a
+An image doesn't say whether it is a repository's or the server's own store's (a replica knows that
+its primary's is a repository's). The restore removes a
 `store.role` that says `role repository`, and the next open judges what was restored
 ([data directories](server-setup.md#store-role)); it refuses a directory whose file says `role system`.
 An image that holds only the server's own three graphs is the server's own store's. It is restored,

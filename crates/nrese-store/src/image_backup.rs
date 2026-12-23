@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{StoreError, StoreResult};
-use crate::store_role::ROLE_FILE;
+use crate::store_role::{ROLE_FILE, StoreRole};
 
 /// The manifest's file name in a backup directory.
 pub const MANIFEST: &str = "manifest.json";
@@ -311,7 +311,7 @@ const LEFT: [(&str, &str); 2] = [
 /// judged: one that holds only the server's own graphs is restored, though the next open refuses
 /// it as a repository, since what that open will ask for isn't known here.
 pub fn check_target(data_dir: &Path) -> StoreResult<()> {
-    crate::store_role::says(data_dir, crate::StoreRole::Repository)?;
+    crate::store_role::says(data_dir, StoreRole::Repository)?;
     for (name, what) in LEFT {
         let left = data_dir.join(name);
         if left.exists() {
@@ -345,16 +345,19 @@ fn forget_role(data_dir: &Path) -> StoreResult<()> {
 pub fn restore_image(backup: &Path, data_dir: &Path) -> StoreResult<ImageManifest> {
     let manifest = read_manifest(backup)?;
     let image = backup.join(manifest.image_name()?);
-    place_image(&image, manifest, data_dir)
+    place_image(&image, manifest, data_dir, None)
 }
 
 /// Places the image in file `image` (any name: a download is staged under its own),
 /// described by `manifest`, into `data_dir`, which must hold no store: checked against the
-/// manifest, then copied there under the manifest's checked file name.
+/// manifest, then copied there under the manifest's checked file name. `role` is what the
+/// directory is from then on, where the caller knows it: a replica's image is a repository's.
+/// Without it the next open judges what was placed.
 pub fn place_image(
     image: &Path,
     manifest: ImageManifest,
     data_dir: &Path,
+    role: Option<StoreRole>,
 ) -> StoreResult<ImageManifest> {
     let name = manifest.image_name()?;
     check_image(image, &manifest)?;
@@ -381,7 +384,10 @@ pub fn place_image(
         )));
     }
     check_target(data_dir)?;
-    forget_role(data_dir)?;
+    match role {
+        Some(role) => crate::store_role::record(data_dir, role)?,
+        None => forget_role(data_dir)?,
+    }
     let target = data_dir.join(name);
     // Synced and durably named (F3): a power loss after the restore returned must not
     // leave a short image, or one with regions that never landed, under the name.

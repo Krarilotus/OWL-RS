@@ -70,9 +70,9 @@ impl SystemStore {
 
     /// Refuses, as [`Self::beside`] would, a directory beside `repository` that isn't the system
     /// store's or can't be opened, with nothing but its lock file written: a server asks before it
-    /// changes the repository, which an upgrade does for good. One that is it gets its role
-    /// written here, so that no other open can make it a repository meanwhile; one that isn't
-    /// there isn't made.
+    /// changes the repository, which an upgrade does for good. The role of one it takes is written
+    /// here, so that no other open can make it a repository meanwhile. One that isn't there
+    /// isn't made.
     pub fn check_beside(repository: &StoreConfig) -> StoreResult<()> {
         let config = config_beside(repository);
         let dir = &config.data_dir;

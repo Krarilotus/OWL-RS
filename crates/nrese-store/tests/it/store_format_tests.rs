@@ -474,7 +474,7 @@ fn unknown_image(make: impl FnOnce(&mut Vec<u8>)) {
     let json = serde_json::to_vec(&manifest).expect("JSON");
     std::fs::write(backup.path().join("manifest.json"), json).expect("written");
     let data = target.path().join("data");
-    let placed = nrese_store::image_backup::place_image(&image, manifest, &data);
+    let placed = nrese_store::image_backup::place_image(&image, manifest, &data, None);
     let restored =
         nrese_store::restore_until_within(backup.path(), &data, &[], None, None, None).map(drop);
     for refused in [placed.map(drop), restored] {
@@ -496,7 +496,8 @@ fn an_image_is_not_placed_beside_another_stores_originals() {
     let image = backup.path().join(&manifest.file);
     let left = target.path().join("quarantine");
     std::fs::create_dir(&left).expect("a directory");
-    let place = || nrese_store::image_backup::place_image(&image, manifest.clone(), target.path());
+    let place =
+        || nrese_store::image_backup::place_image(&image, manifest.clone(), target.path(), None);
     let file = left.join(format!("converted-{:020}-1.jsonl", 2));
     std::fs::write(&file, "{}\n").expect("a file");
     let error = place().expect_err("originals are there").to_string();
@@ -656,7 +657,8 @@ fn a_replica_an_older_primary_wrote_to_is_converted_as_a_primary() {
         );
         let manifest = store.backup_image(backup.path()).expect("an image");
         let image = backup.path().join(&manifest.file);
-        nrese_store::image_backup::place_image(&image, manifest, restored.path()).expect("placed");
+        nrese_store::image_backup::place_image(&image, manifest, restored.path(), None)
+            .expect("placed");
     }
     assert_eq!(formats(replica.path()).0, OLD.0);
     assert_eq!(formats(restored.path()).1, OLD.1);
