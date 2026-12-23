@@ -155,19 +155,22 @@ impl State {
     }
 }
 
-/// The commits applied and those the SHACL gate checked, by the receipt each left.
+/// The commits applied, those that moved the store's revision, and those of them that the SHACL
+/// gate checked, by the receipt each left: an update that changes nothing leaves the one before.
 #[derive(Default)]
 pub struct Receipts {
     pub commits: usize,
+    pub moved: usize,
     pub checked: usize,
 }
 
 /// The `gate` section, after the commits of `receipts`: whether the SHACL gate did what `policy`
 /// says. `proof` is `held`, or says which of three points failed:
-/// 1. the receipts: every commit checked under a gate that is on, none under one that is off;
+/// 1. the receipts: every commit changed the store, and was checked under a gate that is on, none
+///    under one that is off;
 /// 2. the update of the first of `probes`, which violates a shape: refused at its node, the first
 ///    it names, or let through by a gate that is off; and that of the second, which violated a
-///    shape until the commits changed it: let through;
+///    shape until the commits changed it: let through. One let through must change the store;
 /// 3. the data: a validation of the whole store finds after the commits what `before` found.
 pub fn gate(
     pipeline: &MutationPipeline,
@@ -178,11 +181,15 @@ pub fn gate(
 ) -> Result<String, Box<dyn std::error::Error>> {
     let store = pipeline.store();
     let on = policy != ShaclGate::Off;
-    let Receipts { commits, checked } = *receipts;
+    let Receipts {
+        commits,
+        moved,
+        checked,
+    } = *receipts;
     let mut failed = Vec::new();
-    if checked != if on { commits } else { 0 } {
+    if moved != commits || checked != if on { commits } else { 0 } {
         failed.push(format!(
-            "1 the receipts: {checked} of {commits} commits checked"
+            "1 the receipts: {checked} of {commits} commits checked, {moved} changed the store"
         ));
     }
     let found = |validation: &ShaclValidation| {
@@ -202,12 +209,14 @@ pub fn gate(
         let update = std::fs::read_to_string(file)?;
         let pattern = update.split_once('{').map_or("", |(_, pattern)| pattern);
         let node = pattern.split(['<', '>']).nth(1).unwrap_or_default();
+        let revision = store.current_revision();
         let outcome = pipeline.apply(
             MutationCommand::Update(SparqlUpdateRequest::new(update.clone())),
             &Requester::all(),
             &MutationTicket::new(),
         );
         let (as_it_should, outcome) = match outcome {
+            Ok(_) if store.current_revision() == revision => (false, "changed nothing".to_owned()),
             Ok(_) => (!refused, "let through".to_owned()),
             Err(e) => {
                 let why = e.to_string();
@@ -287,6 +296,7 @@ pub fn commits(
     let mut work = [0u64; 9];
     let started = Instant::now();
     let mut failure = None;
+    let mut revision = store.current_revision();
     for update in &updates {
         let at = Instant::now();
         match pipeline.apply(
@@ -302,9 +312,12 @@ pub fn commits(
         }
         times.push(at.elapsed());
         if let Some(receipts) = &mut receipts {
+            let before = std::mem::replace(&mut revision, store.current_revision());
+            let moved = revision != before;
             let checked = store.published_receipt().kind() == ReceiptKind::Checked;
             receipts.commits += 1;
-            receipts.checked += usize::from(checked);
+            receipts.moved += usize::from(moved);
+            receipts.checked += usize::from(moved && checked);
         }
         if !after.is_empty() {
             let query = &after[first_reads.len() % after.len()];
@@ -1256,6 +1269,7 @@ mod gate_tests {
         let pipeline = MutationPipeline::new(Arc::new(store), Arc::new(rules));
         let receipts = super::Receipts {
             commits: 2,
+            moved: 2,
             checked: 1,
         };
         let gate = super::gate(&pipeline, ShaclGate::Off, &receipts, None, [None, None])

@@ -113,10 +113,11 @@ Paths in a perf-lab result: `reason.inferred`, `reason.rounds`, `reason.p50_ms`,
 - `recall`, `recall_worst`: of a vector case, the share of the true nearest its five queries found, and
   the worst query's own. Read from the answers each side's perf lab writes.
 - `gate.proof`: with `--shacl-gate`, `held` where the SHACL commit gate did what the setting says:
-  every commit checked or, with it off, none; the violating update of `--gate-probe` refused at its
-  node or, with it off, let through, and that of `--gate-passes`, which the commits' changed shapes
-  allow, let through; and a validation of the whole store finding the same before and after the
-  commits (`shacl.results`: how many). Else it names the points that failed.
+  every commit changed the store and was checked or, with it off, none was; the violating update of
+  `--gate-probe` refused at its node or, with it off, let through, and that of `--gate-passes`,
+  which the commits' changed shapes allow, let through; and a validation of the whole store finding
+  the same before and after the commits (`shacl.results`: how many). Else it names the points that
+  failed.
 - `log.answers`: a digest of a replayed log (`@cache-log`): every entry's rows and, of a one-row
   answer, its value. Both are reported anyway, so the check runs nothing more; the content of the
   longer answers is not in it.
