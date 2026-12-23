@@ -412,10 +412,10 @@ fn inferences_from_the_old_literal_are_derived_again() {
 }
 
 /// Spec: the originals are on disk before the commit, so a crash between them leaves the old
-/// literals and a file for a commit that never was. The next open converts the store, writes the
-/// originals to a file of its own, and leaves the first as it is.
+/// literals and a file for a commit that never was. The next open removes that file, converts the
+/// store, and writes the originals to a file of its own.
 #[test]
-fn a_crash_between_the_originals_and_the_commit_keeps_both_files() {
+fn the_originals_of_a_commit_that_never_was_are_written_again() {
     let dirs = [(); 2].map(|()| tempfile::tempdir().expect("dir"));
     let [whole, crashed] = &dirs;
     written(
@@ -438,10 +438,10 @@ fn a_crash_between_the_originals_and_the_commit_keeps_both_files() {
     );
     let first = originals(crashed.path());
     assert_eq!(lines(&open(crashed.path())), ["<urn:s> <urn:p> \"x\" ."]);
-    let both = originals(crashed.path());
-    assert_eq!(both.len(), 2, "{both:#?}");
-    assert!(both.contains(&first[0]), "{both:#?}");
-    assert_eq!(both[0].1, both[1].1);
+    let second = originals(crashed.path());
+    assert_eq!(second.len(), 1, "{second:#?}");
+    assert_eq!(second[0].1, first[0].1);
+    assert_eq!(record(crashed.path()), converted);
 }
 
 /// Spec: where the originals can't be written, or not made durable, nothing is committed: the
@@ -484,6 +484,11 @@ fn originals_that_cannot_be_written_leave_the_store_as_it_was() {
     let done = store.convert_language_strings().expect("converted");
     assert_eq!((done.converted, done.unconverted), (1, None));
     assert_eq!(lines(&store), [plain]);
+    assert_eq!(
+        record(unsynced.path()).len(),
+        1,
+        "of the commit that was made"
+    );
 }
 
 /// Spec (`rdf.max_triple_term_depth`): lowering the setting refuses new deeper terms only. A

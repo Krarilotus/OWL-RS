@@ -10,7 +10,7 @@
 #![allow(clippy::disallowed_methods)] // an earlier version's literals
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::ffi::{CStr, OsStr, c_char, c_int, c_uint, c_void};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
@@ -242,8 +242,8 @@ fn held(store: &StoreService) -> BTreeSet<String> {
         .collect()
 }
 
-/// The files of originals in `dir`, by name.
-fn originals(dir: &Path) -> BTreeMap<PathBuf, String> {
+/// The texts of the files of originals in `dir`.
+fn originals(dir: &Path) -> Vec<String> {
     let files = std::fs::read_dir(dir.join("quarantine"))
         .into_iter()
         .flatten();
@@ -253,17 +253,13 @@ fn originals(dir: &Path) -> BTreeMap<PathBuf, String> {
             path.extension()
                 .is_some_and(|extension| extension == "jsonl")
         })
-        .map(|path| {
-            let text = std::fs::read_to_string(&path).expect("a text");
-            (PathBuf::from(path.file_name().expect("a name")), text)
-        })
+        .map(|path| std::fs::read_to_string(path).expect("a text"))
         .collect()
 }
 
-/// The next open of `dir` ends the upgrade, and every file of originals there was is there as it
-/// was. `after` says what it was stopped by.
+/// The next open of `dir` ends the upgrade, and the files of originals list every changed statement,
+/// each once. `after` says what it was stopped by.
 fn ends(dir: &Path, after: &str) {
-    let kept = originals(dir);
     let store = open(dir).unwrap_or_else(|error| panic!("{after}: the next open: {error}"));
     let expected = [quad("a", plain(&long())), quad("b", plain("y"))];
     let expected = expected.iter().map(Quad::to_string).collect();
@@ -278,21 +274,18 @@ fn ends(dir: &Path, after: &str) {
     let newest = log.map(|file| file.expect("an entry").path()).max();
     let newest = std::fs::read(newest.expect("a log file")).expect("a file");
     assert!(newest.starts_with(b"NRESEWL7"), "{after}: the new format");
-    let files = originals(dir);
-    for (name, text) in &kept {
-        assert!(files.get(name) == Some(text), "{after}: {}", name.display());
-    }
-    let listed: BTreeSet<String> = files
-        .values()
+    let mut listed: Vec<String> = originals(dir)
+        .iter()
         .flat_map(|text| text.lines())
         .map(|line| {
             let line: serde_json::Value = serde_json::from_str(line).expect("JSON");
             line["was"].as_str().expect("a statement").to_owned()
         })
         .collect();
+    listed.sort_unstable();
     let changed = [quad("a", untagged(&long())), quad("b", untagged("y"))];
-    let changed = changed.iter().map(|quad| format!("{quad} .")).collect();
-    assert!(listed == changed, "{after}: the originals");
+    let changed: Vec<String> = changed.iter().map(|quad| format!("{quad} .")).collect();
+    assert!(listed == changed, "{after}: {} originals", listed.len());
 }
 
 /// A directory under its physical path, as the system tells it for an open file.
@@ -306,7 +299,7 @@ fn directory(holder: &tempfile::TempDir, name: &str) -> PathBuf {
 
 /// Spec: the upgrade can be stopped at any change it makes on disk, over both its opens. The next
 /// open ends it in the same state: the plain strings, one commit for each of the two pieces, the
-/// new format, and every original kept.
+/// new format, and every original kept, once.
 #[test]
 fn an_upgrade_stopped_at_any_change_is_ended_by_the_next_open() {
     let holder = tempfile::tempdir().expect("dir");

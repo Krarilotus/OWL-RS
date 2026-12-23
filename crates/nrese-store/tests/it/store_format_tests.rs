@@ -254,27 +254,36 @@ fn a_store_that_cannot_be_converted_stays_in_the_old_format() {
 }
 
 /// Spec: a checkpoint of a format from 9 on is raised as one of format 12 is, with every statement
-/// it holds. The checkpoints are those `nrese-engine`'s tests keep, written by the versions of
-/// their formats.
+/// it holds, and where its log has a commit with an old literal, that one made a plain string. The
+/// checkpoints are those `nrese-engine`'s tests keep, written by the versions of their formats.
 #[test]
 fn checkpoints_from_format_9_on_are_raised() {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../nrese-engine/tests/fixtures");
-    for (name, revision) in [
+    for (name, revision, old) in [
         ("checkpoint-format-9.nck", 1),
         ("checkpoint-format-10.nck", 1),
         ("checkpoint-format-12-rebuild.nck", 2),
-    ] {
+    ]
+    .into_iter()
+    .flat_map(|(name, revision)| [(name, revision, false), (name, revision, true)])
+    {
         let dir = tempfile::tempdir().expect("dir");
         let placed = dir.path().join(format!("checkpoint-{revision:020}.nck"));
         std::fs::copy(fixtures.join(name), placed).expect("a fixture");
         let copy = tempfile::tempdir().expect("dir");
         copy_dir(dir.path(), copy.path());
         let engine = Engine::open(copy.path(), EngineConfig::default()).expect("the engine opens");
-        let before = statements(&engine.snapshot());
+        let mut before = statements(&engine.snapshot());
         assert!(!before.is_empty(), "{name}");
+        if old {
+            older(dir.path(), &[quad("s", untagged("x"))], false);
+            before.push(quad("s", plain("x")).to_string());
+            before.sort_unstable();
+        }
         let store = open(dir.path());
         assert_eq!(held(&store), before, "{name}");
         assert_eq!(formats(dir.path()).0, NEW.0, "{name}");
+        assert_eq!(converted_files(dir.path()), usize::from(old), "{name}");
         write_on(&store, "later");
         assert_eq!(formats(dir.path()), as_text(NEW), "{name}");
     }
@@ -318,11 +327,12 @@ fn conv_below_9() {
     assert_eq!(formats(dir.path()).0, NEW.0);
 }
 
-/// Five statements with three old literals, a long one in three of them, `"y"` and `"z"` in one
-/// each. In commits of 1 MiB the long text leaves room for two of its three statements.
+/// Five statements with three old literals, a long one in three of them, another long one and `"z"`
+/// in one each. In commits of 1 MiB the first text leaves room for two of its three statements, and
+/// the second for the third of them and its own.
 fn five() -> Vec<Quad> {
-    let long = "x".repeat((1 << 20) - 102);
-    let values = [&long, &long, &long, "y", "z"];
+    let [x, y] = ["x", "y"].map(|letter| letter.repeat((1 << 20) - 102));
+    let values = [&x, &x, &x, &y, "z"];
     let subjects = ["s1", "s2", "s3", "s4", "s5"];
     std::iter::zip(subjects, values)
         .map(|(subject, value)| quad(subject, untagged(value)))
@@ -353,17 +363,10 @@ fn a_large_conversion_is_made_in_pieces() {
     assert_eq!(store.current_revision(), 4, "three commits after the first");
     assert_eq!(formats(opened.path()).0, NEW.0);
     assert_eq!(converted_files(opened.path()), 3);
-    let mut was = Vec::new();
-    for file in std::fs::read_dir(opened.path().join("quarantine")).expect("originals") {
-        let text = std::fs::read_to_string(file.expect("a file").path()).expect("a text");
-        was.extend(text.lines().map(|line| {
-            let line: serde_json::Value = serde_json::from_str(line).expect("JSON");
-            line["was"].as_str().expect("a statement").to_owned()
-        }));
-    }
-    was.sort_unstable();
-    let originals: Vec<String> = five().iter().map(|quad| format!("{quad} .")).collect();
-    assert!(was == originals, "{} originals", was.len());
+    assert!(
+        kept(opened.path()) == listed(&five()),
+        "every original, once"
+    );
 
     let store = StoreService::new(StoreConfig {
         format: nrese_store::StoreFormat::AsFound,
@@ -375,8 +378,27 @@ fn a_large_conversion_is_made_in_pieces() {
     assert_eq!(store.current_revision(), 4);
 }
 
+/// Spec: a text longer than a commit takes is in the log once: the first commit holds it with one
+/// statement, and the next as many as if it were short.
+#[test]
+fn a_text_longer_than_a_commit_is_counted_once() {
+    let dir = tempfile::tempdir().expect("dir");
+    let long = "x".repeat(1 << 20);
+    let quads = ["s1", "s2", "s3", "s4", "s5"].map(|subject| quad(subject, untagged(&long)));
+    older(dir.path(), &quads, false);
+    let store = open(dir.path());
+    let expected =
+        quads.map(|old| Quad::new(old.subject, old.predicate, plain(&long), old.graph_name));
+    assert!(
+        held(&store) == expected.map(|quad| quad.to_string()),
+        "plain strings"
+    );
+    assert_eq!(store.current_revision(), 3, "two commits after the first");
+}
+
 /// Spec: once a piece is committed, a refusal of the next is an error: half the values would
-/// be plain strings and half not. It says that the next start goes on, and that start does.
+/// be plain strings and half not. It says that the next start goes on. A start that is refused
+/// before it commits anything is an error too, and one that isn't goes on.
 #[test]
 fn a_refusal_after_the_first_piece_is_an_error_and_the_next_open_goes_on() {
     let dir = tempfile::tempdir().expect("dir");
@@ -398,6 +420,13 @@ fn a_refusal_after_the_first_piece_is_an_error_and_the_next_open_goes_on() {
         assert!(error.contains("next start goes on"), "{error}");
         assert_eq!(store.current_revision(), 2, "the first piece stays");
     }
+    // A directory where the originals are written first: their file can't be made.
+    let aside = dir.path().join("quarantine/converted.partial");
+    std::fs::create_dir(&aside).expect("a directory");
+    let refused = StoreService::new(config(dir.path())).map(|store| held(&store).len());
+    let error = refused.expect_err("half the values are old").to_string();
+    assert!(error.contains("next start goes on"), "{error}");
+    std::fs::remove_dir(&aside).expect("removed");
     let store = open(dir.path());
     assert!(
         held(&store)
@@ -406,6 +435,26 @@ fn a_refusal_after_the_first_piece_is_an_error_and_the_next_open_goes_on() {
     );
     assert_eq!(held(&store).len(), 5);
     assert_eq!(formats(dir.path()).0, NEW.0);
+    assert!(kept(dir.path()) == listed(&five()), "every original, once");
+}
+
+/// The statements the files of originals in `dir` list, sorted.
+fn kept(dir: &Path) -> Vec<String> {
+    let mut was = Vec::new();
+    for file in std::fs::read_dir(dir.join("quarantine")).expect("originals") {
+        let text = std::fs::read_to_string(file.expect("a file").path()).expect("a text");
+        was.extend(text.lines().map(|line| {
+            let line: serde_json::Value = serde_json::from_str(line).expect("JSON");
+            line["was"].as_str().expect("a statement").to_owned()
+        }));
+    }
+    was.sort_unstable();
+    was
+}
+
+/// `quads` as a file of originals lists them.
+fn listed(quads: &[Quad]) -> Vec<String> {
+    quads.iter().map(|quad| format!("{quad} .")).collect()
 }
 
 /// Spec: a raised store serves no record of its log from before it was raised, so that a replica
@@ -500,6 +549,11 @@ fn an_image_is_not_placed_beside_another_stores_originals() {
     let error = place().expect_err("originals are there").to_string();
     assert!(error.contains("quarantine"), "{error}");
     std::fs::remove_file(&file).expect("removed");
+    // One that can't be listed isn't taken for one without originals.
+    std::fs::remove_dir(&left).expect("removed");
+    std::fs::write(&left, "").expect("a file");
+    place().expect_err("the directory can't be listed");
+    std::fs::remove_file(&left).expect("removed");
     place().expect("placed");
 }
 
@@ -860,4 +914,102 @@ fn an_empty_log_of_another_copy_does_not_say_a_restored_store_is_raised() {
         &["<urn:s> <urn:p> \"x\"".to_owned()],
         "an empty log",
     );
+}
+
+/// Spec: neither does a log with records, of another copy that is raised: a restore of an old image
+/// with it looks at the statements it has. In the first case the image covers the log's one record,
+/// in the second that record adds a statement of terms the image knows.
+#[test]
+fn a_log_of_another_copy_does_not_say_a_restored_store_is_raised() {
+    let dirs = [(); 6].map(|()| tempfile::tempdir().expect("dir"));
+    let [source, backup, covered, added, first, second] = &dirs;
+    older(source.path(), &[quad("s", untagged("x"))], true);
+    {
+        let store = StoreService::new(StoreConfig {
+            format: nrese_store::StoreFormat::AsFound,
+            ..config(source.path())
+        });
+        let store = store.expect("the store opens");
+        store.backup_image(backup.path()).expect("an image");
+    }
+    let old = quad("s", untagged("x")).to_string();
+    let made = quad("s", plain("x")).to_string();
+    let store = StoreService::new(StoreConfig::on_disk(covered.path())).expect("the store opens");
+    store
+        .execute_update_str("INSERT DATA { <urn:other> <urn:p> \"other\" }")
+        .expect("written");
+    drop(store);
+    assert_eq!(formats(covered.path()), as_text((NEW.0, "")));
+    let found = restored(
+        backup.path(),
+        first.path(),
+        &[&covered.path().join("wal")],
+        1,
+    );
+    assert_eq!(found, [old.as_str()]);
+    goes_on(first.path(), &[made.clone()], "a covered log");
+
+    copy_dir(source.path(), added.path());
+    let known = Quad::new(iri("p"), iri("p"), iri("s"), GraphName::DefaultGraph);
+    older(added.path(), std::slice::from_ref(&known), false);
+    let log = added.path().join("wal").join(format!("{:020}.wal", 2));
+    let mut bytes = std::fs::read(&log).expect("a log file");
+    bytes[..8].copy_from_slice(NEW.0.as_bytes());
+    std::fs::write(&log, bytes).expect("written");
+    let found = restored(
+        backup.path(),
+        second.path(),
+        &[&added.path().join("wal")],
+        2,
+    );
+    assert_eq!(found, [known.to_string(), old]);
+    goes_on(
+        second.path(),
+        &[known.to_string(), made],
+        "a log with a record more",
+    );
+}
+
+/// Spec: the engine opened by itself as a replica writes the old format, also over a raised store:
+/// nothing checks what its primary's log brings. A raised engine takes no such log.
+#[test]
+fn the_engine_alone_as_a_replica_writes_the_old_format() {
+    let dirs = [(); 2].map(|()| tempfile::tempdir().expect("dir"));
+    let [primary, replica] = &dirs;
+    write_on(&open(primary.path()), "a");
+    copy_dir(primary.path(), replica.path());
+    let engine = Engine::open(primary.path(), EngineConfig::default()).expect("the engine opens");
+    let after = engine.snapshot().revision();
+    let mut tx = engine.transaction();
+    assert!(assert_by_id(&mut tx, &quad("s", untagged("x"))));
+    tx.commit().expect("committed");
+    let batch = engine.log_since(after, 1 << 20).expect("its log");
+    let expected = nrese_store::LogExpectation {
+        after,
+        records: batch.records as u64,
+        last: batch.last,
+        terms: None,
+    };
+    let apply = |as_replica: bool| {
+        let config = EngineConfig {
+            replica: as_replica,
+            ..EngineConfig::default()
+        };
+        let engine = Engine::open(replica.path(), config).expect("the engine opens");
+        let stop = nrese_exec::stop::StopSource::new(None, None);
+        let applied = engine.apply_log(&batch.frames, &expected, &stop);
+        applied.map(|applied| {
+            engine.checkpoint().expect("a checkpoint");
+            applied.revision
+        })
+    };
+    assert!(apply(false).is_err(), "a raised engine takes no log");
+    assert_eq!(apply(true).expect("applied"), after + 1);
+    assert_eq!(formats(replica.path()), as_text(OLD));
+    let store = open(replica.path());
+    assert_eq!(
+        held(&store),
+        ["<urn:a> <urn:p> \"later\"", "<urn:s> <urn:p> \"x\""]
+    );
+    assert_eq!(formats(replica.path()).0, NEW.0);
 }

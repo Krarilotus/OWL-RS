@@ -156,3 +156,52 @@ fn a_server_that_cannot_open_its_own_store_leaves_the_repository_as_it_was()
     assert_eq!(log_format(&data)?, "NRESEWL6");
     Ok(())
 }
+
+/// Spec: the store an earlier `main` wrote, a checkpoint of format 11 and a log, is upgraded with an
+/// old literal in its log: the first open for writing makes that one a plain string, keeps every
+/// other statement, and leaves the store in the new format.
+#[test]
+fn a_store_main_wrote_is_converted_and_raised() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let data = dir.path().join("data");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/main-store/data");
+    crate::upgrade_tests::copy_dir(&fixture, &data)?;
+    let checkpoint = std::fs::read(data.join(format!("checkpoint-{:020}.nck", 2)))?;
+    assert!(checkpoint.starts_with(b"NRESECKB"), "format 11");
+    let old = Quad::new(
+        iri("s"),
+        iri("p"),
+        untagged("an old value", rdf::LANG_STRING),
+        GraphName::DefaultGraph,
+    );
+    {
+        let engine = Engine::open(&data, EngineConfig::default())?;
+        let mut tx = engine.transaction();
+        assert!(assert_by_id(&mut tx, &old));
+        tx.commit()?;
+    }
+    let (_, before) = held(&data)?;
+    assert!(before.len() > 1 && before.contains(&old.to_string()));
+    let output = Command::new(env!("CARGO_BIN_EXE_nrese-server"))
+        .current_dir(dir.path())
+        .env_remove("RUST_LOG")
+        .env("NO_COLOR", "1")
+        .env("NRESE_STORE_MODE", "on-disk")
+        .env("NRESE_DATA_DIR", &data)
+        .env("NRESE_REASONING_MODE", "disabled")
+        .args(["query", "--format", "tsv"])
+        .arg("SELECT ?o WHERE { <urn:s> <urn:p> ?o }")
+        .output()?;
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(String::from_utf8(output.stdout)?, "?o\n\"an old value\"\n");
+    let datatype = format!("^^{}", rdf::LANG_STRING);
+    let mut expected: Vec<String> = before
+        .iter()
+        .map(|statement| statement.replace(&datatype, ""))
+        .collect();
+    expected.sort_unstable();
+    assert_eq!(held(&data)?.1, expected);
+    assert_eq!(log_format(&data)?, "NRESEWL7");
+    Ok(())
+}
