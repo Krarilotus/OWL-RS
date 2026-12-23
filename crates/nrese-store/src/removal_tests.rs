@@ -96,6 +96,30 @@ fn has_statement(catalog: &Catalog, id: &str) -> bool {
         .contains("true")
 }
 
+/// A DELETE that fails before its mark is in place (here a non-empty directory at the mark's
+/// staging name, so the mark can't be staged) is an error and changes nothing: the repository
+/// is still served and answers its statement, no mark is there, and the next start opens it.
+#[test]
+fn a_delete_that_fails_before_the_rename_leaves_the_repository_serving() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = on_disk(dir.path());
+    with_statement(&catalog, "kept");
+    let root = dir.path().join("repositories");
+    std::fs::create_dir_all(staging_path(&root, "kept").join("x")).unwrap();
+    assert!(catalog.delete("kept").is_err(), "the premise: DELETE fails");
+    assert!(
+        catalog.get("kept").is_some() && has_statement(&catalog, "kept"),
+        "not served after a DELETE that failed before the rename"
+    );
+    assert!(!mark_path(&root, "kept").exists(), "a mark left");
+    drop(catalog);
+    let catalog = on_disk(dir.path());
+    assert!(
+        catalog.get("kept").is_some() && has_statement(&catalog, "kept"),
+        "not opened by the next start"
+    );
+}
+
 /// Only the word a removal writes deletes. A mark without it (an earlier version's empty
 /// one, a failed write's) beside a repository holds the repository at the next start:
 /// neither opened nor deleted, listed with both steps. A DELETE then removes one; the other,
