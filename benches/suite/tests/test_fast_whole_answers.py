@@ -11,6 +11,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import shutil
 import sys
 import tempfile
 import unittest
@@ -35,11 +36,13 @@ def digest(text: str) -> str:
 
 
 def measured(case: dict, queries: list[dict], files: dict[str, str] | None = None, stale: dict[str, str] | None = None,
-             routes: bool = True, expect: dict | None = None) -> tuple[dict, list[str]]:
+             routes: bool = True, expect: dict | None = None, clears: bool = True) -> tuple[dict, list[str]]:
     """The case measured by a perf lab that reports `queries` and, where it is asked for whole
-    answers (`--results`), writes `files`; `stale`: answers an earlier run left there. The record,
-    and the commands it was run with."""
+    answers (`--results`), writes `files`; `stale`: answers an earlier run left there. The files are the
+    container's user's, as under Docker: the host's can't remove them, the container can unless `clears` is
+    False. The record, and the commands it was run with."""
     commands = []
+    unlink = Path.unlink
     with tempfile.TemporaryDirectory() as directory:
         scratch = Path(directory)
         answers = scratch / "results" / case["name"]
@@ -49,14 +52,24 @@ def measured(case: dict, queries: list[dict], files: dict[str, str] | None = Non
 
         def container(name, cap_gb, command, *args, **kwargs):
             commands.append(command[-1])
+            if command[-1].startswith(f"rm -rf /out/results/{case['name']} && "):
+                if not clears:
+                    return 1, "", "rm: cannot remove", 1
+                shutil.rmtree(answers)
+                answers.mkdir()
             if "--results" in command[-1]:
                 for query, text in (files or {}).items():
                     (answers / f"{query}.out").write_bytes(text.encode())
             (scratch / f"{case['name']}.json").write_text(json.dumps({"sum_p50_ms": 1.0, "queries": queries}))
             return 0, "", "", 1
 
+        def owned(path, *args, **kwargs):
+            if answers in path.parents:
+                raise PermissionError(13, "Permission denied", str(path))
+            return unlink(path, *args, **kwargs)
+
         with patch.object(fast, "SCRATCH", scratch), patch.object(fast, "container", container), \
-                patch.dict(fast.OPTIONS, routes=routes):
+                patch.dict(fast.OPTIONS, routes=routes), patch.object(Path, "unlink", owned):
             return fast.measure(case, case["name"], 1, expect or {}, {}, "none"), commands
 
 
@@ -128,6 +141,11 @@ class WholeAnswer(unittest.TestCase):
 
     def test_an_answer_an_earlier_run_left_is_not_this_run_s(self):
         self.assertEqual(self.status(files={}, stale={"top": self.ANSWER}), "wrong")
+
+    def test_a_second_run_reads_its_own_answers_and_one_that_can_t_clear_the_old_fails(self):
+        for clears, status in ((True, "ok"), (False, "failed")):
+            with self.subTest(clears=clears):
+                self.assertEqual(self.status(files={"top": self.ANSWER}, stale={"top": self.ANSWER}, clears=clears), status)
 
     def test_only_a_case_that_checks_whole_answers_has_them_written(self):
         # Writing an answer executes the query once more: never in a case that didn't ask for it.
