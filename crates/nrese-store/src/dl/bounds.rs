@@ -1281,7 +1281,9 @@ impl View {
 
     /// Whether U1's only gaps are data values, one it invents
     /// ([`nrese_dl::bounds::INVENTED_VALUE`]) or one it can't read ([`UNREAD_VALUE`]): then it
-    /// bounds no answer, but a candidate of it the exact engines prove is one.
+    /// bounds no answer, but a candidate of it the exact engines prove is one. Not where they
+    /// could prove one from a value outside the datatype map being impossible
+    /// ([`nrese_dl::bounds::Program::leaves_room`]).
     pub(crate) fn invents_only(&self) -> bool {
         self.upper.as_ref().is_some_and(|lazy| lazy.invents_only)
     }
@@ -2455,7 +2457,8 @@ fn parts(
     }
     let (incomplete, invented) = (&upper.program.incomplete, nrese_dl::bounds::INVENTED_VALUE);
     let invents_only = (!incomplete.is_empty() || upper.values_unread())
-        && incomplete.iter().all(|&(_, w)| w == invented);
+        && incomplete.iter().all(|&(_, w)| w == invented)
+        && upper.program.leaves_room;
     let mut view = View {
         revision,
         lower: snapshot.clone(),

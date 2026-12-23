@@ -299,6 +299,9 @@ pub struct Program {
     /// of two kinds as one (`Diagnostic::joins_kinds`): U1 is of what was read, so it proves
     /// nothing about the source's consistency.
     pub left_out: bool,
+    /// Whether the exact engines' proofs hold beside values outside the datatype map
+    /// ([`crate::datatypes::Ranges::leave_room`]).
+    pub leaves_room: bool,
     /// U1's own terms, for [`Program::is_internal`].
     internal: HashSet<Term>,
     /// [`Program::compared_predicates`], read once the rules are complete.
