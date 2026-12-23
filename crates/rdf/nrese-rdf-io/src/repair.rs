@@ -10,7 +10,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use nrese_rdf::{
-    Datatype, DatatypeRef, LiteralRef, NamedNode, NamedNodeRef, QuadRef, TermParseError, TermRef,
+    Datatype, DatatypeRef, LiteralRef, NamedNode, NamedNodeRef, QuadRef, Term, TermParseError,
+    TermRef,
 };
 
 /// The refusal of the readers whose messages are fixed texts.
@@ -71,10 +72,25 @@ impl LanguageStrings {
     }
 }
 
+/// `quad` with the plain string for a language string without its tag, kept in `repaired`.
+#[cold]
+#[inline(never)]
+pub(crate) fn as_plain<'q>(
+    quad: QuadRef<'q>,
+    repaired: &'q mut Option<(String, Term)>,
+) -> QuadRef<'q> {
+    let Some(object) = quad.object.untagged_as_plain() else {
+        return quad;
+    };
+    let (_, object) = repaired.insert((start(&quad), object));
+    let object = object.as_ref();
+    QuadRef { object, ..quad }
+}
+
 /// What a report shows of a statement as it was read, whatever its size: up to 100 characters each
 /// of its formatted subject, its formatted predicate and the literal's text, then the datatype (a
 /// `…` before the literal: it is inside triple terms).
-pub(crate) fn start(quad: &QuadRef<'_>) -> String {
+fn start(quad: &QuadRef<'_>) -> String {
     let (mut object, mut within) = (quad.object, "");
     while let TermRef::Triple(triple) = object {
         (object, within) = (triple.object.as_ref(), "… ");
