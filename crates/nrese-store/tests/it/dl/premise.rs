@@ -307,8 +307,9 @@ fn descriptions_only_the_rules_equate_are_never_told_sound() {
 }
 
 /// The same for the names of two classes, of two properties, and of a built-in annotation
-/// property and an undeclared one, which an enumeration no axiom uses lists: the reader calls
-/// neither an individual, the rules equate them. The data have a model without the pattern,
+/// property, an ontology header's property or its `owl:versionIRI` and an undeclared one,
+/// which an enumeration no axiom uses lists: the reader calls neither an individual, the
+/// rules equate them. The data have a model without the pattern,
 /// and without the enumeration the answer is `false` and complete.
 #[test]
 fn names_only_the_rules_equate_are_never_told_sound() {
@@ -327,6 +328,12 @@ fn names_only_the_rules_equate_are_never_told_sound() {
             ":x :p :y",
         ),
         (":x rdfs:label \"v\" .", "rdfs:label :p", ":x :p \"v\""),
+        (":h a owl:Ontology ; :q \"v\" .", ":q :p", ":h :p \"v\""),
+        (
+            ":h a owl:Ontology ; owl:versionIRI :v .",
+            "owl:versionIRI :p",
+            ":h :p :v",
+        ),
     ] {
         exact(&committed(&format!("{data} {all}")).0, pattern, false);
         let listed = format!("{data} {all} [] a owl:Class ; owl:oneOf ( {names} ) .");
