@@ -1372,6 +1372,17 @@ fn a_score_of_another_node_stays_its_own_where_a_lateral_repeats_its_text() {
     assert_eq!(told(":s a :C .", &text).0, 0);
 }
 
+/// Spec (the same): each of two searches reads its own score, also where the rewriting makes their
+/// nodes one. `:a` has a stored score too, which neither reads, so the two scores are equal.
+#[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+fn two_searches_of_one_node_each_read_their_own_score() {
+    let stored = ":a :label \"alpha\" ; <http://www.ontotext.com/owlim/lucene#score> 7 .";
+    let text = "SELECT ?x ?y WHERE { ?x luc:idx \"alpha\" ; luc:score ?r ; :p _:m .
+        ?y luc:idx \"alpha\" ; luc:score ?t ; :p _:m . FILTER(sameTerm(?r, ?t)) }";
+    assert_eq!(told(stored, text).0, 1);
+}
+
 /// Spec (docs/design/ql-rewriting.md §2): a label on both sides of a `BIND` is one existential, also
 /// where the `BIND` draws a value, which neither side reads.
 #[test]

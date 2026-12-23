@@ -16,8 +16,9 @@
 //!   ([`Floor`]), and what its status promises: every row where it says `complete`, no row too
 //!   many where it says `sound-only`.
 //!
-//! A LATERAL puts in a search's word, predicate or list's tail, or a value for any variable of
-//! the group, so that a call becomes one, or none, only after the rewriting.
+//! A LATERAL, or an EXISTS that draws a value, puts in a search's word, predicate or list's tail, or
+//! a value for any variable of the group, so that a call becomes one, or none, only after the
+//! rewriting.
 //!
 //! Held by fixed tests instead: updates (the witnesses' read-back and `text_search_tests`), and
 //! what a query costs over large hubs (`text_search_tests`).
@@ -711,6 +712,26 @@ fn lateral(r: &mut Rng, group: &Group, inside: &[String]) -> Around {
     }
 }
 
+/// `around` with an `EXISTS` for its `LATERAL`, and a value drawn in the `EXISTS`: evaluation then
+/// puts the values outside into it.
+fn drawing(r: &mut Rng, mut around: Around) -> Around {
+    if let Some(values) = around.before.strip_suffix("LATERAL { ") {
+        around.before = format!("{values}FILTER {}EXISTS {{ ", one(r, &["", "NOT "]));
+        around.seen = Some(around.given.clone());
+        around.turns = true;
+    }
+    if around.before.contains("EXISTS") {
+        let draw = [
+            "BIND(RAND() AS ?drawn)",
+            "BIND(BNODE() AS ?drawn)",
+            "BIND(UUID() AS ?drawn)",
+            "FILTER(RAND() < 2)",
+        ];
+        around.after = format!(" {}{}", one(r, &draw), around.after);
+    }
+    around
+}
+
 fn around(r: &mut Rng, group: &Group, inside: &[String]) -> Around {
     let asked = &inside[r.below(inside.len())];
     let hit = format!("BIND(IF(BOUND({asked}), :yes, :no) AS ?hit)");
@@ -801,6 +822,13 @@ fn query(r: &mut Rng) -> Option<Query> {
     if inside.is_empty() {
         return None;
     }
+    let mut around = match aimed && r.chance(60) {
+        true => lateral(r, &group, &inside),
+        false => around(r, &group, &inside),
+    };
+    if r.chance(35) {
+        around = drawing(r, around);
+    }
     let Around {
         before,
         after,
@@ -808,10 +836,7 @@ fn query(r: &mut Rng) -> Option<Query> {
         given,
         replaced,
         turns,
-    } = match aimed && r.chance(60) {
-        true => lateral(r, &group, &inside),
-        false => around(r, &group, &inside),
-    };
+    } = around;
     // Not drawn, a known fault: an `EXISTS` inside a `LATERAL` or another `EXISTS`, over a variable
     // that only the outside of those gives. The rewriting takes any value for it.
     let own = |v: &str| {
@@ -875,7 +900,10 @@ fn query(r: &mut Rng) -> Option<Query> {
     for (written, form) in &group.plain {
         plain = plain.replacen(written, form, 1);
     }
-    let start = "LATERAL { ";
+    let start = match before.contains("EXISTS { ") {
+        true => "EXISTS { ",
+        false => "LATERAL { ",
+    };
     let put_in = |text: String| match (&replaced, text.split_once(start)) {
         (Some((at, from, to)), Some((values, rest))) => {
             let (before, rest) = rest.split_at(*at);

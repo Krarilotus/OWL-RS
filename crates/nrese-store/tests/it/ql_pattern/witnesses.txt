@@ -457,3 +457,21 @@ data: :a a :C . :b <http://www.bigdata.com/rdf/search#search> "alpha" ; <http://
 query: SELECT ?x WHERE { VALUES ?l { :b } LATERAL { ?l <http://www.bigdata.com/rdf/search#search> "alpha" ; <http://www.bigdata.com/rdf/search#rank> _:m . ?x :p [] . VALUES ?k { 1 } _:m :tag :t } }
 kept: ?x
 hand: none
+
+name: a call whose word an EXISTS that draws puts in
+data: :a a :C . :s :label "alpha" .
+query: SELECT ?q WHERE { VALUES ?q { "alpha" } FILTER EXISTS { ?s <http://jena.apache.org/text#query> ?q . :a :p [] . BIND(RAND() AS ?r) } }
+kept: ?q
+hand: "alpha"
+
+name: a call whose word a NOT EXISTS that draws puts in
+data: :a a :C . :s :label "alpha" .
+query: SELECT ?q WHERE { VALUES ?q { "alpha" "beta" } FILTER NOT EXISTS { ?s <http://jena.apache.org/text#query> ?q . :a :p [] . FILTER(STRLEN(STRUUID()) > 0) } }
+kept: ?q
+hand: "beta"
+
+name: a label on a rank that the subject an EXISTS that draws puts in makes a statement's
+data: :a a :C . :b <http://www.bigdata.com/rdf/search#search> "alpha" ; <http://www.bigdata.com/rdf/search#rank> :u . :v :tag :t .
+query: SELECT ?l WHERE { VALUES ?l { :b } FILTER EXISTS { ?l <http://www.bigdata.com/rdf/search#search> "alpha" ; <http://www.bigdata.com/rdf/search#rank> _:m . :a :p [] . VALUES ?k { 1 } _:m :tag :t . BIND(BNODE() AS ?r) } }
+kept: ?l
+hand: none
