@@ -23,6 +23,17 @@ pub(super) enum TripleOrPath {
     },
 }
 
+impl TripleOrPath {
+    fn ends_at(&self, term: &TermPattern) -> bool {
+        match self {
+            Self::Triple(t) => t.subject == *term || t.object == *term,
+            Self::Path {
+                subject, object, ..
+            } => subject == term || object == term,
+        }
+    }
+}
+
 /// An object and the reifiers its annotations name.
 #[derive(Clone)]
 pub(super) struct ReifiedTerm {
@@ -44,7 +55,7 @@ pub(super) struct Focused<T> {
     patterns: Vec<TripleOrPath>,
 }
 
-type PropertyList = Focused<Vec<(Verb, Vec<ReifiedTerm>)>>;
+type PropertyList = Vec<(Verb, Vec<Focused<ReifiedTerm>>)>;
 
 /// An element of a group after its triples (SPARQL 1.1 §18.2.2.6).
 enum Element {
@@ -86,7 +97,9 @@ impl InScope {
             return Ok(false);
         }
         let mut bound = false;
-        g.on_in_scope_variable(|v| bound |= is_candidate(v));
+        let found = &mut bound;
+        // `move`: the walk holds the test itself, not a reference to it, one read less a variable.
+        g.on_in_scope_variable(move |v| *found |= is_candidate(v));
         Ok(bound)
     }
 
@@ -176,12 +189,21 @@ impl<'a> Parser<'a> {
         levels: &mut usize,
         group: &mut Group,
     ) -> ParseResult<Option<Element>> {
-        let Group { parts, g, filters } = group;
+        let Group {
+            parts,
+            g,
+            filters,
+            open,
+        } = group;
         if self.at_triples_start() {
-            parts.extend(bgp_elements(self.triples_block()?));
+            block(parts, open, self.triples_block()?);
         }
         while !matches!(self.peek(), Some(b'}') | None) {
-            match self.graph_pattern_not_triples()? {
+            let element = self.graph_pattern_not_triples()?;
+            if !matches!(element, Element::Filter(_)) {
+                *open = false;
+            }
+            match element {
                 Element::Optional(p, expression) => {
                     self.wrap(levels, parts, g)?;
                     *g = GraphPattern::LeftJoin {
@@ -203,12 +225,9 @@ impl<'a> Parser<'a> {
             }
             self.eat(".");
             if self.at_triples_start() {
-                // Element by element: a block's triples continue the basic graph pattern
-                // before it (a FILTER between them doesn't end it, and a blank node label
-                // may span it), also when the block holds paths (found by fuzzing,
-                // `nrese-fuzz`: printed, `Join(g, Join(bgp, path))` became a group of its own,
-                // across which the label was refused).
-                parts.extend(bgp_elements(self.triples_block()?));
+                // A block after a FILTER continues the one before it; after anything else
+                // it is a basic graph pattern of its own.
+                block(parts, open, self.triples_block()?);
             }
         }
         Ok(None)
@@ -245,6 +264,7 @@ impl<'a> Parser<'a> {
             mut parts,
             mut g,
             mut filters,
+            mut open,
         } = group;
         let mut in_scope = InScope::default();
         let mut next = Some(first);
@@ -258,6 +278,9 @@ impl<'a> Parser<'a> {
                     self.graph_pattern_not_triples()?
                 }
             };
+            if !matches!(element, Element::Filter(_)) {
+                open = false;
+            }
             if !matches!(element, Element::Filter(_) | Element::Other(_)) {
                 in_scope.enters(self, &parts)?;
                 parts.insert(0, take(&mut g));
@@ -313,10 +336,16 @@ impl<'a> Parser<'a> {
             }
             self.eat(".");
             if self.at_triples_start() {
-                parts.extend(bgp_elements(self.triples_block()?));
+                block(&mut parts, &mut open, self.triples_block()?);
             }
         }
-        Ok(Group { parts, g, filters }.end())
+        Ok(Group {
+            parts,
+            g,
+            filters,
+            open,
+        }
+        .end())
     }
 
     fn graph_pattern_not_triples(&mut self) -> ParseResult<Element> {
@@ -405,7 +434,7 @@ impl<'a> Parser<'a> {
             b'?' | b'$' => self.at_variable(),
             b'<' | b'"' | b'\'' | b'[' | b'(' | b':' => true,
             b'_' => self.byte_at(self.pos + 1) == Some(b':'),
-            b'0'..=b'9' | b'.' | b'+' | b'-' => self.at_number(true),
+            b'0'..=b'9' | b'.' | b'+' | b'-' => self.at_number(),
             _ => {
                 self.at_prefixed_name()
                     || self.looking_at_keyword("true")
@@ -463,35 +492,29 @@ impl<'a> Parser<'a> {
         paths: bool,
         out: &mut Vec<TripleOrPath>,
     ) -> ParseResult<()> {
-        if self.at_reified_triple() {
-            let subject = self.reified_triple()?;
-            let properties = self.property_list(paths, false)?;
-            out.extend(properties.patterns);
+        let subject = self.graph_node(paths)?;
+        // A subject that adds patterns of its own may stand without properties.
+        let properties = self.property_list(paths, subject.patterns.is_empty())?;
+        if properties.is_empty() {
             out.extend(subject.patterns);
-            self.add_properties(subject.focus, properties.focus, out)
-        } else if self.at_triples_node() {
-            let subject = self.triples_node(paths)?;
-            let properties = self.property_list(paths, false)?;
-            out.extend(subject.patterns);
-            out.extend(properties.patterns);
-            self.add_properties(subject.focus, properties.focus, out)
-        } else {
-            let subject = self.var_or_term()?;
-            let properties = self.property_list(paths, true)?;
-            out.extend(properties.patterns);
-            self.add_properties(subject, properties.focus, out)
+            return Ok(());
         }
+        self.add_properties(subject, properties, out)
     }
 
     /// The triples of `subject` and its properties; the last one takes the subject and
-    /// each verb's last object its verb, without a copy.
+    /// each verb's last object its verb, without a copy. What the ends add stands directly
+    /// before the step that holds them, in their order. Where one step holds both ends, the
+    /// triples after the last path of either stand next to it: a path ends a basic graph pattern
+    /// ([`block`]), and a search reads the lists of both ends in its own.
     fn add_properties(
         &mut self,
-        subject: TermPattern,
-        properties: Vec<(Verb, Vec<ReifiedTerm>)>,
+        subject: Focused<TermPattern>,
+        properties: PropertyList,
         out: &mut Vec<TripleOrPath>,
     ) -> ParseResult<()> {
-        let mut subject = Some(subject);
+        let mut added = subject.patterns;
+        let mut subject = Some(subject.focus);
         let verbs = properties.len();
         for (i, (verb, objects)) in properties.into_iter().enumerate() {
             let mut verb = Some(verb);
@@ -511,7 +534,50 @@ impl<'a> Parser<'a> {
                     verb.clone()
                 };
                 if let (Some(s), Some(v)) = (s, v) {
-                    self.add_triple_or_path(s, v, object, out)?;
+                    let path = |p: &TripleOrPath| matches!(p, TripleOrPath::Path { .. });
+                    let none = added.is_empty() && object.patterns.is_empty();
+                    // One triple that holds both ends, and no path in what they add.
+                    let one = matches!(&v, Verb::Path(PropertyPathExpression::NamedNode(_)))
+                        && object.focus.reifiers.is_empty()
+                        && !added.iter().chain(&object.patterns).any(path);
+                    if none || one {
+                        out.append(&mut added);
+                        out.extend(object.patterns);
+                        self.add_triple_or_path(s, v, object.focus, out)?;
+                        continue;
+                    }
+                    let at = out.len();
+                    let some = |term: &TermPattern, patterns: Vec<_>| {
+                        (!patterns.is_empty()).then(|| (term.clone(), patterns))
+                    };
+                    let ends = [
+                        some(&s, take(&mut added)),
+                        some(&object.focus.term, object.patterns),
+                    ];
+                    self.add_triple_or_path(s, v, object.focus, out)?;
+                    // Always found: a triple or path holds both ends, a sequence's first step
+                    // its subject and its last its object, an inverse them swapped.
+                    let step = |term: &TermPattern| {
+                        at + (out[at..].iter().position(|step| step.ends_at(term))).unwrap_or(0)
+                    };
+                    let mut added: Vec<(usize, Vec<TripleOrPath>)> = (ends.into_iter().flatten())
+                        .map(|(term, patterns)| (step(&term), patterns))
+                        .collect();
+                    if let [(first, one), (second, other)] = &mut added[..]
+                        && first == second
+                    {
+                        let near = |end: &mut Vec<_>| {
+                            end.split_off(end.iter().rposition(path).map_or(0, |last| last + 1))
+                        };
+                        let near = [near(one), near(other)];
+                        one.append(other);
+                        one.extend(near.into_iter().flatten());
+                    }
+                    // The later step first: the earlier one's place holds.
+                    added.sort_by_key(|(step, _)| std::cmp::Reverse(*step));
+                    for (step, patterns) in added {
+                        out.splice(step..step, patterns);
+                    }
                 }
             }
         }
@@ -520,10 +586,7 @@ impl<'a> Parser<'a> {
 
     /// `PropertyList(Path)(NotEmpty)`: verbs and their objects, separated by `;`.
     fn property_list(&mut self, paths: bool, required: bool) -> ParseResult<PropertyList> {
-        let mut list = PropertyList {
-            focus: Vec::new(),
-            patterns: Vec::new(),
-        };
+        let mut list = PropertyList::new();
         if !required && !self.at_verb(paths) {
             return Ok(list);
         }
@@ -531,14 +594,12 @@ impl<'a> Parser<'a> {
             let verb = self.verb(paths)?;
             let mut objects = Vec::new();
             loop {
-                let object = self.object(paths)?;
-                list.patterns.extend(object.patterns);
-                objects.push(object.focus);
+                objects.push(self.object(paths)?);
                 if !self.eat(",") {
                     break;
                 }
             }
-            list.focus.push((verb, objects));
+            list.push((verb, objects));
             let mut separated = false;
             while self.eat(";") {
                 separated = true;
@@ -639,8 +700,12 @@ impl<'a> Parser<'a> {
             let properties = self.property_list(paths, true)?;
             self.expect("]")?;
             let node = TermPattern::from(self.fresh_blank_node()?);
-            let mut patterns = properties.patterns;
-            self.add_properties(node.clone(), properties.focus, &mut patterns)?;
+            let mut patterns = Vec::new();
+            let subject = Focused {
+                focus: node.clone(),
+                patterns: Vec::new(),
+            };
+            self.add_properties(subject, properties, &mut patterns)?;
             Focused {
                 focus: node,
                 patterns,
@@ -655,7 +720,8 @@ impl<'a> Parser<'a> {
                 members.push(self.graph_node(paths)?);
             }
             self.expect(")")?;
-            let mut patterns = Vec::new();
+            // What the members add goes first, so that the list's own triples stay together.
+            let (mut patterns, mut added) = (Vec::new(), Vec::new());
             let mut list = TermPattern::from(rdf::NIL.into_owned());
             for member in members.into_iter().rev() {
                 let node = TermPattern::from(self.fresh_blank_node()?);
@@ -670,11 +736,12 @@ impl<'a> Parser<'a> {
                     list,
                 )));
                 list = node;
-                patterns.extend(member.patterns);
+                added.extend(member.patterns);
             }
+            added.extend(patterns);
             Focused {
                 focus: list,
-                patterns,
+                patterns: added,
             }
         };
         self.leave();
@@ -704,7 +771,7 @@ impl<'a> Parser<'a> {
         if let Some(literal) = self.try_rdf_literal()? {
             return Ok(Some(literal.into()));
         }
-        if self.at_number(true) {
+        if self.at_number() {
             return Ok(Some(self.numeric_literal(true)?.into()));
         }
         if let Some(literal) = self.try_boolean() {
@@ -850,8 +917,11 @@ impl<'a> Parser<'a> {
                 let properties = self.property_list(paths, true)?;
                 self.expect("|}")?;
                 self.leave();
-                self.add_properties(reifier.clone(), properties.focus, &mut out.patterns)?;
-                out.patterns.extend(properties.patterns);
+                let subject = Focused {
+                    focus: reifier.clone(),
+                    patterns: Vec::new(),
+                };
+                self.add_properties(subject, properties, &mut out.patterns)?;
             }
             out.focus.push(reifier);
         }
@@ -879,8 +949,8 @@ impl<'a> Parser<'a> {
     }
 
     /// A path in the predicate position: one step is a triple, `^` swaps the ends, `/`
-    /// joins steps through a fresh blank node (SPARQL 1.1 §18.2.2.4); the rest stays a
-    /// path.
+    /// joins steps through a made variable (SPARQL 1.1 §18.2.2.4: a fresh node,
+    /// [`crate::internal::path_variable`]); the rest stays a path.
     fn add_path(
         &mut self,
         subject: TermPattern,
@@ -903,14 +973,17 @@ impl<'a> Parser<'a> {
                 if !object.reifiers.is_empty() {
                     return Err(self.error("a path of several steps can't be reified"));
                 }
-                // Step by step, a fresh blank node between two: a loop, however long.
+                // Step by step, a made variable between two: a loop, however long.
                 let last = steps.len().saturating_sub(1);
                 let mut from = subject;
                 let mut end = Some(object.term);
                 for (i, step) in steps.into_iter().enumerate() {
                     let to = match i == last {
                         true => end.take().expect("the last step ends at the object"),
-                        false => TermPattern::from(self.fresh_blank_node()?),
+                        false => {
+                            let spelling = self.generated_name("b")?;
+                            TermPattern::from(crate::internal::path_variable(&spelling))
+                        }
                     };
                     self.add_path(
                         from,
@@ -1104,7 +1177,7 @@ impl<'a> Parser<'a> {
         if let Some(literal) = self.try_rdf_literal()? {
             return Ok(literal.into());
         }
-        if self.at_number(true) {
+        if self.at_number() {
             return Ok(self.numeric_literal(true)?.into());
         }
         if let Some(literal) = self.try_boolean() {
@@ -1203,35 +1276,32 @@ fn verb_bytes(verb: &Verb) -> usize {
     }
 }
 
-/// A triples block's basic graph patterns and paths, in order.
-fn bgp_elements(patterns: Vec<TripleOrPath>) -> Vec<GraphPattern> {
-    let mut bgp = Vec::new();
-    let mut elements = Vec::new();
+/// A triples block into `parts`: adjacent triples are one basic graph pattern (SPARQL 1.1
+/// §18.2.2.5), which goes on from the last part if that is `open`; a path ends it.
+fn block(parts: &mut Vec<GraphPattern>, open: &mut bool, patterns: Vec<TripleOrPath>) {
     for pattern in patterns {
         match pattern {
-            TripleOrPath::Triple(t) => bgp.push(t),
+            TripleOrPath::Triple(t) => match parts.last_mut() {
+                Some(GraphPattern::Bgp { patterns }) if *open => patterns.push(t),
+                _ => {
+                    parts.push(GraphPattern::Bgp { patterns: vec![t] });
+                    *open = true;
+                }
+            },
             TripleOrPath::Path {
                 subject,
                 path,
                 object,
             } => {
-                if !bgp.is_empty() {
-                    elements.push(GraphPattern::Bgp {
-                        patterns: take(&mut bgp),
-                    });
-                }
-                elements.push(GraphPattern::Path {
+                parts.push(GraphPattern::Path {
                     subject,
                     path,
                     object,
                 });
+                *open = false;
             }
         }
     }
-    if !bgp.is_empty() {
-        elements.push(GraphPattern::Bgp { patterns: bgp });
-    }
-    elements
 }
 
 /// A group as it is read ([`Parser::group_parts`]).
@@ -1243,6 +1313,9 @@ struct Group {
     g: GraphPattern,
     /// The group's filters, joined by `&&` as a balanced tree (as a chain of `&&` is).
     filters: Vec<Expression>,
+    /// Whether the last of `parts` is a basic graph pattern that triples may continue: only
+    /// FILTERs were read since.
+    open: bool,
 }
 
 impl Group {
@@ -1253,6 +1326,7 @@ impl Group {
             mut parts,
             g,
             filters,
+            ..
         } = self;
         parts.insert(0, g);
         let g = GraphPattern::join_all(parts);
@@ -1266,8 +1340,7 @@ impl Group {
     }
 }
 
-/// `Join`, dropping empty basic graph patterns and merging adjacent ones
-/// ([`GraphPattern::join_all`]).
+/// `Join`, dropping empty basic graph patterns ([`GraphPattern::join_all`]).
 pub(super) fn new_join(left: GraphPattern, right: GraphPattern) -> GraphPattern {
     GraphPattern::join_all(vec![left, right])
 }

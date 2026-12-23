@@ -33,7 +33,9 @@
 #
 # A pass is a line `<key> | <the commit it ran on> <the job, its host and CPU>` in
 # <git-common-dir>/nrese-gate-passed, written by scripts/check.sh only (a push pass recorded before
-# 21 Nov 2026 names no commit; a quick pass always names it).
+# 21 Nov 2026 names no commit; a quick pass always names it). One that ran in the host's other lane
+# (scripts/lib/gate-job.sh, NRESE_GATE_BORROW) has the key `<key> borrowed`: a push that lands or goes to
+# main (NRESE_PUSH_REF, may_borrow) never takes it, nor do scripts from before the lanes.
 
 # rustc-<release>-<commit> flags=<rustflags> tools=<id>, for the toolchain, flags and tools a
 # build of COMMIT uses, independently of the caller's checkout.
@@ -129,12 +131,19 @@ landing_ref() {
   esac
 }
 
+# may_borrow REF: whether a push to REF may use the host's other lane, its gate there and a pass from
+# there: not one that lands (landing_ref), nor one to main; one that names no ref (by hand) may.
+may_borrow() { ! landing_ref "$1" && [ "$1" != refs/heads/main ]; }
+
 gate_passed_file() { printf '%s/nrese-gate-passed\n' "$(git rev-parse --git-common-dir)"; }
 
 # gate_pass KEY: the record of a pass for KEY (where it ran), if one is recorded.
 gate_pass() {
-  [ -z "${NRESE_GATE_RERUN:-}" ] && awk -v k="$1 |" \
-    'index($0, k) == 1 { print substr($0, length(k) + 2); found = 1; exit } END { exit !found }' \
+  local lent="$1 borrowed |"
+  may_borrow "${NRESE_PUSH_REF:-}" || lent="$1 |"
+  [ -z "${NRESE_GATE_RERUN:-}" ] && awk -v k="$1 |" -v lent="$lent" \
+    'index($0, k) == 1 || index($0, lent) == 1 { print substr($0, index($0, " | ") + 3); found = 1; exit }
+     END { exit !found }' \
     "$(gate_passed_file)" 2> /dev/null
 }
 
@@ -164,6 +173,7 @@ gate_covering() {
     case $line in *" | "?*) ;; *) continue ;; esac
     key=${line%% | *}
     where=${line#* | }
+    ! may_borrow "${NRESE_PUSH_REF:-}" || key=${key% borrowed}
     case $key in "$prefix"*"$suffix") ;; *) continue ;; esac
     case $where in "$commit "?*) ;; *) continue ;; esac
     hash=${key#"$prefix"}

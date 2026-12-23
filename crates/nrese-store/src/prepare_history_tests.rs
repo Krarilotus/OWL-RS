@@ -1,6 +1,7 @@
 //! Maintained reasoning equals a rebuild, over random histories of writes and restarts, in every
 //! mode and equality setting (docs/spec/reasoning-semantics.md, "Maintenance").
 
+use super::generator::SchemaIn;
 use super::*;
 
 /// Every mode that materialises a built-in ruleset.
@@ -53,7 +54,7 @@ enum Shape {
     EditedList,
     /// A violation from before the history that stands through a delete.
     OldViolation,
-    /// Statements in named graphs, some in two.
+    /// A statement that moves from graph to graph, with its axiom in a named graph.
     NamedGraphs,
     /// A term declared `owl:sameAs` a literal, a datatype or the empty list.
     DeclaredAlias,
@@ -69,6 +70,10 @@ const SHAPES: [Shape; 8] = [
     Shape::NamedGraphs,
     Shape::DeclaredAlias,
 ];
+
+fn shape_of(seed: u64) -> Shape {
+    SHAPES[(seed % SHAPES.len() as u64) as usize]
+}
 
 #[derive(Clone, Debug)]
 struct History {
@@ -293,35 +298,17 @@ fn story(
     }
 }
 
-/// The history of `seed`: its shape's statements among none, a few or all of a random ontology's.
+/// The history of `seed`: its shape's statements among none, a few or all of a random dataset's,
+/// whose schema stands in the default graph or in any.
 fn history_of_seed(seed: u64) -> (Shape, History) {
-    let shape = SHAPES[(seed % SHAPES.len() as u64) as usize];
+    let shape = shape_of(seed);
     let mut next = generator::rng(seed.wrapping_add(1).wrapping_mul(0x2545_F491_4F6C_DD1D));
-    let mut lines = generator::random_ontology(&mut next);
-    lines.truncate([0, 8, lines.len()][next(3)]);
-    let mut pool: Vec<Quad> = (lines.iter())
-        .flat_map(|line| parse(&format!("{line} .")))
+    let schema = [SchemaIn::DefaultGraph, SchemaIn::AnyGraph][next(2)];
+    let mut dataset = generator::random_dataset(&mut next, schema);
+    dataset.truncate([0, 8, dataset.len()][next(3)]);
+    let pool: Vec<Quad> = (dataset.iter())
+        .flat_map(|placed| parse(&placed.to_string()))
         .collect();
-    if shape == Shape::NamedGraphs {
-        for index in 0..pool.len() {
-            let graph = |n: usize| {
-                let name = format!("http://example.org/g{n}");
-                GraphName::NamedNode(nrese_rdf::NamedNode::new(name).unwrap())
-            };
-            match next(4) {
-                0 => {}
-                3 => {
-                    let copy = Quad {
-                        graph_name: graph(1),
-                        ..pool[index].clone()
-                    };
-                    pool[index].graph_name = graph(2);
-                    pool.push(copy);
-                }
-                n => pool[index].graph_name = graph(n),
-            }
-        }
-    }
     let mut active: BTreeSet<_> = (0..pool.len()).filter(|_| next(10) < 7).collect();
     let (before, told) = story(shape, &mut next);
     let mut setup = Edit {
@@ -343,6 +330,23 @@ fn history_of_seed(seed: u64) -> (Shape, History) {
 }
 
 impl History {
+    /// The names it uses, in the order drawn from `seed`.
+    fn names(&self, seed: u64) -> Vec<nrese_rdf::Term> {
+        let edits = std::iter::once(&self.setup).chain(self.steps.iter().map(|(edit, _)| edit));
+        let quads = edits.flat_map(|edit| edit.insert.iter().chain(&edit.remove));
+        let names = quads.flat_map(|quad| {
+            let graph = match &quad.graph_name {
+                GraphName::NamedNode(graph) => Some(graph.clone().into()),
+                _ => None,
+            };
+            let quad = quad.clone();
+            [quad.subject.into(), quad.predicate.into(), quad.object]
+                .into_iter()
+                .chain(graph)
+        });
+        generator::drawn_order(names, seed)
+    }
+
     /// What the history leaves asserted, written as one commit into a store that holds one unrelated
     /// statement.
     fn in_one_commit(&self) -> Self {
@@ -395,6 +399,15 @@ fn beside_a_clash(shape: Shape, clashed: bool) -> bool {
     shape == Shape::InverseExpression && clashed
 }
 
+/// Whether the default form runs `shape` in `case` in a drawn order too: where the order of ids picks
+/// the name that stands for an `owl:sameAs` class, and the mode has the list rules as well.
+fn drawn_by_default(shape: Shape, case: Case) -> bool {
+    use ReasoningMode::{Owl2Dl, Owl2Rl};
+    matches!(case.mode, Owl2Rl | Owl2Dl)
+        && case.equality != Equality::Replicate
+        && !open_in(shape, case)
+}
+
 /// How a maintained store differs from the rebuilt one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Kind {
@@ -410,6 +423,19 @@ enum Kind {
     /// Another number of inferred rows that RDF can't write.
     Unwritable,
     Status,
+    /// The rebuilt stores of the two orders differ, by name.
+    BetweenOrders,
+}
+
+/// The order in which a run's terms are first named, and so get their ids.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Order {
+    /// As the statements name them.
+    Occurring,
+    /// Drawn ([`History::names`]), before the first statement.
+    Drawn,
+    /// Both, one against the other.
+    Both,
 }
 
 #[derive(Clone, Debug)]
@@ -435,6 +461,7 @@ impl std::fmt::Display for Fault {
 /// The first step of a history that leaves a maintained store other than the rebuilt one.
 struct Red {
     case: Case,
+    order: Order,
     step: usize,
     /// The store held a clash before it.
     clashed: bool,
@@ -528,8 +555,16 @@ fn consistency(store: &StoreService) -> String {
     format!("{:?}, DL {verdict}", store.consistency())
 }
 
-/// Every difference of a step's writers from the rebuilt oracle.
-fn faults_of(step: &Step<'_>) -> Vec<Fault> {
+/// What a step leaves, by name: whether it was accepted, and the rebuilt store's inferences and word
+/// on its consistency.
+struct Seen {
+    accepted: bool,
+    inferred: BTreeMap<String, Quad>,
+    status: String,
+}
+
+/// Every difference of a step's writers from the rebuilt oracle, and what the step leaves.
+fn faults_of(step: &Step<'_>) -> (Vec<Fault>, Seen) {
     let mut faults: Vec<Fault> = Vec::new();
     let mut report = |kind, writer: &str, detail: String| {
         // The same difference in two writers is one, of both.
@@ -588,7 +623,58 @@ fn faults_of(step: &Step<'_>) -> Vec<Fault> {
         }
     }
     faults.sort_by_key(|fault| fault.kind);
-    faults
+    let seen = Seen {
+        accepted: warm,
+        inferred,
+        status,
+    };
+    (faults, seen)
+}
+
+/// The first step that `one` and `other`, a history's two orders, leave differently.
+fn between_orders(case: Case, one: &[Seen], other: &[Seen]) -> Option<Red> {
+    one.iter()
+        .zip(other)
+        .enumerate()
+        .find_map(|(step, (one, other))| {
+            let word = |seen: &Seen| format!("accepted {}, {}", seen.accepted, seen.status);
+            let held = differing(&one.inferred, &other.inferred).map(|(_, detail)| detail);
+            if held.is_none() && word(one) == word(other) {
+                return None;
+            }
+            let held = held.unwrap_or_default();
+            let detail = format!("{}; drawn: {}, {held}", word(one), word(other));
+            Some(Red {
+                case,
+                order: Order::Both,
+                step,
+                clashed: false,
+                faults: vec![Fault {
+                    kind: Kind::BetweenOrders,
+                    writers: "all".to_owned(),
+                    detail,
+                }],
+            })
+        })
+}
+
+/// Every red of `history` in `case`: the first in the order its terms occur and, if `drawn` has the
+/// seed of another order, the first in that one and the first between the two.
+fn reds_of(
+    history: &History,
+    case: Case,
+    drawn: Option<u64>,
+    ends: impl Fn(bool) -> bool,
+    steps: &mut Steps,
+) -> Vec<Red> {
+    let (red, one) = first_red(history, case, None, &ends, steps);
+    let mut reds = Vec::from_iter(red);
+    if let Some(seed) = drawn {
+        let (red, other) = first_red(history, case, Some(seed), &ends, steps);
+        reds.extend(red);
+        reds.extend(between_orders(case, &one, &other));
+    }
+    reds
 }
 
 /// The statements only one of the two sides holds, if any, and what to print of them.
@@ -619,21 +705,28 @@ fn differing(
     (!quads.is_empty()).then_some((quads, detail))
 }
 
-/// The first red of `history` in `case`; the steps from the first that `ends` (told whether the
-/// store held a clash before it) are not judged.
+/// The first red of `history` in `case`, in the order its terms occur or the one `drawn` from a seed,
+/// and what the steps before it left; the steps from the first that `ends` (told whether the store
+/// held a clash before it) are not judged.
 fn first_red(
     history: &History,
     case: Case,
+    drawn: Option<u64>,
     ends: impl Fn(bool) -> bool,
     steps: &mut Steps,
-) -> Option<Red> {
-    let (mut index, mut found) = (0, None);
+) -> (Option<Red>, Vec<Seen>) {
+    let order = match drawn {
+        Some(_) => Order::Drawn,
+        None => Order::Occurring,
+    };
+    let names = drawn.map_or_else(Vec::new, |seed| history.names(seed));
+    let (mut found, mut all) = (None, Vec::new());
     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let reasoner = Arc::new(ReasonerService::new(ReasonerConfig::for_mode(case.mode)));
-        let edits = history.steps.iter().cloned();
-        run_steps(&reasoner, case.equality, &history.setup, edits, |step| {
+        let (setup, edits) = (&history.setup, history.steps.iter().cloned());
+        run_steps(&reasoner, case.equality, &names, setup, edits, |step| {
             if ends(step.clashed) {
-                steps.beside_a_clash += history.steps.len() - index;
+                steps.beside_a_clash += history.steps.len() - all.len();
                 return false;
             }
             match (step.verdict, step.accepted[0]) {
@@ -642,24 +735,26 @@ fn first_red(
                 (_, true) => steps.accepted += 1,
                 (_, false) => steps.refused += 1,
             }
-            let faults = faults_of(step);
+            let (faults, seen) = faults_of(step);
             if !faults.is_empty() {
                 found = Some(Red {
                     case,
-                    step: index,
+                    order,
+                    step: all.len(),
                     clashed: step.clashed,
                     faults,
                 });
                 return false;
             }
-            index += 1;
+            all.push(seen);
             true
         });
     }));
     if let Err(payload) = run {
         found = Some(Red {
             case,
-            step: index,
+            order,
+            step: all.len(),
             clashed: false,
             faults: vec![Fault {
                 kind: Kind::Panicked,
@@ -669,9 +764,9 @@ fn first_red(
         });
     }
     if found.is_some() {
-        steps.after_a_red += history.steps.len().saturating_sub(index + 1);
+        steps.after_a_red += history.steps.len().saturating_sub(all.len() + 1);
     }
-    found
+    (found, all)
 }
 
 /// A history's statement lists: the setup's, then each step's inserted and removed.
@@ -683,13 +778,20 @@ fn list(history: &mut History, n: usize) -> &mut Vec<Quad> {
     }
 }
 
-/// `history` cut to the fewest steps, restarts and statements that still show `fault` in `case`
-/// (no single one of them can go), or as far as `until` allows.
-fn reduced(mut history: History, case: Case, fault: &Fault, until: Instant) -> History {
+/// `history` cut to the fewest steps, restarts and statements that still show `fault` in `case` and
+/// `order` (no single one of them can go), or as far as `until` allows. `seed` is the drawn order's.
+fn reduced(
+    mut history: History,
+    (case, order, fault): (Case, Order, &Fault),
+    seed: u64,
+    until: Instant,
+) -> History {
     let shows = |history: &History| {
+        let drawn = (order != Order::Occurring).then_some(seed);
         Instant::now() < until
-            && first_red(history, case, |_| false, &mut Steps::default())
-                .is_some_and(|red| red.faults.iter().any(|found| found.like(fault)))
+            && reds_of(history, case, drawn, |_| false, &mut Steps::default())
+                .iter()
+                .any(|red| red.order == order && red.faults.iter().any(|found| found.like(fault)))
     };
     let mut changed = true;
     while changed {
@@ -758,34 +860,46 @@ struct Found {
     steps: Steps,
 }
 
-/// `seed`'s history in each of `cases`. The `sweep` runs all of it and reduces what is red; the
-/// other forms leave out what [`open_in`] and [`beside_a_clash`] name.
-fn check_seed(seed: u64, cases: &[Case], sweep: bool, until: Instant, found: &mut Found) {
+/// `seed`'s history in each of `cases`, in the drawn order too where the case says so. The `sweep`
+/// runs all of it and reduces what is red; the other forms leave out what [`open_in`] and
+/// [`beside_a_clash`] name.
+fn check_seed(seed: u64, cases: &[(Case, bool)], sweep: bool, until: Instant, found: &mut Found) {
     let (shape, history) = history_of_seed(seed);
     let inside = |red: &Red| open_in(shape, red.case) || beside_a_clash(shape, red.clashed);
     let ends = |clashed| !sweep && beside_a_clash(shape, clashed);
     let reds = (cases.iter())
-        .filter(|&&case| sweep || !open_in(shape, case))
-        .filter_map(|&case| first_red(&history, case, ends, &mut found.steps))
+        .filter(|(case, _)| sweep || !open_in(shape, *case))
+        .flat_map(|&(case, second)| {
+            reds_of(
+                &history,
+                case,
+                second.then_some(seed),
+                ends,
+                &mut found.steps,
+            )
+        })
         .collect();
     let name = format!("seed={seed} {shape:?}");
-    settle(&name, &history, reds, &inside, sweep, until, found);
+    settle(&name, seed, &history, reds, &inside, sweep, until, found);
     // Within one commit the store does use the derived facts that RDF can't write
     // (docs/limits.md), so there nothing is open, in any case.
     if matches!(shape, Shape::TwoSpellings | Shape::LiteralSubject) {
         let whole = history.in_one_commit();
+        let drawn = sweep.then_some(seed);
         let reds = (self::cases().into_iter())
-            .filter_map(|case| first_red(&whole, case, |_| false, &mut found.steps))
+            .flat_map(|case| reds_of(&whole, case, drawn, |_| false, &mut found.steps))
             .collect();
         let name = format!("{name} in one commit");
-        settle(&name, &whole, reds, &|_| false, sweep, until, found);
+        settle(&name, seed, &whole, reds, &|_| false, sweep, until, found);
     }
 }
 
 /// Prints and counts the `reds` of `history`; for a sweep also each distinct difference on a
-/// reduced history, with the cases that show it.
+/// reduced history, with the cases and orders that show it.
+#[allow(clippy::too_many_arguments, reason = "one caller's state, told twice")]
 fn settle(
     name: &str,
+    seed: u64,
     history: &History,
     reds: Vec<Red>,
     inside: &dyn Fn(&Red) -> bool,
@@ -801,38 +915,38 @@ fn settle(
             true => found.inside += 1,
             false => found.outside += 1,
         }
-        let (case, step) = (red.case, red.step + 1);
+        let (case, order, step) = (red.case, red.order, red.step + 1);
         for fault in &red.faults {
-            let detail = &fault.detail;
-            println!(
-                "RED {name} {case} {} {fault} step {step}: {detail}",
-                place(red)
-            );
+            let (place, detail) = (place(red), &fault.detail);
+            println!("RED {name} {case} {order:?} {place} {fault} step {step}: {detail}");
         }
     }
     if !sweep {
         return;
     }
-    let mut left: Vec<(Case, usize, Fault)> = (reds.into_iter())
-        .flat_map(|red| (red.faults.into_iter()).map(move |fault| (red.case, red.step, fault)))
+    let mut left: Vec<(Case, Order, usize, Fault)> = (reds.into_iter())
+        .flat_map(|red| {
+            (red.faults.into_iter()).map(move |fault| (red.case, red.order, red.step, fault))
+        })
         .collect();
     while !left.is_empty() {
-        let (case, step, fault) = left.remove(0);
+        let (case, order, step, fault) = left.remove(0);
         let mut start = history.clone();
         start.steps.truncate(step + 1);
-        let small = reduced(start, case, &fault, until);
+        let small = reduced(start, (case, order, &fault), seed, until);
         let mut also = Vec::new();
         for other in cases() {
-            let Some(red) = first_red(&small, other, |_| false, &mut Steps::default()) else {
-                continue;
-            };
-            found.told_complete[1] += usize::from(complete(&red));
-            found.outside_reduced += usize::from(!inside(&red));
-            for shown in &red.faults {
-                also.push(format!("{other} {} {shown}", place(&red)));
-                left.retain(|(case, _, fault)| {
-                    case.to_string() != other.to_string() || !fault.like(shown)
-                });
+            for red in reds_of(&small, other, Some(seed), |_| false, &mut Steps::default()) {
+                found.told_complete[1] += usize::from(complete(&red));
+                found.outside_reduced += usize::from(!inside(&red));
+                for shown in &red.faults {
+                    also.push(format!("{other} {:?} {} {shown}", red.order, place(&red)));
+                    left.retain(|(case, order, _, fault)| {
+                        case.to_string() != other.to_string()
+                            || *order != red.order
+                            || !fault.like(shown)
+                    });
+                }
             }
         }
         let cut = if Instant::now() < until {
@@ -840,7 +954,7 @@ fn settle(
         } else {
             " (cut short)"
         };
-        println!("REDUCED{cut} {name} {case} {fault}; red in {also:?}");
+        println!("REDUCED{cut} {name} {case} {order:?} {fault}; red in {also:?}");
         print(&small);
         println!("END");
     }
@@ -848,28 +962,36 @@ fn settle(
 
 /// The default form's seeds, one of each shape in [`SHAPES`]' order. Those of the five shapes with
 /// no line in [`open_in`] were each seen to turn red when the maintenance their shape is for was
-/// broken on purpose. Another draw of the same shape may not (an old violation shows on 13, not on
-/// 5), so that is to be checked again when the generator changes. The other three shapes have
-/// faults that are open, and their own tests.
-const DEFAULT_SEEDS: [u64; 8] = [0, 1, 2, 3, 4, 13, 6, 7];
+/// broken on purpose. Another draw of the same shape may not (an old violation shows on 141, not on
+/// 5), so that is to be checked again when the generator changes. So is that 414 shows, in the drawn
+/// order alone, a fault that depends on the order of ids: a commit that merges two classes and brings
+/// back what it removes, where that stood on the name that no longer stands for its class. The other
+/// three shapes have faults that are open, and their own tests.
+const DEFAULT_SEEDS: [u64; 8] = [0, 1, 26, 51, 44, 141, 414, 7];
 
 /// Spec: docs/spec/reasoning-semantics.md, "Maintenance" and "Consistency": after every commit
 /// of a history the warm, cold and reopened stores hold the statements written and the inferences
 /// a rebuild from them gives, refuse exactly the commits that bring a new violation, and say the
-/// rebuild's consistency; and no read is told `complete` where they don't. No red is excused.
+/// rebuild's consistency; and no read is told `complete` where they don't. Nor does it matter in
+/// which order the terms are first named: a run in another order is held to the same, and leaves the
+/// same by name. No red is excused.
 ///
 /// - By default [`DEFAULT_SEEDS`] in each mode, the equality settings in turn; with
 ///   `NRESE_CHECK_TIER=nightly`, 5 seeds of each shape in every mode and setting. Neither runs what
 ///   has an open fault ([`open_in`]), whose own tests are below.
+/// - The other order costs a second run: by default at most one a seed ([`drawn_by_default`]),
+///   nightly in one setting of each mode, in a sweep everywhere.
 /// - `NRESE_HISTORY_SEEDS=first..end` runs those seeds whole, in every mode and setting, reduces
 ///   what is red, and stops after `NRESE_HISTORY_DEADLINE_S` seconds, saying how far it came. Its
 ///   line counts the reds where a fault is open and elsewhere apart.
 ///
 /// Not compared: support sets and the views restricted by them, the kept rule program, the record
 /// of the lists, the DL upper bound and the QL rewriting's certificate. A store that holds the
-/// rebuild's statements and a stale one of these passes. Nor is a step's verdict judged where the
-/// settled one takes no side ([`Settled::Unresolved`], [`Settled::PairNotNamed`]); the rest of the
-/// step is, and the line counts these steps.
+/// rebuild's statements and a stale one of these passes. Between the two orders, the number of
+/// inferred rows that RDF can't write isn't compared either; each order's is held to its own
+/// rebuild. Nor is a step's verdict judged where the settled one takes no side
+/// ([`Settled::Unresolved`], [`Settled::PairNotNamed`]); the rest of the step is, and the line
+/// counts these steps.
 #[test]
 fn maintained_histories_equal_a_rebuild() {
     let range = std::env::var("NRESE_HISTORY_SEEDS").ok().map(|range| {
@@ -900,8 +1022,15 @@ fn maintained_histories_equal_a_rebuild() {
         if Instant::now() >= until {
             break;
         }
-        let turn = |index: &usize| whole || index % 3 == (index / 3 + seed as usize) % 3;
-        let cases: Vec<Case> = (0..every.len()).filter(turn).map(|i| every[i]).collect();
+        let at = seed as usize % 3;
+        let turn = |index: usize| index % 3 == (index / 3 + at) % 3;
+        let shape = shape_of(seed);
+        let drawn = (0..every.len()).find(|&i| turn(i) && drawn_by_default(shape, every[i]));
+        let second = |index| sweep || nightly && turn(index) || !nightly && drawn == Some(index);
+        let cases: Vec<(Case, bool)> = (0..every.len())
+            .filter(|&index| whole || turn(index))
+            .map(|index| (every[index], second(index)))
+            .collect();
         check_seed(seed, &cases, sweep, until, &mut found);
         ran += 1;
     }
@@ -921,14 +1050,59 @@ fn maintained_histories_equal_a_rebuild() {
     assert_eq!(ran, seeds.len(), "the deadline passed first");
 }
 
+/// Spec: as above, for the histories of
+/// [`prepared_writes_replay_seeded_histories_against_rematerialisation`] in a drawn order of names,
+/// and against their own order: by default one of them, with `NRESE_CHECK_TIER=nightly` all three.
+#[test]
+fn the_seeded_replay_agrees_in_a_drawn_order_of_names() {
+    let case = Case {
+        mode: ReasoningMode::Owl2Rl,
+        equality: Equality::Representatives,
+    };
+    let nightly = std::env::var("NRESE_CHECK_TIER").is_ok_and(|tier| tier == "nightly");
+    let seeds: &[u64] = if nightly { &[0, 4, 9] } else { &[4] };
+    let mut red = 0;
+    for &seed in seeds {
+        let (setup, edits) = seeded_edits(seed);
+        let order = generator::rng(!seed)(1 << 31) as u64;
+        let steps = edits.into_iter().map(|edit| (edit, true)).collect();
+        let history = History { setup, steps };
+        for found in reds_of(
+            &history,
+            case,
+            Some(order),
+            |_| false,
+            &mut Steps::default(),
+        ) {
+            red += 1;
+            let (order, step) = (found.order, found.step + 1);
+            for fault in &found.faults {
+                println!(
+                    "RED replay {seed} {order:?} {fault} step {step}: {}",
+                    fault.detail
+                );
+            }
+        }
+    }
+    assert_eq!(
+        red, 0,
+        "the seeded replay depends on the order of names, or differs from its rebuild"
+    );
+}
+
 /// A history as text: the statements before it, then each step's inserted and removed ones.
 type Told<'a> = (&'a str, &'a [(&'a str, &'a str)]);
 
-/// Fails if any of `histories` is red in `mode` and `equality`, showing each that is: an open
+/// Fails if any of `histories` is red in one of `modes` and `equality`, in the order its terms occur
+/// or, if `drawn` has a seed, in that order or between the two; it shows each that is: an open
 /// fault's own test. Each history shows only its fault, so any red is that fault, or a part of it
 /// that a fix left.
-fn expect_no_red(mode: ReasoningMode, equality: Equality, histories: &[Told<'_>]) {
-    let case = Case { mode, equality };
+fn expect_no_red(
+    modes: &[ReasoningMode],
+    equality: Equality,
+    drawn: Option<u64>,
+    histories: &[Told<'_>],
+) {
     let mut reds = Vec::new();
     for (n, (before, steps)) in histories.iter().enumerate() {
         let edit = |insert: &str, remove: &str| Edit {
@@ -941,15 +1115,20 @@ fn expect_no_red(mode: ReasoningMode, equality: Equality, histories: &[Told<'_>]
                 .map(|(insert, remove)| (edit(insert, remove), false))
                 .collect(),
         };
-        if let Some(red) = first_red(&history, case, |_| false, &mut Steps::default()) {
-            let step = red.step + 1;
-            for fault in &red.faults {
-                let detail = &fault.detail;
-                reds.push(format!("history {}, step {step}: {fault}: {detail}", n + 1));
+        for &mode in modes {
+            let case = Case { mode, equality };
+            for red in reds_of(&history, case, drawn, |_| false, &mut Steps::default()) {
+                let (n, step, order) = (n + 1, red.step + 1, red.order);
+                for fault in &red.faults {
+                    let detail = &fault.detail;
+                    reds.push(format!(
+                        "history {n}, {case} {order:?}, step {step}: {fault}: {detail}"
+                    ));
+                }
             }
         }
     }
-    assert!(reds.is_empty(), "{case}: {reds:#?}");
+    assert!(reds.is_empty(), "{reds:#?}");
 }
 
 /// Not a fault of its own: the default and nightly forms leave something out as long as
@@ -977,8 +1156,9 @@ fn the_table_of_open_faults_leaves_nothing_out() {
 #[ignore = "known open fault: scripts/lib/known-faults.tsv"]
 fn a_later_commit_copies_a_statement_to_the_other_spelling() {
     expect_no_red(
-        ReasoningMode::Owl2Rl,
+        &[ReasoningMode::Owl2Rl],
         Equality::Representatives,
+        None,
         &[(
             "ex:d0 a owl:FunctionalProperty . ex:i0 ex:d0 \"1\"^^xsd:int , \"01\"^^xsd:int .",
             &[("ex:i1 ex:d1 \"1\"^^xsd:int .", "")],
@@ -991,8 +1171,9 @@ fn a_later_commit_copies_a_statement_to_the_other_spelling() {
 #[ignore = "known open fault: scripts/lib/known-faults.tsv"]
 fn a_later_commit_is_refused_for_a_clash_through_a_literal_subject() {
     expect_no_red(
-        ReasoningMode::Owl2Rl,
+        &[ReasoningMode::Owl2Rl],
         Equality::Representatives,
+        None,
         &[(
             "ex:p0 owl:inverseOf ex:p1 . ex:i0 ex:p0 \"v\" .",
             &[("ex:p1 rdfs:domain xsd:integer .", "")],
@@ -1013,8 +1194,9 @@ fn a_commit_beside_an_old_clash_reads_an_inverse_expression() {
         ("ex:C1 owl:disjointWith ex:C2 .", "ex:i0 ex:p0 ex:i1 ."),
     ];
     expect_no_red(
-        ReasoningMode::Owl2Rl,
+        &[ReasoningMode::Owl2Rl],
         Equality::Representatives,
+        None,
         &[(before, &new), (before, &gone)],
     );
 }
@@ -1025,8 +1207,9 @@ fn a_commit_beside_an_old_clash_reads_an_inverse_expression() {
 #[ignore = "known open fault: scripts/lib/known-faults.tsv"]
 fn a_compact_rebuild_checks_a_literal_against_an_aliased_datatype() {
     expect_no_red(
-        ReasoningMode::Owl2Rl,
+        &[ReasoningMode::Owl2Rl],
         Equality::Compact,
+        None,
         &[(
             "ex:t owl:sameAs xsd:integer . ex:p0 rdfs:range xsd:integer .",
             &[("ex:i0 ex:p0 \"bad\"^^xsd:integer .", "")],
@@ -1040,8 +1223,9 @@ fn a_compact_rebuild_checks_a_literal_against_an_aliased_datatype() {
 #[ignore = "known open fault: scripts/lib/known-faults.tsv"]
 fn a_compact_commit_is_refused_for_two_values_made_one() {
     expect_no_red(
-        ReasoningMode::Owl2Rl,
+        &[ReasoningMode::Owl2Rl],
         Equality::Compact,
+        None,
         &[(
             "",
             &[
@@ -1062,8 +1246,9 @@ fn a_compact_commit_is_refused_for_two_values_made_one() {
 #[ignore = "known open fault: scripts/lib/known-faults.tsv"]
 fn a_read_of_a_statement_left_behind_is_not_told_complete() {
     expect_no_red(
-        ReasoningMode::Owl2Dl,
+        &[ReasoningMode::Owl2Dl],
         Equality::Representatives,
+        None,
         &[(
             "ex:p0 owl:inverseOf ex:p3 ; a owl:SymmetricProperty . ex:i0 ex:p0 \"v\" .",
             &[("", "ex:i0 ex:p0 \"v\" .")],
@@ -1078,12 +1263,70 @@ fn a_read_of_a_statement_left_behind_is_not_told_complete() {
 #[ignore = "known open fault: scripts/lib/known-faults.tsv"]
 fn a_compact_merge_drops_a_statement_deleted_from_a_named_graph() {
     expect_no_red(
-        ReasoningMode::Owl2Rl,
+        &[ReasoningMode::Owl2Rl],
         Equality::Compact,
+        None,
         &[(
             "ex:i2 ex:p1 ex:i1 . \
              ex:g1 { ex:i2 ex:p1 ex:i3 . ex:i1 ex:p1 ex:i0 . ex:p1 a owl:FunctionalProperty }",
             &[("ex:i1 owl:sameAs ex:i2 .", "ex:g1 { ex:i1 ex:p1 ex:i0 }")],
+        )],
+    );
+}
+
+/// Known open fault: beside an old clash a delete that brings no new one is refused, where it splits
+/// the class of the clash's individual and hides an unnamed class. The clash is named by the class's
+/// first member, which is the one that leaves: `ex:i0` must get its id before `ex:i1` and `ex:i2`,
+/// as it does here. On none of the pinned seeds, so [`open_in`] has no line for it.
+#[test]
+#[ignore = "known open fault: scripts/lib/known-faults.tsv"]
+fn a_delete_that_splits_a_class_is_accepted_beside_its_old_clash() {
+    expect_no_red(
+        &[ReasoningMode::Owl2Rl],
+        Equality::Representatives,
+        None,
+        &[(
+            "ex:p0 a owl:FunctionalProperty . ex:i9 ex:p0 ex:i0 , ex:i1 , ex:i2 . \
+             ex:i1 a ex:C0 , ex:C1 . ex:C0 owl:disjointWith ex:C1 . \
+             _:u owl:unionOf _:u1 ; rdfs:subClassOf ex:C3 .",
+            &[("", "ex:i9 ex:p0 ex:i0 . _:u rdfs:subClassOf ex:C3 .")],
+        )],
+    );
+}
+
+/// Known open fault: under compact equality one statement on two members of a class, deleted for both
+/// from a named graph in one commit, stays as inferred, though the commit merges nothing. In any
+/// order of ids; under `owl2-dl` a read of it is told `complete`. On none of the pinned seeds, so
+/// [`open_in`] has no line for it.
+#[test]
+#[ignore = "known open fault: scripts/lib/known-faults.tsv"]
+fn a_compact_store_drops_a_statement_deleted_for_two_members_from_a_named_graph() {
+    expect_no_red(
+        &[ReasoningMode::Owl2Rl, ReasoningMode::Owl2Dl],
+        Equality::Compact,
+        None,
+        &[(
+            "ex:i2 owl:sameAs ex:i4 . ex:g1 { ex:i4 a ex:C0 . ex:i2 a ex:C0 }",
+            &[("", "ex:g1 { ex:i4 a ex:C0 . ex:i2 a ex:C0 }")],
+        )],
+    );
+}
+
+/// Known open fault: under compact equality the order of ids decides what a store shows, just rebuilt
+/// or not. `ex:i5` has both spellings of `ex:i0`'s value; as the terms occur `"+1"` is missing for
+/// it, and in the drawn order, `ex:i0` before `ex:i5` and `"+1"` before `"1"`, it isn't. On none of
+/// the pinned seeds, so [`open_in`] has no line for it.
+#[test]
+#[ignore = "known open fault: scripts/lib/known-faults.tsv"]
+fn a_compact_store_shows_the_same_statements_in_either_order_of_ids() {
+    expect_no_red(
+        &[ReasoningMode::Owl2Rl],
+        Equality::Compact,
+        Some(6001),
+        &[(
+            "ex:i5 owl:sameAs ex:i0 . ex:d0 a owl:FunctionalProperty . \
+             ex:i0 ex:d0 \"1\"^^xsd:integer .",
+            &[("ex:i0 ex:d0 \"+1\"^^xsd:integer .", "")],
         )],
     );
 }
