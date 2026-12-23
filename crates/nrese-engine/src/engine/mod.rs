@@ -273,6 +273,19 @@ impl CommitRecord {
         ]
     }
 
+    /// The statements the asserted and the inferred stack hold after this record, where they
+    /// held `held` before; `None` where it deletes more than there is.
+    pub(crate) fn counts_after(&self, [asserted, inferred]: [u64; 2]) -> Option<[u64; 2]> {
+        Some([
+            asserted
+                .checked_add(self.inserts.len() as u64)?
+                .checked_sub(self.deletes.len() as u64)?,
+            inferred
+                .checked_add(self.inferred_inserts.len() as u64)?
+                .checked_sub(self.inferred_deletes.len() as u64)?,
+        ])
+    }
+
     /// Whether the record puts a quad in a named graph: then a default-graph asserted stack
     /// turns into a quad stack ([`IndexVersion::with_quads_layout`]).
     pub(crate) fn names_a_graph(&self) -> bool {
