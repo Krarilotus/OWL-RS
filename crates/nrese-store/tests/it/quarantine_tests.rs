@@ -710,10 +710,12 @@ fn a_json_ld_array_element_is_readmitted_as_one() {
             .store()
             .export_dataset(&nrese_store::ReadScope::All, DatasetBackupFormat::NQuads)
             .unwrap();
-        String::from_utf8(export.payload).unwrap()
+        let text = String::from_utf8(export.payload).unwrap();
+        let quads = text.lines().filter(|line| !line.starts_with('#'));
+        quads.map(str::to_owned).collect::<Vec<_>>()
     };
     let one_quad_in_a_blank_graph =
-        |quads: &str| quads.lines().count() == 1 && quads.starts_with("<urn:s> <urn:p> \"v\" _:");
+        |quads: &[String]| matches!(quads, [quad] if quad.starts_with("<urn:s> <urn:p> \"v\" _:"));
     for document in [
         format!("[{element}]"),
         format!(r#"{{"@graph":[{element}]}}"#),
@@ -724,7 +726,7 @@ fn a_json_ld_array_element_is_readmitted_as_one() {
         fs::write(&file, document.replace(element, &fixed)).unwrap();
         load(corrected.store(), &[&file], GraphTarget::DefaultGraph);
         let loaded = exported(&corrected);
-        assert!(one_quad_in_a_blank_graph(&loaded), "{loaded}");
+        assert!(one_quad_in_a_blank_graph(&loaded), "{loaded:?}");
 
         let pipeline = pipeline(StoreConfig::in_memory());
         let graph = GraphTarget::DefaultGraph;
@@ -748,7 +750,7 @@ fn a_json_ld_array_element_is_readmitted_as_one() {
         };
         readmit_as(&pipeline, &records[0].id, &request).expect("with fresh blank nodes");
         let admitted = exported(&pipeline);
-        assert!(one_quad_in_a_blank_graph(&admitted), "{admitted}");
+        assert!(one_quad_in_a_blank_graph(&admitted), "{admitted:?}");
     }
 }
 
