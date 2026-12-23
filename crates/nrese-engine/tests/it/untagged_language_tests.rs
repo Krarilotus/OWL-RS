@@ -27,6 +27,21 @@ fn quad(object: Term, graph: GraphName) -> Quad {
     Quad::new(iri("s"), iri("p"), object, graph)
 }
 
+/// Asserts `quad` by its terms' ids, unchecked: how a store comes to hold what no way of writing
+/// takes any more.
+fn assert_by_id(tx: &mut nrese_engine::Transaction<'_>, quad: &Quad) -> bool {
+    let encoded = nrese_engine::EncodedQuad {
+        subject: tx.intern(quad.subject.as_ref().into()),
+        predicate: tx.intern(quad.predicate.as_ref().into()),
+        object: tx.intern(quad.object.as_ref()),
+        graph: match &quad.graph_name {
+            GraphName::NamedNode(graph) => tx.intern(graph.as_ref().into()),
+            _ => nrese_engine::TermId::DEFAULT_GRAPH,
+        },
+    };
+    tx.insert_encoded(encoded)
+}
+
 fn found(engine: &Engine) -> Vec<String> {
     let snapshot = engine.snapshot();
     let mut terms: Vec<String> = snapshot
@@ -58,7 +73,7 @@ fn the_stored_literals_without_their_tag_are_found_where_a_statement_has_them() 
     let commit = |engine: &Engine, objects: Vec<(Term, GraphName)>| {
         let mut tx = engine.transaction();
         for (object, graph) in objects {
-            assert!(tx.insert(quad(object, graph).as_ref()));
+            assert!(assert_by_id(&mut tx, &quad(object, graph)));
         }
         tx.commit().unwrap();
     };
@@ -84,7 +99,7 @@ fn the_stored_literals_without_their_tag_are_found_where_a_statement_has_them() 
     assert!(tx.remove(quad(typed("deleted", tagged), default()).as_ref()));
     tx.commit().unwrap();
     let mut aborted = engine.transaction();
-    aborted.insert(quad(typed("aborted", tagged), default()).as_ref());
+    assert_by_id(&mut aborted, &quad(typed("aborted", tagged), default()));
     drop(aborted);
 
     let mut expected = vec![

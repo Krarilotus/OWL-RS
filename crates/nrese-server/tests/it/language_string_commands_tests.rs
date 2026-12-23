@@ -20,6 +20,21 @@ fn untagged(value: &str, datatype: NamedNodeRef<'_>) -> Literal {
     Literal::new_typed_literal(value, Datatype::stored(datatype.into_owned()))
 }
 
+/// Asserts `quad` by its terms' ids, unchecked: how a store comes to hold what no way of writing
+/// takes any more.
+fn assert_by_id(tx: &mut nrese_engine::Transaction<'_>, quad: &Quad) -> bool {
+    let encoded = nrese_engine::EncodedQuad {
+        subject: tx.intern(quad.subject.as_ref().into()),
+        predicate: tx.intern(quad.predicate.as_ref().into()),
+        object: tx.intern(quad.object.as_ref()),
+        graph: match &quad.graph_name {
+            GraphName::NamedNode(graph) => tx.intern(graph.as_ref().into()),
+            _ => nrese_engine::TermId::DEFAULT_GRAPH,
+        },
+    };
+    tx.insert_encoded(encoded)
+}
+
 /// The store's revision and its statements, sorted.
 fn held(data: &Path) -> Result<(u64, Vec<String>), Box<dyn std::error::Error>> {
     let engine = Engine::open(data, EngineConfig::default())?;
@@ -50,7 +65,7 @@ fn a_reading_command_counts_the_literals_and_changes_nothing()
             ("s4", Literal::new_language_tagged_literal("x", "en")?),
         ] {
             let quad = Quad::new(iri(subject), iri("p"), object, GraphName::DefaultGraph);
-            tx.insert(quad.as_ref());
+            assert!(assert_by_id(&mut tx, &quad));
         }
         tx.commit()?;
     }

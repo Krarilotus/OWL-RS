@@ -2,8 +2,8 @@
 //! `"x"^^rdf:dirLangString`, which RDF doesn't have: those datatypes need a language tag
 //! (RDF 1.2 Concepts §3.3), and no reader takes one. Opened for writing, such a store holds
 //! the plain string `"x"` instead, in every statement and inside triple terms, and
-//! `quarantine/converted-<revision>.jsonl` of its directory keeps what each changed statement
-//! was: one JSON object a line, `was` and `now` in N-Quads, and `joined` where the store held
+//! `quarantine/converted-<revision>-<time>.jsonl` of its directory keeps what each changed
+//! statement was: one JSON object a line, `was` and `now` in N-Quads, and `joined` where the store held
 //! `now` already.
 
 use std::path::Path;
@@ -38,12 +38,27 @@ fn quad(subject: &str, property: &str, object: impl Into<Term>) -> Quad {
     Quad::new(iri(subject), iri(property), object, GraphName::DefaultGraph)
 }
 
+/// Asserts `quad` by its terms' ids, unchecked: how a store comes to hold what no way of writing
+/// takes any more.
+fn assert_by_id(tx: &mut nrese_engine::Transaction<'_>, quad: &Quad) -> bool {
+    let encoded = nrese_engine::EncodedQuad {
+        subject: tx.intern(quad.subject.as_ref().into()),
+        predicate: tx.intern(quad.predicate.as_ref().into()),
+        object: tx.intern(quad.object.as_ref()),
+        graph: match &quad.graph_name {
+            GraphName::NamedNode(graph) => tx.intern(graph.as_ref().into()),
+            _ => nrese_engine::TermId::DEFAULT_GRAPH,
+        },
+    };
+    tx.insert_encoded(encoded)
+}
+
 /// The directory `dir` as a store that held `quads` left it.
 fn written(dir: &Path, quads: &[Quad]) {
     let engine = Engine::open(dir, EngineConfig::default()).expect("a new store");
     let mut tx = engine.transaction();
     for quad in quads {
-        assert!(tx.insert(quad.as_ref()), "{quad}");
+        assert!(assert_by_id(&mut tx, quad), "{quad}");
     }
     tx.commit().expect("committed");
 }
@@ -84,15 +99,26 @@ fn lines(store: &StoreService) -> Vec<String> {
     lines
 }
 
-/// The record's lines: `was`, `now` and `joined`, sorted.
-fn record(dir: &Path) -> Vec<(String, String, bool)> {
+/// The files of originals in `dir`, each name with its text, sorted.
+fn originals(dir: &Path) -> Vec<(String, String)> {
     let Ok(files) = std::fs::read_dir(dir.join("quarantine")) else {
         return Vec::new();
     };
-    let mut kept: Vec<(String, String, bool)> = files
+    let mut kept: Vec<(String, String)> = files
         .map(|file| file.expect("an entry"))
-        .filter(|file| file.file_name().to_string_lossy().ends_with(".jsonl"))
-        .map(|file| std::fs::read_to_string(file.path()).expect("a record"))
+        .map(|file| (file.file_name().to_string_lossy().into_owned(), file.path()))
+        .filter(|(name, _)| name.starts_with("converted-") && name.ends_with(".jsonl"))
+        .map(|(name, path)| (name, std::fs::read_to_string(path).expect("a record")))
+        .collect();
+    kept.sort_unstable();
+    kept
+}
+
+/// The record's lines: `was`, `now` and `joined`, sorted.
+fn record(dir: &Path) -> Vec<(String, String, bool)> {
+    let mut kept: Vec<(String, String, bool)> = originals(dir)
+        .into_iter()
+        .map(|(_, text)| text)
         .flat_map(|text| text.lines().map(str::to_owned).collect::<Vec<_>>())
         .map(|line| {
             let line: serde_json::Value = serde_json::from_str(&line).expect("JSON");
@@ -201,6 +227,15 @@ fn a_second_open_commits_nothing() {
     assert_eq!(first.0, ["<urn:s> <urn:p> \"x\" ."]);
     assert_eq!(first.2.len(), 1, "{:?}", first.2);
     assert_eq!(observed(), first);
+    let names: Vec<String> = originals(dir.path())
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    let of_revision = format!("converted-{:020}-", first.1);
+    assert!(
+        matches!(names.as_slice(), [name] if name.starts_with(&of_revision)),
+        "{names:?}"
+    );
 }
 
 /// Spec (docs/ops/replication.md): a replica's content is its primary's. Opened, it holds what
@@ -340,7 +375,7 @@ impl nrese_store::DeltaPlanner for Stored {
         _: &nrese_store::UpdateContext<'_>,
     ) -> Result<(), nrese_store::StoreError> {
         for quad in &self.0 {
-            tx.insert(quad.as_ref());
+            assert_by_id(tx, quad);
         }
         Ok(())
     }
@@ -393,11 +428,11 @@ fn inferences_from_the_old_literal_are_derived_again() {
     );
 }
 
-/// Spec: the record is durable before the commit, so a crash between them leaves a store with
-/// the old literals and a record of a commit that never was. The next open converts it, and
-/// the record holds each statement once.
+/// Spec: the originals are on disk before the commit, so a crash between them leaves the old
+/// literals and a file for a commit that never was. The next open converts the store, writes the
+/// originals to a file of its own, and leaves the first as it is.
 #[test]
-fn a_crash_between_the_record_and_the_commit_leaves_one_record() {
+fn a_crash_between_the_originals_and_the_commit_keeps_both_files() {
     let dirs = [(); 2].map(|()| tempfile::tempdir().expect("dir"));
     let [whole, crashed] = &dirs;
     written(
@@ -409,25 +444,27 @@ fn a_crash_between_the_record_and_the_commit_leaves_one_record() {
     );
     copy_dir(whole.path(), crashed.path());
     drop(open(whole.path()));
-    // What the crash leaves: the store as it was, with the record of the conversion.
-    let kept = whole.path().join("quarantine");
-    if kept.is_dir() {
-        copy_dir(&kept, &crashed.path().join("quarantine"));
-    }
-    assert_eq!(lines(&open(crashed.path())), ["<urn:s> <urn:p> \"x\" ."]);
-    let converted = record(crashed.path());
+    let converted = record(whole.path());
     assert_eq!(converted.len(), 2, "{converted:#?}");
-    assert_eq!(converted, record(whole.path()));
     // Of the two, the one converted second found the plain string there.
     assert_eq!(converted.iter().filter(|(_, _, joined)| *joined).count(), 1);
+    // What the crash leaves: the store as it was, with the originals of the conversion.
+    copy_dir(
+        &whole.path().join("quarantine"),
+        &crashed.path().join("quarantine"),
+    );
+    let first = originals(crashed.path());
+    assert_eq!(lines(&open(crashed.path())), ["<urn:s> <urn:p> \"x\" ."]);
+    let both = originals(crashed.path());
+    assert_eq!(both.len(), 2, "{both:#?}");
+    assert!(both.contains(&first[0]), "{both:#?}");
+    assert_eq!(both[0].1, both[1].1);
 }
 
-/// Spec: where the originals can't be written, the store opens as it was, at its revision, and
-/// leaves no record; the next open converts it. The same where the record's directory can't be
-/// synced once the commit is about to be logged: refused then, the same store converts at the
-/// next call.
+/// Spec: where the originals can't be written, or not made durable, nothing is committed: the
+/// store opens as it was, at its revision, and the next open converts it.
 #[test]
-fn a_record_that_cannot_be_written_leaves_the_store_as_it_was() {
+fn originals_that_cannot_be_written_leave_the_store_as_it_was() {
     let old = format!("<urn:s> <urn:p> \"x\"^^<{RDF}langString> .");
     let plain = "<urn:s> <urn:p> \"x\" .";
     let dirs = [(); 2].map(|()| tempfile::tempdir().expect("dir"));
@@ -435,14 +472,14 @@ fn a_record_that_cannot_be_written_leaves_the_store_as_it_was() {
     for dir in [unwritable, unsynced] {
         written(dir.path(), &[quad("s", "p", untagged(rdf::LANG_STRING))]);
     }
-    // A directory where the record is written first: its file can't be made.
+    // A directory where the originals are written first: their file can't be made.
     let aside = unwritable.path().join("quarantine/converted.partial");
     std::fs::create_dir_all(&aside).expect("a directory");
     {
         let store = open(unwritable.path());
         assert_eq!(lines(&store), [old.as_str()]);
         assert_eq!(store.current_revision(), 1);
-        assert_eq!(record(unwritable.path()), []);
+        assert_eq!(originals(unwritable.path()), []);
     }
     std::fs::remove_dir(&aside).expect("removed");
     assert_eq!(lines(&open(unwritable.path())), [plain]);
@@ -458,13 +495,31 @@ fn a_record_that_cannot_be_written_leaves_the_store_as_it_was() {
     let refused = store.convert_language_strings().expect("an answer");
     nrese_engine::fault_points::fail_dir_sync_after(None);
     assert_eq!(lines(&store), [old.as_str()]);
+    assert_eq!(store.current_revision(), 1);
     assert_eq!((refused.found, refused.converted), (1, 0), "{refused:?}");
     assert!(refused.unconverted.is_some(), "{refused:?}");
-    assert!(!quarantine.exists(), "a file or its directory is left");
     let done = store.convert_language_strings().expect("converted");
     assert_eq!((done.converted, done.unconverted), (1, None));
     assert_eq!(lines(&store), [plain]);
-    assert_eq!(record(unsynced.path()).len(), 1);
+}
+
+/// Spec (`rdf.max_triple_term_depth`): lowering the setting refuses new deeper terms only. A
+/// stored triple term deeper than it is converted, to the depth it has.
+#[test]
+fn a_stored_triple_term_past_a_lowered_setting_is_converted() {
+    let dir = tempfile::tempdir().expect("dir");
+    let inner = Triple::new(iri("a"), iri("b"), untagged(rdf::LANG_STRING));
+    let nested = Triple::new(iri("c"), iri("d"), inner);
+    written(dir.path(), &[quad("s", "p", nested)]);
+    let store = StoreService::new(StoreConfig {
+        max_triple_term_depth: 1,
+        ..StoreConfig::on_disk(dir.path())
+    })
+    .expect("the store opens");
+    assert_eq!(
+        lines(&store),
+        ["<urn:s> <urn:p> <<( <urn:c> <urn:d> <<( <urn:a> <urn:b> \"x\" )>> )>> ."]
+    );
 }
 
 /// Spec: a configured ontology file gives the plain string for the literal an earlier version
