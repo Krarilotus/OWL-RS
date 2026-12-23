@@ -167,12 +167,12 @@ impl Outcome {
 /// before it publishes the first chunk, the first deadline claims it late; whichever comes
 /// first wins, so a chunk the client got is never followed by a cancellation for lateness.
 #[derive(Default)]
-struct Start(
-    AtomicU8,
+struct Start {
+    state: AtomicU8,
     /// Whether a later chunk couldn't go out: the client took none in time, or left. That is
     /// the producer's error then, no fault of the server's.
-    AtomicBool,
-);
+    unread: AtomicBool,
+}
 
 impl Start {
     const WAITING: u8 = 0;
@@ -180,12 +180,12 @@ impl Start {
     const LATE: u8 = 2;
 
     fn started(&self) -> bool {
-        self.0.load(Ordering::Acquire) == Self::STARTED
+        self.state.load(Ordering::Acquire) == Self::STARTED
     }
 
     /// The producer's claim: whether the stream has started (now or before).
     fn begin(&self) -> bool {
-        match self.0.compare_exchange(
+        match self.state.compare_exchange(
             Self::WAITING,
             Self::STARTED,
             Ordering::AcqRel,
@@ -198,7 +198,7 @@ impl Start {
 
     /// The first deadline's claim: whether nothing started before it.
     fn late(&self) -> bool {
-        self.0
+        self.state
             .compare_exchange(
                 Self::WAITING,
                 Self::LATE,
@@ -286,7 +286,7 @@ impl ChannelWriter {
             .runtime
             .block_on(tokio::time::timeout_at(until, self.sender.reserve()));
         self.start
-            .1
+            .unread
             .store(!matches!(room, Ok(Ok(_))), Ordering::Release);
         match room {
             Ok(Ok(permit)) => {
@@ -469,7 +469,7 @@ pub async fn stream_blocking(
                 Err(error) => {
                     // What a 500 tells before the head, which no status can tell any more.
                     if let ApiError::Internal(detail) = &error
-                        && !state.start.1.load(Ordering::Acquire)
+                        && !state.start.unread.load(Ordering::Acquire)
                     {
                         tracing::error!(?detail, "an answer broke off after its head was sent");
                     }
