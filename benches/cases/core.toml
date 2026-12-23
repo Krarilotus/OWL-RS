@@ -2608,6 +2608,144 @@ cap_gb = 4
 systems = []
 
 [[case]]
+name = "read-brf"
+area = "parse"
+what = "the Binary RDF reader alone, one thread, as a bulk load calls it (recovering, from a reader), nothing stored: 20,000 typed literals"
+semantics = "none"
+data = "documents literals=20000 nodes=5000"
+tool_loads = false
+args = ["--read", "{data}.brf", "--runs", "50"]
+queries = ""
+metric = "read.p50_ms"
+check = { "read.quads" = 20000 }
+route = {}
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "read-rdfxml"
+area = "parse"
+what = "the RDF/XML reader alone, as read-brf: 5,000 nodes of ten statements each, with languages, an entity, relative IRIs and nested nodes"
+semantics = "none"
+data = "documents literals=20000 nodes=5000"
+tool_loads = false
+args = ["--read", "{data}.rdf", "--runs", "50"]
+queries = ""
+metric = "read.p50_ms"
+check = { "read.quads" = "expect.node_statements" }
+route = {}
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "load-brf"
+area = "load"
+what = "150,000 typed literals loaded from Binary RDF, which a bulk load reads on one thread and interns on the pool; read-brf is the reader's part"
+semantics = "none"
+data = "documents literals=150000 nodes=0"
+tool_loads = false
+args = ["--load", "{data}.brf"]
+queries = ""
+metric = "load_s"
+check = { "loaded" = "expect.statements" }
+route = {}
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "limit-join-deep"
+area = "query"
+what = "a page of ten rows behind OFFSET 110 over a join of two patterns of 100,000 and 106,000 rows, where every third row has a partner: what a page costs that doesn't fill from the join's first rows"
+semantics = "none"
+data = "pages rows=100000 partners=3 inferred=2000"
+args = ["--runs", "100"]
+queries = "limit-join-deep"
+metric = "sum_p50_ms"
+check = { "q.page.rows" = 10, "loaded" = "expect.statements" }
+route = { "q.page.operators" = "has index join" }
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "lookup-limit"
+area = "query"
+what = "one subject's name with a LIMIT: so short that a query's set-up shows, which longer queries hide"
+semantics = "none"
+data = "social people=5000"
+args = ["--runs", "50", "--batch", "1000"]
+queries = "lookup-limit"
+metric = "sum_p50_ms"
+check = { "q.limit.rows" = 1 }
+route = { "q.limit.operators" = "has limit pushdown" }
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "lookup-ask"
+area = "query"
+what = "lookup-limit's question as an ASK, the shortest query there is"
+semantics = "none"
+data = "social people=5000"
+args = ["--runs", "50", "--batch", "1000"]
+queries = "lookup-ask"
+metric = "sum_p50_ms"
+check = { "bag.ask" = "4f2d9aecdf335b07" }
+route = { "q.ask.operators" = "has limit pushdown" }
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "inferred-page"
+area = "query"
+what = "ten rows of a join whose first pattern, 100,000 stated and 2,000 inferred rows, is read whole: the cost a row of merging both kinds"
+semantics = "rdfs"
+data = "pages rows=100000 partners=3 inferred=2000"
+args = ["--reason", "rdfs", "--runs", "100"]
+queries = "inferred-page"
+metric = "sum_p50_ms"
+check = { "q.page.rows" = 10, "reason.inferred" = 2000 }
+route = { "q.page.operators" = "has index join" }
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "filter-regex"
+area = "operator"
+what = "a FILTER of ten regular expressions, none of which ever matches, over 5,000 short texts: the cost of a search"
+semantics = "none"
+data = "labels rows=5000"
+args = ["--runs", "20"]
+queries = "filter-regex"
+metric = "sum_p50_ms"
+check = { "q.ten.value" = "0", "loaded" = "expect.statements" }
+route = { "q.ten.operators" = "has key count" }
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "replace-short"
+area = "operator"
+what = "REPLACE with a short pattern over 5,000 short texts. It guards a gain: v1.5.0 took some seventy times the instructions, and more than a twentieth of them again is a loss"
+semantics = "none"
+data = "labels rows=5000"
+args = ["--runs", "20"]
+queries = "replace-short"
+metric = "sum_p50_ms"
+check = { "q.replace.value" = "expect.length_cut" }
+route = {}
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
 name = "parse-turtle-flat"
 area = "parse"
 what = "the Turtle parser alone, one thread, from memory: 1 M flat IRI triples (250,000 subjects, four each, no brackets), the parser's per-token cost"

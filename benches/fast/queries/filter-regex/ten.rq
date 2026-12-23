@@ -1,0 +1,2 @@
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+SELECT (COUNT(*) AS ?n) WHERE { ?s rdfs:label ?o FILTER(REGEX(?o, "[a-z]+q0z") || REGEX(?o, "[a-z]+q1z") || REGEX(?o, "[a-z]+q2z") || REGEX(?o, "[a-z]+q3z") || REGEX(?o, "[a-z]+q4z") || REGEX(?o, "[a-z]+q5z") || REGEX(?o, "[a-z]+q6z") || REGEX(?o, "[a-z]+q7z") || REGEX(?o, "[a-z]+q8z") || REGEX(?o, "[a-z]+q9z")) }
