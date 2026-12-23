@@ -130,16 +130,16 @@ put in; a `BIND` between draws a value; or neither side can move across the `BIN
 which read a variable of the triples before them, and bind one of those after them or read it
 while it may be unbound.
 
-**A text search in the pattern** stays as it is written, its options and lists with it. Whether a
-triple is part of one can change when a `LATERAL` or an `EXISTS` puts values in after the
-rewriting, so nothing is concluded from a pattern where another triple could become a call (a
-variable predicate, a call without its word) or where a list beside a call has a variable as its
-tail: its search triples and list cells stay, and none of their variables counts as bound. In a
-pattern without a search every triple is an ordinary one, a stored score too. Where a branch makes
-a search's variable one with another, the search's stands for both; where it makes it one with a
-constant, or with a variable of a search too, the triples connected with that term are a pattern of
-their own there, joined with the search, which may leave the variable unbound; the others stay with
-the search, whose hits restrict them.
+**A text search in the pattern** stays in it, its options and lists with it. Whether a triple is part
+of one can change after the rewriting, when a `LATERAL` puts in what its left side binds, or an
+`EXISTS` that isn't joined what the solution outside binds. So where such a name stands in a triple
+of a search's vocabulary or of a list, nothing is concluded from the pattern's search: its triples
+and list cells stay, none of their variables counts as bound, and a blank node of theirs that
+another pattern uses matches stored terms only. In every other pattern what the search takes and
+binds is known. An option no search takes, a stored score say, is an ordinary triple in a pattern
+without a search, and read as a stored statement beside one, whatever a branch makes one with its
+subject. Where a branch makes a search's variable one with another term, that term is written into the
+search's triples too, and the variable gets its value after them.
 
 **Tree witnesses** (Kikot et al.), per basic graph pattern: a connected set `tᵢ` of the
 pattern's existential variables (blank nodes, and variables nothing outside the pattern

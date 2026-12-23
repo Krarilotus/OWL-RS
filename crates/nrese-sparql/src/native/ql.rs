@@ -88,14 +88,14 @@ struct Outer {
 
 impl Outer {
     /// The solutions of `patterns` joined.
-    fn of(patterns: &[&GraphPattern]) -> Self {
+    fn of(patterns: &[&GraphPattern], open: &HashSet<TriplePattern>) -> Self {
         let mut bound = HashSet::new();
         let mut certain = HashSet::new();
         for pattern in patterns {
             pattern.on_in_scope_variable(|v| {
                 bound.insert(v.clone());
             });
-            certain.extend(super::pushdown::certain(&as_bound(pattern)));
+            certain.extend(super::pushdown::certain(&as_bound(pattern, open)));
         }
         let maybe = bound.difference(&certain).cloned().collect();
         Self { bound, maybe }
@@ -103,12 +103,12 @@ impl Outer {
 }
 
 /// `pattern` with each search it holds as what it binds in every row: nothing for sure where it is
-/// [`unsettled`].
-fn as_bound(pattern: &GraphPattern) -> Cow<'_, GraphPattern> {
+/// `open` ([`opened`]).
+fn as_bound<'a>(pattern: &'a GraphPattern, open: &HashSet<TriplePattern>) -> Cow<'a, GraphPattern> {
     let searches = pattern.find_local(|n| match n {
-        Node::Pattern(GraphPattern::Bgp { patterns }) => {
-            patterns.iter().any(|t| !plain(t)).then_some(())
-        }
+        Node::Pattern(GraphPattern::Bgp { patterns }) => (patterns.iter())
+            .any(|t| !plain(t) || open.contains(t))
+            .then_some(()),
         _ => None,
     });
     if searches.is_none() {
@@ -120,9 +120,11 @@ fn as_bound(pattern: &GraphPattern) -> Cow<'_, GraphPattern> {
         if let NodeMut::Pattern(p) = node {
             if let GraphPattern::Bgp { patterns } = p {
                 let (own, bound) = super::search::taken(patterns);
-                let settled = !unsettled(patterns, &own);
-                let mut kept = (free(patterns).into_iter().zip(own))
-                    .map(|(free, own)| free || settled && !own);
+                let settled = !patterns.iter().any(|t| open.contains(t));
+                let mut kept = (patterns.iter().zip(own))
+                    .map(|(t, own)| !own && !open.contains(t))
+                    .collect::<Vec<_>>()
+                    .into_iter();
                 patterns.retain(|_| kept.next() == Some(true));
                 let nil = rdf::NIL.into_owned();
                 let binds = |v: Variable| TriplePattern::new(v.clone(), nil.clone(), v);
@@ -180,6 +182,7 @@ pub(crate) fn rewrite_query(
         stop,
         unseen: std::cell::RefCell::new(Vec::new()),
         named: HashSet::new(),
+        open: opened(pattern),
         report: QlReport::default(),
     };
     let needed = match needed {
@@ -188,14 +191,15 @@ pub(crate) fn rewrite_query(
     };
     // A blank node another node mentions is the variable it stands for, everywhere: only one
     // confined to its basic graph pattern, once [`gathered`], is existential (design §2).
-    let (shared, lowered) = shared_blanks(pattern);
+    let (shared, lowered) = shared_blanks(pattern, &rewriter.open);
     let converted;
     let pattern = if shared.is_empty() && lowered.is_empty() {
         pattern
     } else {
         let mut copy = pattern.clone();
         rewriter.named = shared.iter().map(internal::blank_variable).collect();
-        as_variables(&mut copy, &shared.union(&lowered).cloned().collect());
+        let both = shared.union(&lowered).cloned().collect();
+        as_variables(&mut copy, &both, &rewriter.open);
         converted = copy;
         &converted
     };
@@ -208,7 +212,8 @@ pub(crate) fn rewrite_query(
 /// 1.1 Query's erratum query-17: a label may be reused across property paths), so the triples
 /// connected with it are brought into one basic graph pattern, one conjunctive query.
 pub(crate) fn gathered(pattern: &GraphPattern) -> Option<GraphPattern> {
-    let labels: HashSet<Variable> = (shared_blanks(pattern).0.iter())
+    let open = &opened(pattern);
+    let labels: HashSet<Variable> = (shared_blanks(pattern, open).0.iter())
         .map(internal::blank_variable)
         .collect();
     if labels.is_empty() {
@@ -225,9 +230,9 @@ pub(crate) fn gathered(pattern: &GraphPattern) -> Option<GraphPattern> {
             }
             NodeMut::Pattern(p) => {
                 if let GraphPattern::Join { inputs } = p {
-                    drop_loops(inputs);
-                    across_bind(inputs, &labels);
-                    gather(inputs, &labels);
+                    drop_loops(inputs, open);
+                    across_bind(inputs, &labels, open);
+                    gather(inputs, &labels, open);
                     *p = GraphPattern::join_all(std::mem::take(inputs));
                 }
                 stack.extend(p.children_mut());
@@ -252,14 +257,14 @@ fn entered(pattern: &GraphPattern) -> bool {
 /// Leaves out each path from a blank node to itself that may take no step, where a triple of
 /// the group holds the node: it pairs every node of the graph with itself, once (SPARQL 1.1
 /// §18.4, `*` and `?`; an alternative may count twice).
-fn drop_loops(inputs: &mut Vec<GraphPattern>) {
+fn drop_loops(inputs: &mut Vec<GraphPattern>, open: &HashSet<TriplePattern>) {
     use nrese_sparql_syntax::algebra::PropertyPathExpression::{ZeroOrMore, ZeroOrOne};
     let mut held: Vec<TermPattern> = Vec::new();
     let mut stack: Vec<&GraphPattern> = inputs.iter().collect();
     while let Some(p) = stack.pop() {
         match p {
             GraphPattern::Bgp { patterns } => held.extend(
-                (parted(patterns.clone()).1.into_iter()).flat_map(|t| [t.subject, t.object]),
+                (parted(patterns.clone(), open).1.into_iter()).flat_map(|t| [t.subject, t.object]),
             ),
             GraphPattern::Extend { inner, .. } => stack.push(inner),
             GraphPattern::Join { inputs } => stack.extend(inputs),
@@ -279,7 +284,11 @@ fn drop_loops(inputs: &mut Vec<GraphPattern>) {
 /// those after them before, unless they name a variable the `BIND`s bind or may read unbound;
 /// else those before them after, unless the `BIND`s read a variable of theirs. Not across an
 /// expression that draws, which has a value for each solution before it.
-fn across_bind(inputs: &mut Vec<GraphPattern>, labels: &HashSet<Variable>) {
+fn across_bind(
+    inputs: &mut Vec<GraphPattern>,
+    labels: &HashSet<Variable>,
+    open: &HashSet<TriplePattern>,
+) {
     let [GraphPattern::Extend { inner, bindings }, after @ ..] = &mut inputs[..] else {
         return;
     };
@@ -302,12 +311,12 @@ fn across_bind(inputs: &mut Vec<GraphPattern>, labels: &HashSet<Variable>) {
     if both.is_empty() || bindings.iter().any(|(_, e)| draws(e)) {
         return;
     }
-    let certain = super::pushdown::certain(&as_bound(inner));
+    let certain = super::pushdown::certain(&as_bound(inner, open));
     let mut late: HashSet<Variable> = bindings.iter().map(|(v, _)| v.clone()).collect();
     late.extend(bindings.iter().flat_map(|(_, e)| used(e)));
     late.retain(|v| !certain.contains(v));
     let after = after.iter_mut().map(|p| (p, late.clone())).collect();
-    if let Some(mut up) = taken(after, &both) {
+    if let Some(mut up) = taken(after, &both, open) {
         up.insert(0, std::mem::take(&mut **inner));
         **inner = GraphPattern::join_all(up);
         return;
@@ -328,7 +337,7 @@ fn across_bind(inputs: &mut Vec<GraphPattern>, labels: &HashSet<Variable>) {
             p => inside.push((p, read)),
         }
     }
-    let down = taken(inside, &both);
+    let down = taken(inside, &both, open);
     inputs.extend(down.into_iter().flatten());
 }
 
@@ -338,14 +347,25 @@ fn across_bind(inputs: &mut Vec<GraphPattern>, labels: &HashSet<Variable>) {
 fn taken(
     mut inputs: Vec<(&mut GraphPattern, HashSet<Variable>)>,
     labels: &HashSet<Variable>,
+    open: &HashSet<TriplePattern>,
 ) -> Option<Vec<GraphPattern>> {
     let mut parts = Vec::new();
     for (i, (input, not)) in inputs.iter().enumerate() {
         let GraphPattern::Bgp { patterns } = &**input else {
             continue;
         };
-        let (mut stay, left) = parted(patterns.clone());
-        let (out, left) = connected(left, labels.clone());
+        let (mut stay, mut left) = parted(patterns.clone(), open);
+        let (mut reached, mut out) = (labels.clone(), Vec::new());
+        loop {
+            let near = |t: &TriplePattern| touched(t).iter().any(|v| reached.contains(v));
+            let (now, far): (Vec<_>, Vec<_>) = left.into_iter().partition(near);
+            left = far;
+            if now.is_empty() {
+                break;
+            }
+            reached.extend(now.iter().flat_map(touched));
+            out.extend(now);
+        }
         if out.iter().flat_map(touched).any(|v| not.contains(&v)) {
             return None;
         }
@@ -359,30 +379,16 @@ fn taken(
     Some(parts.into_iter().map(take).collect())
 }
 
-/// `triples` that shared variables connect with one of `reached`, and the others.
-fn connected(
-    mut triples: Vec<TriplePattern>,
-    mut reached: HashSet<Variable>,
-) -> (Vec<TriplePattern>, Vec<TriplePattern>) {
-    let mut out = Vec::new();
-    loop {
-        let near = |t: &TriplePattern| touched(t).iter().any(|v| reached.contains(v));
-        let (now, far): (Vec<_>, Vec<_>) = triples.into_iter().partition(near);
-        triples = far;
-        if now.is_empty() {
-            return (out, triples);
-        }
-        reached.extend(now.iter().flat_map(touched));
-        out.extend(now);
-    }
-}
-
 /// The triples of a group's `inputs` that are connected with one of `labels` made one basic
 /// graph pattern, after the input the first of them stands in: none enters a pattern whose
 /// search could take it. Triples no variable connects with it stay where they are: no cross
 /// product is added. A variable that two inputs mention as written isn't existential in the
 /// pattern it is moved to: [`written`] keeps it mentioned beside it.
-fn gather(inputs: &mut Vec<GraphPattern>, labels: &HashSet<Variable>) {
+fn gather(
+    inputs: &mut Vec<GraphPattern>,
+    labels: &HashSet<Variable>,
+    open: &HashSet<TriplePattern>,
+) {
     let (mut seen, mut twice) = (HashSet::new(), HashSet::new());
     for input in inputs.iter() {
         let mentions: HashSet<Variable> = mentioned(input).into_iter().collect();
@@ -391,7 +397,7 @@ fn gather(inputs: &mut Vec<GraphPattern>, labels: &HashSet<Variable>) {
     let (mut triples, mut keys) = (Vec::new(), Vec::new());
     for (i, input) in inputs.iter_mut().enumerate() {
         if let GraphPattern::Bgp { patterns } = input {
-            let (stay, may_move) = parted(std::mem::take(patterns));
+            let (stay, may_move) = parted(std::mem::take(patterns), open);
             *patterns = stay;
             for t in may_move {
                 // A variable connects within its own pattern, a label across them.
@@ -438,63 +444,101 @@ fn is_written(pattern: &GraphPattern) -> bool {
         if variables.first() == Some(&internal::variable("written", 0)))
 }
 
-/// Whether `t` is no statement in a search's vocabulary, nor one with a variable predicate.
+/// Whether `t` is no statement in a search's vocabulary.
 fn plain(t: &TriplePattern) -> bool {
-    matches!(&t.predicate, NamedNodePattern::NamedNode(p)
-        if !super::search::names_search(p.as_str()))
+    !matches!(&t.predicate, NamedNodePattern::NamedNode(p)
+        if super::search::names_search(p.as_str()))
 }
 
-/// Whether values put in for variables could change which triples the searches of `patterns` take,
-/// `own` now: another one could be a call, or a list beside a call has a variable as its tail.
-fn unsettled(patterns: &[TriplePattern], own: &[bool]) -> bool {
-    let call = |t: &TriplePattern| match &t.predicate {
-        NamedNodePattern::NamedNode(p) => super::search::names_call(p.as_str()),
-        NamedNodePattern::Variable(_) => true,
-    };
-    let tail = |t: &TriplePattern| {
-        t.predicate == rdf::REST.into_owned().into() && matches!(t.object, TermPattern::Variable(_))
-    };
-    let calls = patterns.iter().any(call);
-    (patterns.iter().zip(own)).any(|(t, own)| !own && (call(t) || calls && tail(t)))
+/// The triples of `pattern` that may be a search's or not by what a `LATERAL` or an `EXISTS` puts in
+/// for variables after the rewriting: those of a search's vocabulary and of lists, in a basic graph
+/// pattern where one of them names such a variable. An `EXISTS` that evaluation joins gets none.
+fn opened(pattern: &GraphPattern) -> HashSet<TriplePattern> {
+    let mut open = HashSet::new();
+    let mut stack = vec![(Node::Pattern(pattern), HashSet::new(), Vec::new())];
+    while let Some((node, mut given, around)) = stack.pop() {
+        match node {
+            Node::Pattern(GraphPattern::Bgp { patterns }) => {
+                let search = |t: &TriplePattern| match &t.predicate {
+                    NamedNodePattern::Variable(v) => given.contains(v),
+                    NamedNodePattern::NamedNode(_) => !plain(t),
+                };
+                let cell = |t: &TriplePattern| {
+                    matches!(&t.predicate, NamedNodePattern::NamedNode(p)
+                        if [rdf::FIRST, rdf::REST].contains(&p.as_ref()))
+                };
+                let theirs: Vec<_> = patterns.iter().filter(|t| search(t) || cell(t)).collect();
+                let named = |t: &&TriplePattern| touched(t).iter().any(|v| given.contains(v));
+                if patterns.iter().any(search) && theirs.iter().any(named) {
+                    open.extend(theirs.into_iter().cloned());
+                }
+            }
+            Node::Pattern(GraphPattern::Lateral { left, right }) => {
+                stack.push((Node::Pattern(left), given.clone(), Vec::new()));
+                given.extend(mentioned(left));
+                stack.push((Node::Pattern(right), given, Vec::new()));
+            }
+            Node::Pattern(p) => {
+                let mut around = Vec::new();
+                p.on_in_scope_variable(|v| around.push(v.clone()));
+                p.each_child(|child| stack.push((child, given.clone(), around.clone())));
+            }
+            Node::Expression(Expression::Exists(p)) => {
+                if !super::exists::correlation_safe(p, &around) {
+                    given.extend(around);
+                }
+                stack.push((Node::Pattern(p), given, Vec::new()));
+            }
+            Node::Expression(e) => {
+                e.each_child(|child| stack.push((child, given.clone(), around.clone())));
+            }
+        }
+    }
+    open
 }
 
 /// Which of `patterns`' triples are free: no search takes them ([`super::search::taken`]), nor
-/// could one once values are put in for variables (a `LATERAL`'s, after the rewriting), which
-/// may make a call of a triple that isn't [`plain`], with its options and lists. Only a free
-/// triple may stand in another pattern of its group, is known to bind what it names, and may
-/// have its blank nodes written as variables.
-fn free(patterns: &[TriplePattern]) -> Vec<bool> {
+/// could one, as `open` says ([`opened`]). A call without its word or list isn't either, which it
+/// could meet in another pattern, nor an option beside a search. Only a free triple may stand in
+/// another pattern of its group, and may have its blank nodes written as variables.
+fn free(patterns: &[TriplePattern], open: &HashSet<TriplePattern>) -> Vec<bool> {
     let own = super::search::taken(patterns).0;
-    let open = unsettled(patterns, &own);
-    let none = !open && !own.contains(&true);
-    let cell = |t: &TriplePattern| {
+    let none = !own.contains(&true);
+    let call = |t: &TriplePattern| {
         matches!(&t.predicate, NamedNodePattern::NamedNode(p)
-            if [rdf::FIRST, rdf::REST].contains(&p.as_ref()))
+            if super::search::names_call(p.as_str()))
     };
-    let free =
-        (patterns.iter().zip(own)).map(|(t, own)| none || !own && plain(t) && !(open && cell(t)));
+    let free = (patterns.iter().zip(own))
+        .map(|(t, own)| !own && (plain(t) || none && !call(t)) && !open.contains(t));
     free.collect()
 }
 
 /// The ends of `patterns`' triples that take part in its joins, each with whether its triple is
-/// [`free`]: of what a search takes only what it binds, no node of a list, nor a slot it leaves
-/// unbound.
-fn ends(patterns: &[TriplePattern]) -> Vec<(bool, &TermPattern)> {
+/// [`free`]: of what a search takes for certain only what it binds, no node of a list, nor a slot it
+/// leaves unbound.
+fn ends<'a>(
+    patterns: &'a [TriplePattern],
+    open: &HashSet<TriplePattern>,
+) -> Vec<(bool, &'a TermPattern)> {
     let (own, bound) = super::search::taken(patterns);
     let binds = |end: &TermPattern| match end {
         TermPattern::BlankNode(b) => bound.contains(&internal::blank_variable(b)),
         _ => true,
     };
-    (patterns.iter().zip(own).zip(free(patterns)))
-        .flat_map(|((t, own), free)| [&t.subject, &t.object].map(|end| (own, free, end)))
+    (patterns.iter().zip(own).zip(free(patterns, open)))
+        .map(|((t, own), free)| (t, own && !open.contains(t), free))
+        .flat_map(|(t, own, free)| [&t.subject, &t.object].map(|end| (own, free, end)))
         .filter(|(own, _, end)| !own || binds(end))
         .map(|(_, free, end)| (free, end))
         .collect()
 }
 
 /// The triples of a pattern that stay in it, and the free ones, which may move.
-fn parted(patterns: Vec<TriplePattern>) -> (Vec<TriplePattern>, Vec<TriplePattern>) {
-    let mut free = free(&patterns).into_iter();
+fn parted(
+    patterns: Vec<TriplePattern>,
+    open: &HashSet<TriplePattern>,
+) -> (Vec<TriplePattern>, Vec<TriplePattern>) {
+    let mut free = free(&patterns, open).into_iter();
     patterns
         .into_iter()
         .partition(|_| free.next() != Some(true))
@@ -514,15 +558,19 @@ fn touched(t: &TriplePattern) -> Vec<Variable> {
 /// The blank nodes of `pattern` that a node other than their own mentions: a second basic
 /// graph pattern or path; and those any node mentions by the variable a blank node stands for
 /// (as the triple-term lowering writes it). A `SERVICE` pattern is its endpoint's.
-fn shared_blanks(pattern: &GraphPattern) -> (HashSet<BlankNode>, HashSet<BlankNode>) {
+fn shared_blanks(
+    pattern: &GraphPattern,
+    open: &HashSet<TriplePattern>,
+) -> (HashSet<BlankNode>, HashSet<BlankNode>) {
     let mut first: HashMap<BlankNode, usize> = HashMap::new();
     let mut shared = HashSet::new();
     let mut node = 0;
     pattern.find_local(|n| {
         let terms: Vec<&TermPattern> = match n {
-            Node::Pattern(GraphPattern::Bgp { patterns }) => {
-                ends(patterns).into_iter().map(|(_, end)| end).collect()
-            }
+            Node::Pattern(GraphPattern::Bgp { patterns }) => ends(patterns, open)
+                .into_iter()
+                .map(|(_, end)| end)
+                .collect(),
             Node::Pattern(GraphPattern::Path {
                 subject, object, ..
             }) => vec![subject, object],
@@ -563,7 +611,11 @@ fn blank_nodes(term: &TermPattern, out: &mut Vec<BlankNode>) {
 }
 
 /// Each of `shared` in `pattern`, outside `SERVICE`, written as its variable.
-fn as_variables(pattern: &mut GraphPattern, shared: &HashSet<BlankNode>) {
+fn as_variables(
+    pattern: &mut GraphPattern,
+    shared: &HashSet<BlankNode>,
+    open: &HashSet<TriplePattern>,
+) {
     fn term(t: &mut TermPattern, shared: &HashSet<BlankNode>) {
         match t {
             TermPattern::BlankNode(b) if shared.contains(b) => {
@@ -584,7 +636,7 @@ fn as_variables(pattern: &mut GraphPattern, shared: &HashSet<BlankNode>) {
                 match p {
                     GraphPattern::Bgp { patterns } => {
                         // A search tells a blank node from a variable: its triples stay.
-                        let free = free(patterns);
+                        let free = free(patterns, open);
                         for (t, _) in patterns.iter_mut().zip(free).filter(|(_, free)| *free) {
                             term(&mut t.subject, shared);
                             term(&mut t.object, shared);
@@ -624,6 +676,8 @@ struct Rewriter<'a> {
     /// The blank nodes that a path, or a pattern [`gathered`] can't reach, still shares: they
     /// match stored terms only.
     named: HashSet<Variable>,
+    /// What values from outside can make a search's, or no search's ([`opened`]).
+    open: HashSet<TriplePattern>,
     report: QlReport,
 }
 
@@ -704,7 +758,7 @@ impl Rewriter<'_> {
                 expression,
             } => {
                 let condition: Vec<Variable> = expression.iter().flat_map(used).collect();
-                let outer = Outer::of(&[left, right]);
+                let outer = Outer::of(&[left, right], &self.open);
                 P::LeftJoin {
                     expression: expression
                         .as_ref()
@@ -726,7 +780,7 @@ impl Rewriter<'_> {
                 right: boxed(self.walk(right, &needed.with(mentioned(left)), set)),
             },
             P::Filter { expr, inner } => P::Filter {
-                expr: self.expression(expr, &Outer::of(&[inner]), Polarity::Positive),
+                expr: self.expression(expr, &Outer::of(&[inner], &self.open), Polarity::Positive),
                 inner: boxed(self.walk(inner, &needed.with(used(expr)), set)),
             },
             P::Union { inputs } => P::Union {
@@ -739,7 +793,7 @@ impl Rewriter<'_> {
                 bindings: bindings
                     .iter()
                     .map(|(variable, expression)| {
-                        let outer = Outer::of(&[inner]);
+                        let outer = Outer::of(&[inner], &self.open);
                         let expression = self.expression(expression, &outer, Polarity::Both);
                         (variable.clone(), expression)
                     })
@@ -775,7 +829,7 @@ impl Rewriter<'_> {
                     .iter()
                     .flat_map(|e| used(e.expression()))
                     .collect();
-                let outer = Outer::of(&[inner]);
+                let outer = Outer::of(&[inner], &self.open);
                 let expression = expression
                     .iter()
                     .map(|key| {
@@ -1488,12 +1542,12 @@ impl Rewriter<'_> {
     fn query(&self, patterns: &[TriplePattern], needed: &Needed) -> (Cq, Vec<TermPattern>) {
         // What a search takes, or could, stays as written, its blank nodes too: the rest of the
         // pattern names them as the variables they stand for.
-        let free = free(patterns);
+        let free = free(patterns, &self.open);
         let stands = |t: &TermPattern| match t {
             TermPattern::BlankNode(b) => Some(internal::blank_variable(b)),
             _ => None,
         };
-        let kept: HashSet<Variable> = (ends(patterns).into_iter())
+        let kept: HashSet<Variable> = (ends(patterns, &self.open).into_iter())
             .filter_map(|(free, end)| stands(end).filter(|_| !free))
             .collect();
         let mut terms: Vec<TermPattern> = Vec::new();
@@ -1597,42 +1651,15 @@ impl Rewriter<'_> {
         names: &Names<'_>,
         cq: &Cq,
     ) -> GraphPattern {
-        // A search's triples stay as written. Where this branch made a variable of theirs one with
-        // another, theirs stands for both. Where it made it one with a term, they are a pattern of
-        // their own, joined with the rest: the search may leave the variable unbound.
-        let free = free(patterns);
-        let written = patterns.iter().zip(&free).filter(|(_, free)| !**free);
-        let theirs: HashSet<Variable> = written.flat_map(|(t, _)| touched(t)).collect();
-        let own = |t: Option<&TermPattern>| matches!(t, Some(TermPattern::Variable(v)) if theirs.contains(v));
-        let mut terms = names.terms.to_vec();
-        for &(v, to) in &branch.merged {
-            let (v, to) = match to {
-                QTerm::Var(to) if !cq.existential[v as usize] => (v as usize, to as usize),
-                _ => continue,
-            };
-            if to < terms.len() && own(terms.get(v)) && !own(terms.get(to)) {
-                terms.swap(v, to);
-            }
-        }
-        let names = &Names {
-            terms: &terms,
-            pattern: names.pattern,
-        };
-        let ours = |v: u32| own(names.terms.get(v as usize));
-        let apart = branch.merged.iter().any(|&(v, _)| ours(v));
         let merged = |v: u32| branch.merged.iter().find(|(m, _)| *m == v).map(|(_, t)| *t);
-        let value = |t: QTerm| match self.term(t, names) {
-            TermPattern::Variable(w) => Some(Expression::Variable(w)),
-            TermPattern::NamedNode(n) => Some(Expression::NamedNode(n)),
-            TermPattern::Literal(l) => Some(Expression::Literal(l)),
-            _ => None,
-        };
-        let mut searches = Vec::new();
+        let free = free(patterns, &self.open);
+        let own = super::search::taken(patterns).0;
         let mut triples = Vec::new();
         let mut unions = Vec::new();
         // Terms that must be individuals: no literal (`Part::Top`); and the predicates kept
         // as variables bound to a search vocabulary's IRI ([`stored`]).
         let mut individuals: Vec<Expression> = Vec::new();
+        let mut kept = Vec::new();
         let count = std::cell::Cell::new(0);
         let made = || {
             count.set(count.get() + 1);
@@ -1655,27 +1682,56 @@ impl Rewriter<'_> {
                     }
                     _ => {}
                 },
-                Part::Atom(Atom::Other(n, _)) if !free[*n] => {
-                    let to = if apart { &mut searches } else { &mut triples };
-                    to.push(patterns[*n].clone());
-                }
                 Part::Atom(Atom::Other(n, _)) => {
                     // Kept as written, with the variables this branch made one replaced.
                     let replace = |t: &TermPattern| -> TermPattern {
-                        match names.terms.iter().position(|x| x == t) {
-                            Some(v) => match merged(v as u32) {
-                                Some(to) => self.term(to, names),
-                                None => names.term(v as u32),
-                            },
-                            None => t.clone(),
+                        let stands = |x: &TermPattern| {
+                            matches!((t, x),
+                            (TermPattern::BlankNode(b), TermPattern::Variable(v))
+                                if *v == internal::blank_variable(b))
+                        };
+                        let at = names.terms.iter().position(|x| x == t || stands(x));
+                        match at.map(|v| (v as u32, merged(v as u32))) {
+                            Some((_, Some(to))) => self.term(to, names),
+                            Some((v, None)) if free[*n] => names.term(v),
+                            _ => t.clone(),
                         }
                     };
                     let triple = &patterns[*n];
-                    triples.push(TriplePattern {
+                    let written = triple.predicate.clone();
+                    let triple = TriplePattern {
                         subject: replace(&triple.subject),
-                        predicate: triple.predicate.clone(),
+                        predicate: match &triple.predicate {
+                            NamedNodePattern::Variable(v) => {
+                                match replace(&TermPattern::Variable(v.clone())) {
+                                    TermPattern::Variable(v) => NamedNodePattern::Variable(v),
+                                    TermPattern::NamedNode(n) => NamedNodePattern::NamedNode(n),
+                                    _ => triple.predicate.clone(),
+                                }
+                            }
+                            p => p.clone(),
+                        },
                         object: replace(&triple.object),
-                    });
+                    };
+                    // Only a predicate the rewriting put in: one the query writes stays.
+                    match written {
+                        NamedNodePattern::Variable(v) => match stored(triple, || v.clone()) {
+                            (triple, Some(bound)) => {
+                                // The query's own variable, kept: bound here, not after.
+                                individuals.push(bound);
+                                kept.push(v);
+                                triples.push(triple);
+                            }
+                            (triple, None) => triples.push(triple),
+                        },
+                        // An option no search takes stays a statement's, beside whatever search.
+                        _ if !free[*n] && !own[*n] && !self.open.contains(&patterns[*n]) => {
+                            let (triple, bound) = stored(triple, made);
+                            individuals.extend(bound);
+                            triples.push(triple);
+                        }
+                        _ => triples.push(triple),
+                    }
                 }
                 Part::Atom(atom) => {
                     let (triple, bound) = stored(self.triple(atom, names), made);
@@ -1705,33 +1761,11 @@ impl Rewriter<'_> {
                 }
             }
         }
-        let (own, other): (Vec<_>, Vec<_>) =
-            branch.merged.iter().copied().partition(|(v, _)| ours(*v));
-        if apart {
-            // What nothing connects with those terms stays with the search, which may restrict it.
-            let equal: Vec<_> = own.iter().map(|(_, to)| self.term(*to, names)).collect();
-            let near = |t: &TriplePattern| equal.contains(&t.subject) || equal.contains(&t.object);
-            let (first, others): (Vec<_>, Vec<_>) = triples.into_iter().partition(near);
-            let (rest, far) = connected(others, first.iter().flat_map(touched).collect());
-            triples = [first, rest].concat();
-            searches.extend(far);
-        }
         let mut pattern = GraphPattern::join_all(
             std::iter::once(GraphPattern::Bgp { patterns: triples })
                 .chain(unions)
                 .collect(),
         );
-        let bind = |pattern: GraphPattern, (v, to): (u32, QTerm)| match (
-            &names.terms[v as usize],
-            value(to),
-        ) {
-            (TermPattern::Variable(v), Some(to)) => pattern.extend(v.clone(), to),
-            _ => pattern,
-        };
-        if apart {
-            let rest = own.into_iter().fold(pattern, bind);
-            pattern = GraphPattern::join_all(vec![GraphPattern::Bgp { patterns: searches }, rest]);
-        }
         for expr in individuals {
             pattern = GraphPattern::Filter {
                 expr,
@@ -1739,10 +1773,25 @@ impl Rewriter<'_> {
             };
         }
         // The variables the context reads that this branch made one with another term.
-        let read = other
-            .into_iter()
-            .filter(|(v, _)| !cq.existential[*v as usize]);
-        read.fold(pattern, bind)
+        for &(v, to) in &branch.merged {
+            if cq.existential[v as usize] {
+                continue;
+            }
+            let TermPattern::Variable(variable) = &names.terms[v as usize] else {
+                continue;
+            };
+            if kept.contains(variable) {
+                continue;
+            }
+            let expression = match self.term(to, names) {
+                TermPattern::Variable(w) => Expression::Variable(w),
+                TermPattern::NamedNode(n) => Expression::NamedNode(n),
+                TermPattern::Literal(l) => Expression::Literal(l),
+                _ => continue,
+            };
+            pattern = pattern.extend(variable.clone(), expression);
+        }
+        pattern
     }
 
     fn triple(&self, atom: &Atom, names: &Names<'_>) -> TriplePattern {
