@@ -348,7 +348,30 @@ async fn run() -> Result<()> {
         }
     }
     // The role is the store's before it opens: a replica takes no certificate at its open.
-    let store = StoreService::new(config.store.clone())?;
+    let only_reads = matches!(
+        &cli.command,
+        CliCommand::Backup(_) | CliCommand::PrintQuery(_)
+    );
+    if cli.command == CliCommand::Serve {
+        nrese_store::SystemStore::check_beside(&config.store)?;
+    }
+    let store = StoreService::new(nrese_store::StoreConfig {
+        format: match only_reads {
+            true => nrese_store::StoreFormat::AsFound,
+            false => config.store.format,
+        },
+        ..config.store.clone()
+    })?;
+    if only_reads {
+        let held = store.untagged_language_strings();
+        if held > 0 {
+            eprintln!(
+                "this store has {held} literals of a form RDF doesn't have, language strings \
+                 without a language: open it once for writing to convert them (a replica takes \
+                 that from its primary)"
+            );
+        }
+    }
     default.apply(&store);
     if let CliCommand::Backup(dir) = &cli.command {
         let manifest = store
@@ -662,7 +685,8 @@ fn load_and_settle(
     let load_effect = progress.load_effect();
     let load = loaded.unwrap_or_else(|_| match load_effect.revision() {
         Some(revision) => Err(anyhow::anyhow!(
-            "the bulk load stopped on a defect after publishing revision {revision}. Don't load it again."
+            "the bulk load stopped on a defect after publishing revision {revision}. Don't load it again.{}",
+            progress.repaired_note()
         )),
         None => Err(anyhow::anyhow!("the bulk load stopped on a defect")),
     });
@@ -754,11 +778,15 @@ fn bulk_load(store: &StoreService, load: LoadCommand, progress: &LoadProgress) -
         error @ nrese_store::StoreError::ShaclImportRefused => anyhow::Error::new(error),
         error => match (error.unkept_quarantine(), progress.load_effect().revision()) {
             (Some((revision, reason)), _) => anyhow::anyhow!(
-                "the load completed at published revision {revision}. Its quarantine record couldn't be kept: {reason}.{} Don't load it again.",
-                reason.published_note()
+                "the load completed at published revision {revision}. Its quarantine record couldn't be kept: {reason}.{} Don't load it again.{}",
+                reason.published_note(),
+                progress.repaired_note()
             ),
             (None, Some(revision)) => anyhow::Error::new(error).context(
-                format!("the load was published at revision {revision}. Don't load it again."),
+                format!(
+                    "the load was published at revision {revision}. Don't load it again.{}",
+                    progress.repaired_note()
+                ),
             ),
             (None, None) => anyhow::Error::new(error).context("bulk load failed"),
         },
@@ -769,11 +797,23 @@ fn bulk_load(store: &StoreService, load: LoadCommand, progress: &LoadProgress) -
         parsed = report.parsed,
         inserted = report.inserted,
         deleted = report.deleted,
+        merged = report.merged,
+        quad_count = report.quad_count,
+        repaired = report.repaired.count,
         seconds,
         quads_per_second = (report.parsed as f64 / seconds) as u64,
         quarantined = report.quarantined,
         "bulk load complete"
     );
+    if report.repaired.count > 0 {
+        eprintln!(
+            "warning: {} statements had a language string without a language tag, read as the plain string, the first:",
+            report.repaired.count
+        );
+        for example in &report.repaired.examples {
+            eprintln!("  {example}");
+        }
+    }
     if report.quarantined > 0 {
         eprintln!(
             "warning: {} statements could not be read and are quarantined (load {}), the first:",

@@ -18,7 +18,7 @@ fn node(local: &str) -> NamedNode {
 fn typed(lexical: &str, datatype: &str) -> Literal {
     Literal::new_typed_literal(
         lexical,
-        NamedNode::new_unchecked(format!("{XSD}{datatype}")),
+        nrese_rdf::Datatype::new(NamedNode::new_unchecked(format!("{XSD}{datatype}"))).unwrap(),
     )
 }
 

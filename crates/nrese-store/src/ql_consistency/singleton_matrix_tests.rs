@@ -178,9 +178,7 @@ fn baseline_matrix_and_flips() {
                 ("01", None)
             };
             let literal = Literal::new_typed_literal(
-                lexical,
-                NamedNode::new_unchecked(Datatype::Integer.iri()),
-            );
+                lexical, nrese_rdf::vocab::xsd::INTEGER);
             let term = snapshot.lookup(literal.as_ref().into()).unwrap().raw();
             let evidence = ValueWithMissingRead {
                 term,

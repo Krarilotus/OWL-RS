@@ -275,7 +275,7 @@ fn apply_operation<T: UpdateTarget>(
                 ..crate::query::QueryOptions::default()
             };
             // Charged while they live, dropped once applied (D16-039).
-            let changes = crate::native::delete_insert(
+            let mut changes = crate::native::delete_insert(
                 &state,
                 pattern,
                 delete,
@@ -284,9 +284,10 @@ fn apply_operation<T: UpdateTarget>(
                 update.base_iri.as_ref(),
                 &query_options,
                 writes,
+                options.writable.as_deref(),
             )?;
-            for quad in changes.deletes.iter().chain(changes.inserts.iter()) {
-                options.check_writable(&quad.graph_name)?;
+            if let Some(graph) = changes.refused() {
+                return Err(UpdateError::Forbidden(graph));
             }
             drop(state);
             // Every deletion before any insertion (SPARQL 1.1 Update 3.1.3): a quad one
@@ -315,7 +316,7 @@ fn apply_operation<T: UpdateTarget>(
             };
             let view = PendingRead::new(&*tx, budget);
             let exists =
-                graph_id(&*tx, graph).is_some_and(|id| holds(id) && options.sees(&view, id));
+                graph_id(&*tx, graph).is_some_and(|id| options.sees(&view, id) && holds(id));
             if exists && !silent {
                 return Err(UpdateError::GraphAlreadyExists(graph.clone()));
             }
@@ -336,7 +337,7 @@ fn apply_operation<T: UpdateTarget>(
             if *op != TransferOp::Add {
                 clear(tx, &target(to), options, budget)?;
             }
-            add(tx, from, to, options, budget, writes)?;
+            add(tx, op, from, to, options, budget, writes)?;
             if *op == TransferOp::Move {
                 clear(tx, &target(from), options, budget)?;
             }
@@ -360,6 +361,7 @@ fn apply_operation<T: UpdateTarget>(
 /// interned only once nothing but that interning can be refused.
 fn add<T: UpdateTarget>(
     tx: &mut T,
+    op: &TransferOp,
     from: &GraphName,
     to: &GraphName,
     options: &UpdateOptions,
@@ -378,17 +380,24 @@ fn add<T: UpdateTarget>(
         return Ok(());
     };
     let ticker = nrese_exec::Ticker::new(options.resources.stop()).map_err(cancelled)?;
+    let to = graph_name(to);
     // The state before this operation, the request's earlier operations included.
     let mut quads = nrese_exec::ChargedVec::new(Arc::new(writes.part()));
     for quad in tx.quads_for_pattern_in(ReadModel::Asserted, &QuadPattern::in_graph(source)) {
         ticker.tick(1).map_err(cancelled)?;
+        // At the first statement, before it is kept: a graph that holds none adds nothing.
+        if quads.is_empty() {
+            options.check_writable(&to)?;
+            // Its statements are the source's to lose once they are copied.
+            if *op == TransferOp::Move {
+                options.check_writable(&graph_name(from))?;
+            }
+        }
         quads.push(quad).map_err(memory)?;
     }
     if quads.is_empty() {
         return Ok(());
     }
-    let to = graph_name(to);
-    options.check_writable(&to)?;
     if tx.charges_pending() {
         tx.try_reserve_inserts(quads.len())
             .map_err(engine_refusal)?;
@@ -435,26 +444,21 @@ fn clear<T: UpdateTarget>(
         .map_err(|error| engine_refusal(error).into())
     };
     let restricted = options.access.is_some() || options.writable.is_some();
-    let graphs: Vec<TermId> = match target {
-        GraphTarget::NamedNode(name) => match graph_id(&*tx, name) {
-            Some(id) => vec![id],
-            None => return Ok(()),
-        },
-        GraphTarget::DefaultGraph => vec![TermId::DEFAULT_GRAPH],
+    match target {
         GraphTarget::NamedGraphs if !restricted => return remove(tx, GraphSelector::AnyNamed),
         GraphTarget::AllGraphs if !restricted => return remove(tx, GraphSelector::Any),
-        GraphTarget::NamedGraphs => tx.named_graphs(),
-        GraphTarget::AllGraphs => {
-            let mut graphs = tx.named_graphs();
-            graphs.push(TermId::DEFAULT_GRAPH);
-            graphs
-        }
-    };
+        _ => {}
+    }
     let view = PendingRead::new(&*tx, budget);
-    let graphs: Vec<TermId> = graphs
-        .into_iter()
-        .filter(|&id| options.sees(&view, id))
-        .collect();
+    let sees = |&id: &TermId| options.sees(&view, id);
+    let named = || tx.named_graphs(|id| sees(&id));
+    let default = || Some(TermId::DEFAULT_GRAPH).filter(sees);
+    let graphs: Vec<TermId> = match target {
+        GraphTarget::NamedNode(name) => (graph_id(&*tx, name).filter(sees).into_iter()).collect(),
+        GraphTarget::DefaultGraph => default().into_iter().collect(),
+        GraphTarget::NamedGraphs => named(),
+        GraphTarget::AllGraphs => named().into_iter().chain(default()).collect(),
+    };
     for &id in &graphs {
         let empty = tx
             .quads_for_pattern_in(

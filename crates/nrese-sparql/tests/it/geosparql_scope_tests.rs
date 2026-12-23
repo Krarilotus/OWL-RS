@@ -235,7 +235,7 @@ fn graph_name(graph: Option<&str>) -> GraphName {
 
 fn quad(&(s, p, o, _): &Statement, graph: GraphName) -> Quad {
     let object: Term = if o.starts_with(|c: char| c.is_ascii_uppercase()) {
-        Literal::new_typed_literal(o, NamedNode::new_unchecked(format!("{GEO}wktLiteral"))).into()
+        Literal::new_typed_literal(o, nrese_rdf::vocab::geosparql::WKT_LITERAL).into()
     } else {
         NamedNode::new_unchecked(format!("{EX}{o}")).into()
     };

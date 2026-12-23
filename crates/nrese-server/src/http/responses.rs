@@ -232,7 +232,12 @@ pub struct ExtendedHealthResponse {
 pub struct AdminRestoreResponse {
     pub status: &'static str,
     pub revision: u64,
+    /// The backup's statements, as many as its `x-nrese-quad-count`; `merged` of them were
+    /// the same as another one.
+    pub read: u64,
+    pub merged: u64,
     pub quad_count: u64,
+    pub repaired: nrese_store::Repaired,
     pub format: &'static str,
     pub checksum_sha256: String,
     /// The payload's closing checksum comment (`# nrese-sha256`) was there and matched.
@@ -452,7 +457,10 @@ pub fn build_admin_restore_response(
     AdminRestoreResponse {
         status: "restored",
         revision: report.revision,
+        read: report.read,
+        merged: report.merged,
         quad_count: report.quad_count,
+        repaired: report.repaired.clone(),
         format: "n-quads",
         checksum_sha256: report.checksum_sha256.clone(),
         checksum_verified: report.checksum_verified,
