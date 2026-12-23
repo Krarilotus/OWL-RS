@@ -1,0 +1,2 @@
+PREFIX e: <http://example.org/fast/>
+SELECT ?p ?s WHERE { ?p e:score ?s } ORDER BY DESC(?s) ?p LIMIT 100 OFFSET 1000

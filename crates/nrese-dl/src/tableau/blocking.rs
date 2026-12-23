@@ -277,7 +277,6 @@ impl Engine<'_> {
             } else {
                 self.stats.blocking_tests += 1;
                 let hash = self.refresh(n, pairwise);
-                self.g.nodes[n as usize].blocking_hash = hash;
                 let cache = &self.blocking.cache;
                 let sig = &cache[n as usize].sig;
                 let found = self.blocking.table.get(&hash).and_then(|cands| {
@@ -337,7 +336,6 @@ impl Engine<'_> {
         } else {
             self.stats.blocking_tests += 1;
             let hash = self.refresh(n, pairwise);
-            self.g.nodes[n as usize].blocking_hash = hash;
             let cache = &self.blocking.cache;
             let sig = &cache[n as usize].sig;
             let found = self.blocking.table.get(&hash).and_then(|cands| {

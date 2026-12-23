@@ -77,16 +77,28 @@ fn join_readers(
 }
 
 /// Applies every line of `file` (one SPARQL update each) as a commit through `pipeline`,
-/// with `readers` threads running `queries` meanwhile. The JSON object of the
-/// measurement: commit and read latencies, and whether every commit was maintained
-/// incrementally (no full rematerialisation since `revision_before`).
+/// with `readers` threads running `queries` meanwhile. The `commits` section: commit and read
+/// latencies, whether every commit was maintained incrementally (no full rematerialisation
+/// since `revision_before`), and the time of the commit that was refused, if one was (it ends
+/// the run). With `first_read` the thread that committed also reads after each commit, the
+/// queries in turn, and the same query once more: the `first_reads` section. The first reads'
+/// rows are summed apart after the commits that insert and after the others, since a read that
+/// lags behind its commit finds too few after the ones and too many after the others.
 pub fn commits(
     pipeline: &MutationPipeline,
     file: &Path,
     queries: &[String],
     readers: usize,
-) -> Result<String, Box<dyn std::error::Error>> {
+    first_read: bool,
+) -> Result<Vec<(&'static str, String)>, Box<dyn std::error::Error>> {
     let store = Arc::clone(pipeline.store());
+    let after: Vec<PreparedQuery> = queries
+        .iter()
+        .filter(|_| first_read)
+        .map(|q| PreparedQuery::parse(&crate::tsv_request(q)))
+        .collect::<Result<_, _>>()?;
+    let (mut first_reads, mut again) = (Vec::new(), Vec::new());
+    let (mut adding_rows, mut removing_rows, mut again_rows) = (0u64, 0u64, 0u64);
     let updates: Vec<String> = std::fs::read_to_string(file)?
         .lines()
         .filter(|l| !l.trim().is_empty())
@@ -112,11 +124,29 @@ pub fn commits(
         ) {
             Ok(_) => {}
             Err(e) => {
-                failure = Some(format!("{e}"));
+                failure = Some((at.elapsed(), format!("{e}")));
                 break;
             }
         }
         times.push(at.elapsed());
+        if !after.is_empty() {
+            let query = &after[first_reads.len() % after.len()];
+            let read = || -> Result<(Duration, u64), Box<dyn std::error::Error>> {
+                let mut sink = CountingSink::default();
+                let at = Instant::now();
+                store.run_query(query, &CancellationToken::new(), &mut sink)?;
+                Ok((at.elapsed(), sink.lines.saturating_sub(1))) // the TSV header
+            };
+            let (first, rows) = read()?;
+            first_reads.push(first);
+            match update.starts_with("INSERT") {
+                true => adding_rows += rows,
+                false => removing_rows += rows,
+            }
+            let (second, rows) = read()?;
+            again.push(second);
+            again_rows += rows;
+        }
         if let Some(run) = pipeline.last_reasoning_run() {
             inserted += run.inferred_inserted;
             deleted += run.inferred_deleted;
@@ -147,10 +177,7 @@ pub fn commits(
     let read_qps = reads.len() as f64 / whole.as_secs_f64();
     let incremental = store.last_materialisation().map(|m| m.revision) == rematerialised_before;
     let (p50, p99, max) = percentiles(&mut times);
-    let samples: Vec<String> = times
-        .iter()
-        .map(|t| format!("{:.4}", t.as_secs_f64() * 1e3))
-        .collect();
+    let samples = samples_ms(&times);
     let (r50, r99, _) = percentiles(&mut reads);
     eprintln!(
         "commits: {} in {:.2} s, p50 {p50:.3} ms, p99 {p99:.3} ms, max {max:.1} ms; inferred +{inserted} -{deleted}; \
@@ -175,7 +202,7 @@ pub fn commits(
         .zip(work)
         .map(|(name, count)| format!("\"{name}\": {count}"))
         .collect();
-    Ok(format!(
+    let commits = format!(
         "{{\"commits\": {}, \"whole_s\": {:.3}, \"p50_ms\": {p50:.4}, \"p99_ms\": {p99:.4}, \"max_ms\": {max:.3}, \
          \"inferred_inserted\": {inserted}, \"inferred_deleted\": {deleted}, \"max_rounds\": {rounds}, \
          \"incremental\": {incremental}, \"readers\": {readers}, \"reads\": {}, \"read_p50_ms\": {r50:.3}, \
@@ -184,10 +211,46 @@ pub fn commits(
         times.len(),
         whole.as_secs_f64(),
         reads.len(),
-        samples.join(", "),
+        samples,
         work.join(", "),
-        failure.map_or(String::new(), |f| format!(", \"error\": {f:?}"))
-    ))
+        failure.map_or(String::new(), |(took, why)| format!(
+            ", \"refused_ms\": {:.4}, \"error\": {why:?}",
+            took.as_secs_f64() * 1e3
+        ))
+    );
+    let mut sections = vec![("commits", commits)];
+    if !first_reads.is_empty() {
+        // In the commits' order: which commits a reader waits after.
+        let samples = samples_ms(&first_reads);
+        let (p50, p99, max) = percentiles(&mut first_reads);
+        let (a50, a99, _) = percentiles(&mut again);
+        eprintln!(
+            "first read after each commit: {}, p50 {p50:.4} ms, p99 {p99:.3} ms, max {max:.1} ms; \
+             again p50 {a50:.4} ms, p99 {a99:.3} ms",
+            first_reads.len()
+        );
+        sections.push((
+            "first_reads",
+            format!(
+                "{{\"reads\": {}, \"rows_after_adding\": {adding_rows}, \"rows_after_removing\": {removing_rows}, \
+                 \"p50_ms\": {p50:.4}, \"p99_ms\": {p99:.4}, \"max_ms\": {max:.3}, \
+                 \"again_reads\": {}, \"again_rows\": {again_rows}, \"again_p50_ms\": {a50:.4}, \
+                 \"again_p99_ms\": {a99:.4}, \"samples_ms\": [{samples}]}}",
+                first_reads.len(),
+                again.len(),
+            ),
+        ));
+    }
+    Ok(sections)
+}
+
+/// `times` in ms, as the members of a JSON array.
+fn samples_ms(times: &[Duration]) -> String {
+    let samples: Vec<String> = times
+        .iter()
+        .map(|t| format!("{:.4}", t.as_secs_f64() * 1e3))
+        .collect();
+    samples.join(", ")
 }
 
 /// `clients` threads cycling through `queries` for `duration`: throughput and latency.
@@ -787,6 +850,86 @@ pub fn upload(
         "{{\"p50_ms\": {p50:.3}, \"min_ms\": {min:.3}, \"max_ms\": {max:.3}, \"runs\": {runs}, \"statements\": {statements}, \"bytes\": {}, \"memory\": {peak}}}",
         payload.len()
     ))
+}
+
+/// `commits`' readings of what a writer waits for.
+#[cfg(test)]
+mod commit_tests {
+    use std::sync::Arc;
+
+    use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
+    use nrese_store::{MutationPipeline, StoreConfig, StoreService};
+
+    const EX: &str = "http://example.org/fast/";
+
+    /// `updates`, one commit each, on an empty store under OWL 2 RL, `query` read after each:
+    /// the report's sections.
+    fn run(name: &str, updates: &[String], query: Option<String>) -> serde_json::Value {
+        let store = StoreService::new(StoreConfig::in_memory()).expect("an in-memory store");
+        let reasoner = ReasonerService::new(ReasonerConfig::for_mode(ReasoningMode::Owl2Rl));
+        let pipeline = MutationPipeline::new(Arc::new(store), Arc::new(reasoner));
+        let file = std::env::temp_dir().join(format!("nrese-{name}-{}.ru", std::process::id()));
+        std::fs::write(&file, updates.join("\n")).expect("the updates written");
+        let queries: Vec<String> = query.into_iter().collect();
+        let measured = super::commits(&pipeline, &file, &queries, 0, !queries.is_empty());
+        std::fs::remove_file(&file).expect("the updates removed");
+        let sections = measured.expect("measured").into_iter();
+        let section = |json: String| serde_json::from_str(&json).expect("a JSON object");
+        sections
+            .map(|(name, json)| (name.to_owned(), section(json)))
+            .collect::<serde_json::Map<_, _>>()
+            .into()
+    }
+
+    #[test]
+    fn the_first_read_after_each_commit_sees_that_commit_and_its_inferences() {
+        let (sub, member) = (
+            "<http://www.w3.org/2000/01/rdf-schema#subPropertyOf>",
+            format!("<{EX}memberOf>"),
+        );
+        let sections = run(
+            "first-read",
+            &[
+                format!(
+                    "INSERT DATA {{ {member} {sub} <{EX}worksWith> . <{EX}x> {member} <{EX}d> }}"
+                ),
+                format!("INSERT DATA {{ <{EX}y> {member} <{EX}d> }}"),
+                format!("DELETE DATA {{ <{EX}x> {member} <{EX}d> }}"),
+            ],
+            Some(format!("SELECT ?x WHERE {{ ?x <{EX}worksWith> <{EX}d> }}")),
+        );
+        let reads = &sections["first_reads"];
+        assert_eq!(reads["reads"], 3, "one read after each commit");
+        // One member, two, then one again. The halves apart: a read from before its commit finds
+        // fewer rows after an adding commit and more after a removing one, so a sum can hide it.
+        assert_eq!(reads["rows_after_adding"], 1 + 2);
+        assert_eq!(reads["rows_after_removing"], 1);
+        assert_eq!(reads["samples_ms"].as_array().map(Vec::len), Some(3));
+        // The same query once more after each, on the same revision: the same rows.
+        assert_eq!(reads["again_reads"], 3);
+        assert_eq!(reads["again_rows"], 1 + 2 + 1);
+        assert!(reads["again_p50_ms"].is_number(), "{reads}");
+        assert_eq!(sections["commits"]["commits"], 3);
+    }
+
+    #[test]
+    fn a_refused_commit_s_time_is_its_own_reading_and_no_commit_s() {
+        let disjoint = "<http://www.w3.org/2002/07/owl#disjointWith>";
+        let sections = run(
+            "refused",
+            &[
+                format!("INSERT DATA {{ <{EX}A> {disjoint} <{EX}B> . <{EX}x> a <{EX}A> }}"),
+                format!("INSERT DATA {{ <{EX}x> a <{EX}B> }}"),
+            ],
+            None,
+        );
+        let commits = &sections["commits"];
+        assert!(commits["error"].is_string(), "the second commit is refused");
+        assert_eq!(commits["commits"], 1, "a refused commit is no commit");
+        assert_eq!(commits["samples_ms"].as_array().map(Vec::len), Some(1));
+        let refused = commits["refused_ms"].as_f64();
+        assert!(refused.is_some_and(|ms| ms > 0.0), "{refused:?}");
+    }
 }
 
 /// `parse_and_plan`'s query object: the plan's counts and no `rows`, since no query runs (the

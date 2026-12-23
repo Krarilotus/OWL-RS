@@ -626,6 +626,7 @@ class Suite:
         ctx = Context(self.runtime, self.root, work, logs, self.data, plan.mounts, self.args.timeout_s,
                       {**self.settings, "QUERY_TIMEOUT_S": str(self.args.query_timeout_s)}, run_id, plan.small)
         ctx.services = tuple(plan.services)
+        ctx.clients = max(getattr(plan, "clients", None) or [0])
         base = dict(date=self.date, host=self.host, runtime=self.runtime.kind, system=key, version="-",
                     publish=self.publish(key), workload=plan.workload, tier=plan.tier, regime=regime, run=run)
         self.say(f"\n{key} / {plan.workload} {plan.tier} / {regime} / run {run}")
@@ -702,7 +703,7 @@ class Suite:
                         self.queries(ctx, plan, key, system, endpoint, {**base, "cache": mode}, run)
                 base["cache"] = modes[-1]
         except Exception as e:  # a system that fails mustn't stop the suite
-            self.emit(base, task="load" if endpoint is None else "serve", status="failed", note=str(e)[:300])
+            self.emit(base, task="load" if endpoint is None else "serve", status="failed", note=str(e))
         finally:
             def stop():
                 self.stop_server(ctx, system, base, served=endpoint is not None)
@@ -805,12 +806,14 @@ class Suite:
                       status="ok" if not throughput["errors"] else "failed", ms=p99 if p99 is not None else "",
                       rows=throughput["completed"],
                       note=f"{throughput['queries_per_s']:.1f} queries/s; {throughput['errors']} errors; "
-                           f"time = the slowest query's p99")
+                           f"time = the slowest query's p99"
+                           + "".join(f"; first of {e['count']} {e['kind']}: {e['first']}"
+                                     for e in throughput.get("first_errors", [])))
         for q in queries:
             if q.get("error"):
                 timeout = "timed out" in q["error"].lower() or "timeout" in q["error"].lower()
                 self.emit(base, task="query", item=q["id"], status="timeout" if timeout else "failed",
-                          note=q["error"][:300])
+                          note=q["error"])
                 continue
             expected = (plan.expected or {}).get(q["id"])
             wrong = expected is not None and q.get("rows") != expected
