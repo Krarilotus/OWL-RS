@@ -412,6 +412,49 @@ fn beside_a_key_value_the_bound_cant_read_a_link_proved_by_cases_is_returned() {
     assert!(reasons.iter().any(|r| r.contains(why)), "{reasons:?}");
 }
 
+/// The data domain may hold values outside the datatype map (Direct Semantics §2.2), and `M` here
+/// is every datatype of the map, so `¬M` may have some. In each case U1 adds a row that a model
+/// with such a value lacks, and none may be returned:
+/// - **An invented value.** `C0 ⊑ ∃d1.¬M ⊔ ∃d0.xsd:string`, `d0`'s range is `{"fixed"}`, and `d1`'s
+///   domain `C1 ⊔ ∃d0.{"fixed"}`: `a0` has a `d1` value outside `M`, is in `C1` and has no `d0`.
+///   Also beside a key value U1 can't read.
+/// - **A stored value.** `C2 ⊑ C1 ⊔ ∀d1.¬M`, and `a1`'s `d1` value is a date, which may be outside
+///   `M`: then `a1` needn't be in `C1`.
+#[test]
+fn no_row_is_proved_from_a_value_outside_the_map_being_impossible() {
+    let outside = "[ rdf:type rdfs:Datatype ; owl:datatypeComplementOf [ rdf:type rdfs:Datatype ;
+        owl:unionOf ( owl:real xsd:float xsd:double rdf:PlainLiteral xsd:boolean xsd:hexBinary
+        xsd:base64Binary xsd:anyURI xsd:dateTime rdf:XMLLiteral ) ] ]";
+    let invented = format!(
+        "{SINGLETON} f:d1 rdfs:domain [ rdf:type owl:Class ; owl:unionOf ( f:C1
+        [ rdf:type owl:Restriction ; owl:onProperty f:d0 ; owl:hasValue \"fixed\" ] ) ] .
+        f:C0 rdfs:subClassOf [ rdf:type owl:Class ; owl:unionOf (
+        [ rdf:type owl:Restriction ; owl:onProperty f:d1 ; owl:someValuesFrom {outside} ]
+        [ rdf:type owl:Restriction ; owl:onProperty f:d0 ; owl:someValuesFrom xsd:string ] ) ] .
+        f:a0 a f:C0 ."
+    );
+    let key = "f:d9 rdf:type owl:DatatypeProperty . f:C9 rdf:type owl:Class ; owl:hasKey ( f:d9 ) .
+        f:a9 a f:C9 ; f:d9 \"2020-01-01\"^^xsd:date .";
+    let stored = format!(
+        "f:C2 owl:hasKey ( f:d1 ) ; rdfs:subClassOf [ rdf:type owl:Class ; owl:unionOf ( f:C1
+        [ rdf:type owl:Restriction ; owl:onProperty f:d1 ; owl:allValuesFrom {outside} ] ) ] .
+        f:a1 a f:C2 ; f:d1 \"2020-01-01\"^^xsd:date ."
+    );
+    let fixed = format!("SELECT ?v0 {{ ?v0 <{F}d0> \"fixed\" }}");
+    let mut wrong = Vec::new();
+    for (data, query) in [
+        (&[invented.as_str()][..], fixed.as_str()),
+        (&[invented.as_str(), key], fixed.as_str()),
+        (&[stored.as_str()], IN_C1),
+    ] {
+        let (got, status) = read(&committed(&[DECLARATIONS], data), query);
+        if !got.is_empty() || status.is_complete() {
+            wrong.push(format!("{query}: {got:?}, {:?}", status.reasons()));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 #[test]
 fn beside_an_invented_value_a_link_through_an_inverse_subproperty_is_returned() {
     let dl = committed(&[DECLARATIONS], &[INVENTED, INVERSE_SUB]);
