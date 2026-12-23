@@ -368,6 +368,22 @@ fn a_literal_of_no_value_in_the_premise_leaves_only_what_is_proved() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// A datatype defined twice (§11.2) is the premise's fault in the premise and the conclusion's in
+/// the conclusion: one that gives two more definitions is not well-formed itself, whatever the
+/// premise breaks, and nothing is told of it. One that repeats the premise's gives none.
+#[test]
+fn a_conclusion_that_defines_a_datatype_twice_is_not_excused_by_the_premise() {
+    let define = |by: &str| format!(":T a rdfs:Datatype ; owl:equivalentClass {by} .");
+    let premise = format!("{INCONSISTENT} {}", define("xsd:integer , xsd:string"));
+    let twice_more = define("xsd:boolean , xsd:decimal");
+    let repeated = define("xsd:integer , xsd:string");
+    answers(&[
+        (&premise, &twice_more, "unknown", "inconsistent"),
+        (&premise, &repeated, "entailed", "inconsistent"),
+        (&premise, ":y a :Q .", "entailed", "inconsistent"),
+    ]);
+}
+
 /// Structural Specification §§5.6.2 and 11.2: conclusion blanks are fresh
 /// individuals and repeats within a document name the same individual. Two
 /// named attachments on one conclusion blank fail admission, whereas two
