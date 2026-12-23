@@ -1,0 +1,1760 @@
+//! Under the QL rewriting a query answers by its own syntactic basic graph patterns
+//! (docs/design/ql-rewriting.md §2, §3): a blank node confined to one basic graph pattern
+//! keeps its existential reading among its triples; one that a path in the pattern also uses
+//! answers as its named form. A label on both sides of a path or a `VALUES` that don't use it
+//! is one existential among the triples of both (SPARQL 1.1 Query's erratum query-17). A
+//! path's inner node and a blank node used outside its pattern match what a named variable in
+//! its place matches; a variable nothing outside its pattern uses (not returned, not read by
+//! `COUNT(*)`) is existential.
+//!
+//! Each case's header and rows come from an oracle, never from the evaluators agreeing: the
+//! data under the chase of `ql_rewriting_tests` (an anonymous successor only where the data
+//! names none), its anonymous elements written as fresh IRIs, and the query's oracle form
+//! evaluated there with the rewriting off, each variable the answer keeps held to the data's
+//! terms in every group that uses it. With the rewriting off the oracle reads the data alone.
+//! Every case runs natively, as written and through the store (its result cache on), with the
+//! rewriting off and on. Headers are compared as sets, rows as multisets.
+//!
+//! The cases: a blank node at each position times each construct; fixed witnesses, each with
+//! its rows by hand, which the oracle must give before it judges anything; the settings
+//! differential's QL records (`ql_pattern/records.txt`). Known reds are listed in
+//! `ql_pattern/expected-reds.txt` with their kind, carried ones with their reason: a run fails
+//! on a red not listed, on a listed one that now passes, and on one of another kind.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex};
+
+use nrese_engine::{Engine, EngineConfig, Snapshot};
+use nrese_rdf::{Term, Variable};
+use nrese_rdf_io::{RdfFormat, RdfParser};
+use nrese_reasoner::rulesets::Ruleset;
+use nrese_sparql::ql::{Closure, PrintForm, Printed, QlRewriting};
+use nrese_sparql::{
+    QueryEvaluationError, QueryOptions, QueryResults, ServiceCall, ServiceClient, ServiceResults,
+    Services, UpdateOptions,
+};
+use nrese_sparql_results::{QueryResultsFormat, QueryResultsParser, SliceQueryResultsParserOutput};
+use nrese_sparql_syntax::SparqlParser;
+use nrese_store::{BulkLoadRequest, GraphTarget, SparqlQueryRequest, StoreConfig, StoreService};
+
+use crate::ql_rewriting_tests::{Basic, Chase, Extras, QAtom, Query, Role, T, Tbox};
+
+#[path = "ql_pattern/borders.rs"]
+mod borders;
+#[path = "ql_pattern/draws.rs"]
+mod draws;
+
+const PREFIXES: &str = "PREFIX : <http://e/> \
+    PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> \
+    PREFIX bds: <http://www.bigdata.com/rdf/search#> PREFIX text: <http://jena.apache.org/text#> \
+    PREFIX luc: <http://www.ontotext.com/owlim/lucene#> ";
+const TRIG_PREFIXES: &str = "@prefix : <http://e/> . @prefix e: <http://example.com/> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> . @prefix geo: <http://www.opengis.net/ont/geosparql#> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> . @prefix owl: <http://www.w3.org/2002/07/owl#> .\n";
+const TYPE: &str = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>";
+/// The namespace of the chase's anonymous elements in the oracle's data.
+const ANONYMOUS: &str = "urn:x-anonymous:";
+/// The generated cases' and the witnesses' QL axioms, `C ⊑ ∃p.⊤`.
+const AXIOMS: &[(&str, &str)] = &[
+    ("http://e/C", "http://e/p"),
+    ("http://e/Employee", "http://e/worksFor"),
+];
+
+fn restrictions(axioms: &[(&str, &str)]) -> String {
+    let restriction = |&(c, p): &(&str, &str)| {
+        format!(
+            "<{c}> rdfs:subClassOf [ a owl:Restriction ; owl:onProperty <{p}> ; owl:someValuesFrom owl:Thing ] .\n"
+        )
+    };
+    axioms.iter().map(restriction).collect()
+}
+
+/// A query's answer: its variables, sorted, and its rows (each blank node `_:`, each unbound
+/// variable `UNDEF`), sorted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Answer {
+    header: Vec<String>,
+    rows: Vec<Vec<String>>,
+}
+
+impl Answer {
+    fn new(variables: &[Variable], rows: Vec<Vec<Option<Term>>>) -> Self {
+        let mut order: Vec<usize> = (0..variables.len()).collect();
+        order.sort_by_key(|&i| variables[i].as_str().to_owned());
+        let cell = |t: &Option<Term>| match t {
+            None => "UNDEF".to_owned(),
+            Some(Term::BlankNode(_)) => "_:".to_owned(),
+            Some(t) => t.to_string(),
+        };
+        let mut rows: Vec<Vec<String>> = rows
+            .iter()
+            .map(|r| order.iter().map(|&i| cell(&r[i])).collect())
+            .collect();
+        rows.sort();
+        Self {
+            header: order
+                .iter()
+                .map(|&i| variables[i].as_str().to_owned())
+                .collect(),
+            rows,
+        }
+    }
+
+    /// The answer kept to the columns of `header` (a bag: no row merged).
+    fn project(&self, header: &[String]) -> Self {
+        let at: Vec<usize> = (0..self.header.len())
+            .filter(|&i| header.contains(&self.header[i]))
+            .collect();
+        let mut rows: Vec<Vec<String>> = self
+            .rows
+            .iter()
+            .map(|r| at.iter().map(|&i| r[i].clone()).collect())
+            .collect();
+        rows.sort();
+        Self {
+            header: at.iter().map(|&i| self.header[i].clone()).collect(),
+            rows,
+        }
+    }
+
+    fn short(&self) -> String {
+        let rows: Vec<String> = self
+            .rows
+            .iter()
+            .map(|r| format!("({})", short(&r.join(" "))))
+            .collect();
+        format!(
+            "[{}] {} rows: {}",
+            self.header.join(" "),
+            rows.len(),
+            rows.join(" ")
+        )
+    }
+}
+
+/// Terms as the witnesses write them by hand: `:a`, `e:e1`, integers bare.
+fn short(text: &str) -> String {
+    let text = text
+        .replace("<http://e/", ":")
+        .replace("<http://example.com/", "e:")
+        .replace('>', "");
+    let words = text.split(' ').map(|w| {
+        let integer = w.strip_suffix("^^<http://www.w3.org/2001/XMLSchema#integer");
+        integer
+            .and_then(|w| w.strip_prefix('"')?.strip_suffix('"'))
+            .unwrap_or(w)
+            .to_owned()
+    });
+    words.collect::<Vec<_>>().join(" ")
+}
+
+fn ql(on: bool) -> Option<Arc<QlRewriting>> {
+    on.then(|| Arc::new(QlRewriting::new(Closure { lists: true })))
+}
+
+fn parse(text: &str) -> Result<nrese_sparql_syntax::Query, String> {
+    SparqlParser::new()
+        .parse_query(&format!("{PREFIXES}{text}"))
+        .map_err(|e| format!("refused: {e}"))
+}
+
+fn evaluate(
+    snapshot: &Snapshot,
+    query: &nrese_sparql_syntax::Query,
+    options: &QueryOptions,
+) -> Result<Answer, String> {
+    match nrese_sparql::evaluate_query(snapshot, query, options).map_err(|e| e.to_string())? {
+        QueryResults::Solutions(solutions) => {
+            let variables = solutions.variables().to_vec();
+            let rows: Result<Vec<_>, _> = solutions.map(|s| s.map(|s| s.into_values())).collect();
+            Ok(Answer::new(&variables, rows.map_err(|e| e.to_string())?))
+        }
+        QueryResults::Boolean(b) => Ok(Answer {
+            header: vec![],
+            rows: vec![vec![b.to_string()]],
+        }),
+        QueryResults::Graph(_) => Err("a graph".to_owned()),
+    }
+}
+
+fn engine(nquads: &str) -> Engine {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let mut tx = engine.transaction();
+    for quad in RdfParser::from_format(RdfFormat::NQuads).for_reader(nquads.as_bytes()) {
+        tx.insert(quad.unwrap().as_ref());
+    }
+    tx.commit().unwrap();
+    engine
+}
+
+/// A store's JSON results: their variables and rows.
+fn solutions(payload: &[u8]) -> (Vec<Variable>, Vec<Vec<Option<Term>>>) {
+    match QueryResultsParser::from_format(QueryResultsFormat::Json)
+        .for_slice(payload)
+        .unwrap()
+    {
+        SliceQueryResultsParserOutput::Solutions(s) => {
+            let variables = s.variables().to_vec();
+            (variables, s.map(|s| s.unwrap().values().to_vec()).collect())
+        }
+        SliceQueryResultsParserOutput::Boolean(b) => {
+            let t = Term::from(nrese_rdf::Literal::from(b));
+            (
+                vec![Variable::new_unchecked("boolean")],
+                vec![vec![Some(t)]],
+            )
+        }
+    }
+}
+
+fn index(map: &mut HashMap<String, usize>, key: String) -> usize {
+    let next = map.len();
+    *map.entry(key).or_insert(next)
+}
+
+/// One dataset, read four ways: two stores (`owl2-ql`, the rewriting off and on), an engine
+/// holding the stores' statements, and the oracle's engine, which holds the chase's anonymous
+/// elements too.
+struct World {
+    off: StoreService,
+    on: StoreService,
+    nquads: String,
+    data: Engine,
+    oracle: Engine,
+    chase: Chase,
+    elements: HashMap<String, usize>,
+    classes: HashMap<String, usize>,
+    properties: HashMap<String, usize>,
+    _dir: tempfile::TempDir,
+}
+
+impl World {
+    /// `trig` (under [`TRIG_PREFIXES`]), whose QL axioms are `axioms` (`C ⊑ ∃p.⊤`, by IRI).
+    fn new(trig: &str, axioms: &[(&str, &str)]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("data.trig");
+        std::fs::write(&file, format!("{TRIG_PREFIXES}{trig}")).unwrap();
+        let store = |ql| {
+            let config = StoreConfig {
+                ql_rewriting: ql,
+                ..StoreConfig::in_memory().with_ql_consistency(nrese_store::QlConsistency::On)
+            };
+            let store = StoreService::new(config).unwrap();
+            let load = BulkLoadRequest {
+                files: vec![file.clone()],
+                replace: false,
+                graph: GraphTarget::DefaultGraph,
+                invalid: None,
+            };
+            store.bulk_load(&load).unwrap();
+            store.rematerialise(Ruleset::Owl2Ql).unwrap();
+            store
+        };
+        let (off, on) = (
+            store(nrese_store::QlRewritingMode::Off),
+            store(nrese_store::QlRewritingMode::On),
+        );
+        let dump = SparqlQueryRequest::all(
+            "SELECT ?s ?p ?o ?g WHERE { { ?s ?p ?o } UNION { GRAPH ?g { ?s ?p ?o } } }",
+        );
+        let (variables, quads) = solutions(&off.execute_query(&dump).unwrap().payload);
+        let at = |name: &str| variables.iter().position(|v| v.as_str() == name).unwrap();
+        let (mut elements, mut classes, mut properties) =
+            (HashMap::new(), HashMap::new(), HashMap::new());
+        let (mut types, mut edges, mut nquads) = (Vec::new(), Vec::new(), String::new());
+        for quad in &quads {
+            let [s, p, o] = ["s", "p", "o"].map(|v| quad[at(v)].as_ref().unwrap().to_string());
+            let Some(g) = &quad[at("g")] else {
+                nquads.push_str(&format!("{s} {p} {o} .\n"));
+                let subject = index(&mut elements, s);
+                if p == TYPE {
+                    types.push((subject, index(&mut classes, o)));
+                } else {
+                    let object = index(&mut elements, o);
+                    edges.push((subject, index(&mut properties, p), object));
+                }
+                continue;
+            };
+            nquads.push_str(&format!("{s} {p} {o} {g} .\n"));
+        }
+        let mut tbox = Tbox::default();
+        for &(class, property) in axioms {
+            let role = Role {
+                property: index(&mut properties, format!("<{property}>")),
+                inverse: false,
+            };
+            tbox.generating.push((
+                Basic::Class(index(&mut classes, format!("<{class}>"))),
+                role,
+                None,
+            ));
+        }
+        let named = elements.len();
+        let chase =
+            Chase::run_over(named, &tbox, &Extras::default(), &types, &edges, 2, 100_000).unwrap();
+        let mut name = vec![String::new(); named];
+        elements.iter().for_each(|(k, &v)| name[v] = k.clone());
+        let mut property = vec![String::new(); properties.len()];
+        properties
+            .iter()
+            .for_each(|(k, &v)| property[v] = k.clone());
+        // An anonymous successor only where the data names none: the restricted chase.
+        let mut anonymous = nquads.clone();
+        for &(s, p, o) in &chase.edges {
+            if s < named && o >= named && !edges.iter().any(|&(x, q, _)| x == s && q == p) {
+                anonymous.push_str(&format!("{} {} <{ANONYMOUS}{o}> .\n", name[s], property[p]));
+            }
+        }
+        let (data, oracle) = (engine(&nquads), engine(&anonymous));
+        Self {
+            off,
+            on,
+            nquads,
+            data,
+            oracle,
+            chase,
+            elements,
+            classes,
+            properties,
+            _dir: dir,
+        }
+    }
+
+    /// The oracle's answer to `oracle_form`, the rewriting `on` or off, kept to `header`.
+    fn expected(&self, oracle_form: &str, on: bool, header: &[String]) -> Answer {
+        let engine = if on { &self.oracle } else { &self.data };
+        let query = parse(oracle_form).unwrap_or_else(|e| panic!("{oracle_form}: {e}"));
+        let answer = evaluate(&engine.snapshot(), &query, &QueryOptions::default())
+            .unwrap_or_else(|e| panic!("{oracle_form}: {e}"));
+        let anonymous = answer
+            .rows
+            .iter()
+            .flatten()
+            .any(|cell| cell.contains(ANONYMOUS));
+        assert!(
+            !anonymous,
+            "the oracle form holds an answer variable to nothing: {oracle_form}"
+        );
+        answer.project(header)
+    }
+
+    /// The answer by each route: native, as written, and the store.
+    fn routes(&self, text: &str, on: bool) -> [(&'static str, Result<Answer, String>); 3] {
+        let options = |as_written| QueryOptions {
+            ql: ql(on),
+            as_written,
+            ..QueryOptions::default()
+        };
+        let snapshot = self.data.snapshot();
+        let native = |written| parse(text).and_then(|q| evaluate(&snapshot, &q, &options(written)));
+        let store = if on { &self.on } else { &self.off };
+        let stored = (store.execute_query(&SparqlQueryRequest::all(format!("{PREFIXES}{text}"))))
+            .map(|r| solutions(&r.payload))
+            .map(|(v, rows)| Answer::new(&v, rows))
+            .map_err(|e| e.to_string());
+        [
+            ("native", native(false)),
+            ("written", native(true)),
+            ("store", stored),
+        ]
+    }
+}
+
+/// `text` with each of `kept` held to the data's terms in every group that uses it (a
+/// subquery's own braces aside): its oracle form.
+fn oracle_form(text: &str, kept: &[&str]) -> String {
+    let bytes = text.as_bytes();
+    let mut closes: BTreeMap<usize, BTreeSet<&str>> = BTreeMap::new();
+    for &v in kept {
+        for (at, _) in text.match_indices(v) {
+            if bytes
+                .get(at + v.len())
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            {
+                continue;
+            }
+            let mut depth = 0;
+            let open = (0..at).rev().find(|&i| {
+                depth += i32::from(bytes[i] == b'}') - i32::from(bytes[i] == b'{');
+                depth < 0
+            });
+            let Some(open) = open.filter(|&o| !text[o + 1..].trim_start().starts_with("SELECT"))
+            else {
+                continue;
+            };
+            let mut depth = 0;
+            let close = (open..text.len()).find(|&i| {
+                depth += i32::from(bytes[i] == b'{') - i32::from(bytes[i] == b'}');
+                depth == 0
+            });
+            closes.entry(close.unwrap()).or_default().insert(v);
+        }
+    }
+    let mut out = text.to_owned();
+    for (&close, vars) in closes.iter().rev() {
+        for v in vars {
+            out.insert_str(
+                close,
+                &format!("FILTER(COALESCE(!STRSTARTS(STR({v}), \"{ANONYMOUS}\"), true)) "),
+            );
+        }
+    }
+    out
+}
+
+/// The named variables of `text`, in order of first use.
+fn variables(text: &str) -> Vec<&str> {
+    let mut out: Vec<&str> = Vec::new();
+    for (at, _) in text.match_indices('?') {
+        let rest = &text[at + 1..];
+        let end = at
+            + 1
+            + rest
+                .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .unwrap_or(rest.len());
+        if end > at + 1 && !out.contains(&&text[at..end]) {
+            out.push(&text[at..end]);
+        }
+    }
+    out
+}
+
+/// What a SELECT returns: its bare variables and its `AS` targets (`*`: none).
+fn returned(text: &str) -> Vec<&str> {
+    let head = &text[..text.find("WHERE").unwrap()];
+    let mut depth = 0;
+    let mut out = Vec::new();
+    for (i, c) in head.char_indices() {
+        depth += i32::from(c == '(') - i32::from(c == ')');
+        let var = c == '?' && (depth == 0 || head[..i].ends_with("AS "));
+        if var {
+            out.push(variables(&head[i..])[0]);
+        }
+    }
+    out
+}
+
+/// Header variables as answers name them, sorted.
+fn names(vars: &[&str]) -> Vec<String> {
+    let mut names: Vec<String> = vars
+        .iter()
+        .map(|v| v.trim_start_matches('?').to_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// A case: its query, its oracle form, its header, and, if it isn't this change's, why it
+/// is carried.
+struct Case {
+    id: String,
+    text: String,
+    oracle: String,
+    header: Vec<String>,
+    carried: Option<&'static str>,
+}
+
+/// Where the blank node stands: two elements sharing `_:m`, or one holding it.
+const POSITIONS: &[(&str, &str, &str)] = &[
+    ("subject", "?x :p _:m", "_:m :q ?y"),
+    ("object", "?x :p _:m", "?y :p _:m"),
+    ("path-start", "?x :p _:m", "_:m :q* ?y"),
+    ("path-end", "?x :p _:m", "?y :q* _:m"),
+    ("both-ends", "?x :p _:m", "_:m :q* _:m"),
+    ("brackets", "?x :p [ :q* ?y ]", ""),
+    ("collection", "?x :p ( ?y )", ""),
+    ("triple-term", "?x :p _:m", "?z :t <<( _:m :r ?y )>>"),
+];
+
+/// Each construct, with the text between `f` and `g` or around them.
+const CONSTRUCTS: &[(&str, &str)] = &[
+    ("block", "{f} . {g}"),
+    ("cut-star", "{f} . :u :q* :v . {g}"),
+    ("cut-plus", "{f} . :u :q+ :v . {g}"),
+    ("cut-optional", "{f} . :u :q? :v . {g}"),
+    ("cut-alternative", "{f} . :u (:q|:r) :v . {g}"),
+    ("cut-negated", "{f} . :u !:s :v . {g}"),
+    ("sequence", "{f} . :u :q/^:q :u . {g}"),
+    ("filter-after-bind", "BIND(1 AS ?k) {f} FILTER(true) {g}"),
+    (
+        "filter-after-values",
+        "VALUES ?k { 1 } {f} FILTER(true) {g}",
+    ),
+    (
+        "filter-after-optional",
+        "OPTIONAL { :u :q ?k } {f} FILTER(true) {g}",
+    ),
+    (
+        "filter-after-minus",
+        "MINUS { :u :s ?k } {f} FILTER(true) {g}",
+    ),
+    ("two-groups", "{ {f} } { {g} }"),
+    (
+        "optional",
+        "VALUES ?x { :a :b :c :d :l } OPTIONAL { {f} . {g} }",
+    ),
+    ("minus", "VALUES ?x { :a :b :c :d :l } MINUS { {f} . {g} }"),
+    (
+        "not-exists",
+        "VALUES ?x { :a :b :c :d :l } FILTER NOT EXISTS { {f} . {g} }",
+    ),
+    ("union", "{ {f} . {g} } UNION { VALUES ?x { :e } }"),
+    ("graph", "GRAPH :g { {f} . {g} }"),
+    ("subquery", "{ SELECT {head} WHERE { {f} . {g} } }"),
+    ("count", "{f} . {g}"),
+    ("distinct-star", "{f} . {g}"),
+    ("label-across-bind", "{f} . BIND(1 AS ?k) {g}"),
+    ("label-across-values", "{f} . VALUES ?k { 1 } {g}"),
+    ("label-across-optional", "{f} OPTIONAL { :u :q ?k } {g}"),
+    ("label-across-minus", "{f} MINUS { :u :s ?k } {g}"),
+];
+
+const ACROSS: &str = "a label across OPTIONAL or MINUS: the standard refuses it, its scope is the label scope's own change";
+
+/// The case of `construct` over the position's elements `f` and `g`.
+fn case(position: &str, f: &str, g: &str, construct: &str, pattern: &str) -> Option<Case> {
+    let across = construct.starts_with("label-across");
+    if across && !g.contains("_:m") {
+        // One element: no label crosses anything.
+        return None;
+    }
+    // Across a VALUES or a BIND the label is one existential, as across a path.
+    let across = across && !["label-across-values", "label-across-bind"].contains(&construct);
+    let shared = construct == "two-groups" && g.contains("_:m") || across;
+    // A label shared with another group or across an element is the named variable `?m`.
+    let (f, g) = if shared {
+        (f.replace("_:m", "?m"), g.replace("_:m", "?m"))
+    } else {
+        (f.to_owned(), g.to_owned())
+    };
+    let g = if g.is_empty() && construct == "two-groups" {
+        ":u :q :v".to_owned()
+    } else {
+        g
+    };
+    let body_vars = variables(&format!("{f} {g}"))
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let head: Vec<&str> = ["?x", "?y"]
+        .into_iter()
+        .filter(|v| body_vars.iter().any(|b| b == v))
+        .collect();
+    let head = match construct {
+        "minus" | "not-exists" => vec!["?x"],
+        _ => head,
+    };
+    let filled = pattern
+        .replace("{head}", &head.join(" "))
+        .replace("{f}", &f)
+        .replace("{g}", &g);
+    let (text, header, mut kept): (String, Vec<&str>, Vec<&str>) = match construct {
+        "count" => (
+            format!("SELECT ?x (COUNT(*) AS ?n) WHERE {{ {filled} }} GROUP BY ?x"),
+            vec!["?x", "?n"],
+            body_vars
+                .iter()
+                .map(String::as_str)
+                .filter(|v| *v != "?m")
+                .collect(),
+        ),
+        "distinct-star" => {
+            let all: Vec<&str> = body_vars.iter().map(String::as_str).collect();
+            (
+                format!("SELECT DISTINCT * WHERE {{ {filled} }}"),
+                all.clone(),
+                all,
+            )
+        }
+        _ => (
+            format!("SELECT {} WHERE {{ {filled} }}", head.join(" ")),
+            head.clone(),
+            head.clone(),
+        ),
+    };
+    if shared {
+        kept.push("?m");
+    }
+    // The user's text keeps its label where it crosses an element; its oracle form names it.
+    let user = if across {
+        text.replace("?m", "_:m")
+    } else {
+        text.clone()
+    };
+    Some(Case {
+        id: format!("{position}/{construct}"),
+        oracle: oracle_form(&text, &kept),
+        text: user,
+        header: names(&header),
+        carried: across.then_some(ACROSS),
+    })
+}
+
+/// The generated cases' data: chains below `:b` and `:c`; `:a`, a `:C` with no named `:p`
+/// successor; `:d`, a `:C` with one; a list; a triple term; a named graph.
+const DATA: &str = ":b :p :n1 . :n1 :q :n2 . :n2 :q :n3 . :n1 :r :n4 . :n1 :s :n5 .
+:c :p :m1 . :m1 :q :m2 . :a a :C . :d a :C . :d :p :n1 . :u :q :v .
+:l :p ( :n2 ) . :z :t <<( :n1 :r :n4 )>> .
+:g { :b :p :n1 . :n1 :q :n2 . }\n";
+
+/// The reds found: `case route/rewriting` to how the answer differs ([`kind`]) and the query,
+/// today's answer and the oracle's.
+type Reds = BTreeMap<String, (&'static str, String)>;
+
+/// How today's answer differs from the oracle's: `beyond` (distinct rows the oracle hasn't),
+/// `short` (distinct rows missing), `count` (the same distinct rows, other multiplicities),
+/// `other` (both, or another header), `refused`.
+fn kind(got: &Result<Answer, String>, expected: &Answer) -> &'static str {
+    let Ok(got) = got else {
+        return "refused";
+    };
+    let today: BTreeSet<&Vec<String>> = got.rows.iter().collect();
+    let oracle: BTreeSet<&Vec<String>> = expected.rows.iter().collect();
+    if got.header != expected.header {
+        "other"
+    } else if today == oracle {
+        "count"
+    } else if today.is_superset(&oracle) {
+        "beyond"
+    } else if today.is_subset(&oracle) {
+        "short"
+    } else {
+        "other"
+    }
+}
+
+fn red(reds: &mut Reds, key: String, case: &Case, got: Result<Answer, String>, expected: &Answer) {
+    let kind = kind(&got, expected);
+    let got = got.map_or_else(|e| e, |a| a.short());
+    reds.insert(
+        key,
+        (
+            kind,
+            format!(
+                "{}\n    today:    {got}\n    expected: {}",
+                case.text,
+                expected.short()
+            ),
+        ),
+    );
+}
+
+fn judge(world: &World, case: &Case, reds: &mut Reds) {
+    for on in [false, true] {
+        let expected = world.expected(&case.oracle, on, &case.header);
+        assert_eq!(
+            expected.header, case.header,
+            "{}: the oracle's header",
+            case.id
+        );
+        for (route, got) in world.routes(&case.text, on) {
+            if got.as_ref() != Ok(&expected) {
+                red(
+                    reds,
+                    format!("{} {route}/{}", case.id, if on { "on" } else { "off" }),
+                    case,
+                    got,
+                    &expected,
+                );
+            }
+        }
+    }
+}
+
+const EXPECTED_REDS: &str = include_str!("ql_pattern/expected-reds.txt");
+
+/// Fails on a red not listed, on a listed one (of `prefix`) that passes, and on a listed one
+/// that differs in another way than its line's kind says.
+fn compare(prefix: &[&str], reds: &Reds) {
+    let listed: BTreeMap<&str, &str> = (EXPECTED_REDS.lines())
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| l.split_once(" # "))
+        .map(|(key, reason)| (key.trim(), reason.split(':').next().unwrap().trim()))
+        .filter(|(key, _)| prefix.iter().any(|p| key.starts_with(p)))
+        .collect();
+    for (key, (kind, line)) in reds {
+        eprintln!("RED {key} [{kind}]\n    {line}");
+    }
+    let new: Vec<&String> = reds
+        .keys()
+        .filter(|k| !listed.contains_key(k.as_str()))
+        .collect();
+    let passing: Vec<&&str> = listed.keys().filter(|k| !reds.contains_key(**k)).collect();
+    let other: Vec<String> = reds
+        .iter()
+        .filter_map(|(key, (kind, _))| {
+            let listed = listed.get(key.as_str())?;
+            (listed != kind).then(|| format!("{key}: listed {listed}, today {kind}"))
+        })
+        .collect();
+    eprintln!(
+        "reds: {}; not listed: {}; listed but passing: {}; another kind: {}",
+        reds.len(),
+        new.len(),
+        passing.len(),
+        other.len()
+    );
+    assert!(
+        new.is_empty() && passing.is_empty() && other.is_empty(),
+        "not listed: {new:#?}\nlisted but passing: {passing:#?}\nanother kind: {other:#?}"
+    );
+}
+
+/// Spec: a blank node at each position, times each construct, answers its oracle's rows by
+/// every route, the rewriting off and on (design §2, §3); the query's and an update's text and
+/// the printed QL query read back to the same rows. First, the oracle's answer sets equal the
+/// chase's own certain answers on conjunctive queries.
+#[test]
+fn blank_nodes_at_every_position_answer_by_their_own_pattern() {
+    let world = World::new(&format!("{}{DATA}", restrictions(AXIOMS)), AXIOMS);
+    let conjunctive: &[(&str, &[&str])] = &[
+        ("?x :p _:m . _:m :q ?y", &["?x", "?y"]),
+        ("?x :p _:m . ?y :p _:m", &["?x", "?y"]),
+        ("?x :p ?w", &["?x"]),
+        ("?x :p ?w", &["?x", "?w"]),
+        ("?x :p ?w . :a :p ?w", &["?x"]),
+        ("?x :p _:m . _:m :q _:k", &["?x"]),
+        ("?x a :C . ?x :p ?w . ?w :q ?y", &["?x", "?y"]),
+    ];
+    for &(body, answers) in conjunctive {
+        let text = format!("SELECT DISTINCT {} WHERE {{ {body} }}", answers.join(" "));
+        let oracle = world.expected(&oracle_form(&text, answers), true, &names(answers));
+        let oracle: BTreeSet<Vec<String>> = oracle.rows.into_iter().collect();
+        assert_eq!(
+            oracle,
+            certain(&world, body, answers),
+            "the oracle against the chase: {text}"
+        );
+    }
+    let mut reds = Reds::new();
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for &(position, f, g) in POSITIONS {
+        for &(construct, pattern) in CONSTRUCTS {
+            let Some(case) = case(position, f, g, construct, pattern) else {
+                continue;
+            };
+            *counts
+                .entry(if case.carried.is_some() {
+                    "carried"
+                } else {
+                    "this change's"
+                })
+                .or_default() += 2;
+            judge(&world, &case, &mut reds);
+            if construct == "block" {
+                read_back(&world, &case, &mut reds);
+            }
+        }
+    }
+    eprintln!("generated cases (position x construct x rewriting): {counts:?}");
+    compare(
+        &[
+            "subject/",
+            "object/",
+            "path-",
+            "both-ends/",
+            "brackets/",
+            "collection/",
+            "triple-term/",
+        ],
+        &reds,
+    );
+}
+
+/// The chase's certain answers to the conjunctive `body` over `answers`, as the oracle writes
+/// them (columns sorted by name).
+fn certain(world: &World, body: &str, answers: &[&str]) -> BTreeSet<Vec<String>> {
+    let mut vars: HashMap<String, usize> = HashMap::new();
+    let mut term = |t: &str| {
+        if t.starts_with('?') || t.starts_with("_:") {
+            T::Var(index(&mut vars, t.to_owned()))
+        } else {
+            T::Ind(world.elements[&format!("<http://e/{}>", &t[1..])])
+        }
+    };
+    let mut atoms = Vec::new();
+    for triple in body.split(" . ") {
+        let [s, p, o] = triple.split(' ').collect::<Vec<_>>()[..] else {
+            panic!("{triple}")
+        };
+        atoms.push(if p == "a" {
+            QAtom::Class(term(s), world.classes[&format!("<http://e/{}>", &o[1..])])
+        } else {
+            let property = world.properties[&format!("<http://e/{}>", &p[1..])];
+            let (s, o) = (term(s), term(o));
+            QAtom::Role(s, property, o)
+        });
+    }
+    let mut sorted = answers.to_vec();
+    sorted.sort();
+    let query = Query {
+        atoms,
+        vars: vars.len(),
+        answers: sorted.iter().map(|v| vars[*v]).collect(),
+    };
+    let name: HashMap<usize, &String> = world.elements.iter().map(|(k, &v)| (v, k)).collect();
+    let cell = |e: &usize| match name[e] {
+        blank if blank.starts_with("_:") => "_:".to_owned(),
+        named => named.clone(),
+    };
+    let tuples = world.chase.answers(&query);
+    tuples
+        .iter()
+        .map(|t| t.iter().map(cell).collect())
+        .collect()
+}
+
+/// The query's `Display`, an update's `Display` and the printed QL query, each read back.
+fn read_back(world: &World, case: &Case, reds: &mut Reds) {
+    for on in [false, true] {
+        let expected = world.expected(&case.oracle, on, &case.header);
+        let options = QueryOptions {
+            ql: ql(on),
+            ..QueryOptions::default()
+        };
+        let shown = parse(&case.text).map(|q| q.to_string());
+        let again = shown.and_then(|t| {
+            SparqlParser::new()
+                .parse_query(&t)
+                .map_err(|e| format!("{t}: {e}"))
+        });
+        let got = again.and_then(|q| evaluate(&world.data.snapshot(), &q, &options));
+        if got.as_ref() != Ok(&expected) {
+            red(
+                reds,
+                format!("{} display/{}", case.id, if on { "on" } else { "off" }),
+                case,
+                got,
+                &expected,
+            );
+        }
+    }
+    update_read_back(world, case, reds);
+    // The printed QL query, run without reasoning, answers as the oracle with it; a query not
+    // printed, or printed as not expressible, is refused.
+    let expected = world.expected(&case.oracle, true, &case.header);
+    let printed = world
+        .on
+        .print_query(&format!("{PREFIXES}{}", case.text), PrintForm::Paths);
+    let names = ["www.bigdata.com", "jena.apache.org", "www.ontotext.com"];
+    let search = names.iter().any(|name| case.text.contains(name));
+    let got = match printed {
+        // Standard SPARQL 1.1 has no text search: one is refused by name.
+        Ok(Printed::Query { .. }) if search => Err("printed, with a text search".to_owned()),
+        Ok(Printed::NotExpressible(why)) if search && why.concat().contains("a text search") => {
+            return;
+        }
+        Ok(Printed::Query { text, .. }) => SparqlParser::new()
+            .parse_query(&text)
+            .map_err(|e| format!("{text}: {e}"))
+            .and_then(|q| evaluate(&world.data.snapshot(), &q, &QueryOptions::default())),
+        Ok(Printed::NotExpressible(why)) => Err(format!("not expressible: {}", why.join("; "))),
+        Err(e) => Err(format!("not printed: {e}")),
+    };
+    if got.as_ref() != Ok(&expected) {
+        red(reds, format!("{} print/on", case.id), case, got, &expected);
+    }
+}
+
+/// The first group of `text`, braces balanced: a query's pattern without its modifiers.
+fn group(text: &str) -> &str {
+    let start = text.find('{').unwrap();
+    let mut depth = 0;
+    for (i, c) in text[start..].char_indices() {
+        depth += i32::from(c == '{') - i32::from(c == '}');
+        if depth == 0 {
+            return &text[start..=start + i];
+        }
+    }
+    &text[start..]
+}
+
+/// An update over the query's pattern, read back, inserts the bound rows of its `?x` and `?y`
+/// the oracle gives with the rewriting off, each once (a template with an unbound variable
+/// inserts nothing); a pattern with neither inserts one constant triple if it has an answer.
+fn update_read_back(world: &World, case: &Case, reds: &mut Reds) {
+    let pattern = group(&case.text);
+    let inserted: Vec<&str> = ["?x", "?y"]
+        .into_iter()
+        .filter(|v| variables(pattern).contains(v))
+        .collect();
+    let (template, head) = match inserted[..] {
+        [] => (
+            "<urn:x-hit> <urn:x-hit> <urn:x-hit>".to_owned(),
+            "*".to_owned(),
+        ),
+        [v] => (format!("{v} <urn:x-hit> {v}"), v.to_owned()),
+        _ => ("?x <urn:x-hit> ?y".to_owned(), "?x ?y".to_owned()),
+    };
+    let got = (|| -> Result<Answer, String> {
+        let text = format!("{PREFIXES}INSERT {{ {template} }} WHERE {pattern}");
+        let update = SparqlParser::new()
+            .parse_update(&text)
+            .map_err(|e| e.to_string())?;
+        let update = SparqlParser::new()
+            .parse_update(&update.to_string())
+            .map_err(|e| format!("{update}: {e}"))?;
+        let engine = engine(&world.nquads);
+        let mut tx = engine.transaction();
+        nrese_sparql::apply_update(&mut tx, &update, &UpdateOptions::default())
+            .map_err(|e| e.to_string())?;
+        tx.commit().unwrap();
+        let hits = parse(&format!("SELECT {head} WHERE {{ {template} }}"))?;
+        evaluate(&engine.snapshot(), &hits, &QueryOptions::default())
+    })();
+    let oracle = format!("SELECT {head} WHERE {}", group(&case.oracle));
+    let mut expected = world.expected(&oracle, false, &names(&inserted));
+    expected
+        .rows
+        .retain(|row| !row.iter().any(|cell| cell == "UNDEF"));
+    expected.rows.dedup();
+    if got.as_ref() != Ok(&expected) {
+        red(
+            reds,
+            format!("{} update/off", case.id),
+            case,
+            got,
+            &expected,
+        );
+    }
+}
+
+const WITNESSES: &str = include_str!("ql_pattern/witnesses.txt");
+
+/// The witnesses of `ql_pattern/witnesses.txt`, each its fields by name.
+fn witnesses() -> Vec<HashMap<&'static str, &'static str>> {
+    let mut out = vec![HashMap::new()];
+    for line in WITNESSES.lines().filter(|l| !l.starts_with('#')) {
+        match line.split_once(": ") {
+            Some((field, value)) => {
+                out.last_mut().unwrap().insert(field, value);
+            }
+            None => out.push(HashMap::new()),
+        }
+    }
+    out.retain(|w| !w.is_empty());
+    out
+}
+
+/// Spec: every witness answers its rows by hand by every route, and its query's and an
+/// update's text and the printed QL query read back to the same rows; the oracle gives them
+/// first, alone, or nothing is judged.
+#[test]
+fn witnesses_answer_their_rows_by_hand() {
+    let mut cases = Vec::new();
+    let mut misses = Vec::new();
+    for (i, w) in witnesses().into_iter().enumerate() {
+        let data = format!("{}{}", restrictions(AXIOMS), w["data"]);
+        let world = World::new(&data, AXIOMS);
+        let (text, kept) = (
+            w["query"],
+            w.get("kept").map_or(vec![], |k| k.split(' ').collect()),
+        );
+        let star = text.starts_with("SELECT *") || text.starts_with("SELECT DISTINCT *");
+        let header = names(&if star { kept.clone() } else { returned(text) });
+        let oracle = oracle_form(w.get("oracle").unwrap_or(&text), &kept);
+        let found = world.expected(&oracle, true, &header);
+        let mut rows: Vec<String> = found.rows.iter().map(|r| short(&r.join(" "))).collect();
+        rows.sort();
+        let hand = w["hand"];
+        let matches = match (hand, hand.strip_prefix("count ")) {
+            ("none", _) => rows.is_empty(),
+            (_, Some(n)) => rows.len().to_string() == n,
+            _ => {
+                let mut hand: Vec<&str> = hand.split(" | ").collect();
+                hand.sort_unstable();
+                rows == hand
+            }
+        };
+        if !matches {
+            misses.push(format!(
+                "{} ({text}): the oracle gives {rows:?}, by hand {hand}",
+                w["name"]
+            ));
+        }
+        let (id, text) = (format!("witness-{i:02}"), text.to_owned());
+        cases.push((
+            world,
+            Case {
+                id,
+                text,
+                oracle,
+                header,
+                carried: w.get("carried").copied(),
+            },
+        ));
+    }
+    assert!(
+        misses.is_empty(),
+        "the oracle misses a hand answer:\n{}",
+        misses.join("\n")
+    );
+    let mut reds = Reds::new();
+    for (world, case) in &cases {
+        judge(world, case, &mut reds);
+        read_back(world, case, &mut reds);
+    }
+    // The engine's own prepared query reads back as a query.
+    let world = World::new(&format!("{}:a a :Employee .", restrictions(AXIOMS)), AXIOMS);
+    for text in [
+        "SELECT ?x WHERE { ?x :worksFor [] }",
+        "SELECT ?x WHERE { ?x :worksFor _:m . _:m :q ?y }",
+    ] {
+        let options = QueryOptions {
+            ql: ql(true),
+            ..QueryOptions::default()
+        };
+        let query = parse(text).unwrap();
+        let (prepared, _) =
+            nrese_sparql::prepare_ql_query(&world.data.snapshot(), &query, &options).unwrap();
+        if let Err(e) = SparqlParser::new().parse_query(&prepared.to_string()) {
+            reds.insert(
+                format!("prepared {text}"),
+                ("refused", format!("{prepared}\n    refused: {e}")),
+            );
+        }
+    }
+    compare(&["witness-", "prepared "], &reds);
+}
+
+/// Spec (docs/design/ql-rewriting.md §7): an answer that may miss rows never says `complete`.
+/// A label on both sides of a path or a `VALUES` is one existential (SPARQL 1.1 Query's erratum
+/// query-17): `:a`, whose `:p` successor is anonymous, answers, and completely, as within one
+/// pattern. So is one on both sides of a `BIND`, unless somebody reads its value, and it draws
+/// that or neither side can move across it (design §3). There, and where a path that says something
+/// leads from the label to another node, it matches stored terms only, and the answer says so: `sound-only`, and
+/// `unsound` where it is subtracted. With the rewriting off there is no such status.
+#[test]
+fn a_shared_label_answers_completely_or_says_that_it_does_not() {
+    let world = World::new(
+        &format!("{}:a a :C . :b :p :n . :u :q :v .", restrictions(AXIOMS)),
+        AXIOMS,
+    );
+    let shared = "a blank node that a property path or a second basic graph pattern shares";
+    let mut wrong = Vec::new();
+    for (pattern, rows, word) in [
+        ("?x :p _:m . :a :p _:m", Some(":a"), "complete"),
+        ("?x :p _:m . :u :q+ :v . :a :p _:m", Some(":a"), "complete"),
+        (
+            "?x :p _:m . VALUES ?k { 1 } :a :p _:m",
+            Some(":a"),
+            "complete",
+        ),
+        (
+            "?x :p _:m . BIND(1 AS ?k) :a :p _:m",
+            Some(":a"),
+            "complete",
+        ),
+        (
+            "?x :p _:m . BIND(:a AS ?k) ?k :p _:m",
+            Some(":a"),
+            "complete",
+        ),
+        (
+            "?x :p _:m . BIND(STR(?y) AS ?k) ?y :p _:m . :b :p _:m",
+            Some(":b"),
+            "complete",
+        ),
+        (
+            "?x :p _:m . BIND(RAND() AS ?k) :b :p _:m",
+            Some(":b"),
+            "complete",
+        ),
+        (
+            "?x :p _:m . BIND(RAND() AS ?k) :b :p _:m . FILTER(?k < 2)",
+            Some(":b"),
+            "sound-only",
+        ),
+        ("?x :p _:m . _:m :q* ?y", Some(":b"), "sound-only"),
+        (
+            "?x :p _:m . :a :p _:m . _:m :q* _:m",
+            Some(":a"),
+            "complete",
+        ),
+        (
+            "?x :p _:m . :a :p _:m . _:m :q? _:m",
+            Some(":a"),
+            "complete",
+        ),
+        ("?x :p _:m . _:m :q+ _:m", None, "sound-only"),
+        (
+            "?x :p :n MINUS { ?x :p _:m . _:m :q* ?y }",
+            None,
+            "complete",
+        ),
+        (
+            "?x :p :n MINUS { ?x :p _:m . _:m :q+ ?y }",
+            Some(":b"),
+            "unsound",
+        ),
+    ] {
+        let request = SparqlQueryRequest::all(format!("{PREFIXES}SELECT ?x WHERE {{ {pattern} }}"));
+        let result = world.on.execute_query(&request).unwrap();
+        let (header, found) = solutions(&result.payload);
+        let got = Answer::new(&header, found).short();
+        let told = result.completeness.expect("a status").header();
+        let named = told.contains(shared) == (word != "complete");
+        let right = rows.map_or("[x] 0 rows: ".into(), |r| format!("[x] 1 rows: ({r})"));
+        if got != right || !told.starts_with(&format!("{word};")) || !named {
+            wrong.push(format!("{pattern}: {got}, {told}"));
+        }
+        assert!(world.off.execute_query(&request).unwrap().ql.is_none());
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec (docs/ops/http-api.md, Full-text search): a search reads the basic graph pattern it is
+/// written in, with the rewriting on as with it off, whatever a label connects it with: beyond a
+/// path or a `VALUES` a score is the stored statement, or none. `{ ?n :p [] }` is rewritten, so
+/// the query runs as the rewriting leaves it.
+#[test]
+fn a_label_brings_a_search_nothing_from_another_pattern() {
+    let data = ":a a :C . :n :p :m . :u :q :v . :s :label \"alpha\" ; :link :z .";
+    let world = |more: &str| World::new(&format!("{}{data}{more}", restrictions(AXIOMS)), AXIOMS);
+    let score = "<http://www.ontotext.com/owlim/lucene#score>";
+    let (unscored, scored) = (world(""), world(&format!(" :s {score} 7 .")));
+    let search = "?s <http://www.ontotext.com/owlim/lucene#idx> \"alpha\" ; :link _:m .";
+    let listed = "?s <http://jena.apache.org/text#query> (:label \"alpha\") ; :link _:m .";
+    let mut wrong = Vec::new();
+    for (world, pattern, rows) in [
+        (
+            &unscored,
+            format!("{search} ?s {score} ?r . VALUES ?k {{ 1 }} ?s :link _:m"),
+            "1",
+        ),
+        (
+            &unscored,
+            format!("{search} VALUES ?k {{ 1 }} ?s :link _:m ; {score} ?r"),
+            "0",
+        ),
+        (
+            &scored,
+            format!("{search} VALUES ?k {{ 1 }} ?s :link _:m ; {score} ?r"),
+            "7",
+        ),
+        (
+            &scored,
+            format!("{search} :u :q+ :v . ?s :link _:m ; {score} ?r"),
+            "7",
+        ),
+        (
+            &scored,
+            format!("{listed} VALUES ?k {{ 1 }} ?s :link _:m ; {score} ?r"),
+            "7",
+        ),
+        (
+            &scored,
+            format!("?s :link _:m ; {score} ?r . VALUES ?k {{ 1 }} {listed}"),
+            "7",
+        ),
+    ] {
+        let want = match rows {
+            "0" => "[r s] 0 rows: ".to_owned(),
+            "1" => "[r s] 1 rows: (\"1\"^^<http://www.w3.org/2001/XMLSchema#double :s)".to_owned(),
+            r => format!("[r s] 1 rows: ({r} :s)"),
+        };
+        for on in [false, true] {
+            let query = format!("SELECT DISTINCT ?r ?s WHERE {{ {pattern} {{ ?n :p [] }} }}");
+            for (route, got) in world.routes(&query, on) {
+                let got = got.map(|a| a.short().replace("\"1.0E0\"", "\"1\""));
+                if got.as_ref() != Ok(&want) {
+                    wrong.push(format!(
+                        "{route}, rewriting {on}: {got:?}, right {want}: {pattern}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec (`nrese-sparql` `search`, Jena's `text:query`): a call leaves its graph output unbound,
+/// and a slot of its lists is no statement. So a `BIND` after it reads the output unbound,
+/// whatever binds it later, and a path from the slot's blank node to itself pairs every node.
+#[test]
+fn an_output_a_search_leaves_unbound_holds_no_label() {
+    const BOOLEAN: &str = "http://www.w3.org/2001/XMLSchema#boolean";
+    let mut wrong = Vec::new();
+    let data = ":a a :C . :n :p :m . :s :label \"alpha\" ; :link :z .";
+    let world = World::new(&format!("{}{data}", restrictions(AXIOMS)), AXIOMS);
+    let search = |g: &str| format!("(?s ?r ?l {g}) <http://jena.apache.org/text#query> \"alpha\"");
+    let bound = format!(
+        "SELECT DISTINCT ?g ?k ?n WHERE {{ {} . ?s :link _:m . BIND(BOUND(?g) AS ?k) \
+         ?g :link _:m {{ ?n :p [] }} }}",
+        search("?g")
+    );
+    let loops = format!(
+        "SELECT ?n WHERE {{ {} . _:m :label* _:m {{ ?n :p [] }} }}",
+        search("_:m")
+    );
+    for on in [false, true] {
+        for (route, got) in world.routes(&bound, on) {
+            let got = got.unwrap().short();
+            let row = |n: &str| format!("(:s \"false\"^^<{BOOLEAN} :{n})");
+            let right = match on {
+                true => format!("[g k n] 2 rows: {} {}", row("a"), row("n")),
+                false => format!("[g k n] 1 rows: {}", row("n")),
+            };
+            if got != right {
+                wrong.push(format!("{route}, rewriting {on}: {got}, right {right}"));
+            }
+        }
+    }
+    let every = parse("SELECT ?n WHERE { ?n :label* ?n }").unwrap();
+    let every = evaluate(&world.data.snapshot(), &every, &QueryOptions::default()).unwrap();
+    assert!(every.rows.len() > 1);
+    for on in [false, true] {
+        for (route, got) in world.routes(&loops, on) {
+            let rows = got.unwrap().rows.len();
+            let right = every.rows.len() * if on { 2 } else { 1 };
+            if rows != right {
+                wrong.push(format!(
+                    "{route}, rewriting {on}: {rows} rows, right {right}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec (SPARQL 1.1 §18.6): a variable the solution outside leaves unbound is free in an `EXISTS`,
+/// so an anonymous individual may stand for it. The rewriting holds it to the data's terms, and the
+/// answer says so (docs/design/ql-rewriting.md §7).
+const LEFT_UNBOUND: [&str; 2] = [
+    "SELECT ?l WHERE { ?l bds:search \"alpha\", ?g . FILTER NOT EXISTS { :a :p ?g } }",
+    "SELECT ?l WHERE { VALUES ?q { \"alpha\" } LATERAL { ?l bds:search ?q ; bds:rank ?g, ?r .
+        FILTER NOT EXISTS { :a :p ?g } } }",
+];
+
+/// The number of rows of `text` over a `:C` and a label, and its status.
+fn told(more: &str, text: &str) -> (usize, String) {
+    let data = format!(
+        "{}:a a :C . :s :label \"alpha\" . {more}",
+        restrictions(AXIOMS)
+    );
+    let world = World::new(&data, AXIOMS);
+    let request = SparqlQueryRequest::all(format!("{PREFIXES}{text}"));
+    let result = world.on.execute_query(&request).unwrap();
+    let told = result.completeness.expect("a status").header();
+    (solutions(&result.payload).1.len(), told)
+}
+
+#[test]
+fn an_exists_over_a_variable_left_unbound_is_not_told_complete() {
+    for text in LEFT_UNBOUND {
+        let (rows, told) = told("", text);
+        assert!(rows == 0 || told.starts_with("unsound;"), "{text}: {told}");
+    }
+}
+
+#[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+fn an_exists_reads_an_output_a_search_leaves_unbound_freely() {
+    assert_eq!(told("", LEFT_UNBOUND[0]).0, 0);
+}
+
+#[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+fn an_exists_reads_a_rank_a_later_search_leaves_unbound_freely() {
+    assert_eq!(told("", LEFT_UNBOUND[1]).0, 0);
+}
+
+/// The value put in makes the search two statements, which bind `?g`: the row is certain.
+#[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+fn an_exists_over_a_statement_a_lateral_makes_of_a_search_is_told_complete() {
+    let stored = ":b <http://www.bigdata.com/rdf/search#search> \"alpha\" .";
+    let text = "SELECT ?g WHERE { VALUES ?l { :b } LATERAL { ?l bds:search \"alpha\", ?g .
+        FILTER NOT EXISTS { :a :p ?g } } }";
+    let (rows, told) = told(stored, text);
+    assert!(rows == 1 && told.starts_with("complete;"), "{rows}, {told}");
+}
+
+/// Spec (SPARQL 1.1 §18.6, SEP-0006): a value put in from outside a `LATERAL` or an `EXISTS` holds
+/// in an `EXISTS` inside it too. No node is known to have `:zz`, `:a` or `:b` as its `:p`.
+#[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+fn an_exists_inside_a_lateral_reads_the_value_put_in() {
+    let text = "SELECT ?z ?n WHERE { VALUES ?z { :a :zz } LATERAL { ?n :p [] .
+        FILTER NOT EXISTS { ?x :p ?z } } }";
+    assert_eq!(told("", text).0, 2);
+}
+
+#[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+fn a_not_exists_inside_a_not_exists_reads_the_value_put_in() {
+    let text = "SELECT ?y WHERE { VALUES ?y { :b } FILTER NOT EXISTS { ?n :p [] .
+        FILTER NOT EXISTS { :a :p ?y } } }";
+    assert_eq!(told("", text).0, 0);
+}
+
+#[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+fn an_exists_inside_an_exists_reads_the_value_put_in() {
+    let text = "SELECT ?y WHERE { VALUES ?y { :b } FILTER EXISTS { ?n :p [] .
+        FILTER EXISTS { :a :p ?y } } }";
+    assert_eq!(told("", text).0, 0);
+}
+
+/// Spec (docs/design/ql-rewriting.md §2, docs/ops/http-api.md, Full-text search): a call takes its
+/// list, whose blank nodes are no statement's, also where a `LATERAL` completes it: the label used
+/// again beyond a `VALUES` or a `BIND` is the other pattern's own, and `:a` has an anonymous `:p`.
+#[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+fn a_label_on_the_list_of_a_call_a_lateral_completes_is_free_elsewhere() {
+    let text = "SELECT ?x ?y WHERE { VALUES ?w { \"alpha\" } LATERAL { _:m rdf:first ?y ;
+        rdf:rest rdf:nil ; text:query ?w . BIND(1 AS ?k) ?x :p _:m } }";
+    assert_eq!(told("", text).0, 1);
+}
+
+#[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+fn a_label_among_the_outputs_of_a_call_a_lateral_completes_is_free_elsewhere() {
+    let text = "SELECT ?x ?y WHERE { VALUES ?w { \"alpha\" } LATERAL {
+        (?y ?r ?o _:m) text:query ?w . VALUES ?k { 1 } ?x :p _:m } }";
+    assert_eq!(told("", text).0, 1);
+}
+
+/// Spec (docs/design/ql-rewriting.md §2): a label on both sides of a `BIND` is one existential. The
+/// `BIND` reads a rank that every hit has, whatever word the `LATERAL` puts in.
+#[test]
+fn a_label_across_a_bind_that_reads_a_rank_a_lateral_completes_is_one_existential() {
+    let text = "SELECT ?x WHERE { VALUES ?w { \"alpha\" } LATERAL { ?l bds:search ?w ;
+        bds:rank ?r . ?x :p _:m . BIND(BOUND(?x) && BOUND(?r) AS ?k) ?x :p _:m ; :rank ?r } }";
+    assert_eq!(told(":a :rank 1 .", text).0, 1);
+}
+
+/// Spec (OWL 2 QL): where an axiom gives every individual a `:p`, two nodes with one anonymous `:p`
+/// are the same node, however many hits either search has, and also where a search leaves its own
+/// unbound (the second object of `bds:search`).
+#[test]
+fn two_searches_nodes_with_one_anonymous_successor_are_one_node() {
+    let every = "owl:Thing rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ;
+        owl:someValuesFrom owl:Thing ] .";
+    let apart = ":a :label \"alpha\" . :b :label \"beta\" .";
+    let several = ":a :label \"alpha\", \"beta\" . :b :label \"alpha\", \"beta\" .
+        :c :label \"beta\" . :d :label \"alpha\" .";
+    let two = "?x text:query \"alpha\" ; :p _:m . ?y text:query \"beta\" ; :p _:m";
+    let mut wrong = Vec::new();
+    for (data, pattern, rows) in [
+        (apart, two, ""),
+        (several, two, "(:a :a) (:b :b)"),
+        (
+            apart,
+            "?x text:query \"alpha\" ; :p _:m . ?l bds:search \"beta\", ?y . ?y :p _:m",
+            "(:a :a)",
+        ),
+        (
+            apart,
+            "?l bds:search \"beta\", ?y . ?y :p _:m . ?x text:query \"alpha\" ; :p _:m",
+            "(:a :a)",
+        ),
+    ] {
+        let world = World::new(&format!("{every} {data}"), &[]);
+        for (route, got) in world.routes(&format!("SELECT ?x ?y WHERE {{ {pattern} }}"), true) {
+            let got = got.map(|got| got.short());
+            if !matches!(&got, Ok(got) if got.split_once("rows: ").is_some_and(|got| got.1 == rows))
+            {
+                wrong.push(format!("{route}: {got:?}, right {rows}: {pattern}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec (docs/design/ql-rewriting.md §2, docs/ops/http-api.md, Full-text search): a score belongs to
+/// the node it is written on. `?z` has no search and `:s` no stored score, so there is no row, also
+/// where the rewriting makes `?z` and the search's node one.
+const SCORE_OF_ANOTHER: &str = "?x luc:idx \"alpha\" ; :p _:m . ?z :p _:m ; luc:score ?r";
+
+#[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+fn a_score_of_another_node_stays_its_own_where_a_lateral_gives_the_word() {
+    let pattern = SCORE_OF_ANOTHER.replace("\"alpha\"", "?w");
+    let text =
+        format!("SELECT ?x ?z ?r WHERE {{ VALUES ?w {{ \"alpha\" }} LATERAL {{ {pattern} }} }}");
+    assert_eq!(told(":s a :C .", &text).0, 0);
+}
+
+#[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+fn a_score_of_another_node_stays_its_own_where_a_lateral_repeats_its_text() {
+    let text = format!(
+        "SELECT ?x ?z ?r WHERE {{ {{ {SCORE_OF_ANOTHER} }} UNION {{ VALUES ?z {{ :none }}
+        LATERAL {{ ?q luc:idx \"none\" . ?z luc:score ?r }} }} }}"
+    );
+    assert_eq!(told(":s a :C .", &text).0, 0);
+}
+
+/// Spec (the same): each of two searches reads its own score, also where the rewriting makes their
+/// nodes one. `:a` has a stored score too, which neither reads, so the two scores are equal.
+#[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+fn two_searches_of_one_node_each_read_their_own_score() {
+    let stored = ":a :label \"alpha\" ; <http://www.ontotext.com/owlim/lucene#score> 7 .";
+    let text = "SELECT ?x ?y WHERE { ?x luc:idx \"alpha\" ; luc:score ?r ; :p _:m .
+        ?y luc:idx \"alpha\" ; luc:score ?t ; :p _:m . FILTER(sameTerm(?r, ?t)) }";
+    assert_eq!(told(stored, text).0, 1);
+}
+
+/// Spec (docs/design/ql-rewriting.md §2): a label on both sides of a `BIND` is one existential, also
+/// where the `BIND` draws a value, which neither side reads.
+#[test]
+fn a_label_across_a_bind_that_draws_is_one_existential() {
+    let text = "SELECT ?x WHERE { ?x :p _:m . BIND(RAND() AS ?k) ?x :p _:m }";
+    assert_eq!(told("", text).0, 1);
+}
+
+/// The rows of `:a` and `:s` that `negation` leaves. `:a` has an anonymous `:p`, `:s` has none.
+fn left_by(negation: &str) -> usize {
+    let text = format!("SELECT ?x WHERE {{ VALUES ?x {{ :a :s }} {negation} }}");
+    told("", &text).0
+}
+
+/// Spec (docs/design/ql-rewriting.md §2, §7; SPARQL 1.1 §8): a label beside a path that may take no
+/// step is any node, an anonymous individual too, so the negation takes `:a` away.
+#[test]
+fn a_negation_reads_a_label_beside_a_path_as_one_existential() {
+    let loops = "FILTER NOT EXISTS { _:m (:q*|:t*) _:m . ?x :p _:m }";
+    let away = "MINUS { _:m :q* _:o . ?x :p _:m }";
+    assert_eq!([loops, away].map(left_by), [1, 1]);
+}
+
+/// Spec (the same): so is one on both sides of a `BIND` that draws a value nobody reads.
+#[test]
+fn a_negation_reads_a_label_across_a_bind_that_draws_as_one_existential() {
+    let text = "FILTER NOT EXISTS { :a :p _:m . BIND(RAND() AS ?k) ?x :p _:m }";
+    assert_eq!(left_by(text), 1);
+}
+
+/// Spec (the same): and one that neither side of the `BIND` can leave.
+#[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+fn a_negation_reads_a_label_neither_side_of_a_bind_can_leave_as_one_existential() {
+    let text = "MINUS { ?y :p _:m . BIND(?y AS ?x) ?x :p _:m }";
+    assert_eq!(left_by(text), 1);
+}
+
+/// Spec (OWL 2 QL, docs/ops/http-api.md, Full-text search): every individual has a `:q`, and the
+/// second object of `bds:search` binds nothing, so any individual may stand for it.
+#[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+fn an_output_a_search_leaves_unbound_may_be_any_individual() {
+    let every = "owl:Thing rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :q ;
+        owl:someValuesFrom owl:Thing ] .";
+    let text = "SELECT ?l WHERE { ?l bds:search \"alpha\", ?x . ?x :q [] }";
+    assert_eq!(told(every, text).0, 1);
+}
+
+/// Spec (docs/design/ql-rewriting.md §1): the rewriting reads the default graph. What it doesn't
+/// read, a named graph's pattern or an aggregate's `EXISTS`, stays as it is written beside a
+/// group that is rewritten: no `VALUES` in the query that runs, nor in the printed one.
+#[test]
+fn a_pattern_the_rewriting_does_not_read_stays_as_written() {
+    let data = ":a a :C . :g { :b :p :n . :c :p :n . :u :q :v }";
+    let world = World::new(&format!("{}{data}", restrictions(AXIOMS)), AXIOMS);
+    let shared = "?x :p _:m . :u :q+ :v . ?y :p _:m";
+    let options = QueryOptions {
+        ql: ql(true),
+        ..QueryOptions::default()
+    };
+    for text in [
+        format!("SELECT ?x ?y WHERE {{ GRAPH :g {{ {shared} }} {{ ?n :p [] }} }}"),
+        format!("SELECT (SUM(IF(EXISTS {{ {shared} }}, 1, 0)) AS ?s) WHERE {{ ?n :p [] }}"),
+    ] {
+        let query = parse(&text).unwrap();
+        let snapshot = world.data.snapshot();
+        let (runs, report) = nrese_sparql::prepare_ql_query(&snapshot, &query, &options).unwrap();
+        assert!(report.is_some_and(|r| r.patterns > 0), "rewritten: {text}");
+        assert!(!runs.to_string().contains("VALUES"), "{runs}");
+        let printed = world
+            .on
+            .print_query(&format!("{PREFIXES}{text}"), PrintForm::Paths);
+        if let Ok(Printed::Query { text, .. }) = printed {
+            assert!(!text.contains("VALUES"), "{text}");
+        }
+    }
+}
+
+/// Spec: SPARQL 1.1 §18.5 Join, within a query's memory: a label on both sides of a path is one
+/// existential, and only the triples connected with it are read together. Here the path joins
+/// 6,000 `:big` triples on each side, none connected with the label: 3,000 answers in 64 MiB,
+/// where the two sides read together make 36,000,000 pairs.
+#[test]
+fn a_shared_label_takes_only_the_triples_connected_with_it() {
+    // `:C ⊑ ∃:p.⊤` and a `:C` without a `:p`: else there is nothing to rewrite.
+    let mut nquads = "<http://e/k> <http://e/p> <http://e/q> .\n\
+        <http://e/a> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://e/C> .\n\
+        <http://e/C> <http://www.w3.org/2000/01/rdf-schema#subClassOf> _:r .\n\
+        _:r <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> \
+        <http://www.w3.org/2002/07/owl#Restriction> .\n\
+        _:r <http://www.w3.org/2002/07/owl#onProperty> <http://e/p> .\n\
+        _:r <http://www.w3.org/2002/07/owl#someValuesFrom> \
+        <http://www.w3.org/2002/07/owl#Thing> .\n"
+        .to_owned();
+    for i in 0..3000 {
+        nquads.push_str(&format!(
+            "<http://e/b{i}> <http://e/big> <http://e/m{i}> .\n\
+             <http://e/m{i}> <http://e/l> <http://e/w{i}> .\n\
+             <http://e/w{i}> <http://e/big> <http://e/d{i}> .\n"
+        ));
+    }
+    let engine = engine(&nquads);
+    let query =
+        parse("SELECT DISTINCT ?b ?d WHERE { _:k :p ?q . ?b :big ?m . ?m :l+ ?w . ?w :big ?d . _:k :p ?r }")
+            .unwrap();
+    for as_written in [false, true] {
+        let options = QueryOptions {
+            ql: ql(true),
+            as_written,
+            resources: nrese_sparql::Resources {
+                memory: nrese_exec::Envelope::new(Some(64 << 20), None),
+                ..Default::default()
+            },
+            ..QueryOptions::default()
+        };
+        let (_, report) =
+            nrese_sparql::prepare_ql_query(&engine.snapshot(), &query, &options).unwrap();
+        assert!(report.is_some_and(|r| r.patterns > 0), "rewritten");
+        let answer = evaluate(&engine.snapshot(), &query, &options)
+            .unwrap_or_else(|e| panic!("as_written={as_written}: {e}"));
+        assert_eq!(answer.rows.len(), 3000, "as_written={as_written}");
+    }
+}
+
+/// Spec: SPARQL 1.1 §18.5 Join, within a query's memory: a search's node that the rewriting makes one
+/// with `:s7` leaves the triples on the search's score with its one hit. They give 100 rows; read
+/// without it, the nodes that share a hub make 200,000 pairs.
+#[test]
+fn a_node_made_one_with_a_constant_leaves_the_other_triples_with_the_search() {
+    let e = |name: &str| format!("<http://e/{name}>");
+    let owl = "http://www.w3.org/2002/07/owl#";
+    let mut nquads = format!(
+        "{c} <http://www.w3.org/2000/01/rdf-schema#subClassOf> _:r .\n\
+         _:r {TYPE} <{owl}Restriction> .\n_:r <{owl}onProperty> {p} .\n\
+         _:r <{owl}someValuesFrom> <{owl}Thing> .\n{z} {p} {z} .\n",
+        c = e("C"),
+        p = e("p"),
+        z = e("z"),
+    );
+    for i in 0..2000 {
+        let (node, hub) = (e(&format!("s{i}")), e(&format!("h{}", i % 20)));
+        let word = if i == 7 { "rare" } else { "common" };
+        // The one hit's score is 1.
+        let value = if i == 7 { 1 } else { i + 2 };
+        nquads.push_str(&format!(
+            "{node} {TYPE} {} .\n{node} {} \"{word}\" .\n{node} {} {hub} .\n{node} {} \
+             \"{value}\"^^<http://www.w3.org/2001/XMLSchema#double> .\n",
+            e("C"),
+            e("label"),
+            e("link"),
+            e("value"),
+        ));
+    }
+    let engine = engine(&nquads);
+    let query = parse(
+        "SELECT ?g ?t WHERE { :s7 :p _:m . ?g luc:idx \"rare\" ; luc:score ?r ; :p _:m .
+            ?s :value ?r . ?s :link ?k . ?t :link ?k }",
+    )
+    .unwrap();
+    for as_written in [false, true] {
+        let options = QueryOptions {
+            ql: ql(true),
+            as_written,
+            resources: nrese_sparql::Resources {
+                memory: nrese_exec::Envelope::new(Some(4 << 20), None),
+                ..Default::default()
+            },
+            ..QueryOptions::default()
+        };
+        let answer = evaluate(&engine.snapshot(), &query, &options)
+            .unwrap_or_else(|e| panic!("as_written={as_written}: {e}"));
+        assert_eq!(answer.rows.len(), 100, "as_written={as_written}");
+    }
+}
+
+const RECORDS: &str = include_str!("ql_pattern/records.txt");
+
+/// Spec: the settings differential's QL records answer their oracle's rows, each on its
+/// dataset under `C ⊑ ∃p1.⊤`.
+#[test]
+fn the_settings_differentials_ql_records_answer_their_rows() {
+    let mut data: HashMap<&str, String> = HashMap::new();
+    let mut records = Vec::new();
+    let mut lines = RECORDS.lines().filter(|l| !l.starts_with('#'));
+    while let Some(line) = lines.next() {
+        if let Some(key) = line.strip_prefix("data ") {
+            data.insert(
+                key,
+                lines
+                    .by_ref()
+                    .take_while(|l| !l.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            );
+        } else if let Some(head) = line.strip_prefix("record ") {
+            records.push((head, lines.next().unwrap(), lines.next().unwrap()));
+        }
+    }
+    let axioms = [("http://example.com/C", "http://example.com/p1")];
+    let mut worlds: HashMap<&str, World> = HashMap::new();
+    let mut reds = Reds::new();
+    for (i, &(head, text, oracle)) in records.iter().enumerate() {
+        let key = head
+            .split(" | data ")
+            .nth(1)
+            .unwrap()
+            .split(' ')
+            .next()
+            .unwrap();
+        let world = worlds
+            .entry(key)
+            .or_insert_with(|| World::new(&data[key], &axioms));
+        // The header: the oracle form's variables the query itself names.
+        let header = world
+            .expected(oracle, false, &names(&variables(text)))
+            .header;
+        let case = Case {
+            id: format!("record-{i:03}"),
+            text: text.to_owned(),
+            oracle: oracle.to_owned(),
+            header,
+            carried: None,
+        };
+        judge(world, &case, &mut reds);
+    }
+    eprintln!("records: {}", records.len());
+    compare(&["record-"], &reds);
+}
+
+/// A SERVICE endpoint that answers nothing and keeps the text it received.
+struct Endpoint(Mutex<Vec<String>>);
+
+impl ServiceClient for Endpoint {
+    fn select(
+        &self,
+        _: &str,
+        query: &str,
+        _: ServiceCall<'_>,
+    ) -> Result<ServiceResults, QueryEvaluationError> {
+        self.0.lock().unwrap().push(query.to_owned());
+        Ok(ServiceResults {
+            variables: vec![],
+            rows: vec![],
+        })
+    }
+}
+
+/// What a remote endpoint receives, natively and as written, the rewriting off and on: a
+/// sequence path, and a blank node shared between a triple and a path, inside `SERVICE`.
+const SENT: &[(&str, &str)] = &[
+    (
+        "SELECT ?x ?y WHERE { SERVICE <http://r/> { ?x :p/:q ?y } }",
+        "SELECT * WHERE { ?x <http://e/p> _:__b0 . _:__b0 <http://e/q> ?y . }",
+    ),
+    (
+        "SELECT ?x ?y WHERE { SERVICE <http://r/> { ?x :p _:m . _:m :q* ?y } }",
+        "SELECT * WHERE { ?x <http://e/p> _:m . _:m (<http://e/q>)* ?y . }",
+    ),
+];
+
+/// Spec: a remote endpoint receives the `SERVICE` pattern's text as it does now.
+#[test]
+fn service_sends_its_pattern_as_it_does() {
+    let world = World::new(&format!("{}{DATA}", restrictions(AXIOMS)), AXIOMS);
+    let mut wrong = Vec::new();
+    for &(text, sent) in SENT {
+        for (on, as_written) in [(false, false), (false, true), (true, false), (true, true)] {
+            let endpoint = Arc::new(Endpoint(Mutex::new(Vec::new())));
+            let services = Some(Services(endpoint.clone() as Arc<dyn ServiceClient>));
+            let options = QueryOptions {
+                ql: ql(on),
+                as_written,
+                services,
+                ..QueryOptions::default()
+            };
+            let _ = evaluate(&world.data.snapshot(), &parse(text).unwrap(), &options);
+            let received = endpoint.0.lock().unwrap().join(" | ");
+            if received != sent {
+                wrong.push(format!(
+                    "{text} (rewriting {on}, as written {as_written}): {received}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A SERVICE endpoint that is down.
+struct Down;
+
+impl ServiceClient for Down {
+    fn select(
+        &self,
+        _: &str,
+        _: &str,
+        _: ServiceCall<'_>,
+    ) -> Result<ServiceResults, QueryEvaluationError> {
+        Err(QueryEvaluationError::Service("down".into()))
+    }
+}
+
+/// Spec (SPARQL 1.1 §10.1, Federated Query §3): a `BIND` is evaluated for the solutions before it,
+/// and a call in it that fails without `SILENT` fails the query, whatever stands after the `BIND`.
+#[test]
+fn a_call_in_a_bind_is_made_whatever_a_label_after_it_matches() {
+    let world = World::new(&format!("{}{DATA}", restrictions(AXIOMS)), AXIOMS);
+    let mut wrong = Vec::new();
+    for (returned, asked, after) in [
+        ("?x ?hit", ":b :check ?z", "_:m :nothing ?w ."),
+        ("?x", ":b :check ?z", "_:m :nothing ?w ."),
+        ("?x ?hit", "?x :check ?z", "_:m :nothing ?w ."),
+        ("?x ?hit", ":b :check ?z", "_:m :q ?w ."),
+    ] {
+        let text = format!(
+            "SELECT {returned} WHERE {{ ?x :q _:m .
+            BIND(EXISTS {{ SERVICE <http://r/> {{ {asked} }} }} AS ?hit) {after}
+            FILTER EXISTS {{ ?any :p [] }} }}"
+        );
+        for (on, as_written) in [(false, false), (false, true), (true, false), (true, true)] {
+            let options = QueryOptions {
+                ql: ql(on),
+                as_written,
+                services: Some(Services(Arc::new(Down))),
+                ..QueryOptions::default()
+            };
+            let got = evaluate(&world.data.snapshot(), &parse(&text).unwrap(), &options);
+            if !got.as_ref().is_err_and(|e| e.contains("SERVICE")) {
+                wrong.push(format!(
+                    "{text} (rewriting {on}, as written {as_written}): {got:?}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Spec (docs/design/ql-rewriting.md §2): a `SERVICE` written as the vector search calls no
+/// endpoint, so a label on both sides of a `BIND` beside it is one existential.
+#[test]
+fn a_vector_search_keeps_no_label_apart_at_a_bind() {
+    let vector = "\"[1,0]\"^^<urn:nrese:vector:vector>";
+    let data = format!("{}{DATA}:v :vec {vector} .", restrictions(AXIOMS));
+    let world = World::new(&data, AXIOMS);
+    let search =
+        format!("SERVICE <urn:nrese:vector:search> {{ ?v <urn:nrese:vector:near> {vector} }}");
+    for group in [
+        format!("{search} ?x :p _:m . BIND(1 AS ?k) :a :p _:m ."),
+        format!("?x :p _:m . BIND(EXISTS {{ {search} }} AS ?k) :a :p _:m ."),
+    ] {
+        let text = format!("SELECT ?x WHERE {{ {group} }}");
+        for (route, got) in world.routes(&text, true) {
+            let got = got.map(|got| got.short());
+            assert!(
+                got.as_ref().is_ok_and(|got| got.ends_with("rows: (:a)")),
+                "{route}: {got:?}: {text}"
+            );
+        }
+    }
+}

@@ -77,7 +77,7 @@ pub(crate) mod ql;
 mod ranges;
 mod reads;
 mod scan_columns;
-mod search;
+pub(crate) mod search;
 #[cfg(test)]
 mod set_budget_tests;
 mod sets;
@@ -1641,6 +1641,8 @@ struct Context<'a> {
     graph: RefCell<GraphScope>,
     /// [`QueryOptions::as_written`].
     as_written: bool,
+    /// Whether the request asks for that itself, not the query by a search it may hold.
+    asked_as_written: bool,
     /// Whether the query's pattern draws a value anywhere ([`pushdown::draw`]), found by one
     /// walk where its mode is decided; `true` for a context made without a query, whose
     /// places then walk their part ([`Self::draws_in`]).
@@ -1871,6 +1873,7 @@ impl<'a> Context<'a> {
             named,
             store_default,
             as_written,
+            asked_as_written: options.as_written,
             draws: true,
             calls_required: false,
             in_exists: Cell::new(false),
@@ -2796,6 +2799,7 @@ impl<'a> Context<'a> {
                 };
                 let (lk, rk) = shared_columns(&left, &right);
                 if lk.is_empty() {
+                    self.consumed(right);
                     return Ok(left);
                 }
                 let mut table = left.table;
@@ -3364,6 +3368,11 @@ impl<'a> Context<'a> {
             if !rest.is_empty() {
                 result = if first.is_empty() {
                     self.bgp(&rest, hints, filters)?
+                } else if let Some(parts) = search::split(&rest) {
+                    if result.table.is_empty() {
+                        return Ok(self.empty_of(triples));
+                    }
+                    self.searched(parts, Some(result), filters)?
                 } else {
                     self.bgp_from(result, &rest, filters)?
                 };
@@ -3374,19 +3383,8 @@ impl<'a> Context<'a> {
             return self.filter_bound(result, filters);
         }
         // Full-text searches start the joins (`search`).
-        if let Some((searches, rest)) = search::split(triples) {
-            let mut result = self.unit()?;
-            for search in &searches {
-                let start = Instant::now();
-                let found = self.search(search)?;
-                if self.trace.is_some() {
-                    let rows = found.table.len();
-                    self.note("text search", format!("{search:?}"), None, rows, start);
-                }
-                result = self.join(result, found)?;
-            }
-            result = self.filter_bound(result, filters)?;
-            return self.bgp_from(result, &rest, filters);
+        if let Some(parts) = search::split(triples) {
+            return self.searched(parts, None, filters);
         }
         // Fast path for a single-triple BGP with no hints, filters, limit, trace, or cache:
         // scans directly without allocating join-planning vectors (`scans`, `ranged`, `counts`,
@@ -3930,7 +3928,10 @@ impl<'a> Context<'a> {
     }
 
     /// Joins `triples` to `result`, a pattern connected to what is bound first, each by
-    /// probing the index where the running result is small.
+    /// probing the index where the running result is small. No text search is among them:
+    /// [`Self::bgp`] splits those off ([`Self::searched`]), and no other caller runs for a
+    /// query that may hold one, which is evaluated as written ([`search::as_written`]), or
+    /// for a part that may ([`search::may_hold`]).
     fn bgp_from(
         &self,
         mut result: Solutions,
@@ -3965,6 +3966,16 @@ impl<'a> Context<'a> {
                 .collect();
             return self.filter_among(result, filters, &bound);
         }
+        self.stated_from(result, triples, filters)
+    }
+
+    /// [`Self::bgp_from`] of stored statements, whatever the predicates.
+    fn stated_from(
+        &self,
+        mut result: Solutions,
+        triples: &[TriplePattern],
+        filters: &mut Vec<(&Expression, Vec<Variable>)>,
+    ) -> NativeResult<Solutions> {
         let mut scans = Vec::with_capacity(triples.len());
         for triple in triples {
             match self.scan_pattern(triple) {
@@ -5602,31 +5613,46 @@ impl<'a> Context<'a> {
     // --- joins ---------------------------------------------------------------------------
 
     fn join(&self, left: Solutions, right: Solutions) -> NativeResult<Solutions> {
-        let (lk, rk) = shared_columns(&left, &right);
-        let vars = joined_vars(&left, &right, &rk);
-        let hash_table = self.charge_hash_table(left.table.len().min(right.table.len()))?;
-        let max_rows = self.row_limit(vars.len());
-        let table = if has_undef(&left.table, &lk) || has_undef(&right.table, &rk) {
-            if left.ordered {
-                outer_join_with_undef(&left.table, &right.table, &lk, &rk, None, false, max_rows)
-            } else {
-                join_with_undef(&left.table, &right.table, &lk, &rk, max_rows)
-            }
-        } else if left.ordered {
-            join_keeping_left_order(&left.table, &right.table, &lk, &rk, max_rows)
-        } else {
-            join(&left.table, &right.table, &lk, &rk, max_rows)
-        }
-        .map_err(|e| self.join_stopped(e, vars.len()))?;
-        drop(hash_table);
-        let ordered = left.ordered;
+        let joined = self.joined(&left, &right, usize::MAX)?;
         self.consumed(left);
         self.consumed(right);
-        self.produced(Solutions {
+        self.produced(joined.expect("no limit but the budget's"))
+    }
+
+    /// The rows of [`Self::join`], not charged yet; `None`, both sides as they were, where
+    /// they are more than `most`, if that is a limit.
+    fn joined(
+        &self,
+        left: &Solutions,
+        right: &Solutions,
+        most: usize,
+    ) -> NativeResult<Option<Solutions>> {
+        let (lk, rk) = shared_columns(left, right);
+        let vars = joined_vars(left, right, &rk);
+        let _hash_table = self.charge_hash_table(left.table.len().min(right.table.len()))?;
+        let mut limit = self.row_limit(vars.len());
+        limit.max_rows = limit.max_rows.min(most);
+        let table = if has_undef(&left.table, &lk) || has_undef(&right.table, &rk) {
+            if left.ordered {
+                outer_join_with_undef(&left.table, &right.table, &lk, &rk, None, false, limit)
+            } else {
+                join_with_undef(&left.table, &right.table, &lk, &rk, limit)
+            }
+        } else if left.ordered {
+            join_keeping_left_order(&left.table, &right.table, &lk, &rk, limit)
+        } else {
+            join(&left.table, &right.table, &lk, &rk, limit)
+        };
+        if most < usize::MAX && matches!(table, Err(JoinStop::Rows(_))) {
+            self.check()?;
+            return Ok(None);
+        }
+        let table = table.map_err(|e| self.join_stopped(e, vars.len()))?;
+        Ok(Some(Solutions {
             vars,
             table,
-            ordered,
-        })
+            ordered: left.ordered,
+        }))
     }
 
     fn left_join(

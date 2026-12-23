@@ -27,6 +27,8 @@ mod first_use_tests;
 #[cfg(test)]
 mod last_commit_tests;
 #[cfg(test)]
+mod late_log_tests;
+#[cfg(test)]
 mod link_tests;
 mod lock;
 #[cfg(test)]
@@ -291,14 +293,17 @@ pub(crate) struct Recovered {
 
 impl Durable {
     /// Locks `root`, recovers checkpoint + WAL into `dictionary`, and opens the WAL for
-    /// appending. The replay merges runs per `policy` within `compaction_memory`.
+    /// appending. The replay merges runs per `policy` within `compaction_memory`. Under `lock`,
+    /// the caller has locked `root` and checked it. `restoring`: a restore's replay, which
+    /// refuses a log with revisions missing.
     pub(crate) fn open(
         root: &Path,
         dictionary: &Dictionary,
         policy: &CompactionPolicy,
         compaction_memory: Option<u64>,
         config: DurabilityConfig,
-        restore_lock: Option<StoreLock>,
+        lock: Option<StoreLock>,
+        restoring: bool,
     ) -> EngineResult<Recovered> {
         // Durably named, every level of it: commits acknowledged in it must
         // not lose the directory that holds them. A root found: its holders' syncs are left to
@@ -314,7 +319,7 @@ impl Durable {
         // Whether the open changes the store on disk: then what it changed, and the names
         // with it, are synced before it returns, as before.
         let mut changed = !found;
-        let lock = match restore_lock {
+        let lock = match lock {
             Some(lock) => lock,
             None => {
                 let lock = StoreLock::acquire(root)?;
@@ -459,7 +464,11 @@ impl Durable {
         // one covered by the checkpoint included,
         // one the replay removed (a point-in-time cut, a tail without even a header) not.
         let mut newest = None;
-        for (position, (_, path)) in segments.iter().enumerate() {
+        // The newest segment's name where it says that revisions are missing: it holds no record
+        // and starts after the next revision, and not only because the segment before it does
+        // (`Wal::rotate` names it after `follows`, that one's name).
+        let (mut late, mut follows) = (None, 0);
+        for (position, (first, path)) in segments.iter().enumerate() {
             if stop != RestoreStop::EndOfLog {
                 #[cfg(feature = "fault-points")]
                 crate::fault_points::cut_step()?;
@@ -546,6 +555,8 @@ impl Durable {
                     stop = if after_revision {
                         RestoreStop::PastRevision
                     } else {
+                        // The next revision itself, made later: none before it is missing.
+                        late = None;
                         RestoreStop::PastTime
                     };
                     #[cfg(feature = "fault-points")]
@@ -639,6 +650,10 @@ impl Durable {
             }
             if kept {
                 newest = Some(path);
+                let empty = contents.records.is_empty();
+                let next = version.revision.max(follows).saturating_add(1);
+                late = (empty && *first > next).then_some(*first);
+                follows = if empty { 0 } else { *first };
             }
         }
         // A point-in-time cut removed or truncated segments.
@@ -651,6 +666,28 @@ impl Durable {
                 "the log ends at revision {}, before the requested revision {until}",
                 version.revision
             )));
+        }
+        // A restore refuses a log with revisions missing, unless it was asked to end at the
+        // revision reached; an open goes on from that and says so, until the next commit.
+        if let Some(first) = late {
+            let reached = version.revision;
+            let missing = match (reached + 1, first - 1) {
+                (next, last) if next == last => format!("revision {next}"),
+                (next, last) => format!("revisions {next} to {last}"),
+            };
+            let why = format!(
+                "{missing} may be missing: the log goes on from revision {reached} in a segment \
+                 that starts at {first} and holds no record"
+            );
+            if restoring && config.recover_until != Some(reached) {
+                return Err(EngineError::Configuration(format!(
+                    "{why}. Give the log segments between, or accept that with \
+                     --until-revision {reached}"
+                )));
+            }
+            if !restoring {
+                tracing::warn!("{why}");
+            }
         }
         // What was recovered is durable before a new commit is acknowledged (F5): replayed
         // records may be in the page cache only (written under `OsBuffered`, or not synced yet
