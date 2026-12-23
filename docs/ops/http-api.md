@@ -310,8 +310,8 @@ Shapes are stored like any graph, with `PUT /dataset/data?graph=<the shapes grap
 | Parameter | Meaning |
 |---|---|
 | (none) | Validate every graph, except graphs that hold shapes |
-| `graph=<IRI>` or `default` | Validate one graph |
-| `shapes-graph=<IRI>` | `GET` only: shapes stored in another graph |
+| `graph=<IRI>` or `default` | Validate one graph (`urn:x-arq:DefaultGraph` and `urn:x-rdflib:default` name the default graph) |
+| `shapes-graph=<IRI>` | `GET` only: shapes stored in another named graph (400 for a name of the default graph) |
 | `infer=false` | Validate asserted statements only (the default includes inferred ones) |
 
 The answer is the validation report, with status 200 whether the data conforms or not. A validation changes nothing, and a report that doesn't conform rejects no write. The report comes in two forms.
