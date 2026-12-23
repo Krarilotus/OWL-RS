@@ -59,7 +59,10 @@ pub(crate) enum TextOp {
 pub(crate) enum Fast {
     /// The two operands, and whether each builds a triple term ([`Fast::builds`], once).
     And(Box<Fast>, Box<Fast>, [bool; 2]),
-    Or(Box<Fast>, Box<Fast>, [bool; 2]),
+    /// Of operands that build none: nothing is asked of that for a row.
+    Or(Box<Fast>, Box<Fast>),
+    /// As [`Self::And`], where one or both build one.
+    OrBuilding(Box<Fast>, Box<Fast>, [bool; 2]),
     Not(Box<Fast>),
     Bound(Variable),
     IsIri(Variable),
@@ -98,9 +101,9 @@ pub(crate) enum IdTerm {
 
 /// What triple terms are read and built with, the same for all rows of a filter. By one reference a
 /// row: more words than the six that fit into registers would be written to the stack for each.
-pub(crate) struct Lookups<'a> {
+pub(crate) struct Lookups<'a, P: ?Sized> {
     /// Triple-term parts, under the filter's one read lock ([`Snapshot::with_views_and_components`]).
-    pub(crate) components: &'a dyn Fn(TermId) -> Option<[TermId; 3]>,
+    pub(crate) components: &'a P,
     pub(crate) snapshot: &'a Snapshot,
     /// Records a triple term built past the ceiling ([`IdTerm::value`]).
     pub(crate) evaluator: &'a Evaluator,
@@ -159,7 +162,11 @@ impl IdTerm {
 
     /// As [`Self::value`], reading triple-term parts through `with` (under a mask's existing
     /// dictionary guard).
-    fn value_with(&self, value: &dyn Fn(&Variable) -> u64, with: &Lookups<'_>) -> Id {
+    fn value_with<P: Fn(TermId) -> Option<[TermId; 3]> + ?Sized>(
+        &self,
+        value: &dyn Fn(&Variable) -> u64,
+        with: &Lookups<'_, P>,
+    ) -> Id {
         match self {
             Self::Var(v) => match value(v) {
                 UNDEF => Id::Error,
@@ -382,7 +389,10 @@ pub(crate) fn compile(expr: &Expression, snapshot: &Snapshot) -> Option<Fast> {
         }
         Expression::Or(a, b) => {
             let (a, b, builds) = operands(a, b)?;
-            Fast::Or(a, b, builds)
+            match builds {
+                [false, false] => Fast::Or(a, b),
+                _ => Fast::OrBuilding(a, b, builds),
+            }
         }
         Expression::Not(a) => Fast::Not(Box::new(compile(a, snapshot)?)),
         Expression::Bound(v) => Fast::Bound(v.clone()),
@@ -461,7 +471,7 @@ impl Fast {
     /// compiled, never per row.
     fn builds(&self) -> bool {
         match self {
-            Self::And(_, _, [a, b]) | Self::Or(_, _, [a, b]) => *a || *b,
+            Self::And(_, _, [a, b]) | Self::OrBuilding(_, _, [a, b]) => *a || *b,
             Self::Not(a) => a.builds(),
             Self::SameTerm(a, b) => a.builds() || b.builds(),
             Self::IsTriple(a) => a.builds(),
@@ -475,7 +485,7 @@ impl Fast {
         &self,
         value: &dyn Fn(&Variable) -> u64,
         view: &'v dyn Fn(TermId) -> Option<TermView<'v>>,
-        with: &Lookups<'_>,
+        with: &Lookups<'_, dyn Fn(TermId) -> Option<[TermId; 3]> + '_>,
     ) -> Tri {
         // The stored id of `v` in this row. `Err` is the answer without one: an error for
         // an unbound variable, and "not decided here" for a term the query computed.
@@ -517,7 +527,13 @@ impl Fast {
                 (Tri::Unknown, _) | (_, Tri::Unknown) => Tri::Unknown,
                 _ => Tri::Error,
             },
-            Self::Or(a, b, builds) => {
+            Self::Or(a, b) => match (a.eval(value, view, with), b.eval(value, view, with)) {
+                (Tri::True, _) | (_, Tri::True) => Tri::True,
+                (Tri::False, Tri::False) => Tri::False,
+                (Tri::Unknown, _) | (_, Tri::Unknown) => Tri::Unknown,
+                _ => Tri::Error,
+            },
+            Self::OrBuilding(a, b, builds) => {
                 match (a.eval(value, view, with), b.eval(value, view, with)) {
                     (x, y) if built(*builds, x, y) => Tri::Unknown,
                     (Tri::True, _) | (_, Tri::True) => Tri::True,
