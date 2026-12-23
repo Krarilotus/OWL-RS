@@ -211,15 +211,21 @@ impl RepositorySettings {
     /// The mode the settings give a repository on a server that reasons as `server`; `None`:
     /// the server's configuration as it is. Notation3 rules without a mode join the server's,
     /// in place of the server's own rules: a configuration has one set. They run alone where
-    /// there is no reasoning to join, and a GraphDB ruleset, a whole program, always does.
-    fn mode_on(&self, server: &ReasonerConfig) -> Option<ReasoningMode> {
-        match (self.reasoning_mode(), &self.rules, server.mode()) {
-            (Some(mode), ..) => Some(mode),
-            (None, None, _) => None,
-            (None, Some(_), ReasoningMode::Disabled) => Some(ReasoningMode::Custom),
-            (None, Some(rules), _) if rules.format == "pie" => Some(ReasoningMode::Custom),
-            (None, Some(_), mode) => Some(mode),
+    /// there is no reasoning to join, and a GraphDB ruleset, a whole program, always does. A
+    /// name that is no mode is refused, never read as none.
+    fn mode_on(&self, server: &ReasonerConfig) -> Result<Option<ReasoningMode>, String> {
+        if let Some(name) = &self.reasoning {
+            return match ReasoningMode::from_name(name) {
+                Some(mode) => Ok(Some(mode)),
+                None => Err(format!("no reasoning mode '{name}'")),
+            };
         }
+        Ok(match (&self.rules, server.mode()) {
+            (None, _) => None,
+            (Some(_), ReasoningMode::Disabled) => Some(ReasoningMode::Custom),
+            (Some(rules), _) if rules.format == "pie" => Some(ReasoningMode::Custom),
+            (Some(_), mode) => Some(mode),
+        })
     }
 
     /// What a repository with rules of its own reasons with on a server that reasons as
@@ -230,7 +236,7 @@ impl RepositorySettings {
             Some(_) => "this repository's",
             None => "the server's",
         };
-        let mut words = match self.mode_on(server)? {
+        let mut words = match self.mode_on(server).ok()?? {
             ReasoningMode::Custom => format!("{own} alone"),
             mode => format!("{whose} mode {} with {own}", mode.as_str()),
         };
@@ -249,7 +255,7 @@ impl RepositorySettings {
         &self,
         server: &ReasonerConfig,
     ) -> Result<Option<ReasonerConfig>, String> {
-        let Some(mode) = self.mode_on(server) else {
+        let Some(mode) = self.mode_on(server)? else {
             return Ok(None);
         };
         let rules = self
@@ -306,7 +312,8 @@ impl Effective {
 
     /// The default repository's, from the settings stored for it in `template`'s data
     /// directory (none stored: the template's own). Also the server's start uses it, for the
-    /// reasoning it brings the default store's inferences in line with.
+    /// reasoning it brings the default store's inferences in line with; a refusal names the
+    /// file and its repair.
     pub fn of_default(
         template: &StoreConfig,
         server: &ReasonerConfig,
@@ -314,7 +321,10 @@ impl Effective {
         let settings = stored_default_settings(template)
             .map_err(CatalogError::Store)?
             .unwrap_or_default();
-        Self::of(&settings, template, server)
+        Self::of(&settings, template, server).map_err(|error| {
+            let file = default_settings_file(template).unwrap_or_default();
+            CatalogError::Store(repair(&file, &error.to_string()))
+        })
     }
 
     /// The reasoning in effect: the repository's own, else `server`'s.
@@ -1302,11 +1312,6 @@ impl Drop for RebuildHold {
 /// Refuses settings that name an unknown reasoning mode, or a mode and rules that don't go
 /// together (on a server that reasons as `server`), or rules that don't compile.
 pub fn check(settings: &RepositorySettings, server: &ReasonerConfig) -> Result<(), CatalogError> {
-    if let Some(name) = &settings.reasoning
-        && settings.reasoning_mode().is_none()
-    {
-        return Err(CatalogError::Invalid(format!("no reasoning mode '{name}'")));
-    }
     if let Some(name) = &settings.ql_rewriting
         && settings.ql_rewriting_mode().is_none()
     {
