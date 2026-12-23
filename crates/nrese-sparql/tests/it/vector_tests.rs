@@ -657,3 +657,37 @@ fn a_filtered_search_that_goes_first_finds_the_true_nearest() {
         "recall@10 {recall:.3} under a one-in-ten filter"
     );
 }
+
+/// Spec: SPARQL 1.1 §15.5: a LIMIT gives solutions of the whole answer. A vector search alone in
+/// an OPTIONAL is joined to the rows before it, and ranks their vectors (docs/ops/http-api.md):
+/// `near`'s first, never one of another property that is nearer still. So does it under a LIMIT.
+#[test]
+fn a_limit_changes_no_rank_of_a_vector_search_in_an_optional() {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let mut tx = engine.transaction();
+    for (item, property, degrees) in [
+        ("far", "p", 90f32),
+        ("near", "p", 10.0),
+        ("other", "q", 0.0),
+    ] {
+        let angle = degrees.to_radians();
+        let object = vector(&[angle.cos(), angle.sin()]);
+        tx.insert(Quad::new(ex(item), ex(property), object, GraphName::DefaultGraph).as_ref());
+    }
+    tx.commit().unwrap();
+    let group = format!(
+        "?s ex:p ?v OPTIONAL {{ SERVICE nrv:search {{ ?v nrv:near {} ; nrv:k 1 ; nrv:rank ?r }} }}",
+        near(0.0)
+    );
+    let found = |slice: &str| {
+        let query = format!("SELECT ?s ?r {{ {group} }} {slice}");
+        let mut found = rows(&engine, &query, &QueryOptions::default());
+        found.sort();
+        found
+    };
+    let whole = [["far", "-"], ["near", "1"]].map(|row| row.map(str::to_owned).to_vec());
+    assert_eq!(found(""), whole);
+    assert_eq!(found("LIMIT 5"), whole);
+    let one = found("LIMIT 1");
+    assert!(one.len() == 1 && whole.contains(&one[0]), "{one:?}");
+}

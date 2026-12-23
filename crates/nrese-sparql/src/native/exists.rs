@@ -489,7 +489,7 @@ impl Context<'_> {
             let found = match looked {
                 Some(found) => found,
                 None if self.as_written || shared.is_empty() || !in_default => {
-                    self.eval(pattern)?
+                    self.exists_eval(pattern)?
                 }
                 None => self.eval_set(pattern, &shared)?,
             };
@@ -673,6 +673,14 @@ impl Context<'_> {
         Ok(Some(keys))
     }
 
+    /// `pattern`, an `EXISTS`' own, evaluated: marked for the calls in it.
+    fn exists_eval(&self, pattern: &GraphPattern) -> NativeResult<Solutions> {
+        let outer = self.in_exists.replace(true);
+        let found = self.eval(pattern);
+        self.in_exists.set(outer);
+        found
+    }
+
     /// Whether a top filter conjunct of `pattern` reads only variables that the filtered
     /// pattern binds: it can run before the join with the outer solutions.
     fn local(&self, conjunct: &Expression, pattern: &GraphPattern) -> bool {
@@ -743,13 +751,16 @@ impl Context<'_> {
             }
             let substituted = super::substitute::Values::new(self, &terms)?.pattern(pattern);
             self.check_scoped_operators(&substituted)?;
+            let outer = self.in_exists.replace(true);
             let found = match graph {
                 Some(id) => self.in_graph(
                     GraphScope::Named(nrese_engine::TermId::from_raw(id)),
                     &substituted,
-                )?,
-                None => self.eval(&substituted)?,
+                ),
+                None => self.eval(&substituted),
             };
+            self.in_exists.set(outer);
+            let found = found?;
             let holds = !found.table.is_empty();
             self.consumed(found);
             if !per_row {
@@ -780,7 +791,7 @@ impl Context<'_> {
         if correlated.is_empty() {
             let found = match self.looked_up(solutions, pattern)? {
                 Some(found) => found,
-                None => self.eval(pattern)?,
+                None => self.exists_eval(pattern)?,
             };
             let (lk, rk) = shared_columns(solutions, &found);
             let mask = compatible_mask(&solutions.table, &found.table, &lk, &rk, false)
@@ -788,7 +799,7 @@ impl Context<'_> {
             self.consumed(found);
             return Ok(mask);
         }
-        let mut found = self.eval(inner)?;
+        let mut found = self.exists_eval(inner)?;
         for conjunct in local {
             found = self.filter(found, conjunct)?;
         }
