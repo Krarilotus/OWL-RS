@@ -25,7 +25,7 @@ import unittest
 import isolation
 
 READS = ("scripts/cargo-guarded.sh", "scripts/lib/disk.sh", "scripts/lib/memory-cap.ps1",
-         "scripts/lib/prune-stale.py", "scripts/lib/target-cpu.sh")
+         "scripts/lib/prune-stale.py", "scripts/lib/target-cpu.sh", "scripts/tests-ran.sh")
 
 ROOT = Path(__file__).resolve().parents[3]
 BASH = shutil.which("bash")
@@ -427,6 +427,15 @@ class Admission(unittest.TestCase):
         self.assertIn("mkdir -p", err)
         self.assertNotEqual(build.returncode, 0, err)
         self.assertFalse((self.out / "a.started").exists())
+
+    def test_a_run_of_tests_is_counted_and_nothing_else_is(self):
+        # Spec: this cargo says no count, so a run of tests fails (4), or as it failed; no other command does.
+        shutil.copy(ROOT / "scripts/tests-ran.sh", self.repo / "scripts/tests-ran.sh")
+        for args, code, want in (("test --locked", 0, 4), ("nextest run", 0, 4), ("+nightly miri test -q", 0, 4),
+                                 ("test --doc", 101, 101), ("test --no-run", 0, 0), ("nextest list", 0, 0), ("build", 0, 0)):
+            done = subprocess.run([BASH, "scripts/cargo-guarded.sh", *args.split()], cwd=self.repo, timeout=60,
+                                  env=self.env("t", CODE=str(code)), capture_output=True, encoding="utf-8", errors="replace")
+            self.assertEqual((done.returncode, "TESTS RUN" in done.stdout), (want, want != 0), f"SPEC {args}: {done.stderr}")
 
     def test_only_a_completed_stop_of_its_own_build_counts_and_a_late_one_is_waited_for(self):
         for notice, code in (("late", 75), ("other", 127), ("failed", 127), ("intent", 127)):
