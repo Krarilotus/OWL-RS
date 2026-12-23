@@ -194,8 +194,7 @@ impl StoreService {
                 done.left += 1;
                 continue;
             };
-            let id = tx.intern_in_place(now.as_ref());
-            bytes += now.to_string().len() as u64;
+            let mut id = None;
             let pattern = QuadPattern {
                 object: Some(object),
                 ..QuadPattern::all()
@@ -206,6 +205,12 @@ impl StoreService {
                     out.get_ref().sync_all()?;
                     return Ok(true);
                 }
+                let id = *id.get_or_insert_with(|| {
+                    if base.lookup(now.as_ref()).is_none() {
+                        bytes += now.to_string().len() as u64; // else in the log already
+                    }
+                    tx.intern_in_place(now.as_ref())
+                });
                 bytes += CHANGED;
                 let joined = !tx.try_insert_encoded(EncodedQuad { object: id, ..quad })?;
                 tx.try_remove_encoded(quad)?;
