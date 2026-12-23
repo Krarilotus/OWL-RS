@@ -652,8 +652,12 @@ impl Durable {
             }
             if kept {
                 newest = Some(path);
-                raised = contents.raised.or(raised);
                 let empty = contents.records.is_empty();
+                // An empty segment given to a restore may be another copy's: it says nothing
+                // of the statements here.
+                if !(restoring && empty) {
+                    raised = contents.raised.or(raised);
+                }
                 let next = version.revision.max(follows).saturating_add(1);
                 late = (empty && *first > next).then_some(*first);
                 follows = if empty { 0 } else { *first };
