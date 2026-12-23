@@ -281,7 +281,7 @@ pub(crate) struct Durable {
 }
 
 /// What an open asks before it writes: whether the store recovered is one it opens. It may write in
-/// the directory itself, which is locked.
+/// the directory itself, which is locked. The open fails where it keeps a clone of the snapshot.
 pub type Judge<'a> = &'a mut dyn FnMut(&crate::Snapshot) -> bool;
 
 /// State reconstructed by [`Durable::open`].
@@ -665,10 +665,14 @@ impl Durable {
         if let Some(judge) = judge {
             let recovered = std::sync::Arc::new(version);
             let accepted = judge(&crate::engine::recovered_snapshot(&recovered, dictionary));
-            version = std::sync::Arc::into_inner(recovered).expect("its one snapshot is gone");
             if !accepted {
                 return Err(EngineError::Refused(root.to_path_buf()));
             }
+            version = std::sync::Arc::into_inner(recovered).ok_or_else(|| {
+                EngineError::Configuration(
+                    "an open's judge kept the snapshot it was asked with".to_owned(),
+                )
+            })?;
         }
         checkpoint::remove_temporaries(root)?;
         crate::engine::spill::remove_leftovers(root)?;

@@ -1600,3 +1600,35 @@ fn a_section_of_a_later_version_is_skipped_and_an_unknown_flag_refused() {
         }
     }
 }
+
+/// Spec (`Judge`): an open asks its caller with what it recovered. A "no" ends it, and so does a caller that
+/// keeps the snapshot, with an error; the directory is as it was, and the next open finds
+/// everything.
+#[test]
+fn an_open_its_caller_refuses_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let states = {
+        let engine = Engine::open(dir.path(), config()).unwrap();
+        commit_all(&engine, &batches(0..3))
+    };
+    let log = fs::read(&segments(dir.path())[0]).unwrap();
+    let mut kept = None;
+    for (keeps, answer) in [(false, false), (true, false), (true, true)] {
+        let mut asked = 0;
+        let mut judge = |held: &nrese_engine::Snapshot| {
+            asked += 1;
+            assert_eq!(held.revision(), 3);
+            kept = keeps.then(|| held.clone());
+            answer
+        };
+        let lock = nrese_engine::StoreLock::acquire(dir.path()).unwrap();
+        let opened = Engine::open_locked(dir.path(), lock, config(), Some(&mut judge));
+        let error = opened.err().expect("not opened");
+        assert_eq!(asked, 1);
+        assert_eq!(matches!(error, EngineError::Refused(_)), !answer, "{error}");
+        assert_eq!(fs::read(&segments(dir.path())[0]).unwrap(), log);
+    }
+    drop(kept);
+    let engine = Engine::open(dir.path(), config()).unwrap();
+    assert_eq!(contents(&engine), states[2]);
+}
