@@ -2301,9 +2301,11 @@ fn a_search_holds_the_subjects_of_a_literal_once() {
 }
 
 /// What ties the two searches of a drawn query: a statement between their subjects, a chain
-/// of two, one subject, a `BIND`, one rank variable, or nothing. Not a path or a `VALUES` row:
-/// the basic graph pattern with both searches is evaluated before either is seen, so their
-/// matches are paired whole.
+/// of two, one subject, a `BIND`, one rank variable, a `FILTER`, the graph alone, or nothing;
+/// or three or four searches of one subject, beside a hub most of them match ([`hub`]). Not a
+/// path or a `VALUES` row: the basic graph pattern with both searches is evaluated before
+/// either is seen, so their matches are paired whole. So are a `FILTER`'s, which is read
+/// after its group: its queries are judged by their rows only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Tie {
     Statement,
@@ -2311,6 +2313,9 @@ enum Tie {
     Subject,
     Bind,
     Rank,
+    Filter,
+    Graph,
+    Hub,
     Nothing,
 }
 
@@ -2324,6 +2329,56 @@ struct Drawn {
     shape: String,
 }
 
+/// Three or four searches of `?s` in a drawn order. Each matches 300 literals or 20: of the
+/// hub `c`, but for one search or two, whose literals are each a subject's own; and one or
+/// two of `a`, which all of them match. So the hub's pairs are thousands, and no answer. In
+/// half the queries one search has all its literals of `a`, and the others two: then every
+/// pair of searches has more rows than either, the hub's by far the most.
+fn hub(rng: &mut Rng) -> Drawn {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let mut tx = engine.transaction();
+    let searches = 3 + rng.below(2);
+    let grows = rng.below(2) == 0;
+    let mut without = [rng.below(searches); 2];
+    if !grows {
+        without[1] = rng.below(searches);
+    }
+    let (mut order, mut hits, mut answers) = (Vec::new(), 0, 1);
+    for search in 0..searches {
+        let matches = *rng.pick(&[20, 300, 300]);
+        let common = match (grows, search == without[0]) {
+            (true, true) => matches,
+            (true, false) => 2,
+            (false, _) => 1 + rng.below(2),
+        };
+        for i in 0..matches {
+            let subject = match (i < common, without.contains(&search)) {
+                (true, _) => "a".to_owned(),
+                (false, true) => format!("o{search}x{i}"),
+                (false, false) => "c".to_owned(),
+            };
+            let literal = Literal::new_simple_literal(format!("word{search} {i}"));
+            let property = ex(&format!("p{search}"));
+            tx.insert(Quad::new(ex(&subject), property, literal, GraphName::DefaultGraph).as_ref());
+        }
+        let place = usize::try_from(rng.below(search + 1)).unwrap();
+        order.insert(
+            place,
+            format!("?s text:query (ex:p{search} \"word{search}\") ."),
+        );
+        hits += usize::try_from(matches).unwrap();
+        answers *= usize::try_from(common).unwrap();
+    }
+    tx.commit().unwrap();
+    Drawn {
+        engine,
+        query: format!("SELECT ?s {{ {} }}", order.join(" ")),
+        want: Some(vec![vec!["a".to_owned()]; answers]),
+        hits,
+        shape: format!("Hub, {searches} searches, without the hub {without:?}"),
+    }
+}
+
 /// Two searches, or three, whose subjects are `a0`, `a1`, … and `b0`, `b1`, …, tied by `tie`:
 /// few or many subjects a side, over one literal, three, or one each. Every subject has
 /// statements of the tie's properties that lead nowhere, so none is rare, and a few lead
@@ -2331,7 +2386,10 @@ struct Drawn {
 /// the tie can be, and half have many subjects a side with a literal each: many matches
 /// before a subject is known.
 fn drawn(rng: &mut Rng, tie: Tie, round: usize) -> Drawn {
-    let few = matches!(tie, Tie::Nothing);
+    if tie == Tie::Hub {
+        return hub(rng);
+    }
+    let few = matches!(tie, Tie::Nothing | Tie::Graph);
     let sizes: &[u64] = if few { &[1, 3, 20] } else { &[1, 3, 300, 300] };
     let many = round % 4 < 2;
     let sides = [(); 2].map(|()| match many {
@@ -2351,10 +2409,18 @@ fn drawn(rng: &mut Rng, tie: Tie, round: usize) -> Drawn {
     };
     let mut quads = Vec::new();
     let mut state = |s: String, p: &str, o: Term| {
-        quads.push(Quad::new(ex(&s), ex(p), o, graph.clone()));
+        // By the graph alone: a subject's number says in which of three it is.
+        let own = s
+            .trim_start_matches(|c: char| !c.is_ascii_digit())
+            .parse::<u64>();
+        let graph = match (tie, own) {
+            (Tie::Graph, Ok(i)) => ex(&format!("g{}", i % 3)).into(),
+            _ => graph.clone(),
+        };
+        quads.push(Quad::new(ex(&s), ex(p), o, graph));
     };
     // The one subject both sides have, where the tie is one: the first of each.
-    let one = matches!(tie, Tie::Subject | Tie::Bind);
+    let one = matches!(tie, Tie::Subject | Tie::Bind | Tie::Filter);
     let right = |i: u64| match one && i == 0 {
         true => "a0".to_owned(),
         false => format!("b{i}"),
@@ -2367,6 +2433,7 @@ fn drawn(rng: &mut Rng, tie: Tie, round: usize) -> Drawn {
             Literal::new_simple_literal(text).into(),
         );
         state(format!("a{i}"), "link", ex(&format!("n{i}")).into());
+        state(format!("a{i}"), "self", ex(&format!("a{i}")).into());
         if i < 2 {
             state(
                 format!("a{i}"),
@@ -2383,10 +2450,11 @@ fn drawn(rng: &mut Rng, tie: Tie, round: usize) -> Drawn {
     }
     let mut pairs: Vec<(u64, u64)> = Vec::new();
     match tie {
-        Tie::Subject | Tie::Bind => pairs.push((0, 0)),
+        Tie::Subject | Tie::Bind | Tie::Filter => pairs.push((0, 0)),
         Tie::Rank => {}
-        Tie::Nothing => {
+        Tie::Nothing | Tie::Graph => {
             pairs.extend((0..sides[0]).flat_map(|a| (0..sides[1]).map(move |b| (a, b))));
+            pairs.retain(|(a, b)| tie == Tie::Nothing || a % 3 == b % 3);
         }
         _ => pairs.extend((0..sides[0].min(sides[1]).min(1 + rng.below(3))).map(|i| (i, i))),
     }
@@ -2429,17 +2497,23 @@ fn drawn(rng: &mut Rng, tie: Tie, round: usize) -> Drawn {
         true => search("?a", "r", "gamma", ""),
         false => String::new(),
     };
+    // A statement of one variable, twice: it ties nothing.
+    let more = match rng.below(4) {
+        0 => format!("{more} ?a ex:self ?a . ?a ex:self ?again . ?again ex:self ?again ."),
+        _ => more,
+    };
     let between = match tie {
         Tie::Statement => "?a ex:link ?b .".to_owned(),
         Tie::Chain => "?a ex:link ?via . ?via ex:next ?b .".to_owned(),
         Tie::Bind => "BIND(?a AS ?b)".to_owned(),
+        Tie::Filter => "FILTER(?a = ?b)".to_owned(),
         _ => String::new(),
     };
     let body = match tie {
         Tie::Bind => format!("{first} {more} {between} {second}"),
         _ => format!("{first} {second} {between} {more}"),
     };
-    let body = if in_graph {
+    let body = if in_graph || tie == Tie::Graph {
         format!("GRAPH ?g {{ {body} }}")
     } else {
         body
@@ -2474,11 +2548,14 @@ fn searches_need_memory_in_proportion_to_their_matches_and_answers() {
         Tie::Subject,
         Tie::Bind,
         Tie::Rank,
+        Tie::Filter,
+        Tie::Graph,
+        Tie::Hub,
         Tie::Nothing,
     ];
     let mut rng = Rng::seeded(0x5ea2c4);
     let mut wrong = Vec::new();
-    for case in 0..120 {
+    for case in 0..180 {
         let tie = ties[case % ties.len()];
         let drawn = drawn(&mut rng, tie, case / ties.len());
         let free = QueryOptions {
@@ -2497,7 +2574,7 @@ fn searches_need_memory_in_proportion_to_their_matches_and_answers() {
         });
         if drawn.want.as_ref().is_some_and(|want| *want != free) {
             wrong.push(format!("ANSWER {}: {}", drawn.shape, drawn.query));
-        } else if within.as_ref() != Ok(&free) {
+        } else if tie != Tie::Filter && within.as_ref() != Ok(&free) {
             let got = within.map(|rows| rows.len());
             wrong.push(format!(
                 "MEMORY {}, {bytes} bytes: {}: {got:?}",
@@ -2505,5 +2582,5 @@ fn searches_need_memory_in_proportion_to_their_matches_and_answers() {
             ));
         }
     }
-    assert!(wrong.is_empty(), "{} of 120: {wrong:#?}", wrong.len());
+    assert!(wrong.is_empty(), "{} of 180: {wrong:#?}", wrong.len());
 }

@@ -598,61 +598,90 @@ impl Context<'_> {
         let mut patterns: Vec<_> = (triples.into_iter())
             .map(|t| ((false, 0), super::triple_variables(&t), t))
             .collect();
-        if tables.len() > 1 {
+        let full = |tables: &[Solutions]| tables.iter().all(|t| !t.table.is_empty());
+        if tables.len() > 1 && full(&tables) {
             for (order, _, triple) in &mut patterns {
                 order.1 = self.scan_pattern(triple).map_or(0, |s| {
                     self.snapshot.estimate_in(self.model, &s.quad_pattern())
                 });
             }
             // Beside them: at most one variable is a table's or another pattern's between them.
-            while let Some(at) = (0..patterns.len()).find(|&at| {
-                let met = |v: &&Variable| {
-                    let others = patterns.iter().enumerate();
-                    tables.iter().any(|t| t.column(v).is_some())
-                        || (others.filter(|&(other, p)| other != at && !p.0.0))
-                            .any(|(_, p)| p.1.contains(v))
-                };
-                !patterns[at].0.0 && patterns[at].1.iter().filter(met).count() < 2
-            }) {
-                patterns[at].0.0 = true;
+            // Each variable with how many hold it, a table as two, a pattern once; and the places
+            // of each pattern's own, three at most.
+            let mut held: Vec<(&Variable, usize)> = Vec::with_capacity(4 * patterns.len());
+            held.extend(tables.iter().flat_map(|t| &t.vars).map(|v| (v, 2)));
+            let mut own = Vec::with_capacity(patterns.len());
+            for (_, vars, _) in &patterns {
+                let (mut count, mut places) = (0, [0; 3]);
+                for v in vars {
+                    let known = held.iter().position(|(other, _)| *other == v);
+                    let at = known.unwrap_or(held.len());
+                    if known.is_none() {
+                        held.push((v, 0));
+                    }
+                    if !places[..count].contains(&at) {
+                        places[count] = at;
+                        count += 1;
+                        held[at].1 += 1;
+                    }
+                }
+                own.push((count, places));
+            }
+            let mut held: Vec<usize> = held.into_iter().map(|(_, holders)| holders).collect();
+            let mut left = usize::MAX;
+            while left != patterns.iter().filter(|p| !p.0.0).count() {
+                self.check()?;
+                left = patterns.iter().filter(|p| !p.0.0).count();
+                for ((order, _, _), (count, places)) in patterns.iter_mut().zip(&own) {
+                    let places = &places[..*count];
+                    if !order.0 && places.iter().filter(|&&at| held[at] > 1).count() < 2 {
+                        order.0 = true;
+                        places.iter().for_each(|&at| held[at] -= 1);
+                    }
+                }
             }
         }
-        while tables.len() > 1 && tables.iter().all(|t| !t.table.is_empty()) {
+        while tables.len() > 1 && full(&tables) {
             let next = (0..patterns.len())
                 .filter(|&at| tables.iter().any(|t| touches(t, &patterns[at].1)))
                 .min_by_key(|&at| patterns[at].0);
             let Some(next) = next else { break };
             let (_, vars, next) = patterns.remove(next);
-            let mut at = tables.iter().position(|t| touches(t, &vars)).expect("one");
-            let mut table = tables.remove(at);
-            while let Some(other) = (at..tables.len()).find(|&i| touches(&tables[i], &vars)) {
+            let at = tables.iter().position(|t| touches(t, &vars)).expect("one");
+            let mut from = at + 1;
+            while let Some(other) = (from..tables.len()).find(|&i| touches(&tables[i], &vars)) {
                 let most = tables[other].table.len();
-                at = match self.joined(&table, &tables[other], most)? {
-                    None => other + 1,
-                    Some(joined) => {
-                        self.consumed(table);
-                        self.consumed(tables.remove(other));
-                        table = self.filter_bound(self.produced(joined)?, filters)?;
-                        other
-                    }
-                };
+                from = other + usize::from(!self.meet(&mut tables, at, other, most, filters)?);
             }
+            let table = tables.remove(at);
             tables.push(self.stated_from(table, &[next], filters)?);
         }
-        // An empty table first, then those that share the most variables, the fewest pairs.
+        // An empty table first, then those that share the most variables, the fewest pairs. While
+        // a third can restrict them, two are joined only for no more rows than the larger has;
+        // where none can be, for twice as many, and so on: the least growth first.
+        let mut times = 1usize;
         while tables.len() > 1 {
-            let pairs = (1..tables.len()).flat_map(|b| (0..b).map(move |a| (a, b)));
-            let (a, b) = pairs
-                .min_by_key(|&(a, b)| {
-                    let (a, b) = (&tables[a], &tables[b]);
-                    let pairs = a.table.len().saturating_mul(b.table.len());
-                    let shared = super::shared_columns(a, b).0.len();
-                    (pairs > 0, std::cmp::Reverse(shared), pairs)
+            let two = (1..tables.len()).flat_map(|b| (0..b).map(move |a| (a, b)));
+            let mut pairs: Vec<_> = two
+                .map(|(a, b)| {
+                    let shared = super::shared_columns(&tables[a], &tables[b]).0.len();
+                    let (rows, others) = (tables[a].table.len(), tables[b].table.len());
+                    let (all, larger) = (rows.saturating_mul(others), rows.max(others));
+                    ((all > 0, std::cmp::Reverse(shared), all), larger, a, b)
                 })
-                .expect("two tables");
-            let (right, left) = (tables.remove(b), tables.remove(a));
-            let joined = self.join(left, right)?;
-            tables.push(self.filter_bound(joined, filters)?);
+                .collect();
+            pairs.sort_unstable();
+            let mut met = false;
+            for &((_, _, all), larger, a, b) in &pairs {
+                let most = larger.saturating_mul(times);
+                let bound = pairs.len() > 1 && all > most;
+                let most = if bound { most } else { usize::MAX };
+                if self.meet(&mut tables, a, b, most, filters)? {
+                    met = true;
+                    break;
+                }
+            }
+            times = if met { 1 } else { times.saturating_mul(2) };
         }
         let last = tables.pop().expect("a search's table");
         let rest: Vec<_> = patterns.into_iter().map(|(_, _, triple)| triple).collect();
@@ -667,6 +696,26 @@ impl Context<'_> {
             .cloned()
             .collect();
         self.project(result, &named)
+    }
+
+    /// Joins the table at `b` to the one at `a`, before it, if that makes no more than `most`
+    /// rows; else both stay as they were, and it answers `false`.
+    fn meet(
+        &self,
+        tables: &mut Vec<Solutions>,
+        a: usize,
+        b: usize,
+        most: usize,
+        filters: &mut Vec<(&Expression, Vec<Variable>)>,
+    ) -> NativeResult<bool> {
+        let Some(joined) = self.joined(&tables[a], &tables[b], most)? else {
+            return Ok(false);
+        };
+        self.consumed(tables.remove(b));
+        self.consumed(tables.remove(a));
+        let joined = self.filter_bound(self.produced(joined)?, filters)?;
+        tables.insert(a, joined);
+        Ok(true)
     }
 
     /// A match's row over `vars` ([`Search::vars`]); `None` where a variable would have two
