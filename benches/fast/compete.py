@@ -317,8 +317,9 @@ def summarise_suite(rows: list[dict], answered: TimingVerdicts | None = None) ->
         # Rows count even without a time: a closure-only system's answers (Nemo's, answered
         # by Oxigraph over its closure) are compared, though not timed.
         if r["task"] == "query" and r["repeat"] not in ("0", ""):
+            asked = r["workload"], r["tier"], r["regime"], r["item"], r["system"]
             q = s["queries"].setdefault(r["item"], {"ms": [], "rows": r["rows"], "executions": [], "answer": (
-                answered or TimingVerdicts()).of(r["workload"], r["tier"], r["regime"], r["item"], r["system"])})
+                answered or TimingVerdicts()).of(*asked), "types": (answered or TimingVerdicts()).types(*asked)})
             q["executions"].append((r["run"], r["repeat"]))
             q["_cache"] = r.get("cache") or "-"
             if r["ms"]:
@@ -387,6 +388,9 @@ def verdicts(summary: dict[str, dict], ran: dict | None = None) -> dict[str, dic
         answers = "differ: " + ",".join(differ) if differ else ("match" if same else "none compared")
         if untimed:
             answers += "; not timed: " + "; ".join(f"{q} {', '.join(why)}" for q, why in untimed.items())
+        if types := sorted({f"{q_['types']} ({who})" for who, side in (("nrese", nrese), (system, s))
+                            for q_ in side["queries"].values() if q_.get("types")}):
+            answers += "; " + ", ".join(types)
         alone = [q for q, ours_ in nrese["queries"].items() if q not in shared and ours_.get("answer") == UNCHECKED]
         if alone:
             answers += f"; NRESE's {UNCHECKED}, no reference answered: {','.join(alone)}"

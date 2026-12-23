@@ -55,7 +55,7 @@ ROOT = Path(__file__).resolve().parents[3]  # the checkout: the containers' name
 EXPLICIT_ONLY = {"anzograph"}
 IMAGE_LABEL = "owlrs.built-from"  # a suite-built image's context and its tree id (receipts: images)
 SOURCE_LABEL = "owlrs.source-commit"  # the source commit an image built from a checkout compiled (images.sh)
-QUALIFIED_ANSWERS = {"ok", "deviates"}  # a cell's answers qualify when every query's verdict is one of these
+QUALIFIED_ANSWERS = {"ok", "integer-type", "deviates"}  # a cell's answers qualify when every query's verdict is one of these
 
 
 def arguments(argv: list[str]) -> argparse.Namespace:

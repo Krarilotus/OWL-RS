@@ -49,7 +49,7 @@ import statistics
 from pathlib import Path
 
 from . import hosts
-from .answers import TimingVerdicts, timed as answer_timed
+from .answers import INTEGER_TYPE, TimingVerdicts, timed as answer_timed
 from .cases import WHOLE_RUN, as_declared
 from .schema import one_view, read
 from .summary import Item, Pair, estimate, summarise
@@ -991,6 +991,9 @@ def compare_pairs(base: dict[tuple, Pair], new: dict[tuple, Pair], threshold: fl
                             + " and ".join(untimed))
                     totals["not comparable"] += 1
                     continue
+                if typed := [run for run, a in answer.items() if a == INTEGER_TYPE]:
+                    out.add("Answers and completeness", f"- {title}: {name}{label}: timed, with integers of another integer "
+                            f"type in the {' and '.join(typed)} run (answers.json)")
                 sb, sn = ib.estimate(), inn.estimate()
                 if not (sb and sn):
                     totals["not comparable"] += 1

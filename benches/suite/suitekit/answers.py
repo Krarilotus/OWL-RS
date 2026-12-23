@@ -27,7 +27,8 @@ is `ok` when confirmed (by the second reference or an adjudicated count), else `
 |---|---|
 | `ok` | the same answer as the reference's (`level`: `exact`, `value` or `division`, below); `strict_match` says whether the terms are also the same as written |
 | `wrong` | the values differ: the system's answer is wrong (the reference is checked as above) |
-| `deviates` | the same values only across datatypes (`cross-type`), or a COUNT not typed `xsd:integer`: reported, not timed, not disqualifying |
+| `integer-type` | the same answer, but for integers in another integer type (`integer`: `xsd:int` for `xsd:integer`): timed, the types named beside every verdict and ratio drawn from it |
+| `deviates` | the same values only across other datatypes (`cross-type`), or a COUNT in no integer type: reported, not timed, not disqualifying |
 | `incomplete` | no answer: an error, a timeout, not JSON, not captured; or no reference answered |
 | `unchecked` | answered, not compared: an answer past the recorder's cap (NRESE_ANSWER_CAP_MB) |
 | `unsupported` | the system can't run the query (the suite skipped the pair, or the system says so) |
@@ -36,10 +37,10 @@ is `ok` when confirmed (by the second reference or an adjudicated count), else `
 
 A group's verdict is its worst system's, in that order of precedence (PRECEDENCE, the one list
 every report reads): `wrong` (naming whose), `unqualified`, `deviates`, `incomplete`,
-`unchecked`, `unsupported`, then `ok`. One deviating system never disqualifies the others.
+`unchecked`, `unsupported`, `integer-type`, then `ok`. One deviating system never disqualifies the others.
 
-**The levels** (the same datatype and value counts as the same
-answer for timing; a numeric match across types is diagnostic only; only wrong answers
+**The levels** (the same value in the same datatype, or in another integer type, counts as the same
+answer for timing; any other numeric match across types is diagnostic only; only wrong answers
 disqualify), each binding at the first that holds and the answer at its worst:
 
 | Level | Holds when |
@@ -47,10 +48,11 @@ disqualify), each binding at the first that holds and the answer at its worst:
 | `exact` | the RDF terms are identical |
 | `value` | the same datatype IRI and the same value in its value space: integers and decimals exactly, doubles and floats by IEEE value, booleans `1`/`true`, plain literals as `xsd:string`, language tags case-insensitively; other datatypes as written |
 | `division` | a computed decimal division (AVG, `/`) equal to its exact quotient (an oracle, by row) rounded half-even or truncated at its own last digit; fewer than 18 significant digits is a note (F&O 3.1 §4.2's SHOULD), not a fault. Without an oracle a difference there is `unqualified`: no output length, scale or tolerance qualifies it; it is `wrong` where the two results' own digits rule out one quotient. Only an `xsd:decimal` result: a division's double or float is compared by value |
+| `integer` | the same integers, each in `xsd:integer` or a type derived from it, not everywhere the same one: `integer-type` |
 | `cross-type` | the same numbers across datatypes: `deviates` |
 
-A COUNT's variable must be `xsd:integer` (SPARQL 1.1 §18.5.1.2), whatever the reference says:
-otherwise the answer is at best `deviates`, and no reference. The order compared:
+A COUNT's variable must be `xsd:integer` (SPARQL 1.1 §18.5.1.2), whatever the reference says: otherwise the answer is
+at best `integer-type` (in a type derived from it) or `deviates`, and no reference. The order compared:
 
 | Query | Compared as |
 |---|---|
@@ -80,6 +82,7 @@ INTEGER = XSD + "integer"
 DECIMAL_TYPES = {XSD + t for t in (
     "decimal", "integer", "int", "long", "short", "byte", "nonNegativeInteger", "positiveInteger",
     "nonPositiveInteger", "negativeInteger", "unsignedLong", "unsignedInt", "unsignedShort", "unsignedByte")}
+INTEGER_TYPES = DECIMAL_TYPES - {XSD + "decimal"}  # xsd:integer and the types derived from it
 FLOAT_TYPES = {XSD + "double", XSD + "float"}
 
 ORDERED = re.compile(r"\bORDER\s+BY\b", re.I)
@@ -89,12 +92,13 @@ UNSUPPORTED = re.compile(r"unsupported|not supported|not implemented", re.I)
 # An answer nobody checked: one past the recorder's cap (its verdict), or, as timing reads it,
 # one incomplete because no reference answered.
 UNCHECKED = "unchecked"
+INTEGER_TYPE = "integer-type"  # the same answer but for the types of its integers, which its note names
 # The verdicts, worst first: a group's verdict is its worst system's. Every report reads them
 # from here.
-PRECEDENCE = ("wrong", "unqualified", "deviates", "incomplete", UNCHECKED, "unsupported", "reference", "ok")
+PRECEDENCE = ("wrong", "unqualified", "deviates", "incomplete", UNCHECKED, "unsupported", INTEGER_TYPE, "reference", "ok")
 # Those a group names its systems for.
-FAULTS = PRECEDENCE[:PRECEDENCE.index("reference")]
-# The only ones whose time a report takes: the reference's answer and one shown to be it. No
+FAULTS = PRECEDENCE[:PRECEDENCE.index(INTEGER_TYPE)]
+# The only ones whose time a report takes: the reference's answer and one shown to be it, integer types aside. No
 # other is (a capture that failed after the timed runs included: incomplete; one past the
 # cap: unchecked), nor a name this module doesn't know (answers.json before 12 Oct: match,
 # mismatch).
@@ -173,6 +177,11 @@ class TimingVerdicts:
         if item == "*" or item.startswith("clients-") or (workload, tier, regime, system) not in self.scopes:
             return None
         return MISSING
+
+    def types(self, workload: str, tier: str, regime: str, item: str, system: str) -> str:
+        """The integer types an answer has for others (`xsd:int for xsd:integer`), to stand beside its time; "" without."""
+        found = self.by_query.get((workload, tier, regime, item, system)) or {}
+        return found.get("note", "") if found.get("verdict") == INTEGER_TYPE else ""
 
     def verdicts(self) -> dict[tuple, str]:
         """Every query's verdict as timing reads it, by (workload, tier, regime, result id, system)."""
@@ -258,6 +267,13 @@ def value_key(term: dict) -> tuple:
     return (kind, term.get("value"))
 
 
+def integer_key(term: dict) -> tuple:
+    """A term by its datatype and value, an integer by its value in any integer type: the `integer` level."""
+    key = value_key(term)
+    whole = term.get("datatype") in INTEGER_TYPES and re.fullmatch(r"\s*[+-]?\d+\s*", term.get("value", ""))
+    return ("number", INTEGER, key[2]) if whole else key
+
+
 def cross_key(term: dict) -> tuple:
     """A term by its value across numeric datatypes: the `cross-type` level, diagnostic only."""
     value = number(term)
@@ -313,10 +329,20 @@ def operators(query: str) -> dict[str, str]:
     return out
 
 
-def count_faults(answer: Answer, ops: dict[str, str]) -> list[str]:
-    """The COUNT variables an answer gives in another datatype than xsd:integer."""
+def count_faults(answer: Answer, ops: dict[str, str], allowed=frozenset({INTEGER})) -> list[str]:
+    """The COUNT variables an answer gives in another datatype than xsd:integer (or those ALLOWED)."""
     return sorted({f"?{v} {short(t.get('datatype'))}" for row in answer.rows for v, t in row.items()
-                   if ops.get(v) == "count" and t.get("datatype") != INTEGER})
+                   if ops.get(v) == "count" and t.get("datatype") not in allowed})
+
+
+def integer_types(answer: Answer, reference: Answer, ops: dict[str, str]) -> str:
+    """The integer types an answer gives for the reference's, or for a COUNT's xsd:integer: `xsd:int for xsd:integer`."""
+    theirs, found = datatypes(reference), set()
+    for v, types in datatypes(answer).items():
+        mine, asked = ({t for t in side if t.replace("xsd:", XSD) in INTEGER_TYPES} for side in (types, theirs.get(v, ())))
+        asked = {short(INTEGER)} if ops.get(v) == "count" else asked
+        found |= {f"{t} for {'/'.join(sorted(asked - mine or asked))}" for t in mine - asked}
+    return ", ".join(sorted(found)) or "integer types differ from row to row"
 
 
 def division_holds(term: dict, quotient: Fraction) -> tuple[bool, str]:
@@ -484,7 +510,8 @@ def compare(answer: Answer, reference: Answer, order: str = "bag", limit: int | 
     faults = count_faults(answer, ops)
     strict = agrees(strict_key)
     value = strict or agrees(value_key)
-    cross = value or agrees(cross_key)
+    integers = value or agrees(integer_key)
+    cross = integers or agrees(cross_key)
     level, note = ("exact" if strict else "value") if value else None, ""
     mine, theirs = datatypes(answer), datatypes(reference)
     differing = "; ".join(f"?{v} {', '.join(sorted(mine.get(v, {})))} for {', '.join(sorted(theirs.get(v, {})))}"
@@ -505,12 +532,14 @@ def compare(answer: Answer, reference: Answer, order: str = "bag", limit: int | 
                 f"{what} without an exact oracle: no output length, scale or tolerance qualifies it", *why]))
         if not held:
             return result("wrong", None, False, False, note)
-        cross, value = True, agrees(value_key, division)
+        cross, value, integers = True, agrees(value_key, division), agrees(integer_key, division)
         level = "division" if value else None
     if value and not faults:
         if level == "value":
             note = note or "terms differ as written"
         return result("ok", level, strict, True, note)
+    if integers and not count_faults(answer, ops, INTEGER_TYPES):
+        return result(INTEGER_TYPE, "integer", strict, True, "; ".join(n for n in (integer_types(answer, reference, ops), note) if n))
     if cross:
         why += [f"datatypes differ: {differing}"] if differing and not value else []
         return result("deviates", "cross-type", strict, False, "; ".join(why + ([note] if note else [])))
@@ -579,11 +608,13 @@ def known_term(known) -> dict:
 
 
 def same_value(term: dict, known) -> str | None:
-    """A term against a known value: `value` (same datatype and value), `cross-type` (the same
-    number in another datatype: deviates) or None."""
+    """A term against a known value: `value` (same datatype and value), `integer-type` (the same integer in another
+    integer type), `cross-type` (the same number in another datatype: deviates) or None."""
     expected = known_term(known)
     if value_key(term) == value_key(expected):
         return "value"
+    if integer_key(term) == integer_key(expected):
+        return INTEGER_TYPE
     return "cross-type" if cross_key(term) == cross_key(expected) else None
 
 
@@ -621,7 +652,7 @@ class Recorder:
         return out
 
     def holds(self, item: tuple, answer: Answer) -> tuple[str | None, bool, str]:
-        """How an answer stands to the oracle: (`holds`, `contradicts`, `deviates` (the known
+        """How an answer stands to the oracle: (`holds`, `contradicts`, `integer-type`, `deviates` (the known
         value only across datatypes), or None without an oracle; decisive, whether that settles
         the whole answer; a note)."""
         known = self.oracle(item)
@@ -635,6 +666,8 @@ class Recorder:
                 else f"{len(answer.rows)} rows"
             if level == "value":
                 return "holds", True, ""
+            if level == INTEGER_TYPE:
+                return INTEGER_TYPE, True, f"{short(cells[0].get('datatype'))} for xsd:integer"
             if level == "cross-type":
                 return "deviates", True, f"{got} for the known {known['value']} ({short(known_term(known['value']).get('datatype'))})"
             return "contradicts", True, f"{got} for the known value {known['value']}"
@@ -754,7 +787,7 @@ class Recorder:
         if differ:
             return None, None, f"{system}'s captures differ among themselves"
         state, _, note = self.holds(item, first)
-        if state in ("contradicts", "deviates"):
+        if state in ("contradicts", "deviates", INTEGER_TYPE):
             return None, None, f"{system}'s answer {state} the known answer: {note}"
         faults = count_faults(first, self.operators.get(item) or {})
         if faults:
@@ -783,7 +816,7 @@ class Recorder:
             # A limit is confirmed on the pools, which both references answered in full.
             mine, theirs = (pool, other_pool) if order == "limit" else (answer, other)
             check = compare(theirs, mine, "bag" if order == "limit" else order, ops=self.operators.get(item))
-            if check["verdict"] == "ok":
+            if check["verdict"] in ("ok", INTEGER_TYPE):
                 out["confirmed"] = second
             else:
                 out["dispute"] = f"the references {system} and {second} disagree ({check['note']}): adjudicate"
@@ -826,9 +859,9 @@ class Recorder:
                 return entry(UNCHECKED, errors)
             return entry("unsupported" if UNSUPPORTED.search(errors) else "incomplete", errors)
         held = [h for h, _ in results]
-        for state, verdict in (("contradicts", "wrong"), ("deviates", "deviates")):
+        for state, verdict in (("contradicts", "wrong"), ("deviates", "deviates"), (INTEGER_TYPE, INTEGER_TYPE)):
             if any(s == state for s, _, _ in held):
-                return entry(verdict, next(note for s, _, note in held if s == state), False, False)
+                return entry(verdict, next(note for s, _, note in held if s == state), False, verdict == INTEGER_TYPE)
         if reference["system"] is None:
             why = reference["why"]
             if held and all(s == "holds" for s, _, _ in held):
@@ -891,7 +924,7 @@ class Recorder:
             whose = {kind: sorted(s for s, v in systems.items() if v["verdict"] == kind
                                   and not v["note"].startswith("no reference"))
                      for kind in FAULTS}
-            strict = {s: v["note"] for s, v in systems.items() if v["verdict"] == "ok" and v["strict_match"] is False}
+            strict = {s: v["note"] for s, v in systems.items() if v["verdict"] in ("ok", INTEGER_TYPE) and v["strict_match"] is False}
             items = sorted({f"{v['tier']}/{v['query']}" for v in members})
             out.append(dict(group=items[0], items=items, regime=key[0], data=list(key[1]),
                             query_sha256=members[0]["query_sha256"], order=members[0]["order"],
