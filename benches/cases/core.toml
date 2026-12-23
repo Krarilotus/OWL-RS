@@ -2084,7 +2084,7 @@ data = "vectors items=200000 dim=64 kinds=10"
 queries = "@vectors"
 args = ["--runs", "300", "--prepare-vector-graph", "64:cosine"]
 metric = "sum_p50_ms"
-check = { "recall" = ">= 0.9" }
+check = { "recall" = ">= 0.9", "recall_worst" = ">= 0.7" }
 route = {}
 cap_gb = 6
 systems = []

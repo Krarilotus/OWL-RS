@@ -1375,12 +1375,13 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
                     if errors:
                         # No recall without every answer. A refusal is named as one below; any other
                         # error fails the run, as the perf lab's exit did before it went on past one.
-                        result["_unanswered"] = {"recall": f"not answered: {', '.join(sorted(errors))}"}
+                        result["_unanswered"] = dict.fromkeys(("recall", "recall_worst"),
+                                                              f"not answered: {', '.join(sorted(errors))}")
                         if failed := sorted(errors.keys() - refused_queries(result).keys()):
                             record["status"] = "failed"
                             record["notes"] += [f"{q}: {errors[q]}" for q in failed]
                     else:
-                        result["recall"] = vector_recall(case, expect)
+                        result.update(vector_recall(case, expect))
                 if case.get("queries") == "@cache-log":
                     result["log"] = {"answers": log_answers(result)}
                 if whole:
@@ -2227,15 +2228,17 @@ def case_manifest(catalog: list[dict], root: Path = ROOT) -> dict:
                 for i in invocation_plan(c)] for c in catalog}}
 
 
-def vector_recall(case: dict, expect: dict) -> float:
-    found = 0
+def vector_recall(case: dict, expect: dict) -> dict[str, float]:
+    """The share of the true nearest the five queries found together (`recall`), and the worst query's own
+    (`recall_worst`): one that lost half of its answers hides in the first."""
+    found = []
     for q in range(5):
         path = SCRATCH / "results" / case["name"] / f"knn-{q}.out"
         if not path.exists():
-            return 0.0
+            return {"recall": 0.0, "recall_worst": 0.0}
         got = {m.group(1) for m in re.finditer(r"(item\d+)>", path.read_text(encoding="utf-8"))}
-        found += len(got & set(expect[f"nearest_{q}"]))
-    return found / 50.0
+        found.append(len(got & set(expect[f"nearest_{q}"])))
+    return {"recall": sum(found) / 50.0, "recall_worst": min(found) / 10.0}
 
 
 # --- run -------------------------------------------------------------------------------------

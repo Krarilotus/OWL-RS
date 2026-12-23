@@ -101,6 +101,8 @@ Paths in a perf-lab result: `reason.inferred`, `reason.rounds`, `reason.p50_ms`,
 - `answers.QUERY`: a digest of the query's whole answer as it is written, in its order. For a
   query whose `ORDER BY` fixes one answer: a tie it leaves open would make a legal answer wrong.
   Writing it runs the query once more after its timed runs.
+- `recall`, `recall_worst`: of a vector case, the share of the true nearest its five queries found, and
+  the worst query's own. Read from the answers each side's perf lab writes.
 - `log.answers`: a digest of a replayed log (`@cache-log`): every entry's rows and, of a one-row
   answer, its value. Both are reported anyway, so the check runs nothing more; the content of the
   longer answers is not in it.
