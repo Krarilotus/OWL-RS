@@ -1883,9 +1883,19 @@ mod tests {
         );
         assert_eq!(removal.unwrap(), super::Removal::Pending);
         drop(catalog);
-        crate::metadata::tests::FAIL_DIR_SYNC.set(true);
-        drop(on_disk(dir.path()));
-        let catalog = on_disk(dir.path());
+        // A start, the repositories' directory unsyncable, the default store's not: as in the
+        // server, that store's inferences are in line before the catalogue opens.
+        let start = || {
+            crate::metadata::tests::FAIL_DIR_SYNC.set(false);
+            let store = crate::StoreService::new(crate::StoreConfig::on_disk(dir.path())).unwrap();
+            let rules = nrese_reasoner::ReasonerConfig::default();
+            store.settle_inferences(&rules).unwrap();
+            crate::metadata::tests::FAIL_DIR_SYNC.set(true);
+            super::Catalog::open(store, nrese_reasoner::ReasonerService::new(rules)).unwrap()
+        };
+        // Two starts with the folder unsyncable: neither sees a mark.
+        drop(start());
+        let catalog = start();
         let recreated = catalog.create("probe", RepositorySettings::default());
         crate::metadata::tests::FAIL_DIR_SYNC.set(false);
         assert!(
