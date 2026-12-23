@@ -23,7 +23,7 @@
 # MODE stack (LIST empty): the same job on the same hosts, running scripts/check.sh stack (the stack
 # guard in the release profile) in place of windows (windows-job.ps1's TIER argument). Never a merge gate.
 # NRESE_GATE_BORROW: the gate may run in the host's other lane when its own is taken (gate-job.sh); a
-# landing's job isn't told, so it waits for its own.
+# landing's or main's job isn't told (gate-key.sh may_borrow), so it waits for its own.
 # NRESE_GATE_HOSTS: only these hosts. It follows the job and reads its result: valid only when it
 # is for TREE, LIST_HASH, this tier and IDENTITY (the toolchain and the flags,
 # scripts/lib/gate-key.sh) and left no tracked file changed; for windows also only when the suite
@@ -141,6 +141,8 @@ class=""
 if { [ "$mode" = push ] || [ "$mode" = windows ]; } && landing_ref "${NRESE_PUSH_REF:-}"; then
   class=merge-gate
 fi
+own_lane=""
+may_borrow "${NRESE_PUSH_REF:-}" || own_lane=1
 # A list longer than a step carries well within the fleet's 64 KB request is made on the host from
 # BASE..COMMIT, under git's defaults whatever the host's configuration (renames, their limit,
 # quoting, order); gate-job.sh checks it against LIST_HASH as it checks a list sent whole.
@@ -202,7 +204,7 @@ gate() {
     for var in NRESE_TARGET_CPU RUSTFLAGS NRESE_W3C_OPTIONAL NRESE_GATE_BUDGET_GB; do
       [ -z "${!var:-}" ] || echo "$var = $(q "${!var}")"
     done
-    [ -n "$class" ] || [ -z "${NRESE_GATE_BORROW:-}" ] || echo "NRESE_GATE_BORROW = $(q "$NRESE_GATE_BORROW")"
+    [ -z "${NRESE_GATE_BORROW:-}" ] || [ -n "$own_lane" ] || echo "NRESE_GATE_BORROW = $(q "$NRESE_GATE_BORROW")"
     echo '[requires]'
     echo "os = $(q "$os")"
     echo "cores = $cores"
@@ -235,9 +237,9 @@ gate() {
   # its summary with every step at 0; a failure needs the job failed, exit 1 and a step that
   # failed. Anything else, or a record of another job, host or attempt, or (windows) of a run under
   # another Python runtime than the declared one, is no verdict.
-  verdict=$(python - "$out" "$mode" "$tree" "$list_hash" "$identity" "${NRESE_W3C_OPTIONAL:+1}"       "$fleet_state" "$fleet_id" "$fleet_host" "$(dirname "$out")/attempt" "$runtime" "$class" << 'EOF'
+  verdict=$(python - "$out" "$mode" "$tree" "$list_hash" "$identity" "${NRESE_W3C_OPTIONAL:+1}"       "$fleet_state" "$fleet_id" "$fleet_host" "$(dirname "$out")/attempt" "$runtime" "$own_lane" << 'EOF'
 import json, sys
-path, mode, tree, list_hash, identity, w3c, state, job, host, attempt_file, runtime, lands = sys.argv[1:13]
+path, mode, tree, list_hash, identity, w3c, state, job, host, attempt_file, runtime, own_lane = sys.argv[1:13]
 r = json.load(open(path, encoding="utf-8"))
 try:
     attempt = open(attempt_file, encoding="utf-8").read().strip()
@@ -246,7 +248,7 @@ except OSError:
 want = {"tier": mode, "tree": tree, "list_hash": list_hash, "identity": identity,
         "w3c_optional": bool(w3c), "tracked_changes": "", "job": job, "fleet_host": host,
         "attempt": attempt, "summary": True, "runtime": runtime or None}
-if lands:  # never on a borrowed lane's result (gate-key.sh)
+if own_lane:  # never on a borrowed lane's result
     want["lane"] = None
 wrong = [f"{k} {r.get(k)!r}, not {v!r}" for k, v in want.items() if r.get(k) != v]
 steps = r.get("steps") or []
