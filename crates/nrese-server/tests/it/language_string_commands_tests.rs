@@ -205,3 +205,45 @@ fn a_store_main_wrote_is_converted_and_raised() -> Result<(), Box<dyn std::error
     assert_eq!(log_format(&data)?, "NRESEWL7");
     Ok(())
 }
+
+/// Spec (`docs/ops/server-setup.md`, upgrading): the first start over a store an earlier `main` wrote, with an
+/// old literal in its log, makes one commit that converts it and one rebuild of the inferences.
+/// The next start makes neither: the store is at the same revision, and what it records of its
+/// inferences isn't written again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upgrade_rebuilds_the_inferences_once_and_the_next_start_does_not()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::upgrade_tests::{Server, configure, copy_dir};
+    let dir = tempfile::tempdir()?;
+    let data = dir.path().join("data");
+    copy_dir(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/main-store/data"),
+        &data,
+    )?;
+    {
+        let engine = Engine::open(&data, EngineConfig::default())?;
+        let mut tx = engine.transaction();
+        let old = untagged("an old value", rdf::LANG_STRING);
+        let quad = Quad::new(iri("s"), iri("p"), old, GraphName::DefaultGraph);
+        assert!(assert_by_id(&mut tx, &quad));
+        tx.commit()?;
+    }
+    let (before, _) = held(&data)?;
+    let config = configure(dir.path(), &data)?;
+    let marker = || -> std::io::Result<_> {
+        let file = data.join("reasoning.state");
+        Ok((std::fs::read(&file)?, std::fs::metadata(&file)?.modified()?))
+    };
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        let server = Server::start(&config).await?;
+        let info: serde_json::Value = serde_json::from_str(&server.get("/dataset/info").await?)?;
+        seen.push((info["revision"].as_u64(), marker()?));
+    }
+    assert_eq!(seen[0].0, Some(before + 2), "a conversion and a rebuild");
+    assert_eq!(seen[1], seen[0], "the next start");
+    assert_eq!(log_format(&data)?, "NRESEWL7");
+    let (_, statements) = held(&data)?;
+    assert!(statements.contains(&"<urn:s> <urn:p> \"an old value\"".to_owned()));
+    Ok(())
+}

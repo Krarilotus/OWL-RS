@@ -42,7 +42,7 @@ pub mod witness;
 pub use durability::checkpoint::{check_checkpoint_format, image_revision};
 pub use durability::{
     DurabilityConfig, Judge, RESTORE_PENDING, RestoreReport, RestoreStop, StoreFormat, StoreLock,
-    SyncPolicy, WalDamage, check_unfinished_restore, place,
+    SyncPolicy, WalDamage, check_unfinished_restore, last_commit, place,
 };
 pub use engine::Certificate;
 pub use engine::{

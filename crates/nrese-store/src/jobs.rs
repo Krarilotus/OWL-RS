@@ -122,6 +122,7 @@ fn failure_report(progress: &LoadProgress) -> Option<serde_json::Value> {
     Some(serde_json::json!({
         "revision": revision,
         "load_effect": progress.load_effect(),
+        "repaired": { "count": progress.repaired() },
     }))
 }
 

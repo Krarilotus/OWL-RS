@@ -15,8 +15,6 @@ pub enum EngineError {
     Configuration(String),
     #[error("term {0:#x} is not known to the dictionary")]
     UnknownTerm(u64),
-    #[error("RDF-star triple terms are not supported by the engine")]
-    UnsupportedTerm,
     #[error("the write-ahead log failed earlier; reopen the engine to recover")]
     WalPoisoned,
     #[error("maintenance ended: {0}")]
@@ -64,6 +62,11 @@ pub enum EngineError {
     /// interned or written.
     #[error(transparent)]
     TermTooDeep(#[from] nrese_rdf::TermTooDeep),
+    /// A new statement's object that is or holds a literal of `rdf:langString` or
+    /// `rdf:dirLangString` without a language tag, which RDF doesn't have: refused before
+    /// anything of it was interned.
+    #[error("a literal of rdf:langString or rdf:dirLangString needs a language tag: {0}")]
+    UntaggedLanguageString(String),
     /// A local change of a read replica's content ([`crate::EngineConfig::replica`]),
     /// refused: a commit, a bulk load, a rematerialisation or new system vocabulary.
     #[error("a read replica takes no local write: its content comes only from its primary's log")]
@@ -73,4 +76,27 @@ pub enum EngineError {
     /// it was. Applying it again can't succeed; the replica starts again from an image.
     #[error("a replicated batch doesn't continue this engine's dictionary: {0}")]
     LogMismatch(String),
+}
+
+/// Refuses a new statement's `object` that is or holds an untagged language string
+/// ([`EngineError::UntaggedLanguageString`]).
+#[inline]
+pub(crate) fn check_tagged(object: nrese_rdf::TermRef<'_>) -> EngineResult<()> {
+    match object.holds_untagged() {
+        false => Ok(()),
+        true => Err(untagged(object)),
+    }
+}
+
+/// [`check_tagged`] for the infallible inserts, whose callers hand in none: a panic.
+#[inline]
+pub(crate) fn assert_tagged(object: nrese_rdf::TermRef<'_>) {
+    if object.holds_untagged() {
+        panic!("{}", untagged(object));
+    }
+}
+
+#[cold]
+fn untagged(object: nrese_rdf::TermRef<'_>) -> EngineError {
+    EngineError::UntaggedLanguageString(object.to_string().chars().take(300).collect())
 }

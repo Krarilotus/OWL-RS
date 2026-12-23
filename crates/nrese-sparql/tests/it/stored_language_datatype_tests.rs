@@ -1,9 +1,10 @@
 //! A store written by an earlier version may hold `"x"^^rdf:langString`, a literal RDF doesn't
 //! have (its datatype needs a language tag, RDF 1.2 Concepts §3.3). Nothing makes a new one
 //! ([`nrese_rdf::Datatype::new`]); one that is there is still answered as it was stored, in
-//! every results format, and can be deleted by a pattern.
+//! every results format, can be deleted by a pattern, and is written by an update as the plain
+//! string.
 
-use nrese_engine::{Engine, EngineConfig};
+use nrese_engine::{EncodedQuad, Engine, EngineConfig, QuadPattern, ReadModel, TermId};
 use nrese_rdf::vocab::rdf;
 use nrese_rdf::{Datatype, GraphName, Literal, NamedNode, NamedNodeRef, Quad, Term};
 use nrese_sparql::{
@@ -36,7 +37,15 @@ fn engine() -> Engine {
     for (i, value) in values.into_iter().enumerate() {
         let subject = NamedNode::new_unchecked(format!("urn:s{i}"));
         let property = NamedNode::new_unchecked("urn:p");
-        tx.insert(Quad::new(subject, property, value, GraphName::DefaultGraph).as_ref());
+        let quad = Quad::new(subject, property, value, GraphName::DefaultGraph);
+        // As an earlier version stored it: a new statement's insert takes no such literal.
+        let by_id = EncodedQuad {
+            subject: tx.intern(quad.subject.as_ref().into()),
+            predicate: tx.intern(quad.predicate.as_ref().into()),
+            object: tx.intern(quad.object.as_ref()),
+            graph: TermId::DEFAULT_GRAPH,
+        };
+        tx.insert_encoded(by_id);
     }
     tx.commit().unwrap();
     engine
@@ -117,4 +126,86 @@ fn a_stored_literal_is_deleted_by_a_pattern() {
         .map(|row| row.unwrap().get("s").unwrap().to_string())
         .collect();
     assert_eq!(left, ["<urn:s1>", "<urn:s2>", "<urn:s3>"]);
+}
+
+/// The engine's statements in N-Quads, sorted.
+fn statements(engine: &Engine) -> Vec<String> {
+    let snapshot = engine.snapshot();
+    let mut statements: Vec<String> = snapshot
+        .quads_for_pattern_in(ReadModel::Asserted, &QuadPattern::all())
+        .map(|quad| snapshot.decode_quad(quad).unwrap().to_string())
+        .collect();
+    statements.sort_unstable();
+    statements
+}
+
+/// Spec: a value an `INSERT` template takes from a stored literal is a new statement's, so the
+/// one RDF doesn't have is written as the plain string, inside a triple term too; a tagged and a
+/// plain string as they are. The `DELETE` template beside it names the stored one: a value moved
+/// to another property leaves the old statement and loses none.
+#[test]
+fn an_update_writes_a_stored_literal_as_the_plain_string() {
+    let values = |property: &str| {
+        ["\"x\"", "\"x\"", "\"x\"", "\"x\"@en"]
+            .iter()
+            .enumerate()
+            .map(|(i, value)| match property {
+                "nested" => format!("<urn:s{i}> <urn:q> <<( <urn:s{i}> <urn:p> {value} )>>"),
+                property => format!("<urn:s{i}> <urn:{property}> {value}"),
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = statements(&engine());
+    for (update, kept, new) in [
+        (
+            "INSERT { ?s <urn:q> ?o } WHERE { ?s <urn:p> ?o }",
+            true,
+            "q",
+        ),
+        (
+            "DELETE { ?s <urn:p> ?o } INSERT { ?s <urn:q> ?o } WHERE { ?s <urn:p> ?o }",
+            false,
+            "q",
+        ),
+        (
+            "DELETE { ?s <urn:p> ?o } INSERT { ?s <urn:p> ?o } WHERE { ?s <urn:p> ?o }",
+            false,
+            "p",
+        ),
+        (
+            "INSERT { ?s <urn:q> <<( ?s <urn:p> ?o )>> } WHERE { ?s <urn:p> ?o }",
+            true,
+            "nested",
+        ),
+    ] {
+        let engine = engine();
+        let parsed = SparqlParser::new().parse_update(update).unwrap();
+        let mut tx = engine.transaction();
+        apply_update(&mut tx, &parsed, &UpdateOptions::default()).expect(update);
+        tx.commit().unwrap();
+        let mut expected = values(new);
+        if kept {
+            expected.extend(before.iter().cloned());
+        }
+        expected.sort_unstable();
+        assert_eq!(statements(&engine), expected, "{update}");
+    }
+}
+
+/// Spec: a `CONSTRUCT` template answers a stored literal as it is stored: it writes nothing.
+#[test]
+fn a_construct_answers_a_stored_literal_as_stored() {
+    let engine = engine();
+    let snapshot = engine.snapshot();
+    let query = SparqlParser::new()
+        .parse_query("CONSTRUCT { ?s <urn:p> ?o } WHERE { ?s <urn:p> ?o }")
+        .unwrap();
+    let QueryResults::Graph(triples) =
+        evaluate_query(&snapshot, &query, &QueryOptions::default()).unwrap()
+    else {
+        panic!("a graph")
+    };
+    let mut answered: Vec<String> = triples.map(|triple| triple.unwrap().to_string()).collect();
+    answered.sort_unstable();
+    assert_eq!(answered, statements(&engine));
 }

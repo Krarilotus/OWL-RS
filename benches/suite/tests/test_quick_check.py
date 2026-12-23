@@ -725,9 +725,8 @@ def real_cargo():
     return cargo if sysroot.returncode == 0 and cargo.is_file() else None
 
 
-@unittest.skipUnless(BASH and shutil.which("flock"), "the gate job runs on Linux fleet hosts (flock)")
-class QuickGateJob(fixture.Repo):
-    """scripts/lib/gate-job.sh mode quick on its host, with stand-ins for its tools (as test_push_gate's
+class GateHost(fixture.Repo):
+    """A fleet host scripts/lib/gate-job.sh runs on, with stand-ins for its tools (as test_push_gate's
     GateJob). Each job runs in a process group of its own, stopped with its tree at the test's end."""
 
     HOST = "host-a"
@@ -790,14 +789,17 @@ class QuickGateJob(fixture.Repo):
         (self.repo / "scripts/lib/gate-tools.txt").write_text(
             f"cargo-nextest {version}\ncargo-nextest-linux {version} {archive_sum} {exe_sum}\ncargo-deny 0.20.2\n")
 
-    def start(self, mode, **env):
-        """gate-job.sh MODE, started in a process group of its own."""
+    def start(self, mode, files=(), **env):
+        """gate-job.sh MODE for the list FILES, started in a process group of its own."""
         self.jobs += 1
         out = self.root / f"out-{self.jobs}"
         out.mkdir()
         log = open(self.root / f"job-{self.jobs}.log", "w")
+        listed = out / "list"
+        listed.write_text("".join(f"{f}\n" for f in files))
         job = subprocess.Popen(
-            [BASH, "scripts/lib/gate-job.sh", mode, self.sent, self.empty, "--"], cwd=self.repo, stdout=log,
+            [BASH, "scripts/lib/gate-job.sh", mode, self.sent, self.git(self.repo, "hash-object", str(listed)), "--", *files],
+            cwd=self.repo, stdout=log,
             stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True,
             env={**self.env, "FLEET_OUT": str(out), "NRESE_GATE_CACHE": str(self.cache), "SEEN": str(self.seen),
                  "HOME": str(self.root), "PATH": f"{self.stubs}:{os.environ['PATH']}", "NRESE_GATE_CC": "cc",
@@ -837,9 +839,9 @@ class QuickGateJob(fixture.Repo):
             time.sleep(0.05)
         return path.exists()
 
-    def test_it_runs_and_ends_while_a_push_gate_holds_its_lock(self):
-        # Spec (design §3): a quick check never waits behind a push gate's lock.
-        holder = subprocess.Popen(["flock", str(self.cache / "lock"), "cat"], stdin=subprocess.PIPE,
+    def locked(self, lock):
+        """LOCK, held by a stand-in gate until the returned call (or the test's end); that gate's process."""
+        holder = subprocess.Popen(["flock", str(lock), "cat"], stdin=subprocess.PIPE,
                                   stdout=subprocess.DEVNULL, start_new_session=True)
 
         def release():
@@ -851,9 +853,19 @@ class QuickGateJob(fixture.Repo):
                 holder.wait(timeout=10)
         self.addCleanup(release)
         deadline = time.monotonic() + 10
-        while subprocess.run(["flock", "-n", str(self.cache / "lock"), "true"]).returncode == 0:
-            self.assertLess(time.monotonic(), deadline, "the stand-in push gate didn't take its lock")
+        while subprocess.run(["flock", "-n", str(lock), "true"]).returncode == 0:
+            self.assertLess(time.monotonic(), deadline, "the stand-in gate didn't take its lock")
             time.sleep(0.05)
+        return release, holder
+
+
+@unittest.skipUnless(BASH and shutil.which("flock"), "the gate job runs on Linux fleet hosts (flock)")
+class QuickGateJob(GateHost):
+    """scripts/lib/gate-job.sh mode quick on its host."""
+
+    def test_it_runs_and_ends_while_a_push_gate_holds_its_lock(self):
+        # Spec (design §3): a quick check never waits behind a push gate's lock.
+        _, holder = self.locked(self.cache / "lock")
         job = self.start("quick")
         code = self.ended(job)
         self.assertEqual((code, "target" in self.said("quick"), holder.poll()), (0, True, None),
@@ -882,6 +894,20 @@ class QuickGateJob(fixture.Repo):
         self.run_job("quick", NRESE_HOST_CACHE_GB="0")
         self.assertEqual(([p for p in pushed if not p.exists()], stale[1].exists()), ([], False),
                          "SPEC quick-sweeps-its-own: quick's sweep, over budget")
+
+    def test_a_sweep_takes_a_tool_by_its_age_alone_and_a_build_folder_for_the_budget_too(self):
+        # Spec (23 Dec 2026: a gate's sweep, over its budget, took the console's Node from under a job that used it):
+        # over the budget a build folder used a day ago goes; a Node and a Python unused for 8 days stay, a binary used
+        # a day ago too, and go after 14 days, the binary after 7. One a job takes (suite_python_entry, as gate_node and suite_python do) counts as used then.
+        days = {"target-1": 1, "node-8": 8, "py-8": 8, "bin-1": 1, "node-15": 15, "py-15": 15, "bin-8": 8, "node-taken": 15}
+        for name, unused in days.items():
+            (self.cache / name).mkdir()
+            (self.cache / name / ".last-used").write_text(str(int(time.time()) - unused * 86400))
+        subprocess.run([BASH, "-c", '. scripts/lib/suite-python.sh; there() { [ -d "$1" ]; }; suite_python_entry "$1" there false',
+                        "-", str(self.cache / "node-taken")], cwd=self.repo, check=True, env=self.env, timeout=30)
+        self.run_job("push", NRESE_HOST_CACHE_GB="0")
+        self.assertEqual(sorted(n for n in days if (self.cache / n).exists()), ["bin-1", "node-8", "node-taken", "py-8"],
+                         "SPEC tools-by-age")
 
     def test_each_job_runs_the_nextest_its_checkout_pins(self):
         # Spec (review r1, 2): two jobs pinning different cargo-nextest versions, the second installing

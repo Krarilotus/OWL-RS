@@ -14,7 +14,8 @@ use nrese_rdf_io::{RdfFormat, RdfParseError};
 use sha2::{Digest, Sha256};
 
 use crate::error::{StoreError, StoreResult};
-use crate::rdf_io::{BlankNodes, each_payload_quad, stored_graph_ref, write_quads};
+use crate::rdf_io::{each_backup_quad, stored_graph_ref, write_quads};
+use crate::repairs::{Repaired, Repairs};
 
 /// The closing comment of an export, before its checksum's 64 hex digits.
 pub const DIGEST_PREFIX: &str = "# nrese-sha256 ";
@@ -59,7 +60,12 @@ pub struct DatasetRestoreReport {
     pub format: DatasetBackupFormat,
     pub checksum_sha256: String,
     pub revision: u64,
+    /// The payload's statements, as many as its export counted: `merged` of them were the
+    /// same as another one, and the dataset holds the other `quad_count`.
+    pub read: u64,
+    pub merged: u64,
     pub quad_count: u64,
+    pub repaired: Repaired,
     pub replaced_existing: bool,
     /// The payload's closing checksum comment was there and matched; `false`: it had none.
     pub checksum_verified: bool,
@@ -160,12 +166,13 @@ pub(crate) fn apply_restore(
     let replaced_existing = !tx.is_empty();
     // The pending changes' growth is charged before it happens (D16-039).
     tx.remove_matching(&QuadPattern::all())?;
-    each_payload_quad(
+    let (mut read, repairs) = (0, Repairs::default());
+    each_backup_quad(
         request.format.rdf_format(),
-        None,
         &request.payload,
-        BlankNodes::Fresh,
+        &repairs,
         |quad| {
+            read += 1;
             tx.try_insert(QuadRef::new(
                 quad.subject,
                 quad.predicate,
@@ -175,11 +182,15 @@ pub(crate) fn apply_restore(
             Ok(())
         },
     )?;
+    let quad_count = tx.len_in(ReadModel::Asserted);
     Ok(DatasetRestoreReport {
         format: request.format,
         checksum_sha256: sha256_hex(&request.payload),
         revision: 0,
-        quad_count: tx.len_in(ReadModel::Asserted),
+        read,
+        merged: read - quad_count,
+        quad_count,
+        repaired: repairs.finish(),
         replaced_existing,
         checksum_verified,
     })

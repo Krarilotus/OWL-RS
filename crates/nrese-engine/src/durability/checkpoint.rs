@@ -101,10 +101,16 @@ const INTEGERS_IN_DICTIONARY: u64 = 1;
 /// Flags bit: the dictionary's keys are compressed (format 11).
 const COMPRESSED_KEYS: u64 = 2;
 /// Flags bit (format 13): a section stands before the commit time, `bytes | their count u64`. No
-/// version writes one yet. It may hold only what a reader can do without: this one skips it.
+/// version writes one yet. It may hold only what a reader can do without: this one skips it and
+/// checks nothing by it, so it protects nothing before a reader checks it.
 const SECTION: u64 = 4;
 const MAGIC_V5: &[u8; 8] = b"NRESECK5";
 const MAGIC_V4: &[u8; 8] = b"NRESECK4";
+/// The formats the loader reads that keep no commit time: all but [`MAGIC`] and
+/// [`MAGIC_RAISED`] ([`newest_time`]).
+const UNTIMED: [&[u8; 8]; 8] = [
+    MAGIC_V11, MAGIC_V10, MAGIC_V9, MAGIC_V8, MAGIC_V7, MAGIC_V6, MAGIC_V5, MAGIC_V4,
+];
 /// Magic prefix shared by every checkpoint format version.
 const FAMILY: &[u8; 7] = b"NRESECK";
 /// The file writer's buffer.
@@ -154,21 +160,37 @@ pub fn check_checkpoint_format(path: &Path) -> EngineResult<()> {
         std::io::Read::read_exact(&mut file, &mut rest)?;
     }
     let flags = u64::from_le_bytes(rest[8..].try_into().expect("8 bytes")); // after the revision
-    let read = [
-        MAGIC,
-        MAGIC_RAISED,
-        MAGIC_V11,
-        MAGIC_V10,
-        MAGIC_V9,
-        MAGIC_V8,
-        MAGIC_V7,
-        MAGIC_V6,
-    ];
-    let known = read.contains(&&magic) || [MAGIC_V5, MAGIC_V4].contains(&&magic);
+    let known = [MAGIC, MAGIC_RAISED].contains(&&magic) || UNTIMED.contains(&&magic);
     match known && flags & !known_flags(true, true) == 0 {
         true => Ok(()),
         false => Err(EngineError::UnsupportedFormat(path.to_path_buf())),
     }
+}
+
+/// The newest checkpoint in `dir`: its revision and, where its format keeps it and it is known,
+/// its last commit's time ([`times_of`]), read from its magic and its last bytes alone.
+pub(crate) fn newest_time(dir: &Path) -> EngineResult<Option<(u64, Option<u64>)>> {
+    let Some((revision, path)) = list(dir)?.pop() else {
+        return Ok(None);
+    };
+    let mut file = File::open(&path)?;
+    let (mut magic, mut word) = ([0; 8], [0; 8]);
+    std::io::Read::read_exact(&mut file, &mut magic)?;
+    match &magic {
+        known if known == MAGIC || known == MAGIC_RAISED => {}
+        known if UNTIMED.contains(&known) => return Ok(Some((revision, None))),
+        newer if newer.starts_with(FAMILY) => return Err(EngineError::UnsupportedFormat(path)),
+        _ => {
+            return Err(EngineError::Corruption(format!(
+                "{}: bad magic",
+                path.display()
+            )));
+        }
+    }
+    // The body ends in the times, then the CRC.
+    file.seek(std::io::SeekFrom::End(-12))?;
+    std::io::Read::read_exact(&mut file, &mut word)?;
+    Ok(Some((revision, times_of(u64::from_le_bytes(word)).0)))
 }
 
 fn list(dir: &Path) -> EngineResult<Vec<(u64, PathBuf)>> {
