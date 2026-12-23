@@ -2672,7 +2672,7 @@ impl StoreService {
         at: Revision<'_>,
         cache: Option<&mut Vec<u8>>,
     ) -> Claim {
-        let route = match ql {
+        let route = || match ql {
             Some(ql) => Some(ql.completeness.clone()),
             None => self.status_without_dl_at(prepared, at),
         };
@@ -2680,7 +2680,7 @@ impl StoreService {
             at,
             Evidence::Query {
                 prepared,
-                route,
+                route: &route,
                 rewritten: ql.is_some(),
                 cache,
             },
@@ -2688,8 +2688,8 @@ impl StoreService {
     }
 
     /// The one composition of a read's status (T3), on the snapshot `at` it read, after the
-    /// status of its `route` (the closure's, the QL report's or the bounds'), each step only
-    /// taking away. A read of a version no one vouched for, or of an unpublished one passed
+    /// status of its `route` (the closure's, the QL report's or the bounds'; asked for only
+    /// where the read's rests on it), each step only taking away. A read of a version no one vouched for, or of an unpublished one passed
     /// as committed, is `not-certified`: `None` only where the version carries no
     /// certificate, no reasoner was ever registered on the store (clearing the rules
     /// doesn't count) and the inferred stack is empty. Pending
@@ -2701,7 +2701,7 @@ impl StoreService {
         &self,
         prepared: &PreparedQuery,
         at: Revision<'_>,
-        route: Option<nrese_sparql::Completeness>,
+        route: impl FnOnce() -> Option<nrese_sparql::Completeness>,
     ) -> Option<nrese_sparql::Completeness> {
         let snapshot = at.snapshot();
         if prepared.inference_scope.is_some() {
@@ -2718,7 +2718,7 @@ impl StoreService {
             let bare = Certificate::bare(snapshot, ever);
             return (!bare).then(nrese_sparql::Completeness::not_certified);
         };
-        let mut status = route?;
+        let mut status = route()?;
         let source = if certificate.dl { "dl" } else { "transaction" };
         if let Revision::Pending { deletes, .. } = at {
             // Under `owl2-dl` a pending read has no DL bounds whatever its dataset; it reads the
