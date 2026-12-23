@@ -293,6 +293,12 @@ impl DirectResults<'_> {
         // Each distinct id's bytes, written once when `CACHED`: where they lie in `buffer`,
         // which only grows while this cache lives.
         let mut cache: IdMap<(u32, u32)> = IdMap::default();
+        // The keys of many cells are found once; of few, each where it is written, without a
+        // list of them.
+        let found: Vec<&[u8]> = match CACHED && json {
+            true => (0..width).map(|column| keys.key(column)).collect(),
+            false => Vec::new(),
+        };
         self.snapshot.with_views(|view| {
             for row in rows {
                 if json {
@@ -302,8 +308,8 @@ impl DirectResults<'_> {
                     buffer.push(b'{');
                 }
                 let mut first = true;
-                for column in 0..width {
-                    let id = table.get(row, column);
+                for (column, ids) in table.columns()[..width].iter().enumerate() {
+                    let id = ids[row];
                     if json {
                         // Unbound variables are left out of the binding object.
                         if id == UNDEF {
@@ -321,7 +327,10 @@ impl DirectResults<'_> {
                         continue;
                     }
                     if json {
-                        buffer.extend_from_slice(keys.key(column));
+                        buffer.extend_from_slice(match CACHED {
+                            true => found[column],
+                            false => keys.key(column),
+                        });
                     }
                     if CACHED {
                         if let Some(&(start, end)) = cache.get(&id) {
