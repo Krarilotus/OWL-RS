@@ -1,16 +1,19 @@
 use super::*;
 use crate::{DeltaPlanner, ReadScope, SparqlQueryRequest, UpdateContext};
 use nrese_engine::{QuadPattern, ReadModel, TermId, Transaction};
-use nrese_rdf::{GraphName, Quad, vocab::owl};
+use nrese_rdf::{GraphName, Quad};
 use nrese_rdf_io::{RdfFormat, RdfParser};
 use nrese_sparql::{GraphAccess, GraphPatterns};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "../../nrese-reasoner/src/tests/ontology_generator.rs"]
 mod generator;
 
 #[path = "prepare_fixed_edits.rs"]
 mod fixed;
+
+#[path = "prepare_history_tests.rs"]
+mod history;
 
 #[derive(Clone, Debug, Default)]
 struct Edit {
@@ -46,7 +49,7 @@ impl DeltaPlanner for Edit {
 }
 
 fn parse(data: &str) -> Vec<Quad> {
-    const NS: &str = "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>";
+    const NS: &str = "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>";
     let input = format!("{PREFIX} {NS}\n{data}");
     RdfParser::from_format(RdfFormat::TriG)
         .for_reader(input.as_bytes())
@@ -54,25 +57,56 @@ fn parse(data: &str) -> Vec<Quad> {
         .collect()
 }
 
+/// How a store keeps `owl:sameAs` (`reasoner.equality`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Equality {
+    Replicate,
+    Representatives,
+    Compact,
+}
+
+/// A store that gave its first ids to `names`, holding `edit` past the gates, its reasoner
+/// registered and its inferences rebuilt. On disk the ids of `names` outlive a restart only if `edit`
+/// writes something: a commit that changes nothing isn't logged.
 fn fill(
     config: StoreConfig,
+    names: &[nrese_rdf::Term],
     edit: &Edit,
-    rules: &nrese_reasoner::RuleProgram,
+    reasoner: &Arc<ReasonerService>,
 ) -> Arc<StoreService> {
     let store = Arc::new(StoreService::new(config).unwrap());
-    let mut tx = store.engine().transaction();
-    edit.change(&mut tx);
-    tx.commit().unwrap();
-    store.rematerialise(rules).unwrap();
+    let tx = store.engine().transaction();
+    for name in names {
+        tx.intern(name.as_ref());
+    }
+    drop(tx);
+    drop(MutationPipeline::new(store.clone(), reasoner.clone()));
+    let rules = reasoner.config().materialised_program().unwrap();
+    follow(&store, edit, &rules);
     store
 }
 
-fn inferred(store: &StoreService) -> BTreeSet<String> {
+/// The inferred statements, each by its text.
+fn inferred(store: &StoreService) -> BTreeMap<String, Quad> {
+    let (statements, unwritable) = rows(store, ReadModel::Inferred);
+    assert_eq!(unwritable, 0, "inferred rows that RDF can't write");
+    statements
+}
+
+/// The statements of `model`, each by its text, and how many more rows the store shows that RDF
+/// can't write (a literal as subject).
+fn rows(store: &StoreService, model: ReadModel) -> (BTreeMap<String, Quad>, usize) {
     let snapshot = store.engine().snapshot();
-    snapshot
-        .quads_for_pattern_in(ReadModel::Inferred, &QuadPattern::all())
-        .map(|quad| snapshot.decode_quad(quad).unwrap().to_string())
-        .collect()
+    let mut unwritable = 0;
+    let statements = snapshot
+        .quads_for_pattern_in(model, &QuadPattern::all())
+        .filter_map(|quad| {
+            let quad = snapshot.decode_quad(quad);
+            unwritable += usize::from(quad.is_none());
+            quad.map(|quad| (quad.to_string(), quad))
+        })
+        .collect();
+    (statements, unwritable)
 }
 
 /// The settled verdict on an edit: the store materialised before and after it, and their
@@ -87,17 +121,28 @@ enum Settled {
     /// that did not have it equal to one in an old violation of the same rule. The semantics
     /// page does not yet say whether such a commit is consistent, so the oracle takes no side.
     Unresolved,
+    /// None is seen to be new, but one could be hidden. A clash of a list axiom (all disjoint
+    /// classes or properties, all different) is reported without the two members that clash, so one
+    /// that stood before the edit looks the same as another the edit adds beside it. The oracle
+    /// takes no side where such a clash stands before and after and something holds after the edit
+    /// that did not hold before: without that, no clash can be new. This goes once a clash is
+    /// reported with its facts.
+    PairNotNamed,
 }
 
 /// The settled verdict on `edit` over `store`; nothing is committed.
 fn settled(store: &StoreService, edit: &Edit, rules: &nrese_reasoner::RuleProgram) -> Settled {
     let mut tx = store.engine().transaction();
-    let program = crate::reasoning::Program::compile(rules, &|term| tx.intern(term))
+    let rules = store.program(rules.clone());
+    let program = crate::reasoning::Program::compile(&rules, &|term| tx.intern(term))
         .hiding_unnamed_classes(true)
         .unwrap()
         .by_representatives(store.config().equality_by_representatives)
         .storing_representatives(store.config().equality_compact);
-    let same_as = tx.intern(owl::SAME_AS.into());
+    // Only where the rules do equality does an `owl:sameAs` make two terms one: the semantics page
+    // (docs/spec/reasoning-semantics.md, "Modes") gives `owl2-ql` no equality rule, so there a
+    // clash of one term is not yet a clash of the other.
+    let same_as = program.rules().equality.map(TermId::from_raw);
     let before = crate::reasoning::materialise(&program, tx.base());
     let was = equality_classes(tx.base(), &before.inferred, same_as);
     edit.change(&mut tx);
@@ -115,6 +160,7 @@ fn settled(store: &StoreService, edit: &Edit, rules: &nrese_reasoner::RuleProgra
         .flat_map(|(name, old)| members(old, &was).into_iter().map(move |m| (name, m)))
         .collect();
     let mut verdict = Settled::Accept;
+    let mut pair_not_named = false;
     for (name, binding) in after.violations.iter() {
         let now = members(binding, &is);
         let old = now
@@ -122,6 +168,7 @@ fn settled(store: &StoreService, edit: &Edit, rules: &nrese_reasoner::RuleProgra
             .filter(|m| held.contains(&(name, m.to_vec())))
             .count();
         if old == now.len() {
+            pair_not_named |= matches!(name, "cax-adc" | "prp-adp" | "eq-diff2" | "eq-diff3");
             continue;
         }
         if old == 0 {
@@ -129,7 +176,26 @@ fn settled(store: &StoreService, edit: &Edit, rules: &nrese_reasoner::RuleProgra
         }
         verdict = Settled::Unresolved;
     }
+    if verdict == Settled::Accept && pair_not_named {
+        let was = holding(tx.base(), &before.inferred);
+        if !holding(&pending, &after.inferred).is_subset(&was) {
+            return Settled::PairNotNamed;
+        }
+    }
     verdict
+}
+
+/// What holds in a state: the statements asserted in any graph and those `inferred` from them.
+fn holding(
+    snapshot: &nrese_engine::Snapshot,
+    inferred: &[nrese_engine::EncodedTriple],
+) -> BTreeSet<[u64; 3]> {
+    snapshot
+        .quads_for_pattern_in(ReadModel::Asserted, &QuadPattern::all())
+        .map(nrese_engine::EncodedTriple::from)
+        .chain(inferred.iter().copied())
+        .map(|fact| [fact.subject, fact.predicate, fact.object].map(TermId::raw))
+        .collect()
 }
 
 /// An equality class's members, as term ids.
@@ -159,13 +225,14 @@ fn follow(store: &StoreService, edit: &Edit, rules: &nrese_reasoner::RuleProgram
 
 /// Each term's equality class, its members: a union over the `owl:sameAs` statements asserted in
 /// `snapshot` and those of `inferred`, the closure the oracle materialised from them itself, so
-/// never the writers' stored closure. Literals stand in the generator only as cardinality
+/// never the writers' stored closure. With no `same_as` (the rules do no equality) every term is a
+/// class of its own. Literals stand in the generator only as cardinality
 /// constants, so no binding names one, and their equality (a value's two spellings) is out of
 /// this helper's scope.
 fn equality_classes(
     snapshot: &nrese_engine::Snapshot,
     inferred: &[nrese_engine::EncodedTriple],
-    same_as: TermId,
+    same_as: Option<TermId>,
 ) -> impl Fn(u64) -> Members + use<> {
     let mut up = std::collections::BTreeMap::<u64, u64>::new();
     let find = |up: &std::collections::BTreeMap<u64, u64>, mut id: u64| {
@@ -174,14 +241,15 @@ fn equality_classes(
         }
         id
     };
-    let pattern = QuadPattern {
+    let pattern = same_as.map(|same_as| QuadPattern {
         predicate: Some(same_as),
         ..QuadPattern::all()
-    };
-    let asserted = (snapshot.quads_for_pattern_in(ReadModel::Asserted, &pattern))
+    });
+    let asserted = (pattern.iter())
+        .flat_map(|pattern| snapshot.quads_for_pattern_in(ReadModel::Asserted, pattern))
         .map(|quad| (quad.subject, quad.object));
     let derived = (inferred.iter())
-        .filter(|triple| triple.predicate == same_as)
+        .filter(|triple| Some(triple.predicate) == same_as)
         .map(|triple| (triple.subject, triple.object));
     let mut seen = Members::new();
     for (subject, object) in asserted.chain(derived) {
@@ -222,7 +290,9 @@ fn replay(
 /// is not compared, only printed.
 fn compared(edit: &Edit, writers: [bool; 3], verdict: Settled) {
     match verdict {
-        Settled::Unresolved => eprintln!("prepared-writes step unresolved: writers {writers:?}"),
+        Settled::Unresolved | Settled::PairNotNamed => {
+            eprintln!("prepared-writes step unresolved: writers {writers:?}")
+        }
         _ => {
             eprintln!("prepared-writes step compared");
             assert_eq!(writers, [verdict == Settled::Accept; 3], "{edit:?}");
@@ -240,10 +310,51 @@ fn replay_judged(
     judge: impl Fn(&Edit, [bool; 3], Settled),
     finish: impl Fn(&StoreService),
 ) {
+    let equality = match compact {
+        true => Equality::Compact,
+        false => Equality::Representatives,
+    };
+    let steps = edits.into_iter().map(|edit| (edit, true));
+    run_steps(&reasoner, equality, &[], &setup, steps, |step| {
+        let Step { edit, accepted, .. } = *step;
+        assert_eq!(accepted, [accepted[0]; 3], "the writers differ: {edit:?}");
+        judge(edit, accepted, step.verdict);
+        let expected = inferred(step.oracle);
+        for store in step.writers {
+            assert_eq!(inferred(store), expected, "{edit:?}");
+            finish(store);
+        }
+        true
+    });
+}
+
+/// A step of a history: its edit given to the warm, cold and reopened writers, and the oracle,
+/// which followed the warm writer's verdict and was rebuilt.
+struct Step<'a> {
+    edit: &'a Edit,
+    accepted: [bool; 3],
+    verdict: Settled,
+    writers: [&'a StoreService; 3],
+    oracle: &'a StoreService,
+    /// Whether the oracle's store held a clash before the edit.
+    clashed: bool,
+}
+
+/// `steps` through the three writers and the oracle, until `judge` says to stop. The reopened
+/// writer restarts before each step that says so. Every store gives its first ids to `names`.
+fn run_steps(
+    reasoner: &Arc<ReasonerService>,
+    equality: Equality,
+    names: &[nrese_rdf::Term],
+    setup: &Edit,
+    steps: impl IntoIterator<Item = (Edit, bool)>,
+    mut judge: impl FnMut(&Step<'_>) -> bool,
+) {
     let dir = tempfile::tempdir().unwrap();
     let config = StoreConfig {
         hide_unnamed_classes: true,
-        equality_compact: compact,
+        equality_by_representatives: equality != Equality::Replicate,
+        equality_compact: equality == Equality::Compact,
         ..StoreConfig::in_memory()
     };
     let disk = StoreConfig {
@@ -252,43 +363,79 @@ fn replay_judged(
         ..config.clone()
     };
     let rules = reasoner.config().materialised_program().unwrap();
-    let warm = MutationPipeline::new(fill(config.clone(), &setup, &rules), reasoner.clone())
-        .prepare_from_start();
+    let warm = MutationPipeline::new(
+        fill(config.clone(), names, setup, reasoner),
+        reasoner.clone(),
+    )
+    .prepare_from_start();
     ready(&warm);
-    let cold = fill(config.clone(), &setup, &rules);
-    let oracle = fill(config, &setup, &rules);
-    drop(fill(disk.clone(), &setup, &rules));
+    let cold = fill(config.clone(), names, setup, reasoner);
+    let oracle = fill(config, names, setup, reasoner);
+    drop(fill(disk.clone(), names, setup, reasoner));
     let worker = rayon::ThreadPoolBuilder::new()
         .num_threads(1)
         .build()
         .unwrap();
-    let mut previous = std::sync::Weak::<StoreService>::new();
-    for edit in edits {
-        until(|| previous.strong_count() == 0);
-        let store = Arc::new(StoreService::new(disk.clone()).unwrap());
-        previous = Arc::downgrade(&store);
-        let reopened = MutationPipeline::new(store, reasoner.clone()).prepare_from_start();
-        ready(&reopened);
-        let verdict = settled(&oracle, &edit, &rules);
+    let mut open: Option<Arc<MutationPipeline>> = None;
+    for (edit, restart) in steps {
+        if restart && let Some(writer) = open.take() {
+            let closed = Arc::downgrade(writer.store());
+            drop(writer);
+            until(|| closed.strong_count() == 0);
+        }
+        let reopened = &*open.get_or_insert_with(|| {
+            let store = Arc::new(StoreService::new(disk.clone()).unwrap());
+            let writer = MutationPipeline::new(store, reasoner.clone()).prepare_from_start();
+            ready(&writer);
+            writer
+        });
+        let clashed = (oracle.reasoning_state()).is_some_and(|state| state.violations > 0);
+        let mut verdict = settled(&oracle, &edit, &rules);
+        if reasoner.config().mode().is_dl()
+            && matches!(verdict, Settled::Accept | Settled::PairNotNamed)
+            && breaks_dl(&oracle, &edit)
+        {
+            verdict = Settled::Refuse;
+        }
         let cold_writer = MutationPipeline::new(cold.clone(), reasoner.clone());
-        let writers = [
+        let accepted = [
             run_edit(&warm, &edit),
             worker.install(|| run_edit(&cold_writer, &edit)),
-            run_edit(&reopened, &edit),
+            run_edit(reopened, &edit),
         ];
-        assert_eq!(writers, [writers[0]; 3], "the writers differ: {edit:?}");
-        judge(&edit, writers, verdict);
         // The oracle's store follows the writers' verdict, which a judged step has checked; on
         // an unresolved step only to keep the replay's state beside theirs.
-        if writers[0] {
+        if accepted[0] {
             follow(&oracle, &edit, &rules);
         }
-        let expected = inferred(&oracle);
-        for store in [warm.store(), &cold, reopened.store()] {
-            assert_eq!(inferred(store), expected, "{edit:?}");
-            finish(store);
+        let step = Step {
+            edit: &edit,
+            accepted,
+            verdict,
+            writers: [warm.store(), &cold, reopened.store()],
+            oracle: &oracle,
+            clashed,
+        };
+        if !judge(&step) {
+            return;
         }
     }
+}
+
+/// Whether `edit` makes data that OWL 2 DL finds consistent, or can't decide, inconsistent: both
+/// states read and checked whole. Nothing is committed.
+fn breaks_dl(store: &StoreService, edit: &Edit) -> bool {
+    use crate::dl::{Verdict, consistency, gate, source};
+    let treatments = &store.config().dl.treatments;
+    let budget = gate::budget(store, None, &store.envelope(None));
+    let clashes = |ontology: nrese_owl::Ontology| {
+        consistency::check(&ontology, &budget).verdict == Verdict::Inconsistent
+    };
+    let mut tx = store.engine().transaction();
+    source::intern_vocabulary(&tx);
+    edit.change(&mut tx);
+    clashes(source::read_pending(&tx, treatments, &|| false).unwrap())
+        && !clashes(source::read_snapshot(tx.base(), treatments, &|| false).unwrap())
 }
 
 /// Spec: the warm, cold and reopened writers agree with each other, give the settled verdict
@@ -297,13 +444,15 @@ fn replay_judged(
 #[test]
 fn prepared_writes_replay_seeded_histories_against_rematerialisation() {
     for seed in [0, 4, 9] {
-        replay_history(generator::rng(0x2545_F491_4F6C_DD1D ^ seed));
+        let (setup, edits) = seeded_edits(seed);
+        replay(rl(), false, setup, edits, |_| {});
     }
 }
 
 /// A random ontology's statements, some of them set up, then four edits each inserting and removing
-/// some, replayed through the three writers against the settled verdict.
-fn replay_history(mut next: impl FnMut(usize) -> usize) {
+/// some.
+fn seeded_edits(seed: u64) -> (Edit, Vec<Edit>) {
+    let mut next = generator::rng(0x2545_F491_4F6C_DD1D ^ seed);
     let text = generator::random_ontology(&mut next).join(" .\n") + " .";
     let pool: Vec<_> = parse(&text);
     let mut active: BTreeSet<_> = (0..pool.len()).filter(|_| next(10) < 7).collect();
@@ -311,22 +460,29 @@ fn replay_history(mut next: impl FnMut(usize) -> usize) {
         insert: active.iter().map(|&i| pool[i].clone()).collect(),
         ..Edit::default()
     };
-    let edits = (0..4).map(|_| {
-        let mut edit = Edit::default();
-        for (index, quad) in pool.iter().enumerate() {
-            if active.contains(&index) {
-                if next(6) == 0 {
-                    edit.remove.push(quad.clone());
-                    active.remove(&index);
-                }
-            } else if next(4) == 0 {
-                edit.insert.push(quad.clone());
-                active.insert(index);
+    let edits = (0..4).map(|_| toggled(&pool, &mut active, &mut next));
+    (setup, edits.collect())
+}
+
+/// An edit that removes some of `pool`'s `active` statements and inserts some of the others.
+fn toggled(
+    pool: &[Quad],
+    active: &mut BTreeSet<usize>,
+    next: &mut impl FnMut(usize) -> usize,
+) -> Edit {
+    let mut edit = Edit::default();
+    for (index, quad) in pool.iter().enumerate() {
+        if active.contains(&index) {
+            if next(6) == 0 {
+                edit.remove.push(quad.clone());
+                active.remove(&index);
             }
+        } else if next(4) == 0 {
+            edit.insert.push(quad.clone());
+            active.insert(index);
         }
-        edit
-    });
-    replay(rl(), false, setup, edits, |_| {});
+    }
+    edit
 }
 
 /// A witness's store and edit, by its name: the seed whose first failing step of the seeded test

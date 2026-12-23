@@ -4,7 +4,7 @@
 # after any timed measurement holding the host's quiet slot. A plain `docker build` runs its
 # compilers inside the daemon, where neither `nice` nor the client's limits reach them.
 #
-#   benches/sparql/images.sh millenniumdb [COMMIT]     (default: the Sparqloscope paper's ecbf6dd)
+#   benches/sparql/images.sh millenniumdb [COMMIT]     (default: the Dockerfile's MDB_COMMIT, release v1.1.1; the Sparqloscope paper's is ecbf6dd)
 #   benches/sparql/images.sh gcare                     G-CARE's estimators at d603d2b
 #   benches/sparql/images.sh export IMAGE DEST         an image for a host without Docker
 #   benches/sparql/images.sh unpack NAME.tar ROOTFS-DIR  there, for the rootfs runtime

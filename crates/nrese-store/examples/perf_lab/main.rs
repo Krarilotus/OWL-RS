@@ -6,8 +6,9 @@
 //!     [--timeout-s 120] [--only SUBSTRING] [--label NAME] [--json OUT] [--baseline JSON] \
 //!     [--explain] [--qerror] [--format tsv|json|xml|csv] [--shapes FILE]
 //!     [--shacl-report FILE] [--reason MODE]
-//!     [--rules FILE.n3] [--reason-runs 1] [--results DIR] [--routes] [--commits FILE]
-//!     [--readers 0] [--clients N --duration-s 10] [--threads N] [--export FILE]
+//!     [--rules FILE.n3] [--reason-runs 1] [--results DIR] [--routes]
+//!     [--commits FILE [--first-read]] [--readers 0] [--clients N --duration-s 10] [--threads N]
+//!     [--export FILE]
 //!     [--canonicalize FILE]... [--prepare-vector-graph DIM:METRIC] [--read-graphs IRI,...]
 //!     [--replication COMMITS:QUADS [--store DIR] [--replication-probe swap-one]]
 //!     [--held-views N,...] [--staggered-views VIEWS:ROWS]
@@ -66,8 +67,11 @@
 //!   and phases in the report). `--commits FILE` applies one SPARQL update per line as a
 //!   commit through the mutation pipeline, which maintains the closure, with `--readers N`
 //!   threads running the query set meanwhile; after the commits the closure is computed
-//!   afresh and must have the same size. `--clients N` runs the query set on N threads for
-//!   `--duration-s`. `--threads N` sizes the thread pool (1: single-threaded). `--export`
+//!   afresh and must have the same size. A commit that is refused ends them, its time apart
+//!   (`refused_ms`). With `--first-read` the thread that commits runs one query of the set right
+//!   after each commit, then the same once more, timed apart (`first_reads`): what a reader
+//!   waits for the new revision.
+//!   `--clients N` runs the query set on N threads for `--duration-s`. `--threads N` sizes the thread pool (1: single-threaded). `--export`
 //!   writes the store's statements, inferred ones included, as N-Triples (the closure the
 //!   stores without reasoning load). `--canonicalize` canonicalises blank nodes.
 //!   `--parse-turtle FILE` parses a Turtle file `--runs` times on one thread, nothing stored
@@ -459,6 +463,7 @@ struct Args {
     results: Option<PathBuf>,
     routes: bool,
     commits: Option<PathBuf>,
+    first_read: bool,
     readers: usize,
     clients: Vec<usize>,
     cache_bytes: usize,
@@ -492,7 +497,7 @@ struct Args {
     support_updates: Option<PathBuf>,
 }
 
-fn parse_args() -> Result<Args, String> {
+fn parse_args(raw: Vec<String>) -> Result<Args, String> {
     let mut args = Args {
         store: None,
         load: Vec::new(),
@@ -518,6 +523,7 @@ fn parse_args() -> Result<Args, String> {
         results: None,
         routes: false,
         commits: None,
+        first_read: false,
         readers: 0,
         clients: Vec::new(),
         cache_bytes: 0,
@@ -549,7 +555,7 @@ fn parse_args() -> Result<Args, String> {
         support_commits: None,
         support_updates: None,
     };
-    let mut it = std::env::args().skip(1);
+    let mut it = raw.into_iter();
     while let Some(flag) = it.next() {
         let mut value = || it.next().ok_or(format!("{flag} needs a value"));
         match flag.as_str() {
@@ -591,6 +597,7 @@ fn parse_args() -> Result<Args, String> {
             }
             "--routes" => args.routes = true,
             "--commits" => args.commits = Some(value()?.into()),
+            "--first-read" => args.first_read = true,
             "--readers" => {
                 args.readers = value()?.parse().map_err(|e| format!("--readers: {e}"))?
             }
@@ -1306,8 +1313,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(not(system_alloc))]
     // SAFETY: mimalloc's `mi_collect` may be called at any time, from any thread.
     nrese_engine::memory::set_release(|force| unsafe { libmimalloc_sys::mi_collect(force) });
-    let args =
-        parse_args().map_err(|e| format!("{e}\nsee the usage at the top of perf_lab/main.rs"))?;
+    let args = parse_args(raw)
+        .map_err(|e| format!("{e}\nsee the usage at the top of perf_lab/main.rs"))?;
     if let Some(bytes) = bytes_setting("NRESE_MAX_QUERY_MEMORY_BYTES")? {
         let _ = QUERY_MEMORY.set(bytes);
     }
@@ -1710,10 +1717,13 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
                 Arc::new(ReasonerService::new(reasoner.clone())),
             )
         });
-        report.sections.push((
-            "commits",
-            modes::commits(&pipeline, file, &texts, args.readers)?,
-        ));
+        report.sections.extend(modes::commits(
+            &pipeline,
+            file,
+            &texts,
+            args.readers,
+            args.first_read,
+        )?);
         if let Some(program) = &program {
             // The maintained closure against one computed afresh, both as stored: the
             // report's count is the closure handed to the engine, which in compact mode
@@ -1909,7 +1919,10 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
             _ => args.batch,
         };
         let m = measure(&store, text, args, batch);
-        if let Some(dir) = &args.results {
+        // A query without an answer has none to write: its error is reported below.
+        if let Some(dir) = &args.results
+            && m.error.is_none()
+        {
             write_results(&store, text, args, &dir.join(format!("{name}.out")))?;
         }
         if args.explain {
@@ -2022,6 +2035,34 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
         Err(unread) => println!("memory {unread}"),
     }
     Ok(())
+}
+
+/// A query set's run where one query has no answer (refused at its memory limit, or failed).
+#[cfg(test)]
+mod results_tests {
+    use super::{Report, parse_args, run};
+
+    #[test]
+    fn a_query_without_an_answer_ends_neither_the_run_nor_another_query_s_answer() {
+        let dir = std::env::temp_dir().join(format!("nrese-results-{}", std::process::id()));
+        let (queries, answers) = (dir.join("queries"), dir.join("answers"));
+        std::fs::create_dir_all(&queries).expect("a directory");
+        std::fs::write(queries.join("a-fails.rq"), "SELECT nothing").expect("written");
+        std::fs::write(queries.join("b-answers.rq"), "SELECT (7 AS ?n) {}").expect("written");
+        let path = |p: &std::path::Path| p.display().to_string();
+        let raw = ["--queries", &path(&queries), "--results", &path(&answers)];
+        let args = parse_args(raw.map(str::to_owned).to_vec()).expect("arguments");
+        let mut report = Report::default();
+        let ended = run(&args, &mut report).map_err(|e| e.to_string());
+        let written = |name: &str| std::fs::read_to_string(answers.join(name)).ok();
+        let (failed, answered) = (written("a-fails.out"), written("b-answers.out"));
+        std::fs::remove_dir_all(&dir).expect("removed");
+        assert_eq!(ended, Ok(()));
+        assert_eq!(report.queries.len(), 2, "both queries reported");
+        assert!(report.queries[0].contains("\"error\""));
+        assert_eq!(failed, None, "no answer, no file");
+        assert_eq!(answered.as_deref(), Some("?n\n7\n"));
+    }
 }
 
 /// The timeout of every timed run, by one thread for the whole process (benches/PROTOCOL.md §5;

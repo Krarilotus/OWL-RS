@@ -75,6 +75,19 @@ def bench_volume() -> str:
 TARGET_VOLUME = ns.name("target", ROOT)
 CARGO_VOLUME = ns.shared("cargo")
 OWNER = "fast"
+
+
+def target_mount() -> str:
+    """What the containers mount as /target: the directory of prebuilt binaries a job names
+    (NRESE_TARGET_VOLUME, absolute), as the suite's adapters take it (adapters.target_mount), so
+    one harness times any revision's build; else this checkout's own build volume. A volume name
+    from outside is refused: another job's name would be its build to time."""
+    given = os.environ.get("NRESE_TARGET_VOLUME", "")
+    if not given:
+        return TARGET_VOLUME
+    if not os.path.isabs(given):
+        raise SystemExit(f"NRESE_TARGET_VOLUME={given}: a directory of binaries (absolute), not a volume name")
+    return given
 # Its scratch in the shared fast volume.
 VOLUME_SCRATCH = f"/fast/scratch/{ns.name('scratch', ROOT)}"
 # The host lock under which shared fast data is made (generated or concatenated): one job at a time.
@@ -183,7 +196,21 @@ def files(script: str) -> subprocess.CompletedProcess:
     mounts = ["-v", f"{data_volume()}:/fast", "-v", f"{bench_volume()}:/data:ro"]
     if fast_inputs() is not None:
         mounts += ["-v", f"{host_path(fast_inputs())}:/inputs:ro"]
-    return docker(["run", "--rm", *mounts, "alpine", "sh", "-c", script])
+    return docker([*run_args(), "--rm", *mounts, "alpine", "sh", "-c", script])
+
+
+def run_args(name: str | None = None, memory: str | None = None, cpus: str | None = None) -> list[str]:
+    """`docker run` for every container fast.py and compete.py start: the suite's one launcher (ns.run_args).
+    In a fleet job declaring its containers, each carries the job's label and the declared memory and CPUs,
+    and a container asking another size is refused before it starts (the fleet would stop the step at it).
+    Under fast's quiet slot (its token in ENV), each is the measurement's own."""
+    token = {"NRESE_QUIET_TOKEN": ENV["NRESE_QUIET_TOKEN"]} if ENV.get("NRESE_QUIET_TOKEN") else {}
+    return ns.run_args(ROOT, OWNER, name, memory, environ={**os.environ, **token}, cpus=cpus)
+
+
+def cpus() -> str | None:
+    """Every measured container's CPUs, where a run gives all the same (DOCKER_CPUS, as the suite)."""
+    return os.environ.get("DOCKER_CPUS")
 
 
 def docker(args: list[str], timeout: float | None = None, capture: bool = True) -> subprocess.CompletedProcess:
@@ -198,20 +225,9 @@ def capped(gb: float) -> float:
     return min(gb, float(limit)) if limit else gb
 
 
-def quiet_label() -> list[str]:
-    """The quiet slot's token as a container label: the measurement's own containers."""
-    token = ENV.get("NRESE_QUIET_TOKEN") or os.environ.get("NRESE_QUIET_TOKEN")
-    labels = ["--label", f"nrese.quiet={token}"] if token else []
-    # A queue job's containers: its host's guard stops them with the job (the measurement queue before the fleet).
-    if os.environ.get("QUEUE_JOB"):
-        labels += ["--label", f"nrese.queue={os.environ['QUEUE_JOB']}"]
-    return labels
-
-
-def cpu_args() -> list[str]:
-    """`--cpus N` when a run gives every container the same CPUs (DOCKER_CPUS, as the suite)."""
-    cpus = os.environ.get("DOCKER_CPUS")
-    return ["--cpus", cpus] if cpus else []
+def queue_label() -> list[str]:
+    """A queue job's containers: its host's guard stops them with the job (the measurement queue before the fleet)."""
+    return ["--label", f"nrese.queue={os.environ['QUEUE_JOB']}"] if os.environ.get("QUEUE_JOB") else []
 
 
 @contextlib.contextmanager
@@ -381,9 +397,11 @@ def container(kind: str, cap_gb: float, command: list[str], env: dict | None = N
     SCRATCH.mkdir(parents=True, exist_ok=True)
     if runtime() == "native":
         return process(name, cap_gb, command, env, timeout, measured)
-    argv = ["run", "--rm", *ns.name_args(name, ROOT, OWNER), f"--memory={cap_gb}g", f"--memory-swap={cap_gb}g", *cpu_args(),
-            *quiet_label(),
-            "-v", f"{TARGET_VOLUME}:/target:ro", "-v", f"{data_volume()}:/fast",
+    memory, declared = f"{cap_gb}g", ns.declared_memory()
+    if not measured and declared and ns._bytes(memory) <= ns._bytes(declared):
+        memory = declared  # an unmeasured container's cap (a generator's) is a ceiling: a job's larger one is kept
+    argv = [*run_args(name, memory, cpus()), "--rm", *queue_label(),
+            "-v", f"{target_mount()}:/target:ro", "-v", f"{data_volume()}:/fast",
             "-v", f"{bench_volume()}:/data:ro", "-v", f"{host_path(ROOT)}:/src:ro",
             "-v", f"{host_path(SCRATCH)}:/out"]
     for key, value in (env or {}).items():
@@ -623,15 +641,15 @@ def build(args) -> int:
     if runtime() == "native":
         sys.exit("the native runtime builds nothing: a build host's binaries come in NRESE_FAST_BIN "
                  "(scripts/cargo-guarded.sh build --release --locked with the packages of fast.py BUILD)")
+    if os.environ.get("NRESE_TARGET_VOLUME"):
+        sys.exit("a named build (NRESE_TARGET_VOLUME) is timed as it is: fast.py builds nothing")
     pin_images([rust_image()])
     jobs =os.environ.get("CARGO_BUILD_JOBS", "4")
     cap = os.environ.get("NRESE_MEMORY_CAP_GB", "8")
     docker(ns.volume("create", TARGET_VOLUME, ROOT, OWNER))
     print(f"build volume {TARGET_VOLUME} (fast.py clean --build removes it)", flush=True)
     for packages in BUILD:
-        command = ["run", "--rm", *ns.name_args(ns.name("fast-build", ROOT), ROOT, OWNER),
-                   f"--memory={cap}g", f"--memory-swap={cap}g",
-                   f"--cpus={jobs}", "-v", f"{host_path(ROOT)}:/src:ro", "-v", f"{TARGET_VOLUME}:/target",
+        command = [*run_args(ns.name("fast-build", ROOT), f"{cap}g", jobs), "--rm", "-v", f"{host_path(ROOT)}:/src:ro", "-v", f"{TARGET_VOLUME}:/target",
                    "-v", f"{CARGO_VOLUME}:/usr/local/cargo/registry", "-e", "CARGO_TARGET_DIR=/target",
                    "-e", f"CARGO_BUILD_JOBS={jobs}", "-e", f"NRESE_MEMORY_CAP_GB={cap}", "-w", "/src", pinned(rust_image()),
                    "bash", "scripts/cargo-guarded.sh", "build", "--release", "--locked", "--quiet", *packages]
@@ -906,8 +924,9 @@ def ensure_data(spec: str) -> dict:
 
 @functools.cache
 def dl_image() -> str:
-    """The DL kit's reference image (benches/reasoning/dl), or its verified preserved alias here."""
-    return hosts.image("nrese-bench/dl-reference")
+    """The DL kit's reference image (benches/reasoning/dl), or its verified preserved alias here; the one a job
+    built for itself, where it names it (NRESE_DL_IMAGE)."""
+    return os.environ.get("NRESE_DL_IMAGE") or hosts.image("nrese-bench/dl-reference")
 
 
 def ensure_ore(name: str):
@@ -925,8 +944,8 @@ def ensure_ore(name: str):
     print(f"  converting {name} to N-Triples", flush=True)
     script = (f"mkdir -p /fast/ore && cp /ore/{name}.owl /fast/ore/{name}.owl && "
               f"printf '{name}\\tconvert\\tntriples\\t/fast/ore/{name}.owl\\n' > /fast/ore/{name}.manifest.tsv")
-    docker(["run", "--rm", "-v", f"{data_volume()}:/fast", "-v", f"{host_path(ore_dir())}:/ore:ro", "alpine", "sh", "-c", script])
-    docker(["run", "--rm", "--memory=10g", "-v", f"{data_volume()}:/fast", pinned(dl_image()), "batch",
+    docker([*run_args(), "--rm", "-v", f"{data_volume()}:/fast", "-v", f"{host_path(ore_dir())}:/ore:ro", "alpine", "sh", "-c", script])
+    docker([*run_args(memory="10g"), "--rm", "-v", f"{data_volume()}:/fast", pinned(dl_image()), "batch",
             f"/fast/ore/{name}.manifest.tsv", f"/fast/ore/{name}.results.tsv", "/fast/ore", "600"], timeout=900)
     files(f"rm -f /fast/ore/{name}.owl /fast/ore/{name}.manifest.tsv /fast/ore/{name}.results.tsv")
     if files(f"test -s {target}").returncode != 0:
@@ -1199,6 +1218,26 @@ def shacl_report_counts(text: str) -> dict[str, int] | None:
     return {"values": values, "paths": paths}
 
 
+def log_answers(result: dict) -> str | None:
+    """A replayed log's answers in one digest (`log.answers`): every entry's name, its rows and,
+    where it answers one row, its first value, as the perf lab reports them for any case, so that
+    checking them runs nothing more. None where an entry failed, or without --routes (no values)."""
+    queries = result.get("queries") or []
+    if not OPTIONS["routes"] or not queries or any("error" in q for q in queries):
+        return None
+    text = "".join(f"{q['name']}\t{q['rows']}\t{q.get('value', '')}\n" for q in queries)
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
+def refusals_unjudged(checks: list[dict], refused: dict) -> list[dict]:
+    """The checks, but a digest over the answer of a query refused at its memory limit unjudged (ok
+    None): there is no answer to be wrong. A refused query's own checks (`q.NAME...`) are left to
+    failing(). The run still fails for the refusal."""
+    unanswered = {f"answers.{name}" for name in refused} | ({"log.answers"} if refused else set())
+    return [{**c, "ok": None, "note": "not answered: refused at its memory limit"} if c["path"] in unanswered else c
+            for c in checks]
+
+
 def shacl_report_reading(path: Path) -> tuple[dict[str, int] | None, str]:
     """An invocation's SHACL report's counts (shacl_report_counts()), or None and why they're
     unknown: every way of not getting them (none written, not UTF-8, a failed read, not N-Triples
@@ -1262,7 +1301,12 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
         if "setup" in case:
             setup = ["/target/release/examples/perf_lab", *substitute(case["setup"], data, scratch)]
             script = f"rm -rf {scratch} && mkdir -p {scratch} && {' '.join(setup)} >/dev/null 2>&1 && "
-        if case.get("queries", "").startswith("@vectors"):
+        # A case that checks whole answers (`answers.NAME`) has each written, one more execution of the
+        # query after its timed ones; no other case does.
+        # The vector cases' recall is read from the written answers too.
+        whole = any(path.startswith("answers.") for path in case.get("check", {}))
+        vectors = case.get("queries", "").startswith("@vectors")
+        if whole or vectors:
             command += ["--results", f"/out/results/{case['name']}"]
         samples_runs = []
         code = 0
@@ -1299,6 +1343,8 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
                 reporting = ["--shacl-report", f"/out/{report_nt.name}"] if shapes else []
                 if shapes:
                     made.append(report_nt)
+                for old in (SCRATCH / "results" / case["name"]).glob("*.out") if whole or vectors else ():
+                    old.unlink()  # an earlier process's answers are never this one's
                 # The setup (a store on disk) runs once; each repeat is a fresh process opening it.
                 shell = fresh + (script if index == 0 else "") + " ".join(f"'{c}'" for c in [*command, *reporting, *entry])
                 code, _, err, w = container(name, case["cap_gb"], ["bash", "-c", shell], case.get("env"), timeout=timeout_s)
@@ -1322,17 +1368,32 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
                         result["shacl"].update(counts)
                 result["_sweep"] = " ".join(entry)
                 result["_page_cache"] = mode
-                if case.get("queries", "").startswith("@vectors") and code == 0:
-                    result["recall"] = vector_recall(case, expect)
+                if vectors and code == 0:
+                    errors = {q["name"]: str(q["error"])[:300] for q in result.get("queries") or [] if "error" in q}
+                    if errors:
+                        # No recall without every answer. A refusal is named as one below; any other
+                        # error fails the run, as the perf lab's exit did before it went on past one.
+                        result["_unanswered"] = {"recall": f"not answered: {', '.join(sorted(errors))}"}
+                        if failed := sorted(errors.keys() - refused_queries(result).keys()):
+                            record["status"] = "failed"
+                            record["notes"] += [f"{q}: {errors[q]}" for q in failed]
+                    else:
+                        result["recall"] = vector_recall(case, expect)
+                if case.get("queries") == "@cache-log":
+                    result["log"] = {"answers": log_answers(result)}
+                if whole:
+                    result["answers"] = {p.stem: file_digest(p)[:16]
+                                         for p in (SCRATCH / "results" / case["name"]).glob("*.out")}
                 observation = invocation_observation(case, result, err, identity)
                 if refused := refused_queries(result):
                     observation["refused"] = refused
                 observation["exit"] = code
-                observation["checks"] = [check(p, w, result, expect, alt_expect) for p, w in case.get("check", {}).items()]
+                observation["checks"] = refusals_unjudged([check(p, w, result, expect, alt_expect)
+                                                           for p, w in case.get("check", {}).items()], refused)
                 observation["routes"] = [route(p, w, result) for p, w in case.get("route", {}).items()]
                 observations.append(observation)
                 samples_runs.append(result)
-                if code != 0:
+                if code != 0 or record["status"] == "failed":
                     break
         finally:
             for report_nt in made:  # only the paths this measurement named, each its own invocation's
@@ -1506,6 +1567,7 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
         for observation in observations:
             record["cache_peaks"].setdefault(observation["identity"]["cache"], []).append(observation["peak_mib"])
     record["checks"] = [check(path, want, result, expect, alt_expect) for path, want in case.get("check", {}).items()]
+    record["checks"] = refusals_unjudged(record["checks"], observations[-1].get("refused", {}) if observations else {})
     if record["status"] == NOT_ANSWERED or (tool == "endpoint-classify" and "taxonomy_equal" not in result):
         # No answer to judge: its checks are neither right nor wrong (an observation's judged ones stay).
         record["checks"] = [{**c, "ok": None, "note": "not answered"} for c in record["checks"]]
@@ -1870,6 +1932,8 @@ def check(path: str, want, result: dict, expect: dict, alt_expect: dict) -> dict
              else expected)
     if got is None and path in (result.get("_unreadable") or {}):  # its source couldn't be read: fails
         return {"path": path, "expected": shown, "got": None, "ok": False, "note": result["_unreadable"][path]}
+    if got is None and path in (result.get("_unanswered") or {}):  # no answer to judge: neither right nor wrong
+        return {"path": path, "expected": shown, "got": None, "ok": None, "note": result["_unanswered"][path]}
     if got is None and not OPTIONS["routes"]:
         # A perf lab without --routes reports no query's value, status or operators: such a
         # check is unchecked (ok None), not a wrong answer; its rows still are checked.

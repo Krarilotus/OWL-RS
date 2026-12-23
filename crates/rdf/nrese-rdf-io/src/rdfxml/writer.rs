@@ -14,10 +14,10 @@
 
 use std::io;
 
-use nrese_rdf::vocab::xsd;
+use nrese_rdf::vocab::{rdf, xsd};
 use nrese_rdf::{NamedNodeRef, NamedOrBlankNode, NamedOrBlankNodeRef, QuadRef, TermRef};
 
-const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+const RDF: &str = rdf::NAMESPACE;
 const ITS: &str = "http://www.w3.org/2005/11/its";
 
 pub(crate) struct RdfXmlWriter {
