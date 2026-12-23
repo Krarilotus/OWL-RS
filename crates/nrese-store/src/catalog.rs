@@ -1366,6 +1366,12 @@ impl Catalog {
         }
         if let Some(root) = &self.root {
             let dir = root.join(id);
+            // The directory is gone, its store not yet: the last request that holds it ends it.
+            if !dir.exists() && nrese_engine::StoreLock::held_here(&dir) {
+                return Err(CatalogError::Conflict(format!(
+                    "repository '{id}' is still being removed (a request holds its store); try again later"
+                )));
+            }
             // An earlier removal of the id may have unlinked its tombstone without making that
             // durable, in this run or one before it (a restart doesn't make it durable): a crash
             // could bring it back, and the next start would reclaim the new repository. A sync

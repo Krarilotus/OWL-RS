@@ -1245,7 +1245,9 @@ pub fn signature_within(o: &ReadView, poll: &mut Poll<'_>) -> Result<Signature, 
 }
 
 /// The names `o` puns (OWL 2 Structural Specification §5.9): each read both as a named
-/// individual and as a class or a property ([`Signature::names`]). Theorem PR1 (OWL 2
+/// individual and as a class or a property ([`Signature::names`]), and the blank nodes read
+/// both as an individual and as the description of one
+/// ([`crate::mapping::OntologyData::described_individuals`]). Theorem PR1 (OWL 2
 /// Profiles §4.3) needs none, and an equality the RL rules carry to such a name (eq-rep-p,
 /// eq-rep-o) equates the class or property, which the Direct Semantics doesn't. Sorted.
 pub fn punned(o: &ReadView) -> Vec<Term> {
@@ -1255,7 +1257,12 @@ pub fn punned(o: &ReadView) -> Vec<Term> {
 /// [`punned`], its walks polled by `poll`.
 fn punned_within(o: &ReadView, poll: &mut Poll<'_>) -> Result<Vec<Term>, Stop> {
     let names = signature_within(o, poll)?.names;
-    o.named_individuals_within(&|t| names.contains(&t), poll)
+    let mut punned = o.named_individuals_within(&|t| names.contains(&t), poll)?;
+    if !o.described_individuals.is_empty() {
+        punned.extend_from_slice(&o.described_individuals);
+        poll.canonical(&mut punned)?;
+    }
+    Ok(punned)
 }
 
 /// Whether the OWL 2 RL rules over the source read what OWL 2 DL reads of the ontology read:
@@ -1327,6 +1334,8 @@ pub fn premise_within(o: &ReadView, poll: &mut Poll<'_>) -> Result<Premise, Stop
         qualified_data_max: _,
         rules_unread: _,
         list_cell_outside: _,
+        // Among the puns, which `rules_read_differently` reads.
+        described_individuals: _,
         // Values that name a hazard's term, not axioms.
         values: _,
     } = o;

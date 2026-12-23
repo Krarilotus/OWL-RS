@@ -4,7 +4,7 @@
 //! A checkpoint written with [`VocabularyEncoding::Fsst`] stores each key as its tag byte
 //! followed by the rest compressed with FSST (Boncz, Neumann, Leis, VLDB 2020): one symbol
 //! table for IRIs and one for every other kind, trained on a sample of the keys when the
-//! checkpoint is written. On the office PC's stores the keys shrink to 39–53 % (Wikidata
+//! checkpoint is written. On one benchmark host's stores the keys shrink to 39–53 % (Wikidata
 //! lexemes 576 → 224 MiB); a key decodes in about 17 ns more than it copies, so it is a
 //! setting, with [`VocabularyEncoding::Plain`] the default.
 //!

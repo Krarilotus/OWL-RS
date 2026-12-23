@@ -4,6 +4,11 @@ use super::*;
 use nrese_dl::limits::Deadline;
 use nrese_reasoner::rulesets::Ruleset;
 
+/// [`by_ontology_within`], never stopped.
+fn by_ontology(snapshot: &Snapshot, ontology: &Ontology) -> Option<String> {
+    by_ontology_within(snapshot, ontology, equal_terms(snapshot), &|| false).expect("never stops")
+}
+
 /// The check tier (`NRESE_CHECK_TIER`): `landing` (the default) or `nightly`.
 pub(crate) fn nightly() -> bool {
     match std::env::var("NRESE_CHECK_TIER").as_deref() {
