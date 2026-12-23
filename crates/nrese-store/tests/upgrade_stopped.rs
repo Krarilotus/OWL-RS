@@ -1,0 +1,392 @@
+//! The upgrade of a store (`docs/ops/server-setup.md`, upgrading), stopped at each change it makes
+//! on disk, and each change refused.
+//!
+//! This binary has its own definitions of libc's functions that change files, so it sees every such call of the
+//! store, wherever it is made. It names no step of the upgrade: one added later is stopped too.
+//! That needs a binary of its own, and Linux, whose names these are.
+#![cfg(all(target_os = "linux", target_env = "gnu"))]
+#![allow(clippy::disallowed_methods)] // an earlier version's literals
+
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{CStr, OsStr, c_char, c_int, c_uint, c_void};
+use std::os::unix::ffi::OsStrExt as _;
+use std::path::{Path, PathBuf};
+
+use nrese_engine::{EncodedQuad, Engine, EngineConfig, QuadPattern, TermId};
+use nrese_rdf::vocab::rdf;
+use nrese_rdf::{Datatype, GraphName, Literal, NamedNode, Quad, Term};
+use nrese_store::{ReadModel, StoreConfig, StoreService};
+use parking_lot::Mutex;
+
+/// What the changes in a directory meet.
+enum Watch {
+    /// The directory is copied into this one before each change: what a stop there leaves.
+    Copy(PathBuf),
+    /// The change of this number is refused, and with `lasting` each one after it.
+    Refuse { at: usize, lasting: bool },
+}
+
+struct Watched {
+    dir: PathBuf,
+    watch: Watch,
+    /// The changes so far, each with the function that makes it.
+    seen: Vec<(&'static str, PathBuf)>,
+}
+
+impl Watched {
+    /// Takes note of a change: whether it is refused.
+    fn refuses(&mut self, function: &'static str, path: PathBuf) -> bool {
+        let number = self.seen.len();
+        self.seen.push((function, path));
+        match &self.watch {
+            // A sync changes nothing a copy shows.
+            Watch::Copy(_) if SYNCS.contains(&function) => false,
+            Watch::Copy(copies) => {
+                copy_dir(&self.dir, &copies.join(format!("{number:04}")));
+                false
+            }
+            Watch::Refuse { at, lasting } => number == *at || (*lasting && number > *at),
+        }
+    }
+}
+
+const SYNCS: [&str; 2] = ["fsync", "fdatasync"];
+
+static WATCHED: Mutex<Vec<Watched>> = Mutex::new(Vec::new());
+
+thread_local! {
+    /// Set while this thread is in [`change`], whose own calls are none of the store's.
+    static INSIDE: Cell<bool> = const { Cell::new(false) };
+}
+
+unsafe extern "C" {
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn __errno_location() -> *mut c_int;
+}
+
+const EIO: c_int = 5;
+const CREATES: c_int = 0o100 | 0o1000;
+
+/// Makes a change of `path` by libc's own function, or refuses it. One change is made at a time, so
+/// that a copy holds what was on disk at one moment.
+fn change<R: From<i8>>(
+    function: &'static str,
+    path: impl FnOnce() -> PathBuf,
+    call: impl FnOnce() -> R,
+) -> R {
+    if INSIDE.replace(true) {
+        return call();
+    }
+    let mut all = WATCHED.lock();
+    let path = path();
+    let watched = all
+        .iter_mut()
+        .find(|watched| path.starts_with(&watched.dir));
+    let (result, error) = match watched.map(|watched| watched.refuses(function, path.clone())) {
+        Some(true) => (R::from(-1_i8), EIO),
+        // Nothing here loses power, and the syncs are most of the time an upgrade takes.
+        Some(false) if SYNCS.contains(&function) => (R::from(0_i8), 0),
+        _ => {
+            let result = call();
+            // SAFETY: libc's address of this thread's error number, always valid.
+            (result, unsafe { *__errno_location() })
+        }
+    };
+    drop(all);
+    drop(path);
+    // SAFETY: as above.
+    unsafe { *__errno_location() = error };
+    INSIDE.set(false);
+    result
+}
+
+fn of_file(file: c_int) -> PathBuf {
+    std::fs::read_link(format!("/proc/self/fd/{file}")).unwrap_or_default()
+}
+
+fn named(path: *const c_char) -> PathBuf {
+    // SAFETY: the caller hands libc a path, a string that ends in a zero byte.
+    let path = unsafe { CStr::from_ptr(path) };
+    Path::new(OsStr::from_bytes(path.to_bytes())).to_path_buf()
+}
+
+/// Defines each function in front of libc's of the same name: a call is a change of the path named
+/// where the condition holds.
+macro_rules! in_front_of_libc {
+    ($($name:ident($($argument:ident: $type:ty),*) -> $result:ty, $path:expr, if $changes:expr;)*) => {$(
+        #[unsafe(no_mangle)]
+        unsafe extern "C" fn $name($($argument: $type),*) -> $result {
+            let symbol = concat!(stringify!($name), "\0");
+            // SAFETY: the symbol ends in a zero byte; -1 (`RTLD_NEXT`) asks for the definition
+            // after this binary's, which is libc's.
+            let libc = unsafe { dlsym(std::ptr::without_provenance_mut(usize::MAX), symbol.as_ptr().cast()) };
+            assert!(!libc.is_null(), "libc has {}", stringify!($name));
+            // SAFETY: libc's function of that name has this signature.
+            let libc = unsafe {
+                std::mem::transmute::<*mut c_void, unsafe extern "C" fn($($type),*) -> $result>(libc)
+            };
+            // SAFETY: the caller's arguments, as the caller gave them.
+            let call = || unsafe { libc($($argument),*) };
+            match $changes {
+                true => change(stringify!($name), || $path, call),
+                false => call(),
+            }
+        }
+    )*};
+}
+
+in_front_of_libc! {
+    open64(path: *const c_char, flags: c_int, mode: c_uint) -> c_int, named(path), if flags & CREATES != 0;
+    write(file: c_int, bytes: *const c_void, count: usize) -> isize, of_file(file), if true;
+    writev(file: c_int, parts: *const c_void, count: c_int) -> isize, of_file(file), if true;
+    pwrite64(file: c_int, bytes: *const c_void, count: usize, at: i64) -> isize, of_file(file), if true;
+    ftruncate64(file: c_int, length: i64) -> c_int, of_file(file), if true;
+    fallocate64(file: c_int, mode: c_int, at: i64, length: i64) -> c_int, of_file(file), if true;
+    fsync(file: c_int) -> c_int, of_file(file), if true;
+    fdatasync(file: c_int) -> c_int, of_file(file), if true;
+    rename(from: *const c_char, to: *const c_char) -> c_int, named(to), if true;
+    link(from: *const c_char, to: *const c_char) -> c_int, named(to), if true;
+    unlink(path: *const c_char) -> c_int, named(path), if true;
+    mkdir(path: *const c_char, mode: c_uint) -> c_int, named(path), if true;
+    rmdir(path: *const c_char) -> c_int, named(path), if true;
+}
+
+/// Runs `upgrade` on `dir` with its changes watched: what it gives, and the changes.
+fn watched<R>(
+    dir: &Path,
+    watch: Watch,
+    upgrade: impl FnOnce() -> R,
+) -> (R, Vec<(&'static str, PathBuf)>) {
+    WATCHED.lock().push(Watched {
+        dir: dir.to_path_buf(),
+        watch,
+        seen: Vec::new(),
+    });
+    let result = upgrade();
+    let mut all = WATCHED.lock();
+    let at = all.iter().position(|watched| watched.dir == dir);
+    (result, all.swap_remove(at.expect("watched")).seen)
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).expect("a directory");
+    for entry in std::fs::read_dir(from).expect("a listing") {
+        let entry = entry.expect("an entry");
+        let target = to.join(entry.file_name());
+        match entry.file_type().expect("a type").is_dir() {
+            true => copy_dir(&entry.path(), &target),
+            false => drop(std::fs::copy(entry.path(), target).expect("copied")),
+        }
+    }
+}
+
+fn quad(subject: &str, object: impl Into<Term>) -> Quad {
+    let iri = |name: &str| NamedNode::new_unchecked(format!("urn:{name}"));
+    Quad::new(iri(subject), iri("p"), object, GraphName::DefaultGraph)
+}
+
+fn plain(value: &str) -> Term {
+    Literal::new_simple_literal(value).into()
+}
+
+fn untagged(value: &str) -> Term {
+    Literal::new_typed_literal(value, Datatype::stored(rdf::LANG_STRING.into_owned())).into()
+}
+
+/// A text that fills one commit of a conversion.
+fn long() -> String {
+    "x".repeat(1 << 20)
+}
+
+/// A store of the earlier format in `dir`, two commits long: a long old literal in its checkpoint;
+/// in its log another, and the plain string that one becomes.
+fn older(dir: &Path) {
+    let engine = Engine::open(dir, EngineConfig::default()).expect("a new store");
+    for quads in [
+        vec![quad("a", untagged(&long()))],
+        vec![quad("b", untagged("y")), quad("b", plain("y"))],
+    ] {
+        let mut tx = engine.transaction();
+        for quad in quads {
+            let encoded = EncodedQuad {
+                subject: tx.intern(quad.subject.as_ref().into()),
+                predicate: tx.intern(quad.predicate.as_ref().into()),
+                object: tx.intern(quad.object.as_ref()),
+                graph: TermId::DEFAULT_GRAPH,
+            };
+            assert!(tx.insert_encoded(encoded));
+        }
+        if tx.commit().expect("committed").revision == 1 {
+            engine.checkpoint().expect("a checkpoint");
+        }
+    }
+}
+
+/// Opens the store in `dir` for writing; it writes a checkpoint after every commit.
+fn open(dir: &Path) -> nrese_store::StoreResult<StoreService> {
+    StoreService::new(StoreConfig {
+        checkpoint_after_wal_bytes: 1,
+        ..StoreConfig::on_disk(dir)
+    })
+}
+
+/// The stated statements, each in N-Quads.
+fn held(store: &StoreService) -> BTreeSet<String> {
+    let snapshot = store.read_snapshot(None).expect("a snapshot");
+    snapshot
+        .quads_for_pattern_in(ReadModel::Asserted, &QuadPattern::all())
+        .map(|quad| snapshot.decode_quad(quad).expect("a statement").to_string())
+        .collect()
+}
+
+/// The files of originals in `dir`, by name.
+fn originals(dir: &Path) -> BTreeMap<PathBuf, String> {
+    let files = std::fs::read_dir(dir.join("quarantine"))
+        .into_iter()
+        .flatten();
+    files
+        .map(|file| file.expect("an entry").path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "jsonl")
+        })
+        .map(|path| {
+            let text = std::fs::read_to_string(&path).expect("a text");
+            (PathBuf::from(path.file_name().expect("a name")), text)
+        })
+        .collect()
+}
+
+/// The next open of `dir` ends the upgrade, and every file of originals there was is there as it
+/// was. `after` says what it was stopped by.
+fn ends(dir: &Path, after: &str) {
+    let kept = originals(dir);
+    let store = open(dir).unwrap_or_else(|error| panic!("{after}: the next open: {error}"));
+    let expected = [quad("a", plain(&long())), quad("b", plain("y"))];
+    let expected = expected.iter().map(Quad::to_string).collect();
+    assert!(held(&store) == expected, "{after}: the statements");
+    assert_eq!(
+        store.current_revision(),
+        4,
+        "{after}: one commit for each literal"
+    );
+    drop(store);
+    let log = std::fs::read_dir(dir.join("wal")).expect("a log");
+    let newest = log.map(|file| file.expect("an entry").path()).max();
+    let newest = std::fs::read(newest.expect("a log file")).expect("a file");
+    assert!(newest.starts_with(b"NRESEWL7"), "{after}: the new format");
+    let files = originals(dir);
+    for (name, text) in &kept {
+        assert!(files.get(name) == Some(text), "{after}: {}", name.display());
+    }
+    let listed: BTreeSet<String> = files
+        .values()
+        .flat_map(|text| text.lines())
+        .map(|line| {
+            let line: serde_json::Value = serde_json::from_str(line).expect("JSON");
+            line["was"].as_str().expect("a statement").to_owned()
+        })
+        .collect();
+    let changed = [quad("a", untagged(&long())), quad("b", untagged("y"))];
+    let changed = changed.iter().map(|quad| format!("{quad} .")).collect();
+    assert!(listed == changed, "{after}: the originals");
+}
+
+/// A directory under its physical path, as the system tells it for an open file.
+fn directory(holder: &tempfile::TempDir, name: &str) -> PathBuf {
+    holder
+        .path()
+        .canonicalize()
+        .expect("a directory")
+        .join(name)
+}
+
+/// Spec: the upgrade can be stopped at any change it makes on disk, over both its opens. The next
+/// open ends it in the same state: the plain strings, one commit for each of the two pieces, the
+/// new format, and every original kept.
+#[test]
+fn an_upgrade_stopped_at_any_change_is_ended_by_the_next_open() {
+    let holder = tempfile::tempdir().expect("dir");
+    let (dir, copies) = (directory(&holder, "store"), directory(&holder, "copies"));
+    older(&dir);
+    let (opened, seen) = watched(&dir, Watch::Copy(copies.clone()), || open(&dir).map(drop));
+    opened.expect("the store opens");
+    // Each of them is seen: a store that changed a file another way would be watched in vain.
+    let functions: BTreeSet<&str> = seen.iter().map(|(function, _)| *function).collect();
+    for function in [
+        "open64",
+        "write",
+        "fsync",
+        "fdatasync",
+        "rename",
+        "unlink",
+        "mkdir",
+    ] {
+        assert!(functions.contains(function), "{function} in {functions:?}");
+    }
+    for (number, (function, path)) in seen.iter().enumerate() {
+        let copy = copies.join(format!("{number:04}"));
+        if !SYNCS.contains(function) {
+            ends(
+                &copy,
+                &format!(
+                    "stopped before change {number}, {function} {}",
+                    path.display()
+                ),
+            );
+        }
+    }
+    ends(&dir, "not stopped");
+}
+
+/// Each change is refused in turn, with `lasting` every later one too.
+fn refused(lasting: bool) {
+    let holder = tempfile::tempdir().expect("dir");
+    let before = directory(&holder, "before");
+    older(&before);
+    let as_found = held(
+        &StoreService::new(StoreConfig {
+            format: nrese_store::StoreFormat::AsFound,
+            ..StoreConfig::on_disk(&before)
+        })
+        .expect("the store opens"),
+    );
+    for at in 0.. {
+        let dir = directory(&holder, "store");
+        copy_dir(&before, &dir);
+        let (opened, seen) = watched(&dir, Watch::Refuse { at, lasting }, || {
+            open(&dir).map(|store| held(&store))
+        });
+        let Some((function, path)) = seen.get(at) else {
+            assert!(at > 20, "{at} changes");
+            opened.expect("nothing was refused");
+            break;
+        };
+        let after = format!("change {at} refused, {function} {}", path.display());
+        if let Ok(held) = opened {
+            let values = held
+                .iter()
+                .filter(|statement| statement.contains("langString"));
+            assert!(
+                held == as_found || values.count() == 0,
+                "{after}: half the values"
+            );
+        }
+        ends(&dir, &after);
+        std::fs::remove_dir_all(&dir).expect("removed");
+    }
+}
+
+/// Spec: where the system refuses a change once, the store opens with all of its old values or with
+/// none, or it doesn't open. The next open ends the upgrade as above.
+#[test]
+fn an_upgrade_refused_a_change_is_ended_by_the_next_open() {
+    refused(false);
+}
+
+/// Spec: the same where every later change is refused too, as on a disk that fails or is full.
+#[test]
+fn an_upgrade_refused_every_later_change_is_ended_by_the_next_open() {
+    refused(true);
+}

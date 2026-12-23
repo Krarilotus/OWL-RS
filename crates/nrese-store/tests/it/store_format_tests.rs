@@ -409,12 +409,31 @@ fn a_refusal_after_the_first_piece_is_an_error_and_the_next_open_goes_on() {
 
 /// Spec: a raised store serves no record of its log from before it was raised, so that a replica
 /// never holds part of a conversion: one that needs such a record is told to start again from an
-/// image. One that is level goes on, and gets what is committed after.
+/// image. One that is level goes on, and gets what is committed after. The same where the
+/// archive keeps the log from before.
 #[test]
 fn a_raised_store_serves_no_log_from_before() {
+    for archive in [false, true] {
+        serves_no_log_from_before(archive);
+    }
+}
+
+fn serves_no_log_from_before(archive: bool) {
     let dir = tempfile::tempdir().expect("dir");
     older(dir.path(), &[quad("s", untagged("x"))], false);
-    let store = StoreService::new(StoreConfig::on_disk(dir.path())).expect("the store opens");
+    if archive {
+        let mut config = EngineConfig::default();
+        config.durability.wal_archive = true;
+        let engine = Engine::open(dir.path(), config).expect("the engine opens");
+        engine.checkpoint().expect("a checkpoint");
+        drop(engine);
+        assert_eq!(newest(&dir.path().join("wal-archive"), "wal"), OLD.0);
+    }
+    let store = StoreService::new(StoreConfig {
+        wal_archive: archive,
+        ..StoreConfig::on_disk(dir.path())
+    })
+    .expect("the store opens");
     assert_eq!(store.current_revision(), 2);
     for after in [0, 1] {
         let answer = store.replication_log(after, 1 << 20);
@@ -514,6 +533,228 @@ fn conv_windows() {
             statements(&mapped),
             before,
             "the snapshot reads what it did"
+        );
+    }
+}
+
+/// A store whose log is of `log`'s format, with its statements as in [`older`]: a log of format 4 is
+/// that of a store that keeps the integer types' values in its dictionary, one of format 5 has
+/// records like it.
+fn older_log(dir: &Path, log: &[u8; 8], quads: &[Quad], checkpoint: bool) {
+    let first = dir.join("wal").join(format!("{:020}.wal", 1));
+    if log != b"NRESEWL6" {
+        std::fs::create_dir(dir.join("wal")).expect("a directory");
+        std::fs::write(&first, b"NRESEWL4").expect("a log file");
+    }
+    older(dir, quads, checkpoint);
+    if log == b"NRESEWL5" {
+        let mut bytes = std::fs::read(&first).expect("the log file");
+        bytes[..8].copy_from_slice(log);
+        std::fs::write(&first, bytes).expect("written");
+    }
+}
+
+/// Spec: a store that has only a log is raised from each format of it there was, and one that
+/// keeps the integer types' values in its dictionary goes on doing so, raised, its log and
+/// checkpoints then saying both. Every statement is as before, but for the old literals.
+#[test]
+fn logs_of_every_format_and_old_integers_are_raised() {
+    let int = |value: &str| {
+        let int = nrese_rdf::vocab::xsd::INT.into_owned();
+        Term::from(Literal::new_typed_literal(value, Datatype::stored(int)))
+    };
+    for (log, raised, checkpoint) in [
+        (b"NRESEWL4", "NRESEWLD", false),
+        (b"NRESEWL4", "NRESEWLD", true),
+        (b"NRESEWL5", "NRESEWL7", false),
+        (b"NRESEWL6", "NRESEWL7", false),
+        (b"NRESEWL6", "NRESEWL7", true),
+    ] {
+        for old in [false, true] {
+            let case = format!("{}, {checkpoint}, {old}", String::from_utf8_lossy(log));
+            let dir = tempfile::tempdir().expect("dir");
+            let mut quads = vec![quad("a", plain("a"))];
+            if log != b"NRESEWL5" {
+                quads.extend([quad("n", int("7")), quad("m", int("007"))]);
+            }
+            let mut expected = quads.clone();
+            if old {
+                quads.push(quad("x", untagged("x")));
+                expected.push(quad("x", plain("x")));
+            }
+            older_log(dir.path(), log, &quads, checkpoint);
+            assert_eq!(formats(dir.path()).0.as_bytes(), log, "{case}");
+            let mut expected: Vec<String> = expected.iter().map(Quad::to_string).collect();
+            expected.sort_unstable();
+            for _ in 0..2 {
+                let store = open(dir.path());
+                assert_eq!(held(&store), expected, "{case}");
+                assert_eq!(formats(dir.path()).0, raised, "{case}");
+                assert_eq!(converted_files(dir.path()), usize::from(old), "{case}");
+            }
+            let store = open(dir.path());
+            if log != b"NRESEWL5" {
+                let again =
+                    "INSERT DATA { <urn:n> <urn:p> \"7\"^^<http://www.w3.org/2001/XMLSchema#int> }";
+                store.execute_update_str(again).expect("written");
+                assert_eq!(
+                    held(&store),
+                    expected,
+                    "{case}: the statement is there already"
+                );
+            }
+            write_on(&store, "later");
+            let now = (raised.to_owned(), NEW.1.to_owned());
+            assert_eq!(formats(dir.path()), now, "{case}");
+        }
+    }
+}
+
+/// Spec: a replica that started from a raised store never counts as raised, since its primary may be
+/// older and send it an old literal. Opened as a primary then, and restored from its image, it is
+/// converted.
+#[test]
+fn a_replica_an_older_primary_wrote_to_is_converted_as_a_primary() {
+    let dirs = [(); 5].map(|()| tempfile::tempdir().expect("dir"));
+    let [start, primary, replica, backup, restored] = &dirs;
+    write_on(&open(start.path()), "a");
+    assert_eq!(formats(start.path()), as_text(NEW));
+    copy_dir(start.path(), primary.path());
+    copy_dir(start.path(), replica.path());
+    let engine = Engine::open(primary.path(), EngineConfig::default()).expect("the engine opens");
+    let after = engine.snapshot().revision();
+    let mut tx = engine.transaction();
+    assert!(assert_by_id(&mut tx, &quad("s", untagged("x"))));
+    tx.commit().expect("committed");
+    let batch = engine.log_since(after, 1 << 20).expect("its log");
+    {
+        let store = StoreService::new(StoreConfig {
+            replica: true,
+            ..config(replica.path())
+        })
+        .expect("the replica opens");
+        let expected = nrese_store::LogExpectation {
+            after,
+            records: batch.records as u64,
+            last: batch.last,
+            terms: None,
+        };
+        let stop = nrese_exec::stop::StopSource::new(None, None);
+        store
+            .apply_replication_log(&batch.frames, &expected, &stop)
+            .expect("applied");
+        store.settle().expect("settled");
+        assert!(
+            held(&store)
+                .iter()
+                .any(|statement| statement.contains("langString"))
+        );
+        let manifest = store.backup_image(backup.path()).expect("an image");
+        let image = backup.path().join(&manifest.file);
+        nrese_store::image_backup::place_image(&image, manifest, restored.path()).expect("placed");
+    }
+    assert_eq!(formats(replica.path()).0, OLD.0);
+    assert_eq!(formats(restored.path()).1, OLD.1);
+    for dir in [replica, restored] {
+        let store = open(dir.path());
+        assert_eq!(
+            held(&store),
+            ["<urn:a> <urn:p> \"later\"", "<urn:s> <urn:p> \"x\""]
+        );
+        assert_eq!(formats(dir.path()).0, NEW.0);
+    }
+}
+
+/// The first bytes of every log file and checkpoint under `dir`, each with its path.
+fn written(dir: &Path, found: &mut Vec<(String, std::path::PathBuf)>) {
+    for file in std::fs::read_dir(dir).expect("a listing") {
+        let path = file.expect("an entry").path();
+        if path.is_dir() {
+            written(&path, found);
+        } else if path.extension().is_some_and(|e| e == "wal" || e == "nck") {
+            let bytes = std::fs::read(&path).expect("a file");
+            found.push((String::from_utf8_lossy(&bytes[..8]).into_owned(), path));
+        }
+    }
+}
+
+/// Spec: whatever way a store is written, every log file and checkpoint made is in the store's
+/// format, its images included: none of a raised store is in the old one, and none of another
+/// is in the new one.
+#[test]
+fn every_file_written_is_in_the_stores_format() {
+    for (format, expected) in [
+        (nrese_store::StoreFormat::Raised, NEW),
+        (nrese_store::StoreFormat::AsFound, OLD),
+        (nrese_store::StoreFormat::Earlier, OLD),
+    ] {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = StoreService::new(StoreConfig {
+            format,
+            wal_archive: true,
+            ..config(dir.path())
+        })
+        .expect("the store opens");
+        let data = "<urn:q> <http://www.w3.org/2000/01/rdf-schema#subPropertyOf> <urn:r> . \
+                    <urn:s> <urn:q> <urn:o> .";
+        let load = |replace: bool| {
+            let file = dir.path().join("data.nt");
+            std::fs::write(&file, data).expect("a file");
+            store
+                .bulk_load(&nrese_store::BulkLoadRequest {
+                    files: vec![file],
+                    replace,
+                    graph: nrese_store::GraphTarget::DefaultGraph,
+                    invalid: None,
+                })
+                .expect("loaded");
+        };
+        let image = |name: &str| {
+            let manifest = store
+                .backup_image(&dir.path().join(name))
+                .expect("an image");
+            assert_eq!(manifest.format, "nrese-checkpoint");
+        };
+        let steps: [(&str, &dyn Fn()); 9] = [
+            ("an update", &|| write_on(&store, "a")),
+            ("a load", &|| load(false)),
+            ("an update after it", &|| write_on(&store, "b")),
+            ("the inferences", &|| {
+                drop(
+                    store
+                        .rematerialise(nrese_reasoner::rulesets::Ruleset::Rdfs)
+                        .expect("derived"),
+                )
+            }),
+            ("an image", &|| image("one")),
+            ("the inferences cleared", &|| {
+                drop(store.clear_inferred().expect("cleared"))
+            }),
+            ("a load that replaces", &|| load(true)),
+            ("an update after that", &|| write_on(&store, "c")),
+            ("another image", &|| image("two")),
+        ];
+        for (step, run) in steps {
+            run();
+            store.settle().expect("settled");
+            let mut files = Vec::new();
+            written(dir.path(), &mut files);
+            for (magic, path) in files {
+                let of_store = [expected.0, expected.1].contains(&magic.as_str());
+                assert!(
+                    of_store,
+                    "{format:?}, {step}: {} is {magic}",
+                    path.display()
+                );
+            }
+        }
+        assert!(
+            dir.path()
+                .join("wal-archive")
+                .read_dir()
+                .expect("an archive")
+                .next()
+                .is_some()
         );
     }
 }

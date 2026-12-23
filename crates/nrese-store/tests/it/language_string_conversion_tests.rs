@@ -19,8 +19,8 @@ use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
 use nrese_store::catalog::{Catalog, RepositoryRules, RepositorySettings, write_settings};
 use nrese_store::{
     CancellationToken, DEFAULT_SHAPES_GRAPH, DatasetBackupFormat, DatasetRestoreRequest,
-    GateSeverity, LogExpectation, MutationCommand, MutationPipeline, ReadScope, ShaclGate,
-    ShaclValidationRequest, StoreConfig, StoreService,
+    GateSeverity, MutationCommand, MutationPipeline, ReadScope, ShaclGate, ShaclValidationRequest,
+    StoreConfig, StoreService,
 };
 
 use crate::support::{Writes as _, assert_by_id, copy_dir};
@@ -209,8 +209,8 @@ fn a_second_open_commits_nothing() {
 }
 
 /// Spec (docs/ops/replication.md): a replica's content is its primary's. Opened, it holds what
-/// it held, at the same revision, and keeps no record; the primary's conversion reaches it with
-/// the primary's log.
+/// it held, at the same revision, and keeps no record. A primary that converted its store serves it
+/// no log from before that; started again from the primary's image, it holds the plain string.
 #[test]
 fn a_replica_takes_the_conversion_from_its_primary() {
     let dirs = [(); 2].map(|()| tempfile::tempdir().expect("dir"));
@@ -232,23 +232,27 @@ fn a_replica_takes_the_conversion_from_its_primary() {
     );
     assert_eq!((after, record(replica_dir.path())), (1, Vec::new()));
 
+    drop(replica);
+
     let primary = open(primary_dir.path());
-    let last = primary.current_revision();
-    if last > after {
-        let batch = primary.replication_log(after, 1 << 20).expect("its log");
-        let expected = LogExpectation {
-            after,
-            records: batch.records as u64,
-            last: batch.last,
-            terms: None,
-        };
-        let stop = nrese_exec::stop::StopSource::new(None, None);
-        replica
-            .apply_replication_log(&batch.frames, &expected, &stop)
-            .expect("applied");
-    }
+    let error = primary
+        .replication_log(after, 1 << 20)
+        .expect_err("a log from before")
+        .to_string();
+    assert!(error.contains("image"), "{error}");
+    let [image_dir, again] = [(); 2].map(|()| tempfile::tempdir().expect("dir"));
+    let manifest = primary
+        .replication_image(image_dir.path())
+        .expect("an image");
+    let image = image_dir.path().join(&manifest.file);
+    nrese_store::image_backup::place_image(&image, manifest, again.path()).expect("placed");
+    let replica = StoreService::new(StoreConfig {
+        replica: true,
+        ..StoreConfig::on_disk(again.path())
+    })
+    .expect("the replica opens");
     assert_eq!(lines(&replica), ["<urn:s> <urn:p> \"x\" ."]);
-    assert_eq!(replica.current_revision(), last);
+    assert_eq!(replica.current_revision(), primary.current_revision());
 }
 
 /// Spec: under an enforcing gate, a shape that asks for `rdf:langString` took the old literal
