@@ -2156,7 +2156,7 @@ impl Reading {
         supports: &Arc<Supports>,
         compilation: Compilation,
         scope: &crate::ReadScope,
-        memory: &Envelope,
+        memory: impl FnOnce() -> Envelope,
         cancellation: Option<&CancellationToken>,
     ) -> (ReadModel, Option<Self>) {
         let model = scope.model();
@@ -2167,7 +2167,7 @@ impl Reading {
                 supports: Arc::clone(supports),
                 compilation,
                 access: Arc::clone(access),
-                memory: memory.clone(),
+                memory: memory(),
                 cancellation: cancellation.cloned(),
             });
         (model, reading)

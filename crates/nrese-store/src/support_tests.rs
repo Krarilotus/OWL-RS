@@ -322,7 +322,7 @@ fn a_pending_read_is_the_gathered_one() {
                 store.supports(),
                 store.support_compilation(),
                 &crate::ReadScope::Graphs(Arc::clone(&access)),
-                &store.envelope(None),
+                || store.envelope(None),
                 None,
             )
             .1

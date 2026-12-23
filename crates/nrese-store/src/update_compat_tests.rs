@@ -451,7 +451,7 @@ fn a_staged_update_s_view_of_the_pending_state_is_kept_on_the_request_s_envelope
             store.supports(),
             store.support_compilation(),
             &scope,
-            memory,
+            || memory.clone(),
             None,
         );
         scoped.1.expect("a reader through a view")

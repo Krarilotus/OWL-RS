@@ -233,7 +233,7 @@ impl UpdateContext<'_> {
             &self.supports,
             self.compilation,
             &requester.read,
-            memory,
+            || memory.clone(),
             Some(self.cancellation),
         );
         UpdateOptions {

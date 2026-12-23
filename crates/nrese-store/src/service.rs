@@ -2087,18 +2087,19 @@ impl StoreService {
         self.view_of(
             &self.engine.snapshot(),
             access,
-            &self.settings.envelope(None),
+            || self.settings.envelope(None),
             None,
         )
     }
 
     /// [`Self::read_snapshot`] for a request, its view's working memory charged to the
-    /// request's envelope `memory`; cancelling the request (its time running out) stops
-    /// the view's computation with the request's cancellation error.
+    /// request's envelope, which `memory` gives where a view is made; cancelling the request
+    /// (its time running out) stops the view's computation with the request's cancellation
+    /// error.
     pub(crate) fn read_snapshot_within(
         &self,
         access: Option<&std::sync::Arc<nrese_sparql::GraphAccess>>,
-        memory: &nrese_exec::Envelope,
+        memory: impl FnOnce() -> nrese_exec::Envelope,
         cancellation: &CancellationToken,
     ) -> StoreResult<nrese_engine::Snapshot> {
         let read = self.view_of(&self.engine.snapshot(), access, memory, Some(cancellation));
@@ -2116,7 +2117,7 @@ impl StoreService {
     ) -> StoreResult<nrese_engine::Snapshot> {
         self.read_snapshot_within(
             read.scope.access(),
-            &self.settings.envelope(None),
+            || self.settings.envelope(None),
             &read.cancel,
         )
     }
@@ -2139,7 +2140,7 @@ impl StoreService {
         &self,
         snapshot: &nrese_engine::Snapshot,
         access: Option<&std::sync::Arc<nrese_sparql::GraphAccess>>,
-        memory: &nrese_exec::Envelope,
+        memory: impl FnOnce() -> nrese_exec::Envelope,
         cancellation: Option<&CancellationToken>,
     ) -> StoreResult<nrese_engine::Snapshot> {
         #[cfg(feature = "fault-points")]
@@ -2154,7 +2155,7 @@ impl StoreService {
     fn reading(
         &self,
         access: Option<&std::sync::Arc<nrese_sparql::GraphAccess>>,
-        memory: &nrese_exec::Envelope,
+        memory: impl FnOnce() -> nrese_exec::Envelope,
         cancellation: Option<&CancellationToken>,
     ) -> Option<crate::support::Reading> {
         crate::support::Reading::of(
@@ -2179,10 +2180,10 @@ impl StoreService {
             return Ok(view(base));
         }
         let Some(scope) = &prepared.inference_scope else {
-            return self.view_of(base, prepared.access(), memory, Some(cancel));
+            return self.view_of(base, prepared.access(), || memory.clone(), Some(cancel));
         };
         let view = self
-            .reading(Some(scope), memory, Some(cancel))
+            .reading(Some(scope), || memory.clone(), Some(cancel))
             .expect("the dataset's selector requests inferred statements")
             .scoped(base, prepared.read_model(), prepared.access().is_some())?;
         self.refuse_exact(prepared, base, || {
@@ -3258,6 +3259,7 @@ impl StoreService {
         // A stop inside the check answers "don't keep" for this request alone: it ends
         // cancelled, as its other stops end it, and its session keeps nothing of it.
         cancellation.check()?;
+        let memory = || memory.clone();
         let view = match self.reading(scope.access(), memory, Some(cancellation)) {
             Some(reading) => reading.pending(&tx, &budget)?,
             // Operations that touch no input of the list scan (a list fact; under compact
@@ -3351,7 +3353,8 @@ impl StoreService {
         // Announced on the committed view, as outside a transaction: what the transaction
         // asserts itself isn't (a refused view is told as the run's refusal is).
         let latest = self.engine.snapshot();
-        let committed = self.view_of(&latest, prepared.access(), &memory, Some(cancellation));
+        let own = || memory.clone();
+        let committed = self.view_of(&latest, prepared.access(), own, Some(cancellation));
         if let Err(error) = committed.map(|view| prepared.announce_on(&view)) {
             let run = Err(error);
             return for_its_reader(
@@ -3907,7 +3910,7 @@ impl StoreService {
     ) -> StoreResult<Option<Vec<crate::reasoning::InferenceStep>>> {
         let snapshot = self.explanation_snapshot();
         let envelope = self.explanation_envelope();
-        self.view_of(&snapshot, None, &envelope, None)?;
+        self.view_of(&snapshot, None, || envelope.clone(), None)?;
         let regime = nrese_sparql::Regime::of_ruleset(&program.name());
         let program = self.bound_program(&snapshot, self.program(program))?;
         let Some(fact) = Self::fact_of(&snapshot, statement) else {
@@ -3957,7 +3960,7 @@ impl StoreService {
     ) -> StoreResult<Option<StatementJustification>> {
         let snapshot = self.explanation_snapshot();
         let envelope = self.explanation_envelope();
-        self.view_of(&snapshot, None, &envelope, None)?;
+        self.view_of(&snapshot, None, || envelope.clone(), None)?;
         let regime = nrese_sparql::Regime::of_ruleset(&program.name());
         let program = self.bound_program(&snapshot, self.program(program))?;
         let Some(fact) = Self::fact_of(&snapshot, statement) else {
