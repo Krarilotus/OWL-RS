@@ -386,10 +386,10 @@ fn a_removed_repository_stays_removed() {
         .create("gone", RepositorySettings::default())
         .expect("created");
     // What a removal leaves when neither the rename nor the deletion succeeds: its
-    // tombstone beside the repositories, the directory as it was.
+    // mark beside the repositories, holding its word, the directory as it was.
     let root = dir.path().join("repositories");
     let repository = root.join("gone");
-    std::fs::write(root.join("~removed-gone"), b"").expect("tombstone");
+    std::fs::write(root.join("~removed-gone"), b"removed\n").expect("tombstone");
     let catalog = open(dir.path());
     assert!(catalog.get("gone").is_none());
     assert!(catalog.unavailable("gone").is_none());

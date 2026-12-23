@@ -46,6 +46,9 @@ mod query_executor;
 mod rdf_io;
 pub mod reasoning;
 pub mod reasoning_state;
+mod removal;
+#[cfg(test)]
+mod removal_tests;
 pub mod running;
 mod runtime;
 pub mod scope;
