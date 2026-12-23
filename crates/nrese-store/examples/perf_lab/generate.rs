@@ -784,7 +784,8 @@ fn ql_memberships(p: &Params, nt: &mut Nt, commits: &str) -> std::io::Result<Exp
 /// holds what it held before, so the closure must too. `schema=N`: N more classes in a
 /// tree of fan 8 under `Person`, which no commit touches; `delete=0`: the adding commits
 /// only; `links=1`: each commit is one statement, a new person's membership of one of 50 clubs,
-/// each with a founder in the data, so that none is ever empty; no statement mentions club 50.
+/// each with a founder in the data, so that none is ever empty; no statement mentions club 50;
+/// `hubs=1`: three groups of 100, 10,000 and 150,000 of the students, none in two of them.
 fn churn(p: &Params, nt: &mut Nt, commits: &str) -> std::io::Result<Expect> {
     let (people, changes) = (p.get("people", 200_000), p.get("changes", 1000));
     let sub = rdfs("subClassOf");
@@ -828,6 +829,17 @@ fn churn(p: &Params, nt: &mut Nt, commits: &str) -> std::io::Result<Expect> {
         nt.t(&x, &rdf("type"), &ex("GraduateStudent"))?;
         nt.t(&x, &ex("advisor"), &ex(format!("prof{}", i % 500)))?;
         nt.t(&x, &ex("memberOf"), &ex(format!("dept{}", i % 50)))?;
+    }
+    if p.get("hubs", 0) == 1 {
+        if people < 200_000 {
+            return Err(std::io::Error::other("hubs=1 needs 200,000 people"));
+        }
+        for (size, first) in [(100, 0), (10_000, 1_000), (150_000, 50_000)] {
+            for i in first..first + size {
+                let hub = ex(format!("hub{size}"));
+                nt.t(&ex(format!("s{i}")), &ex("memberOf"), &hub)?;
+            }
+        }
     }
     let mut out = BufWriter::new(File::create(commits)?);
     let links = p.get("links", 0) == 1;
