@@ -16,7 +16,7 @@ use nrese_rdf::{
 /// The refusal of the readers whose messages are fixed texts.
 pub(crate) const UNTAGGED: &str = "a language-string datatype without a language tag";
 
-/// Gets the [`start`] of each repaired statement, and the byte it ends at.
+/// Gets the [`start`] of each repaired statement, and the byte the reader had reached after it.
 type Report = dyn Fn(String, Option<u64>) + Send + Sync;
 
 /// What a document's readers do with a language string that has no tag: refuse it, or repair it.
@@ -71,8 +71,9 @@ impl LanguageStrings {
     }
 }
 
-/// What a report shows of a statement as it was read, whatever its size: 100 characters each of its
-/// subject, its predicate and the literal's text (after a `…`: inside triple terms).
+/// What a report shows of a statement as it was read, whatever its size: up to 100 characters each
+/// of its formatted subject, its formatted predicate and the literal's text, then the datatype (a
+/// `…` before the literal: it is inside triple terms).
 pub(crate) fn start(quad: &QuadRef<'_>) -> String {
     let (mut object, mut within) = (quad.object, "");
     while let TermRef::Triple(triple) = object {

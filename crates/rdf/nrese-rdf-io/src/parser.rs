@@ -121,9 +121,9 @@ impl RdfParser {
     /// For a file an earlier version wrote: `"x"^^rdf:langString` or `rdf:dirLangString`
     /// without its language tag, which is no literal and else a syntax error, is read as the
     /// plain string `"x"`, inside triple terms too. As the statement after it is asked for,
-    /// `report` gets the subject, the predicate and the start of the literal of each such
-    /// statement as they were read, not its graph nor the triple terms around the literal, and
-    /// the byte of the document the reader had reached after it (JSON-LD's doesn't know it).
+    /// `report` gets up to 100 characters each of such a statement's subject and predicate, as
+    /// N-Triples writes them, and of the literal's text, then the datatype (no graph, no triple
+    /// terms around it), and the byte the reader had reached after the statement (JSON-LD: none).
     pub fn repairing(
         mut self,
         report: impl Fn(String, Option<u64>) + Send + Sync + 'static,
@@ -473,7 +473,7 @@ enum Inner<'a, R: Read> {
 }
 
 impl<R: Read> Inner<'_, R> {
-    /// The byte the statement handed out last ends at.
+    /// The byte the reader had reached after the statement handed out last.
     fn end(&self) -> Option<u64> {
         match self {
             Self::Lines { lines, .. } => Some(lines.end()),

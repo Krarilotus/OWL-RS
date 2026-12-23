@@ -14,8 +14,9 @@ pub struct Repaired {
     /// Language strings without a language tag, which are no literals: read as plain strings.
     pub count: u64,
     /// The first of them in the files' order, at most five: the file, the byte the reader had
-    /// reached after the statement (JSON-LD: none), then its subject, its predicate and the start
-    /// of the literal as they were read, not its graph nor the triple terms around the literal.
+    /// reached after the statement (JSON-LD: none), then up to 100 characters each of its subject
+    /// and its predicate as N-Triples writes them (a long IRI loses its `>`) and of the literal's
+    /// text, and the datatype; not its graph nor the triple terms around the literal.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub examples: Vec<String>,
     #[serde(skip_serializing_if = "str::is_empty")]
