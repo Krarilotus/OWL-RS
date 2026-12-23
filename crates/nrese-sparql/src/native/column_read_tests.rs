@@ -460,10 +460,10 @@ fn a_cancelled_range_read_ends_as_cancelled_before_it_is_refused() {
 /// Spec: a list planning read is held once, also while its step takes it over.
 ///
 /// - Input: `a p ?x`, `b p ?x` and `c p ?x` over 128, 2,048 and 3,072 values, none shared: `a`'s
-///   and `c`'s in two commits; within 30,000 bytes. Planning gets a list of `b` alone, whose
-///   16,384 bytes don't fit twice.
-/// - Expected: no row, as without a limit, and no error; `b`'s step takes the list over and
-///   scans nothing.
+///   and `c`'s in two commits; without a limit. Planning gets a list of `b` alone, of 16,384
+///   bytes.
+/// - Expected: no row; `b`'s step takes the list over and scans nothing; at most 30,000 bytes
+///   held at once, in which the list doesn't fit twice.
 #[test]
 fn a_list_its_step_takes_over_is_held_once() {
     let engine = loaded(false);
@@ -480,26 +480,72 @@ fn a_list_its_step_takes_over_is_held_once() {
     let query = nrese_sparql_syntax::SparqlParser::new()
         .parse_query(text)
         .unwrap();
-    for limit in [None, Some(30_000)] {
-        let options = QueryOptions {
-            resources: crate::Resources {
-                memory: nrese_exec::Envelope::new(limit, None),
-                ..crate::Resources::default()
-            },
-            ..QueryOptions::default()
-        };
-        let (lists, snapshot) = (LIST_READS.get(), engine.snapshot());
-        let scans = SCAN_READS.get();
-        let rows = match crate::evaluate_query(&snapshot, &query, &options) {
-            Ok(QueryResults::Solutions(solutions)) => {
-                solutions.collect::<Result<Vec<_>, _>>().map(|s| s.len())
-            }
-            Ok(_) => unreachable!("a SELECT"),
-            Err(error) => Err(error),
-        };
-        assert!(matches!(rows, Ok(0)), "{limit:?}: {rows:?}");
-        assert!(LIST_READS.get() > lists, "{limit:?}: planning read no list");
-        assert_eq!(SCAN_READS.get(), scans, "{limit:?}: `b` scanned, not taken");
+    let memory = nrese_exec::Envelope::unlimited();
+    let scans = SCAN_READS.get();
+    let (rows, lists) = rows_and_lists(&engine, &query, memory.clone());
+    assert!(matches!(rows, Ok(0)), "{rows:?}");
+    assert!(lists > 0, "planning read no list");
+    assert_eq!(SCAN_READS.get(), scans, "`b` scanned, not taken");
+    assert!(memory.peak() <= 30_000, "{} bytes", memory.peak());
+}
+
+/// How many rows `query` gives with `memory`, and how many lists planning read for it.
+fn rows_and_lists(
+    engine: &Engine,
+    query: &nrese_sparql_syntax::Query,
+    memory: nrese_exec::Envelope,
+) -> (Result<usize, QueryEvaluationError>, usize) {
+    let options = QueryOptions {
+        resources: crate::Resources {
+            memory,
+            ..crate::Resources::default()
+        },
+        ..QueryOptions::default()
+    };
+    let lists = LIST_READS.get();
+    let rows = match crate::evaluate_query(&engine.snapshot(), query, &options) {
+        Ok(QueryResults::Solutions(solutions)) => {
+            solutions.collect::<Result<Vec<_>, _>>().map(|s| s.len())
+        }
+        Ok(_) => unreachable!("a SELECT"),
+        Err(error) => Err(error),
+    };
+    (rows, LIST_READS.get() - lists)
+}
+
+/// Spec: near its memory limit a query plans without lists, whose room its steps may need, and is
+/// answered where release 1.5.0 answers it.
+///
+/// - Input: `a r ?x` to `d r ?x` over 2,500, 2,500, 700 and 700 values, the first 700 shared, half
+///   of each inferred: lists of 51,200 bytes together. Within 59,328 bytes, the smallest limit at
+///   which release 1.5.0 answers; within a byte less than the lists and eight times their
+///   bytes; and within twice that.
+/// - Expected: 700 rows each time; lists only where they and eight times their bytes fit.
+#[test]
+fn a_query_near_its_limit_plans_without_lists() {
+    let engine = loaded(false);
+    for (name, size) in [("a", 2_500), ("b", 2_500), ("c", 700), ("d", 700)] {
+        for (inferred, from) in [(false, 0), (true, 1)] {
+            let values = (from..size).step_by(2);
+            let values = values.map(|i| (name.to_owned(), "r", format!("v{i}")));
+            commit(&engine, inferred, values, true);
+        }
+    }
+    let text = "SELECT ?x WHERE { <http://e/a> <http://e/r> ?x . <http://e/b> <http://e/r> ?x . \
+                <http://e/c> <http://e/r> ?x . <http://e/d> <http://e/r> ?x }";
+    let query = nrese_sparql_syntax::SparqlParser::new()
+        .parse_query(text)
+        .unwrap();
+    let nine_times = 9 * 51_200;
+    for (limit, listed) in [
+        (59_328, false),
+        (nine_times - 1, false),
+        (2 * nine_times, true),
+    ] {
+        let memory = nrese_exec::Envelope::new(Some(limit), None);
+        let (rows, lists) = rows_and_lists(&engine, &query, memory);
+        assert!(matches!(rows, Ok(700)), "{limit}: {rows:?}");
+        assert_eq!(lists > 0, listed, "{limit}: {lists} lists");
     }
 }
 

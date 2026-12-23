@@ -17,6 +17,10 @@ use std::sync::Arc;
 /// pair past it stays only counted, as a pair past the allowance does.
 pub(super) const MAX_LISTS: usize = 32;
 
+/// How many times the lists' bytes the request must have left beside them: they are held until
+/// their steps, and a step before those must not miss their room.
+pub(super) const TIMES_LEFT: u64 = 8;
+
 /// The most values of the optional intersection buffer (32 KiB): the counted pairs are at
 /// most [`super::plan::OVERLAP_VALUES`] values together, so their intersection is at most
 /// half of that.
