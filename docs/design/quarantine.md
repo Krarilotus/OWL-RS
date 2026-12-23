@@ -48,16 +48,17 @@ store whose asserted data is inconsistent. This one holds statements that are no
    exports](../ops/backups.md#older-exports)). An adding load of the other formats quarantines it.
 
 The statements lost are the ones that the corrected file would add: what is skipped is counted, not
-only what is wrong in it. The text of a skipped RDF/XML element or Turtle or TriG statement is read
-once more, its IRIs and language tags unchecked and a Turtle one's IRIs percent-encoded; RDF/XML's
-statements before the error were loaded and don't count. A refused directive holds none. The
-report says "at least" where the count may be too low:
+only what is wrong in it. The count is exact only where that is certain; elsewhere the report says
+"at least":
 
-- more than a term is wrong (an undeclared prefix, a missing `;`), so that this reading fails too:
-  what it gave, or one;
-- a Turtle or TriG statement has a `<` inside an IRI, whose missing `>` may hide another object, or
-  is longer than 1 MiB;
-- a JSON-LD element, always: it counts as one.
+- **N-Triples, N-Quads:** exact. A line is one statement, one that starts with `VERSION` none.
+- **RDF/XML, Turtle, TriG:** the skipped text is read once more, as it stands but with its IRIs and
+  language tags unchecked. If it reads to its end, only such a term was wrong and the count is
+  exact. If not, it is what that reading gave, or one; for Turtle and TriG the text is read again
+  with its IRIs percent-encoded, which finds more. A Turtle or TriG statement longer than 1 MiB is
+  counted by its first 1 MiB, and one that starts with a directive as none, though it may have
+  taken a statement with it. RDF/XML's statements before the error were loaded and don't count.
+- **JSON-LD:** never exact. A skipped element counts as one.
 
 ## 2. What is kept
 

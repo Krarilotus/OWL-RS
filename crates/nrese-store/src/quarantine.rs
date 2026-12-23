@@ -1304,7 +1304,8 @@ impl Collector<'_> {
                 (Some(text), length > MAX_TEXT, not_utf8)
             }
         };
-        if !text.as_deref().is_some_and(lost::is_directive) {
+        let line = text.as_deref().unwrap_or_default();
+        if !lost::is_version_line(source.format, line) {
             inner.lost = (inner.lost.0 + counted.0, inner.lost.1 || counted.1);
         }
         let mut context = skipped.map_or("", |s| s.context.as_str());

@@ -814,7 +814,8 @@ struct ImportReport {
     /// Statements lost to syntax errors, with all that an element or statement skipped for one
     /// held; they are in the repository's quarantine.
     quarantined: u64,
-    /// Whether they may be more: what was skipped couldn't be read to its end.
+    /// Whether there may be more: a count is exact only where it is certain, which it never is for
+    /// JSON-LD, where a skipped element counts as one.
     quarantined_at_least: bool,
     /// The quarantine's records that hold them.
     quarantined_records: u64,

@@ -612,7 +612,7 @@
             "type": "integer"
           },
           "quarantined_at_least": {
-            "description": "Whether they may be more: what was skipped couldn't be read to its end.",
+            "description": "Whether there may be more: a count is exact only where it is certain, which it never is for\nJSON-LD, where a skipped element counts as one.",
             "type": "boolean"
           },
           "quarantined_records": {

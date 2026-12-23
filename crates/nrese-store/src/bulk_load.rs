@@ -82,7 +82,7 @@ pub struct BulkLoadReport {
     pub quad_count: u64,
     pub repaired: Repaired,
     /// Statements lost to syntax errors, all that an element or statement skipped for one held
-    /// ([`crate::quarantine`]); `quarantined_at_least`: or more, where that can't be told.
+    /// ([`crate::quarantine`]); `quarantined_at_least`: there may be more.
     pub quarantined: u64,
     pub quarantined_at_least: bool,
     /// The quarantine's records that hold them.
