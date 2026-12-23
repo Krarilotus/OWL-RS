@@ -20,6 +20,8 @@ mod replication_tests;
 mod support;
 mod text_scope_tests;
 mod triple_depth_tests;
+mod untagged_insert_tests;
+mod untagged_language_tests;
 mod vector_tests;
 mod vocabulary_tests;
 

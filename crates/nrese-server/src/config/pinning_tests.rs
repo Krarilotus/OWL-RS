@@ -83,6 +83,7 @@ fn every_default_is_pinned() {
         bulk_load_memory_bytes: 4 * GIB,
         compaction_memory_bytes: 0,
         invalid_statements: nrese_store::InvalidStatements::Quarantine,
+        format: nrese_store::StoreFormat::Raised,
         wal_archive: false,
         wal_damage: nrese_store::WalDamage::Refuse,
         index_encoding: nrese_store::IndexEncoding::Fast,

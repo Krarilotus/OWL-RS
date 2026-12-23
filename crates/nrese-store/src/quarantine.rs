@@ -38,7 +38,7 @@ use crate::mutation::{
 use crate::query::GraphResultFormat;
 use crate::statements::{RdfPayload, StatementOp, StatementsRequest};
 
-const DIR: &str = "quarantine";
+pub(crate) const DIR: &str = "quarantine";
 const RESOLUTIONS: &str = "resolutions.jsonl";
 /// A load's statements until it commits: a file with this extension at a start is from a
 /// load that didn't.

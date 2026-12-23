@@ -3,7 +3,7 @@
 
 use nrese_owl::fuzz::Rng;
 use nrese_owl::{Diagnostic, Statement, Term, TermKind, Terms, read};
-use nrese_rdf::{BlankNode, Literal, NamedNode};
+use nrese_rdf::{BlankNode, Literal};
 
 use super::{EX, Table, XSD, load, rendered};
 
@@ -238,8 +238,7 @@ fn graph(rng: &mut Rng, table: &mut Table) -> (Vec<Statement>, bool, u64) {
             min,
             datatype,
         ] = data_restriction;
-        let zero =
-            Literal::new_typed_literal("0", NamedNode::new_unchecked(format!("{XSD}integer")));
+        let zero = Literal::new_typed_literal("0", nrese_rdf::vocab::xsd::INTEGER);
         let zero = table.id(zero.into());
         let [i, cx, rg, fl, f] = ["i", "cx", "rg", "fl", "f"].map(|x| blank(table, x));
         let facet = [[f, min, zero], [f, ty, a]][usize::from(facets == 3)];

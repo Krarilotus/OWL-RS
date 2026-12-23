@@ -353,7 +353,8 @@ mod tests {
     const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 
     fn typed(value: &str, local: &str) -> Literal {
-        Literal::new_typed_literal(value, NamedNode::new_unchecked(format!("{XSD}{local}")))
+        let iri = NamedNode::new_unchecked(format!("{XSD}{local}"));
+        Literal::new_typed_literal(value, nrese_rdf::Datatype::new(iri).unwrap())
     }
 
     /// The rules on a materialisation (moved from the store's mutation pipeline tests,

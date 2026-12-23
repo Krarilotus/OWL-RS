@@ -17,6 +17,7 @@
 
 use std::collections::BTreeMap;
 
+use nrese_rdf::vocab::xsd;
 use nrese_rdf::{GraphName, Literal, NamedNode, Quad, Term};
 use serde::{Deserialize, Serialize};
 
@@ -30,8 +31,6 @@ use crate::{NamespaceMap, SystemStore};
 /// The graph of the saved queries in the system store.
 pub const QUERIES_GRAPH: &str = "urn:nrese:system:queries";
 const QUERY: &str = "urn:nrese:query:";
-const XSD_DATE_TIME: &str = "http://www.w3.org/2001/XMLSchema#dateTime";
-const XSD_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 
 /// A saved query.
@@ -199,10 +198,7 @@ fn quads(query: &SavedQuery) -> Vec<Quad> {
         (term("author"), text(&query.author)),
         (
             term("time"),
-            Term::Literal(Literal::new_typed_literal(
-                &query.time,
-                NamedNode::new_unchecked(XSD_DATE_TIME),
-            )),
+            Term::Literal(Literal::new_typed_literal(&query.time, xsd::DATE_TIME)),
         ),
     ];
     for (local, value) in [
@@ -217,10 +213,7 @@ fn quads(query: &SavedQuery) -> Vec<Quad> {
     if let Some(id) = query.space_id {
         out.push((
             term("spaceId"),
-            Term::Literal(Literal::new_typed_literal(
-                id.to_string(),
-                NamedNode::new_unchecked(XSD_INTEGER),
-            )),
+            Term::Literal(Literal::new_typed_literal(id.to_string(), xsd::INTEGER)),
         ));
     }
     out.into_iter()

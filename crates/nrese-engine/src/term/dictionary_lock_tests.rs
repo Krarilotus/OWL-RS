@@ -71,7 +71,7 @@ fn words(text: &str) -> TextQuery {
 fn vector_literal(values: &[f32]) -> Term {
     Literal::new_typed_literal(
         nrese_vector::lexical(values),
-        NamedNode::new_unchecked(nrese_vector::DATATYPE),
+        nrese_rdf::Datatype::new(NamedNode::new_unchecked(nrese_vector::DATATYPE)).unwrap(),
     )
     .into()
 }

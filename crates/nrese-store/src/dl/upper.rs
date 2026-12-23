@@ -38,7 +38,7 @@ use nrese_engine::{
 };
 use nrese_exec::ChargedMap;
 use nrese_owl::{NormalisedData, ReadView};
-use nrese_rdf::{LiteralRef, NamedNodeRef, TermRef};
+use nrese_rdf::{DatatypeRef, LiteralRef, NamedNodeRef, TermRef};
 use nrese_reasoner::delta::{self, Base, VisitsBase};
 use nrese_reasoner::eval::{GroundProgram, Poller, Probe, Schema, Stop, Stopped, Visit};
 use nrese_reasoner::ir::{self, Triple};
@@ -447,10 +447,8 @@ impl ir::Vocabulary for Interner<'_> {
         self.id(NamedNodeRef::new_unchecked(iri).into())
     }
 
-    fn literal(&mut self, lexical: &str, datatype: &str) -> u64 {
-        self.id(
-            LiteralRef::new_typed_literal(lexical, NamedNodeRef::new_unchecked(datatype)).into(),
-        )
+    fn literal(&mut self, lexical: &str, datatype: DatatypeRef<'_>) -> u64 {
+        self.id(LiteralRef::new_typed_literal(lexical, datatype).into())
     }
 
     fn language_literal(&mut self, lexical: &str, language: &str) -> u64 {

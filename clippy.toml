@@ -21,4 +21,10 @@ disallowed-methods = [
     # transaction and removes the method.
     { path = "nrese_engine::Engine::speculative_shared", reason = "the shared speculative transaction appends a request's terms; only the RL refutation until V1b (dictionary V1)" },
     { path = "nrese_engine::Engine::transaction_for_record", reason = "it passes a poisoned log's refusal; only for changes of the served record, in memory" },
+    # A literal's datatype is checked wherever a literal comes in (`nrese_rdf::Datatype::new`): `rdf:langString` and
+    # `rdf:dirLangString` need a language tag. These two take any, for a literal a store already holds. Their callers
+    # are the dictionary's decode (`nrese-engine/src/term/dictionary.rs`), the results written from its views
+    # (`nrese-sparql/src/native/output.rs`) and the constants of a stored ruleset (`nrese-reasoner/src/pie.rs`).
+    { path = "nrese_rdf::Datatype::stored", reason = "only a stored literal's datatype is unchecked; anything new goes through Datatype::new" },
+    { path = "nrese_rdf::DatatypeRef::stored", reason = "only a stored literal's datatype is unchecked; anything new goes through DatatypeRef::new" },
 ]
