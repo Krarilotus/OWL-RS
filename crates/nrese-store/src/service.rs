@@ -3152,7 +3152,7 @@ impl StoreService {
         };
         read.scope.told(
             crate::EntryPoint::GraphRead,
-            &self.read_memory(read),
+            || self.read_memory(read),
             whole(),
         )
     }
@@ -3172,7 +3172,7 @@ impl StoreService {
         };
         read.scope.told(
             crate::EntryPoint::GraphExists,
-            &self.read_memory(read),
+            || self.read_memory(read),
             whole(),
         )
     }
@@ -3546,7 +3546,7 @@ impl StoreService {
                 read,
             ),
         };
-        context.scope.told(entry, &self.read_memory(context), whole)
+        (context.scope).told(entry, || self.read_memory(context), whole)
     }
 
     /// Writes an image backup of the latest snapshot into `dir` ([`crate::image_backup`]).
@@ -4693,7 +4693,7 @@ fn for_its_reader<T>(
     redact: impl FnOnce(&mut T),
 ) -> StoreResult<T> {
     let scope = crate::ReadScope::of(prepared.access().cloned());
-    let mut whole = scope.told(entry, memory, whole)?;
+    let mut whole = scope.told(entry, || memory.clone(), whole)?;
     if !scope.reads_everything() || prepared.inference_scope.is_some() {
         redact(&mut whole);
     }

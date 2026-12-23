@@ -79,14 +79,15 @@ impl ReadScope {
     /// table that checks this boundary, [`EntryPoint`]). A reader of every graph is told
     /// everything; a reader of some, a memory refusal's kind and limit but not the bytes held
     /// and asked for, which a scan or a view of graphs it may not read can
-    /// size: the limit `memory`, the request's envelope, is configured with.
+    /// size: the limit `memory`, the request's envelope, is configured with. Asked for only
+    /// where the read failed: most reads have no other use for an envelope here.
     pub(crate) fn told<T>(
         &self,
         _entry: EntryPoint,
-        memory: &nrese_exec::Envelope,
+        memory: impl FnOnce() -> nrese_exec::Envelope,
         result: StoreResult<T>,
     ) -> StoreResult<T> {
-        result.map_err(|error| self.told_refusal(error, memory))
+        result.map_err(|error| self.told_refusal(error, &memory()))
     }
 
     /// `error` as this requester may be told it, the projection of [`Self::told`]: a write's
