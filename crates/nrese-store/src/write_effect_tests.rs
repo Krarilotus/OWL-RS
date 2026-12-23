@@ -334,3 +334,107 @@ fn a_route_that_never_reads_its_record_fails_the_test_that_runs_it() {
     install(&record);
     assert!(answer.effect().revision().is_some());
 }
+
+/// A store on disk that holds [`inferring`]'s data and its RDFS closure, opened again and its
+/// next commit cut off: the record is written, the sync after it fails. Gives what that commit
+/// was told.
+fn cut_off(dir: &TempDir) -> (Arc<StoreService>, MutationError) {
+    {
+        let store = open(dir);
+        load(&store, dir, &inferring());
+        store.rematerialise(Ruleset::Rdfs).expect("rematerialise");
+    }
+    let store = open(dir);
+    let pipeline = pipeline(&store, ReasoningMode::Rdfs);
+    // The names an open leaves pending are synced by its first commit, after the record.
+    fail_dir_sync_of(Some((&root(dir).join("wal"), ErrorKind::Other)));
+    let told = update(
+        &pipeline,
+        &MutationTicket::new(),
+        &format!("INSERT DATA {{ {REX} }}"),
+    );
+    fail_dir_sync_of(None);
+    (store, told.expect_err("the commit is cut off"))
+}
+
+/// An update whose log record is written but not known to last: the old data is served, the
+/// error says the outcome is unknown, and a reopen finds the update.
+#[test]
+fn an_update_cut_off_in_the_log_is_told_as_unknown() {
+    let dir = TempDir::new().expect("dir");
+    let (store, told) = cut_off(&dir);
+    assert!(!holds(&store, REX), "not served");
+    assert!(
+        matches!(
+            told,
+            MutationError::Store {
+                source: StoreError::Engine(EngineError::CommitUnsettled { .. }),
+                ..
+            }
+        ),
+        "{told:?}"
+    );
+    drop(store);
+    assert!(holds(&open(&dir), REX), "recovered");
+}
+
+/// After an unknown outcome every write is refused until a reopen, before it touches a file:
+/// the record of the reasoning on disk stays, which a write without reasoning, a load and an
+/// invalidation each remove first.
+#[test]
+fn after_an_unknown_outcome_no_write_touches_the_reasoning_record() {
+    let dir = TempDir::new().expect("dir");
+    let (store, _) = cut_off(&dir);
+    let marker = root(&dir).join("reasoning.state");
+    assert!(marker.exists(), "the setup");
+    let unreasoned = pipeline(&store, ReasoningMode::Disabled);
+    let insert = format!("INSERT DATA {{ {REX} }}");
+    let request = request(dir.path(), &dog("rex"), InvalidStatements::Quarantine);
+    let source = |error| match error {
+        MutationError::Store { source, .. } => source,
+        other => panic!("{other:?}"),
+    };
+    let answers = [
+        (
+            "an update",
+            update(&unreasoned, &MutationTicket::new(), &insert)
+                .map(drop)
+                .map_err(source),
+        ),
+        ("a load", store.bulk_load(&request).map(drop)),
+        ("an invalidation", store.invalidate_reasoning()),
+        ("a clear", store.clear_inferred().map(drop)),
+        ("a rebuild", store.rematerialise(Ruleset::Rdfs).map(drop)),
+    ];
+    for (what, answer) in answers {
+        assert!(marker.exists(), "{what} removed the record");
+        assert!(
+            matches!(answer, Err(StoreError::Engine(EngineError::WalPoisoned))),
+            "{what}: {answer:?}"
+        );
+    }
+}
+
+/// A repository whose log takes no more writes refuses a change of its rules, and goes on
+/// serving its data and its inferences.
+#[test]
+fn a_rules_change_after_an_unknown_outcome_is_refused_and_reads_go_on() {
+    let dir = TempDir::new().expect("dir");
+    let (store, _) = cut_off(&dir);
+    let reasoner = ReasonerService::new(ReasonerConfig::for_mode(ReasoningMode::Rdfs));
+    let catalog = crate::catalog::Catalog::open(store.as_ref().clone(), reasoner).expect("catalog");
+    let changed = catalog.patch("nrese", |current| {
+        Ok(crate::catalog::RepositorySettings {
+            reasoning: Some("owl2-rl".to_owned()),
+            ..current.clone()
+        })
+    });
+    assert!(changed.is_err(), "{changed:?}");
+    let (settings, served) = catalog.observe("nrese").expect("the repository");
+    assert_eq!(settings.reasoning, None);
+    assert_eq!(served.store().unavailable(), None);
+    assert!(holds(
+        served.store(),
+        "<http://example.org/fido> a <http://example.org/Animal>"
+    ));
+}
