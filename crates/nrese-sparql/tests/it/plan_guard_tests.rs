@@ -307,7 +307,7 @@ fn a_small_limit_reads_a_few_rows_of_the_first_pattern() {
 
 /// Without being told to probe: where each pattern has more than 98,304 statements (three first
 /// morsels of 1,024 rows, 32 statements a probe), a small LIMIT reads 64 rows of the first; where
-/// one has 98,304, it reads that pattern whole.
+/// one has 98,304, it reads 1,024.
 #[test]
 fn a_small_limit_reads_a_few_rows_of_a_large_pattern() {
     let engine = Engine::new(EngineConfig::default()).unwrap();
@@ -321,7 +321,7 @@ fn a_small_limit_reads_a_few_rows_of_a_large_pattern() {
         }
     }
     tx.commit().unwrap();
-    for (other, scanned) in [("above", 64), ("at", 98_304)] {
+    for (other, scanned) in [("above", 64), ("at", 1024)] {
         let query = format!("SELECT * WHERE {{ ?s e:above ?o . ?s e:{other} ?x }} LIMIT 10");
         let steps = steps(&engine, &query);
         let scan = steps.iter().find(|s| s.operator == "scan");
@@ -329,11 +329,12 @@ fn a_small_limit_reads_a_few_rows_of_a_large_pattern() {
     }
 }
 
-/// The first pattern's first rows are not read alone where finding them may take the whole
-/// pattern (a variable that repeats, a merge of listed graphs, which skips the others'), or where
-/// joining them reads another pattern whole (no variable shared with one before it).
+/// The first pattern's first rows are read alone also where finding them may take many statements (a
+/// variable that repeats, a merge of listed graphs, which skips the others'): what is read of it is
+/// not read again. Not where joining them reads another pattern whole (no variable shared with one
+/// before it).
 #[test]
-fn a_small_limit_reads_the_first_pattern_once_where_a_few_rows_cost_as_much() {
+fn a_small_limit_reads_a_few_rows_where_joining_them_is_cheap() {
     let engine = engine();
     let mut tx = engine.transaction();
     for i in 0..300 {
@@ -356,9 +357,8 @@ fn a_small_limit_reads_the_first_pattern_once_where_a_few_rows_cost_as_much() {
     tx.commit().unwrap();
     let named = "?s e:name ?o . ?s e:sort ?k";
     for (from, body, union_default_graph, scanned) in [
-        ("", "?s e:same ?s . ?s e:kind ?k", false, 300),
-        ("FROM e:g1 FROM e:g2", named, false, 300),
-        // The merge of all graphs skips only copies, which stand together.
+        ("", "?s e:same ?s . ?s e:kind ?k", false, 64),
+        ("FROM e:g1 FROM e:g2", named, false, 64),
         ("", named, true, 64),
         ("", "?s e:label ?o . ?t e:knows ?u", false, 3000),
     ] {
@@ -377,10 +377,10 @@ fn a_small_limit_reads_the_first_pattern_once_where_a_few_rows_cost_as_much() {
     }
 }
 
-/// Where the first rows bring too few, EXPLAIN shows the read of the whole pattern as a scan of
-/// its own, with the rows it read, before the filter over them.
+/// Where the first rows bring too few, the pattern is read on in stages, as far as its rows are
+/// joined, and EXPLAIN shows each as a scan of its own, before the filter over it.
 #[test]
-fn a_pattern_read_whole_after_its_first_rows_is_explained() {
+fn a_pattern_read_on_after_its_first_rows_is_explained() {
     let engine = engine();
     let mut tx = engine.transaction();
     for i in 0..3010 {
@@ -413,8 +413,11 @@ fn a_pattern_read_whole_after_its_first_rows_is_explained() {
     let expected = [
         ("scan", 64),
         ("filter", 63),
-        ("scan", 3000),
-        ("filter", 2999),
+        // To the end of the first 1,024 rows, then the rest.
+        ("scan", 961),
+        ("filter", 961),
+        ("scan", 1975),
+        ("filter", 1975),
     ];
     assert_eq!(read, expected, "{steps:#?}");
 }
