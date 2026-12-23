@@ -1895,9 +1895,18 @@ fn open_closures_and_their_counts_equal_the_reference() {
                         1 => format!("<{EX}nowhere>"),
                         _ => format!("<{EX}n{}>", ends.below(nodes)),
                     };
-                    let (a, mut b) = (end(), end());
+                    let (mut a, mut b) = (end(), end());
                     if ends.below(4) == 0 {
                         b = a.clone();
+                    }
+                    // A third from the pairs the path connects (a literal is no subject): the
+                    // connected ones don't hang on the seed's luck.
+                    if !pairs.is_empty()
+                        && ends.below(3) == 0
+                        && let Some((from, to)) = ends.pick(&pairs).split_once('\t')
+                        && from.starts_with('<')
+                    {
+                        (a, b) = (from.to_owned(), to.to_owned());
                     }
                     let pair = format!("{a}\t{b}");
                     let held = pairs.iter().filter(|&row| *row == pair).count();
