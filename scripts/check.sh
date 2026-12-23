@@ -981,9 +981,8 @@ if [[ $mode =~ ^(windows|stack|push|quick|nightly)$ ]] && [ -z "${NRESE_ON_BUILD
   list_hash=$(git hash-object "$list")
   identity=$(gate_identity "$push_commit") || { echo "the gate can't name its toolchain and flags (above): no $mode pass" >&2; exit 2; }
   # The Windows part's pass belongs to the commit's inputs, not its tree: a later commit with the
-  # same inputs carries it (scripts/lib/gate-key.sh windows_inputs). Either record names the commit
-  # first.
-  keyed=$tree on="$push_commit "
+  # same inputs carries it (scripts/lib/gate-key.sh windows_inputs).
+  keyed=$tree
   if [ "$mode" = windows ]; then
     keyed=inputs-$(windows_inputs "$push_commit") || { echo "no inputs of $push_commit to key its pass" >&2; exit 2; }
   fi
@@ -1001,7 +1000,8 @@ if [[ $mode =~ ^(windows|stack|push|quick|nightly)$ ]] && [ -z "${NRESE_ON_BUILD
   day=""
   [ "$mode" != nightly ] || day=" day=$(date -u +%F)"
   key=$(gate_key "$mode" "$keyed" "$list_hash" "$identity$day")
-  # A Windows pass that ran every suite contract (its list empty) stands for any selection of them.
+  # A pass recorded here is taken without asking the fleet, so it stays in force when a later rerun of the
+  # same gate fails. A Windows pass that ran every suite contract (its list empty) stands for any selection.
   if record=$(gate_pass "$key") || { [ "$mode" = windows ] && [ -s "$list" ] \
       && record=$(gate_pass "$(gate_key "$mode" "$keyed" "$(git hash-object --stdin < /dev/null)" "$identity")"); }; then
     if [ "$mode" = windows ]; then
@@ -1021,11 +1021,11 @@ if [[ $mode =~ ^(windows|stack|push|quick|nightly)$ ]] && [ -z "${NRESE_ON_BUILD
   fi
   bash scripts/lib/fleet-gate.sh "$mode" "$list" "$tree" "$list_hash" "$identity" "$where" "$push_commit" "${push_base:-}"
   case $? in
-    0) IFS= read -r ran < "$where" && [ -n "$ran" ] \
+    0) { IFS= read -r ran && IFS= read -r on; } < "$where" && [ -n "$ran" ] && [ -n "$on" ] \
          || { echo "where the gate ran can't be read whole: no $mode pass" >&2; exit 75; }
        [ "$mode" != push ] || gate_list_keep "$list" "$list_hash"
        [[ $ran != *" lane=borrowed"* ]] || key="$key borrowed"  # marked (scripts/lib/gate-key.sh)
-       gate_record "$key" "$on$ran"; exit 0 ;;
+       gate_record "$key" "$on $ran"; exit 0 ;;  # the commit it ran on, which may be another of this tree
     1) exit 1 ;;
     *) echo "no fleet verdict for $(git rev-parse --short "$push_commit") (tree $tree): no $mode pass; the $mode" \
          "tier runs on the fleet only" >&2

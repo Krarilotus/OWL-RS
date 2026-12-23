@@ -56,7 +56,8 @@ gate_unconfirmed = ["dev-host", "dev-host-wsl"]
 gate_confirm = ["shared-host", "timed-host", "checks-host"]
 gate_confirm_windows = ["win-host"]
 """
-# A stand-in for the fleet's CLI: each submit keeps its job file; status, results and cancel as told.
+# A stand-in for the fleet's CLI: each submit keeps its job file; status, results and cancel as told. It knows
+# its jobs as gate-1 only, not by the id each was given.
 FLEET = """#!/bin/sh
 answer() {
   tier=$(cat "$FAKE/tier" 2> /dev/null)
@@ -68,7 +69,8 @@ case "$1" in
     tier=push; grep -q windows-job.ps1 "$2" && tier=windows
     printf '%s\\n' "$tier" > "$FAKE/tier" || exit $?
     echo gate-1 ;;
-  status) cat "$(answer)/status" ;;
+  status) [ "$2" = gate-1 ] || { echo "no job $2" >&2; exit 1; }
+    cat "$(answer)/status" ;;
   cancel) echo "$2" >> "$FAKE/cancelled" ;;
   results) echo "$(answer)/results" ;;
 esac
@@ -839,9 +841,11 @@ class FleetGate(Repo):
 case "$1" in
   submit) n=$(( $(cat "$FAKE/n" 2> /dev/null || echo 0) + 1 )); echo $n > "$FAKE/n"
           cp "$2" "$FAKE/job-$n.toml"; echo gate-$n ;;
-  status) cat "$FAKE/status-$2" ;;
+  status) [ -e "$FAKE/status-$2" ] || { echo "no job $2" >&2; exit 1; }
+          cat "$FAKE/status-$2" ;;
   cancel) echo "$2" >> "$FAKE/cancelled" ;;
-  results) echo "$FAKE/results-$2" ;;
+  results) [ ! -e "$FAKE/ended-$2" ] || { cat "$FAKE/ended-$2"; exit 1; }
+           [ "$3" = --json ] && printf '{"path": "%s"}\\n' "$FAKE/results-$2" || echo "$FAKE/results-$2" ;;
 esac
 """
 
@@ -883,7 +887,9 @@ esac
             [BASH, "scripts/lib/fleet-gate.sh", mode, listed, self.tree(self.tip), "L", "ID", where.as_posix(),
              self.tip], cwd=self.repo, stdout=subprocess.PIPE, stderr=stderr, text=True, env=self.env, timeout=120)
         submitted = int((self.fake / "n").read_text()) if (self.fake / "n").exists() else 0
-        return done.returncode, where.read_text().strip() if where.exists() else "", submitted, done.stderr
+        place, *commit = where.read_text().splitlines() if where.exists() else [""]
+        self.assertEqual(commit, [self.tip] if place else [], "SPEC its-commit: the place without the commit it ran on")
+        return done.returncode, place, submitted, done.stderr
 
     def test_only_a_whole_consistent_record_of_this_job_gives_a_verdict(self):
         failing = [{"name": "test", "code": 1, "seconds": 1}]
