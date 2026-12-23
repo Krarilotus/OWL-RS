@@ -1323,9 +1323,10 @@ impl<B: Deref<Target = Budget>> Reservation<B> {
     }
 
     /// [`Self::charge`] with no refusal recorded, on the budget or above: for a charge of work
-    /// that runs again where it is refused ([`crate::Finish::charge`]). Its own method, so the
-    /// ordinary charge carries no choice of whether to record.
-    pub(crate) fn charge_unrecorded(&mut self, bytes: usize) -> Result<(), BudgetExceeded> {
+    /// that runs again where it is refused ([`crate::Finish::charge`]), or that its caller then
+    /// does another way in less room. Its own method, so the ordinary charge carries no choice
+    /// of whether to record.
+    pub fn charge_unrecorded(&mut self, bytes: usize) -> Result<(), BudgetExceeded> {
         if bytes == 0 {
             return Ok(());
         }

@@ -2340,8 +2340,9 @@ impl Snapshot {
     /// [`scan_sorted_in`](Self::scan_sorted_in) yields, decoded a block and a column at a
     /// time instead of a quad at a time. `None` where that can't answer: the matches lie
     /// in several runs or have deletions among them, and must be merged quad by quad, or in
-    /// both stacks with columns that can't order them (`Self::columns_of_stacks`); or
-    /// the plan needs a post-filter. Decided before anything is charged.
+    /// both stacks with columns that can't order them, or that `budget` has no room to merge
+    /// (`Self::columns_of_stacks`); or the plan needs a post-filter. Decided before anything
+    /// is decoded, and no refusal recorded.
     ///
     /// The columns are charged to `budget` before they are decoded (each stack's rows are
     /// known from its index first), and the result holds exactly their charge: a query's
@@ -2382,8 +2383,9 @@ impl Snapshot {
     /// statements of one pattern, as reasoning gives them. `None` where a stack can't be
     /// decoded so (runs to merge), or where both have matches and the columns
     /// can't order them: rows compare on the columns alone, so every column the plan lets
-    /// vary must be among them up to the last of them in `permutation`'s order. Every
-    /// "can't" is decided before anything is charged.
+    /// vary must be among them up to the last of them in `permutation`'s order; or where both
+    /// have matches and `budget` no room for the parts beside their merge, which a merge row
+    /// by row doesn't need.
     ///
     /// Charged to `budget` before anything is decoded: each stack's part (its rows are
     /// its index range's), and where both have matches their merge too, which exists
@@ -2430,7 +2432,15 @@ impl Snapshot {
             .fold(0, usize::saturating_add);
         let merged = if scans.len() > 1 { bytes(rows) } else { 0 };
         let mut held = nrese_exec::Reservation::new(budget);
-        held.charge(bytes(rows).saturating_add(merged))?;
+        let needed = bytes(rows).saturating_add(merged);
+        // Row by row, a merge holds its result alone: no refusal of the request yet.
+        if scans.len() > 1 {
+            if held.charge_unrecorded(needed).is_err() {
+                return Ok(None);
+            }
+        } else {
+            held.charge(needed)?;
+        }
         // Declared after `held`: freed before their charge is released.
         let mut parts: Vec<Vec<Vec<u64>>> = Vec::with_capacity(scans.len());
         for scan in &scans {
