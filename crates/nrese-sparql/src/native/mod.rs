@@ -165,7 +165,7 @@ type Planning<'p> =
 const NOT_COUNTED: u64 = u64::MAX;
 
 /// Rows of the first pattern in the first (and smallest) morsel of a basic graph pattern
-/// under LIMIT, where the pattern is read whole.
+/// under LIMIT.
 const MIN_MORSEL: usize = 1024;
 
 /// Under a small LIMIT the first morsel's first rows are read alone ([`Context::scan_most`]) and
@@ -1570,6 +1570,7 @@ fn expression_variables(expression: &Expression) -> Vec<Variable> {
 /// Solutions: a table whose column `i` binds variable `vars[i]`. `ordered` marks a row
 /// order that matters (from ORDER BY): operators then keep it, so a
 /// sorted subquery stays sorted through the joins above it.
+#[derive(Default)]
 struct Solutions {
     vars: Vec<Variable>,
     table: IdTable,
@@ -3717,15 +3718,21 @@ impl<'a> Context<'a> {
         });
         // Under a small LIMIT the first pattern's first rows may do: read alone, and the whole
         // pattern only where they don't. Only where the first morsel probes the other patterns:
-        // its first rows then cost what they cost in it, and none is joined twice; where it
-        // would scan them, they would cost that and the probes. (By three morsels, so that the
-        // patterns are large enough beside a head read for nothing.)
+        // its first rows then cost what they cost in it, and none is joined twice. (By three
+        // morsels, so that the patterns are large enough beside a head read for nothing.) Each
+        // shares a variable with one before it, or the head would read it whole once more.
         let probes = |i: &usize| self.index_join(3 * MIN_MORSEL, counts[*i]);
+        let linked = |at: usize| {
+            let known = |v: &Variable| order[..at].iter().any(|&k| scans[k].vars().contains(v));
+            scans[order[at]].vars().iter().any(known)
+        };
         let head = limit
             .and_then(|limit| limit.checked_mul(HEAD_ROWS))
             .filter(|&rows| rows <= MAX_HEAD && order.len() > 1 && order.iter().all(probes))
             .filter(|_| !self.as_written && ranged[first].is_none())
-            .filter(|_| !scans[first].vars().is_empty())
+            // Not where its rows may stand behind any number of quads that are none.
+            .filter(|_| (1..order.len()).all(linked) && !scans[first].repeats_variable())
+            .filter(|_| !scans[first].merged() || self.merge_set.is_none())
             .map(|rows| rows.max(MIN_HEAD));
         let mut partial = false;
         // The buffer, if kept: the first two steps' result (their join on their one variable
@@ -3906,17 +3913,26 @@ impl<'a> Context<'a> {
             // The head brought too few: the whole pattern, whose first rows it is.
             if partial && from == result.table.len() && (parts.is_empty() || rows < limit) {
                 partial = false;
-                let whole = self
-                    .scan(&scans[first], join_var.as_ref())
-                    .and_then(|whole| self.filter_bound(whole, &mut given.clone()));
+                // Before it goes what the head took: its rows, and the room of those that its
+                // joins made and a filter dropped (it is the one part, so an error leaves none).
+                self.consumed(std::mem::take(&mut result));
+                if let Some(part) = parts.pop() {
+                    let room = part.table.bytes_for_rows(part.table.len());
+                    let copy = |part: Solutions| Solutions {
+                        table: part.table.clone(),
+                        ..part
+                    };
+                    parts.push(self.reshaped(part, room, copy)?);
+                }
+                let start = Instant::now();
+                let whole = self.scan(&scans[first], join_var.as_ref());
+                let whole = whole.and_then(|whole| {
+                    let detail = format!("{} (whole)", triples[first]);
+                    self.note("scan", detail, estimate(0), whole.table.len(), start);
+                    self.filter_bound(whole, &mut given.clone())
+                });
                 match whole {
-                    Ok(whole) => {
-                        if self.trace.is_some() {
-                            let detail = format!("{} (whole)", triples[first]);
-                            self.note("scan", detail, estimate(0), whole.table.len(), start);
-                        }
-                        self.consumed(std::mem::replace(&mut result, whole));
-                    }
+                    Ok(whole) => result = whole,
                     Err(error) => {
                         failed = Some(error);
                         break;
@@ -3967,8 +3983,8 @@ impl<'a> Context<'a> {
             };
         }
         let first_rows = match partial {
-            true => counts[first] as usize,
-            false => result.table.len(),
+            true => format!("about {}", counts[first]),
+            false => result.table.len().to_string(),
         };
         // Its rows are in the morsels or not wanted: the first table goes, and its charge.
         self.consumed(result);
