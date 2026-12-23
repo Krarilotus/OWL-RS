@@ -238,13 +238,14 @@ impl DirectResults<'_> {
     }
 
     /// Appends the rows `rows` of `table` (`keys`: each column's JSON object key when
-    /// `self.format == ResultsFormat::Json`).
+    /// `self.format == ResultsFormat::Json`; `found`: the same as a list, or empty).
     fn rows(
         &self,
         table: &IdTable,
         rows: std::ops::Range<usize>,
         width: usize,
         keys: &JsonKeys,
+        found: &[&[u8]],
         buffer: &mut Vec<u8>,
     ) {
         if rows.is_empty() {
@@ -269,9 +270,9 @@ impl DirectResults<'_> {
             return;
         }
         if rows.len().saturating_mul(width) > SMALL_UNCACHED_CELLS {
-            self.write_rows::<true>(table, rows, width, keys, buffer);
+            self.write_rows::<true>(table, rows, width, keys, found, buffer);
         } else {
-            self.write_rows::<false>(table, rows, width, keys, buffer);
+            self.write_rows::<false>(table, rows, width, keys, found, buffer);
         }
     }
 
@@ -282,6 +283,7 @@ impl DirectResults<'_> {
         rows: std::ops::Range<usize>,
         width: usize,
         keys: &JsonKeys,
+        found: &[&[u8]],
         buffer: &mut Vec<u8>,
     ) {
         let json = self.format == ResultsFormat::Json;
@@ -293,12 +295,7 @@ impl DirectResults<'_> {
         // Each distinct id's bytes, written once when `CACHED`: where they lie in `buffer`,
         // which only grows while this cache lives.
         let mut cache: IdMap<(u32, u32)> = IdMap::default();
-        // The keys of many cells are found once; of few, each where it is written, without a
-        // list of them.
-        let found: Vec<&[u8]> = match CACHED && json {
-            true => (0..width).map(|column| keys.key(column)).collect(),
-            false => Vec::new(),
-        };
+        let columns = &table.columns()[..width];
         self.snapshot.with_views(|view| {
             for row in rows {
                 if json {
@@ -308,7 +305,7 @@ impl DirectResults<'_> {
                     buffer.push(b'{');
                 }
                 let mut first = true;
-                for (column, ids) in table.columns()[..width].iter().enumerate() {
+                for (column, ids) in columns.iter().enumerate() {
                     let id = ids[row];
                     if json {
                         // Unbound variables are left out of the binding object.
@@ -327,9 +324,9 @@ impl DirectResults<'_> {
                         continue;
                     }
                     if json {
-                        buffer.extend_from_slice(match CACHED {
-                            true => found[column],
-                            false => keys.key(column),
+                        buffer.extend_from_slice(match found.get(column) {
+                            Some(&key) if CACHED => key,
+                            _ => keys.key(column),
                         });
                     }
                     if CACHED {
@@ -418,8 +415,14 @@ impl DirectResults<'_> {
             } else {
                 JsonKeys::Empty
             };
+            // The keys of an answer that asks for each many times are found once.
+            let many = rows > 1 && rows.saturating_mul(vars.len()) > SMALL_UNCACHED_CELLS;
+            let found: Vec<&[u8]> = match json && many {
+                true => (0..vars.len()).map(|column| keys.key(column)).collect(),
+                false => Vec::new(),
+            };
             if blocks <= 1 {
-                self.rows(table, 0..rows, vars.len(), &keys, &mut buffer);
+                self.rows(table, 0..rows, vars.len(), &keys, &found, &mut buffer);
             } else {
                 // A window of blocks serialised in parallel, then written in order. A
                 // cancelled query stops within one chunk of output (and one window of work).
@@ -428,7 +431,7 @@ impl DirectResults<'_> {
                     alive()?;
                     let parts = workers.map_range(start..(start + window).min(blocks), |b| {
                         let mut part = Vec::with_capacity(CHUNK);
-                        self.rows(table, block(b), vars.len(), &keys, &mut part);
+                        self.rows(table, block(b), vars.len(), &keys, &found, &mut part);
                         part
                     });
                     for part in parts {
