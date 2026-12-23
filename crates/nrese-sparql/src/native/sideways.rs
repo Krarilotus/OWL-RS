@@ -220,6 +220,14 @@ fn reads_only_bound(read: &[Variable], certain: &[Variable], seed: &Solutions) -
         .all(|v| seed.column(v).is_none() || certain.contains(v))
 }
 
+/// The triples of a basic graph pattern.
+fn triples(pattern: &GraphPattern) -> Option<&[TriplePattern]> {
+    match pattern {
+        GraphPattern::Bgp { patterns } => Some(patterns),
+        _ => None,
+    }
+}
+
 impl Context<'_> {
     /// A cost estimate of `pattern` alone: the rows of its most selective triple pattern,
     /// summed over union branches. Only its order of magnitude matters.
@@ -289,7 +297,18 @@ impl Context<'_> {
     /// none; among the connected ones, in written order; a cross product only when nothing
     /// connected is left. Where every next input connects, that is the written order. Under
     /// an `ORDER BY` inside, or as written, the rest go in written order.
+    ///
+    /// As written for a search the query may hold, not because the request asks for it, the basic
+    /// graph patterns the join starts with, up to one with a relation computed from geometries,
+    /// are joined in one go: their searches first, each with the options and lists of its own
+    /// pattern, then all their other triples ([`Self::searched`]).
     pub(super) fn join_inputs(&self, inputs: &[GraphPattern]) -> NativeResult<Solutions> {
+        let for_search = self.as_written && !self.asked_as_written;
+        let run: Vec<_> = (inputs.iter())
+            .map_while(|p| triples(p).filter(|_| for_search))
+            .take_while(|triples| !triples.iter().any(|t| self.is_spatial(t)))
+            .collect();
+        let together = (run.len() > 1).then(|| super::search::split_each(&run));
         let values = |p: &GraphPattern| matches!(p, GraphPattern::Values { .. });
         let candidates = || {
             inputs
@@ -316,8 +335,19 @@ impl Context<'_> {
         let Some(first) = inputs.get(start) else {
             return self.unit();
         };
-        let rows = self.eval(first)?;
-        let waiting = (0..inputs.len()).filter(|&i| i != start).collect();
+        let (rows, waiting): (_, Vec<usize>) = match together {
+            Some(parts) => {
+                let rows = match parts.0.is_empty() {
+                    true => self.bgp_from(self.unit()?, &parts.1, &mut Vec::new())?,
+                    false => self.searched(parts, None, &mut Vec::new())?,
+                };
+                (rows, (run.len()..inputs.len()).collect())
+            }
+            None => {
+                let waiting = (0..inputs.len()).filter(|&i| i != start).collect();
+                (self.eval(first)?, waiting)
+            }
+        };
         let step = |rows: Solutions, input: &GraphPattern| match (self.as_written, as_path(input)) {
             (_, Some(path)) => {
                 let reached = self.path_from(&rows, &path)?;
