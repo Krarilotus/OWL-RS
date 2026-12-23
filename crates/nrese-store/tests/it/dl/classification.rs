@@ -680,13 +680,15 @@ fn the_reports_list_what_is_found_beside_a_name_of_two_kinds() {
 }
 
 /// A name of two kinds makes the verdict unknown, whatever the engines find, so every reason why it
-/// is open is given: here also a datatype nothing judges, beside a store without a model. Asked
+/// is open is given: here also a datatype nothing judges, beside a clash of the engines'. Asked
 /// again, both reports say the same.
 #[test]
 fn the_reports_name_every_reason_beside_a_name_of_two_kinds() {
     let kinds = ":C a owl:Class , rdfs:Datatype . rdf:JSON a rdfs:Datatype .";
+    let clash =
+        ":x a :A . :A rdfs:subClassOf [ owl:unionOf ( :D :E ) ] ; owl:disjointWith :D , :E .";
     let mut wrong = Vec::new();
-    for more in ["", ":x a owl:Nothing ."] {
+    for more in ["", clash] {
         let dl = pipeline_without_gate();
         insert(&dl, &format!("{kinds} {more}")).expect("a commit");
         for asked in ["first", "again"] {
