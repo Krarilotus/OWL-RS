@@ -178,14 +178,14 @@ pub(crate) struct RdfXmlParser<R: BufRead> {
     /// `rdf:parseType="Triple"` elements open: their statements go to their frames.
     capturing: usize,
     pub(crate) current: Option<Quad>,
+    /// No event to read: before the first, with `pending` to give, or at the end.
     done: bool,
     /// The XML reader failed (not well-formed) or the input ended: nothing to resume.
     broken: bool,
     /// The bytes of a byte order mark, which the reader's offsets leave out (`None`: nothing
     /// read yet).
     mark: Option<u64>,
-    /// The reader's offset at the start of the outermost node element (or of what stands
-    /// between two).
+    /// The reader's offset at the start of the outermost node element open.
     outermost_start: u64,
     /// What an element reads under ([`SkippedStatement::context`]), kept when recovering.
     header: String,
@@ -245,7 +245,7 @@ impl<R: BufRead> RdfXmlParser<R> {
             queue: VecDeque::new(),
             capturing: 0,
             current: None,
-            done: false,
+            done: true,
             broken: false,
             mark: None,
             outermost_start: 0,
@@ -263,30 +263,49 @@ impl<R: BufRead> RdfXmlParser<R> {
                 self.current = Some(quad);
                 return Ok(true);
             }
-            if self.done {
+            if self.done && !self.begin()? {
                 self.current = None;
                 return Ok(false);
             }
-            let ended = self.pending.take();
-            let last = ended.is_some();
-            if let Err(mut error) = ended.map_or_else(|| self.event(), Err) {
+            if let Err(mut error) = self.event() {
                 self.queue.clear();
                 self.done = true;
-                if !last
-                    && self.settings.recover
+                let mut ends = true;
+                if self.settings.recover
                     && let RdfParseError::Syntax(syntax) = error
                 {
                     error = match self.resync() {
                         Some(skipped) => {
-                            self.done = false;
+                            ends = false;
+                            self.done = self.pending.is_some();
                             syntax.with_statement(skipped).into()
                         }
                         None => syntax.into(),
                     };
                 }
-                return Err(error.ending(self.done, false));
+                return Err(error.ending(ends, false));
             }
         }
+    }
+
+    /// `true` before the first event, with the byte order mark looked for; at the end `false`.
+    #[cold]
+    fn begin(&mut self) -> Step<bool> {
+        if let Some(error) = self.pending.take() {
+            return Err(error.ending(true, false));
+        }
+        if self.mark.replace(0).is_some() {
+            return Ok(false);
+        }
+        let marked = loop {
+            match self.reader.get_mut().fill_buf() {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                start => break start?.starts_with(b"\xEF\xBB\xBF"),
+            }
+        };
+        self.mark = Some(if marked { 3 } else { 0 });
+        self.done = false;
+        Ok(true)
     }
 
     /// The stack's index of the outermost node element: below `rdf:RDF`, or the document's root.
@@ -310,9 +329,14 @@ impl<R: BufRead> RdfXmlParser<R> {
         // popped at its end tag even when the element's own handling failed.
         let mut open = self.namespaces.len();
         let mut buffer = std::mem::take(&mut self.buffer);
+        // An element with no frame yet, or text between two: the event itself, still in the buffer.
+        let start = match self.stack.len() > top {
+            true => self.outermost_start,
+            false => self.reader.buffer_position() - buffer.len() as u64,
+        };
         while open > top {
             buffer.clear();
-            match self.read(&mut buffer) {
+            match self.reader.read_event_into(&mut buffer) {
                 Ok(Event::Start(_)) => open += 1,
                 Ok(Event::End(_)) => open -= 1,
                 Ok(Event::Eof) => {
@@ -321,7 +345,7 @@ impl<R: BufRead> RdfXmlParser<R> {
                 }
                 Ok(_) => {}
                 Err(error) => {
-                    self.pending = Some(error);
+                    self.pending = Some(self.unreadable(error));
                     break;
                 }
             }
@@ -335,7 +359,7 @@ impl<R: BufRead> RdfXmlParser<R> {
             ..TextPosition::default()
         };
         Some(SkippedStatement {
-            span: at(self.outermost_start)..at(self.reader.buffer_position()),
+            span: at(start)..at(self.reader.buffer_position()),
             context: self.header.clone(),
             graph: None,
         })
@@ -653,34 +677,24 @@ impl<R: BufRead> RdfXmlParser<R> {
         result
     }
 
-    /// The XML reader's next event.
-    fn read<'b>(&mut self, buffer: &'b mut Vec<u8>) -> Step<Event<'b>> {
-        while self.mark.is_none() {
-            match self.reader.get_mut().fill_buf() {
-                Ok(start) => {
-                    let marked = start.starts_with(b"\xEF\xBB\xBF");
-                    self.mark = Some(if marked { 3 } else { 0 });
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-        match self.reader.read_event_into(buffer) {
-            Ok(event) => Ok(event),
+    /// The error of an event the XML reader couldn't read.
+    #[cold]
+    fn unreadable(&mut self, error: quick_xml::Error) -> RdfParseError {
+        match error {
             // A read error is one, not a syntax error a recovering reader would skip.
-            Err(quick_xml::Error::Io(e)) => Err(io::Error::new(e.kind(), e).into()),
-            Err(e) => {
+            quick_xml::Error::Io(e) => io::Error::new(e.kind(), e).into(),
+            e => {
                 self.broken = true;
-                Err(self.error(format!("not well-formed XML: {e}")))
+                self.error(format!("not well-formed XML: {e}"))
             }
         }
     }
 
     fn dispatch(&mut self, buffer: &mut Vec<u8>) -> Step<()> {
-        if self.namespaces.len() <= self.outermost() {
-            self.outermost_start = self.reader.buffer_position();
-        }
-        let event = self.read(buffer)?;
+        let event = match self.reader.read_event_into(buffer) {
+            Ok(event) => event,
+            Err(error) => return Err(self.unreadable(error)),
+        };
         match event {
             Event::Start(start) => {
                 self.open_namespaces(&start)?;
@@ -701,12 +715,7 @@ impl<R: BufRead> RdfXmlParser<R> {
                     return self.literal_start(&start);
                 }
                 let element = self.element(&start)?;
-                let root = self.stack.is_empty();
-                self.start(element)?;
-                if root && self.settings.recover && self.outermost() == 1 {
-                    self.header.extend(["<", &*start, ">"]);
-                }
-                Ok(())
+                self.start(element, &start)
             }
             Event::End(_) => {
                 let ended = match self.stack.last_mut() {
@@ -981,10 +990,15 @@ impl<R: BufRead> RdfXmlParser<R> {
                 && inherited.rdf_12())
     }
 
-    fn start(&mut self, element: Element) -> Step<()> {
+    fn start(&mut self, element: Element, tag: &str) -> Step<()> {
         let inherited = self.scope(&element)?;
         let expects_node = match self.stack.last().map(|s| &s.frame) {
-            None | Some(Frame::Rdf) | Some(Frame::Collection { .. }) => true,
+            None | Some(Frame::Rdf) => {
+                // One past it for an empty element, in which nothing can fail.
+                self.outermost_start = self.reader.buffer_position() - tag.len() as u64 - 2;
+                true
+            }
+            Some(Frame::Collection { .. }) => true,
             Some(Frame::Property { .. }) | Some(Frame::Triple { .. }) => true,
             Some(Frame::Node { .. }) => false,
             Some(Frame::Literal { .. }) | Some(Frame::Ignored { .. }) => {
@@ -992,6 +1006,9 @@ impl<R: BufRead> RdfXmlParser<R> {
             }
         };
         if self.stack.is_empty() && element.is_rdf("RDF") {
+            if self.settings.recover {
+                self.header.extend(["<", tag, ">"]);
+            }
             self.stack.push(Scope {
                 frame: Frame::Rdf,
                 inherited,
