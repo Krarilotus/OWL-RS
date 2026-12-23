@@ -30,7 +30,7 @@ use nrese_sparql_syntax::term::{NamedNodePattern, TermPattern, TriplePattern};
 use nrese_sparql_syntax::visit::Node;
 
 use self::groups::{
-    as_bound, as_variables, ends, entered, free, is_written, opened, shared_blanks,
+    as_bound, as_variables, ends, entered, free, holds, is_written, opened, shared_blanks,
 };
 use super::{exists, pushdown, search};
 use crate::GraphAccess;
@@ -145,6 +145,9 @@ pub(crate) fn rewrite_query(
     access: Option<&GraphAccess>,
     stop: Option<&crate::Resources>,
 ) -> (GraphPattern, QlReport) {
+    let (search, variable, blank) = holds(pattern);
+    let open = (search || variable).then(|| opened(pattern));
+    let open = open.unwrap_or_default();
     let mut rewriter = Rewriter {
         tbox,
         snapshot,
@@ -155,7 +158,8 @@ pub(crate) fn rewrite_query(
         stop,
         unseen: std::cell::RefCell::new(Vec::new()),
         named: HashSet::new(),
-        open: opened(pattern),
+        searches: search || !open.is_empty(),
+        open,
         report: QlReport::default(),
     };
     let needed = match needed {
@@ -164,7 +168,8 @@ pub(crate) fn rewrite_query(
     };
     // A blank node another node mentions is the variable it stands for, everywhere: only one
     // confined to its basic graph pattern, once [`gathered`], is existential (design §2).
-    let (shared, lowered) = shared_blanks(pattern, &rewriter.open);
+    let shared = blank.then(|| shared_blanks(pattern, &rewriter.open));
+    let (shared, lowered) = shared.unwrap_or_default();
     let converted;
     let pattern = if shared.is_empty() && lowered.is_empty() {
         pattern
@@ -199,6 +204,8 @@ struct Rewriter<'a> {
     /// The blank nodes that a path, or a pattern [`gathered`] can't reach, still shares: they
     /// match stored terms only.
     named: HashSet<Variable>,
+    /// Whether the query writes a search, or a value can make one of its triples a search's.
+    searches: bool,
     /// What values from outside can make a search's, or no search's ([`opened`]).
     open: HashSet<TriplePattern>,
     report: QlReport,
@@ -1065,12 +1072,15 @@ impl Rewriter<'_> {
     fn query(&self, patterns: &[TriplePattern], needed: &Needed) -> (Cq, Vec<TermPattern>) {
         // What a search takes, or could, stays as written, its blank nodes too: the rest of the
         // pattern names them as the variables they stand for.
-        let free = free(patterns, &self.open);
+        let (free, ends) = match self.searches {
+            true => (free(patterns, &self.open), ends(patterns, &self.open)),
+            false => (vec![true; patterns.len()], Vec::new()),
+        };
         let stands = |t: &TermPattern| match t {
             TermPattern::BlankNode(b) => Some(internal::blank_variable(b)),
             _ => None,
         };
-        let kept: HashSet<Variable> = (ends(patterns, &self.open).into_iter())
+        let kept: HashSet<Variable> = (ends.into_iter())
             .filter_map(|(free, end)| stands(end).filter(|_| !free))
             .collect();
         let mut terms: Vec<TermPattern> = Vec::new();
