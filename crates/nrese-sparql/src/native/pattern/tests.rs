@@ -207,28 +207,26 @@ fn a_filter_matches_no_text_after_the_stop() {
     }
 }
 
-/// Spec: a stopped query ends as stopped, whatever it was refused before; any other error gives
-/// way to the refusal that led to it.
+/// Spec: a query stopped before a pattern it needed ends as stopped, whatever error follows; after
+/// any other refusal an error stays what it is, a stop too.
 #[test]
-fn a_stop_stays_the_error_of_a_query_refused_before() {
+fn an_error_after_a_stop_is_the_stop() {
     let engine = Engine::new(EngineConfig::default()).unwrap();
     let query = nrese_sparql_syntax::SparqlParser::new()
         .parse_query("ASK {}")
         .unwrap();
     let snapshot = engine.snapshot();
-    let context = super::super::Context::for_query(&snapshot, &query, &Default::default());
-    context
-        .evaluator
-        .refuse(Refused::Pattern(PatternLimit::Text));
-    let ends = |error: QueryEvaluationError| context.cause(error.into()).into();
-    let stopped = ends(QueryEvaluationError::Cancelled);
-    assert!(
-        matches!(stopped, QueryEvaluationError::Cancelled),
-        "{stopped:?}"
-    );
-    let other = ends(QueryEvaluationError::Argument("another".to_owned()));
-    let refused = QueryEvaluationError::Pattern(PatternLimit::Text);
-    assert_eq!(QueryEvaluationError::to_string(&other), refused.to_string());
+    let ends = |refused, error: QueryEvaluationError| {
+        let context = super::super::Context::for_query(&snapshot, &query, &Default::default());
+        context.evaluator.refuse(refused);
+        QueryEvaluationError::from(context.cause(error.into())).to_string()
+    };
+    let another = || QueryEvaluationError::Argument("another".to_owned());
+    let stop = QueryEvaluationError::Cancelled.to_string();
+    let limit = Refused::Pattern(PatternLimit::Text);
+    assert_eq!(ends(Refused::Stopped, another()), stop);
+    assert_eq!(ends(limit, QueryEvaluationError::Cancelled), stop);
+    assert_eq!(ends(limit, another()), another().to_string());
 }
 
 /// Spec: a pattern past a limit of the engine is refused by that limit's name, and only one

@@ -138,7 +138,8 @@ fn a_query_stopped_between_two_patterns_publishes_no_short_result() {
     let snapshot = engine.snapshot();
     let cache = Arc::new(ResultCache::new(64 << 20).admitting_all());
     let options = with_cache(&cache, ReadModel::default());
-    let stopped = stopped_at_its_patterns(&snapshot, &query, &options, None);
+    let ask = |options: &QueryOptions| answered(&snapshot, &query, options);
+    let stopped = stopped_at_its_patterns(None, &options, ask);
     assert!(
         matches!(stopped, Err(QueryEvaluationError::Cancelled)),
         "{stopped:?}"
@@ -154,39 +155,43 @@ fn a_query_stopped_between_two_patterns_publishes_no_short_result() {
         "b".repeat(64 << 10),
         "?b, ".repeat(1500)
     ));
-    let stopped = stopped_at_its_patterns(&snapshot, &query, &options, Some(128 << 20));
+    let ask = |options: &QueryOptions| answered(&snapshot, &query, options);
+    let stopped = stopped_at_its_patterns(Some(128 << 20), &options, ask);
     assert!(
         matches!(stopped, Err(QueryEvaluationError::Cancelled)),
         "{stopped:?}"
     );
 }
 
-/// Spec: a query ends with what it was refused, not with an error that the missing value led to,
-/// answered or explained. The pattern is past the limit of its length, and what stands in for it
-/// has no room.
+/// Spec: a query stopped in an aggregate ends as stopped, answered or explained, not with the error
+/// that the missing value led to: what stands in for it has no room.
 #[test]
-fn a_query_ends_with_its_first_refusal_answered_or_explained() {
+fn a_query_stopped_in_an_aggregate_ends_as_stopped() {
     let engine = Engine::new(EngineConfig::default()).unwrap();
+    let mut tx = engine.transaction();
+    for i in 0..4000 {
+        let value = nrese_rdf::Literal::new_simple_literal(format!("v{i}"));
+        let subject = ex(&format!("s{i}"));
+        tx.insert(Quad::new(subject, ex("p"), value, GraphName::DefaultGraph).as_ref());
+    }
+    tx.commit().unwrap();
     let query = parse(&format!(
-        "SELECT (COUNT(COALESCE(REGEX(\"x\", CONCAT(?b, ?b, ?b, ?b, ?b)), CONCAT({}?b))) AS ?n)
-         WHERE {{ VALUES ?b {{ \"{}\" }} }}",
-        "?b, ".repeat(299),
+        "SELECT (COUNT(COALESCE(REGEX(?v, CONCAT(\"^\", ?v, \"$\")), CONCAT({}?b))) AS ?n)
+         WHERE {{ ?s <{EX}p> ?v VALUES ?b {{ \"{}\" }} }}",
+        "?b, ".repeat(2048),
         "b".repeat(64 << 10)
     ));
-    let options = || QueryOptions {
-        resources: nrese_sparql::Resources {
-            memory: nrese_exec::Envelope::new(Some(16 << 20), None),
-            ..nrese_sparql::Resources::default()
-        },
-        ..QueryOptions::default()
-    };
     let snapshot = engine.snapshot();
-    let answered = answered(&snapshot, &query, &options()).map(drop);
-    let explained = nrese_sparql::explain_query(&snapshot, &query, &options()).map(drop);
-    for (route, ended) in [("answered", answered), ("explained", explained)] {
+    for explained in [false, true] {
+        let limit = Some(128 << 20);
+        let ended =
+            stopped_at_its_patterns(limit, &QueryOptions::default(), |options| match explained {
+                true => nrese_sparql::explain_query(&snapshot, &query, options).map(drop),
+                false => answered(&snapshot, &query, options).map(drop),
+            });
         assert!(
-            matches!(ended, Err(QueryEvaluationError::Pattern(_))),
-            "{route}: {ended:?}"
+            matches!(ended, Err(QueryEvaluationError::Cancelled)),
+            "explained {explained}: {ended:?}"
         );
     }
 }
@@ -203,14 +208,13 @@ fn answered(
     }
 }
 
-/// [`answered`] within `limit` bytes, stopped once the query holds more than its rows take: it
+/// What `ask` gives within `limit` bytes, stopped once its query holds more than its rows take: it
 /// builds patterns then.
-fn stopped_at_its_patterns(
-    snapshot: &nrese_engine::Snapshot,
-    query: &nrese_sparql_syntax::Query,
-    options: &QueryOptions,
+fn stopped_at_its_patterns<T>(
     limit: Option<usize>,
-) -> Result<usize, QueryEvaluationError> {
+    options: &QueryOptions,
+    ask: impl FnOnce(&QueryOptions) -> T,
+) -> T {
     let token = nrese_sparql::CancellationToken::new();
     let memory = nrese_exec::Envelope::new(limit, None);
     let ended = AtomicBool::new(false);
@@ -229,9 +233,9 @@ fn stopped_at_its_patterns(
             }
             token.cancel();
         });
-        let rows = answered(snapshot, query, &options);
+        let answer = ask(&options);
         ended.store(true, Ordering::Relaxed);
-        rows
+        answer
     })
 }
 

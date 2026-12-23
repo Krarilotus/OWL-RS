@@ -2427,12 +2427,11 @@ impl<'a> Context<'a> {
         }
     }
 
-    /// `error`, or what the evaluator refused before it ([`Evaluator::refuse`]), which led to
-    /// it: a value was missing. A stop stays a stop.
+    /// `error`, or the stop that came before it: the values missing since may have led to it.
     fn cause(&self, error: NativeError) -> NativeError {
-        match error {
-            NativeError::Evaluation(QueryEvaluationError::Cancelled) => error,
-            error => self.built_within().err().unwrap_or(error),
+        match self.evaluator.refusal() {
+            Some(expr::Refused::Stopped) => QueryEvaluationError::Cancelled.into(),
+            _ => error,
         }
     }
 
