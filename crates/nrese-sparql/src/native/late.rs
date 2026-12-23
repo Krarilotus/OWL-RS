@@ -158,6 +158,7 @@ impl super::Context<'_> {
             draws: self.draws,
             calls_required: self.calls_required,
             in_exists: self.in_exists.clone(),
+            whole_unions: self.whole_unions.clone(),
             spatial_rewrite: self.spatial_rewrite,
             cross_chunk_rows: self.cross_chunk_rows,
             stream_rows: self.stream_rows,

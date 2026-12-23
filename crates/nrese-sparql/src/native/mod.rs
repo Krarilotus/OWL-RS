@@ -1441,17 +1441,6 @@ fn contains_any_exists(expression: &Expression) -> bool {
     expression.find(&mut is_exists)
 }
 
-/// Whether a LIMIT given to `pattern` reaches a UNION, and may leave out arms of it.
-fn limits_a_union(pattern: &GraphPattern) -> bool {
-    match pattern {
-        GraphPattern::Union { .. } => true,
-        GraphPattern::Project { inner, .. }
-        | GraphPattern::Extend { inner, .. }
-        | GraphPattern::LeftJoin { left: inner, .. } => limits_a_union(inner),
-        _ => false,
-    }
-}
-
 fn is_exists(node: nrese_sparql_syntax::visit::Node<'_>) -> bool {
     use nrese_sparql_syntax::visit::Node;
     matches!(node, Node::Expression(Expression::Exists(_)))
@@ -1662,6 +1651,9 @@ struct Context<'a> {
     calls_required: bool,
     /// Whether an `EXISTS` pattern is being evaluated ([`Context::exists_eval`]).
     in_exists: Cell<bool>,
+    /// Whether a UNION under a LIMIT is read whole ([`Context::few_of`]), for a call in an
+    /// OPTIONAL after it ([`Context::eval_limited`]).
+    whole_unions: Cell<bool>,
     /// [`QueryOptions::cross_chunk_rows`].
     cross_chunk_rows: usize,
     /// [`QueryOptions::stream_rows`].
@@ -1885,6 +1877,7 @@ impl<'a> Context<'a> {
             draws: true,
             calls_required: false,
             in_exists: Cell::new(false),
+            whole_unions: Cell::new(false),
             spatial_rewrite: !options.geosparql_stated_only,
             cross_chunk_rows: options.cross_chunk_rows.unwrap_or(CROSS_CHUNK_ROWS).max(1),
             stream_rows: options.stream_rows,
@@ -2524,18 +2517,18 @@ impl<'a> Context<'a> {
                 && !matches!(&**right, GraphPattern::Service { name, .. } if vectors::is_search(name)) =>
             {
                 // A call inside a group on the right gets its rows from that group only where the
-                // left may lack a variable they share, as a UNION's arms may: all of them then.
+                // left may lack a variable they share, as a UNION's arms may: none is left out.
                 // (Goes once such a call gets them always.)
-                let whole = !matches!(**right, GraphPattern::Service { .. })
-                    && limits_a_union(left)
+                let grouped = !matches!(**right, GraphPattern::Service { .. })
                     && right.find(&mut |node| {
                         use nrese_sparql_syntax::visit::Node;
                         matches!(node, Node::Pattern(GraphPattern::Service { .. }))
                     });
-                let mut left = match whole {
-                    true => self.eval(left)?,
-                    false => self.eval_limited(left, limit)?,
-                };
+                let outer = self.whole_unions.get();
+                self.whole_unions.set(outer || grouped);
+                let left = self.eval_limited(left, limit);
+                self.whole_unions.set(outer);
+                let mut left = left?;
                 // A call is given the rows it is asked for, and no more.
                 if let GraphPattern::Service {
                     name,
@@ -2601,7 +2594,7 @@ impl<'a> Context<'a> {
         match pattern {
             GraphPattern::Extend { inner, .. } => self.few_of(limit, inner),
             GraphPattern::Union { inputs } => {
-                (inputs.first()).is_some_and(|i| self.few_of(limit, i))
+                !self.whole_unions.get() && (inputs.first()).is_some_and(|i| self.few_of(limit, i))
             }
             GraphPattern::Bgp { patterns } if patterns.len() == 1 => {
                 (limit as f64).powi(2) <= self.estimate(pattern)
