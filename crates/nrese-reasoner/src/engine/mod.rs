@@ -59,6 +59,8 @@ pub use materialise::{
 pub struct Program {
     pub program: RuleProgram,
     rules: Arc<[Rule]>,
+    /// How many of them, first, are the built-in ruleset's.
+    built_in: usize,
     lists: Option<ListVocabulary>,
     schema: Schema,
     /// Leave out memberships in unnamed classes nothing consumes (W7).
@@ -206,6 +208,7 @@ impl Program {
         Ok(Self {
             program: program.clone(),
             rules: rules.into(),
+            built_in,
             lists,
             schema,
             hide_unnamed_classes: false,

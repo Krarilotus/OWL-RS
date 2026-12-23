@@ -769,13 +769,13 @@ esac
         (out / "attempt").write_text(f"gate-{n}:1\n")
         (out / "gate.log").write_text("=== summary\n  0  test (1 s)\n")
 
-    def gate(self, mode="push", listed="/dev/null"):
+    def gate(self, mode="push", listed="/dev/null", stderr=subprocess.PIPE):
         """(exit, where it passed, jobs submitted, stderr) of one fleet-gate.sh run for the tip, its list
-        LISTED and that list's hash L."""
+        LISTED and that list's hash L; its stderr goes to STDERR."""
         where = self.fake / "where"
         done = subprocess.run(
             [BASH, "scripts/lib/fleet-gate.sh", mode, listed, self.tree(self.tip), "L", "ID", where.as_posix(),
-             self.tip], cwd=self.repo, capture_output=True, text=True, env=self.env, timeout=120)
+             self.tip], cwd=self.repo, stdout=subprocess.PIPE, stderr=stderr, text=True, env=self.env, timeout=120)
         submitted = int((self.fake / "n").read_text()) if (self.fake / "n").exists() else 0
         return done.returncode, where.read_text().strip() if where.exists() else "", submitted, done.stderr
 

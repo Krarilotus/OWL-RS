@@ -767,3 +767,35 @@ fn a_realisation_names_no_reserved_name_as_an_individual() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// Spec (OWL 2 Direct Semantics: `{o}` is the class of `o` alone, and `hasValue o` is
+/// `someValuesFrom {o}`): an ontology of OWL 2 EL whose class expressions name one individual is
+/// classified, complete, by the store's classification.
+#[test]
+fn a_nominal_of_one_individual_is_classified() {
+    let dl = pipeline();
+    insert(
+        &dl,
+        ":o a owl:NamedIndividual . :p a owl:ObjectProperty . \
+         :Only owl:equivalentClass [ a owl:Class ; owl:oneOf ( :o ) ] . \
+         :A rdfs:subClassOf [ a owl:Class ; owl:oneOf ( :o ) ] . \
+         :B rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:hasValue :o ] . \
+         :Some owl:equivalentClass [ a owl:Restriction ; owl:onProperty :p ; \
+           owl:someValuesFrom [ a owl:Class ; owl:oneOf ( :o ) ] ] .",
+    )
+    .expect("ontology");
+    let report = dl
+        .store()
+        .classify(&ReadScope::All)
+        .expect("classification");
+    assert!(report.complete(), "{:?}", report.incomplete);
+    let found = &report.subsumptions;
+    assert!(
+        has(found, "A", "Only") && has(found, "B", "Some"),
+        "{found:?}"
+    );
+    assert!(
+        !has(found, "Only", "A") && !has(found, "A", "Some"),
+        "{found:?}"
+    );
+}

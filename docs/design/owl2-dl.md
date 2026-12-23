@@ -406,13 +406,15 @@ A component with its own interface, called by the tableau (D):
 
 ```text
 DatatypeTheory
-    add_literal(var, canonical_literal, dep)
     add_range(var, range, polarity, dep)
     add_not_equal(a, b, dep)
-    merge(a, b, dep)
-    min_cardinality(component)
-    check(component) -> Sat | Clash(DepSetId)
+    check_until(component, stop) -> Sat | Clash(DepSetId) | Stopped
+    assign(component, stop) -> a value for each variable, or none
 ```
+
+The tableau merges equal data values and walks the components; a literal is a range of one value.
+`assign` gives a model's values, and none where a sample of a variable's values misses or the
+search is stopped; the model then leaves the component out.
 
 - **Per connected component:** constraints are solved per component of data variables, not over the whole state at each literal.
 - **Value spaces** per the OWL 2 datatype map (W3C *OWL 2 Structural Specification*, §4):
@@ -1038,7 +1040,8 @@ decide what can be decided soundly, and say exactly why where it can't. `nrese_d
 answers consistency
 (`beyond::consistency`) and classification (`beyond::classify`); every answer is certified by
 a model the independent checker verifies, or follows by monotonicity from part of the
-input, never assumed.
+input, never assumed. `beyond` works in the library and its examples; the server doesn't
+reach it.
 
 **What is outside OWL 2 DL, and what is done with it:**
 

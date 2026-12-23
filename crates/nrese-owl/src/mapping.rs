@@ -261,9 +261,10 @@ pub struct OntologyData<A: ?Sized> {
     pub assertions: A,
 }
 
-/// The properties OWL 2 gives a fixed meaning, by their ids in the source (`None` where
-/// the source doesn't have the IRI): the normalisation gives them their semantics or
-/// reports what uses them as unsupported, never reads them as ordinary properties.
+/// The properties and classes OWL 2 gives a fixed meaning, by their ids in the source
+/// (`None` where the source doesn't have the IRI): the normalisation gives the properties
+/// their semantics or reports what uses them as unsupported, never reads them as ordinary
+/// ones.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BuiltinProperties {
     /// `owl:topObjectProperty`: every pair of individuals.
@@ -274,6 +275,10 @@ pub struct BuiltinProperties {
     pub top_data: Option<Term>,
     /// `owl:bottomDataProperty`: no pair.
     pub bottom_data: Option<Term>,
+    /// `owl:Thing`: every individual.
+    pub thing: Option<Term>,
+    /// `owl:Nothing`: no individual.
+    pub nothing: Option<Term>,
 }
 
 impl BuiltinProperties {
@@ -284,9 +289,12 @@ impl BuiltinProperties {
             bottom_object: v.owl_bottom_object_property,
             top_data: v.owl_top_data_property,
             bottom_data: v.owl_bottom_data_property,
+            thing: v.owl_thing,
+            nothing: v.owl_nothing,
         }
     }
 
+    /// The properties' ids.
     pub(crate) fn terms(self) -> impl Iterator<Item = Term> {
         [
             self.top_object,
@@ -986,12 +994,10 @@ fn data_terms(o: &ReadView, terms: &dyn Terms, poll: &mut Poll<'_>) -> Result<Da
         }
     }
     // IRIs: as the source writes them, else those of the datatype map it has ids for.
-    let mut known: HashMap<Term, String> = HashMap::new();
-    for iri in crate::vocab::data_iris() {
-        if let Some(t) = terms.iri(&iri) {
-            known.insert(t, iri);
-        }
-    }
+    let data_iris = crate::vocab::DATA_IRIS.iter();
+    let known: HashMap<Term, &str> = data_iris
+        .filter_map(|&iri| Some((terms.iri(iri)?, iri)))
+        .collect();
     let mut out = DataTerms::default();
     for t in literals {
         poll.tick(1)?;
@@ -1011,7 +1017,10 @@ fn data_terms(o: &ReadView, terms: &dyn Terms, poll: &mut Poll<'_>) -> Result<Da
     }
     for t in iris {
         poll.tick(1)?;
-        if let Some(iri) = terms.iri_text(t).or_else(|| known.get(&t).cloned()) {
+        if let Some(iri) = terms
+            .iri_text(t)
+            .or_else(|| known.get(&t).map(|&iri| iri.to_owned()))
+        {
             out.iris.insert(t, iri);
         }
     }
@@ -2268,14 +2277,15 @@ impl<'a> Reader<'a> {
                 });
             }
             // The source may not give the datatype: then the lexical form alone decides.
-            let datatype = reader.terms.datatype(literal);
-            let mapped = parsed.is_some_and(|n| text == Some(n.to_string()))
-                && datatype
-                    .is_none_or(|d| d == "http://www.w3.org/2001/XMLSchema#nonNegativeInteger");
+            let mapped = |reader: &Self| {
+                parsed.is_some_and(|n| text == Some(n.to_string()))
+                    && (reader.terms.datatype(literal))
+                        .is_none_or(|d| d == "http://www.w3.org/2001/XMLSchema#nonNegativeInteger")
+            };
             // The rules read only a max cardinality: an exact or min one's spelling matters
             // to none.
             let max = [reader.v.owl_max_cardinality, reader.v.owl_max_qualified];
-            if max.contains(&predicate) && !mapped {
+            if max.contains(&predicate) && !mapped(reader) {
                 keep_least(
                     reader.terms,
                     reader.text,
