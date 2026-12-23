@@ -352,6 +352,7 @@ impl crate::StoreService {
         let mut scratch = nrese_dl::memory::Scratch::new(Some(&memory));
         scratch.charge(|| nrese_dl::memory::ontology_bytes(base.value()))?;
         let mut ontology = (**base.value()).clone();
+        let doubt = super::consistency::set_aside(&mut ontology, &snapshot);
         let ids = super::query::Ids::of(&snapshot);
         let axiom = super::query::ground_axiom(&mut ontology, &snapshot, [s, p, o], ids)
             .map_err(undecided)?;
@@ -391,7 +392,8 @@ impl crate::StoreService {
         })
         .map_err(undecided)?;
         let Some(justification) = justification else {
-            return Ok(None);
+            // A model of what the engines read doesn't show that the source doesn't entail it.
+            return doubt.map_or(Ok(None), |why| Err(undecided(why)));
         };
         let decode = |t: u64| {
             snapshot
@@ -404,6 +406,9 @@ impl crate::StoreService {
                 "dl",
                 "the proof search stopped before proving minimality and verification".to_owned(),
             );
+        }
+        if let Some(why) = doubt {
+            status.incomplete("dl", why);
         }
         let claim = self.assess(
             super::query::Revision::Committed(&snapshot),
