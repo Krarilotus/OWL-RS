@@ -5283,66 +5283,81 @@ impl<'a> Context<'a> {
                 solutions
             });
         }
-        // The table's room is held first, for exactly the rows to come: every quad of a range
-        // is a row, and fewer than [`MANY_RANGES`] are counted exactly, deletions and later
-        // runs included. A read the index can't count (`sameAs` expanded) has no range either:
-        // it counts 0, holds nothing here and goes to the scan below. Then each range a block
-        // and a column at a time where the index can and what it decodes, charged on an
-        // optional part, fits beside the table; else quad by quad.
+        // Each range a block and a column at a time where the index can, else quad by quad; what
+        // each range decodes and the table it goes into charged before they grow. With `rows`,
+        // the table is held for as many first, and they are all read quad by quad.
         let memory = QueryEvaluationError::MemoryLimit;
-        let mut out = scan_columns::Columns::new(&self.budget, vars.len());
-        // A cancelled query ends as that, not as refused.
-        self.check()?;
-        let rows = self.count_ranges(scan, permutation, ranges) as usize;
-        out.reserve(rows).map_err(memory)?;
+        let read = |budget, rows: Option<u64>| {
+            let mut out = scan_columns::Columns::new(budget, vars.len());
+            out.reserve(rows.unwrap_or(0) as usize).map_err(memory)?;
+            let mut row = vec![0u64; vars.len()];
+            for &(low, high) in ranges {
+                self.check()?;
+                if rows.is_none()
+                    && let Some(decoded) = self
+                        .snapshot
+                        .scan_range_columns_in(
+                            self.model,
+                            &pattern,
+                            permutation,
+                            low,
+                            high,
+                            &columns,
+                            budget,
+                            &self.read_stop(),
+                        )
+                        .map_err(part_stopped)?
+                {
+                    out.extend(decoded.columns()).map_err(memory)?;
+                    continue;
+                }
+                let Some(quads) =
+                    self.snapshot
+                        .scan_range_in(self.model, &pattern, permutation, low, high)
+                else {
+                    return Ok(None);
+                };
+                for (n, quad) in quads.enumerate() {
+                    if n % (1 << 16) == 0 {
+                        self.check()?;
+                    }
+                    let components = quad.components();
+                    for (slot, &c) in row.iter_mut().zip(&columns) {
+                        *slot = components[c];
+                    }
+                    out.push_row(&row).map_err(memory)?;
+                }
+            }
+            Ok(Some(out.into_table().map_err(memory)?))
+        };
+        // First on an optional part, where a refusal marks nothing. Refused, once more with the
+        // table held for exactly the rows to come (fewer than [`MANY_RANGES`] are counted
+        // exactly) and nothing beside it: only a read near its limit pays for the count.
         let beside = self.memory.optional_part();
-        let mut row = vec![0u64; vars.len()];
-        for &(low, high) in ranges {
+        let mut held = Reservation::new(&*self.budget);
+        let mut table = match read(&beside, None) {
+            Ok(Some((table, part))) if held.charge_unrecorded(part.bytes()).is_ok() => Some(table),
+            Ok(None) => return self.scan(scan, None),
+            Ok(_) | Err(NativeError::Evaluation(QueryEvaluationError::MemoryLimit(_))) => None,
+            Err(error) => return Err(error),
+        };
+        if table.is_none() {
             self.check()?;
-            let decoded = match self.snapshot.scan_range_columns_in(
-                self.model,
-                &pattern,
-                permutation,
-                low,
-                high,
-                &columns,
-                &beside,
-                &self.read_stop(),
-            ) {
-                Err(PartStop::Refused(_)) => None,
-                decoded => decoded.map_err(part_stopped)?,
-            };
-            if let Some(decoded) = decoded {
-                out.extend(decoded.columns()).map_err(memory)?;
-                continue;
-            }
-            let Some(quads) =
-                self.snapshot
-                    .scan_range_in(self.model, &pattern, permutation, low, high)
-            else {
-                return self.scan(scan, None);
-            };
-            for (n, quad) in quads.enumerate() {
-                if n % (1 << 16) == 0 {
-                    self.check()?;
-                }
-                let components = quad.components();
-                for (slot, &c) in row.iter_mut().zip(&columns) {
-                    *slot = components[c];
-                }
-                out.push_row(&row).map_err(memory)?;
-            }
+            let rows = self.count_ranges(scan, permutation, ranges);
+            let again = read(&self.budget, Some(rows))?;
+            (table, held) = again
+                .map(|(table, held)| (Some(table), held))
+                .expect("ranges");
         }
         let object = vars
             .iter()
             .position(|v| scan.slots[2].is_var(v))
             .expect("ranged object");
-        let (table, held) = out.into_table().map_err(memory)?;
         self.holding(
             held,
             Solutions {
                 vars,
-                table: table.assume_sorted_by(vec![object]),
+                table: table.expect("read").assume_sorted_by(vec![object]),
                 ordered: false,
             },
         )
