@@ -247,6 +247,10 @@ pub struct OntologyData<A: ?Sized> {
     /// The first list cell a statement outside its list names; the OWL 2 RL rules may equate
     /// it and read sequences the graph doesn't write.
     pub list_cell_outside: Option<Term>,
+    /// The anonymous individuals whose blank node also describes a class, a data range or an
+    /// inverse property an axiom names: as punned as a name that is both
+    /// ([`crate::profile::punned`]). Sorted.
+    pub described_individuals: Vec<Term>,
     /// The text a reader is told of each term a QL hazard may name, by id ([`QlTerms::text`],
     /// [`UNREADABLE`]); none for a blank node. By it the QL hazards choose which term a reason
     /// names, and order a diagnostic's text, the same in every load order. Read only for the QL TBox ([`read_with_disjoint_reading`]), and only
@@ -383,6 +387,7 @@ impl<A: AssertionEvidence + ?Sized> OntologyData<A> {
             qualified_data_max,
             rules_unread,
             list_cell_outside,
+            described_individuals,
             values,
         } = self;
         Ok(Self {
@@ -406,6 +411,7 @@ impl<A: AssertionEvidence + ?Sized> OntologyData<A> {
             qualified_data_max: *qualified_data_max,
             rules_unread: *rules_unread,
             list_cell_outside: *list_cell_outside,
+            described_individuals: poll.cloned(described_individuals)?,
             values: values
                 .as_ref()
                 .map(|values| poll.collect(values.iter().map(|(&t, v)| (t, v.clone()))))
@@ -1110,6 +1116,8 @@ pub struct ReadingContext {
     used_with_nodes: HashSet<Term>,
     class_memo: HashMap<Term, Option<ExprId>>,
     range_memo: HashMap<Term, Option<RangeId>>,
+    /// The blank nodes read as inverse properties.
+    inverses: HashSet<Term>,
     /// Blank nodes read as operands, and how often.
     uses: HashMap<Term, u32>,
     /// Triples that belong to a structure (an expression, a list, an n-ary axiom).
@@ -1121,6 +1129,15 @@ pub struct ReadingContext {
     logical: HashSet<Term>,
     shacl: BTreeSet<Term>,
     reified_mains: FastMap<[Term; 3], bool>,
+}
+
+impl ReadingContext {
+    /// Whether `term` was read as a class, a data range or an inverse property.
+    fn describes(&self, term: Term) -> bool {
+        self.class_memo.contains_key(&term)
+            || self.range_memo.contains_key(&term)
+            || self.inverses.contains(&term)
+    }
 }
 
 mod context_bytes;
@@ -1188,6 +1205,7 @@ impl ReadingContext {
             used_with_nodes: HashSet::new(),
             class_memo: HashMap::new(),
             range_memo: HashMap::new(),
+            inverses: HashSet::new(),
             uses: HashMap::new(),
             structural: HashSet::new(),
             reserved: FastMap::default(),
@@ -1916,6 +1934,7 @@ impl<'a> Reader<'a> {
                     });
                     return None;
                 }
+                self.context.inverses.insert(term);
                 Some(ObjProp::Inverse(inverse))
             }
             TermKind::Literal => {
@@ -3444,9 +3463,16 @@ impl<'a> Reader<'a> {
             qualified_data_max: self.qualified_data_max,
             rules_unread: self.rules_unread,
             list_cell_outside: self.list_cell_outside,
+            described_individuals: Vec::new(),
             values: None,
         };
         complete(&mut ontology, self.terms, membership, poll)?;
+        for &node in &ontology.anonymous {
+            poll.tick(1)?;
+            if self.context.describes(node) {
+                ontology.described_individuals.push(node);
+            }
+        }
         Ok((ontology, self.context))
     }
 }

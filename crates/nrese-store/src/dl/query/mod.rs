@@ -27,7 +27,7 @@ use nrese_dl::limits::{Deadline, Limit};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use nrese_engine::{QuadPattern, ReadModel, Snapshot, TermId};
+use nrese_engine::{QuadPattern, ReadModel, Snapshot, TermId, TermKind};
 use nrese_owl::{Axiom, ClassExpr, ExprId, Literal, ObjProp, Ontology, Poll, ReadView};
 use nrese_rdf::{NamedNodeRef, Term};
 use nrese_sparql::CancellationToken;
@@ -671,8 +671,9 @@ const ONLY: &str = "OWL 2 DL may not entail what the OWL 2 RL rules found here, 
 /// Why L may hold what OWL 2 DL doesn't entail, where it may: theorem PR1 of OWL 2
 /// Profiles, by which L's statements are entailed, needs no annotation-property axioms
 /// (OWL 2 DL gives them no meaning for the terms annotated; the rules use them) and no
-/// punning, of which only an equality reaching a class or property name reads otherwise
-/// (OWL 2 DL equates the individuals only; the rules the names too). Off the RL route only,
+/// punning, of which only an equality reaching a class or property name, or a blank node that
+/// describes one, reads otherwise (OWL 2 DL equates the individuals only; the rules the names
+/// and descriptions too). Off the RL route only,
 /// which both leave (`routed_to_rules` needs neither): what the store's indexes decide
 /// ([`by_index`]), else one read of the ontology `at` ([`ontology_at`], a pending one's of
 /// its own), whose refusal leaves it unknown. First [`left_out`], as recorded (pending: the
@@ -883,24 +884,51 @@ fn by_ontology(snapshot: &Snapshot, ontology: &Ontology) -> Option<String> {
         return Some(annotation_reason(snapshot, property));
     }
     let same_as = snapshot.lookup(NamedNodeRef::new_unchecked(OWL_SAME_AS).into())?;
-    let equated = nrese_owl::profile::punned(ontology)
-        .into_iter()
-        .find(|&t| {
-            let equal = nrese_engine::QuadPattern {
-                subject: Some(TermId::from_raw(t)),
-                predicate: Some(same_as),
-                object: None,
-                graph: nrese_engine::GraphSelector::Any,
-            };
-            snapshot
-                .quads_for_pattern_in(ReadModel::Materialised, &equal)
-                .any(|q| q.object.raw() != t)
-        })?;
+    let equated = |&t: &TermId| {
+        let equal = any_graph(Some(t), Some(same_as), None);
+        let mut equal = snapshot.quads_for_pattern_in(ReadModel::Materialised, &equal);
+        equal.any(|q| q.object != t)
+    };
+    if descriptions(snapshot).any(|t| equated(&t)) {
+        return Some(format!(
+            "a blank node that describes a class, a property or a data range is also an \
+             individual equal to another, which OWL 2 DL equates as individuals only: {ONLY}, \
+             or give the individual a node of its own"
+        ));
+    }
+    let equated = (nrese_owl::profile::punned(ontology).into_iter())
+        .find(|&t| equated(&TermId::from_raw(t)))?;
     Some(format!(
         "{} is a class or property name and an individual equal to another, which OWL 2 DL \
          equates as individuals only: {ONLY}, or give the individual its own IRI",
         name(equated)
     ))
+}
+
+/// The blank nodes with a statement that describes a class, a data range or an inverse property
+/// (*Mapping to RDF* Tables 11 to 13), once for each. Whoever reads it: the rules read a
+/// description whether an axiom uses it or not, and make its node an individual by statements
+/// OWL 2 DL reads no assertion from (cls-oo types an unused enumeration's members).
+fn descriptions(snapshot: &Snapshot) -> impl Iterator<Item = TermId> {
+    let id = |iri: &str| snapshot.lookup(NamedNodeRef::new_unchecked(iri).into());
+    let v = nrese_owl::Vocabulary::new(&|iri| id(iri).map(TermId::raw));
+    let describing = [
+        v.owl_inverse_of,
+        v.owl_intersection_of,
+        v.owl_union_of,
+        v.owl_complement_of,
+        v.owl_one_of,
+        v.owl_on_property,
+        v.owl_on_properties,
+        v.owl_datatype_complement_of,
+        v.owl_on_datatype,
+    ];
+    (describing.into_iter().flatten()).flat_map(|p| {
+        let stated = any_graph(None, Some(TermId::from_raw(p)), None);
+        (snapshot.quads_for_pattern_in(ReadModel::Asserted, &stated))
+            .map(|q| q.subject)
+            .filter(|t| t.kind() == TermKind::BlankNode)
+    })
 }
 
 /// Why a read [`denied`] names may miss rows.
