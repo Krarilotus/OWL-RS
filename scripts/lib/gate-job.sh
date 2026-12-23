@@ -19,10 +19,15 @@
 # behind it, and no sweep of push's, an older runner's or /verify's (bin-*, target-*, py-*, node-*,
 # wt/target at the cache's root) can match it: quick/ is swept by quick alone, under its lock.
 #
+# NRESE_GATE_BORROW (its submitter's, scripts/lib/fleet-gate.sh): a push gate or a quick check that finds
+# its own directory's lock taken runs in the other's if that is free, all it writes there, and its record
+# says `borrowed`; both taken, it waits for its own. Never the nightly run.
+#
 # Its tools: the tree's toolchain (rust-toolchain.toml), the pinned cargo-nextest and Miri
 # nightly (scripts/lib/gate-tools.txt), the suite's Python packages and, for a push that changes
-# the console, the pinned Node (scripts/lib/gate-node.sh), all installed once, nextest, Python's
-# and Node under the cache directory: the toolchains and nextest under the tools' lock
+# the console, the pinned Node (scripts/lib/gate-node.sh). What one gate could change under another
+# lies in the gate's own directory, under its lock: Python's, Node and the stand-in for `cargo
+# +nightly` (shim/). Once per host: the toolchains and nextest, under the tools' lock
 # (tools/lock), which both modes take, nextest one directory per version. No step reaches a
 # Docker daemon.
 #
@@ -56,13 +61,19 @@ quiet() {
 
 # Where this mode's entries live, each mode's under its own lock: push's at the cache's root, quick's
 # under quick/ (above).
-home=$cache tag=gate
-[ "$mode" = quick ] && home=$cache/quick tag=quick
+home=$cache tag=gate other=$cache/quick other_tag=quick lane=
+[ "$mode" = quick ] && home=$cache/quick tag=quick other=$cache other_tag=gate
 mkdir -p "$home"
 exec 9> "$home/lock"
 if ! flock -n 9; then
-  echo "another gate runs on this host: waiting for it"
-  flock 9 || infra "no lock"
+  if [ -n "${NRESE_GATE_BORROW:-}" ] && [ "$mode" != nightly ] && mkdir -p "$other" \
+      && exec 8> "$other/lock" && flock -n 8; then
+    echo "another gate runs on this host: this one runs in $other"
+    home=$other tag=$other_tag lane=borrowed  # its lock held, on 8, until the job ends
+  else
+    echo "another gate runs on this host: waiting for it"
+    flock 9 || infra "no lock"
+  fi
 fi
 
 # The worktree, at the commit under test: the job's own checkout's (a worktree of the fleet's
@@ -145,11 +156,11 @@ fi
 # A tree whose miri.sh asks for plain `+nightly` (before the pin) gets the pinned one, the main
 # PC's, not whatever nightly is today. Push's only: Miri runs in no other mode.
 if [ "$mode" = push ] && grep -q 'cargo +nightly' scripts/miri.sh 2> /dev/null; then
-  mkdir -p "$cache/shim"
+  mkdir -p "$home/shim"
   printf '#!/bin/sh\nif [ "$1" = +nightly ]; then shift; exec %s "+%s" "$@"; fi\nexec %s "$@"\n' \
-    "$(command -v cargo)" "$nightly" "$(command -v cargo)" > "$cache/shim/cargo"
-  chmod +x "$cache/shim/cargo"
-  export PATH="$cache/shim:$PATH"
+    "$(command -v cargo)" "$nightly" "$(command -v cargo)" > "$home/shim/cargo"
+  chmod +x "$home/shim/cargo"
+  export PATH="$home/shim:$PATH"
 fi
 # ... and the one the checks get: cargo looks for `cargo nextest` in $CARGO_HOME/bin before PATH, where a
 # host's own cargo-nextest would stand in for the pinned one. A version command that fails counts as
@@ -182,7 +193,7 @@ node=""
 if [ "$mode" = push ] && grep -q '^apps/nrese-console/' "$files"; then
   # shellcheck source=gate-node.sh
   . "$tool/scripts/lib/gate-node.sh"
-  nodebin=$(gate_node "$cache" "$tool/scripts/lib/gate-tools.txt") || infra "no Node for the console"
+  nodebin=$(gate_node "$home" "$tool/scripts/lib/gate-tools.txt") || infra "no Node for the console"
   node=${nodebin%/bin}
   export PATH="$nodebin:$PATH"
 fi
@@ -206,7 +217,7 @@ for entry in "${used[@]}"; do mkdir -p "$entry" && echo "$EPOCHSECONDS" > "$entr
 # build in the worktree (wt/target) is an entry too. This mode's entries only (push's at the root,
 # quick's in quick/), under its lock; the whole cache counts against the budget.
 sweep() {
-  GATE_KEEP=$(IFS=:; echo "${used[*]}") python3 - "$cache" "$home" "${NRESE_HOST_CACHE_GB:-40}" << 'EOF'
+  GATE_KEEP=$(IFS=:; echo "${used[*]}") python3 - "$cache" "$home" "${NRESE_HOST_CACHE_GB:-100}" << 'EOF'
 import glob, os, shutil, sys, time
 cache, home, budget, now = sys.argv[1], sys.argv[2], float(sys.argv[3]) * 2**30, time.time()
 keep = set(os.environ["GATE_KEEP"].split(":"))
@@ -266,7 +277,7 @@ done
 GATE_TIER=$mode GATE_TREE=$tree GATE_LIST=$list_hash GATE_IDENTITY=$identity GATE_CODE=$code \
   GATE_CPU=$(gate_cpu) GATE_HOST=$(hostname) GATE_NEXTEST=$(printf '%s\n' "$runner" | head -1) \
   GATE_CHANGED=$(git status --porcelain --untracked-files=no) GATE_SECONDS=$((SECONDS - began)) GATE_PEAK=$peak \
-  GATE_JOB=${FLEET_JOB:-} GATE_FLEET_HOST=${FLEET_HOST:-} GATE_ATTEMPT=$attempt \
+  GATE_JOB=${FLEET_JOB:-} GATE_FLEET_HOST=${FLEET_HOST:-} GATE_ATTEMPT=$attempt GATE_LANE=$lane \
   python3 "$tool/scripts/lib/gate-record.py" "$out"
 sweep
 exit $code

@@ -455,6 +455,10 @@ class OwnTarget(unittest.TestCase):
             subprocess.run(["git", *args], cwd=repo, env=self.env, check=True, capture_output=True, timeout=60)
         return repo
 
+    def sha(self, repo: Path) -> str:
+        return subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, env=self.env, check=True,
+                              capture_output=True, text=True, timeout=60).stdout.strip()
+
     def build(self, repo: Path, run: str) -> dict:
         """build-on-host.sh in `repo`, as a fleet step: its build.json."""
         out = self.root / f"out-{run}"
@@ -480,8 +484,7 @@ class OwnTarget(unittest.TestCase):
         name, its REVISION and checksum valid (PR #47): it is built again, and the
         isolated build it leaves is reused."""
         repo = self.commit("a")
-        sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, env=self.env, check=True,
-                             capture_output=True, text=True, timeout=60).stdout.strip()
+        sha = self.sha(repo)
         legacy = self.cache / f"bin-{sha[:12]}"
         legacy.mkdir(parents=True)
         (legacy / "nrese-server").write_bytes(b"#!/bin/sh\n# another commit's code\n")
@@ -491,6 +494,24 @@ class OwnTarget(unittest.TestCase):
         self.assertTrue(self.build(repo, "first")["built"], "SPEC provenance: a build from before was reused")
         self.assertEqual((legacy / "nrese-server").read_text().strip(), str(repo), "not this checkout's build")
         self.assertFalse(self.build(repo, "second")["built"], "an isolated build of this tree is built again")
+
+    def test_its_sweep_leaves_an_idle_gate_target_whatever_the_cache_holds(self):
+        """Spec (23 Dec 2026, hole 3): /verify holds the push lane's lock, so that lane's target is idle
+        while it sweeps. Over budget it removes a build used a day ago, never a gate's target used then,
+        which has a budget of its own; a target unused for 15 days goes. The host's budget is 100 GB."""
+        repo, day = self.commit("a"), 86400
+        for name, days in (("target-gate-1.98.1", 1), ("target-gate-1.97.0", 15), ("bin-0123456789ab", 1)):
+            (self.cache / name).mkdir(parents=True)
+            (self.cache / name / ".last-used").write_text(str(time.time() - days * day))
+        (self.cache / "quick" / "target-quick-1.98.1").mkdir(parents=True)  # quick's lane, not its own to sweep
+        (self.cache / "quick" / "target-quick-1.98.1" / ".last-used").write_text("0")
+        self.env["NRESE_HOST_CACHE_GB"] = "0"
+        self.build(repo, "over")
+        self.assertTrue((self.cache / "quick" / "target-quick-1.98.1").exists(), "SPEC idle-target-stays")
+        left = [p.name for p in self.cache.glob("*-*") if p.name != f"bin-{self.sha(repo)[:12]}"]
+        self.assertEqual(left, ["target-gate-1.98.1"], "SPEC idle-target-stays")
+        del self.env["NRESE_HOST_CACHE_GB"]
+        self.assertEqual(self.build(repo, "default")["cache"]["budget_bytes"], 100 * 2**30, "SPEC host-budget")
 
 
 # How long a stand-in server may take to answer /readyz: a bound sized for a loaded host (four

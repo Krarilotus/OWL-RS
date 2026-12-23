@@ -645,6 +645,42 @@ fn an_irregular_el_answer_leaves_an_annotation_propertys_domain_out() {
     );
 }
 
+/// Spec (Direct Semantics: a class's subsumers follow from the axioms on it, and an
+/// irregular chain on other names adds none): `:X` is answered alike without the irregular
+/// chain, by the DL engines, and beside it, by the EL classifier. A disjointness's operands
+/// are a set (*Structural Specification* §2.1): one that names `:X` twice leaves it
+/// satisfiable; one of two different expressions that both contain `:X` doesn't, though both
+/// describe the same class.
+#[test]
+fn an_unrelated_irregular_chain_changes_no_disjointness() {
+    let names = ":X a owl:Class ; rdfs:subClassOf :Y . :Y a owl:Class . :Z a owl:Class .";
+    let nested = "[ a owl:Class ; owl:intersectionOf ( :X :Y owl:Thing ) ] \
+                  [ a owl:Class ; owl:intersectionOf ( \
+                      [ a owl:Class ; owl:intersectionOf ( :X :Y ) ] owl:Thing ) ]";
+    let mut wrong = Vec::new();
+    for (members, empty) in [
+        (":X :X :Z", false),
+        (&format!("{nested} owl:Nothing"), true),
+    ] {
+        let extra = format!("{names} [] a owl:AllDisjointClasses ; owl:members ( {members} ) .");
+        let alone = pipeline_proven();
+        insert(&alone, &extra).expect("ontology");
+        let alone = (alone.store().classify(&ReadScope::All)).expect("classification");
+        let beside = irregular(&extra);
+        // The chain's own consequence: the EL classifier answered, and read it.
+        assert_eq!(beside.engine, "el", "{members}");
+        assert!(has(&beside.subsumptions, "A", "D"), "{beside:?}");
+        for (chain, report) in [("alone", alone), ("beside the chain", beside)] {
+            let told = report.unsatisfiable.contains(&format!("{EX}X"));
+            let consistent = report.consistency == nrese_store::dl::Verdict::Consistent;
+            if told != empty || !report.complete() || !consistent {
+                wrong.push(format!("{members} {chain}: {report:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// An axiom's reification (`owl:Axiom`) states no axiom for the DL engines, but the EL
 /// classifier reads the class axiom its node carries (`X ⊓ Y ⊑ Z`): its answer names
 /// classes the DL engines' signature lacks, so neither reading is trusted, and the answer

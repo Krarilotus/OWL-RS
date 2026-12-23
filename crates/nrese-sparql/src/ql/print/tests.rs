@@ -292,6 +292,8 @@ fn what_the_printer_cant_write_exactly_it_reports() {
         "SELECT ?x ?p WHERE { ?x ?p ?y }",
         "variable predicate",
     );
+    let search = "SELECT ?x WHERE { ?x <http://jena.apache.org/text#query> \"b\" ; :p ?y }";
+    not(":a :p :b .", search, "a text search");
     // Where NRESE's own answers are sound-only (here a transitive property meets an
     // existential), the printed query gives the same answers and says so.
     let e = engine(

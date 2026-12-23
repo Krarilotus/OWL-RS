@@ -14,7 +14,7 @@ use nrese_engine::{
 use nrese_rdf::vocab::xsd;
 use nrese_rdf::{GraphName, Literal, NamedNode, Quad};
 
-fn config() -> EngineConfig {
+pub(super) fn config() -> EngineConfig {
     EngineConfig {
         background_maintenance: false,
         durability: DurabilityConfig {
@@ -38,7 +38,7 @@ fn quad(n: u64) -> Quad {
     )
 }
 
-fn label(n: u64) -> Quad {
+pub(super) fn label(n: u64) -> Quad {
     Quad::new(
         NamedNode::new_unchecked(format!("http://example.com/s{n}")),
         NamedNode::new_unchecked("http://www.w3.org/2000/01/rdf-schema#label"),
@@ -47,7 +47,7 @@ fn label(n: u64) -> Quad {
     )
 }
 
-fn contents(engine: &Engine) -> HashSet<Quad> {
+pub(super) fn contents(engine: &Engine) -> HashSet<Quad> {
     let snapshot = engine.snapshot();
     snapshot
         .quads_for_pattern(&QuadPattern::all())
@@ -89,7 +89,7 @@ fn batches(range: std::ops::Range<u64>) -> Vec<(Vec<Quad>, Vec<Quad>)> {
         .collect()
 }
 
-fn segments(dir: &Path) -> Vec<PathBuf> {
+pub(super) fn segments(dir: &Path) -> Vec<PathBuf> {
     let mut paths: Vec<_> = fs::read_dir(dir.join("wal"))
         .unwrap()
         .map(|e| e.unwrap().path())
@@ -183,7 +183,7 @@ fn torn_tail_at_every_byte_recovers_the_previous_revision() {
 }
 
 /// Where each frame of a WAL segment starts, after its 8-byte magic.
-fn frame_starts(bytes: &[u8]) -> Vec<usize> {
+pub(super) fn frame_starts(bytes: &[u8]) -> Vec<usize> {
     let mut starts = Vec::new();
     let mut at = 8;
     while at + 8 <= bytes.len() {

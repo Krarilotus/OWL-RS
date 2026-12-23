@@ -29,7 +29,7 @@ pub struct Model {
     pub roles: Vec<(Term, usize, usize)>,
     pub individuals: Vec<(Term, usize)>,
     /// `(data property, element, value)`: each data value the datatype theory gives a
-    /// concrete node ([`crate::datatypes::DatatypeTheory::assign`]).
+    /// concrete node (`DatatypeTheory::assign`).
     pub data: Vec<(Term, usize, nrese_xsd::owl::Value)>,
     /// The graph unravelled one step at each block (the module docs), where the fold
     /// isn't that already.

@@ -96,11 +96,6 @@ pub const DATA_IRIS: &[&str] = &[
     concat!(namespace!(RDFS), "Literal"),
 ];
 
-/// [`DATA_IRIS`], owned.
-pub fn data_iris() -> Vec<String> {
-    DATA_IRIS.iter().map(|&iri| iri.to_owned()).collect()
-}
-
 /// Whether `a` and `b` are the same text (in a `const`).
 const fn same(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());

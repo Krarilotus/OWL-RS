@@ -4,7 +4,8 @@
 //! its own with the default's settings: on disk under `repositories/<id>/` of the data
 //! directory (opened again at start), or in memory when the server is. A repository's
 //! title, reasoning and rules are its [`RepositorySettings`] (the server's reasoning when
-//! they name none), kept in `repository.json` in its directory.
+//! they name none, with the repository's rules in place of the server's if it has any), kept
+//! in `repository.json` in its directory.
 //!
 //! A repository's lifecycle is serialised: creation and removal reserve its id, and a
 //! change or removal holds the repository's lifecycle lock throughout. A change prepares
@@ -210,11 +211,16 @@ impl RepositorySettings {
         self.reasoning.as_deref().and_then(ReasoningMode::from_name)
     }
 
-    /// The repository's reasoner configuration, if the settings choose one (else the
-    /// server's applies). Rules need a mode: the server's reasoning would leave them out.
-    /// Its rules are read as new ones.
-    pub fn reasoner_config(&self) -> Result<Option<ReasonerConfig>, String> {
-        match self.stored_reasoner_config()? {
+    /// The repository's reasoner configuration on a server that reasons as `server`; `None`:
+    /// the server's as it is. Notation3 rules without a mode join the server's, in place of
+    /// the server's own rules: a configuration has one set. They run alone where there is no
+    /// reasoning to join, and a GraphDB ruleset, a whole program, always does. A name that is
+    /// no mode is refused, never read as none. Its rules are read as new ones.
+    pub fn reasoner_config(
+        &self,
+        server: &ReasonerConfig,
+    ) -> Result<Option<ReasonerConfig>, String> {
+        match self.stored_reasoner_config(server)? {
             (_, Some(refusal)) => Err(refusal),
             (config, None) => Ok(config),
         }
@@ -222,14 +228,17 @@ impl RepositorySettings {
 
     /// [`Self::reasoner_config`] of a repository that has these settings: rules an earlier
     /// version accepted are taken, with why they would be refused as new ones.
-    fn stored_reasoner_config(&self) -> Result<(Option<ReasonerConfig>, Option<String>), String> {
-        let Some(mode) = self.reasoning_mode() else {
-            return match self.rules {
-                Some(_) => Err("rules need a reasoning mode ('custom' runs them alone, a \
-                     ruleset's name adds them to it)"
-                    .to_owned()),
-                None => Ok((None, None)),
-            };
+    fn stored_reasoner_config(
+        &self,
+        server: &ReasonerConfig,
+    ) -> Result<(Option<ReasonerConfig>, Option<String>), String> {
+        let mode = match (&self.reasoning, &self.rules, server.mode()) {
+            (Some(name), ..) => ReasoningMode::from_name(name)
+                .ok_or_else(|| format!("no reasoning mode '{name}'"))?,
+            (None, None, _) => return Ok((None, None)),
+            (None, Some(_), ReasoningMode::Disabled) => ReasoningMode::Custom,
+            (None, Some(rules), _) if rules.format == "pie" => ReasoningMode::Custom,
+            (None, Some(_), mode) => mode,
         };
         let compiled = self
             .rules
@@ -248,7 +257,7 @@ impl RepositorySettings {
 }
 
 /// What a repository runs with: its settings resolved against the server's (the store
-/// template's modes, and the server's reasoning where it names none). The one resolution of
+/// template's modes, and the server's reasoning). The one resolution of
 /// a repository's settings: its start, a change of them and what it reports use it, so a
 /// setting saved is the setting in effect, also after a restart.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -263,10 +272,14 @@ pub struct Effective {
 
 impl Effective {
     /// `settings`, checked ([`check`], or [`check_stored`] for a repository that has them),
-    /// resolved against `template`'s modes.
-    fn of(settings: &RepositorySettings, template: &StoreConfig) -> Result<Self, CatalogError> {
+    /// resolved against `template`'s modes and the server's reasoning, `server`.
+    fn of(
+        settings: &RepositorySettings,
+        template: &StoreConfig,
+        server: &ReasonerConfig,
+    ) -> Result<Self, CatalogError> {
         let (reasoning, _) = settings
-            .stored_reasoner_config()
+            .stored_reasoner_config(server)
             .map_err(CatalogError::Invalid)?;
         Ok(Self {
             reasoning,
@@ -287,12 +300,19 @@ impl Effective {
 
     /// The default repository's, from the settings stored for it in `template`'s data
     /// directory (none stored: the template's own). Also the server's start uses it, for the
-    /// reasoning it brings the default store's inferences in line with.
-    pub fn of_default(template: &StoreConfig) -> Result<Self, CatalogError> {
+    /// reasoning it brings the default store's inferences in line with; a refusal names the
+    /// file and its repair.
+    pub fn of_default(
+        template: &StoreConfig,
+        server: &ReasonerConfig,
+    ) -> Result<Self, CatalogError> {
         let settings = stored_default_settings(template)
             .map_err(CatalogError::Store)?
             .unwrap_or_default();
-        Self::of(&settings, template)
+        Self::of(&settings, template, server).map_err(|error| {
+            let file = default_settings_file(template).unwrap_or_default();
+            CatalogError::Store(repair(&file, &error.to_string()))
+        })
     }
 
     /// The reasoning in effect: the repository's own, else `server`'s.
@@ -558,8 +578,8 @@ impl Catalog {
         let default_settings = stored_default_settings(&template)
             .map_err(CatalogError::Store)?
             .unwrap_or_default();
-        let effective = check_opened(DEFAULT_REPOSITORY, &default_settings)
-            .and_then(|()| Effective::of(&default_settings, &template))
+        let effective = check_opened(DEFAULT_REPOSITORY, &default_settings, reasoner.config())
+            .and_then(|()| Effective::of(&default_settings, &template, reasoner.config()))
             .map_err(|error| {
                 let file = default_settings_file(&template).unwrap_or_default();
                 CatalogError::Store(repair(&file, &error.to_string()))
@@ -631,7 +651,7 @@ impl Catalog {
                     Ok(bytes) => serde_json::from_slice(&bytes)
                         .map_err(|error| error.to_string())
                         .and_then(|settings| {
-                            check_opened(&id, &settings)
+                            check_opened(&id, &settings, repositories.reasoner.config())
                                 .map(|()| settings)
                                 .map_err(|error| error.to_string())
                         })
@@ -677,7 +697,7 @@ impl Catalog {
     /// Opens (or creates) repository `id`'s store and brings its inferences in line with
     /// its reasoning, as the server does for the default store at start.
     fn start(&self, id: &str, settings: RepositorySettings) -> Result<Repository, CatalogError> {
-        let effective = Effective::of(&settings, &self.template)
+        let effective = Effective::of(&settings, &self.template, self.reasoner.config())
             .map_err(|error| CatalogError::Store(error.to_string()))?;
         let reasoner = effective.reasoner(&self.reasoner);
         let config = StoreConfig {
@@ -974,14 +994,15 @@ impl Catalog {
         }
         let before = repository.settings.read().clone();
         let settings = edit(&before)?;
+        let server = self.reasoner.config();
         match settings.rules == before.rules {
-            true => drop(check_stored(&settings)?),
-            false => check(&settings)?,
+            true => drop(check_stored(&settings, server)?),
+            false => check(&settings, server)?,
         }
         if settings.title != before.title {
             check_title(&settings)?;
         }
-        let effective = Effective::of(&settings, &self.template)?;
+        let effective = Effective::of(&settings, &self.template, self.reasoner.config())?;
         // A settings file in place but not made durable: neither the old state nor the new
         // one is known to survive, so the repository serves nothing until a restart, which
         // reads the file again.
@@ -1287,18 +1308,22 @@ impl Drop for RebuildHold {
     }
 }
 
-/// Refuses settings that name an unknown reasoning mode, rules without a mode, or rules
-/// that don't compile.
-pub fn check(settings: &RepositorySettings) -> Result<(), CatalogError> {
-    match check_stored(settings)? {
+/// Refuses settings that name an unknown reasoning mode, or a mode and rules that don't go
+/// together (on a server that reasons as `server`), or rules that don't compile.
+pub fn check(settings: &RepositorySettings, server: &ReasonerConfig) -> Result<(), CatalogError> {
+    match check_stored(settings, server)? {
         Some(refusal) => Err(CatalogError::Invalid(refusal)),
         None => Ok(()),
     }
 }
 
 /// [`check_stored`] as repository `id` opens, with a warning of rules that stay.
-fn check_opened(id: &str, settings: &RepositorySettings) -> Result<(), CatalogError> {
-    if let Some(refusal) = check_stored(settings)? {
+fn check_opened(
+    id: &str,
+    settings: &RepositorySettings,
+    server: &ReasonerConfig,
+) -> Result<(), CatalogError> {
+    if let Some(refusal) = check_stored(settings, server)? {
         tracing::warn!(repository = %id, "stored rules keep their meaning, but would be refused as new ones: {refusal}");
     }
     Ok(())
@@ -1306,12 +1331,10 @@ fn check_opened(id: &str, settings: &RepositorySettings) -> Result<(), CatalogEr
 
 /// [`check`] of a repository that has the rules: those an earlier version accepted stay, and
 /// why they would be refused as new ones is returned.
-fn check_stored(settings: &RepositorySettings) -> Result<Option<String>, CatalogError> {
-    if let Some(name) = &settings.reasoning
-        && settings.reasoning_mode().is_none()
-    {
-        return Err(CatalogError::Invalid(format!("no reasoning mode '{name}'")));
-    }
+fn check_stored(
+    settings: &RepositorySettings,
+    server: &ReasonerConfig,
+) -> Result<Option<String>, CatalogError> {
     if let Some(name) = &settings.ql_rewriting
         && settings.ql_rewriting_mode().is_none()
     {
@@ -1341,7 +1364,7 @@ fn check_stored(settings: &RepositorySettings) -> Result<Option<String>, Catalog
         )));
     }
     let (_, refusal) = settings
-        .stored_reasoner_config()
+        .stored_reasoner_config(server)
         .map_err(CatalogError::Invalid)?;
     Ok(refusal)
 }
@@ -1432,7 +1455,7 @@ impl Catalog {
                 "'{id}' can't name a repository (letters, digits, '-', '_', '.', not starting or ending with '.', no device name such as 'CON')"
             )));
         }
-        check(&settings)?;
+        check(&settings, self.reasoner.config())?;
         check_title(&settings)?;
         let _reservation = self.reserve(id)?;
         // Ids differing only in case are one directory on Windows and macOS.
