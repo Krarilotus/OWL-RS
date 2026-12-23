@@ -66,6 +66,8 @@ pub struct Pattern {
     /// The fixed text that is the whole pattern.
     fixed: Option<Finder<'static>>,
     groups: usize,
+    /// The most that a byte its searches read adds to one of its tables.
+    row: usize,
     tables: Arc<Tables>,
     /// Its own tables, one for all threads in turn, where its groups make them large.
     own: Option<Box<Mutex<meta::Cache>>>,
@@ -138,9 +140,11 @@ struct Tables {
     budget: Arc<Budget>,
     /// The same, for what the request can do without: its refusals aren't the request's.
     spare: Arc<Budget>,
-    /// Made with the first pattern that needs them; the first then stays paid for. It is the seat of
-    /// the thread that made them, whose number goes before.
-    seats: OnceLock<(usize, Box<[Seat]>)>,
+    /// Made with the first pattern that needs them; the first then stays paid for.
+    seats: OnceLock<Box<[Seat]>>,
+    /// The thread that the first seat is of: the one that made this, then the last that ended an
+    /// operator.
+    first: AtomicUsize,
 }
 
 static THREADS: AtomicUsize = AtomicUsize::new(0);
@@ -189,6 +193,7 @@ impl Tables {
             spare: spare.unwrap_or_else(|| Arc::clone(&budget)),
             budget,
             seats: OnceLock::new(),
+            first: AtomicUsize::new(THREAD.with(|own| *own)),
         }
     }
 
@@ -206,7 +211,7 @@ impl Tables {
             let threads = 0..=rayon::current_num_threads();
             let mut seats: Box<[Seat]> = threads.map(|_| Seat::default()).collect();
             seats[0].0.get_mut().held = Some(held);
-            (THREAD.with(|own| *own), seats)
+            seats
         });
         Ok(())
     }
@@ -215,8 +220,8 @@ impl Tables {
     /// is free and paid for or can be; else the first, once the request's search there has ended.
     #[inline]
     fn take(&self) -> parking_lot::MutexGuard<'_, Taken> {
-        let (first, seats) = self.seats.get().expect("made with the pattern");
-        let own = THREAD.with(|own| own.wrapping_sub(*first));
+        let seats = self.seats.get().expect("made with the pattern");
+        let own = THREAD.with(|own| own.wrapping_sub(self.first.load(Relaxed)));
         let from_own = |i| &seats[own.wrapping_add(i) % seats.len()].0;
         let mut free = (0..seats.len()).filter_map(|i| from_own(i).try_lock());
         let paid = free.find_map(|mut taken| taken.paid(&self.spare).then_some(taken));
@@ -244,8 +249,8 @@ impl Tables {
 
     /// Gives back every seat but the first where nobody searches; `all`: the first's tables too.
     fn give_back(&self, all: bool) {
-        let seats = self.seats.get().map_or(&[][..], |(_, seats)| seats);
-        for (i, seat) in seats.iter().enumerate() {
+        self.first.store(THREAD.with(|own| *own), Relaxed);
+        for (i, seat) in self.seats.get().into_iter().flatten().enumerate() {
             match seat.0.try_lock() {
                 Some(mut taken) if i > 0 => *taken = Taken::default(),
                 Some(mut taken) if all => taken.clear(),
@@ -272,13 +277,10 @@ impl Taken {
         self.last = at.unwrap_or_else(|at| {
             let cache = Box::new(pattern.regex.create_cache());
             let heads = size_of::<meta::Cache>() + size_of::<Set>();
-            // A place for each kind of byte, 256 at most, and two bytes for each state of the
-            // program, of 24 bytes at least.
-            let row = 1200 + pattern.regex.memory_usage() / 12;
             let set = Set {
                 id: pattern.id,
                 cache,
-                row,
+                row: pattern.row,
                 beside: 4 * heads + pattern.regex.group_info().memory_usage(),
                 charged: 0,
             };
@@ -298,7 +300,7 @@ impl Taken {
         };
         let before = set.charged.saturating_sub(set.beside) / 4;
         let now = set.beside
-            + match before + bytes.saturating_mul(set.row) >= build::LAZY {
+            + match bytes.saturating_mul(set.row) >= build::LAZY - before.min(build::LAZY) {
                 true => Tables::ALLOWANCE,
                 false => 4 * set.cache.memory_usage(),
             };
@@ -514,10 +516,16 @@ impl Patterns {
             _ => None,
         };
         let groups = hir.properties().explicit_captures_len();
+        let empty = hir.properties().minimum_len() == Some(0);
         drop(written);
         // The slowest search has a row for each state with a place for each group's two ends, twice.
         // They are counted where they may be many: a state takes 24 bytes of the program at least.
         let program = regex.memory_usage();
+        // A state for each byte: a place for each kind of byte, 256 at most, and two bytes for each
+        // state of the program, of 24 bytes at least. Where the library gives up on a fixed text or
+        // an ending it reads a byte up to three times into one table; where the pattern matches the
+        // empty text, any number of times: a table may be full at once.
+        let row = 3 * (1200 + program / 12) + build::LAZY * usize::from(empty);
         let slots = regex.group_info().slot_len();
         let mut rows = program * 2 / 3 * slots;
         if capture && rows > build::PROGRAM {
@@ -537,6 +545,7 @@ impl Patterns {
             ending,
             fixed,
             groups,
+            row,
             regex,
             _held: held,
         })

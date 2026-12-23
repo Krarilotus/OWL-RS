@@ -215,10 +215,7 @@ impl Classes<'_> {
     fn property(&mut self, class: &ast::ClassUnicode) -> Result<(), PatternError> {
         let (ranges, characters) = self.named(class.span, Ast::class_unicode(class.clone()))?;
         // The cases are looked up before a class is negated.
-        let looked_up = match class.is_negated() {
-            true => ALL - characters,
-            false => characters,
-        };
+        let looked_up = characters.abs_diff(ALL * usize::from(class.is_negated()));
         self.fold(looked_up, 3 * looked_up)?;
         self.class(ranges, characters, 3 * characters)
     }

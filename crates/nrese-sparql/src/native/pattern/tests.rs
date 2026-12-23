@@ -149,7 +149,8 @@ fn tables_are_charged_for_the_names_of_groups_they_keep() {
 }
 
 /// Spec: tables that the library empties and fills again within a text are charged for the memory
-/// they keep, whether the text is read once, or by a replacement many times over.
+/// they keep, whether the text is read once, or by a replacement many times over, or once more
+/// from the start, where a fixed text in the middle of the pattern comes twice.
 #[test]
 fn tables_emptied_within_a_text_are_charged_for_what_they_keep() {
     if !alone() {
@@ -163,21 +164,27 @@ fn tables_emptied_within_a_text_are_charged_for_what_they_keep() {
     let text: String = (0..1000).map(|_| letter()).collect();
     // It tells every byte of ASCII from the next, so that each state is large.
     let every: String = (0..64).map(|i| format!(r"\x{:02X}", 2 * i)).collect();
-    let uncharged = [(20, "", 1000), (100, "|[a-z]", 67)].map(|(states, other, length)| {
+    let twice = format!("A@#{}@#", &text[..500]);
+    let uncharged = [
+        (r"[a-z]*[a-m][a-z]", 20, "", &text[..]),
+        (r"[a-z]*[a-m][a-z]", 100, "|[a-z]", &text[..67]),
+        (r"[A-Z]+@#[a-z@#]*[a-m][a-z@#]", 20, "", &twice),
+    ]
+    .map(|(start, states, other, text)| {
         let (envelope, patterns) = patterns(1 << 30);
-        let written = |i| format!(r"[a-z]*[a-m][a-z]{{{i}}}[{every}][\x00-\x1F]{other}");
+        let written = |i| format!(r"{start}{{{i}}}[{every}][\x00-\x1F]{other}");
         let written: Vec<String> = (states..states + 40).map(written).collect();
         let ((), uncharged) = measure_within(&envelope, || {
             for written in &written {
                 let pattern = patterns.get(written, "", false).expect("compiles");
                 assert!(!pattern.is_match("0"));
-                let left = pattern.replace_all(&text[..length], "").len();
-                assert_eq!(left, if other.is_empty() { length } else { 0 });
+                let left = pattern.replace_all(text, "");
+                assert_eq!(left, if other.is_empty() { text } else { "" });
             }
         });
         uncharged
     });
-    assert_eq!(uncharged, [0, 0]);
+    assert_eq!(uncharged, [0, 0, 0]);
 }
 
 /// Spec: the room for what searches add is reserved for each thread, not for each pattern: a
