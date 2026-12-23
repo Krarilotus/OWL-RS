@@ -115,7 +115,7 @@ error. Re-admitting one takes the fixed text.
   commits, so a later commit at that revision can't bring it back.
 
 `converted-<revision>-<time>.jsonl` lies beside them and is no part of the quarantine: the statements
-the commit of that revision changed when it made an earlier version's language strings without a
+the commit of that revision changed when it made the store's language strings without a
 language plain ones ([limits](../limits.md#language-datatypes)). A line has `was` and `now`, whole
 statements in N-Quads, the `reason`, and `joined` where the store held `now` already; lines with
 one `now` became one statement. The file is written aside, synced and named before the commit is

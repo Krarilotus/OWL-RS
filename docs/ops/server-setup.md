@@ -401,7 +401,7 @@ crash or a kill). **The first start of v1.5.2 brings the store to a new format, 
 versions can't open it after that:** take the copy in step 1 before it.
 
 - Text values stored as `rdf:langString` or `rdf:dirLangString` without a language, which RDF
-  doesn't have and earlier versions took, become plain strings. The log says how many, how many
+  doesn't have, become plain strings. The log says how many, how many
   statements became the same as another one, so that the count of statements can fall, and
   what the shapes say against it. The originals are kept in
   `quarantine/converted-<revision>-<time>.jsonl` of the store's directory; image backups and
