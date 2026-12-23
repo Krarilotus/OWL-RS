@@ -197,7 +197,7 @@ class Standings(unittest.TestCase):
         """The owner's bar, "Beat each competitor on its home turf": per contender its home-turf cases,
         whether they can run here, its newest verdict (marked before the reset); none is a gap, named."""
         entry = {"case": "c", "semantics": "plain", "system": "qlever", "answers": "ok", "timed": "2/2",
-                 "verdict": "win", "time": {"ratio": 0.25, "ci": [0.2, 0.3]}}
+                 "client": "prompt", "verdict": "win", "time": {"ratio": 0.25, "ci": [0.2, 0.3]}}
         systems = {"nrese": {}, "qlever": {"publish": "free", "runs": ["docker"]},
                    "graphdb": {"publish": "permission", "runs": ["docker"]},
                    "rdfox": {"publish": "permission", "refused": "no licence"}, "jena": {"publish": "free", "runs": ["docker"]}}

@@ -202,8 +202,7 @@ def versus(directory: Path, home_turfs: dict[str, str] | None = None) -> list[di
         ours = by.get((workload, tier, "nrese"))
         if system == "nrese" or not ours:
             continue
-        # Like with like: both sides as the client that acknowledges at once saw them, or both as the plain one did;
-        # result caches off (a system without one has none to turn off).
+        # Like with like: one client's view on both sides, result caches off (a system without one has none to turn off).
         plain = side(ours, "off"), side(mine, "off")
         views = [prompt[(workload, tier, who)] for who in ("nrese", system)]
         client = "prompt" if all(views) else "plain"
