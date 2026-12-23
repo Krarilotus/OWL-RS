@@ -424,10 +424,9 @@ impl StoreError {
 /// What an error after an install says: the revision, then what failed.
 fn installed_message(revision: u64, cause: &StoreError) -> String {
     match cause {
-        StoreError::LoadQuarantineNotRecorded(reason) => format!(
-            "the load completed at published revision {revision}. Its quarantine record couldn't be kept: {reason}.{} Don't send it again.",
-            reason.published_note()
-        ),
+        StoreError::LoadQuarantineNotRecorded(reason) => {
+            reason.published_message(revision, "", "send")
+        }
         cause => format!("published at revision {revision}, then failed: {cause}"),
     }
 }

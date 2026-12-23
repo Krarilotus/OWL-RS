@@ -981,6 +981,9 @@ pub async fn import(
                 }
                 ImportIssue::Load(_) => after_load(load, "send", None)
                     .map_or_else(super::effect::unknown, ApiError::internal),
+                ImportIssue::Both(load, reasoning) => {
+                    ApiError::internal(both_failed(load, reasoning, "send"))
+                }
                 ImportIssue::Settle {
                     revision,
                     quarantined,
@@ -1028,8 +1031,24 @@ fn after_load(
     ))
 }
 
+/// What a client is told of an installed `load` that failed later, and of its `reasoning`,
+/// which failed too.
+fn both_failed(
+    load: &nrese_store::StoreError,
+    reasoning: &crate::repositories::CatalogError,
+    retry: &str,
+) -> String {
+    let then = format!(" Reasoning failed: {reasoning}.");
+    match load.unkept_quarantine() {
+        Some((revision, reason)) => reason.published_message(revision, &then, retry),
+        None => format!("the load was {load}.{then} Don't {retry} it again."),
+    }
+}
+
 enum ImportIssue {
     Load(nrese_store::StoreError),
+    /// The load is installed and failed later, and so did the rebuild after it.
+    Both(nrese_store::StoreError, crate::repositories::CatalogError),
     Settle {
         revision: u64,
         /// The load's quarantine, if it kept one.
@@ -1052,12 +1071,12 @@ fn import_worker(
     ImportIssue,
 > {
     let store = state.store();
-    let loaded = store
-        .bulk_load_with(request, progress)
-        .map_err(ImportIssue::Load);
+    let loaded = store.bulk_load_with(request, progress);
     // A load that is installed needs its inferences, whatever failed after it.
-    if progress.load_effect().revision().is_none() && loaded.is_err() {
-        return loaded.map(|loaded| (loaded, None));
+    if progress.load_effect().revision().is_none()
+        && let Err(error) = loaded
+    {
+        return Err(ImportIssue::Load(error));
     }
     #[cfg(feature = "fault-points")]
     store.load_panic_point(nrese_store::LoadPanic::AfterReturn);
@@ -1065,15 +1084,17 @@ fn import_worker(
     settling();
     let reasoning = state
         .repositories()
-        .rebuild_registered(state.repository_id(), None)
-        .inspect_err(|error| tracing::error!(%error, "reasoning after an import's load failed"));
-    let loaded = loaded?;
-    let reasoning = reasoning.map_err(|error| ImportIssue::Settle {
-        revision: loaded.revision,
-        quarantined: loaded.load.clone(),
-        error,
-    })?;
-    Ok((loaded, reasoning))
+        .rebuild_registered(state.repository_id(), None);
+    match (loaded, reasoning) {
+        (Ok(loaded), Ok(reasoning)) => Ok((loaded, reasoning)),
+        (Ok(loaded), Err(error)) => Err(ImportIssue::Settle {
+            revision: loaded.revision,
+            quarantined: loaded.load,
+            error,
+        }),
+        (Err(load), Ok(_)) => Err(ImportIssue::Load(load)),
+        (Err(load), Err(error)) => Err(ImportIssue::Both(load, error)),
+    }
 }
 
 fn import_report(
@@ -1162,6 +1183,9 @@ fn start_import(
                     }
                 }),
             },
+            Err(ImportIssue::Both(load, reasoning)) => {
+                Err(JobFailure::Failed(both_failed(&load, &reasoning, retry)))
+            }
             // A load that published and quarantined nothing is told by its reasoning's error
             // alone: there is nothing it must not be sent again for.
             Err(ImportIssue::Settle {

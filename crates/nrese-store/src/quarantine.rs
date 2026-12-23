@@ -1115,6 +1115,16 @@ impl QuarantineCommitError {
         )
     }
 
+    /// Tells the caller what happened when the load published `revision`, and what failed
+    /// `then` (a sentence with a leading space, or nothing); `retry_action` as in
+    /// [`Self::unpublished_message`].
+    pub fn published_message(&self, revision: u64, then: &str, retry_action: &str) -> String {
+        format!(
+            "the load completed at published revision {revision}. Its quarantine record couldn't be kept: {self}.{}{then} Don't {retry_action} it again.",
+            self.published_note()
+        )
+    }
+
     /// For a load that published: a sentence naming the load its records are (or, its file
     /// unseen, may be) listed under, with a leading space, or nothing if none is.
     pub fn published_note(&self) -> String {
