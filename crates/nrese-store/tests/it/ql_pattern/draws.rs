@@ -66,8 +66,8 @@ struct Query {
     one: bool,
     /// Nothing in it takes a row away for another one.
     grows: bool,
-    /// Not judged yet with the rewriting on: a score of a node without a search, beside another
-    /// node's search, where values are put in after the rewriting.
+    /// Its rows aren't judged yet with the rewriting on: a score of a node without a search in its
+    /// basic graph pattern, beside another search, where values are put in after the rewriting.
     score: bool,
 }
 
@@ -994,13 +994,17 @@ fn query(r: &mut Rng) -> Option<Query> {
         floors.extend(unsure.then(|| floor(true, true)));
     }
     floors.extend(unsure.then(|| floor(false, true)));
-    let nodes = |name: &str| -> Vec<&str> {
-        let named = |(_, t): &&(Kind, String)| t.contains(name) && !t.contains('[');
-        let named = group.parts.iter().filter(named);
-        named.filter_map(|(_, t)| t.split(' ').next()).collect()
-    };
-    let late = before.contains("LATERAL") || before.contains("EXISTS") && !set;
-    let other = |v: &&str| !nodes("luc:idx").contains(v);
+    let mut patterns = group.parts.split(|(kind, _)| *kind == Kind::Other);
+    let other = patterns.any(|pattern| {
+        let nodes = |name: &str| -> Vec<&str> {
+            let named = |(_, t): &&(Kind, String)| t.contains(name) && !t.contains('[');
+            let named = pattern.iter().filter(named);
+            named.filter_map(|(_, t)| t.split(' ').next()).collect()
+        };
+        let searched = nodes("luc:idx");
+        nodes("luc:score").iter().any(|v| !searched.contains(v))
+    });
+    let late = before.contains("LATERAL") || before.contains("EXISTS");
     let alone = before.is_empty() && distinct.is_empty();
     Some(Query {
         header: names(&shown),
@@ -1013,7 +1017,7 @@ fn query(r: &mut Rng) -> Option<Query> {
             && !before.contains("SELECT")
             && group.exists.is_empty(),
         floors,
-        score: late && body.contains("luc:idx") && nodes("luc:score").iter().any(other),
+        score: late && other && body.contains("luc:idx"),
         text: put_in(text),
     })
 }
@@ -1053,12 +1057,6 @@ fn judge(world: &World, query: &Query) -> Judged {
             fault(route, "other rows with the rewriting off", &got, &off);
         }
     }
-    if query.score {
-        return Judged::Told {
-            wrong,
-            printed: true,
-        };
-    }
     let request = SparqlQueryRequest::all(format!("{PREFIXES}{}", query.text));
     let told = world.on.execute_query(&request).ok();
     let told = told.and_then(|r| r.completeness).map(|c| c.header());
@@ -1090,6 +1088,7 @@ fn judge(world: &World, query: &Query) -> Judged {
     for (route, got) in world.routes(&query.text, true).into_iter().chain(printed) {
         let what = match &got {
             Err(_) => Some("refused"),
+            Ok(got) if query.score => (got.header != right.header).then_some("another header"),
             Ok(got) => against(got, &right, &floors, told).or_else(|| copies(got, &off, query)),
         };
         if let Some(what) = what {
@@ -1110,7 +1109,7 @@ fn judge(world: &World, query: &Query) -> Judged {
     }
     Judged::Told {
         wrong,
-        printed: compared,
+        printed: compared || query.score,
     }
 }
 
@@ -1219,8 +1218,8 @@ fn random_groups_answer_as_their_status_says() {
     }
     eprintln!(
         "random groups judged: {judged}, {short} of them may miss a row, {unprinted} without \
-         their printed query; not judged: {refused} refused, {large} large, {score} with the \
-         rewriting on (another node's score)"
+         their printed query; not judged: {refused} refused, {large} large, the rows of \
+         {score} with the rewriting on (another node's score)"
     );
     assert!(faults.is_empty(), "{}", faults.join("\n\n"));
     assert!(judged as u64 >= datasets * QUERIES as u64 / 2, "{judged}");
