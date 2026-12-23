@@ -1242,7 +1242,7 @@ impl<R: BufRead> RdfXmlParser<R> {
             // Each open `Triple` frame is a level of triple term: refused past the ceiling
             // before the term is held.
             let at = TextPosition {
-                offset: self.reader.buffer_position(),
+                offset: self.offset(),
                 ..TextPosition::default()
             };
             nrese_rdf::check_triple_depth(self.capturing + 1, nrese_rdf::MAX_TRIPLE_TERM_DEPTH)

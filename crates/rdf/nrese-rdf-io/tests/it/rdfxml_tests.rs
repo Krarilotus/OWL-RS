@@ -310,7 +310,8 @@ const PAST: nrese_rdf::TermTooDeep = nrese_rdf::TermTooDeep {
 };
 
 /// RDF/XML reads a triple term nested to the ceiling, and refuses one nested past it, however
-/// far, with the depth refusal; all on a thread with a small stack.
+/// far, with the depth refusal, at the byte after the start tag that passes it (a byte order mark
+/// counted); all on a thread with a small stack.
 #[test]
 fn rdf_xml_reads_triple_terms_to_the_ceiling_and_refuses_past_it() {
     let ceiling = nrese_rdf::MAX_TRIPLE_TERM_DEPTH;
@@ -322,6 +323,15 @@ fn rdf_xml_reads_triple_terms_to_the_ceiling_and_refuses_past_it() {
                 let refused = depths(&nested_triple_terms(levels));
                 assert_eq!(refused, Err(Some(PAST)), "{levels} levels");
             }
+            let document = format!("\u{FEFF}{}", nested_triple_terms(ceiling + 1));
+            let mut quads =
+                RdfParser::from_format(RdfFormat::RdfXml).for_slice(document.as_bytes());
+            let Some(Err(nrese_rdf_io::RdfParseError::Syntax(refused))) = quads.next() else {
+                panic!("a refusal");
+            };
+            let last = "parseType=\"Triple\">";
+            let end = document.rfind(last).map(|at| (at + last.len()) as u64);
+            assert_eq!(Some(refused.location().start.offset), end);
         })
         .expect("a thread")
         .join()
