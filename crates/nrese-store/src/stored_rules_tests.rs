@@ -158,7 +158,7 @@ fn a_configuration_made_from_settings_takes_no_language_datatype() {
         if let Some(rules) = &mut settings.rules {
             rules.text = format!("Axioms\n{{\n  <urn:s> <urn:p> {}\n}}\n", typed(datatype));
         }
-        settings.reasoner_config()
+        settings.reasoner_config(&ReasonerConfig::default())
     };
     for name in ["langString", "dirLangString"] {
         let datatype = format!("{RDF}{name}");

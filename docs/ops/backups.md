@@ -102,6 +102,13 @@ nrese-server restore DIR --wal DATA/wal-archive --wal DATA/wal --until-time 2026
 - With both, it stops at `N`, and fails if a commit after `T` comes before `N`.
 - Without either, it replays as far as the log goes.
 
+A restore is refused where the log starts again after revisions that may be missing: neither the
+image nor the log holds a record of them. The refusal names them. Give the log segments that do,
+or accept that with `--until-revision R`, where `R` is the last revision reached, which the
+refusal names too. The check reads the names of the log's segments. They tell the most that can be
+missing: a store restored over such a gap once can name more than is, or none that is. And they
+can't show a bulk load or a rematerialisation made after the image, which leave no gap in them.
+
 The `--wal` directories hold one history of the store: one segment name, one history. A segment
 found in two of them is replayed once, from the longer copy, when the shorter is its beginning
 (a live segment that grew after it was copied). Copies that differ are refused, and so is a

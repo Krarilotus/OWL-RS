@@ -1,0 +1,21 @@
+# Not a member of the root workspace: job.sh adds it to both sides it counts, alike, so both build
+# with their own root lock and profile. Listed there, it would break builds that copy crates/ alone
+# (the Dockerfile's).
+[package]
+name = "nrese-count"
+description = "Runs one store case a given number of times, for the instruction counts of benches/count"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+# The server's allocator, and the store with the server's features.
+mimalloc = { workspace = true }
+nrese-reasoner = { path = "../../crates/nrese-reasoner" }
+nrese-store = { path = "../../crates/nrese-store", features = ["openapi"] }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

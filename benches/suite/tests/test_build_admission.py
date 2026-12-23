@@ -68,6 +68,29 @@ def owned(command, **popen):
     return process, end
 
 
+class Thinning(unittest.TestCase):
+    def test_the_newest_build_of_each_test_and_example_stays_and_the_older_ones_go(self):
+        # Spec (scripts/lib/prune-stale.py; 23 Dec 2026, hole 3: examples were 22 of a gate target's 58 GB):
+        # in deps and in examples, the older of two builds of one source goes with its dep-info; the newest
+        # stays, as does another crate's of the same name.
+        with tempfile.TemporaryDirectory(prefix="nrese-thinning-") as temp:
+            left = set()
+            for folder in ("deps", "examples"):
+                at = Path(temp) / "debug" / folder
+                at.mkdir(parents=True)
+                for digit, source, age in (("1", "crates/a/it.rs", 200), ("2", "crates/a/it.rs", 100),
+                                           ("3", "crates/b/it.rs", 300)):
+                    build = f"it-{digit * 16}"
+                    (at / build).write_text("a program")
+                    (at / f"{build}.d").write_text(f"/t/{build}: {source} crates/a/more.rs\n")
+                    os.utime(at / f"{build}.d", (time.time() - age,) * 2)
+                    left |= {f"{folder}/{build}", f"{folder}/{build}.d"} if digit != "1" else set()
+            subprocess.run([sys.executable, str(ROOT / "scripts/lib/prune-stale.py"), temp], check=True,
+                           capture_output=True, timeout=60)
+            found = {f"{p.parent.name}/{p.name}" for p in Path(temp).glob("debug/*/*")}
+            self.assertEqual(found, left, "SPEC thinning")
+
+
 class Admission(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix="nrese-admission-test-")

@@ -171,10 +171,21 @@ pub enum Ax {
     DifferentIndividuals,
 }
 
-/// What a case uses: one bit per constructor and axiom type (covering arrays read them).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-#[repr(u8)]
-pub enum Feature {
+/// [`Feature`] and [`ALL_FEATURES`] from one list, in its order.
+macro_rules! features {
+    ($($feature:ident,)*) => {
+        /// What a case uses: one bit per constructor and axiom type (covering arrays read them).
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        #[repr(u8)]
+        pub enum Feature {
+            $($feature,)*
+        }
+
+        const ALL_FEATURES: [Feature; Feature::COUNT] = [$(Feature::$feature,)*];
+    };
+}
+
+features! {
     Class,
     Thing,
     Nothing,
@@ -260,79 +271,6 @@ impl Feature {
         format!("{self:?}")
     }
 }
-
-const ALL_FEATURES: [Feature; Feature::COUNT] = {
-    use Feature::*;
-    [
-        Class,
-        Thing,
-        Nothing,
-        OneOf,
-        HasValue,
-        HasSelf,
-        DataHasValue,
-        Not,
-        And,
-        Or,
-        Some,
-        All,
-        Min,
-        Max,
-        Exact,
-        DataSome,
-        DataAll,
-        DataMin,
-        DataMax,
-        DataExact,
-        Inverse,
-        TopObject,
-        BottomObject,
-        TopData,
-        BottomData,
-        Literal,
-        Integer,
-        String,
-        Defined,
-        DataOneOf,
-        Facet,
-        DataNot,
-        DataAnd,
-        DataOr,
-        SubClassOf,
-        EquivalentClasses,
-        DisjointClasses,
-        DisjointUnion,
-        SubObjectPropertyOf,
-        Chain,
-        EquivalentObjectProperties,
-        DisjointObjectProperties,
-        InverseObjectProperties,
-        ObjectPropertyDomain,
-        ObjectPropertyRange,
-        Functional,
-        InverseFunctional,
-        Reflexive,
-        Irreflexive,
-        Symmetric,
-        Asymmetric,
-        Transitive,
-        SubDataPropertyOf,
-        EquivalentDataProperties,
-        DisjointDataProperties,
-        DataPropertyDomain,
-        DataPropertyRange,
-        FunctionalDataProperty,
-        DatatypeDefinition,
-        HasKey,
-        ClassAssertion,
-        ObjectPropertyAssertion,
-        NegativeObjectPropertyAssertion,
-        DataPropertyAssertion,
-        NegativeDataPropertyAssertion,
-        SameIndividual,
-        DifferentIndividuals,
-    ]
-};
 
 /// Every class expression, data range and axiom of the universe up to a size, each once.
 #[derive(Debug, Clone, Default)]
@@ -1743,6 +1681,7 @@ impl Universe {
             bottom_object: Some(self.bottom_object),
             top_data: Some(self.top_data),
             bottom_data: Some(self.bottom_data),
+            ..BuiltinProperties::default()
         };
         o
     }

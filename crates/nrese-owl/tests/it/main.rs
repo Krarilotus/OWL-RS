@@ -8,6 +8,7 @@ mod list_cells;
 mod membership;
 mod order;
 mod premise;
+mod profile_grammar;
 mod ql_status;
 mod role_regularity;
 mod typing;
@@ -593,6 +594,44 @@ fn a_key_with_a_member_that_cannot_be_read_is_no_key() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Spec (*Mapping to RDF Graphs* Table 12: a blank node typed `rdfs:Datatype` is a data range,
+/// in OWL 1 typed `owl:DataRange`, Table 14): where a class expression belongs it is none, so
+/// the axiom is reported malformed and left out. The same node typed `owl:Class` is the class
+/// it describes, and so is one with no type, which the reader takes too.
+#[test]
+fn a_data_range_where_a_class_belongs_is_no_class() {
+    let what = "a data range where a class expression belongs";
+    let mut wrong = Vec::new();
+    for (typing, class) in [
+        ("a rdfs:Datatype ;", false),
+        ("a owl:DataRange ;", false),
+        ("a owl:Class ;", true),
+        ("", true),
+    ] {
+        for (operator, read) in [
+            (
+                "intersectionOf",
+                "SubClassOf(ex:A ObjectIntersectionOf(ex:B ex:C))",
+            ),
+            ("unionOf", "SubClassOf(ex:A ObjectUnionOf(ex:B ex:C))"),
+        ] {
+            let (kept, _, diagnostics) = kept_and_malformed(&format!(
+                "ex:A rdfs:subClassOf [ {typing} owl:{operator} ( ex:B ex:C ) ] ."
+            ));
+            let reported = (diagnostics.iter())
+                .any(|d| matches!(d, Diagnostic::Malformed { what: w, .. } if *w == what));
+            let right = match class {
+                true => kept == [read] && diagnostics.is_empty(),
+                false => kept.is_empty() && reported,
+            };
+            if !right {
+                wrong.push(format!("{typing} {operator}: {kept:?}, {diagnostics:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// What the W3C OWL 2 DL tests showed read wrongly or dropped silently: a cardinality over
@@ -1427,6 +1466,58 @@ fn a_reified_axiom_without_its_main_triple_is_malformed() {
             ),
         ],
     );
+}
+
+/// The reader takes an `owl:Axiom` or `owl:Annotation` node as its main triple's annotation
+/// alone (*Mapping to RDF* Tables 10 and 17), so an axiom or an assertion on the node, which
+/// Table 16 allows on an axiom's, is lost: reported, never left out without a word. What says
+/// nothing by itself isn't: annotations, an ontology header (Table 4), a class expression, one
+/// another axiom uses too.
+#[test]
+fn an_axiom_on_an_annotating_node_is_reported() {
+    let what = "an axiom on an annotation's node, not read";
+    let axiom = "_:x a owl:Axiom ; owl:annotatedSource ex:A ; owl:annotatedProperty rdfs:subClassOf ; \
+                 owl:annotatedTarget ex:B";
+    let nested = "ex:A rdfs:comment \"why\" . _:x a owl:Annotation ; owl:annotatedSource ex:A ; \
+                  owl:annotatedProperty rdfs:comment ; owl:annotatedTarget \"why\"";
+    let mut wrong = Vec::new();
+    for node in [axiom, nested] {
+        for (beside, reported) in [
+            ("", false),
+            (
+                "; rdfs:seeAlso ex:s ; owl:deprecated true ; ex:note ex:n",
+                false,
+            ),
+            ("; a owl:Ontology", false),
+            ("; a owl:Class ; owl:intersectionOf ( ex:A ex:B )", false),
+            ("; rdfs:subClassOf ex:C", true),
+            ("; owl:sameAs ex:a", true),
+            ("; a ex:C", true),
+        ] {
+            let (kept, _, diagnostics) =
+                kept_and_malformed(&format!("ex:A rdfs:subClassOf ex:B . {node} {beside} ."));
+            let right = match reported {
+                true => {
+                    matches!(&diagnostics[..], [Diagnostic::Malformed { what: w, .. }] if *w == what)
+                }
+                // Lists no axiom uses are counted (`Unused`), which takes nothing from an answer.
+                false => !diagnostics.iter().any(Diagnostic::is_fatal),
+            };
+            if kept != ["SubClassOf(ex:A ex:B)"] || !right {
+                wrong.push(format!("{node} {beside}: {kept:?}, {diagnostics:?}"));
+            }
+        }
+    }
+    // The node's own expression is the annotated axiom's superclass: read there, nothing lost.
+    let (kept, _, diagnostics) = kept_and_malformed(
+        "ex:A rdfs:subClassOf _:x . _:x a owl:Axiom , owl:Class ; \
+         owl:intersectionOf ( ex:B ex:C ) ; owl:annotatedSource ex:A ; \
+         owl:annotatedProperty rdfs:subClassOf ; owl:annotatedTarget _:x .",
+    );
+    if kept != ["SubClassOf(ex:A ObjectIntersectionOf(ex:B ex:C))"] || !diagnostics.is_empty() {
+        wrong.push(format!("its own target: {kept:?}, {diagnostics:?}"));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// The valid neighbours of the four forms above get no report, and keep their axioms: a named
