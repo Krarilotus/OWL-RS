@@ -853,12 +853,19 @@ pub(crate) fn admit_and_prepare(
                         || (axioms.iter().all(Option::is_none)
                             && conclusion.anonymous.contains(&node))
                 }
+                // The premise's own, which its check has weighed.
+                Diagnostic::GlobalRestriction { term, what, .. } => {
+                    !premise.diagnostics.iter().any(|p| {
+                        matches!(*p, Diagnostic::GlobalRestriction { term: t, what: w, .. }
+                            if (t, w) == (term, what))
+                    })
+                }
                 _ => d.is_fatal(),
             };
             if let Some(d) = findings
                 .iter()
                 .find(|d| blocks_j(d))
-                .or_else(|| premise.diagnostics.iter().find(|d| d.is_fatal()))
+                .or_else(|| premise.diagnostics.iter().find(|d| d.denies_model()))
             {
                 return Err(Entailed::Unknown(format!(
                     "the joint ontology isn't well-formed OWL 2 DL: {}",
