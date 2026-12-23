@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use nrese_store::{
     CancellationToken, MutationCommand, MutationPipeline, MutationTicket, PreparedQuery, ReadScope,
-    ReceiptKind, Requester, ShaclGate, ShaclValidation, ShaclValidationRequest,
-    SparqlUpdateRequest, StoreService,
+    Requester, ShaclGate, ShaclValidation, ShaclValidationRequest, SparqlUpdateRequest,
+    StoreService,
 };
 
 use crate::CountingSink;
@@ -157,11 +157,50 @@ impl State {
 
 /// The commits applied, those that moved the store's revision, and those of them that the SHACL
 /// gate checked, by the receipt each left: an update that changes nothing leaves the one before.
+/// `kept`: whether the store has receipts at all.
 #[derive(Default)]
 pub struct Receipts {
     pub commits: usize,
     pub moved: usize,
     pub checked: usize,
+    pub kept: bool,
+}
+
+/// The lab is also built over v1.5.0, whose store has no receipts: there this method answers. A
+/// store's own `published_receipt` goes before it, and then nothing calls it.
+#[allow(dead_code)]
+trait WithoutReceipts {
+    fn published_receipt(&self) -> NoReceipt {
+        NoReceipt
+    }
+}
+impl WithoutReceipts for StoreService {}
+
+#[derive(Debug)]
+struct NoReceipt;
+
+#[allow(dead_code)]
+impl NoReceipt {
+    fn kind(self) -> Self {
+        self
+    }
+}
+
+/// The name of the last commit's receipt, `Checked` where the gate checked it: by name, since
+/// v1.5.0 has no type for it.
+fn receipt(store: &StoreService) -> String {
+    format!("{:?}", store.published_receipt().kind())
+}
+
+/// The proof's word: the points that failed; else `held`, but only over a store with receipts.
+fn verdict(failed: &[String], kept: bool) -> String {
+    match (failed.is_empty(), kept) {
+        (true, true) => "held".to_owned(),
+        (true, false) => "no receipts: this store doesn't say which commits its gate checked; the \
+                          update and the data are as they should be"
+            .to_owned(),
+        (false, _) => format!("failed: {}", failed.join("; ")),
+    }
 }
 
 /// The `gate` section, after the commits of `receipts`: whether the SHACL gate did what `policy`
@@ -172,6 +211,8 @@ pub struct Receipts {
 ///    it names, or let through by a gate that is off; and that of the second, which violated a
 ///    shape until the commits changed it: let through. One let through must change the store;
 /// 3. the data: a validation of the whole store finds after the commits what `before` found.
+///
+/// Where the store keeps no receipts and nothing else failed, it says that instead of `held`.
 pub fn gate(
     pipeline: &MutationPipeline,
     policy: ShaclGate,
@@ -185,9 +226,10 @@ pub fn gate(
         commits,
         moved,
         checked,
+        kept,
     } = *receipts;
     let mut failed = Vec::new();
-    if moved != commits || checked != if on { commits } else { 0 } {
+    if moved != commits || (kept && checked != if on { commits } else { 0 }) {
         failed.push(format!(
             "1 the receipts: {checked} of {commits} commits checked, {moved} changed the store"
         ));
@@ -243,10 +285,7 @@ pub fn gate(
         None => failed.push("3 the data: no validation before the commits".into()),
     }
     let (results, outcome) = (left.len(), outcomes.join("; "));
-    let proof = match failed.is_empty() {
-        true => "held".to_owned(),
-        false => format!("failed: {}", failed.join("; ")),
-    };
+    let proof = verdict(&failed, kept);
     eprintln!("SHACL gate {}: {proof}", policy.name());
     Ok(format!(
         "{{\"policy\": {:?}, \"commits\": {commits}, \"checked\": {checked}, \"results\": {results}, \
@@ -297,6 +336,9 @@ pub fn commits(
     let started = Instant::now();
     let mut failure = None;
     let mut revision = store.current_revision();
+    if let Some(receipts) = &mut receipts {
+        receipts.kept = receipt(&store) != format!("{NoReceipt:?}");
+    }
     for update in &updates {
         let at = Instant::now();
         match pipeline.apply(
@@ -314,7 +356,7 @@ pub fn commits(
         if let Some(receipts) = &mut receipts {
             let before = std::mem::replace(&mut revision, store.current_revision());
             let moved = revision != before;
-            let checked = store.published_receipt().kind() == ReceiptKind::Checked;
+            let checked = receipt(&store) == "Checked";
             receipts.commits += 1;
             receipts.moved += usize::from(moved);
             receipts.checked += usize::from(moved && checked);
@@ -1219,6 +1261,31 @@ mod gate_tests {
         }
     }
 
+    /// Spec: over a store without receipts the proof never holds. It says so, and names the points
+    /// that failed where any did; that no commit is known to be checked is none of them.
+    #[test]
+    fn a_store_without_receipts_is_never_proven() {
+        assert_eq!(super::verdict(&[], true), "held");
+        assert!(super::verdict(&[], false).starts_with("no receipts: "));
+        for kept in [true, false] {
+            assert_eq!(super::verdict(&["2 it".into()], kept), "failed: 2 it");
+        }
+        let store = StoreService::new(StoreConfig::in_memory()).expect("an in-memory store");
+        let rules = ReasonerService::new(ReasonerConfig::for_mode(ReasoningMode::Disabled));
+        let pipeline = MutationPipeline::new(Arc::new(store), Arc::new(rules));
+        let on = ShaclGate::Enforce(nrese_store::GateSeverity::Violation);
+        for (moved, first) in [(2, "failed: 2 the update"), (1, "failed: 1 the receipts")] {
+            let receipts = super::Receipts {
+                commits: 2,
+                moved,
+                ..Default::default()
+            };
+            let gate = super::gate(&pipeline, on, &receipts, None, [None, None]);
+            let gate = gate.expect("measured");
+            assert!(gate.contains(first), "{gate}");
+        }
+    }
+
     /// Spec: an update that changes nothing is no commit, and the gate isn't asked about it. The
     /// proof fails at the point that rests on it, whether the gate is on or off.
     #[test]
@@ -1271,6 +1338,7 @@ mod gate_tests {
             commits: 2,
             moved: 2,
             checked: 1,
+            kept: true,
         };
         let gate = super::gate(&pipeline, ShaclGate::Off, &receipts, None, [None, None])
             .expect("measured");
