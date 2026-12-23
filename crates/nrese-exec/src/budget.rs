@@ -1326,7 +1326,7 @@ impl<B: Deref<Target = Budget>> Reservation<B> {
     /// that runs again where it is refused ([`crate::Finish::charge`]), or that its caller then
     /// does another way in less room. Its own method, so the ordinary charge carries no choice
     /// of whether to record.
-    pub fn charge_unrecorded(&mut self, bytes: usize) -> Result<(), BudgetExceeded> {
+    pub(crate) fn charge_unrecorded(&mut self, bytes: usize) -> Result<(), BudgetExceeded> {
         if bytes == 0 {
             return Ok(());
         }
@@ -2183,8 +2183,13 @@ impl<T, H: Hold> Charged<T, H> {
         bound: usize,
         fill: impl FnOnce(&mut Room<'_, T>) -> R,
     ) -> Result<R, BudgetExceeded> {
+        Ok(fill(&mut self.room(bound)?))
+    }
+
+    /// The room [`Self::fill`] lends, for a writer of several vectors at once.
+    pub fn room(&mut self, bound: usize) -> Result<Room<'_, T>, BudgetExceeded> {
         self.reserve(bound)?;
-        Ok(fill(&mut Room(&mut self.items)))
+        Ok(Room(&mut self.items))
     }
 
     pub fn truncate(&mut self, len: usize) {

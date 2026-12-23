@@ -280,17 +280,18 @@ fn within(
     (rows.map_err(QueryEvaluationError::from), refused)
 }
 
-/// Spec: a read of both stacks for which the columns and their merge have no room is answered row
-/// by row, where that fits, and the request isn't told of a refusal.
+/// Spec: a read of both stacks by column holds its result alone, however the rows of the two
+/// are mixed.
 ///
 /// - Input: 131,072 and 200,000 rows of `?s p2 ?o` over both stacks after a commit elsewhere,
-///   within the smallest limits at which release 1.5.0 answers them row by row; and without a
-///   limit.
-/// - Expected: every row, in the same order, and nothing marked refused. Within 4 KiB the
-///   memory error, and marked.
+///   within the bytes of their two columns and 128 more; and without a limit. (Release 1.5.0
+///   needs 2,621,536 and 5,242,976.)
+/// - Expected: every row, in the same order, read by column, and nothing marked refused. Within
+///   4 KiB the memory error, and marked.
 #[test]
-fn a_read_of_both_stacks_without_room_to_merge_columns_is_answered_row_by_row() {
-    for (n, limit) in [(65_536, 2_621_536), (100_000, 5_242_976)] {
+fn a_read_of_both_stacks_holds_its_result_alone() {
+    for n in [65_536, 100_000] {
+        let limit = 2 * n * 16 + 128;
         let (engine, ids) = near_limit(n, true);
         let scan = |ctx: &Context<'_>, pattern: &ScanPattern| ctx.scan(pattern, None);
         let (whole, _) = within(&engine, None, scan);
@@ -302,10 +303,12 @@ fn a_read_of_both_stacks_without_room_to_merge_columns_is_answered_row_by_row() 
             .collect();
         written.sort_unstable();
         assert!(rows == written, "{n}: other rows than written");
+        let by_column = SCAN_READS.get();
         let (near, refused) = within(&engine, Some(limit), scan);
         let near = near.unwrap_or_else(|e| panic!("{n}: within {limit} bytes: {e}"));
         assert!(near == whole, "{n}: other rows within {limit} bytes");
         assert!(!refused, "{n}: marked refused");
+        assert_eq!(SCAN_READS.get(), by_column + 1, "{n}: read by column");
         let none = within(&engine, Some(4 << 10), scan);
         assert!(
             matches!(none, (Err(QueryEvaluationError::MemoryLimit(_)), true)),
@@ -314,17 +317,19 @@ fn a_read_of_both_stacks_without_room_to_merge_columns_is_answered_row_by_row() 
     }
 }
 
-/// Spec: a read over ranges of the object is answered wherever release 1.5.0 answers it: its table
-/// is held first, and columns are decoded beside it only where they fit too.
+/// Spec: a read over ranges of the object is answered where its table alone has room: its rows are
+/// decoded into that table.
 ///
 /// - Input: 131,072 and 200,000 rows of `?s p2 ?o` after a commit elsewhere, over both stacks and
 ///   over the asserted one alone, read as one range of the objects, and as two of which the first
-///   holds all but one object; within the smallest limits at which release 1.5.0 answers them.
+///   holds all but one object; within the bytes of the table and 128 more. (Release 1.5.0 needs
+///   2,621,536 and 5,242,976.)
 /// - Expected: every row, in the same order, and nothing marked refused; within 4 KiB the memory
 ///   error, and marked.
 #[test]
-fn a_range_read_without_room_for_columns_beside_its_table_is_answered_row_by_row() {
-    for (n, limit) in [(65_536, 2_621_536), (100_000, 5_242_976)] {
+fn a_range_read_is_answered_where_its_table_has_room() {
+    for n in [65_536, 100_000] {
+        let limit = 2 * n * 16 + 128;
         for inferred in [true, false] {
             let (engine, ids) = near_limit(n, inferred);
             let all = [(ids[1], ids[n])];

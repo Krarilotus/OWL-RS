@@ -12,10 +12,10 @@ use crate::{EncodedTriple, Engine, EngineConfig, ReadModel, Snapshot, TermId};
 /// and a stopped read answers the stop, never the columns so far.
 ///
 /// - Input: 5 x `POLL_UNITS` statements asserted and as many inferred, read whole; a stop set
-///   after the first row decoded, inside a later piece, inside the second stack's, after the
-///   first row the merge writes, and inside the last piece. Then a store without statements,
-///   read already stopped and never stopped. And the asserted statements all before the
-///   inferred ones: a stop set after the merge's first row, and among the rows that are left
+///   after the first row decoded, inside a later piece, and inside the last one. Then a store
+///   without statements, read already stopped and never stopped. Both stacks, which are merged
+///   as they are decoded: a stop set after the first row, and far into the merge; with the
+///   asserted statements all before the inferred ones, there and among the rows that are left
 ///   of the second stack alone.
 /// - Expected: [`PartStop::Cancelled`] with at most `POLL_UNITS` rows decoded or merged after
 ///   the stop was set, and nothing left charged. Set inside the last piece, or never, every
@@ -74,18 +74,20 @@ fn a_stopped_column_read_ends_within_a_piece() {
     assert_eq!(read(&empty, both, Some(0)), (cancelled, 0, 0));
     assert_eq!(read(&empty, both, None), (Ok(0), 0, 0));
     assert_eq!(read(&snapshot, one, None), (Ok(stack), stack, 0));
-    assert_eq!(read(&snapshot, both, None), (Ok(2 * stack), 4 * stack, 0));
+    // Decoded once and merged once, but for the last row, which is left alone.
+    let all = (Ok(2 * stack), 4 * stack - 1, 0);
+    assert_eq!(read(&snapshot, both, None), all);
     let last_piece = Some(stack - piece + 1);
     assert_eq!(read(&snapshot, one, last_piece), (Ok(stack), stack, 0));
-    let merged = |rows| 2 * stack + rows;
+    // Of the first stack each row counts twice, decoded and merged; then the second's once.
+    let left_alone = 2 * stack + 2 * piece + 1;
     for (snapshot, model, set_after) in [
         (&snapshot, one, 1),
         (&snapshot, one, 2 * piece + 1),
-        (&snapshot, both, stack + 1),
-        (&snapshot, both, merged(1)),
-        (&snapshot, both, merged(5 * piece + 1)),
-        (&one_after_the_other, both, merged(1)),
-        (&one_after_the_other, both, merged(stack + 2 * piece + 1)),
+        (&snapshot, both, 1),
+        (&snapshot, both, 3 * stack + 1),
+        (&one_after_the_other, both, stack + 1),
+        (&one_after_the_other, both, left_alone),
     ] {
         let (answer, done, held) = read(snapshot, model, Some(set_after));
         assert_eq!(answer, cancelled, "{model:?}, set after {set_after}");

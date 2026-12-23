@@ -11,6 +11,7 @@ use super::equality::{
 use super::statistics::Statistics;
 use super::{ReadModel, Stack, Version, VersionData, Watch, WatchedRef};
 use crate::error::{EngineError, EngineResult};
+use crate::index::keys::{BLOCK, Column, Piece};
 use crate::index::{IndexVersion, QuadScan};
 use crate::quad::{AccessPlan, EncodedQuad, GraphSelector, Permutation, QuadPattern};
 use crate::term::resolve::Vocabulary;
@@ -1964,10 +1965,11 @@ impl Snapshot {
     }
 
     /// [`Self::scan_range_in`] as columns of `components`, decoded a block and a column at
-    /// a time and charged to `budget` before they are ([`Self::scan_columns_in`]); `None`
-    /// where that can't answer.
+    /// a time ([`Self::scan_columns_in`]) into the room that `room` lends of the caller's own
+    /// columns, one of `components` each, for the rows it is told. `false`, and nothing
+    /// written, where that can't answer.
     #[allow(clippy::too_many_arguments)]
-    pub fn scan_range_columns_in<'b>(
+    pub fn scan_range_columns_into<'r>(
         &self,
         model: ReadModel,
         pattern: &QuadPattern,
@@ -1975,13 +1977,14 @@ impl Snapshot {
         low: TermId,
         high: TermId,
         components: &[usize],
-        budget: &'b nrese_exec::Budget,
+        room: impl FnOnce(usize) -> Result<Vec<nrese_exec::Room<'r, u64>>, nrese_exec::BudgetExceeded>,
         stop: &(dyn Fn() -> bool + Sync),
-    ) -> Result<Option<ScanColumns<'b>>, PartStop> {
+    ) -> Result<bool, PartStop> {
         let Some(plan) = self.range_plan(model, pattern, permutation, low, high) else {
-            return Ok(None);
+            return Ok(false);
         };
-        self.columns_of_stacks(model, &plan, permutation, components, budget, stop)
+        let written = self.columns_of_stacks(model, &plan, permutation, components, room, stop)?;
+        Ok(written.is_some())
     }
 
     /// Whether a statement read in `model` in a graph `graph` admits has a triple term (RDF
@@ -2340,9 +2343,8 @@ impl Snapshot {
     /// [`scan_sorted_in`](Self::scan_sorted_in) yields, decoded a block and a column at a
     /// time instead of a quad at a time. `None` where that can't answer: the matches lie
     /// in several runs or have deletions among them, and must be merged quad by quad, or in
-    /// both stacks with columns that can't order them, or that `budget` has no room to merge
-    /// (`Self::columns_of_stacks`); or the plan needs a post-filter. Decided before anything
-    /// is decoded, and no refusal recorded.
+    /// both stacks with columns that can't order them (`Self::columns_of_stacks`); or the
+    /// plan needs a post-filter. Decided before anything is decoded.
     ///
     /// The columns are charged to `budget` before they are decoded (each stack's rows are
     /// known from its index first), and the result holds exactly their charge: a query's
@@ -2374,7 +2376,19 @@ impl Snapshot {
         }) {
             return Ok(None);
         }
-        self.columns_of_stacks(model, &plan, permutation, components, budget, stop)
+        let width = components.len();
+        // Declared before the columns: they are freed before their charge is released.
+        let mut held = nrese_exec::Reservation::new(budget);
+        let room = |rows: usize| -> Result<Vec<Vec<u64>>, nrese_exec::BudgetExceeded> {
+            let bytes = rows.saturating_mul(width).saturating_mul(size_of::<u64>());
+            held.charge(bytes)?;
+            Ok((0..width).map(|_| Vec::with_capacity(rows)).collect())
+        };
+        let columns = self.columns_of_stacks(model, &plan, permutation, components, room, stop)?;
+        Ok(columns.map(|columns| {
+            debug_assert_eq!(held.bytes(), columns_bytes(&columns));
+            ScanColumns { columns, held }
+        }))
     }
 
     /// The columns `components` of the quads matching `plan` in each stack of `model`, each
@@ -2383,22 +2397,20 @@ impl Snapshot {
     /// statements of one pattern, as reasoning gives them. `None` where a stack can't be
     /// decoded so (runs to merge), or where both have matches and the columns
     /// can't order them: rows compare on the columns alone, so every column the plan lets
-    /// vary must be among them up to the last of them in `permutation`'s order; or where both
-    /// have matches and `budget` no room for the parts beside their merge, which a merge row
-    /// by row doesn't need.
+    /// vary must be among them up to the last of them in `permutation`'s order.
     ///
-    /// Charged to `budget` before anything is decoded: each stack's part (its rows are
-    /// its index range's), and where both have matches their merge too, which exists
-    /// beside them until they are freed. Then the charge of exactly the result's columns.
-    fn columns_of_stacks<'b>(
+    /// `room` gives the columns, with room for the rows it is told, before anything is decoded
+    /// (each stack's are its index range's). Nothing beside them holds a row for longer than a
+    /// block of the index ([`merge_columns`]).
+    fn columns_of_stacks<C: Column>(
         &self,
         model: ReadModel,
         plan: &AccessPlan,
         permutation: Permutation,
         components: &[usize],
-        budget: &'b nrese_exec::Budget,
+        room: impl FnOnce(usize) -> Result<Vec<C>, nrese_exec::BudgetExceeded>,
         stop: &(dyn Fn() -> bool + Sync),
-    ) -> Result<Option<ScanColumns<'b>>, PartStop> {
+    ) -> Result<Option<Vec<C>>, PartStop> {
         if stop() {
             return Err(PartStop::Cancelled);
         }
@@ -2425,41 +2437,22 @@ impl Snapshot {
         if scans.len() > 1 && !ordered {
             return Ok(None);
         }
-        let width = components.len();
-        let bytes = |rows: usize| rows.saturating_mul(width).saturating_mul(size_of::<u64>());
-        let rows: usize = scans
+        let rows = scans
             .iter()
             .map(crate::index::ColumnScan::rows)
             .fold(0, usize::saturating_add);
-        let merged = if scans.len() > 1 { bytes(rows) } else { 0 };
-        let mut held = nrese_exec::Reservation::new(budget);
-        let needed = bytes(rows).saturating_add(merged);
-        // Row by row, a merge holds its result alone: no refusal of the request yet.
-        if scans.len() > 1 {
-            if held.charge_unrecorded(needed).is_err() {
-                return Ok(None);
+        let mut out = room(rows)?;
+        match &scans[..] {
+            [left, right] => {
+                merge_columns([left, right], permutation, components, &mut out, stop)?;
             }
-        } else {
-            held.charge(needed)?;
-        }
-        // Declared after `held`: freed before their charge is released.
-        let mut parts: Vec<Vec<Vec<u64>>> = Vec::with_capacity(scans.len());
-        for scan in &scans {
-            let mut out = vec![Vec::new(); width];
-            scan.decode(&mut out, stop)?;
-            parts.push(out);
-        }
-        let columns = match parts.len() {
-            0 => vec![Vec::new(); width],
-            1 => parts.pop().expect("one part"),
-            _ => {
-                let right = parts.pop().expect("two parts");
-                let left = parts.pop().expect("two parts");
-                merge_columns(left, right, permutation, components, stop)?
+            scans => {
+                for scan in scans {
+                    scan.decode(0, &mut out, stop)?;
+                }
             }
-        };
-        held.resize(columns_bytes(&columns))?;
-        Ok(Some(ScanColumns { columns, held }))
+        }
+        Ok(Some(out))
     }
 
     /// The number of distinct terms used as subject or object in `graphs` (one graph, or
@@ -3146,64 +3139,87 @@ fn columns_bytes(columns: &[Vec<u64>]) -> usize {
         .sum()
 }
 
-/// The rows of a block of [`merge_columns`], which keeps the side of each on the stack.
-const MERGE_BLOCK: usize = 1024;
-const _: () = assert!(MERGE_BLOCK <= nrese_exec::POLL_UNITS as usize);
+/// One stack's rows as [`merge_columns`] takes them, a block of the index decoded at a time.
+struct Side<'a> {
+    scan: &'a crate::index::ColumnScan<'a>,
+    /// Its rows decoded so far, those of `piece` included.
+    decoded: usize,
+    piece: [Piece; 4],
+    /// The next row of `piece`.
+    at: usize,
+}
 
-/// Two column sets (`components` of quads), each sorted in `permutation`'s order, merged
-/// into one in that order: rows compared on the components by their place in the order.
-/// A block of rows at a time: first which side each row comes from, then column by column its
-/// values. What is left of one side alone is copied. `stop` is asked at least once in
-/// `POLL_UNITS` rows.
+impl<'a> Side<'a> {
+    fn new(scan: &'a crate::index::ColumnScan<'a>) -> Self {
+        Self {
+            scan,
+            decoded: 0,
+            piece: [Piece::EMPTY; 4],
+            at: 0,
+        }
+    }
+
+    /// Whether a row is left, the next ones decoded where the piece is used up.
+    fn has_row(&mut self) -> bool {
+        if self.at == self.piece[0].values().len() {
+            self.piece.iter_mut().for_each(Piece::clear);
+            self.decoded += self.scan.decode_block(self.decoded, &mut self.piece);
+            self.at = 0;
+        }
+        self.at < self.piece[0].values().len()
+    }
+}
+
+/// The rows of two stacks (`components` of quads), each sorted in `permutation`'s order,
+/// appended to `out` in that order: rows compared on the components by their place in the
+/// order. Merged as they are decoded, so that nothing but `out` holds them, and two blocks of
+/// the index on the stack. A block at a time: first which side each row comes from, then
+/// column by column its values. What is left of one side alone is decoded into `out`. `stop`
+/// is asked at least once in `POLL_UNITS` rows.
 fn merge_columns(
-    left: Vec<Vec<u64>>,
-    right: Vec<Vec<u64>>,
+    scans: [&crate::index::ColumnScan<'_>; 2],
     permutation: Permutation,
     components: &[usize],
+    out: &mut [impl Column],
     stop: &(dyn Fn() -> bool + Sync),
-) -> Result<Vec<Vec<u64>>, PartStop> {
+) -> Result<(), PartStop> {
     let order = permutation.order();
     let mut keys: Vec<usize> = (0..components.len()).collect();
     keys.sort_by_key(|&c| order.iter().position(|&o| o == components[c]));
-    let rows = |columns: &[Vec<u64>]| columns.first().map_or(0, Vec::len);
-    let (n, m) = (rows(&left), rows(&right));
-    let mut out: Vec<Vec<u64>> = (0..components.len())
-        .map(|_| Vec::with_capacity(n + m))
-        .collect();
     let Some((&first, rest)) = keys.split_first() else {
-        return Ok(out);
+        return Ok(());
     };
-    let (left_first, right_first) = (&left[first][..], &right[first][..]);
-    // Most rows differ in the first component of the order.
-    let less = |a: usize, b: usize| match left_first[a].cmp(&right_first[b]) {
-        std::cmp::Ordering::Equal => rest
-            .iter()
-            .map(|&k| left[k][a].cmp(&right[k][b]))
-            .find(|ordering| ordering.is_ne())
-            .is_some_and(std::cmp::Ordering::is_lt),
-        ordering => ordering.is_lt(),
-    };
-    let (mut i, mut j) = (0, 0);
-    let mut sides = [false; MERGE_BLOCK];
-    while i < n && j < m {
+    let [mut left, mut right] = scans.map(Side::new);
+    let mut sides = [false; 2 * BLOCK];
+    while left.has_row() && right.has_row() {
         if stop() {
             return Err(PartStop::Cancelled);
         }
-        let (block_i, block_j) = (i, j);
+        let (left_first, right_first) = (left.piece[first].values(), right.piece[first].values());
+        // Most rows differ in the first component of the order.
+        let less = |a: usize, b: usize| match left_first[a].cmp(&right_first[b]) {
+            std::cmp::Ordering::Equal => rest
+                .iter()
+                .map(|&k| left.piece[k].values()[a].cmp(&right.piece[k].values()[b]))
+                .find(|ordering| ordering.is_ne())
+                .is_some_and(std::cmp::Ordering::is_lt),
+            ordering => ordering.is_lt(),
+        };
+        let (mut i, mut j) = (left.at, right.at);
         for side in &mut sides {
-            if i == n || j == m {
+            if i == left_first.len() || j == right_first.len() {
                 break;
             }
             *side = less(i, j);
             i += usize::from(*side);
             j += usize::from(!*side);
         }
-        let sides = &sides[..(i - block_i) + (j - block_j)];
-        for ((column, left), right) in out.iter_mut().zip(&left).zip(&right) {
-            let (left, right) = (&left[..], &right[..]);
-            let (mut a, mut b) = (block_i, block_j);
-            column.extend(sides.iter().map(|&from_left| {
-                let value = if from_left { left[a] } else { right[b] };
+        let sides = &sides[..(i - left.at) + (j - right.at)];
+        for ((column, values), others) in out.iter_mut().zip(&left.piece).zip(&right.piece) {
+            let (values, others) = (values.values(), others.values());
+            let (mut a, mut b) = (left.at, right.at);
+            column.append(sides.iter().map(|&from_left| {
+                let value = if from_left { values[a] } else { others[b] };
                 a += usize::from(from_left);
                 b += usize::from(!from_left);
                 value
@@ -3211,22 +3227,15 @@ fn merge_columns(
         }
         #[cfg(any(test, all(feature = "witness", debug_assertions)))]
         crate::witness::add(crate::witness::Site::ColumnRows, sides.len() as u64);
+        (left.at, right.at) = (i, j);
     }
-    for (side, start, end) in [(&left, i, n), (&right, j, m)] {
-        let piece = nrese_exec::POLL_UNITS as usize;
-        for start in (start..end).step_by(piece) {
-            if stop() {
-                return Err(PartStop::Cancelled);
-            }
-            let end = end.min(start + piece);
-            for (column, values) in out.iter_mut().zip(side) {
-                column.extend_from_slice(&values[start..end]);
-            }
-            #[cfg(any(test, all(feature = "witness", debug_assertions)))]
-            crate::witness::add(crate::witness::Site::ColumnRows, (end - start) as u64);
+    for side in [&left, &right] {
+        for (column, piece) in out.iter_mut().zip(&side.piece) {
+            column.append(piece.values()[side.at..].iter().copied());
         }
+        side.scan.decode(side.decoded, out, stop)?;
     }
-    Ok(out)
+    Ok(())
 }
 
 /// The stored scan's work an upper bound reads before it bounds the stored matches by their

@@ -5375,32 +5375,28 @@ impl<'a> Context<'a> {
                 solutions
             });
         }
-        // Each range a block and a column at a time where the index can, else quad by quad; what
-        // each range decodes and the table it goes into charged before they grow. The table
-        // is held for `rows` first, where they are given; unless `by_column`, all quad by quad.
+        // Each range into the table a block and a column at a time where the index can, else quad
+        // by quad; the table charged before it grows, and held for `rows` first, where they are
+        // given.
         let memory = QueryEvaluationError::MemoryLimit;
-        let read = |budget, rows: Option<u64>, by_column: bool| {
+        let read = |budget, rows: Option<u64>| {
             let mut out = scan_columns::Columns::new(budget, vars.len());
             out.reserve(rows.unwrap_or(0) as usize).map_err(memory)?;
             let mut row = vec![0u64; vars.len()];
             for &(low, high) in ranges {
                 self.check()?;
-                if by_column
-                    && let Some(decoded) = self
-                        .snapshot
-                        .scan_range_columns_in(
-                            self.model,
-                            &pattern,
-                            permutation,
-                            low,
-                            high,
-                            &columns,
-                            budget,
-                            &self.read_stop(),
-                        )
-                        .map_err(part_stopped)?
-                {
-                    out.extend(decoded.columns()).map_err(memory)?;
+                let table = &mut out;
+                let by_column = self.snapshot.scan_range_columns_into(
+                    self.model,
+                    &pattern,
+                    permutation,
+                    low,
+                    high,
+                    &columns,
+                    move |rows| table.rooms(rows),
+                    &self.read_stop(),
+                );
+                if by_column.map_err(part_stopped)? {
                     continue;
                 }
                 let Some(quads) =
@@ -5422,11 +5418,11 @@ impl<'a> Context<'a> {
             }
             Ok(Some(out.into_table().map_err(memory)?))
         };
-        // First on an optional part, where a refusal marks nothing. Refused, once more with the
-        // table held for exactly the rows to come (fewer than [`MANY_RANGES`] are counted
-        // exactly) and nothing beside it: only a read near its limit pays for the count.
+        // First on an optional part, where a refusal marks nothing. Refused as the table grew,
+        // once more with it held for exactly the rows to come (fewer than [`MANY_RANGES`] are
+        // counted exactly): only a read near its limit pays for the count.
         let beside = self.memory.optional_part();
-        let first = match read(&beside, counted, true) {
+        let first = match read(&beside, counted) {
             Ok(None) => return self.scan(scan, None),
             Err(NativeError::Evaluation(QueryEvaluationError::MemoryLimit(_))) => None,
             first => first?.map(|(table, part)| (table, part.moved_to(&*self.budget))),
@@ -5438,7 +5434,7 @@ impl<'a> Context<'a> {
                 let count = || self.count_ranges(scan, permutation, ranges);
                 let rows = counted.unwrap_or_else(count);
                 self.check()?;
-                read(&self.budget, Some(rows), false)?.expect("ranges, as at first")
+                read(&self.budget, Some(rows))?.expect("ranges, as at first")
             }
         };
         let object = vars
