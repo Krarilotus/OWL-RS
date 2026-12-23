@@ -50,6 +50,19 @@ parsed (the server's body limit: [`budgets.upload_size`](config-reference.md#bud
 with `nrese-server load --replace export.nq`, which doesn't check the checksum, so check it
 first, as in the drill's first step.
 
+<a id="older-exports"></a>An export of version 1.5.0 or earlier can hold `"x"^^rdf:langString`
+or `"x"^^rdf:dirLangString`, which RDF doesn't have: these datatypes need a language tag. The
+restore and `load --replace` read the plain string `"x"` instead. They say how many they read
+so (`repaired`) and show the first five, each with its line. The originals stay in the file you
+sent, so keep it. Two statements can become the same one this way. The answer has all the counts:
+
+| `POST …/restore` | `load --replace` (its log line) | |
+|---|---|---|
+| `read` | `parsed` | The statements read from the file, as many as the backup's `x-nrese-quad-count` |
+| `merged` | `merged` | Of these, the ones that were the same as another one |
+| `quad_count` | `quad_count` | The statements the repository holds now: the first number less the second |
+| `repaired.count` | `repaired` | How many were read as plain strings |
+
 The older `/ops/api/admin/dataset/backup` and `/restore` still answer.
 
 ## Point-in-time restore
@@ -164,9 +177,10 @@ docker rm -f nrese-drill && docker volume rm nrese-drill
 The drill passes when:
 
 - the two checksums of step 1 are the same;
-- the restore answers `200` with `"checksum_verified":true` and a `quad_count` equal to
-  the backup's `x-nrese-quad-count`;
-- both counts of step 3 are that number too.
+- the restore answers `200` with `"checksum_verified":true` and a `read` equal to the backup's
+  `x-nrese-quad-count`;
+- its `quad_count` and both counts of step 3 are that number too. Only a server of an earlier
+  version can have `merged` statements, and then a higher count ([above](#older-exports)).
 
 ## Scenarios to repeat
 

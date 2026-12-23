@@ -134,7 +134,10 @@ come with. What is in is on
 - <a id="language-datatypes"></a>`"x"^^rdf:langString` is no literal: a literal has
   `rdf:langString` only with a language tag, and `rdf:dirLangString` only with a tag and a base
   direction. Every RDF format, every results format, and a constant in a query, an update or a
-  new rule refuses one without, and `STRDT` gives no value for the two. A repository's stored
+  new rule refuses one without, and `STRDT` gives no value for the two. A file an earlier
+  version exported still loads: a restore, `load --replace`, a load or import of RDF/XML,
+  JSON-LD or Binary RDF, and the configured ontology file in one of these three read the plain
+  string `"x"` and say so ([older exports](ops/backups.md#older-exports)). A repository's stored
   GraphDB ruleset, or the server's configured one, that names one, or a literal with a malformed
   language tag (`"x"@`), still opens and matches as it did, and the log warns of it at each
   start: correct the rule. A store written by an earlier
