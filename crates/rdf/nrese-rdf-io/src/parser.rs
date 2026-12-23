@@ -18,7 +18,7 @@ use crate::jsonld::JsonLdOptions;
 use crate::jsonld::parser::{JsonLdParser, JsonLdSettings};
 use crate::ntriples::LineParser;
 use crate::rdfxml::{RdfXmlParser, RdfXmlSettings};
-use crate::repair::{self, LanguageStrings};
+use crate::repair::{LanguageStrings, as_plain};
 use crate::turtle::split::{Cut, Skim, Skimmer, directives_before};
 use crate::turtle::{TurtleParser, TurtleSettings};
 
@@ -517,9 +517,8 @@ impl<R: Read> QuadParser<'_, R> {
             language_strings,
             repaired,
         } = self;
-        if let Some((start, _)) = repaired {
-            language_strings.report(std::mem::take(start), inner.end());
-            *repaired = None;
+        if repaired.is_some() {
+            tell(inner, language_strings, repaired);
         }
         if *done {
             return None;
@@ -531,14 +530,7 @@ impl<R: Read> QuadParser<'_, R> {
                 *done = error.ends_document() || !*recovers;
                 Some(Err(error.ending(*done, false)))
             }
-            Some(Ok(quad)) if language_strings.found() => match quad.object.untagged_as_plain() {
-                None => Some(Ok(quad)),
-                Some(object) => {
-                    let (_, object) = repaired.insert((repair::start(&quad), object));
-                    let object = object.as_ref();
-                    Some(Ok(QuadRef { object, ..quad }))
-                }
-            },
+            Some(Ok(quad)) if language_strings.found() => Some(Ok(as_plain(quad, repaired))),
             step => step,
         }
     }
@@ -548,6 +540,20 @@ impl<R: Read> QuadParser<'_, R> {
     /// statements stand before it.
     pub fn reached(&self) -> Option<u64> {
         self.inner.end()
+    }
+}
+
+/// Reports the statement handed out last, which was repaired. Like [`as_plain`] it stays out of
+/// [`QuadParser::next_ref`], so that this is built into its caller's loop.
+#[cold]
+#[inline(never)]
+fn tell<R: Read>(
+    inner: &Inner<'_, R>,
+    language_strings: &LanguageStrings,
+    repaired: &mut Option<(String, Term)>,
+) {
+    if let Some((start, _)) = repaired.take() {
+        language_strings.report(start, inner.end());
     }
 }
 
