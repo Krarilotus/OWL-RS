@@ -203,6 +203,7 @@ pub fn materialise(input: &[Triple], rules: &[Rule], lists: Option<&ListVocabula
                 matches(rule, &index, &mut |bindings| {
                     let violation = Violation {
                         rule: rule.name.clone(),
+                        source: rule.source,
                         bindings: bindings.iter().map(|b| b.unwrap_or(0)).collect(),
                     };
                     if seen.insert(violation.clone()) {

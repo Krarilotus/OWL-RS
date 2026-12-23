@@ -9,6 +9,7 @@ An assertion tagged `SPEC <tag>` states the behaviour its test is for.
 
 import datetime
 import json
+import os
 import time
 import unittest
 
@@ -255,6 +256,48 @@ class FleetFollow(push.Repo):
         code, where, _, err = self.gate()
         self.assertEqual((code, where, self.cancels()), (0, "fleet:gate-1@office-pc cpu=znver3", []),
                          f"SPEC silence-start-window: the silence ran the start window out\n{err}")
+
+    def half_hour_polls(self):
+        """No limit set, and a poll of half an hour on the gate's own clock: its `sleep` moves SECONDS and
+        takes no time."""
+        clock = self.root / "clock.sh"
+        clock.write_text("sleep() { SECONDS=$((SECONDS + $1)); }\n", newline="\n")
+        self.env.pop("NRESE_GATE_START_S")
+        self.env.update(BASH_ENV=clock.as_posix(), NRESE_GATE_POLL_S="1800")
+
+    def test_a_push_gate_waits_four_hours_for_its_start_and_five_in_all_with_nothing_set(self):
+        """Spec (23 Dec 2026, a gate that waits in the fleet's queue isn't withdrawn after 180 s): with
+        neither limit set, a push gate that starts after three hours passes; one that never starts is
+        withdrawn at four hours, and one still running at five, each cancelled once."""
+        self.half_hour_polls()
+        for name, status, want in (
+                ("starts after three hours", [state("pending")] * 6 + [state("running"), state("done")], (0, 8, [])),
+                ("never starts", [state("pending")], (75, 9, ["gate-1"])),
+                ("never ends", [state("running")], (75, 10, ["gate-1"]))):
+            with self.subTest(name):
+                self.reset()
+                self.play("status", *status)
+                self.play("results", self.results())
+                code, _, _, err = self.gate()
+                self.assertEqual((code, self.calls("status"), self.cancels()), want, f"SPEC push-waits\n{err}")
+
+    @unittest.skipUnless(hasattr(os, "openpty"), "a terminal of its own needs POSIX")
+    def test_a_push_gate_at_a_terminal_gives_up_after_three_minutes_and_three_hours(self):
+        """Spec (as above): where the push writes to a terminal someone waits for it: one that never starts
+        is withdrawn at the first poll after 180 s, one that never ends at three hours."""
+        self.half_hour_polls()
+        for name, calls in (("pending", 2), ("running", 6)):
+            with self.subTest(name):
+                self.reset()
+                self.play("status", state(name))
+                shown, terminal = os.openpty()
+                try:
+                    code = self.gate(stderr=terminal)[0]
+                finally:
+                    os.close(terminal)
+                    os.close(shown)
+                self.assertEqual((code, self.calls("status"), self.cancels()), (75, calls, ["gate-1"]),
+                                 "SPEC push-waits: at a terminal")
 
     def test_a_start_the_fleet_expects_in_time_holds_the_window_open(self):
         """Spec (22 Nov, the gate's start window): a pending job the fleet expects to

@@ -242,6 +242,7 @@ pub fn reasoner_rules(program: &Program) -> Vec<ir::Rule> {
                 .map(|&(a, b)| ir::Guard::NotEqual(slot(a), slot(b)))
                 .collect(),
             head: ir::Head::Facts(r.head.iter().map(atom).collect()),
+            source: None,
         })
         .collect()
 }
