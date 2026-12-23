@@ -975,7 +975,7 @@ impl<'a, V: ReadView> Validator<'a, V> {
                     .is_some_and(|s| s.chars().count() as u64 <= *max)
             }),
             Constraint::Pattern(regex) => each(Component::Pattern, &mut |v| {
-                self.string(v).is_some_and(|s| regex.is_match(&s))
+                self.stopped() || self.string(v).is_some_and(|s| regex.is_match(&s))
             }),
             Constraint::LanguageIn(ranges) => each(Component::LanguageIn, &mut |v| {
                 self.language(v)

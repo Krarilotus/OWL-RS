@@ -1,7 +1,12 @@
 //! What a compiled pattern costs, who pays for it, and how long.
-use nrese_exec::Envelope;
+use nrese_engine::{Engine, EngineConfig, TermId};
 use nrese_exec::measure::{alone, measure_within};
+use nrese_exec::{Envelope, IdTable};
+use nrese_rdf::{GraphName, Literal, NamedNode, Quad, Variable};
+use nrese_sparql_syntax::algebra::{Expression, Function};
 
+use super::super::expr::{Evaluator, Refused};
+use super::super::{FilterMask, Solutions, fast};
 use super::*;
 
 fn patterns(limit: usize) -> (Envelope, Patterns) {
@@ -105,17 +110,73 @@ fn a_request_without_room_lets_unused_patterns_go_before_it_is_refused() {
     assert!(envelope.peak() <= build::ceiling(64) + 2 * one);
 }
 
-/// Spec: a stopped request builds no more patterns: it reserves nothing for one, and the stop
-/// doesn't make it invalid.
+/// Spec: a stopped request gets no more patterns, neither one it has nor a new one, for which it
+/// reserves nothing; the stop doesn't make a pattern invalid.
 #[test]
-fn a_stopped_request_builds_no_pattern() {
+fn a_stopped_request_gets_no_pattern() {
     let token = CancellationToken::new();
     let envelope = Envelope::new(Some(64 << 20), None);
     let patterns = Patterns::within(Arc::new(envelope.part()), Some(token.clone()));
+    drop(patterns.get("a", "", false).expect("compiles"));
+    let charged = (envelope.used(), envelope.peak());
     token.cancel();
-    let stopped = patterns.get("b", "", false).unwrap_err();
-    assert!(matches!(stopped, PatternError::Stopped), "{stopped:?}");
-    assert_eq!(envelope.peak(), 0);
+    for text in ["a", "b"] {
+        let stopped = patterns.get(text, "", false).unwrap_err();
+        assert!(matches!(stopped, PatternError::Stopped), "{stopped:?}");
+    }
+    assert_eq!((envelope.used(), envelope.peak()), charged);
+}
+
+/// Spec: once a request is stopped its filter matches no more texts, with a pattern it has too,
+/// and the request fails: the rows after the stop are missing.
+#[test]
+fn a_filter_matches_no_text_after_the_stop() {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let (name, value) = (
+        NamedNode::new_unchecked("http://example.org/a"),
+        Literal::new_simple_literal("ab"),
+    );
+    let mut tx = engine.transaction();
+    let quad = Quad::new(name.clone(), name, value.clone(), GraphName::DefaultGraph);
+    tx.insert(quad.as_ref());
+    tx.commit().unwrap();
+    let snapshot = engine.snapshot();
+    let id = snapshot.lookup(value.as_ref().into()).unwrap().raw();
+    let variable = Variable::new_unchecked("v");
+    let expression = Expression::FunctionCall(
+        Function::Regex,
+        vec![
+            Expression::Variable(variable.clone()),
+            Expression::Literal(Literal::new_simple_literal("b$")),
+        ],
+    );
+    let solutions = Solutions {
+        vars: vec![variable],
+        table: IdTable::from_columns(vec![vec![id; 2]]),
+        ordered: false,
+    };
+    for ahead in [true, false] {
+        let token = CancellationToken::new();
+        let budget = Arc::new(Budget::unlimited());
+        let evaluator =
+            Evaluator::with_base(None).with_patterns(Patterns::within(budget, Some(token.clone())));
+        let compiled = fast::compile(&expression, &snapshot, &evaluator).expect("compiles");
+        let mask = FilterMask {
+            snapshot: &snapshot,
+            evaluator: &evaluator,
+            compiled: ahead.then_some(&compiled),
+            expression: &expression,
+            solutions: &solutions,
+        };
+        let rows = || mask.rows(0..2, &|id| snapshot.decode(TermId::from_raw(id)));
+        assert_eq!(
+            (rows(), evaluator.refusal().is_none()),
+            (vec![true; 2], true)
+        );
+        token.cancel();
+        assert_eq!(rows(), [false; 2], "{ahead}");
+        assert!(matches!(evaluator.refusal(), Some(Refused::Stopped)));
+    }
 }
 
 /// Spec: a pattern past a limit of the engine is refused by that limit's name, and only one

@@ -2,12 +2,15 @@
 
 use std::borrow::Borrow;
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use nrese_engine::{EncodedQuad, QuadPattern, ReadModel, Snapshot, TermId};
 use nrese_rdf::{Quad, Term, TermRef};
+use nrese_sparql::value::Patterns;
 use nrese_sparql::{QueryEvaluationError, ReadView, Resources};
 
-use crate::{Selection, ShapeError, Shapes, compile_within};
+use crate::compile::compile_with;
+use crate::{Selection, ShapeError, Shapes};
 
 /// Compiled shapes without SHACL-SPARQL constraints, including in nested shapes.
 pub struct SparqlFreeShapes(Shapes);
@@ -165,11 +168,17 @@ pub(crate) fn reader(view: &impl ValidationView) -> &(impl ReadView + Sync) {
     view.reader(Access(()))
 }
 
-/// Compiles shapes from a change input ([`compile_within`]).
+/// Compiles shapes from a change input ([`crate::compile_within`]); a pattern `beside` has is
+/// shared with it.
 pub fn compile_change_shapes_within(
     view: &impl ValidationView,
     shapes_graph: Selection,
+    beside: Option<&Shapes>,
     resources: &Resources,
 ) -> Result<Result<Shapes, Vec<ShapeError>>, QueryEvaluationError> {
-    compile_within(reader(view), shapes_graph, resources)
+    let patterns = beside.map_or_else(
+        || Arc::new(Patterns::of(resources)),
+        |shapes| Arc::clone(&shapes.patterns),
+    );
+    compile_with(reader(view), shapes_graph, patterns, resources)
 }

@@ -413,23 +413,24 @@ fn introduced_in<V: ValidationView>(
         .take_while(|_| resources.check().is_ok())
         .any(|quad| quad.graph == shapes_id);
     resources.check()?;
-    let compiled = |view: &V| {
-        compile_change_shapes_within(view, shapes_selection, resources)
+    let compiled = |view: &V, beside| {
+        compile_change_shapes_within(view, shapes_selection, beside, resources)
             .map(|result| result.map(&validated))
     };
     if shapes_changed {
         let shapes_after = match candidate {
             Some(shapes) => Some(shapes),
-            None => compiled(after)?.map_err(compile_error)?,
-        };
-        // Shapes that didn't compile before had no results; nor had those there is no room for
-        // beside the ones after, or no write could take them away.
-        let shapes_before = match compiled(before) {
-            Err(QueryEvaluationError::MemoryLimit(_)) => None,
-            compiled => compiled?.ok(),
+            None => compiled(after, None)?.map_err(compile_error)?,
         };
         let Some(shapes_after) = shapes_after else {
             return Ok(None);
+        };
+        // Shapes that didn't compile before had no results. Those there is no room for beside
+        // the ones after are missed only where these have results to tell apart: a write that
+        // leaves none can always take patterns away.
+        let (shapes_before, no_room) = match compiled(before, Some(shapes_after.borrow())) {
+            Err(QueryEvaluationError::MemoryLimit(refused)) => (None, Some(refused)),
+            compiled => (compiled?.ok(), None),
         };
         if matches!(shapes_before, Some(None)) {
             return Ok(None);
@@ -443,6 +444,9 @@ fn introduced_in<V: ValidationView>(
             data,
             resources,
         )?;
+        if let Some(refused) = no_room.filter(|_| !clean) {
+            return Err(QueryEvaluationError::MemoryLimit(refused).into());
+        }
         let cause = if shapes_after.borrow().is_vacuous() {
             Some(ShaclCause::NoShapes)
         } else if !clean {
@@ -452,7 +456,7 @@ fn introduced_in<V: ValidationView>(
         };
         return Ok(Some((report, cause)));
     }
-    let Some(shapes) = compiled(before)?.map_err(compile_error)? else {
+    let Some(shapes) = compiled(before, None)?.map_err(compile_error)? else {
         return Ok(None);
     };
     // A shapes graph with only `sh:entailment` still makes every validation fail.

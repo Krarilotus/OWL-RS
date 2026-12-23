@@ -152,6 +152,8 @@ pub(super) enum Refused {
     Pattern(PatternLimit),
     /// The memory a pattern needs.
     Memory(nrese_exec::BudgetExceeded),
+    /// Nothing: the request was stopped before a pattern it needs, so values are missing.
+    Stopped,
 }
 
 impl From<nrese_rdf::TermTooDeep> for Refused {
@@ -166,6 +168,7 @@ impl From<Refused> for crate::QueryEvaluationError {
             Refused::TermTooDeep(refused) => Self::TermTooDeep(refused),
             Refused::Pattern(limit) => Self::Pattern(limit),
             Refused::Memory(refused) => Self::MemoryLimit(refused),
+            Refused::Stopped => Self::Cancelled,
         }
     }
 }
@@ -302,7 +305,8 @@ impl Evaluator {
             Ok(pattern) => return Some(pattern),
             Err(PatternError::Limit(limit)) => self.refuse(Refused::Pattern(limit)),
             Err(PatternError::Memory(refused)) => self.refuse(Refused::Memory(refused)),
-            Err(PatternError::Invalid | PatternError::Stopped) => {}
+            Err(PatternError::Stopped) => self.refuse(Refused::Stopped),
+            Err(PatternError::Invalid) => {}
         }
         None
     }
@@ -311,6 +315,16 @@ impl Evaluator {
     /// nothing yet, since no row may need it.
     pub(super) fn known_pattern(&self, pattern: &str, flags: &str) -> Option<Arc<Pattern>> {
         self.patterns.get(pattern, flags, false).ok()
+    }
+
+    /// Whether the request is stopped before a text is matched, which is then recorded: the rows
+    /// after it are missing ([`Self::refuse`]).
+    pub(super) fn stopped(&self) -> bool {
+        let stopped = self.patterns.stopped();
+        if stopped {
+            self.refuse(Refused::Stopped);
+        }
+        stopped
     }
 
     /// Effective boolean value of `expr` for FILTER: errors and unbound values are false.

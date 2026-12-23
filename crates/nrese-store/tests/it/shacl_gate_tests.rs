@@ -718,6 +718,55 @@ fn a_write_that_leaves_shapes_with_room_is_accepted() {
     assert!(written.is_ok(), "{written:?}");
 }
 
+/// Spec: a write that changes shapes answers only for the violations it introduces, however little
+/// memory there is: one that takes a pattern away is accepted beside an old violation. Where the
+/// patterns before and after don't fit together, an old violation can't be told from a new one:
+/// the write fails for its memory, never with a verdict; without a violation there is nothing to
+/// tell apart, and it is accepted.
+#[test]
+fn old_violations_are_not_the_shapes_writes_where_memory_is_short() {
+    let sh = "http://www.w3.org/ns/shacl#";
+    let patterns: String = (0..10)
+        .map(|i| {
+            format!(
+                "<http://example.com/S{i}> <{sh}targetNode> \"a\" .\n\
+                 <http://example.com/S{i}> <{sh}pattern> \"^(\\\\w{{1,15}}|{i})$\" .\n"
+            )
+        })
+        .collect();
+    let violated = format!(
+        "<http://example.com/V> <{sh}targetNode> <http://example.com/x> .\n\
+         <http://example.com/V> <{sh}nodeKind> <{sh}Literal> .\n"
+    );
+    let graph = DEFAULT_SHAPES_GRAPH;
+    let take_one = format!("DELETE WHERE {{ GRAPH <{graph}> {{ ex:S9 sh:pattern ?p }} }}");
+    let change_all = format!(
+        "DELETE {{ GRAPH <{graph}> {{ ?s sh:pattern ?p }} }}
+         INSERT {{ GRAPH <{graph}> {{ ?s sh:pattern ?q }} }}
+         WHERE {{ GRAPH <{graph}> {{ ?s sh:pattern ?p }}
+                  BIND(CONCAT(STRBEFORE(?p, \"15\"), \"14\", STRAFTER(?p, \"15\")) AS ?q) }}"
+    );
+    for (write, old, accepted) in [
+        (&take_one, violated.as_str(), true),
+        (&change_all, violated.as_str(), false),
+        (&change_all, "", true),
+    ] {
+        let pipeline = pipeline_with(StoreConfig {
+            shacl_gate: ShaclGate::Enforce(GateSeverity::Violation),
+            total_query_memory_bytes: 32 << 20,
+            ..StoreConfig::in_memory()
+        });
+        load_shapes(&pipeline, &format!("{patterns}{old}"));
+        let written = update(&pipeline, write);
+        let for_memory = matches!(&written, Err(MutationError::Store { source, .. }) if source.is_memory_limit());
+        assert_eq!(
+            (written.is_ok(), for_memory),
+            (accepted, !accepted),
+            "{write}, {old}: {written:?}"
+        );
+    }
+}
+
 /// Spec: a report that fits the write's envelope can still have
 /// results omitted if their refusal text cannot fit alongside it.
 #[test]

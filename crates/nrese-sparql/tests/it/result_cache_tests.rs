@@ -115,6 +115,60 @@ fn a_part_whose_key_has_no_room_is_answered_as_without_the_cache() {
     assert_eq!((rows.map(|rows| rows.len()), refused), (Some(1), false));
 }
 
+/// Spec: a query stopped in the middle of a filter leaves no short result behind: who asks the
+/// same next gets every row. Each row has a pattern of its own, so the stop finds the filter
+/// between two of them.
+#[test]
+fn a_query_stopped_inside_a_filter_publishes_no_short_result() {
+    const ROWS: usize = 4000;
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let mut tx = engine.transaction();
+    for i in 0..ROWS {
+        let value = nrese_rdf::Literal::new_simple_literal(format!("v{i}"));
+        let subject = ex(&format!("s{i}"));
+        tx.insert(Quad::new(subject, ex("p"), value, GraphName::DefaultGraph).as_ref());
+    }
+    tx.commit().unwrap();
+    let query = parse(&format!(
+        "SELECT ?s WHERE {{ ?s <{EX}p> ?v FILTER REGEX(?v, CONCAT(\"^\", ?v, \"$\")) }}"
+    ));
+    let snapshot = engine.snapshot();
+    let cache = Arc::new(ResultCache::new(64 << 20).admitting_all());
+    let ask = |resources| {
+        let options = QueryOptions {
+            resources,
+            ..with_cache(&cache, ReadModel::default())
+        };
+        match evaluate_query(&snapshot, &query, &options)? {
+            QueryResults::Solutions(rows) => rows.collect::<Result<Vec<_>, _>>(),
+            _ => panic!("a SELECT"),
+        }
+    };
+    let token = nrese_sparql::CancellationToken::new();
+    let memory = nrese_exec::Envelope::new(None, None);
+    let stopped = std::thread::scope(|threads| {
+        threads.spawn(|| {
+            // More than its rows take: patterns are being built.
+            while memory.peak() < 1 << 20 {
+                std::thread::yield_now();
+            }
+            token.cancel();
+        });
+        ask(nrese_sparql::Resources {
+            memory: memory.clone(),
+            cancellation: Some(token.clone()),
+            ..nrese_sparql::Resources::default()
+        })
+    });
+    assert!(
+        matches!(stopped, Err(nrese_sparql::QueryEvaluationError::Cancelled)),
+        "stopped too late: {:?} rows",
+        stopped.map(|rows| rows.len())
+    );
+    let again = ask(nrese_sparql::Resources::default()).map(|rows| rows.len());
+    assert!(matches!(again, Ok(ROWS)), "{again:?}");
+}
+
 #[test]
 fn answers_with_the_cache_equal_answers_without_it_over_random_commits() {
     let mut rng = Rng::seeded(20_261_006);

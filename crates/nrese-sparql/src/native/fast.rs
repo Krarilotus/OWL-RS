@@ -564,6 +564,7 @@ impl Fast {
                 Err(undecided) => undecided,
             },
             Self::Regex(v, str, regex) => match stored(v) {
+                Ok(_) if evaluator.stopped() => Tri::Error,
                 Ok(id) => on_text(id, *str, view, |text| regex.is_match(text)),
                 Err(undecided) => undecided,
             },

@@ -223,7 +223,7 @@ impl Equivalent<Written> for Asked<'_> {
 }
 
 /// The patterns of one request, each built once.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct Patterns {
     /// `None`: nobody pays (an evaluator outside a request).
     budget: Option<Arc<Budget>>,
@@ -247,27 +247,29 @@ impl Patterns {
         }
     }
 
+    /// Whether the request is stopped: it is asked for each pattern, built or not.
+    pub(super) fn stopped(&self) -> bool {
+        let token = self.cancellation.as_ref();
+        token.is_some_and(CancellationToken::is_cancelled)
+    }
+
     /// The pattern `text` with `flags` (XPath's: i, s, m, x, and q, the text is a literal
     /// string: with it only i still applies, F&O 3.1 §5.6.1); `capture`: its groups are asked
-    /// for. One is built at a time, and none for a request that is stopped.
+    /// for. One is built at a time, and a request that is stopped gets none.
     pub fn get(
         &self,
         text: &str,
         flags: &str,
         capture: bool,
     ) -> Result<Arc<Pattern>, PatternError> {
+        if self.stopped() {
+            return Err(PatternError::Stopped);
+        }
         let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(known) = known.get(&Asked(text, flags, capture)) {
             return known
                 .as_ref()
                 .map_or(Err(PatternError::Invalid), |p| Ok(Arc::clone(p)));
-        }
-        let stopped = || {
-            let token = self.cancellation.as_ref();
-            token.is_some_and(CancellationToken::is_cancelled)
-        };
-        if stopped() {
-            return Err(PatternError::Stopped);
         }
         let budget = match &self.budget {
             Some(budget) => Arc::clone(budget),
@@ -286,7 +288,7 @@ impl Patterns {
         let mut held = Reservation::new(budget);
         held.charge(ceiling).map_err(PatternError::Memory)?;
         let written = || (text.to_owned(), flags.to_owned(), capture);
-        match compile(text, flags, capture, &stopped, held, kept) {
+        match compile(text, flags, capture, &|| self.stopped(), held, kept) {
             Ok(pattern) => {
                 let pattern = Arc::new(pattern);
                 known.insert(written(), Ok(Arc::clone(&pattern)));

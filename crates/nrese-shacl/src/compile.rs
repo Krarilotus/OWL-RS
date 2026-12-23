@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::str::FromStr;
+use std::sync::Arc;
 
 use nrese_engine::{GraphSelector, TermId, TermKind};
 use nrese_rdf::{Term, Variable};
@@ -97,21 +98,21 @@ pub fn compile_within<V: ReadView>(
     shapes_graph: Selection,
     resources: &Resources,
 ) -> Result<Result<Shapes, Vec<ShapeError>>, QueryEvaluationError> {
-    let mut refused = None;
-    let compiled = compile_until(view, shapes_graph, resources, &mut refused);
-    match refused {
-        Some(refused) => Err(QueryEvaluationError::MemoryLimit(refused)),
-        None => compiled.ok_or(QueryEvaluationError::Cancelled),
-    }
+    compile_with(
+        view,
+        shapes_graph,
+        Arc::new(Patterns::of(resources)),
+        resources,
+    )
 }
 
-/// [`compile_within`], `None` if cancelled; `refused`: the memory a pattern didn't get.
-fn compile_until<V: ReadView>(
+/// [`compile_within`], with the patterns of `patterns`.
+pub(crate) fn compile_with<V: ReadView>(
     view: &V,
     shapes_graph: Selection,
+    patterns: Arc<Patterns>,
     resources: &Resources,
-    refused: &mut Option<nrese_exec::BudgetExceeded>,
-) -> Option<Result<Shapes, Vec<ShapeError>>> {
+) -> Result<Result<Shapes, Vec<ShapeError>>, QueryEvaluationError> {
     let cancellation = resources.cancellation.as_ref();
     let graph = GraphView::new(view, shapes_graph).with_cancellation(cancellation);
     let mut compiler = Compiler {
@@ -126,8 +127,8 @@ fn compile_until<V: ReadView>(
         may_have_cycles: false,
         errors: Vec::new(),
         components: Vec::new(),
-        patterns: Patterns::of(resources),
-        refused,
+        patterns,
+        refused: None,
     };
     compiler.components = compiler.discover_components();
     let mut roots: BTreeSet<TermId> = BTreeSet::new();
@@ -144,14 +145,18 @@ fn compile_until<V: ReadView>(
     for class in ["NodeShape", "PropertyShape"] {
         roots.extend(compiler.instances(&format!("{SH}{class}")));
     }
-    compiler.compile_shapes(roots)?;
+    let compiled = compiler.compile_shapes(roots);
+    if let Some(refused) = compiler.refused {
+        return Err(QueryEvaluationError::MemoryLimit(refused));
+    }
+    compiled.ok_or(QueryEvaluationError::Cancelled)?;
     // Any triple with `sh:entailment` in the shapes graph, whatever its subject (SHACL §1.5).
     let entailments = compiler
         .sh("entailment")
         .map(|predicate| compiler.graph.objects_of(predicate))
         .unwrap_or_default();
     if compiler.graph.cancelled() {
-        None
+        Err(QueryEvaluationError::Cancelled)
     } else if compiler.errors.is_empty() {
         let mut shapes = Shapes {
             shapes: compiler.shapes,
@@ -162,13 +167,15 @@ fn compile_until<V: ReadView>(
             },
             entailments,
             has_cycles: false,
+            patterns: compiler.patterns,
         };
         if compiler.may_have_cycles {
-            shapes.has_cycles = active_cycles(&shapes, cancellation)?;
+            shapes.has_cycles =
+                active_cycles(&shapes, cancellation).ok_or(QueryEvaluationError::Cancelled)?;
         }
-        Some(Ok(shapes))
+        Ok(Ok(shapes))
     } else {
-        Some(Err(compiler.errors))
+        Ok(Err(compiler.errors))
     }
 }
 
@@ -233,8 +240,9 @@ struct Compiler<'a, V: ReadView> {
     errors: Vec<ShapeError>,
     /// The shapes graph's SPARQL-based constraint components.
     components: Vec<ComponentDef>,
-    patterns: Patterns,
-    refused: &'a mut Option<nrese_exec::BudgetExceeded>,
+    patterns: Arc<Patterns>,
+    /// The memory a pattern didn't get: nothing more is compiled.
+    refused: Option<nrese_exec::BudgetExceeded>,
 }
 
 #[derive(Clone, Copy)]
@@ -457,8 +465,8 @@ impl<V: ReadView> Compiler<'_, V> {
         shape
     }
 
-    /// Fills every shape reachable from `roots`, or `None` if cancelled. Errors come in the
-    /// order the shapes are first visited.
+    /// Fills every shape reachable from `roots`, or `None` if cancelled or refused memory.
+    /// Errors come in the order the shapes are first visited.
     fn compile_shapes(&mut self, roots: BTreeSet<TermId>) -> Option<()> {
         // References start as interned slots. Visit them one at a time so a child can
         // reach a pending sibling before the parent does, then replace each with its number.
@@ -469,7 +477,7 @@ impl<V: ReadView> Compiler<'_, V> {
             if self.numbering[root].is_some() {
                 continue;
             }
-            if self.graph.cancelled() {
+            if self.stopped() {
                 return None;
             }
             stack.push(self.fill_shape(root, &mut next));
@@ -491,7 +499,7 @@ impl<V: ReadView> Compiler<'_, V> {
                 } else {
                     *reference = next;
                     // A walk cut short leaves slots unvisited: nothing of it is kept.
-                    if self.graph.cancelled() {
+                    if self.stopped() {
                         return None;
                     }
                     stack.push(self.fill_shape(child, &mut next));
@@ -502,6 +510,10 @@ impl<V: ReadView> Compiler<'_, V> {
             self.reorder_shapes();
         }
         Some(())
+    }
+
+    fn stopped(&self) -> bool {
+        self.refused.is_some() || self.graph.cancelled()
     }
 
     /// Puts the interned slots into the depth-first order used by their references.
@@ -687,7 +699,7 @@ impl<V: ReadView> Compiler<'_, V> {
                 .and_then(|pattern| self.patterns.get(pattern.value(), &flags, false));
             match regex {
                 Ok(regex) => out.push(Constraint::Pattern(regex)),
-                Err(PatternError::Memory(refused)) => *self.refused = Some(refused),
+                Err(PatternError::Memory(refused)) => self.refused = Some(refused),
                 Err(error) => self.error(node, format!("sh:pattern {error}")),
             }
         }
