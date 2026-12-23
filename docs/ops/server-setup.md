@@ -286,12 +286,23 @@ setting) they lock its data directory, so they fail while another process has it
 default in-memory mode they open an empty store and read nothing of the directory, so set the
 mode for them as for the server.
 
+<a id="what-an-open-writes"></a>Each of them can write to the directory as it opens it, also one that only reads:
+
+- The file [`store.role`](#store-role), where there is none.
+- The statements of the file in `store.ontology_path`, if one is set, that the store doesn't hold
+  yet. The next start or `query` then derives the inferences again.
+- `load` and `query`, like the server, bring a store of an earlier version to the new format. **So the
+  first `query` on such a store upgrades it, and earlier versions can't open it after that**
+  ([upgrading](#upgrading)). `backup` and `print-query` leave a store in the format it has.
+
+A read replica's store gets neither the ontology nor the new format.
+
 | Command | Arguments and options (defaults) | What it does | Fails when |
 |---|---|---|---|
 | (none) | | *store*. Opens the store, brings the inferred statements up to date, then serves HTTP on `server.bind_address` until SIGTERM or SIGINT ([stopping](#stopping)) | the configuration is invalid; the directory is locked; the address can't be bound ([`failed to bind`](#err-failed-to-bind)); reasoning at start fails |
 | `load` | `FILE...` (format by extension); `--replace` (default: add); `--graph IRI` (triple formats; default: the default graph); `--strict` or `--quarantine` (older `--skip-errors`; default: `store.invalid_statements`) | *store*. Commits the files' statements, then, with reasoning on, derives the inferences again, and prepares the planner's statistics ([loading data](#loading-data)) | no file; a file can't be read or parsed (with `--strict`: any bad statement); the data is inconsistent under the ruleset (exit `1`, the data stays loaded, and the server starts in quarantine) |
-| `query` | `QUERY` or `--file FILE`; `--format` `json`, `xml`, `csv`, `tsv`, or for CONSTRUCT and DESCRIBE `nt`, `ttl`, `nq`, `trig`, `rdf`, `jsonld` (default JSON, N-Triples) | *store*. Answers one query over every graph, to standard output | both or neither of `QUERY` and `--file`; an unknown format; the query doesn't parse or fails |
-| `print-query` | `QUERY` or `--file FILE`; `--form paths\|values` (default `paths`); `--schema FILE` (repeatable; default: the configured store) | *store* without `--schema`. Prints the query as plain SPARQL 1.1. Changes nothing | exit `2`: it can't be written exactly, with the reasons on standard error. Exit `1`: both or neither of `QUERY` and `--file`; another `--form`; the query doesn't parse; without `--schema`, the directory is locked |
+| `query` | `QUERY` or `--file FILE`; `--format` `json`, `xml`, `csv`, `tsv`, or for CONSTRUCT and DESCRIBE `nt`, `ttl`, `nq`, `trig`, `rdf`, `jsonld` (default JSON, N-Triples) | *store*. Answers one query over every graph, to standard output. The first one on a store of an earlier version [upgrades](#upgrading) it, with no way back | both or neither of `QUERY` and `--file`; an unknown format; the query doesn't parse or fails |
+| `print-query` | `QUERY` or `--file FILE`; `--form paths\|values` (default `paths`); `--schema FILE` (repeatable; default: the configured store) | *store* without `--schema`. Prints the query as plain SPARQL 1.1. Upgrades no store, but [opening it can write](#what-an-open-writes) | exit `2`: it can't be written exactly, with the reasons on standard error. Exit `1`: both or neither of `QUERY` and `--file`; another `--form`; the query doesn't parse; without `--schema`, the directory is locked |
 | `convert` | `INPUT OUTPUT` (formats by extension) | Writes `OUTPUT` from `INPUT`, without a store | not two files; an unknown extension; a named graph in a format without graphs |
 | `check-config` | | Validates the configuration and prints the main settings in effect, a `cpu:` line and `configuration is valid` ([what it prints](config-reference.md#validation)) | the configuration is invalid: it names the setting and the reason |
 | `config-schema` | | Prints the JSON Schema of the configuration file | |
@@ -301,7 +312,8 @@ mode for them as for the server.
 | `prune-archive` | `REVISION` | Removes the segments in `wal-archive/` whose records all come before `REVISION`. Safe while the server runs | no revision, or not a number |
 
 `query` first brings the inferred statements up to date, as a start does, and derives them again
-if the rules changed since. It writes them, so it may change the store's files, not its data.
+if the rules changed since. It writes them, so it may change the store's files. The stored
+statements change only by [what the open writes](#what-an-open-writes).
 `print-query` reads the asserted statements alone and brings nothing up to date.
 
 `print-query` writes a query that a store without reasoning, holding the same statements,
