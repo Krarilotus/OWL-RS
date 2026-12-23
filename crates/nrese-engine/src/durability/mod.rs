@@ -760,6 +760,16 @@ fn replay(
     (policy, compaction_memory): (&CompactionPolicy, Option<u64>),
     record: &CommitRecord,
 ) -> EngineResult<()> {
+    // Refuses only what the runs below couldn't count. A right log of any version passes: a
+    // commit logs as deleted only statements its stack held.
+    let held = [version.asserted.len(), version.inferred.len()];
+    if record.counts_after(held).is_none() {
+        let (at, before) = (record.revision, version.revision);
+        return Err(EngineError::Corruption(format!(
+            "log record {at} deletes more statements than there are. A read replica starts again \
+             from an empty data directory; restore another store with --until-revision {before}"
+        )));
+    }
     for (offset, key) in record.keys.iter().enumerate() {
         dictionary.restore_key(record.dictionary_start + offset as u64, key)?;
     }
