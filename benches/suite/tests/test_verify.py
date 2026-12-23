@@ -497,12 +497,12 @@ class OwnTarget(unittest.TestCase):
 
     def test_its_sweep_goes_by_age_alone_whatever_the_cache_holds(self):
         """Spec (23 Dec 2026): /verify holds the push lane's lock, so that lane's target is idle while it sweeps,
-        and the tools beside it may be in use by a job without the lock. Over budget it removes none of them used a
-        day ago: a target has a budget of its own, a tool relieves nothing. Unused for 15 days they go. The host's
-        budget is 100 GB."""
+        and the tools beside it may be in use by a job without the lock. Over budget it removes none of them for
+        that: a target has a budget of its own, a tool relieves nothing. A target and a Python go after 14 days
+        unused, a binary after 7. The host's budget is 100 GB."""
         repo, day = self.commit("a"), 86400
-        for name, days in (("target-gate-1.98.1", 1), ("target-gate-1.97.0", 15), ("bin-0123456789ab", 1),
-                           ("bin-ba9876543210", 15), ("py-0123456789ab", 1), ("py-ba9876543210", 15)):
+        for name, days in (("target-gate-1.98.1", 8), ("target-gate-1.97.0", 15), ("bin-0123456789ab", 1),
+                           ("bin-ba9876543210", 8), ("py-0123456789ab", 8), ("py-ba9876543210", 15)):
             (self.cache / name).mkdir(parents=True)
             (self.cache / name / ".last-used").write_text(str(time.time() - days * day))
         (self.cache / "quick" / "target-quick-1.98.1").mkdir(parents=True)  # quick's lane, not its own to sweep

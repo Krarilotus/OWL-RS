@@ -191,14 +191,14 @@ def mib(path):
 
 # The contract's sweep, as gate-job.sh runs it:
 # never what this build uses (its binary; it builds outside the cache); wt, bin, rustup and cargo
-# match none of the patterns. The gates' legacy wt/target (an older gate tree's Miri build in the
-# worktree) is an entry too, as they sweep it.
+# match none of the patterns, and node-* is left to the gates. The gates' legacy wt/target (an older
+# gate tree's Miri build in the worktree) is an entry too, as they sweep it.
 kept = {binary_dir}
 candidates = [p for pattern in ("bin-*", "target-*", "py-*") for p in glob.glob(os.path.join(cache, pattern))]
 candidates.append(os.path.join(cache, "wt", "target"))
 entries = [p for p in candidates if os.path.isdir(p) and p not in kept]
 before, removed = size(cache), []
-for path in sorted(entries, key=last_used):  # least recently used first
+for path in entries:
     used = last_used(path)
     days = 7 if os.path.basename(path).startswith("bin-") else 14
     if now - used > days * 86400:

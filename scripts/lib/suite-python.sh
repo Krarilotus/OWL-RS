@@ -24,7 +24,7 @@
 # place whole (suite_python_entry): a job that finds one there as it must be uses it without the
 # lock, and under the lock no other job's build is live, so what a killed job left (a
 # `.partial-*`, or one not as it must be) goes there, and one as it must be is never removed. Whoever asks
-# for one there marks it as used first (.last-used), a gate or not: the gates' sweep takes them by age.
+# for one marks it as used (.last-used), a gate or not: the gates' sweep takes them by age.
 # Without the host's venv module's pip (Debian's python3-venv), pip comes
 # from its own bootstrap, into that environment only.
 
@@ -60,14 +60,28 @@ EOF
 # ENTRY CHECK MAKE [ARG...]: what `CHECK ENTRY ARG...` prints once it passes, ENTRY (a directory of
 # the cache) made first where it doesn't: under the cache's lock, where CHECK runs again (another
 # job may have made it meanwhile), ENTRY and what killed jobs left of it (ENTRY.partial-*) go,
-# `MAKE PART ARG...` makes it aside, and it is moved into place whole once CHECK passes on PART.
+# `MAKE PART ARG...` makes it aside, and it is moved into place whole once CHECK passes on PART. One there is
+# marked as used before it is checked; it isn't handed out if it can't be. Tried twice: a job that makes ENTRY
+# again clears the first try's file with the rest.
 suite_python_entry() {
   local entry=$1 check=$2
-  [ ! -d "$entry" ] || echo "$EPOCHSECONDS" > "$entry/.last-used"
+  if [ -d "$entry" ] && ! suite_python_mark "$entry" && ! suite_python_mark "$entry" && [ -d "$entry" ]; then
+    echo "$entry can't be marked as used: not handed out" >&2
+    return 1
+  fi
   "$check" "$entry" "${@:4}" && return
   mkdir -p "${entry%/*}" || return 1
   ns_locked "${entry%/*}/py.lock" suite_python_made "$@" || return 1
   "$check" "$entry" "${@:4}" || { echo "$entry: not as it must be once made" >&2; return 1; }
+}
+
+# DIR: DIR marked as used now. The mark is written beside DIR and moved in, so whoever reads it finds it whole.
+suite_python_mark() {
+  local mark
+  mark=$(mktemp "$1.partial-XXXXXX") || return 1
+  echo "$EPOCHSECONDS" > "$mark" && mv -fT -- "$mark" "$1/.last-used" 2> /dev/null && return
+  rm -f -- "$mark"
+  return 1
 }
 
 # ENTRY CHECK MAKE [ARG...], under the cache's lock.
@@ -77,7 +91,7 @@ suite_python_made() {
   "$check" "$entry" "$@" > /dev/null && return
   rm -rf -- "${entry:?}" "${entry:?}".partial-*
   part=$(mktemp -d "$entry.partial-XXXXXX") || return 1
-  if "$make" "$part" "$@" && "$check" "$part" "$@" > /dev/null; then
+  if "$make" "$part" "$@" && "$check" "$part" "$@" > /dev/null && suite_python_mark "$part"; then
     mv -T -- "$part" "$entry" && return
   fi
   rm -rf -- "$part"
