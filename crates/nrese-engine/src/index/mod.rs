@@ -1420,13 +1420,30 @@ impl ColumnScan<'_> {
     }
 
     /// Appends each component's values to the matching vector of `out`, which grows by
-    /// exactly [`Self::rows`]: the capacity a caller charged for them.
-    pub(crate) fn decode(&self, out: &mut [Vec<u64>]) {
-        if let Some(keys) = self.keys {
-            keys.decode_columns(self.start, self.end, &self.positions, out);
-            #[cfg(any(test, all(feature = "witness", debug_assertions)))]
-            crate::witness::add(crate::witness::Site::ColumnRows, self.rows() as u64);
+    /// exactly [`Self::rows`]: the capacity a caller charged for them. `stop` is asked before
+    /// each piece of `POLL_UNITS` rows; stopped, `out` is cut short and no answer.
+    pub(crate) fn decode(
+        &self,
+        out: &mut [Vec<u64>],
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(), PartStop> {
+        let Some(keys) = self.keys else {
+            return Ok(());
+        };
+        for column in out.iter_mut() {
+            column.reserve_exact(self.rows());
         }
+        let piece = nrese_exec::POLL_UNITS as usize;
+        for start in (self.start..self.end).step_by(piece) {
+            if stop() {
+                return Err(PartStop::Cancelled);
+            }
+            let end = self.end.min(start + piece);
+            keys.decode_columns(start, end, &self.positions, out);
+            #[cfg(any(test, all(feature = "witness", debug_assertions)))]
+            crate::witness::add(crate::witness::Site::ColumnRows, (end - start) as u64);
+        }
+        Ok(())
     }
 }
 

@@ -2427,25 +2427,22 @@ impl Snapshot {
         let merged = if scans.len() > 1 { bytes(rows) } else { 0 };
         let mut held = nrese_exec::Reservation::new(budget);
         held.charge(bytes(rows).saturating_add(merged))?;
-        if stop() {
-            return Err(PartStop::Cancelled);
-        }
         // Declared after `held`: freed before their charge is released.
         let mut parts: Vec<Vec<Vec<u64>>> = scans
             .iter()
             .map(|scan| {
                 let mut out = vec![Vec::new(); width];
-                scan.decode(&mut out);
-                out
+                scan.decode(&mut out, stop)?;
+                Ok(out)
             })
-            .collect();
+            .collect::<Result<_, PartStop>>()?;
         let columns = match parts.len() {
             0 => vec![Vec::new(); width],
             1 => parts.pop().expect("one part"),
             _ => {
                 let right = parts.pop().expect("two parts");
                 let left = parts.pop().expect("two parts");
-                merge_columns(left, right, permutation, components)
+                merge_columns(left, right, permutation, components, stop)?
             }
         };
         held.resize(columns_bytes(&columns))?;
@@ -3138,12 +3135,14 @@ fn columns_bytes(columns: &[Vec<u64>]) -> usize {
 
 /// Two column sets (`components` of quads), each sorted in `permutation`'s order, merged
 /// into one in that order: rows compared on the components by their place in the order.
+/// `stop` is asked every `POLL_UNITS` rows.
 fn merge_columns(
     left: Vec<Vec<u64>>,
     right: Vec<Vec<u64>>,
     permutation: Permutation,
     components: &[usize],
-) -> Vec<Vec<u64>> {
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Result<Vec<Vec<u64>>, PartStop> {
     let order = permutation.order();
     let mut keys: Vec<usize> = (0..components.len()).collect();
     keys.sort_by_key(|&c| order.iter().position(|&o| o == components[c]));
@@ -3160,6 +3159,9 @@ fn merge_columns(
     };
     let (mut i, mut j) = (0, 0);
     while i < n || j < m {
+        if (i + j).is_multiple_of(nrese_exec::POLL_UNITS as usize) && stop() {
+            return Err(PartStop::Cancelled);
+        }
         let from_left = j == m || (i < n && less(i, j));
         #[cfg(any(test, all(feature = "witness", debug_assertions)))]
         crate::witness::add(crate::witness::Site::ColumnRows, 1);
@@ -3172,7 +3174,7 @@ fn merge_columns(
             j += 1;
         }
     }
-    out
+    Ok(out)
 }
 
 /// The stored scan's work an upper bound reads before it bounds the stored matches by their
