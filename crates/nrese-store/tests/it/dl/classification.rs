@@ -625,6 +625,60 @@ fn an_irregular_el_ontology_beside_a_datatype_in_doubt_keeps_the_el_answer() {
     assert_eq!(nothing.consistency.as_str(), "inconsistent");
 }
 
+/// Of a name used as two kinds (*OWL 2 Structural Specification* §5.8.1) the engines read one:
+/// a property with literals and individuals, and no declaration; a class also declared a
+/// datatype. Both reports list what the engines find, told `unsound` for the reason that names
+/// it, and say of no such store that it is consistent or not. Where the engines find no model,
+/// nothing is listed. The EL classifier, which reads one name too, doesn't answer.
+#[test]
+fn the_reports_list_what_is_found_beside_a_name_of_two_kinds() {
+    const HIERARCHY: &str = ":A rdfs:subClassOf :B . :B rdfs:subClassOf :C ,
+         [ owl:unionOf ( :D :E ) ] . :D rdfs:subClassOf :F . :E rdfs:subClassOf :F . :a a :A .";
+    let both_ways = r#":r rdfs:domain :C . :a :r "x" . :a :r :b ."#;
+    let clash = format!("{both_ways} :A owl:disjointWith :D , :E .");
+    let pairs = ["AB", "AC", "AF", "BC", "BF", "DF", "EF"]
+        .map(|p| (format!("{EX}{}", &p[..1]), format!("{EX}{}", &p[1..])))
+        .to_vec();
+    let types = ["A", "B", "C", "F"].map(|c| format!("{EX}{c}")).to_vec();
+    let mut wrong = Vec::new();
+    for (kinds, named, listed) in [
+        (both_ways, "example.com/r", true),
+        (":C a rdfs:Datatype .", "example.com/C", true),
+        (clash.as_str(), "example.com/r", false),
+    ] {
+        let dl = pipeline_without_gate();
+        insert(&dl, &format!("{HIERARCHY} {kinds}")).expect("a commit");
+        let classes = dl
+            .store()
+            .classify(&ReadScope::All)
+            .expect("classification");
+        let real = dl.store().realise(&ReadScope::All).expect("realisation");
+        let of_a = real.types.iter().find(|(a, _)| *a == format!("{EX}a"));
+        let of_a = of_a.map_or_else(Vec::new, |(_, types)| types.clone());
+        let (pairs, types) = match listed {
+            true => (pairs.clone(), types.clone()),
+            false => (Vec::new(), Vec::new()),
+        };
+        if classes.subsumptions != pairs || of_a != types {
+            wrong.push(format!("{kinds}: {:?}, {of_a:?}", classes.subsumptions));
+        }
+        for (claim, verdict) in [
+            (&classes.claim, &classes.consistency),
+            (&real.claim, &real.consistency),
+        ] {
+            let names = claim.reasons.iter().any(|r| r.text.contains(named));
+            if claim.as_str() != "unsound" || verdict.as_str() != "unknown" || !names {
+                wrong.push(format!("{kinds}: {verdict:?}, {:?}", claim.reasons));
+            }
+        }
+    }
+    let by_el = irregular(":C a rdfs:Datatype .");
+    if by_el.engine == "el" || by_el.claim.as_str() != "unsound" {
+        wrong.push(format!("{}, {:?}", by_el.engine, by_el.claim.reasons));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Structural Specification §11.2 rejects the hierarchy, while EL++ completion
 /// proves the subsumptions without a regular role order.
 #[test]
