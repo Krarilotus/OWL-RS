@@ -2483,7 +2483,7 @@
     },
     "/api/v1/access/import": {
       "post": {
-        "operationId": "import",
+        "operationId": "access_import",
         "parameters": [
           {
             "description": "Why (required)",
@@ -2634,6 +2634,9 @@
             },
             "description": "Too many failed logins"
           },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
+          },
           "503": {
             "content": {
               "application/problem+json": {
@@ -2690,6 +2693,9 @@
               }
             },
             "description": "No such session"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
           }
         },
         "security": [
@@ -3866,7 +3872,7 @@
     },
     "/api/v1/draft-check/capabilities": {
       "get": {
-        "operationId": "capabilities",
+        "operationId": "draft_check_capabilities",
         "responses": {
           "200": {
             "content": {
@@ -4135,6 +4141,9 @@
               }
             },
             "description": "The OpenAPI description"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerFault"
           }
         },
         "security": [
@@ -4417,7 +4426,7 @@
     },
     "/api/v1/replication/image": {
       "get": {
-        "operationId": "image",
+        "operationId": "replication_image",
         "responses": {
           "200": {
             "content": {
@@ -8086,7 +8095,8 @@
     },
     "/api/v1/repositories/{id}/sessions/{session}/data": {
       "delete": {
-        "operationId": "session_data",
+        "description": "RDF data to remove at the commit.",
+        "operationId": "session_data_delete",
         "parameters": [
           {
             "description": "The repository's id (`nrese` is the default one)",
@@ -8118,11 +8128,11 @@
         ],
         "requestBody": {
           "$ref": "#/components/requestBodies/RdfDocument",
-          "description": "The statements, as RDF"
+          "description": "The statements to remove, as RDF"
         },
         "responses": {
           "204": {
-            "description": "Collected: read, and added (`POST`) or removed (`DELETE`), at the commit"
+            "description": "Collected: read and removed at the commit"
           },
           "400": {
             "content": {
@@ -8188,13 +8198,13 @@
             }
           }
         },
-        "summary": "RDF data to add (`POST`) or remove (`DELETE`) at the commit: into the graph `graph`\nif given (an IRI), else into the graphs the data names.",
         "tags": [
           "sessions"
         ]
       },
       "post": {
-        "operationId": "session_data",
+        "description": "RDF data to add at the commit.",
+        "operationId": "session_data_post",
         "parameters": [
           {
             "description": "The repository's id (`nrese` is the default one)",
@@ -8226,11 +8236,11 @@
         ],
         "requestBody": {
           "$ref": "#/components/requestBodies/RdfDocument",
-          "description": "The statements, as RDF"
+          "description": "The statements to add, as RDF"
         },
         "responses": {
           "204": {
-            "description": "Collected: read, and added (`POST`) or removed (`DELETE`), at the commit"
+            "description": "Collected: read and added at the commit"
           },
           "400": {
             "content": {
@@ -8296,7 +8306,6 @@
             }
           }
         },
-        "summary": "RDF data to add (`POST`) or remove (`DELETE`) at the commit: into the graph `graph`\nif given (an IRI), else into the graphs the data names.",
         "tags": [
           "sessions"
         ]

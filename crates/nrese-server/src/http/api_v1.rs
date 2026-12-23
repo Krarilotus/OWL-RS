@@ -325,15 +325,9 @@ pub async fn session_update(
     )
 }
 
-#[utoipa::path(method(post, delete), path = "/api/v1/repositories/{id}/sessions/{session}/data", tag = "sessions",
-    params(("id" = String, Path, description = "The repository's id (`nrese` is the default one)"), ("session" = String, Path, description = "The session's id"), ("graph" = Option<String>, Query, description = "The graph (an IRI); else the graphs the data names")),
-    request_body(content = crate::http::openapi::RdfDocument, description = "The statements, as RDF"),
-    responses((status = 204, description = "Collected: read, and added (`POST`) or removed (`DELETE`), at the commit"),
-        (status = 400, description = "`graph` isn't an IRI", body = crate::http::openapi::Problem), (status = 404, description = crate::http::openapi::NO_SESSION, body = crate::http::openapi::Problem),
-        (status = 415, description = crate::http::openapi::NOT_RDF, body = crate::http::openapi::Problem),
-        (status = 503, description = "No room in the memory queries and sessions share; the operations collected so far are kept", body = crate::http::openapi::Problem, headers(("Retry-After")))))]
 /// RDF data to add (`POST`) or remove (`DELETE`) at the commit: into the graph `graph`
-/// if given (an IRI), else into the graphs the data names.
+/// if given (an IRI), else into the graphs the data names (described in
+/// [`super::openapi`], each method by itself).
 pub async fn session_data(
     authenticated: crate::auth::Authenticated,
     Repository(state): Repository,

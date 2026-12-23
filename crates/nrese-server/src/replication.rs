@@ -359,7 +359,7 @@ pub async fn log(
     Ok(response)
 }
 
-#[utoipa::path(get, path = "/api/v1/replication/image", tag = "replication",
+#[utoipa::path(get, path = "/api/v1/replication/image", operation_id = "replication_image", tag = "replication",
     responses((status = 200, description = "An image of the latest revision (a checkpoint file)", content(("application/octet-stream")), headers(("x-nrese-image-manifest"))),
         (status = 404, description = "This server isn't a primary", body = crate::http::openapi::Problem),
         (status = 409, description = "A compact primary serves no replica", body = crate::http::openapi::Problem)))]

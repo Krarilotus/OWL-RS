@@ -112,9 +112,9 @@ const SHARED: [(&str, &str, &str); 8] = [
 
 /// Whether `operation` can answer `status`, one of [`SHARED`], whatever it does.
 ///
-/// An operation open to anyone says so (`security(())`) and lists its own. Any other passes
-/// the login (`super::authentication`), then the access check and the rate limit
-/// (`AppState::authorize`), and any of them can meet a fault or a full server. The parameter
+/// Any can meet a fault. An operation open to anyone says so (`security(())`) and lists its
+/// own answers besides. Any other passes the login (`super::authentication`), then the access
+/// check and the rate limit (`AppState::authorize`), and can meet a full server. The parameter
 /// `id` names a repository, which may not exist. A body may come too slowly
 /// (`super::authentication`), or be too large (`policy.limits`, `crate::app`).
 fn gives(operation: &Operation, status: &str) -> bool {
@@ -125,6 +125,7 @@ fn gives(operation: &Operation, status: &str) -> bool {
         "404" => parameters.any(|p| matches!(p, RefOr::T(p) if p.name == "id")),
         "408" => login && body,
         "413" => body,
+        "500" => true,
         _ => login,
     }
 }
@@ -782,6 +783,25 @@ protocol!(data_delete, delete, path = "/api/v1/repositories/{id}/data", tag = "d
         (status = 404, description = "No such named graph, or no such repository", body = Problem),
         (status = 408, description = "Timed out (`budgets.graph_write_timeout`); nothing committed", body = Problem),
         (status = 409, description = SHAPES_UNUSABLE, body = Problem)));
+// RDF for a session's commit, by one handler for both methods.
+protocol!(session_data_post, post, path = "/api/v1/repositories/{id}/sessions/{session}/data", tag = "sessions",
+    description = "RDF data to add at the commit.",
+    params(("id" = String, Path, description = ID), ("session" = String, Path, description = SESSION),
+        ("graph" = Option<String>, Query, description = "The graph (an IRI); else the graphs the data names")),
+    request_body(content = RdfDocument, description = "The statements to add, as RDF"),
+    responses((status = 204, description = "Collected: read and added at the commit"),
+        (status = 400, description = "`graph` isn't an IRI", body = Problem), (status = 404, description = NO_SESSION, body = Problem),
+        (status = 415, description = NOT_RDF, body = Problem),
+        (status = 503, description = "No room in the memory queries and sessions share; the operations collected so far are kept", body = Problem, headers(("Retry-After")))));
+protocol!(session_data_delete, delete, path = "/api/v1/repositories/{id}/sessions/{session}/data", tag = "sessions",
+    description = "RDF data to remove at the commit.",
+    params(("id" = String, Path, description = ID), ("session" = String, Path, description = SESSION),
+        ("graph" = Option<String>, Query, description = "The graph (an IRI); else the graphs the data names")),
+    request_body(content = RdfDocument, description = "The statements to remove, as RDF"),
+    responses((status = 204, description = "Collected: read and removed at the commit"),
+        (status = 400, description = "`graph` isn't an IRI", body = Problem), (status = 404, description = NO_SESSION, body = Problem),
+        (status = 415, description = NOT_RDF, body = Problem),
+        (status = 503, description = "No room in the memory queries and sessions share; the operations collected so far are kept", body = Problem, headers(("Retry-After")))));
 // SHACL validation.
 const VALIDATED: &str = "Validate this graph only; every graph but those of shapes without";
 const VALIDATED_DEFAULT: &str = "Validate the default graph only; not together with `graph`";
@@ -985,7 +1005,8 @@ protocol!(
         super::api_v1::session_begin,
         super::api_v1::session_rollback,
         super::api_v1::session_update,
-        super::api_v1::session_data,
+        session_data_post,
+        session_data_delete,
         session_query_get,
         session_query_post,
         super::api_v1::session_commit,

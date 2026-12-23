@@ -86,13 +86,30 @@ async fn every_engine_api_route_is_described() {
         unrouted.is_empty(),
         "descriptions without a route: {unrouted:?}"
     );
+    // Generated clients call an operation by its name, so each has one of its own (OpenAPI
+    // 3.1 §4.8.10).
+    let mut names = BTreeSet::new();
+    for (path, method) in &described {
+        let name = doc["paths"][path][method]["operationId"].as_str().unwrap();
+        assert!(names.insert(name), "two operations are named {name}");
+    }
+    // Every reference leads to something in the document.
+    let text = doc.to_string();
+    let references = text.split(r#""$ref":""#).skip(1);
+    let dangling: BTreeSet<_> = references
+        .filter_map(|rest| rest.split('"').next())
+        .filter(|to| {
+            to.strip_prefix('#')
+                .is_none_or(|at| doc.pointer(at).is_none())
+        })
+        .collect();
+    assert!(dangling.is_empty(), "references to nothing: {dangling:?}");
     // Open to anyone is what the router serves before the login, and nothing else.
     let open = routes_in("let public =", "let authenticated =", "");
     let anyone = serde_json::json!([{}]);
     described.retain(|(path, method)| doc["paths"][path][method]["security"] == anyone);
     assert_eq!(described, open);
     // The schemas the description refers to are in it.
-    let text = doc.to_string();
     for schema in [
         "Problem",
         "ChangeRecord",

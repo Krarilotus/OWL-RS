@@ -543,7 +543,7 @@ pub async fn history(
     Ok(Json(records).into_response())
 }
 
-#[utoipa::path(post, path = "/api/v1/access/import", tag = "access", params(("reason" = String, Query, description = "Why (required)")),
+#[utoipa::path(post, path = "/api/v1/access/import", operation_id = "access_import", tag = "access", params(("reason" = String, Query, description = "Why (required)")),
     request_body(content = String, content_type = "application/toml", description = "A policy file"),
     responses((status = 200, description = "Applied; its history record", body = nrese_store::access::ChangeRecord), (status = 400, description = "Invalid, or no reason", body = crate::http::openapi::Problem), (status = 403, description = "The requester may not make this change", body = crate::http::openapi::Problem)))]
 /// Replaces the role rules and fallbacks with the policy file in the body (TOML) and
