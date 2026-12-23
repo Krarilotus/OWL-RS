@@ -2,10 +2,21 @@
 first, then time over what both answered right, then load and memory by kind. The run
 records carry these entries (`versus`), and `suite.py standings` sets them side by side.
 
-A verdict needs a receipt. The driver journals each cell's attempt before its work and, once its whole protocol ran, writes
-its receipt and, beside it, what it was to do (manifest `plans`: queries, timed executions, views, how answers are
-checked). A pair is judged by that plan where both sides' newest attempts have one: the rows must be all of it. A record
-from before plans is judged by its rows alone, says "no receipt" and claims no lead.
+The driver journals each cell's attempt before its work and, once its whole protocol ran, writes its receipt and, beside it,
+what it was to do (manifest `plans`: queries, timed executions, views, how answers are checked). **A pair with a plan leads
+(`lead`) only where every one of these is shown (missed()); anything else gives `no-verdict`, without a time ratio:**
+
+1. one results directory, not a batch;
+2. for each side's cell, exactly one attempt in the directory's journal, with its complete receipt and its plan;
+3. the same plan, settings and protocol on both sides;
+4. both sides seen by the client that acknowledges at once (prompt.csv);
+5. answers captured, and that view's own prompt-answers.json has a verdict for every planned query on both sides;
+6. the side that leads has a usable time for each planned execution and a right answer to every planned query; the other may
+   have failed on a query, on record;
+7. no answer of either side that deviates, is unqualified, unchecked or missing.
+
+A pair without any plan (a record from before them, a rule engine's own times, a benchmark's own driver) is judged by its
+rows alone, says "no receipt" and never leads.
 
     versus(directory)   the entries of one suite run (results.csv, answers.json beside it), or
                         of a batch: the runs in it pooled (a queue job's chunks, one
@@ -20,11 +31,11 @@ An entry, per case (or workload tier) and comparator:
 | `checked` | per case: `answers.json` where its queries have captured verdicts; in a batch that recorded answers, `none: no verdict captured` where the case has none, so nothing of it is timed; `relation counts` for a rule engine's `reason` alone; `counts only` for a run that recorded no answers at all (timed by its counts, as compare and compete do) |
 | `timed` | queries both answered right and completely, of those both ran; for a rule engine, `reason` (its materialisation), timed only where its relation counts (`count:REL`) passed their checks |
 | `time` | NRESE / comparator: the sum of the timed queries' medians, its 95 % bootstrap interval |
-| `client` | whose times `time` and `verdict` hold: `prompt`, the client that acknowledges at once (prompt.csv), wherever both sides' plans have that view; else `plain`, for both, and then the verdict claims no lead; `-` where no query is timed |
-| `plain_client` | beside a `prompt` verdict: both sides' times as a plain client saw them, waits of its connection included; no ratio |
-| `receipt` | whether both sides' newest attempts have a receipt with its plan |
+| `client` | whose times `time` and `verdict` hold: `prompt`, the client that acknowledges at once, for a pair with a plan; else `plain`; `-` where no query is timed |
+| `plain_client` | beside a `prompt` time: both sides' times as a plain client saw them, waits of its connection included; no ratio |
 | `verdict` | `win` (NRESE faster beyond max(10 %, spread) and 2 ms, the interval below 1), `loss` (the other way round), `tie`, or `no-verdict` (nothing timed both answered right, or `why`) |
-| `why` | why a system has no verdict whatever it answered: it reasons when it is first asked (Jena's rules); its attempt or its rows aren't whole; the sides' plans or settings differ; or the faster side has no usable time for every planned query, or an answer of either couldn't be judged |
+| `lead` | whether the win or loss may be claimed: all seven conditions hold. The standings count nothing else; an entry without the field claims nothing |
+| `why` | why a system has no verdict whatever it answered: it reasons when it is first asked (Jena's rules), or the first condition the pair misses |
 | `load` | NRESE / comparator: the median load time, only where both sides' rows declare that it holds the same (`load time: ...` in their notes, adapters.py); else both times and what each holds, no ratio |
 | `memory` | NRESE / comparator: the median serve peak, with its kind, only where both sides' peaks are `anon-kernel` (memory in use, never cache: the owner's kind across systems, 13 Oct 2026); otherwise `refused`, naming the kinds, and no ratio (11 Nov 2026: `docker stats` counts active page cache, charged to whichever container touched a page first, and ranked engines differently on two hosts) |
 
@@ -60,8 +71,6 @@ def reasons_when_asked(system: str, regime: str) -> bool:
     return found is not None and regime not in ("none", "-", "") and found.lazy(regime)
 
 
-# --- judged by its rows alone: a pair without a plan. This block and its one call go together, once a comparison with
-# receipts has replaced the records from before them.
 def whole_repetitions(rows: list[dict], cache: str) -> set[str]:
     """The repetitions of a system's rows whose every step ended: its load, its server's start, the count where it ran,
     and each query asked in the cache mode `cache`, whatever its answer (a failed query is judged by itself)."""
@@ -80,29 +89,6 @@ def whole_repetitions(rows: list[dict], cache: str) -> set[str]:
     every = set().union(*seen.values())
     loads = any(r["task"] == "load" for r in rows)  # a rule engine's kit may have none
     return {run for run, asked in seen.items() if run not in failed and asked == every and (run in loaded or not loads)}
-
-
-def repetitions_asked(run: Path) -> int:
-    """The repetitions a suite run was asked for (its manifest); 0 where it doesn't say."""
-    try:
-        return int(json.loads((run / "manifest.json").read_text(encoding="utf-8"))["invocations"][-1]["protocol"]["runs"])
-    except (OSError, ValueError, KeyError, IndexError, TypeError):
-        return 0
-
-
-def by_rows_alone(runs: list[Path], sides: dict[str, list[dict]], cache: str) -> tuple[list[str], list[str]]:
-    """The queries both sides ran, and which side lacks repetitions: every one asked for, whole and on both sides, or no
-    ratio, since the missing ones may be the slow ones."""
-    begun, short = max(len({r["run"] for r in own}) for own in sides.values()), []
-    for who, own in sides.items():
-        there = {r["run"].rpartition(":")[0] for r in own}
-        n = len(whole_repetitions(own, cache))
-        wanted = max(sum(repetitions_asked(run) for run in runs if len(runs) == 1 or run.name in there), begun)
-        short += [f"repetitions: {n} of {wanted} ({who})"] if n < wanted else []
-    return sorted(set.intersection(*(set(side(own, cache)["status"]) for own in sides.values()))), short
-
-
-# --- end of that block
 
 
 def number(text) -> float | None:
@@ -139,33 +125,12 @@ def span(rows: list[dict]) -> str:
     return found.pop() if len(found) == 1 else ""
 
 
-def attempts(run: Path) -> dict[str, tuple[dict | None, str]]:
-    """Each cell's newest attempt in a run's directory: its plan with its receipt's settings and protocol, or None; and why
-    nothing can be judged by it ("": a receipt from before plans)."""
-    path = run / "manifest.json"
-    invocations = json.loads(path.read_text(encoding="utf-8")).get("invocations", []) if path.exists() else []
-    done = {(cell, r.get("attempt")): (i.get("plans") or {}).get(cell, {}) and {
-        **i["plans"][cell], "settings": r["settings"], "protocol": {k: v for k, v in r["protocol"].items() if k != "runs"},
-        "runs": r["protocol"]["runs"]} for i in invocations for cell, r in (i.get("cells") or {}).items() if r.get("complete")}
-    newest = {a["cell"]: a["attempt"] for a in read_journal(run) if a.get("cell")}
-    return {cell: (done.get((cell, a)) or None, "" if (cell, a) in done else "the newest attempt did not run its whole protocol")
-            for cell, a in newest.items()}
-
-
-def unwhole(rows: list[dict], plan: dict, runs: set[str], cache: str) -> str:
-    """How a side's query rows differ from its plan; "" where, in every run, each planned query failed on record or has each
-    of its timed executions exactly once, with a time."""
-    had, failed = Counter(), set()
-    for r in rows:
-        if r["task"] == "query" and not r["item"].startswith("clients-") and (r.get("cache") or "-") in (cache, "-"):
-            if r["status"] != "ok":
-                failed.add((r["run"], r["item"]))
-            elif str(r["repeat"]) != "0":
-                had[r["run"], r["item"], str(r["repeat"])] += number(r["ms"]) is not None
-    planned = {(run, q, str(n + 1)) for run in runs for q in plan["queries"] for n in range(plan["repeats"])}
-    off = [key for key in planned | set(had) if key[:2] not in failed and had[key] != (key in planned)]
-    return (next((f"run {run} was not measured" for run, item in sorted(failed) if item == "*"), "")
-            or (f"{len(off)} of {len(planned)} planned executions have not exactly one time" if off else ""))
+def repetitions_asked(run: Path) -> int:
+    """The repetitions a suite run was asked for (its manifest); 0 where it doesn't say."""
+    try:
+        return int(json.loads((run / "manifest.json").read_text(encoding="utf-8"))["invocations"][-1]["protocol"]["runs"])
+    except (OSError, ValueError, KeyError, IndexError, TypeError):
+        return 0
 
 
 def side(rows: list[dict], cache: str) -> dict:
@@ -173,7 +138,7 @@ def side(rows: list[dict], cache: str) -> dict:
     `cache` (or without a cache); the statuses per query; load times; serve peaks and their
     kind."""
     out = {"runs": defaultdict(dict), "status": defaultdict(set), "checks": defaultdict(set), "load": [], "peaks": [],
-           "kind": set(), "publish": "free", "rows": defaultdict(set)}
+           "kind": set(), "publish": "free"}
     for r in rows:
         out["publish"] = r.get("publish") or out["publish"]
         if (r["task"] == "query" and not r["item"].startswith("clients-") and r["item"] != "*"
@@ -181,7 +146,6 @@ def side(rows: list[dict], cache: str) -> dict:
             if "\0" in r["item"]:  # no driver writes one; it would pass for the materialisation's key
                 raise ValueError(f"results.csv: a query id holding a NUL: {r['item']!r}")
             out["status"][r["item"]].add(r["status"])
-            out["rows"][r["item"]].add(str(r["rows"]) if r["rows"] != "" else "no")
             ms = number(r["ms"])
             if r["status"] == "ok" and ms is not None and str(r["repeat"]) not in ("0", ""):
                 out["runs"][r["run"]].setdefault(r["item"], []).append(ms)
@@ -228,17 +192,65 @@ def judge(nrese: dict, other: dict, timed: list[str]) -> tuple[str, dict]:
                      "threshold": round(threshold, 3), "nrese_ms": round(ours, 3), "their_ms": round(theirs, 3)}
 
 
-def total(side: dict, timed: list[str]) -> float | None:
-    """The median over a side's runs of the sum of its timed queries' medians."""
-    sums = [sum(statistics.median(run[q]) for q in timed) for run in side["runs"].values() if all(run.get(q) for q in timed)]
-    return round(statistics.median(sums), 3) if sums else None
+def planned(run: Path) -> dict[str, dict]:
+    """What each cell of a run's directory was to do, by its newest receipt: its plan, settings and protocol, that attempt,
+    and every attempt the directory's journal holds of it."""
+    path, tried = run / "manifest.json", defaultdict(list)
+    for a in read_journal(run):
+        tried[a.get("cell")].append(a.get("attempt"))
+    invocations = json.loads(path.read_text(encoding="utf-8")).get("invocations", []) if path.exists() else []
+    return {cell: {"plan": plan, "settings": r.get("settings"), "protocol": r.get("protocol"),
+                   "attempt": r.get("complete") and r.get("attempt"), "tried": tried[cell]}
+            for i in invocations for cell, plan in (i.get("plans") or {}).items() for r in [(i.get("cells") or {}).get(cell) or {}]}
+
+
+def gaps(rows: list[dict], plan: dict, runs: int, leads: bool) -> set[str]:
+    """The queries of a side without exactly one usable time for each planned execution; one that failed on record passes,
+    unless the side leads."""
+    had, failed = Counter(), set()
+    for r in rows:
+        if r["task"] == "query" and not r["item"].startswith("clients-") and (r.get("cache") or "-") in ("off", "-"):
+            key = str(r["run"]), r["item"], str(r["repeat"])
+            if r["status"] != "ok":
+                failed.add(key[:2])
+            elif key[2] != "0":
+                had[key] += 0 <= float(r["ms"] or "nan") < float("inf")
+    due = {(str(run + 1), q, str(n + 1)) for run in range(runs) for q in plan["queries"] for n in range(plan["repeats"])}
+    return ({key[1] for key in due | set(had) if had[key] != (key in due) and (leads or key[:2] not in failed)}
+            | ({q for _, q in failed} if leads else set()))
+
+
+def missed(runs: list[Path], cells: dict[str, dict | None], rows: dict[str, list[dict]], answered: dict[str, dict[str, set]],
+           leader: str | None) -> str:
+    """The first of the seven conditions (above) a pair misses, with `leader` ahead (None: neither); "" where all hold. By
+    side: its cell (planned()), the rows its verdict is drawn from, and that view's own answer verdicts per planned query."""
+    if len(runs) != 1:
+        return "a batch: read each folder by itself"
+    for who, cell in cells.items():
+        if not cell or not cell["attempt"] or cell["tried"] != [cell["attempt"]]:
+            return f"not exactly one attempt, whole, with its receipt and plan ({who})"
+    for who, cell in cells.items():
+        if "prompt" not in cell["plan"]["views"]:
+            return f"not seen by the client that acknowledges at once ({who})"
+    first, second = ([cell[k] for k in ("plan", "settings", "protocol")] for cell in cells.values())
+    if first != second:
+        return "the sides' plans, settings or protocols differ"
+    plan, runs_asked = first[0], first[2]["runs"]
+    if plan["answers"] != "captured":
+        return "answers checked by counts only"
+    for who, own in rows.items():
+        # The leader is right on every query; the other may be wrong, or have failed, where that is what its verdict says.
+        known = {"ok", "reference"} | (set() if who == leader else {"wrong", "incomplete", "unsupported"})
+        short = sorted({q for q in plan["queries"] if not answered[who][q] or answered[who][q] - known}
+                       | gaps(own, plan, runs_asked, who == leader))
+        if short:
+            return f"no lead without a checked answer and every time: {', '.join(short[:6])} ({who})"
+    return ""
 
 
 def seen(entry: dict) -> str:
     """What stands beside the entry's verdict wherever it is shown (an entry from before the views: a plain client's)."""
-    if entry.get("client", "plain") != "plain":
-        return ""
-    return " (plain client)" if entry.get("receipt") else " (plain client, no receipt)"
+    return {"prompt": "", "-": " (no receipt)"}.get(entry.get("client"), " (plain client, no receipt)")
 
 
 def versus(directory: Path, home_turfs: dict[str, str] | None = None) -> list[dict]:
@@ -246,15 +258,14 @@ def versus(directory: Path, home_turfs: dict[str, str] | None = None) -> list[di
     from .ledger import run_directories
     runs = run_directories(directory) if directory.is_dir() else []
     # Runs of a batch number their repetitions alike: each keeps its own.
-    rows, prompt, held_by = [], defaultdict(list), defaultdict(dict)
+    rows, asked = [], defaultdict(int)
     for run in runs:
-        prefix = f"{run.name}:" if len(runs) > 1 else ""
         own = read(run / "results.csv")
-        rows += [r | {"run": f"{prefix}{r['run']}"} for r in own]
-        for r in read_prompt(run):
-            prompt[(r["workload"], r["tier"], r["system"])].append(r | {"run": f"{prefix}{r['run']}"})
-        for cell, attempt in ({cell_key(r["workload"], r["tier"], r["system"]): (None, "") for r in own} | attempts(run)).items():
-            held_by[cell][prefix] = attempt
+        rows += [r | {"run": f"{run.name}:{r['run']}"} if len(runs) > 1 else r for r in own]
+        for key in {(r["workload"], r["tier"], r["system"]) for r in own}:
+            asked[key] += repetitions_asked(run)
+    plans = [planned(run) for run in runs]
+    prompt = read_prompt(runs[0]) if len(runs) == 1 else []
     recorded_by = {"plain": answer_verdicts(directory), "prompt": answer_verdicts(directory, "prompt-answers.json")}
     by: dict[tuple, list[dict]] = defaultdict(list)
     for r in rows:
@@ -265,33 +276,34 @@ def versus(directory: Path, home_turfs: dict[str, str] | None = None) -> list[di
         ours = by.get((workload, tier, "nrese"))
         if system == "nrese" or not ours:
             continue
-        # Each side's attempts, one a directory, and what they were to do: one plan for all of them, or no pair.
-        held_ = {who: held_by[cell_key(workload, tier, who)] for who in ("nrese", system)}
-        plans = [plan for of in held_.values() for plan, _ in of.values()]
-        why = next((f"{reason} ({who})" for who, of in held_.items() for _, reason in of.values() if reason), "")
-        plan = plans[0] if all(plans) and not why else None
-        if plan and any({**p, "runs": 0, "views": 0} != {**plan, "runs": 0, "views": 0} for p in plans):
-            why = "the sides' plans or settings differ: give each track's folder by itself"
+        cells = {who: next((p[key] for p in plans if (key := cell_key(workload, tier, who)) in p), None) for who in ("nrese", system)}
+        by_plan = any(cells.values()) or len(runs) > 1 and any(plans)
         # Like with like: one client's view on both sides, result caches off (a system without one has none to turn off).
-        client, plain = "prompt" if plan and all("prompt" in p["views"] for p in plans) else "plain", (side(ours, "off"), side(mine, "off"))
-        if client == "prompt":
-            ours, mine = (prompt_view(own, prompt[(workload, tier, who)]) for who, own in (("nrese", ours), (system, mine)))
+        both_views = len(runs) == 1 and all(c and "prompt" in c["plan"]["views"] for c in cells.values())
+        plain = side(ours, "off"), side(mine, "off")
+        if both_views:
+            ours, mine = (prompt_view(own, [r for r in prompt if (r["workload"], r["tier"], r["system"]) == (workload, tier, who)])
+                          for who, own in (("nrese", ours), (system, mine)))
         nrese, other = side(ours, "off"), side(mine, "off")
-        for who, own in (("nrese", ours), (system, mine)) if plan and not why else ():
-            expected = {f"{prefix}{n + 1}" for prefix, (p, _) in held_[who].items() for n in range(p["runs"])}
-            why = why or (f"{off} ({who})" if (off := unwhole(own, plan, expected, "off")) else "")
-        verdicts = recorded_by[client]  # each view's own answers
+        verdicts = recorded_by["prompt" if both_views else "plain"]  # each view's own answers
         case, _, semantics = tier.partition("~")
         name = case if workload == "fast" else f"{workload} {tier}"
-        both, problems = (plan["queries"], []) if plan else by_rows_alone(runs, {"nrese": ours, system: mine}, "off")
-        checked, recorded, bad = False, plan["answers"] == "captured" if plan else bool(verdicts), set(both) if problems else set()
-        unusable, undecided = {"nrese": set(), system: set()}, set()  # with a plan: what keeps a side, or both, from a lead
+        both = sorted(set(nrese["status"]) & set(other["status"]))
+        problems, checked, recorded, bad = [], False, bool(verdicts), set()
+        answered = {"nrese": defaultdict(set), system: defaultdict(set)}
         # The same plain data holds the same statements: a store that counts others loaded others.
         held = [{r["rows"] for r in own if r["task"] == "count" and not r["item"] and r["status"] == "ok" and r["rows"] != ""}
                 for own in (ours, mine)]
         if mine[0]["regime"] == "none" and all(held) and held[0] != held[1]:
             problems.append(f"statements: {'/'.join(sorted(held[1]))} against NRESE's {'/'.join(sorted(held[0]))}")
             bad |= set(both)
+        # Every repetition asked for, whole and on both sides, or no ratio: the missing ones may be the slow ones.
+        begun = max(len({r["run"] for r in own}) for own in (ours, mine))
+        for who, own in (("nrese", ours), (system, mine)):
+            n, wanted = len(whole_repetitions(own, "off")), max(asked[(workload, tier, who)], begun)
+            if n < wanted:
+                problems.append(f"repetitions: {n} of {wanted} ({who})")
+                bad |= set(both)
         for who, s, own in (("nrese", nrese, ours), (system, other, mine)):
             for q in both:
                 if q == REASON:
@@ -302,12 +314,8 @@ def versus(directory: Path, home_turfs: dict[str, str] | None = None) -> list[di
                     continue
                 # Its answer in the regime of each row of it (the driver runs a system in one).
                 found = {verdicts.of(workload, tier, r["regime"], q, who)
-                         for r in own if r["task"] == "query" and r["item"] == q} if recorded else set()
-                known = found - {None}
-                if s["status"][q] != {"ok"} or "wrong" in known:
-                    unusable[who].add(q)
-                elif known - {"ok", "reference"} or recorded and (not found or None in found):
-                    undecided.add(q)
+                         for r in own if r["task"] == "query" and r["item"] == q}
+                answered[who][q], known = found, found - {None}
                 checked = checked or bool(known)
                 untimed = sorted(v for v in known if not answer_timed(v))
                 if untimed:
@@ -323,12 +331,6 @@ def versus(directory: Path, home_turfs: dict[str, str] | None = None) -> list[di
                 if recorded and (not found or None in found):
                     problems.append(f"{q} unchecked: no verdict captured ({who})")
                     bad.add(q)
-            if plan and not recorded and who == system:  # counts are all there is to check: there, steady and equal
-                for q in both:
-                    if (nrese["rows"][q] != other["rows"][q] or len(other["rows"][q]) != 1 or "no" in other["rows"][q]) and q not in unusable["nrese"] | unusable[system]:
-                        problems.append(f"{q} {'/'.join(sorted(nrese['rows'][q]))} rows (nrese), {'/'.join(sorted(other['rows'][q]))} ({system})")
-                        bad.add(q)
-                        undecided.add(q)
             # Answers before time: a rule engine whose counts failed their check isn't timed.
             failed = sorted(c for c, statuses in s["checks"].items() if statuses != {"ok"})
             for c in failed:
@@ -336,22 +338,23 @@ def versus(directory: Path, home_turfs: dict[str, str] | None = None) -> list[di
             if failed and REASON in both:
                 problems.append(f"reason unchecked ({who})")
                 bad.add(REASON)
-        why = NO_COMPARABLE_TIME if reasons_when_asked(system, mine[0]["regime"]) else why
+        why = NO_COMPARABLE_TIME if reasons_when_asked(system, mine[0]["regime"]) else ""
         timed = [q for q in both if q not in bad and not why]
         verdict, time = judge(nrese, other, timed)
-        if plan and (kept := undecided | unusable[{"win": "nrese", "loss": system}.get(verdict, system)]) and verdict in ("win", "loss"):
-            why = f"no lead without {', '.join(sorted(kept))}"
+        if by_plan and not why:
+            why = missed(runs, cells, {"nrese": ours, system: mine}, answered, {"win": "nrese", "loss": system}.get(verdict))
+        if why:
             verdict, time = "no-verdict", {}
         entry = {"case": name, "semantics": semantics or "-", "system": system, "run": directory.name,
                  "home_turf": (home_turfs or {}).get(case, ""), "publish": other["publish"],
                  "answers": "ok" if not problems else "; ".join(problems[:6]) + (" ..." if len(problems) > 6 else ""),
-                 "checked": ("counts only" if not recorded else ("prompt-" if client == "prompt" else "") + "answers.json" if checked
+                 "checked": ("counts only" if not recorded else ("prompt-" if both_views else "") + "answers.json" if checked
                              else "relation counts" if both == [REASON] else "none: no verdict captured"),
-                 "timed": f"{len(timed)}/{len(both)}", "client": client if set(both) - {REASON} else "-", "receipt": bool(plan),
-                 "verdict": verdict, **({"time": time} if time else {}),
+                 "timed": f"{len(timed)}/{len(both)}", "client": "prompt" if by_plan else "plain" if set(both) - {REASON} else "-",
+                 "verdict": verdict, "lead": by_plan and verdict in ("win", "loss"), **({"time": time} if time else {}),
                  **({"why": why} if why else {})}
-        if client == "prompt" and timed:
-            entry["plain_client"] = {"nrese_ms": total(plain[0], timed), "their_ms": total(plain[1], timed)}
+        if by_plan and time:
+            entry["plain_client"] = {k: v for k, v in judge(*plain, timed)[1].items() if k in ("nrese_ms", "their_ms")}
         load = ratio(nrese["load"], other["load"])
         if load is not None:
             held = span(ours), span(mine)

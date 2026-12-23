@@ -72,7 +72,7 @@ the DL performance plan ([docs/design/owl2-dl-performance.md](../docs/design/owl
   - Both lines are reported.
 - **Two views of the client.** Some servers send a small answer in pieces and wait for the client's acknowledgement, which Linux delays by 40 ms on a reused connection. Every system's queries are therefore asked twice, by the same client from the same start (a server started afresh, its caches empty): as a plain client, and acknowledging at once at the server's own address.
   - The second view alone gives the verdict; the first stands beside it, waits of its connection included.
-  - A comparison with only the first (a store that can't start again on its data, a benchmark's own driver) says **plain client** beside its verdict and claims no lead.
+  - A lead is claimed only where seven conditions are all shown ([versus.py](suite/suitekit/versus.py)); anything else (one view alone, answers checked by counts only, a second attempt in the folder) gives none.
 - **Defaults first, tuning documented.** Each system runs with its documented defaults and the vendor's recommended settings for the workload. Any further tuning is in its adapter, with the reason, and applies to every run.
 - **The measurement infrastructure must accommodate the task.** Complete answer
   recording and validation belong to the harness. Their CPU, memory, disk and time

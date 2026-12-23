@@ -867,9 +867,7 @@ def verdicts(paths: list[Path]) -> TimingVerdicts:
     reads them (answers.TimingVerdicts)."""
     records = []
     for path in dict.fromkeys(p.resolve() for p in paths):
-        answers = path.parent / ("prompt-answers.json" if path.name.startswith("prompt") else "answers.json")
-        if path.name.startswith("prompt") and not answers.exists():
-            raise SystemExit(f"{path}: no {answers.name} beside it: that view is compared by its own answers or not at all")
+        answers = path.parent / "answers.json"
         if answers.exists():
             records += json.loads(answers.read_text(encoding="utf-8")).get("verdicts", [])
     return TimingVerdicts(records)
@@ -1043,7 +1041,8 @@ def main(argv: list[str]) -> int:
                                args.allow_host_change)
     systems = set(args.systems.split(",")) if args.systems else None
     base_files, new_files = files(args.base), files(args.new)
-    print(f"times: {one_view(base_files + new_files)}")
+    if one_view(base_files + new_files) != "plain client":
+        raise SystemExit("prompt.csv: that view is judged within its own run (versus.py), never between two")
     refused = host_check(manifest_identities(base_files), manifest_identities(new_files), args.allow_host_change)
     # The input rule of compare_reports() (input_difference()), over the /data files the runs read:
     # another release of a dataset is no evidence of a code change.

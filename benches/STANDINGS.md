@@ -2,13 +2,13 @@
 
 Generated 2026-12-23 by `python benches/suite/suite.py standings --write` from the run records' `versus` entries ([runs/](runs/README.md)). Don't edit it by hand.
 
-Per case and contender, the newest comparison on each host: answers first (each system against the reference systems; a wrong, missing or unchecked answer is never timed), then NRESE's time over the queries both answered right, as NRESE / contender with its 95 % bootstrap interval (below 1: NRESE faster). **win**: faster beyond max(10 %, the spread) and 2 ms, the interval below 1; **loss**: the other way round; **tie**: neither; **no-verdict**: nothing both answered right. The time is that of a client that acknowledges at once; a verdict marked **(plain client)** has only a plain client's times, which can hold waits of its connection: it claims no lead and is counted apart. A rule engine's time is its materialisation (`reason`), timed only where its derived relations' counts passed their checks. Load and memory (serve peak, with its kind) as the same ratio. A case marked ★ is the contender's home turf ([cases/](cases/README.md) `home_turf`).
+Per case and contender, the newest comparison on each host: answers first (each system against the reference systems; a wrong, missing or unchecked answer is never timed), then NRESE's time over the queries both answered right, as NRESE / contender with its 95 % bootstrap interval (below 1: NRESE faster). **win**: faster beyond max(10 %, the spread) and 2 ms, the interval below 1; **loss**: the other way round; **tie**: neither; **no-verdict**: nothing both answered right, or a condition missed. The time is that of a client that acknowledges at once. The summary counts only a lead: a win or loss whose record shows all seven conditions of [versus.py](suite/suitekit/versus.py); one marked **no receipt** claims none. A rule engine's time is its materialisation (`reason`), timed only where its derived relations' counts passed their checks. Load and memory (serve peak, with its kind) as the same ratio. A case marked ★ is the contender's home turf ([cases/](cases/README.md) `home_turf`).
 
 † before the reset of 25 Oct 2026 (engine-v2 re-based on 59e5e24c): history, not the current engine's result: a row or newest date marked so. 0 of the 0 run records are.
 
 ## Summary
 
-| Contender | Home turf: win / tie / loss / no verdict | All cases: win / tie / loss / no verdict | Answers not ok | Newest |
+| Contender | Home turf: win / loss / no lead | All cases: win / loss / no lead | Answers not ok | Newest |
 |---|---|---|---|---|
 | qlever | - | - | - | not measured yet |
 | oxigraph | - | - | - | not measured yet |
