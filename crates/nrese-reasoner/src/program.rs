@@ -124,6 +124,9 @@ pub struct RuleProgram {
     closure_denials: bool,
     /// Keys bind named individuals only, as under the Direct Semantics (`owl2-dl`).
     pub(crate) named_keys: bool,
+    /// Whether its closure is read under `owl2-dl`, where the reasoner's configuration made it;
+    /// no part of its name or fingerprint.
+    pub dl: Option<bool>,
 }
 
 impl RuleProgram {
@@ -134,6 +137,7 @@ impl RuleProgram {
             user,
             closure_denials: false,
             named_keys: false,
+            dl: None,
         })
     }
 
@@ -143,6 +147,7 @@ impl RuleProgram {
             user: None,
             closure_denials: false,
             named_keys: false,
+            dl: None,
         }
     }
 

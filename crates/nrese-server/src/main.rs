@@ -389,7 +389,7 @@ async fn run() -> Result<()> {
         return print_query(&store, print, ql_without_basis);
     }
     if let CliCommand::Load(load) = cli.command {
-        load_and_settle(&store, load, &default_reasoner, program.as_ref())?;
+        load_and_settle(&store, load, program.as_ref())?;
         // The planner's statistics belong to the loaded store: built here, saved beside
         // the checkpoint, read by the server at its first query.
         let started = std::time::Instant::now();
@@ -652,7 +652,6 @@ fn print_query(
 fn load_and_settle(
     store: &StoreService,
     load: LoadCommand,
-    reasoner: &ReasonerConfig,
     program: Option<&nrese_reasoner::RuleProgram>,
 ) -> Result<()> {
     let progress = LoadProgress::default();
@@ -671,7 +670,6 @@ fn load_and_settle(
         let Some(program) = program else {
             return Ok(());
         };
-        store.use_dl(reasoner.mode().is_dl(), reasoner.rules.is_some());
         let report = rebuilding(store, || store.rematerialise(program))
             .context("reasoning after the bulk load failed")?;
         let publication = store.publication_report();
