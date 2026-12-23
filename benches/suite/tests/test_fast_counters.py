@@ -570,7 +570,8 @@ class FastPageCache(unittest.TestCase):
 
     def test_the_headline_of_repeated_processes_is_their_median(self):
         """Spec: a case run in several fresh processes (`repeat`) has the median of their metrics as its headline,
-        in milliseconds as in seconds; a sweep's or a page-cache mode's processes are not mixed with another's."""
+        in milliseconds as in seconds. Of one in milliseconds, a sweep entry's or a page-cache mode's processes are
+        not mixed with another's."""
         def headline(metric, *runs):
             return fast.metric_value({"metric": metric}, {**runs[-1], "_repeats": list(runs)})
         self.assertEqual(headline("load_s", *({"load_s": s} for s in (1.0, 2.0, 9.0))), 2000.0)

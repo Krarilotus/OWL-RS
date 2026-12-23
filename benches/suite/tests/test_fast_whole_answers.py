@@ -225,8 +225,9 @@ class VectorRecall(unittest.TestCase):
         self.assertEqual((record["status"], record["result"]["recall"]), ("wrong", 0.98))
 
     def test_one_query_that_loses_its_answers_shows_beside_the_four_that_keep_theirs(self):
-        # 46 of 50 pass a share of 0.9; the one query found 6 of its 10.
-        case = {**self.CASE, "check": {"recall": ">= 0.9", "recall_worst": ">= 0.7"}}
+        # 46 of 50 pass the catalogue's share for all five; the one query found 6 of its 10.
+        filtered = next(c for c in cases.load() if c["name"] == "vector-knn-filtered")
+        case = {**self.CASE, "check": filtered["check"]}
         lines = self.FILES["knn-3"].splitlines(keepends=True)
         for lost, status in ((3, "ok"), (4, "wrong")):
             with self.subTest(lost=lost), patch.object(self, "CASE", case):
