@@ -2,7 +2,7 @@
 //! format the loader reads, with the document whole, a bad statement mid-file, the file cut
 //! inside a statement, the last line end missing and a read error, in both modes:
 //! - a load that returns Ok has read every byte, and every statement is committed or
-//!   quarantined, with its text where the parser keeps it (not RDF/XML or JSON-LD);
+//!   quarantined, with its text, line and column;
 //! - a file that ends inside a statement (cut off, or in Turtle and TriG a bracket that never
 //!   closes) stops the load in every format, and the error names the file and that nothing
 //!   was loaded; in N-Triples and N-Quads, and in Turtle and TriG by default, it also says the
@@ -200,9 +200,8 @@ fn broken(row: (RdfFormat, Case, bool), file: &str, seen: &Seen) -> Vec<&'static
             ]
         }
         Ok(_) => {
-            let without_text = matches!(format, RdfXml | JsonLd);
             let texts = seen.quarantined.iter().all(|s| s.text.is_some());
-            let unplaced = seen.quarantined.iter().all(|s| (s.line, s.column) == (0, 0));
+            let placed = seen.quarantined.iter().all(|s| s.line > 0 && s.column > 0);
             // Its reason says what the parser knows: RDF/XML the byte, JSON-LD nothing more.
             let said = |s: &QuarantinedStatement| s.reason.starts_with("byte ") == (format == RdfXml);
             let said = seen.quarantined.iter().all(|s| !s.reason.contains("line ") && said(s));
@@ -211,9 +210,9 @@ fn broken(row: (RdfFormat, Case, bool), file: &str, seen: &Seen) -> Vec<&'static
                 (!matches!(case, Case::Cut(_) | Case::BadThenCut(_) | Case::Unclosed(_) | Case::Stray | Case::Unreadable), "Ok: every byte read, none cut"),
                 (case != Case::StrayFar, "a string not closed within the window stops"),
                 (seen.committed + q == (if case == Case::StrayFar { FAR } else { N }) as u64, "each statement committed or quarantined"),
-                (without_text || texts, "quarantined with its text where the parser keeps it"),
-                (!without_text || unplaced, "quarantined at no position the parser doesn't know"),
-                (!without_text || said, "a record's reason says what is known, and no line"),
+                (texts, "quarantined with its text"),
+                (placed, "quarantined with its line and column"),
+                (!matches!(format, RdfXml | JsonLd) || said, "a reason names no line the parser doesn't know"),
                 (!strict || q == 0, "strict quarantines nothing"),
                 (match case { Case::LongBad(line) => starts(line), Case::LineBreak => starts(2), _ => true }, "a record is where its statement starts"),
             ]

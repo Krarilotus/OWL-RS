@@ -16,6 +16,9 @@
 # not run: nrese-store:it:ql_rewriting_tests::rewritten_answers_are_the_certain_answers_of_random_ql_cases - its stream is NRESE_QL_SEED's: the variable only widens it, as the nightly tier does
 # not run: nrese-store:it:ql_rewriting_tests::negation_and_exists_answer_as_the_chase - its stream is NRESE_QL_SEED's: the variable only widens it, as the nightly tier does
 # not run: nrese-shacl:it:change_differential::matrix - its rows are fixed: the variable only goes into the replay command it prints
+# not run: nrese-reasoner:lib:engine::maintain::tests::every_maintenance_plan_keeps_the_stack_over_graphs_in_either_order_of_names - its seeds are pinned: a new seed can show a rare old fault, which would stop an unrelated landing; sweeps draw new seeds with the variable
+# not run: nrese-reasoner:lib:tests::delta_equals_rematerialisation_over_cycles_in_either_order_of_names - its seeds are pinned: a new seed can show a rare old fault, which would stop an unrelated landing; sweeps draw new seeds with the variable
+# not run: nrese-store:lib:mutation::pipeline::prepare_tests::equivalence::history::the_seeded_replay_agrees_in_a_drawn_order_of_names - its seeds are pinned: a new seed can show a rare old fault, which would stop an unrelated landing; sweeps draw new seeds with the variable
 # not run: nrese-store:lib:mutation::pipeline::prepare_tests::equivalence::history::maintained_histories_equal_a_rebuild - its seeds are pinned: a new seed can show a rare old fault, which would stop an unrelated landing; new seeds are drawn in sweeps (NRESE_HISTORY_SEEDS)
 nrese-dl:bounds:fuzz::u1_is_a_model_when_clash_free_and_contains_l
 nrese-dl:classify:taxonomies_equal_brute_force
@@ -92,11 +95,13 @@ nrese-sparql:it:native_differential_tests::updates_over_the_merged_default_graph
 nrese-sparql:it:native_differential_tests::updates_with_a_dataset_equal_the_reference
 nrese-sparql:it:result_cache_tests::answers_with_the_cache_equal_answers_without_it_over_random_commits
 nrese-sparql:it:result_cache_tests::serialised_answers_equal_fresh_ones_over_random_commits
+nrese-sparql:it:text_search_tests::searches_need_memory_in_proportion_to_their_matches_and_answers
 nrese-store:it:dl_oracle_tests::generated_cases_answer_as_the_dl_oracle
 nrese-store:it:equality_compact_tests::compact_equality_answers_as_replication_on_random_data
 nrese-store:it:equality_compact_tests::late_expansion_answers_as_early_expansion_and_replication
 nrese-store:it:mutation_pipeline_tests::owl2_rl_commits_keep_the_inferred_stack_exact
 nrese-store:it:ql_load_order_tests::a_ql_store_tells_the_same_in_every_load_order
+nrese-store:it:ql_pattern_tests::draws::random_groups_answer_as_their_status_says
 nrese-store:it:session_schedule_tests::replayed_schedules_match_atomic_commits_and_private_pending_writes
 nrese-store:lib:dl::query::cancellation_tests::a_kept_record_marks_a_pending_read_as_its_own_ontology_does
 nrese-store:lib:dl::query::cancellation_tests::the_mark_by_the_indexes_is_the_mark_of_the_whole_ontology_on_random_stores
@@ -104,3 +109,5 @@ nrese-store:lib:dl::query::cancellation_tests::the_mark_by_the_indexes_is_the_ma
 # are compared and 20 unresolved (an existing clash given a new member, on which the semantics page is
 # silent: not compared; the writers refuse all 20).
 nrese-store:lib:mutation::pipeline::prepare_tests::equivalence::prepared_writes_replay_seeded_histories_against_rematerialisation
+nrese-store:lib:order_of_names_tests::a_restricted_reader_reads_the_closure_of_its_own_graphs_in_either_order
+nrese-store:lib:order_of_names_tests::changes_under_the_rules_validate_alike_in_either_order

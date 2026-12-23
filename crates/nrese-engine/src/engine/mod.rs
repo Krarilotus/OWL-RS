@@ -1167,20 +1167,39 @@ impl Engine {
     /// Opens (or creates) a durable engine in `dir`, recovering its last committed revision.
     /// The directory is locked for the lifetime of the engine.
     pub fn open(dir: impl AsRef<Path>, config: EngineConfig) -> EngineResult<Self> {
+        Self::open_under(dir.as_ref(), None, config)
+    }
+
+    /// [`Self::open`] under `lock`, which the caller took on `dir` and under which it checked
+    /// the directory ([`crate::check_unfinished_restore`] among its checks).
+    pub fn open_locked(
+        dir: impl AsRef<Path>,
+        lock: crate::StoreLock,
+        config: EngineConfig,
+    ) -> EngineResult<Self> {
+        Self::open_under(dir.as_ref(), Some(lock), config)
+    }
+
+    fn open_under(
+        dir: &Path,
+        lock: Option<crate::StoreLock>,
+        config: EngineConfig,
+    ) -> EngineResult<Self> {
         let dictionary = Arc::new(Dictionary::default());
         let recovered = Durable::open(
-            dir.as_ref(),
+            dir,
             &dictionary,
             &config.compaction,
             config.compaction_memory,
             config.durability,
-            None,
+            lock,
+            false,
         )?;
         let version = recovered.version;
-        dictionary.set_derived_dir(dir.as_ref().join("derived"));
-        let derived = dir.as_ref().join("derived");
+        dictionary.set_derived_dir(dir.join("derived"));
+        let derived = dir.join("derived");
         tracing::info!(
-            dir = %dir.as_ref().display(),
+            dir = %dir.display(),
             revision = version.revision,
             quads = version.asserted.len(),
             inferred = version.inferred.len(),

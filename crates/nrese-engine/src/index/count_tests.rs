@@ -391,11 +391,10 @@ fn a_counted_scan_reads_its_cursors_within_its_visitor_s_interval() {
         predicate: Some(p),
         ..QuadPattern::all()
     });
-    let work = || read_work() + witness::get(Site::CursorReads);
-    let last = std::cell::Cell::new(work());
+    let last = std::cell::Cell::new(read_work());
     let largest = std::cell::Cell::new(0);
     let gap = || {
-        let now = work();
+        let now = read_work();
         largest.set(largest.get().max(now - last.replace(now)));
     };
     let visit = |_| {

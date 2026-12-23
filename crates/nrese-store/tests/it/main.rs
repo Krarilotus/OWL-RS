@@ -38,6 +38,7 @@ mod ql_consistency_cases_tests;
 mod ql_consistency_setting_tests;
 mod ql_consistency_tests;
 mod ql_load_order_tests;
+mod ql_pattern_tests;
 mod ql_probe_warmth_tests;
 mod ql_rewriting_tests;
 // The schema reads' work counters it reads are in debug builds only.
@@ -67,6 +68,7 @@ mod shacl_equality_tests;
 mod shacl_gate_tests;
 mod shacl_request_shapes_tests;
 mod speculative_tests;
+mod store_role_tests;
 mod store_service_tests;
 mod support_cap_tests;
 mod support_round_tests;

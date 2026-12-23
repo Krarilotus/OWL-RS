@@ -16,7 +16,8 @@
 //!   (`nrc:rules`, Notation3 unless `nrc:rulesFormat "pie"`, with `nrc:` =
 //!   `https://nrese.dev/ns/config#`). A `.pie` file is the whole program (mode `custom`);
 //!   inline rules add to the ruleset named beside them, or are the whole program without
-//!   one. They are checked when the repository is created and kept with its settings;
+//!   one. A configuration with both is refused: a repository has one set of rules. They are
+//!   checked when the repository is created and kept with its settings;
 //! - what a classification answers outside OWL 2 DL: `nrc:outsideProfile` (`proven`,
 //!   `dl-part`), else the server's `dl.outside_profile`.
 //!
@@ -25,7 +26,7 @@
 //! repository is stored as the server stores its default one.
 
 use nrese_rdf::{Quad, Term};
-use nrese_reasoner::ReasoningMode;
+use nrese_reasoner::{ReasonerConfig, ReasoningMode};
 
 pub use nrese_store::catalog::{RepositoryRules, RepositorySettings};
 
@@ -95,8 +96,9 @@ pub fn from_config(
     let mut settings = RepositorySettings::default();
     let mut repository = None;
     let mut sail_types = Vec::new();
-    let mut ruleset = None;
+    let (mut ruleset, mut ruleset_file) = (None, None);
     let (mut inline_rules, mut rules_format) = (None, None);
+    let is_file = |name: &str| name.trim().to_ascii_lowercase().ends_with(".pie");
     for quad in quads {
         let Some(value) = text(&quad.object) else {
             continue;
@@ -117,9 +119,19 @@ pub fn from_config(
                 repository = Some(&quad.subject);
             }
             "sail.type" | "sailType" => sail_types.push(value),
-            "ruleset" => ruleset = Some(value),
+            "ruleset" => {
+                ruleset = Some(value);
+                ruleset_file = ruleset_file.or(ruleset.filter(|name| is_file(name)));
+            }
             _ => {}
         }
+    }
+    // Two sets of rules, wherever they stand, and before any file is looked for.
+    if let (Some(path), Some(_)) = (ruleset_file, inline_rules) {
+        return Err(format!(
+            "the configuration gives two sets of rules, the ruleset file '{}' and nrc:rules, and a repository has one: put them into one, or name a ruleset (such as owl2-rl) for nrc:rules to join",
+            path.trim()
+        ));
     }
     // The repository's label, else the first label.
     let labels = quads
@@ -134,7 +146,7 @@ pub fn from_config(
             _ => None,
         });
     // A GraphDB ruleset file: the whole program.
-    if let Some(path) = ruleset.filter(|name| name.trim().to_ascii_lowercase().ends_with(".pie")) {
+    if let Some(path) = ruleset.filter(|name| is_file(name)) {
         // Refused here, on the value that would be read: whether the file exists, and why it
         // couldn't be read, is never told.
         if files == RulesetFile::Refuse {
@@ -153,7 +165,7 @@ pub fn from_config(
             text,
         });
         settings.reasoning = Some(ReasoningMode::Custom.as_str().to_owned());
-        settings.reasoner_config()?;
+        settings.reasoner_config(&ReasonerConfig::default())?;
         return Ok(settings);
     }
     if let Some(text) = inline_rules {
@@ -192,8 +204,9 @@ pub fn from_config(
         (mode, _) => mode,
     };
     settings.reasoning = mode.map(|mode| mode.as_str().to_owned());
-    // Checked now: a mistake in the rules fails the creation, with the rule it is in.
-    settings.reasoner_config()?;
+    // Checked now: a mistake in the rules fails the creation, with the rule it is in. Rules
+    // have a mode by here, so the server's reasoning doesn't matter to the check.
+    settings.reasoner_config(&ReasonerConfig::default())?;
     Ok(settings)
 }
 
@@ -285,7 +298,9 @@ mod tests {
         let inline = vec![quad("r", CONFIG_RULES, literal(rule))];
         let settings = from_config("x", &inline, RulesetFile::Read).unwrap();
         assert_eq!(settings.reasoning_mode(), Some(ReasoningMode::Custom));
-        assert!(settings.reasoner_config().unwrap().unwrap().rules.is_some());
+        let server = ReasonerConfig::default();
+        let reasoner = settings.reasoner_config(&server).unwrap().unwrap();
+        assert!(reasoner.rules.is_some());
         let with_ruleset = vec![
             quad("r", CONFIG_RULES, literal(rule)),
             quad(
@@ -323,6 +338,32 @@ mod tests {
         let settings = from_config("x", &file, RulesetFile::Read).unwrap();
         assert_eq!(settings.reasoning_mode(), Some(ReasoningMode::Custom));
         assert_eq!(settings.rules.as_ref().unwrap().format, "pie");
+        // Beside rules in the configuration it is a second set, and a repository has one:
+        // refused, naming both, not one of them dropped.
+        let both = vec![file[0].clone(), quad("r", CONFIG_RULES, literal(rule))];
+        let refused = from_config("x", &both, RulesetFile::Read).unwrap_err();
+        assert!(
+            refused.contains("family.pie") && refused.contains("nrc:rules"),
+            "{refused}"
+        );
+        // Whichever ruleset is named last, and where no file may be read: refused for the two
+        // sets, the file untouched (it isn't there).
+        let graphdb = "http://www.ontotext.com/config/graphdb#ruleset";
+        let owlim = "http://www.ontotext.com/trree/owlim#ruleset";
+        for names in [["/no/such/file.pie", "rdfs"], ["rdfs", "/no/such/file.pie"]] {
+            for files in [RulesetFile::Read, RulesetFile::Refuse] {
+                let quads = [
+                    quad("s", graphdb, literal(names[0])),
+                    quad("s", owlim, literal(names[1])),
+                    quad("r", CONFIG_RULES, literal(rule)),
+                ];
+                let refused = from_config("x", &quads, files).unwrap_err();
+                assert!(
+                    refused.contains("file.pie") && refused.contains("nrc:rules"),
+                    "{names:?}, {files:?}: {refused}"
+                );
+            }
+        }
         let missing = vec![quad(
             "s",
             "http://www.ontotext.com/config/graphdb#ruleset",

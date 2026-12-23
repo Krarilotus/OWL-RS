@@ -1,7 +1,9 @@
+use std::collections::HashSet;
+
 use nrese_engine::{
     EncodedQuad, EncodedTriple, Engine, EngineConfig, GraphSelector, Snapshot, Transaction,
 };
-use nrese_rdf::{GraphName, NamedNode, NamedNodeRef, Quad};
+use nrese_rdf::{GraphName, NamedNode, NamedNodeRef, Quad, Term};
 use nrese_rdf_io::{RdfFormat, RdfParser};
 use nrese_shacl::{
     Selection, Shapes, SparqlFreeShapes, StoredRead, ValidationReport, ValidationView, compile,
@@ -37,6 +39,40 @@ fn shape_quads(turtle: &str) -> Vec<Quad> {
         .into_iter()
         .map(|quad| Quad::new(quad.subject, quad.predicate, quad.object, ex("shapes")))
         .collect()
+}
+
+/// A second order of the fresh names in `quads`: the terms, each once, the last to occur first.
+/// A store given them first ([`name`]) numbers most pairs of them the other way round. Not every
+/// pair: a term the store names on its own keeps its place, and so may one that a later change
+/// brings in.
+pub(crate) fn in_reverse<'a>(quads: impl IntoIterator<Item = &'a Quad>) -> Vec<Term> {
+    let mut seen = HashSet::new();
+    let mut terms = Vec::new();
+    for quad in quads {
+        let graph = match &quad.graph_name {
+            GraphName::NamedNode(node) => Some(node.clone().into()),
+            GraphName::BlankNode(node) => Some(node.clone().into()),
+            GraphName::DefaultGraph => None,
+        };
+        let triple = [
+            quad.subject.clone().into(),
+            quad.predicate.clone().into(),
+            quad.object.clone(),
+        ];
+        terms.extend(
+            (triple.into_iter().chain(graph)).filter(|term: &Term| seen.insert(term.clone())),
+        );
+    }
+    terms.reverse();
+    terms
+}
+
+/// Gives `terms` their ids in `engine`, in this order; no statement holds them yet.
+pub(crate) fn name(engine: &Engine, terms: &[Term]) {
+    let tx = engine.transaction();
+    for term in terms {
+        tx.intern(term.as_ref());
+    }
 }
 
 #[derive(Clone, Default)]
@@ -106,9 +142,43 @@ impl Case {
         }
     }
 
+    /// The shapes at the start, then those each step sets.
+    fn shapes_rdf(&self) -> Vec<Vec<Quad>> {
+        std::iter::once(&self.shapes)
+            .chain(self.steps.iter().map(|step| &step.shapes))
+            .map(|turtle| shape_quads(turtle.as_deref().unwrap_or_default()))
+            .collect()
+    }
+
     pub fn run(&self) -> Result<Vec<Evaluation>, String> {
+        self.run_naming(&[], &self.shapes_rdf())
+    }
+
+    /// [`Self::run`], then the same case in a store given a second order of its fresh names
+    /// ([`in_reverse`], for which every step's shapes come before the data's changes). Both read
+    /// one parse of the shapes, so a blank node has one label in both.
+    pub fn run_in_both_orders(&self) -> Result<[Vec<Evaluation>; 2], String> {
+        let shapes = self.shapes_rdf();
+        let edits = (self.steps.iter())
+            .flat_map(|step| [&step.remove, &step.add, &step.retract, &step.infer]);
+        let quads = std::iter::once(&self.asserted)
+            .chain(&shapes)
+            .chain([&self.inferred])
+            .chain(edits)
+            .flatten();
+        let reversed = in_reverse(quads);
+        Ok([
+            self.run_naming(&[], &shapes)?,
+            (self.run_naming(&reversed, &shapes))
+                .map_err(|error| format!("in the second order: {error}"))?,
+        ])
+    }
+
+    /// Runs the case in a store that names the terms `first` before any other.
+    fn run_naming(&self, first: &[Term], shapes: &[Vec<Quad>]) -> Result<Vec<Evaluation>, String> {
         let engine = Engine::new(EngineConfig::default()).map_err(|error| error.to_string())?;
-        let mut shapes_rdf = shape_quads(self.shapes.as_deref().unwrap_or_default());
+        name(&engine, first);
+        let mut shapes_rdf = &shapes[0];
         let mut tx = engine.transaction();
         let same_as = self.equality.then(|| {
             tx.intern(NamedNodeRef::new_unchecked("http://www.w3.org/2002/07/owl#sameAs").into())
@@ -116,7 +186,7 @@ impl Case {
         tx.read_equality_as(same_as);
         // Keep the graph's name in the dictionary even for an empty set of shapes.
         tx.insert(Quad::new(ex("shapes"), ex("graph"), ex("shapes"), ex("shapes")).as_ref());
-        for quad in self.asserted.iter().chain(&shapes_rdf) {
+        for quad in self.asserted.iter().chain(shapes_rdf) {
             tx.insert(quad.as_ref());
         }
         for quad in &self.inferred {
@@ -132,7 +202,7 @@ impl Case {
         let compile_shapes = |snapshot: &Snapshot| {
             compile(snapshot, shape_graph).map_err(|errors| format!("case shapes: {errors:?}"))
         };
-        let mut shapes = self
+        let mut compiled = self
             .shapes
             .as_ref()
             .map(|_| compile_shapes(&before))
@@ -144,13 +214,13 @@ impl Case {
                 move |error: String| format!("step {}, {phase}: {error}", index + 1)
             };
             let mut tx = engine.transaction();
-            if let Some(turtle) = &step.shapes {
-                for quad in &shapes_rdf {
+            if step.shapes.is_some() {
+                for quad in shapes_rdf {
                     // Transaction::remove resolves the quad and calls remove_encoded.
                     tx.remove(quad.as_ref());
                 }
-                shapes_rdf = shape_quads(turtle);
-                for quad in &shapes_rdf {
+                shapes_rdf = &shapes[index + 1];
+                for quad in shapes_rdf {
                     tx.insert(quad.as_ref());
                 }
             }
@@ -179,7 +249,7 @@ impl Case {
             let after = engine.snapshot();
             let observer = Observer::new(&before, &after, self.fresh_value);
             let empty = Shapes::default();
-            let shapes_before = shapes.as_ref().unwrap_or(&empty);
+            let shapes_before = compiled.as_ref().unwrap_or(&empty);
             let reference = |snapshot, shapes| {
                 let report = validate(snapshot, shapes, data, &self.resources())
                     .map_err(|error| format!("reference stopped: {error}"))?;
@@ -189,7 +259,7 @@ impl Case {
             let full_after = reference(&after, shapes_before).map_err(at("full after"))?;
             let observe = |entry, next_shapes: Option<&Shapes>| {
                 let prior = if next_shapes.is_some() {
-                    shapes.as_ref()
+                    compiled.as_ref()
                 } else {
                     Some(shapes_before)
                 };
@@ -271,7 +341,7 @@ impl Case {
                     actual: observe(EntryPoint::Shapes, Some(&shapes_after))
                         .map_err(at("Shapes"))?,
                 });
-                shapes = Some(shapes_after);
+                compiled = Some(shapes_after);
             }
             before = after;
         }

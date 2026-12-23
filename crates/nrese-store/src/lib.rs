@@ -36,6 +36,12 @@ mod loader;
 mod metadata;
 pub mod mutation;
 pub mod namespaces;
+/// The reasoner's random ontologies, for the unit tests here.
+#[cfg(test)]
+#[path = "../../nrese-reasoner/src/tests/ontology_generator.rs"]
+mod ontology_generator;
+#[cfg(test)]
+mod order_of_names_tests;
 mod process_settings;
 #[cfg(test)]
 mod process_settings_tests;
@@ -59,6 +65,7 @@ pub mod sessions;
 pub mod shacl;
 pub mod statements;
 mod stats;
+mod store_role;
 pub mod support;
 mod tell;
 pub mod update;
@@ -147,5 +154,6 @@ pub use shacl::{
 };
 pub use statements::{RdfPayload, StatementOp, StatementOps, StatementPattern, StatementsRequest};
 pub use stats::StoreStats;
+pub use store_role::StoreRole;
 pub use tell::TellRequest;
 pub use update::{SparqlUpdateRequest, UpdateExecutionReport};

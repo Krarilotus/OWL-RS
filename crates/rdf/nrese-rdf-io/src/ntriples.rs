@@ -404,10 +404,23 @@ impl LineParser {
     fn iri(&mut self, line: &str, i: &mut usize, slot: usize) -> Result<Text, Failure> {
         let bytes = line.as_bytes();
         let start = *i + 1;
-        let Some(length) = memchr(b'>', &bytes[start..]) else {
+        // Up to the first '>', and whether an escape comes before it.
+        let close = match memchr2(b'>', b'\\', &bytes[start..]) {
+            Some(k) if bytes[start + k] == b'\\' => {
+                memchr(b'>', &bytes[start + k..]).map(|n| (k + n, true))
+            }
+            k => k.map(|k| (k, false)),
+        };
+        let Some((length, escaped)) = close else {
             return Err((*i..bytes.len(), "an IRI without its closing '>'"));
         };
         let end = start + length;
+        // Checked once: `Iri::parse` accepts no byte of `NOT_IN_IRI`. What it refuses is read
+        // again below, for its first fault.
+        if !escaped && !self.unchecked && Iri::parse(&line[start..end]).is_ok() {
+            *i = end + 1;
+            return Ok(Text::Line(start..end));
+        }
         let content = &bytes[start..end];
         let text = if let Some(bad) = content.iter().position(|&b| NOT_IN_IRI[b as usize]) {
             if content[bad] != b'\\' {
