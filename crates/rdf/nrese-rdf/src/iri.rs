@@ -418,7 +418,9 @@ fn decode(text: &[u8], i: usize) -> char {
 
 /// Scans `text[i..end]` up to a byte of the classes `stop`, checking each character
 /// against `allowed` (and `iprivate` if `private`) when `validate`; percent encodings are
-/// always allowed. Returns where it stopped.
+/// always allowed. Returns where it stopped. Inlined, so that each caller's loop holds only the
+/// tests its own constants leave: this is most of what reading an IRI costs.
+#[inline(always)]
 fn scan(
     text: &[u8],
     mut i: usize,
