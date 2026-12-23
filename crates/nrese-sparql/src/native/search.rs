@@ -728,11 +728,11 @@ impl Context<'_> {
 
     /// Where each output of `search` goes in a row over `vars` ([`Search::vars`]), once for all
     /// its matches: its number, and its column or else the value put in (`None`: no literal,
-    /// so no match's).
-    fn places(&self, search: &Search, vars: &[Variable]) -> NativeResult<Vec<Place>> {
+    /// so no match's). None unless something is `found`: a value put in is held for matches.
+    fn places(&self, search: &Search, vars: &[Variable], found: bool) -> NativeResult<Vec<Place>> {
         let mut places = Vec::with_capacity(3);
         for (at, output) in search.outputs().into_iter().enumerate() {
-            let Some(output) = output else {
+            let Some(output) = output.filter(|_| found) else {
                 continue;
             };
             let place = match output {
@@ -922,10 +922,11 @@ impl Context<'_> {
             return self.search_per_graph(search, variable, property);
         }
         let vars = search.vars();
-        let (places, mut row) = (self.places(search, &vars)?, vec![UNDEF; vars.len()]);
         let mut table = IdTable::new(vars.len());
         let mut rank = 0usize;
         let found = self.found(search, property != Some(None))?;
+        let places = self.places(search, &vars, !found.is_empty())?;
+        let mut row = vec![UNDEF; vars.len()];
         for found in found {
             if search
                 .min_relevance
@@ -977,7 +978,6 @@ impl Context<'_> {
     ) -> NativeResult<Solutions> {
         let memory = crate::QueryEvaluationError::MemoryLimit;
         let vars = search.vars();
-        let (places, mut row) = (self.places(search, &vars)?, vec![UNDEF; vars.len()]);
         // The rows, and each row's graph, charged to the query's budget before they grow:
         // the rows a literal in many graphs fans out to are refused before they outgrow it.
         // Each charge declared before what it covers: on an error the buffer is freed first,
@@ -993,6 +993,8 @@ impl Context<'_> {
         let mut ranks: HashMap<TermId, usize> = HashMap::new();
         let mut graphs = nrese_exec::ChargedVec::new(std::sync::Arc::clone(&self.budget));
         let found = self.found(search, property != Some(None))?;
+        let places = self.places(search, &vars, !found.is_empty())?;
+        let mut row = vec![UNDEF; vars.len()];
         for found in found {
             self.check()?;
             if search
