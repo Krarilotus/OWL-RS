@@ -5,7 +5,10 @@ answers before time, compare's rule for the verdict, licensed systems kept out.
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -13,7 +16,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from suitekit import standings, versus  # noqa: E402
+from suitekit import compare, report, standings, versus  # noqa: E402
 from suitekit.schema import Result, Writer, read  # noqa: E402
 
 READS = ("benches/",)
@@ -24,6 +27,7 @@ def run(directory: Path, times: dict[str, dict[str, float]], wrong: tuple = (), 
     that acknowledges at once saw it, in prompt.csv, refused in the first run of the system `refused`."""
     if prompt:
         run(directory, prompt)
+        (directory / "answers.json").rename(directory / "prompt-answers.json")
         rows = [r for r in read(directory / "results.csv") if r["task"] == "query"]
         (directory / "results.csv").unlink()
         writer = Writer(directory / "prompt.csv")
@@ -70,23 +74,93 @@ class Versus(unittest.TestCase):
         time of the wait is no engine's. The plain client's times stand beside the verdict, without one of their own."""
         plain, prompt = {"nrese": {"q1": 10}, "qlever": {"q1": 44}}, {"nrese": {"q1": 10}, "qlever": {"q1": 2}}
         found = self.entries(plain, prompt=prompt)["qlever"]
-        self.assertEqual((found["client"], found["verdict"], found["time"]["their_ms"]), ("prompt", "loss", 2.06))
+        self.assertEqual((found["verdict"], found["time"]["their_ms"], found["client"]), ("loss", 2.06, "prompt"))
         self.assertEqual(found["plain_client"], {"nrese_ms": 10.3, "their_ms": 45.32})
         self.assertEqual(found["load"], 0.5)
 
     def test_a_pair_without_both_prompt_views_is_judged_as_the_plain_client_saw_it_and_says_so(self):
         plain = {"nrese": {"q1": 10}, "qlever": {"q1": 40}, "jena": {"q1": 40}}
-        self.assertEqual({(e["client"], e["verdict"]) for e in self.entries(plain).values()}, {("plain", "win")})
+        self.assertEqual({(e["verdict"], e["client"]) for e in self.entries(plain).values()}, {("win", "plain")})
         # One side's view alone is never set against the other's plain times.
         found = self.entries(plain, prompt={"nrese": {"q1": 100}, "qlever": {"q1": 2}})
-        self.assertEqual((found["jena"]["client"], found["jena"]["time"]["nrese_ms"]), ("plain", 10.3))
+        self.assertEqual((found["jena"]["time"]["nrese_ms"], found["jena"]["client"]), (10.3, "plain"))
         self.assertEqual(found["qlever"]["verdict"], "loss")
 
     def test_a_refused_prompt_view_leaves_no_verdict(self):
         times = {"nrese": {"q1": 10}, "qlever": {"q1": 40}}
         found = self.entries(times, prompt=times, refused="qlever")["qlever"]
-        self.assertEqual((found["client"], found["verdict"]), ("prompt", "no-verdict"))
+        self.assertEqual((found["verdict"], found["client"]), ("no-verdict", "prompt"))
         self.assertIn("repetitions: 2 of 3 (qlever)", found["answers"])
+
+    def test_a_record_that_isn_t_whole_or_whose_origin_isn_t_certain_gives_no_verdict_and_says_why(self):
+        times = {"nrese": {"q1": 1, "q2": 1}, "qlever": {"q1": 40, "q2": 40}}
+
+        def rewrite(name, change):
+            def of(d):
+                rows = [r for r in map(change, read(d / name)) if r]
+                (d / name).unlink()
+                writer = Writer(d / name)
+                for r in rows:
+                    writer.write(Result(**r))
+            return of
+
+        def judged_wrong(d):
+            record = json.loads((d / "prompt-answers.json").read_text(encoding="utf-8"))
+            next(v for v in record["verdicts"] if (v["system"], v["query"]) == ("nrese", "q1.rq"))["verdict"] = "wrong"
+            (d / "prompt-answers.json").write_text(json.dumps(record), encoding="utf-8")
+
+        def counts_only(d):
+            for name in ("answers.json", "prompt-answers.json"):
+                (d / name).unlink()
+            rewrite("prompt.csv", lambda r: {**r, "rows": "0"} if r["system"] == "nrese" else r)(d)
+
+        last = lambda r: (r["system"], r["run"], r["item"]) == ("nrese", "3", "q2")
+        for what, why, both, change in (
+                ("a wrong answer of the timed server", "q1 wrong (nrese)", True, judged_wrong),
+                ("answers checked in the plain view alone", "unchecked", True, lambda d: (d / "prompt-answers.json").unlink()),
+                ("counts that differ", "q1 0 rows (nrese), 1 (qlever)", True, counts_only),
+                ("a run stopped within a query", "run 3 lacks 4 of 10 timed executions (nrese)", True,
+                 rewrite("prompt.csv", lambda r: None if last(r) and int(r["repeat"]) > 1 else r)),
+                ("a run stopped before a query", "run 3 lacks 5 of 10 timed executions (nrese)", False,
+                 rewrite("results.csv", lambda r: None if last(r) else r)),
+                ("a second attempt beside the first one's prompt view", "more than one attempt", True, lambda d: run(d, times)),
+                ("several cases' queries in one run", "a merged run", False,
+                 rewrite("results.csv", lambda r: {**r, "item": f"other--{r['item']}"} if r["item"] else r))):
+            with self.subTest(what), tempfile.TemporaryDirectory() as tmp:
+                run(Path(tmp), times, prompt=times if both else None)
+                self.assertEqual(versus.versus(Path(tmp))[0]["verdict"], "win")
+                change(Path(tmp))
+                (found,) = versus.versus(Path(tmp))
+                self.assertEqual(found["verdict"], "no-verdict")
+                self.assertIn(why, found["answers"] + found.get("why", ""))
+
+    def test_the_repeats_a_run_was_asked_for_are_all_there_or_nothing_is_judged(self):
+        for order, asked, verdict in (("fixed", 5, "win"), ("fixed", 6, "no-verdict"), ("log", 6, "win"), ("-", 6, "win")):
+            with self.subTest(order=order, asked=asked), tempfile.TemporaryDirectory() as tmp:
+                run(Path(tmp), {"nrese": {"q1": 1}, "qlever": {"q1": 40}})
+                rows = read(Path(tmp) / "results.csv")
+                (Path(tmp) / "results.csv").unlink()
+                writer = Writer(Path(tmp) / "results.csv")
+                for r in rows:
+                    writer.write(Result(**{**r, "order": order if r["task"] == "query" else "-"}))
+                (Path(tmp) / "manifest.json").write_text(json.dumps(
+                    {"invocations": [{"protocol": {"runs": 3, "query_runs": asked}}]}), encoding="utf-8")
+                self.assertEqual(versus.versus(Path(tmp))[0]["verdict"], verdict)
+
+    def test_no_reader_pools_or_compares_the_two_views(self):
+        times = {"nrese": {"q1": 44}, "qlever": {"q1": 44}}
+        with tempfile.TemporaryDirectory() as tmp:
+            run(Path(tmp), times, prompt={"nrese": {"q1": 2}, "qlever": {"q1": 2}})
+            plain, prompt = str(Path(tmp) / "results.csv"), str(Path(tmp) / "prompt.csv")
+            for main, argv in ((report.main, [plain, prompt]), (compare.main, [plain, prompt]), (compare.main, [f"{plain},{prompt}", plain])):
+                with self.subTest(argv), self.assertRaisesRegex(SystemExit, "two views"), contextlib.redirect_stdout(io.StringIO()):
+                    main(argv)
+            for path, said in ((plain, "plain client"), (prompt, "acknowledging at once")):
+                script = subprocess.run([sys.executable, "-B", str(Path(versus.__file__).parents[1] / "summarise.py"), path],
+                                        capture_output=True, text=True, check=True).stdout
+                with contextlib.redirect_stdout(io.StringIO()) as shown:
+                    report.main([path])
+                self.assertEqual([said in shown.getvalue(), said in script], [True, True])
 
     def test_the_standings_never_count_a_plain_client_s_verdict_as_a_win(self):
         for prompt, cell, summary in (({"nrese": {"q1": 10}, "qlever": {"q1": 40}}, "| **win** |", "| 1 / 0 / 0 / 0 |"),
@@ -242,6 +316,17 @@ class Batch(unittest.TestCase):
             found = {e["system"]: e for e in versus.versus(batch, {"c": "qlever"})}
         self.assertEqual(found["qlever"]["verdict"], "win")
         self.assertEqual(found["qlever"]["timed"], "2/2")
+
+    def test_tracks_are_never_one_run(self):
+        """A case's tracks run the same stores under other settings, each in a directory of the batch."""
+        for best, verdict in (("1", "win"), ("16", "no-verdict")):
+            with self.subTest(best=best), tempfile.TemporaryDirectory() as tmp:
+                for track, queries in (("defaults", "1"), ("best", best)):
+                    (Path(tmp) / track).mkdir()
+                    run(Path(tmp) / track, {"nrese": {"q1": 1}, "qlever": {"q1": 40}})
+                    (Path(tmp) / track / "manifest.json").write_text(json.dumps({"invocations": [
+                        {"protocol": {"runs": 3}, "settings": {"QLEVER_SIMULTANEOUS_QUERIES": queries}}]}), encoding="utf-8")
+                self.assertEqual(versus.versus(Path(tmp))[0]["verdict"], verdict)
 
 
 if __name__ == "__main__":

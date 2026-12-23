@@ -156,43 +156,54 @@ class BothViews(unittest.TestCase):
     """Every query is asked by a plain client and by the same client acknowledging at once, each view from the same
     start: a server of its own, its caches empty. The second would else time what the first left in them."""
 
-    def cycle(self, acknowledged=True, **system):
-        """The servers' life, results.csv, prompt.csv and compete's verdicts of a cycle in both cache modes."""
+    def cycle(self, received="9", clients=(), settings=None, wrong="", **system):
+        """The servers' life, results.csv, prompt.csv and the prompt view's answer verdicts of NRESE and QLever, each in
+        both cache modes; `received`: how often the library says it acknowledged a receipt; `wrong`: whose server
+        answers otherwise at its own address."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             (root / "queries").mkdir()
             (root / "queries" / "q1.rq").write_text("ASK {}", encoding="utf-8")
             suite = driver.Suite(driver.arguments(["--runtime", "process", "--data", tmp, "--results", str(root / "r"),
-                                                   "--query-runs", "1", "--cache", "off,on"]), {}, {}, root)
+                                                   "--query-runs", "1", "--cache", "off,on", "--answers", "full",
+                                                   "--answers-reference", "qlever"]), {}, {}, root)
+            suite.settings |= settings or {}
             life = []
 
             def client(command, log, environ=None):
                 life.append("prompt" if environ else "plain")
-                if environ and acknowledged:
-                    Path(environ["PROMPT_ACK_COUNT"]).write_text("7", encoding="utf-8")
+                if environ and received is not None:
+                    Path(environ["PROMPT_ACK_COUNT"]).write_text(received, encoding="utf-8")
                 ms = 1.0 if environ else 44.0
+                level = {"errors": 0, "completed": 40, "queries_per_s": 1.0, "per_query": [{"id": "q1", "p99_ms": ms}]}
                 Path(command[command.index("--report-json") + 1]).write_text(json.dumps(
-                    {"queries": [{"id": "q1", "rows": 1, "first_ms": ms, "latencies_ms": [ms]}]}), encoding="utf-8")
+                    {"queries": [{"id": "q1", "rows": 1, "first_ms": ms, "latencies_ms": [ms]}],
+                     "throughput": level if "--clients" in command else None}), encoding="utf-8")
                 return 0
 
             suite.say, suite.host_command, suite.prompt_library = Mock(), client, root / "library.so"
-            suite.runtime.direct = lambda server, url: url
+            suite.runtime.direct = lambda server, url: f"{url}?direct"
+            answer = lambda url, *_, **__: (200, json.dumps({"head": {"vars": ["x"]}, "results": {"bindings": [
+                {"x": {"type": "literal", "value": "wrong" if wrong and "direct" in url and key == wrong else "right"}}]}}))
             store = SimpleNamespace(**{**dict(
                 result_cache=True, persistent=True, answers_only=False, in_memory=lambda regime: False, lazy=lambda regime: False,
-                load=lambda *_: Step(runtime.Measured(1.0, None, 0)), version=lambda *_: "-",
+                load=lambda *_: Step(runtime.Measured(1.0, None, 0)), version=lambda *_: life.append("version") or "-",
                 serve=lambda ctx, *_: life.append(f"start, cache {ctx.cache}") or Endpoint("http://x/sparql"),
-                stop=lambda ctx: 23), **system})
-            with patch.object(driver, "count_all", return_value=(1, 1.0, "")):
+                stop=lambda ctx: life.append("stop") or 23), **system})
+            with patch.object(driver, "count_all", side_effect=lambda *_: life.append("count") or (1, 1.0, "")), \
+                    patch.object(driver, "capped_post", answer):
                 for key in ("nrese", "qlever"):
-                    suite.cycle(Plan("fast", "c~plain", queries=root / "queries"), key, store, "none", 1)
+                    suite.cycle(Plan("fast", "c~plain", queries=root / "queries", clients=list(clients)), key, store, "none", 1)
             rows, prompt = (read(p) if (p := suite.results / f"{name}.csv").exists() else [] for name in ("results", "prompt"))
             self.assertEqual([r.task for r in suite.written], [r["task"] for r in rows])
-        return life[:len(life) // 2], rows, prompt
+            answered = {v["system"]: v["verdict"] for v in suite.prompt_answers.verdicts()}
+        return life[:len(life) // 2], rows, prompt, answered
 
     def test_each_view_and_cache_mode_starts_on_a_fresh_server(self):
-        life, rows, prompt = self.cycle()
-        self.assertEqual(life, ["start, cache off", "plain", "start, cache off", "prompt",
-                                "start, cache on", "plain", "start, cache on", "prompt"])
+        life, rows, prompt, answered = self.cycle()
+        self.assertEqual(life, [step for cache in ("off", "on") for view in ("plain", "prompt")
+                                for step in (f"start, cache {cache}", "version", "count", view, "stop")])
+        self.assertEqual(answered, {"nrese": "ok", "qlever": "reference"})
         times = lambda found: {(r["cache"], r["ms"]) for r in found if r["task"] == "query"}
         self.assertEqual(times(rows), {("off", "44.00"), ("on", "44.00")})
         self.assertEqual(times(prompt), {("off", "1.00"), ("on", "1.00")})
@@ -202,13 +213,67 @@ class BothViews(unittest.TestCase):
                                                          "prompt_nrese_query_ms")], [44.0, 44.0, 1.0, 1.0])
 
     def test_a_store_that_can_t_start_again_keeps_the_plain_view_alone(self):
-        life, _, prompt = self.cycle(persistent=False)
-        self.assertEqual((life, prompt), (["start, cache off", "plain"], []))
+        life, _, prompt, _ = self.cycle(persistent=False)
+        self.assertEqual((life, prompt), (["start, cache off", "version", "count", "plain", "stop"], []))
+
+    def test_a_prompt_server_that_doesn_t_start_costs_its_own_view_alone(self):
+        starts = []
+
+        def serve(ctx, *_):
+            starts.append(ctx.cache)
+            if len(starts) == 2:  # NRESE's prompt server with the cache off
+                raise RuntimeError("the port is taken")
+            return Endpoint("http://x/sparql")
+
+        _, rows, prompt, _ = self.cycle(serve=serve)
+        self.assertEqual(starts, ["off", "off", "on", "on"] * 2)
+        self.assertEqual({(r["system"], r["cache"]) for r in rows if r["task"] == "query" and r["status"] == "ok"},
+                         {(s, c) for s in ("nrese", "qlever") for c in ("off", "on")})
+        self.assertEqual({r["status"] for r in rows}, {"ok"})
+        self.assertEqual([(r["system"], r["cache"], r["item"], r["note"]) for r in prompt if r["status"] != "ok"],
+                         [("nrese", "off", "*", "the port is taken")])
+
+    def test_the_timed_server_s_own_answers_are_the_ones_checked(self):
+        self.assertEqual(self.cycle(wrong="nrese")[3], {"nrese": "wrong", "qlever": "reference"})
+
+    def test_a_merged_run_keeps_the_plain_view_alone(self):
+        self.assertEqual(self.cycle(settings={"PLAIN_CLIENT_ONLY": "1"})[2], [])
 
     def test_a_client_that_acknowledged_nothing_at_once_is_refused(self):
-        _, rows, prompt = self.cycle(acknowledged=False)
-        self.assertEqual({(r["item"], r["status"], r["ms"]) for r in prompt if r["task"] == "query"}, {("*", "failed", "")})
-        self.assertEqual({r["status"] for r in rows}, {"ok"})
+        # Two queries are sent one after the other, 40 under 32 clients: fewer receipts acknowledged are no such view.
+        for received in (None, "", "0", "1"):
+            with self.subTest(received=received):
+                _, rows, prompt, _ = self.cycle(received=received)
+                self.assertEqual({(r["item"], r["status"], r["ms"]) for r in prompt if r["task"] == "query"}, {("*", "failed", "")})
+                self.assertEqual({r["status"] for r in rows}, {"ok"})
+        level = lambda received: {r["status"] for r in self.cycle(received=received, clients=(32,))[2] if r["item"] == "clients-32"}
+        self.assertEqual((level("39"), level("40")), ({"failed"}, {"ok"}))
+
+
+class Merged(unittest.TestCase):
+    def test_only_a_merged_run_s_queries_are_split_by_case(self):
+        # A replayed log is one case's: its 1,000 queries carry no case's name, and splitting left none of them.
+        case = {"name": "log", "semantics": "none", "data": "social people=10", "queries": "@cache-log", "cap_gb": 4,
+                "systems": ["qlever:plain"]}
+
+        def suite(options):
+            writer = Writer(Path(options.results) / "results.csv")
+            for system in ("nrese", "qlever"):
+                base = dict(date="d", host="h", runtime="docker", version="-", publish="free", workload="fast",
+                            tier="log~plain", regime="none", run=1, system=system)
+                writer.write(Result(**base, task="load", ms=1.0))
+                writer.write(Result(**base, task="query", item="00000", repeat=1, ms=5.0, rows=1))
+
+        found, _ = competed(case, 1, suite=suite)
+        self.assertEqual(found["comparisons"]["plain"]["verdicts"]["qlever"]["queries_compared"], 1)
+
+    def test_cases_that_differ_in_clients_tracks_or_settings_are_kept_apart(self):
+        base = {"semantics": "none", "data": "social people=10", "queries": "lookups", "systems": ["qlever:plain"]}
+        levels = lambda clients: {"args": ["--clients", clients, "--duration-s", "4"]}
+        self.assertEqual(compete.merges_with(base), compete.merges_with({**base, "queries": "q-star", "args": ["--runs", "3"]}))
+        for change in (levels("32"), {"tracks": {"best": {}}}, {"settings": {"SKIP_COUNT": "1"}}, {"queries": "@cache-log"}):
+            self.assertNotEqual(compete.merges_with(base), compete.merges_with({**base, **change}))
+        self.assertNotEqual(compete.merges_with({**base, **levels("32")}), compete.merges_with({**base, **levels("1,2")}))
 
 
 class CountOfEverything(unittest.TestCase):
