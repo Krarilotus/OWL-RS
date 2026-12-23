@@ -277,7 +277,8 @@ class PushGate(Repo):
         """An overlay whose one private name is zznamezz."""
         overlay = self.root / "overlay"
         overlay.mkdir()
-        (overlay / "hosts.toml").write_text('[host.zzkeyzz]\nhostname = "zznamezz"\n', newline="\n")
+        (overlay / "hosts.toml").write_text('[host.zzkeyzz]\nhostname = "zznamezz"\n[fleet]\ngate_unconfirmed = []\n',
+                                            newline="\n")
         self.env["NRESE_BENCH_PRIVATE"] = overlay.as_posix()
 
     def test_a_private_host_name_stops_the_push_before_the_fleet(self):

@@ -129,6 +129,22 @@ landing_ref() {
   esac
 }
 
+# engine_v2_at URL: refactor/engine-v2's commit as the repository at URL has it now. Nothing (and false) when that
+# can't be told: no URL, one Git would rewrite to another for the read, no answer within 30 s, a failed read, or not
+# exactly one row of that full name. Its output goes to a file and its errors nowhere, so a transport helper it leaves behind holds
+# no pipe this waits on; only Git's own exit counts.
+engine_v2_at() {
+  local listed answered
+  [ -n "$1" ] && [ "$(git ls-remote --get-url "$1" 2> /dev/null)" = "$1" ] || return 1
+  listed=$(mktemp) || return 1
+  timeout -k 5 30 git ls-remote "$1" refs/heads/refactor/engine-v2 < /dev/null > "$listed" 2> /dev/null &&
+    awk -F '\t' '$2 == "refs/heads/refactor/engine-v2" && $1 ~ /^[0-9a-f]+$/ { n++; sha = $1 }
+                 END { if (n != 1) exit 1; print sha }' "$listed"
+  answered=$?
+  rm -f "$listed"
+  return $answered
+}
+
 gate_passed_file() { printf '%s/nrese-gate-passed\n' "$(git rev-parse --git-common-dir)"; }
 
 # gate_pass KEY: the record of a pass for KEY (where it ran), if one is recorded.
