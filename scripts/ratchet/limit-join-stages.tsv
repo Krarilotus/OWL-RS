@@ -1,0 +1,2 @@
+large-file-lines	+192	a join reads its first pattern in stages in the loop that joins them, in native/mod.rs, and the range of rows a stage asks for is cut where the engine reads columns; the count takes in the column reads and the LIMIT over a UNION below this branch
+lint-exceptions	+2	a column read is told its pattern, its part and its limits one by one, in the public call and the one behind it
