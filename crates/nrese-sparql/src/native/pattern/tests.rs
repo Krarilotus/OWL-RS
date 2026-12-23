@@ -435,6 +435,25 @@ fn a_long_list_of_dates_is_accepted_whatever_the_case() {
     }
 }
 
+/// Spec: small classes count for what they hold, under the flag `i` too: a long list of them, and
+/// sets made of them, compile here as they do in the library.
+#[test]
+fn many_small_classes_are_no_large_ones() {
+    let (_, patterns) = patterns(1 << 30);
+    for (text, yes) in [
+        (vec!["[0-9]"; 4097].join("|"), "7".to_owned()),
+        (vec!["[a-z]"; 4097].join("|"), "K".to_owned()),
+        ("[0&&0]".repeat(61), "0".repeat(61)),
+    ] {
+        let mut library = regex::RegexBuilder::new(&text);
+        library.case_insensitive(true).size_limit(build::PROGRAM);
+        assert!(library.build().is_ok());
+        let built = patterns.get(&text, "i", false);
+        let matches = built.as_ref().is_ok_and(|p| p.is_match(&yes));
+        assert!(matches, "{}: {built:?}", &text[..12]);
+    }
+}
+
 /// Spec: a list of codes with a hyphen in each holds no large class, however long it is.
 #[test]
 fn a_long_list_of_codes_is_no_list_of_large_classes() {

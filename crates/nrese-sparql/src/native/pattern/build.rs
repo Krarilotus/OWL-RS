@@ -11,8 +11,10 @@ use regex_syntax::hir::{
 
 use super::{PatternError, PatternLimit};
 
-/// The ranges of all classes, each class counted where it stands: 4 MiB of them.
+/// The ranges of all classes, each class counted where it stands: 4 MiB of them, and for each byte
+/// of the text [`SPARE`], which its part of the reserve covers: no list of small classes is refused.
 const RANGES: usize = 1 << 17;
+const SPARE: usize = 16;
 /// The characters whose cases are looked up, one by one, under the flag `i`: about half a second.
 const FOLDED: usize = 1 << 27;
 /// The program, forwards; as much again backwards.
@@ -241,7 +243,7 @@ impl Classes<'_> {
     }
 
     fn within(&self) -> Result<(), PatternError> {
-        match self.ranges <= RANGES && self.folded <= FOLDED {
+        match self.ranges <= RANGES + SPARE * self.text.len() && self.folded <= FOLDED {
             true => Ok(()),
             false => Err(PatternError::Limit(PatternLimit::Classes)),
         }
@@ -328,7 +330,8 @@ impl ast::Visitor for Classes<'_> {
         _: &ast::ClassSetBinaryOp,
     ) -> Result<(), PatternError> {
         // Both sides are folded again, and dropped.
-        self.folded += 2 * ALL * usize::from(self.flags().0);
+        let sides = self.open.last().expect("opened").min(&(2 * ALL));
+        self.folded += sides * usize::from(self.flags.last().expect("the outermost").0);
         self.within()
     }
 }

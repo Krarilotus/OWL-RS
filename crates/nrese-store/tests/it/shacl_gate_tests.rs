@@ -799,6 +799,25 @@ fn a_pattern_past_the_stores_limit_is_refused_in_updates_and_shapes() {
     }
 }
 
+/// Spec (`budgets.pattern_text`): 0 is no limit, not the default. Under the flag `x` the spaces are no
+/// part of the pattern.
+#[test]
+fn a_store_without_a_limit_takes_a_pattern_past_the_default() {
+    let long = format!("a{}", " ".repeat(1 << 18));
+    let write =
+        format!("INSERT {{ ex:s ex:p 1 }} WHERE {{ FILTER REGEX(\"a\", \"{long}\", \"x\") }}");
+    let default = StoreConfig::in_memory().pattern_text_bytes;
+    for (limit, accepted) in [(default, false), (0, true)] {
+        let pipeline = pipeline_with(StoreConfig {
+            pattern_text_bytes: limit,
+            ..StoreConfig::in_memory()
+        });
+        let written = update(&pipeline, &write);
+        assert_eq!(written.is_ok(), accepted, "{limit}");
+        assert_eq!(holds(&pipeline, "ex:s ex:p 1"), accepted, "{limit}");
+    }
+}
+
 /// Spec: a report that fits the write's envelope can still have
 /// results omitted if their refusal text cannot fit alongside it.
 #[test]

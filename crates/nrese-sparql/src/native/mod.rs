@@ -2024,8 +2024,8 @@ impl<'a> Context<'a> {
     }
 
     /// Fails a cancelled query, one a read refused memory to: what it read since may be
-    /// incomplete ([`Snapshot::reading_within`]), and one that would build a triple term past
-    /// the ceiling ([`Self::built_within`]).
+    /// incomplete ([`Snapshot::reading_within`]), and one that would build something past a limit
+    /// ([`Self::built_within`]).
     fn check(&self) -> NativeResult<()> {
         self.built_within()?;
         if self.tables_unbalanced.get() {

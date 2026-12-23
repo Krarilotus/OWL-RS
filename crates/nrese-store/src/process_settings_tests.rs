@@ -91,6 +91,7 @@ fn a_draft_check_leaves_the_operators_settings() {
             max_seconds: 30.0,
             max_results: 10,
             max_triples: 1_000,
+            pattern_text: None,
         },
         &CancellationToken::new(),
         None,

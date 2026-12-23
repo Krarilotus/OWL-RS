@@ -731,15 +731,18 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   header already sent, and its body is cut: on HTTP/1.1 the chunked body never gets its last chunk. Treat a body without its end as no answer, whatever its status and header say.
   Over HTTP/1.0, SPARQL query, EXPLAIN, Graph Store and RDF4J statements reads return `426 Upgrade Required` for readers without access to every graph, so set the proxy's upstream protocol to HTTP/1.1 if it defaults to HTTP/1.0 (as nginx does before 1.29.7).
 - Some phases run to their end after a stop: the executor's selection and sorting (seconds at 10 M rows on a term
-  key), one call of a regular expression (seconds for adversarial megabyte literals), the compilation of one (about
-  half a second at most), and the graph kernel's sorts and set-up arrays.
+  key), one call of a regular expression (seconds for adversarial megabyte literals), the compilation of one (up to
+  half a second at the default of `budgets.pattern_text`, by measurement; longer for a longer text), and the graph
+  kernel's sorts and set-up arrays.
 - A regular expression (`REGEX`, `REPLACE`, `sh:pattern`) is refused by name where its text is longer than
-  [`budgets.pattern_text`](ops/config-reference.md#budgets.pattern_text) (256 KiB, about 29,000 plain words), it
-  nests groups more than 250 deep, its classes (`\W`, `\p{L}`, `[…]`) come to more than 131,072 ranges of
-  characters, or it compiles to more than 1 MiB. The limits on classes count for a text of more than 128 bytes; many
-  large classes under the flag `i` reach them first. Compiled patterns and the tables of their searches count
-  toward the query's memory: while it compiles one a query needs about 5 MiB, 10 MiB for a larger one, and about
-  1 KiB for each byte of its text; and 5 MiB for each thread that searches.
+  [`budgets.pattern_text`](ops/config-reference.md#budgets.pattern_text) (by default 256 KiB, a list of about
+  29,000 words), its parts nest more than 250 deep, or it compiles to more than 1 MiB. In a text of more than 128
+  bytes its classes (`\W`, `\p{L}`, `[…]`) are counted before they are expanded, and refused past 131,072 ranges of
+  characters and 16 more for each byte of the text, or, under the flag `i`, past 134 million characters looked up
+  for another case; only many large classes come near, and no setting changes these two.
+- Compiled patterns and the tables of their searches count toward the memory of their request. While it compiles
+  one, a request needs about 5 MiB free, 10 MiB where it compiles to more than 128 KiB, and about 1 KiB for each
+  byte of its text. For each thread that searches it sets 5 MiB aside, beside what the tables hold.
 
 ## Storage and transactions
 

@@ -246,7 +246,7 @@ impl Context<'_> {
             Claim::Compute(computing) => {
                 let start = Instant::now();
                 // On an error the claim is dropped: whoever waits computes it. A request
-                // refused for a triple term past the ceiling publishes nothing: the part may
+                // refused for something past a limit publishes nothing: the part may
                 // lack its value or its row.
                 let solutions = self.eval_operator(pattern)?;
                 self.built_within()?;

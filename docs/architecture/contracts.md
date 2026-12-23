@@ -98,11 +98,11 @@ A regular expression a client sends is storage of its request, built, kept and s
 request reserves the most a build can hold, builds it in stages that each stop at a limit (its text, its nesting,
 its classes, its program), then holds what the library reports for as long as anything holds the pattern. That
 reserve is a fit to a search for the worst text, not a bound by construction: a new version of the library needs
-that search again. The tables of its searches are the request's too: each searching thread has a seat, with room
-reserved for the most one search adds, and moves what its tables hold to its charge as it goes. No request waits
-for another's search. Where a request has no room for a seat more, its threads take turns; where it has none for a
-new pattern, those nobody uses and the tables of free seats go first. A stop is asked for before each text; one
-build and one match run to their end.
+that search again, and the one for the tables. The tables of its searches are the request's too: each searching
+thread has a seat, with room reserved for the most one search adds, and moves what its tables hold to its charge as
+it goes. No request waits for another's search. Where a request has no room for a seat more, its threads take
+turns; where it has none for a new pattern, those nobody uses and the tables of free seats go first. A stop is
+asked for before each text; one build and one match run to their end.
 
 Known bypasses:
 

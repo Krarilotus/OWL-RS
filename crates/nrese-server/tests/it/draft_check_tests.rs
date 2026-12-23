@@ -12,7 +12,7 @@ use nrese_store::DRAFT_CHECK_PROTOCOL_EARLIER;
 use serde_json::{Value, json};
 use tower::util::ServiceExt;
 
-use crate::support::{body_text, test_app, test_app_with_policy};
+use crate::support::{body_text, test_app, test_app_with_policy, test_app_with_store_config};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -95,6 +95,45 @@ async fn the_capabilities_name_the_protocol_operations_and_build() -> TestResult
             .as_f64()
             .is_some_and(|seconds| seconds > 0.0)
     );
+    Ok(())
+}
+
+/// Spec (`budgets.pattern_text`): a draft's query and its shapes are held to the server's limit on
+/// a regular expression, one at the limit accepted; a client can't set it.
+#[tokio::test]
+async fn a_draft_follows_the_servers_limit_on_patterns() -> TestResult {
+    for (limit, completes) in [(1, false), (2, true)] {
+        let app = test_app_with_store_config(
+            nrese_store::StoreConfig {
+                pattern_text_bytes: limit,
+                ..nrese_store::StoreConfig::in_memory()
+            },
+            PolicyConfig::default(),
+            nrese_reasoner::ReasonerConfig::default(),
+        )?;
+        let mut asked = request(&capabilities(&app).await?);
+        asked["inputs"]["shapes"] = json!(format!(
+            "{SHAPES}_:p <http://www.w3.org/ns/shacl#pattern> \"ab\" .\n"
+        ));
+        let mut query = asked.clone();
+        query["operation"] = json!("query");
+        query["inputs"] = json!({"data": DATA, "query": "ASK { FILTER REGEX(\"ab\", \"ab\") }"});
+        for body in [&asked, &query] {
+            let reply = check(&app, body.clone()).await?;
+            let completed = reply["terminal_status"] == "completed";
+            assert_eq!(completed, completes, "{limit}: {reply}");
+            let detail = reply["detail"].to_string();
+            assert_eq!(
+                detail.contains("budgets.pattern_text"),
+                !completes,
+                "{reply}"
+            );
+        }
+        asked["limits"]["pattern_text"] = json!(100);
+        let uri = "/api/v1/draft-check";
+        let (status, _) = call(&app, Method::POST, uri, Some(asked)).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
     Ok(())
 }
 
