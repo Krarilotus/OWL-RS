@@ -36,6 +36,7 @@ mod query_protocol_tests;
 mod query_threads_tests;
 mod rdf4j_admission_tests;
 mod rdf4j_client_shapes_tests;
+mod rdf4j_list_tests;
 mod rdf4j_protocol_tests;
 mod read_ahead_tests;
 mod reader_status_tests;

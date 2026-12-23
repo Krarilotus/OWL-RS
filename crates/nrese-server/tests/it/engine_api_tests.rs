@@ -353,6 +353,46 @@ async fn every_capability_reaches_every_repository() {
     assert!(text.contains("Windmill of Sanssouci"), "{text}");
 }
 
+/// Spec: a request reaches the repository its path names, and the default one only where the
+/// route names none (docs/adr/0007-one-engine-api.md). `%FF` decodes to no UTF-8 text, so it
+/// names no repository: 400, with nothing read or written.
+#[tokio::test]
+async fn an_undecodable_repository_name_never_reaches_the_default_repository() {
+    let app = test_app_with_store_config(
+        StoreConfig::in_memory(),
+        PolicyConfig::default(),
+        ReasonerConfig::default(),
+    )
+    .unwrap();
+    let turtle = Some("text/turtle");
+    let put = async |uri: &str, object: &str| {
+        let body = format!("<urn:s> <urn:p> <urn:{object}> .");
+        send(&app, Method::PUT, uri, turtle, &body).await.0
+    };
+    let holds = async |object: &str| {
+        let ask = format!("ASK {{ <urn:s> <urn:p> <urn:{object}> }}");
+        let query = Some("application/sparql-query");
+        let (_, text) = send(&app, Method::POST, "/dataset/query", query, &ask).await;
+        let answer: serde_json::Value = serde_json::from_str(&text).unwrap();
+        answer["boolean"].as_bool().unwrap()
+    };
+    // The route without a name is the default repository's.
+    let stored = put("/dataset/data?default", "kept").await;
+    assert_eq!(stored, StatusCode::NO_CONTENT);
+    assert!(holds("kept").await);
+
+    let undecodable = "/api/v1/repositories/%FF/data?default";
+    let (read, answer) = send(&app, Method::GET, undecodable, None, "").await;
+    assert!(!answer.contains("urn:kept"), "{read}: {answer}");
+    let written = put(undecodable, "other").await;
+    let refused = StatusCode::BAD_REQUEST;
+    assert_eq!(
+        (read, written, holds("kept").await, holds("other").await),
+        (refused, refused, true, false),
+        "(GET, PUT, the statement stored before, the one sent to the undecodable name)"
+    );
+}
+
 #[tokio::test]
 async fn repositories_and_namespaces_in_json() {
     let dir = tempfile::tempdir().unwrap();
