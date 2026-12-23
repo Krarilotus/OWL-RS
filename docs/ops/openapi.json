@@ -1154,7 +1154,7 @@
         "description": "`GET /api/v1/replication/status`.",
         "properties": {
           "checked": {
-            "description": "A replica's: whether a round has come to its verdict since this server started,\napplied or stopped following. Until one has, the checks that stop it following\nhaven't run since the start: a replica that had stopped following is ready again\nafter a restart, and its first round, run at once, checks it again.",
+            "description": "A replica's: whether a round has come to its verdict since this server started:\napplied, or found it out of line (`diverged`). Until one has, the checks of that\nhaven't run since the start: a replica that had stopped following is ready again\nafter a restart, and its first round, run at once, checks it again.",
             "type": [
               "boolean",
               "null"

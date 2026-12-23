@@ -161,8 +161,8 @@ pub struct ReplicationStatus {
     /// it isn't ready, but goes on asking, and the next round that succeeds clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diverged: Option<String>,
-    /// A replica's: whether a round has come to its verdict since this server started,
-    /// applied or stopped following. Until one has, the checks that stop it following
+    /// A replica's: whether a round has come to its verdict since this server started:
+    /// applied, or found it out of line (`diverged`). Until one has, the checks of that
     /// haven't run since the start: a replica that had stopped following is ready again
     /// after a restart, and its first round, run at once, checks it again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -230,23 +230,28 @@ impl ReplicationState {
         self.out_of_line(why, false)
     }
 
+    /// Sets the rounds' verdict, unless this replica has stopped following: that is final.
+    fn conclude(&self, diverged: Option<String>, asks_on: bool) {
+        let mut verdict = self.verdict.lock();
+        if verdict.diverged.is_none() || verdict.asks_on {
+            *verdict = Verdict {
+                checked: true,
+                diverged,
+                asks_on,
+            };
+        }
+    }
+
     /// [`Self::diverge`], or where it `asks_on` until a round succeeds.
     fn out_of_line(&self, why: String, asks_on: bool) -> anyhow::Error {
-        *self.verdict.lock() = Verdict {
-            checked: true,
-            diverged: Some(why.clone()),
-            asks_on,
-        };
+        self.conclude(Some(why.clone()), asks_on);
         self.failed(why.clone());
         anyhow::anyhow!(why)
     }
 
     /// A round came to its verdict, and this replica follows on.
     fn settled(&self) {
-        *self.verdict.lock() = Verdict {
-            checked: true,
-            ..Verdict::default()
-        };
+        self.conclude(None, false);
     }
 
     fn contact(&self, primary_revision: u64, records: usize, error: Option<String>) {
@@ -841,8 +846,13 @@ impl Progress {
             latest: header(LATEST)?,
             counts,
         };
-        let behind = progress.records == 0 && progress.last == after && progress.latest < after;
-        if !behind && (progress.last > progress.latest || progress.latest < after) {
+        let empty = progress.records == 0;
+        let behind = empty && progress.last == after && progress.latest < after;
+        // A primary ahead sends a record or refuses.
+        let contradicts = progress.last > progress.latest
+            || progress.latest < after
+            || empty && progress.latest > after;
+        if !behind && contradicts {
             anyhow::bail!(
                 "the primary's answer after revision {after} says {} records, the last at \
                  revision {}, its latest {}",
