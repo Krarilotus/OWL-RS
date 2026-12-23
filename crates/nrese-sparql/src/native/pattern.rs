@@ -3,16 +3,15 @@
 //!
 //! A compiled pattern is storage of the request that needs it. It is charged to that request
 //! before it is built, at the most a build can hold ([`build::ceiling`]), then at what it holds,
-//! for as long as anything holds it. The tables a search fills belong to no pattern: there is one
-//! set for each core ([`Tables`]), lent for a search.
+//! for as long as anything holds it. The tables its searches fill are the request's too
+//! ([`Tables`]).
 mod build;
 #[cfg(test)]
 mod tests;
 
-use std::cell::Cell;
 use std::hash::{Hash, RandomState};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use hashbrown::{Equivalent, HashMap};
 use memchr::memmem::Finder;
@@ -65,6 +64,7 @@ pub struct Pattern {
     /// The fixed text that is the whole pattern.
     fixed: Option<Finder<'static>>,
     groups: usize,
+    tables: Arc<Tables>,
     /// Its own tables, one for all threads in turn, where its groups make them large.
     own: Option<Box<Mutex<meta::Cache>>>,
     /// Dropped last.
@@ -126,46 +126,100 @@ impl Pattern {
     }
 }
 
-/// The tables searches fill, of the last few patterns searched with on a core: one set for each
-/// core, for all requests together. The library holds each table to its limit.
-#[derive(Default)]
+/// The tables the searches of one request fill: a seat for each of its threads, so that no request
+/// waits for another's search.
+#[derive(Debug)]
 struct Tables {
-    kept: Vec<(u64, meta::Cache)>,
-    /// The last pattern searched with.
-    last: usize,
-    /// The bytes searched since [`Self::KEPT`] was looked at.
-    searched: usize,
+    budget: Arc<Budget>,
+    /// The same, for what the request can do without: its refusals aren't the request's.
+    spare: Arc<Budget>,
+    /// Made with the first pattern that needs them; the first then stays paid for.
+    seats: OnceLock<Box<[Seat]>>,
 }
 
-/// On cache lines of its own: each core writes to its set for every text.
-#[derive(Default)]
+/// On cache lines of its own: each thread writes to its seat for every text.
+#[derive(Debug, Default)]
 #[repr(align(128))]
-struct Core(parking_lot::Mutex<Tables>);
+struct Seat(parking_lot::Mutex<Taken>);
+
+/// What a thread searches with.
+#[derive(Debug, Default)]
+struct Taken {
+    /// The tables of each pattern it has searched with, by [`Pattern::id`].
+    sets: Vec<Set>,
+    /// The last searched with.
+    last: usize,
+    /// The bytes searched since its tables were looked at.
+    unseen: usize,
+    /// What the sets are charged, and [`Tables::ALLOWANCE`] for what a search adds to them. `None`:
+    /// nobody searches here. Dropped last.
+    held: Option<Reservation>,
+}
+
+#[derive(Debug)]
+struct Set {
+    id: u64,
+    cache: Box<meta::Cache>,
+    /// Whether its pattern is past [`Tables::LARGE`].
+    large: bool,
+    charged: usize,
+}
 
 impl Tables {
-    /// How many patterns' tables a core keeps, and how many bytes of them: past that only the
-    /// last pattern's stay.
-    const PATTERNS: usize = 4;
-    const KEPT: usize = 2 << 20;
+    /// The most the tables of a pattern hold, and so the most a search adds to them: the library
+    /// holds each to a limit. A third more than a search for the worst pattern and text found.
+    const ALLOWANCE: usize = 5 << 20;
+    /// How many bytes are searched between two looks.
+    const LOOK: usize = 1 << 8;
+    /// Tables the library has emptied and filled again hold more than it reports: that takes a text
+    /// of so many bytes, or a program of more than [`Self::LARGE`].
+    const LONG: usize = 1 << 10;
+    const LARGE: usize = 1 << 16;
 
-    /// A set that is free: the thread's own, else any, else it waits for its own.
-    #[inline]
-    fn take() -> parking_lot::MutexGuard<'static, Self> {
-        static ALL: LazyLock<Box<[Core]>> = LazyLock::new(|| {
-            let cores = std::thread::available_parallelism().map_or(1, usize::from);
-            (0..cores).map(|_| Core::default()).collect()
-        });
-        static THREADS: AtomicUsize = AtomicUsize::new(0);
-        thread_local!(static OWN: Cell<usize> = const { Cell::new(usize::MAX) });
-        let all: &[Core] = &ALL;
-        if OWN.get() == usize::MAX {
-            OWN.set(THREADS.fetch_add(1, Relaxed) % all.len());
+    fn new(budget: Arc<Budget>) -> Self {
+        let spare = budget.unrecorded_beside().map(Arc::new);
+        Self {
+            spare: spare.unwrap_or_else(|| Arc::clone(&budget)),
+            budget,
+            seats: OnceLock::new(),
         }
-        let own = &all[OWN.get()].0;
-        own.try_lock().unwrap_or_else(|| {
-            let free = all.iter().find_map(|core| core.0.try_lock());
-            free.unwrap_or_else(|| own.lock())
-        })
+    }
+
+    /// Makes the seats, and pays for the first: [`Self::take`] always has one.
+    fn open(&self) -> Result<(), BudgetExceeded> {
+        if self.seats.get().is_some() {
+            return Ok(());
+        }
+        let mut held = Reservation::new(Arc::clone(&self.spare));
+        if held.charge(Self::ALLOWANCE).is_err() {
+            held = Reservation::new(Arc::clone(&self.budget));
+            held.charge(Self::ALLOWANCE)?;
+        }
+        self.seats.get_or_init(|| {
+            let threads = 1 + std::thread::available_parallelism().map_or(1, usize::from);
+            let mut seats: Box<[Seat]> = (0..threads).map(|_| Seat::default()).collect();
+            seats[0].0.get_mut().held = Some(held);
+            seats
+        });
+        Ok(())
+    }
+
+    /// The thread's own seat; where another has it or there is no room for one more, any that is
+    /// paid for and free; else the first, once the request's search there has ended.
+    #[inline]
+    fn take(&self) -> parking_lot::MutexGuard<'_, Taken> {
+        static THREADS: AtomicUsize = AtomicUsize::new(0);
+        thread_local!(static OWN: usize = THREADS.fetch_add(1, Relaxed));
+        let seats = self.seats.get().expect("made with the pattern");
+        let own = seats[OWN.with(|own| *own) % seats.len()].0.try_lock();
+        if let Some(mut own) = own
+            && own.paid(&self.spare)
+        {
+            return own;
+        }
+        let mut free = seats.iter().filter_map(|seat| seat.0.try_lock());
+        let paid = free.find(|taken| taken.held.is_some());
+        paid.unwrap_or_else(|| seats[0].0.lock())
     }
 
     /// Runs `search`, over `bytes` of text, on `pattern`'s tables.
@@ -174,36 +228,90 @@ impl Tables {
         if let Some(own) = &pattern.own {
             return search(&mut own.lock().unwrap_or_else(PoisonError::into_inner));
         }
-        let mut tables = Self::take();
-        let last = tables.last;
-        if (tables.kept.get(last)).is_none_or(|(id, _)| *id != pattern.id) {
-            tables.find(pattern);
+        let mut taken = pattern.tables.take();
+        let last = taken.last;
+        if taken.sets.get(last).is_none_or(|set| set.id != pattern.id) {
+            taken.turn(pattern);
         }
-        let last = tables.last;
-        let found = search(&mut tables.kept[last].1);
-        tables.searched += bytes;
-        if tables.searched >= 8 << 10 {
-            tables.searched = 0;
-            let kept = tables.kept.iter().map(|(_, cache)| cache.memory_usage());
-            if kept.sum::<usize>() > Self::KEPT {
-                tables.kept.swap(0, last);
-                tables.kept.truncate(1);
-                tables.last = 0;
-            }
+        let last = taken.last;
+        let found = search(&mut taken.sets[last].cache);
+        taken.unseen += bytes;
+        if taken.unseen >= Self::LOOK {
+            taken.look();
         }
         found
     }
 
-    /// Makes `pattern`'s tables the last, in the place of the longest there where none is free.
-    fn find(&mut self, pattern: &Pattern) {
-        let known = self.kept.iter().position(|(id, _)| *id == pattern.id);
-        self.last = known.unwrap_or_else(|| {
-            if self.kept.len() == Self::PATTERNS {
-                self.kept.remove(0);
+    /// Gives back every seat but the first where nobody searches; `all`: the first's tables too.
+    fn give_back(&self, all: bool) {
+        for (i, seat) in self.seats.get().into_iter().flatten().enumerate() {
+            match seat.0.try_lock() {
+                Some(mut taken) if i > 0 => *taken = Taken::default(),
+                Some(mut taken) if all => taken.clear(),
+                _ => {}
             }
-            self.kept.push((pattern.id, pattern.regex.create_cache()));
-            self.kept.len() - 1
+        }
+    }
+}
+
+impl Taken {
+    #[inline]
+    fn paid(&mut self, spare: &Arc<Budget>) -> bool {
+        self.held.is_some() || {
+            let mut held = Reservation::new(Arc::clone(spare));
+            self.held = held.charge(Tables::ALLOWANCE).is_ok().then_some(held);
+            self.held.is_some()
+        }
+    }
+
+    /// Makes `pattern`'s tables the last. Its first search with them is looked at.
+    fn turn(&mut self, pattern: &Pattern) {
+        self.look();
+        let at = self.sets.binary_search_by_key(&pattern.id, |set| set.id);
+        self.last = at.unwrap_or_else(|at| {
+            let cache = Box::new(pattern.regex.create_cache());
+            let large = pattern.regex.memory_usage() > Tables::LARGE;
+            let (id, charged) = (pattern.id, 0);
+            self.sets.insert(
+                at,
+                Set {
+                    id,
+                    cache,
+                    large,
+                    charged,
+                },
+            );
+            self.unseen = Tables::LOOK;
+            at
         });
+    }
+
+    /// Charges what the last tables hold: up to four times what the library reports, and their
+    /// heads, or all they can. Without room for it all tables go; the next search makes its own
+    /// again.
+    fn look(&mut self) {
+        let bytes = std::mem::take(&mut self.unseen);
+        let (Some(set), Some(held)) = (self.sets.get_mut(self.last), &mut self.held) else {
+            return;
+        };
+        let heads = size_of::<meta::Cache>() + size_of::<Set>();
+        let now = match set.large || bytes >= Tables::LONG {
+            true => Tables::ALLOWANCE,
+            false => 4 * (set.cache.memory_usage() + heads),
+        };
+        if now > set.charged {
+            match held.charge(now - set.charged) {
+                Ok(()) => set.charged = now,
+                Err(_) => self.clear(),
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.sets = Vec::new();
+        if let Some(held) = &mut self.held {
+            held.release(held.bytes() - Tables::ALLOWANCE);
+        }
     }
 }
 
@@ -230,12 +338,18 @@ fn forget_unused(known: &mut KnownPatterns) {
 }
 
 /// The patterns of one request, each built once.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Patterns {
-    /// `None`: nobody pays (an evaluator outside a request).
-    budget: Option<Arc<Budget>>,
+    tables: Arc<Tables>,
     cancellation: Option<CancellationToken>,
     known: Mutex<KnownPatterns>,
+}
+
+impl Default for Patterns {
+    /// Nobody pays: an evaluator outside a request.
+    fn default() -> Self {
+        Self::within(Arc::new(Budget::unlimited()), None)
+    }
 }
 
 impl Patterns {
@@ -248,7 +362,7 @@ impl Patterns {
 
     pub(super) fn within(budget: Arc<Budget>, cancellation: Option<CancellationToken>) -> Self {
         Self {
-            budget: Some(budget),
+            tables: Arc::new(Tables::new(budget)),
             cancellation,
             known: Mutex::default(),
         }
@@ -261,6 +375,11 @@ impl Patterns {
     /// Lets go of the patterns nobody uses; they can be built again.
     pub fn forget_unused(&self) {
         forget_unused(&mut self.known.lock().unwrap_or_else(PoisonError::into_inner));
+    }
+
+    /// Gives back what the threads of an operator searched with, once it has ended.
+    pub(super) fn rest(&self) {
+        self.tables.give_back(false);
     }
 
     /// Whether the request is stopped: it is asked for each pattern, built or not.
@@ -298,10 +417,7 @@ impl Patterns {
         if built > build::TEXT {
             return Err(PatternError::Limit(PatternLimit::Text));
         }
-        let budget = match &self.budget {
-            Some(budget) => Arc::clone(budget),
-            None => Arc::new(Budget::unlimited()),
-        };
+        let budget = Arc::clone(&self.tables.budget);
         // Its key, its fixed text and its place in the map, which grows to twice its size.
         let kept = 2 * (text.len() + flags.len()) + 4 * size_of::<(Written, Known)>();
         // A short text is built small first: few need more, and a small query has room for it.
@@ -316,6 +432,7 @@ impl Patterns {
             let ceiling = build::ceiling(built, program) + 2 * built + kept;
             if budget.remaining() < ceiling {
                 forget_unused(&mut known);
+                self.tables.give_back(true);
             }
             let mut held = Reservation::new(Arc::clone(&budget));
             held.charge(ceiling).map_err(PatternError::Memory)?;
@@ -331,6 +448,9 @@ impl Patterns {
         let written = || (text.to_owned(), flags.to_owned(), capture);
         match compiled {
             Ok(pattern) => {
+                if pattern.own.is_none() {
+                    self.tables.open().map_err(PatternError::Memory)?;
+                }
                 let pattern = Arc::new(pattern);
                 known.insert(written(), Ok(Arc::clone(&pattern)));
                 Ok(pattern)
@@ -375,20 +495,26 @@ impl Patterns {
             _ => None,
         };
         let groups = hir.properties().explicit_captures_len();
-        drop((hir, written));
-        // The slowest search has a row for each state with a place for each group's two ends, twice; a
-        // state takes at least 48 bytes of the program, forwards and backwards.
+        drop(written);
+        // The slowest search has a row for each state with a place for each group's two ends, twice.
+        // They are counted where they may be many: a state takes 32 bytes of the program at least.
         let program = regex.memory_usage();
         let slots = regex.group_info().slot_len();
-        let rows = program / 3 * slots;
-        if let Err(refused) = held.resize(program + rows + 8 * slots + beside + OUTSIDE) {
+        let mut rows = program / 2 * slots;
+        if capture && rows > build::PROGRAM {
+            rows = 16 * slots * build::states(&hir);
+        }
+        let own = capture && rows > build::PROGRAM;
+        drop(hir);
+        let taken = if own { rows + Tables::ALLOWANCE } else { 0 };
+        if let Err(refused) = held.resize(program + taken + 8 * slots + beside + OUTSIDE) {
             return Err((PatternError::Memory(refused), held));
         }
         static MADE: AtomicU64 = AtomicU64::new(0);
         Ok(Pattern {
             id: MADE.fetch_add(1, Relaxed),
-            own: (capture && rows > build::PROGRAM)
-                .then(|| Box::new(Mutex::new(regex.create_cache()))),
+            own: own.then(|| Box::new(Mutex::new(regex.create_cache()))),
+            tables: Arc::clone(&self.tables),
             ending,
             fixed,
             groups,
@@ -405,7 +531,7 @@ fn applied(flags: &str) -> impl Iterator<Item = char> {
 }
 
 /// What a pattern holds beside what the library reports: its settings, and the heads of its pool.
-const OUTSIDE: usize = 12 << 10;
+const OUTSIDE: usize = 16 << 10;
 
 /// [`Pattern::ending`], of a pattern it can help.
 fn ending(hir: &Hir) -> Option<(Finder<'static>, u128)> {

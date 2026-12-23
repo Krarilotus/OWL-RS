@@ -317,6 +317,11 @@ impl Evaluator {
         self.patterns.get(pattern, flags, false).ok()
     }
 
+    /// After an operator on several threads ([`Patterns::rest`]).
+    pub(super) fn rest(&self) {
+        self.patterns.rest();
+    }
+
     /// Whether the request is stopped before a text is matched, which is then recorded: the rows
     /// after it are missing ([`Self::refuse`]).
     pub(super) fn stopped(&self) -> bool {

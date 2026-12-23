@@ -726,7 +726,7 @@ fn a_write_that_leaves_shapes_with_room_is_accepted() {
 #[test]
 fn old_violations_are_not_the_shapes_writes_where_memory_is_short() {
     let sh = "http://www.w3.org/ns/shacl#";
-    let patterns: String = (0..10)
+    let patterns: String = (0..20)
         .map(|i| {
             format!(
                 "<http://example.com/S{i}> <{sh}targetNode> \"a\" .\n\
@@ -753,7 +753,8 @@ fn old_violations_are_not_the_shapes_writes_where_memory_is_short() {
     ] {
         let pipeline = pipeline_with(StoreConfig {
             shacl_gate: ShaclGate::Enforce(GateSeverity::Violation),
-            total_query_memory_bytes: 32 << 20,
+            // For twenty of the patterns while one more is built, not for forty.
+            total_query_memory_bytes: 36 << 20,
             ..StoreConfig::in_memory()
         });
         load_shapes(&pipeline, &format!("{patterns}{old}"));

@@ -2,7 +2,8 @@
 //! makes a build hold more than [`ceiling`] or run on for long past a stop.
 use std::collections::HashMap;
 
-use regex_automata::{meta, nfa::thompson::WhichCaptures};
+use regex_automata::meta;
+use regex_automata::nfa::thompson::{self, WhichCaptures};
 use regex_syntax::ast::{self, Ast, ClassSetItem, Flag};
 use regex_syntax::hir::{
     self, Hir, HirKind, Look, literal::Extractor, translate::TranslatorBuilder,
@@ -39,7 +40,7 @@ const LAZY: usize = 1 << 20;
 /// room to spare, to the most found in a search for the worst text. Were that wrong, [`TEXT`]
 /// bounds what it is wrong by.
 pub(super) fn ceiling(len: usize, program: usize) -> usize {
-    (3 << 20) + 5 * program + (len << 10)
+    (4 << 20) + 5 * program + (len << 10)
 }
 
 pub(super) struct Built {
@@ -93,6 +94,8 @@ pub(super) fn build(
         .nfa_size_limit(Some(program))
         .onepass_size_limit(Some(PROGRAM))
         .hybrid_cache_capacity(LAZY)
+        // Its tables grow by the text and the ways through the pattern, past what it reports.
+        .backtrack(false)
         // Its own pool stays unused (`super::Tables`).
         .pool_capacity(1)
         .auto_prefilter(aided && small_tables(&hir))
@@ -105,6 +108,18 @@ pub(super) fn build(
             None => PatternError::Invalid,
         })?;
     Ok(Built { regex, hir })
+}
+
+/// The states of the program forwards, with every group, as [`build`] has the library make it.
+pub(super) fn states(hir: &Hir) -> usize {
+    let config = thompson::NFA::config()
+        .nfa_size_limit(Some(PROGRAM))
+        .shrink(false)
+        .which_captures(WhichCaptures::All);
+    let made = thompson::Compiler::new()
+        .configure(config)
+        .build_from_hir(hir);
+    made.map_or(PROGRAM, |made| made.states().len())
 }
 
 /// Whether every set of fixed texts the library may make a search table of is small: those the

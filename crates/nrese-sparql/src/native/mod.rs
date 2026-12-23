@@ -5863,6 +5863,7 @@ impl<'a> Context<'a> {
                 Some(mask.rows(range, &|id| decoder.term(id)))
             })
             .collect();
+        self.evaluator.rest();
         let mut out = Vec::with_capacity(rows);
         for part in parts {
             let Some(part) = part else {
@@ -6035,6 +6036,7 @@ impl<'a> Context<'a> {
             // Refused, the part's charge goes with `kept`.
             Ok((out?, kept.results()))
         });
+        evaluator.rest();
         let parts = parts.map_err(|stop: PartStop| match stop {
             PartStop::Refused(refused) => QueryEvaluationError::MemoryLimit(refused),
             PartStop::Cancelled => QueryEvaluationError::Cancelled,
