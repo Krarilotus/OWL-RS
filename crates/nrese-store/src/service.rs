@@ -237,6 +237,13 @@ pub(crate) struct PublicationBasis {
 }
 
 impl PublicationBasis {
+    /// This basis, just made, for reads under `mode` ([`crate::dl::Dl::mode`]).
+    fn under(mut self: std::sync::Arc<Self>, mode: (bool, bool)) -> std::sync::Arc<Self> {
+        let basis = std::sync::Arc::get_mut(&mut self).expect("a basis just made is shared");
+        basis.dl_route = mode;
+        self
+    }
+
     pub(crate) fn of(snapshot: &Snapshot) -> Option<&Self> {
         snapshot.certificate()?.downcast_ref()
     }
@@ -693,7 +700,23 @@ impl fmt::Debug for StoreService {
     }
 }
 
+/// What [`StoreService::settle_inferences`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettledInferences {
+    /// Nothing: a replica's inferences are its primary's.
+    Replica,
+    /// Nothing: they were current.
+    Current,
+    Rebuilt,
+    /// Reasoning is off: this many inferred statements were cleared.
+    Cleared(u64),
+}
+
 impl StoreService {
+    /// Opens the store alone. It knows no rules, so its reads have the inferences as they are
+    /// stored: certified where the store's record vouches for them, `not-certified` where the
+    /// last write or rebuild didn't finish. A program that reasons opens the store's pipeline
+    /// over it ([`crate::MutationPipeline::open`]).
     pub fn new(config: StoreConfig) -> StoreResult<Self> {
         config
             .process_memory_bytes
@@ -713,9 +736,23 @@ impl StoreService {
         config: StoreConfig,
         runtime: std::sync::Arc<crate::Runtime>,
     ) -> StoreResult<Self> {
+        Self::open_as(config, runtime, crate::StoreRole::Repository)
+    }
+
+    /// [`Self::with_runtime`], a store on disk in the directory of a store of `role`.
+    fn open_as(
+        config: StoreConfig,
+        runtime: std::sync::Arc<crate::Runtime>,
+        role: crate::StoreRole,
+    ) -> StoreResult<Self> {
         config.validate()?;
         let process_memory = config.process_memory_bytes;
         process_memory.supported(nrese_exec::memory::READS_MEMORY)?;
+        // First: a directory refused leaves the process's settings to the first store accepted.
+        let lock = match config.mode {
+            StoreMode::InMemory => None,
+            StoreMode::OnDisk => Some(crate::store_role::claim(&config.data_dir, role)?),
+        };
         // The process's settings, set once (D16-489): a later store's differ and are left.
         crate::process_settings::apply_process_settings(&config);
         // Read once; both constructors take the same limit.
@@ -726,9 +763,9 @@ impl StoreService {
             compaction_memory: config.compaction_memory(),
             ..EngineConfig::default()
         };
-        let engine = match config.mode {
-            StoreMode::InMemory => Engine::new(defaults)?,
-            StoreMode::OnDisk => {
+        let engine = match lock {
+            None => Engine::new(defaults)?,
+            Some(lock) => {
                 let engine_config = EngineConfig {
                     durability: nrese_engine::DurabilityConfig {
                         verify_on_open: config.verify_on_open,
@@ -743,7 +780,7 @@ impl StoreService {
                     },
                     ..defaults
                 };
-                Engine::open(&config.data_dir, engine_config)?
+                Engine::open_locked(&config.data_dir, lock, engine_config)?
             }
         };
         engine.watch_graph(nrese_rdf::NamedNode::new_unchecked(
@@ -955,7 +992,7 @@ impl StoreService {
         // record the store vouched for. One it didn't (other rules registered) gave its
         // queries no rewriting, so the record made after it starts the rewriting anew.
         let kept = base.filter(|c| c.vouched).and_then(|c| c.ql.clone());
-        let certificate = self.certificate(state, facts, &generation, kept);
+        let certificate = self.certificate(state, facts, &generation, kept, self.dl.mode());
         let ql = ql.map(|ql| (ql, tx.base().asserted_identity()));
         let basis = self.read_basis(
             Some(certificate),
@@ -1343,26 +1380,27 @@ impl StoreService {
         self.read_basis(None, self.supports.generation(), None, None, receipt)
     }
 
-    /// `state`'s record of an exact stack under the store's settings now, with `facts`. Whether the recorded
-    /// reasoning closes the data under `owl:sameAs` (a ruleset with the equality rules):
-    /// queries may then rely on it. Its ill-typed literal isn't looked for until a need asks
-    /// ([`Certificate::ill_typed`]).
+    /// `state`'s record of an exact stack under the store's settings and the `owl2-dl` mode
+    /// passed in, with `facts`. Whether the recorded reasoning closes the data under
+    /// `owl:sameAs` (a ruleset with the equality rules): queries may then rely on it. Its
+    /// ill-typed literal isn't looked for until a need asks ([`Certificate::ill_typed`]).
     fn certificate(
         &self,
         state: crate::ReasoningState,
         facts: Facts,
         generation: &crate::support::Generation,
         kept: Ql,
+        (dl, user_rules): (bool, bool),
     ) -> Certificate {
         Certificate {
-            ql: self.ql_for(&state, kept),
+            ql: self.ql_for(&state, kept, dl),
             equality_closed: nrese_reasoner::RuleProgram::closes_equality(&state.ruleset),
-            dl: self.dl.active(),
-            user_rules: self.dl.user_rules(),
+            dl,
+            user_rules,
             vouched: !self.config.replica
                 && generation.vouches_for(&state, self.config.hide_unnamed_classes),
             state,
-            ill_typed: self.dl.active().then(Default::default),
+            ill_typed: dl.then(Default::default),
             exact: true,
             checked: facts.checked,
             rebuilt_here: facts.rebuilt_here,
@@ -1398,15 +1436,14 @@ impl StoreService {
     /// `kept`, the rewriting of the publication this one replaces, stays where its closure is
     /// the one `state` calls for, with what it asked of the data; any other publication
     /// starts the rewriting anew ([`Self::rewriting`]).
-    fn ql_for(&self, state: &crate::ReasoningState, kept: Ql) -> Ql {
+    fn ql_for(&self, state: &crate::ReasoningState, kept: Ql, dl: bool) -> Ql {
         use nrese_sparql::ql::Closure;
         let closure = match state.ruleset.as_str() {
             "owl2-rl" => Some(Closure { lists: true }),
             "owl2-ql" => Some(Closure { lists: false }),
             _ => None,
         };
-        let closure =
-            closure.filter(|_| self.ql_rewriting().applies_to(&state.ruleset) && !self.dl.active());
+        let closure = closure.filter(|_| self.ql_rewriting().applies_to(&state.ruleset) && !dl);
         kept.filter(|q| Some(q.closure()) == closure)
             .or_else(|| closure.map(|closure| self.rewriting(closure)))
     }
@@ -1876,7 +1913,7 @@ impl StoreService {
     }
 
     /// Empties the inferred stack (reasoning switched off), forgetting the marker. The rules
-    /// no longer run, so their hold goes with the record.
+    /// no longer run, so their hold goes with the record, and the `owl2-dl` mode with them.
     pub fn clear_inferred(&self) -> StoreResult<u64> {
         self.clear_inferred_recording(None)
     }
@@ -1891,18 +1928,22 @@ impl StoreService {
         #[cfg(test)]
         hooks::run(&hooks::BEFORE_CLEAR_PUBLICATION);
         let base = rematerialisation.base();
+        let bare = Certificate::bare(base, false) && !self.dl.active();
         let basis: Option<nrese_engine::Certificate> =
-            if Certificate::bare(base, false) && base.shares_equality(&base.stored()) {
+            if bare && base.shares_equality(&base.stored()) {
                 base.certificate().cloned()
             } else {
                 let receipt = self.rebuild_receipt();
                 if let Some(record) = publication {
                     rematerialisation.note_publication(record.note(receipt));
                 }
-                Some(self.read_basis(None, self.supports.generation(), None, None, receipt))
+                let generation = self.supports.generation();
+                let basis = self.read_basis(None, generation, None, None, receipt);
+                Some(basis.under((false, false)))
             };
         let prepared = rematerialisation.prepare(Vec::new(), None, basis.clone())?;
         let finished = prepared.adopt(basis)?;
+        self.dl.set_active(false, false);
         Ok(finished.summary().inferred_deleted)
     }
 
@@ -2022,7 +2063,9 @@ impl StoreService {
     pub fn prepare_query(&self, request: &SparqlQueryRequest) -> StoreResult<PreparedQuery> {
         let memory = self.settings.envelope(request.memory_limit);
         let namespaces = self.namespaces.all();
-        let mut prepared = PreparedQuery::parse_in(request, Some(&namespaces), Some(&memory))?;
+        // A refused parse is told as a run's refusal is.
+        let mut prepared = PreparedQuery::parse_in(request, Some(&namespaces), Some(&memory))
+            .map_err(|error| request.scope.told_refusal(error, &memory))?;
         prepared.hand_over(&self.settings.runtime, memory);
         if PreparedQuery::uses_rdf12(prepared.query()) {
             prepared.announce_rdf12();
@@ -2216,10 +2259,19 @@ impl StoreService {
 
     /// Switches the `owl2-dl` mode's work on or off ([`crate::dl`]): the mutation
     /// pipeline running the reasoner's `owl2-dl` mode registers it, and whether user rules
-    /// run with it.
+    /// run with it. Registered again as it is, the mode's word on a state with violations stays.
     pub fn use_dl(&self, active: bool, user_rules: bool) {
-        // The writer slot covers the mode change and installation of its record.
+        self.use_dl_where(active, user_rules, || true);
+    }
+
+    /// [`Self::use_dl`] where the inferences `fit` it, else nothing; which it was.
+    fn use_dl_where(&self, active: bool, user_rules: bool, fit: impl FnOnce() -> bool) -> bool {
+        // The writer slot covers the question, the mode change and installation of its record.
         let tx = self.engine.transaction();
+        if !fit() {
+            return false;
+        }
+        let judged = active && self.dl.active() && self.dl.user_rules() == user_rules;
         self.dl.set_active(active, user_rules);
         // The record with the mode's route: on, no QL rewriting (the bounds give the answers
         // through existentials, see `ql_for`); off, the rewriting the closure and the setting
@@ -2231,7 +2283,7 @@ impl StoreService {
             &tx,
             self.supports.generation(),
             |state| {
-                if state.violations > 0 {
+                if state.violations > 0 && !judged {
                     state.undecided = task.as_ref().and_then(|task| {
                         self.dl.undecided(tx.base(), treatments, &|| task.reached())
                     });
@@ -2239,6 +2291,7 @@ impl StoreService {
             },
             None,
         );
+        true
     }
 
     /// The `owl2-dl` mode's state.
@@ -2468,7 +2521,7 @@ impl StoreService {
         Option<nrese_sparql::ql::QlReport>,
     )> {
         let run = self.run_reporting_whole(prepared, memory, cancellation, out, report);
-        for_its_reader(prepared, crate::EntryPoint::Run, run, |_| {})
+        for_its_reader(prepared, crate::EntryPoint::Run, memory, run, |_| {})
     }
 
     fn run_reporting_whole(
@@ -2866,6 +2919,7 @@ impl StoreService {
         for_its_reader(
             prepared,
             crate::EntryPoint::Explain,
+            memory,
             self.explain_whole(prepared, memory, cancellation),
             |explanation| {
                 explanation.steps.clear();
@@ -2978,6 +3032,7 @@ impl StoreService {
         for_its_reader(
             prepared,
             crate::EntryPoint::Plan,
+            memory,
             self.plan_whole(prepared, memory, cancellation),
             |planned| {
                 planned.steps.clear();
@@ -3095,7 +3150,11 @@ impl StoreService {
             let view = self.read_snapshot_for(read)?;
             write_graph(&view, request, read.model(), &read.cancel, out)
         };
-        read.scope.told(crate::EntryPoint::GraphRead, whole())
+        read.scope.told(
+            crate::EntryPoint::GraphRead,
+            &self.read_memory(read),
+            whole(),
+        )
     }
 
     /// Whether a graph exists as the read sees it (Graph Store Protocol `HEAD`), as
@@ -3111,7 +3170,11 @@ impl StoreService {
             }
             graph_exists(&self.read_snapshot_for(read)?, target, read.model())
         };
-        read.scope.told(crate::EntryPoint::GraphExists, whole())
+        read.scope.told(
+            crate::EntryPoint::GraphExists,
+            &self.read_memory(read),
+            whole(),
+        )
     }
 
     /// Whether the read's scope reads `target`: a graph it doesn't read doesn't exist for it.
@@ -3167,8 +3230,8 @@ impl StoreService {
             return read(&view, keeps_record);
         }
         // Never committed: no writer slot, so other clients commit meanwhile. The operations
-        // read as the reader may; what they change is checked at the commit (the view is
-        // the reader's own, and shows the graphs it may read only). A private transaction
+        // read and change the graphs the reader may read: one on another graph is refused, as
+        // the commit refuses it. The right to write is checked at the commit. A private transaction
         // (dictionary lifecycle V1): the operations' own terms and pending changes are charged
         // to the reading query's envelope, and none enters the dictionary; the commit replays
         // the operations, never these ids. One budget for the request, so its pending snapshot
@@ -3178,7 +3241,8 @@ impl StoreService {
             .engine
             .speculative_over(&base, std::sync::Arc::clone(&budget))?;
         let context = self.update_context(memory.clone(), cancellation);
-        let requester = crate::Requester::new(scope.clone(), crate::WriteScope::All);
+        let writes = crate::WriteScope::of(scope.access().cloned());
+        let requester = crate::Requester::new(scope.clone(), writes);
         crate::statements::apply_statements(
             &mut tx,
             pending,
@@ -3281,7 +3345,7 @@ impl StoreService {
             .register(prepared.text(), prepared.origin(), cancellation);
         let scope = crate::ReadScope::of(prepared.access().cloned());
         let shared = || self.settings.runtime.query_memory();
-        let adds = |all: bool, op| StoreResult::Ok(all && adds_only(op, shared(), memory)?);
+        let adds = |all: bool, op| StoreResult::Ok(all && adds_only(op, shared(), memory, &scope)?);
         let deletes = !pending.ops.iter().try_fold(true, adds)?;
         let memory = memory.clone();
         // Announced on the committed view, as outside a transaction: what the transaction
@@ -3290,7 +3354,13 @@ impl StoreService {
         let committed = self.view_of(&latest, prepared.access(), &memory, Some(cancellation));
         if let Err(error) = committed.map(|view| prepared.announce_on(&view)) {
             let run = Err(error);
-            return for_its_reader(prepared, crate::EntryPoint::RunPending, run, |_| {});
+            return for_its_reader(
+                prepared,
+                crate::EntryPoint::RunPending,
+                &memory,
+                run,
+                |_| {},
+            );
         }
         let run = self.with_pending_record(
             latest.clone(),
@@ -3328,7 +3398,13 @@ impl StoreService {
                 .map(|_| ())
             },
         );
-        for_its_reader(prepared, crate::EntryPoint::RunPending, run, |_| {})
+        for_its_reader(
+            prepared,
+            crate::EntryPoint::RunPending,
+            &memory,
+            run,
+            |_| {},
+        )
     }
 
     /// The queries running now ([`crate::running`]).
@@ -3470,7 +3546,7 @@ impl StoreService {
                 read,
             ),
         };
-        context.scope.told(entry, whole)
+        context.scope.told(entry, &self.read_memory(context), whole)
     }
 
     /// Writes an image backup of the latest snapshot into `dir` ([`crate::image_backup`]).
@@ -4114,6 +4190,36 @@ impl StoreService {
             })
     }
 
+    /// Brings the inferred stack in line with `reasoning` before the first read of whatever reads
+    /// inferences ([`crate::MutationPipeline::open`], the server's start): rebuilt unless the
+    /// recorded state says it is current (same rules and semantics), and without reasoning
+    /// cleared, so that no read sees leftover inferences. A replica's come with its primary's
+    /// records and stay. The `owl2-dl` mode follows `reasoning`, with the new inferences where
+    /// there are any.
+    ///
+    /// An error before the new inferences are published changes nothing: the old ones, their
+    /// mode, their record and the store's hold stay, and the next call tries again.
+    /// [`InferencesNotRecorded`](crate::StoreError::InferencesNotRecorded) says that they are
+    /// published, and right; the next open makes them again.
+    pub fn settle_inferences(
+        &self,
+        reasoning: &nrese_reasoner::ReasonerConfig,
+    ) -> StoreResult<SettledInferences> {
+        let program = &reasoning.materialised_program();
+        let current = |program| self.reasoning_is_current(program);
+        let fit = || self.config.replica || program.as_ref().is_some_and(current);
+        let fits = self.use_dl_where(reasoning.mode().is_dl(), reasoning.rules.is_some(), fit);
+        Ok(match program {
+            _ if self.config.replica => SettledInferences::Replica,
+            Some(_) if fits => SettledInferences::Current,
+            Some(program) => {
+                self.rematerialise(program)?;
+                SettledInferences::Rebuilt
+            }
+            None => SettledInferences::Cleared(self.clear_inferred()?),
+        })
+    }
+
     /// Replaces the inferred stack with `program`'s closure over the asserted data, as one
     /// revision (see [`crate::reasoning`]). For after bulk loads, at startup and after a
     /// change of rules; commits keep it current afterwards. Register `program` as well
@@ -4124,7 +4230,8 @@ impl StoreService {
     /// as a library that rematerialises with no reasoner registered (no pipeline) reads a
     /// later version without inferred statements or certificate as one no reasoning can
     /// leave answers out of: no status, not `not-certified`; a server registers its rules
-    /// first.
+    /// first. A program that names its mode ([`dl`](nrese_reasoner::RuleProgram::dl)) switches the
+    /// `owl2-dl` mode with the publication of its closure.
     pub fn rematerialise(
         &self,
         program: impl Into<nrese_reasoner::RuleProgram>,
@@ -4204,8 +4311,10 @@ impl StoreService {
             reported.diagnostics_total,
             "materialisation skipped an ontology axiom",
         );
+        // The mode the closure is made for: in its record, and the store's once it is published.
         // Under `owl2-dl`, whether it decides the violations (`ReasoningState::undecided`).
-        let undecided = (violations > 0 && self.dl.active())
+        let mode = self.dl.mode_of(rules);
+        let undecided = (violations > 0 && mode.0)
             .then(|| {
                 let task = self.dl_stop(None);
                 self.dl.undecided(base, &self.config.dl.treatments, &|| {
@@ -4310,16 +4419,18 @@ impl StoreService {
         let reading = program.stored_equality();
         let generation = self.supports.generation();
         // A new stack starts the rewriting anew.
-        let certificate = self.certificate(state.clone(), facts, &generation, None);
+        let certificate = self.certificate(state.clone(), facts, &generation, None, mode);
         let ql = ql.map(|ql| (ql, base.asserted_identity()));
         let receipt = self.rebuild_receipt();
         let record = self.read_basis(Some(certificate), generation, ql, None, receipt);
+        let record = record.under(mode);
         if let Some(record) = publication {
             rematerialisation.note_publication(record.note(receipt));
         }
         let prepared =
             rematerialisation.prepare(closure.inferred, reading, Some(record.clone()))?;
         let finished = prepared.adopt(Some(record))?;
+        self.dl.set_active(mode.0, mode.1);
         let summary = finished.summary();
         let published = self.engine.snapshot();
         let consistency = self
@@ -4507,6 +4618,7 @@ fn adds_only(
     op: &crate::StatementOp,
     shared: Option<std::sync::Arc<nrese_exec::SharedBudget>>,
     memory: &nrese_exec::Envelope,
+    scope: &crate::ReadScope,
 ) -> StoreResult<bool> {
     use nrese_sparql_syntax::GraphUpdateOperation as Op;
     let request = match op {
@@ -4517,7 +4629,8 @@ fn adds_only(
     let insert = |op: &Op| matches!(op, Op::InsertData { .. });
     let own = request.memory_limit;
     let own = own.map(|limit| nrese_exec::Envelope::exact(Some(limit), shared));
-    let charge = crate::query_executor::ParseCharge::on(own.as_ref().unwrap_or(memory));
+    let own = own.as_ref().unwrap_or(memory);
+    let charge = crate::query_executor::ParseCharge::on(own);
     // Read as its run reads it (`nrese_sparql::compat`), the charge held until the update
     // is freed.
     let parsed = nrese_sparql::compat::parse_update_charged(
@@ -4527,7 +4640,10 @@ fn adds_only(
     );
     match parsed {
         Ok(parsed) => Ok(parsed.operations.iter().all(insert)),
-        Err(error) if error.memory_refusal().is_some() => Err(parse_error(error)),
+        // Told as the read's refusal is, with the limit that refused it.
+        Err(error) if error.memory_refusal().is_some() => {
+            Err(scope.told_refusal(parse_error(error), own))
+        }
         Err(_) => Ok(false),
     }
 }
@@ -4572,11 +4688,12 @@ fn context_outside_dl(status: Option<&nrese_sparql::Completeness>, rewritten: bo
 fn for_its_reader<T>(
     prepared: &PreparedQuery,
     entry: crate::EntryPoint,
+    memory: &nrese_exec::Envelope,
     whole: StoreResult<T>,
     redact: impl FnOnce(&mut T),
 ) -> StoreResult<T> {
     let scope = crate::ReadScope::of(prepared.access().cloned());
-    let mut whole = scope.told(entry, whole)?;
+    let mut whole = scope.told(entry, memory, whole)?;
     if !scope.reads_everything() || prepared.inference_scope.is_some() {
         redact(&mut whole);
     }

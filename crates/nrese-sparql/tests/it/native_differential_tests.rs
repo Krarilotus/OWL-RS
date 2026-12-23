@@ -16,7 +16,7 @@
 //! write their datasets and compared queries with the native rows, for a second oracle to
 //! answer ([`Dump`]; benches/oracle).
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
 use nrese_engine::{EncodedTriple, Engine, EngineConfig, ReadModel};
@@ -1553,11 +1553,26 @@ fn patterns_without_variables_keep_their_rows() {
     }
 }
 
+/// Whether `part` holds rows of `whole`, none more often than `whole` does.
+fn is_part(part: &[String], whole: &[String]) -> bool {
+    let mut left: HashMap<&String, usize> = HashMap::new();
+    for row in whole {
+        *left.entry(row).or_default() += 1;
+    }
+    part.iter().all(|row| match left.get_mut(row) {
+        Some(n) if *n > 0 => {
+            *n -= 1;
+            true
+        }
+        _ => false,
+    })
+}
+
 /// LIMIT without ORDER BY may return any rows of the result, and the native evaluator stops
 /// joining once it has enough (morsels of the first pattern; the left side of an OPTIONAL):
 /// it must return exactly min(limit, all) rows, each a row of the full result, with
-/// filters applied inside the joins, after them, and OPTIONALs, at limits around the
-/// morsel size.
+/// filters applied inside the joins, after them, OPTIONALs and expressions, at limits around
+/// the morsel size.
 #[test]
 fn limits_stop_early_with_rows_of_the_full_result() {
     let engine = Engine::new(EngineConfig::default()).unwrap();
@@ -1604,26 +1619,25 @@ fn limits_stop_early_with_rows_of_the_full_result() {
             "?s <{EX}type> ?c ; <{EX}value> ?v OPTIONAL {{ ?s <{EX}extra> ?t }} FILTER(BOUND(?t))"
         ),
         format!("?s <{EX}type> ?c ; <{EX}value> ?v FILTER NOT EXISTS {{ ?s <{EX}extra> ?t }}"),
+        format!("?s <{EX}value> ?v OPTIONAL {{ ?s <{EX}extra> ?t }}"),
+        format!("?s <{EX}value> ?v BIND(?v + 1 AS ?w) BIND(STR(?w) AS ?t)"),
+        format!("?s <{EX}type> ?c ; <{EX}link> ?t BIND(?t + 1 AS ?v)"),
     ] {
         let full_text = format!("SELECT * WHERE {{ {body} }}");
         let full_query = SparqlParser::new().parse_query(&full_text).unwrap();
-        let full: HashSet<String> = rows(
+        let full = rows(
             evaluate_query(&snapshot, &full_query, &options).unwrap(),
             false,
-        )
-        .into_iter()
-        .collect();
+        );
         for limit in [1, 10, 1023, 1024, 1025, 4097, 9000, 20_000, 100_000] {
             let text = format!("SELECT * WHERE {{ {body} }} LIMIT {limit}");
             let query = SparqlParser::new().parse_query(&text).unwrap();
             let limited = rows(evaluate_query(&snapshot, &query, &options).unwrap(), false);
             assert_eq!(limited.len(), limit.min(full.len()), "{text}");
-            for row in &limited {
-                assert!(
-                    full.contains(row),
-                    "{text}: {row} isn't a row of the full result"
-                );
-            }
+            assert!(
+                is_part(&limited, &full),
+                "{text}: not rows of the full result"
+            );
         }
     }
 }
@@ -1806,10 +1820,15 @@ fn year_bounds_equal_the_reference() {
 
 /// Open closures (`?a p+ ?b`, `?a p* ?b`) and their counts, which the native evaluator
 /// computes from the closure's size per node without building pairs, on random graphs with
-/// cycles and self-loops, in the default graph, a named graph and the merge of graphs.
+/// cycles and self-loops, in the default graph, a named graph and the merge of graphs. And
+/// between two known ends: as many solutions as the open path's bag holds the pair, and for
+/// `p*` the reference's own answer from a term to itself, which the graph may not have.
 #[test]
 fn open_closures_and_their_counts_equal_the_reference() {
     let mut rng = Rng::seeded(20_261_001);
+    // The ends' own draws: the graphs stay as they were.
+    let mut ends = Rng::seeded(20_261_222);
+    let (mut joined, mut apart) = (0, 0);
     for round in 0..12 {
         let engine = Engine::new(EngineConfig::default()).unwrap();
         let mut tx = engine.transaction();
@@ -1843,6 +1862,10 @@ fn open_closures_and_their_counts_equal_the_reference() {
             format!("(<{EX}next>|^<{EX}other>)+"),
             format!("(<{EX}next>/<{EX}next>)*"),
             format!("^<{EX}next>*"),
+            format!("^(<{EX}next>+)"),
+            format!("!<{EX}other>+"),
+            format!("<{EX}other>/<{EX}next>+"),
+            format!("<{EX}next>|<{EX}next>+"),
         ] {
             for (dataset, group, union) in [
                 (String::new(), format!("?a {path} ?b"), false),
@@ -1851,6 +1874,7 @@ fn open_closures_and_their_counts_equal_the_reference() {
                     format!("GRAPH <{EX}g> {{ ?a {path} ?b }}"),
                     false,
                 ),
+                (String::new(), format!("GRAPH ?g {{ ?a {path} ?b }}"), false),
                 (format!("FROM <{EX}g>"), format!("?a {path} ?b"), false),
                 (String::new(), format!("?a {path} ?b"), true),
             ] {
@@ -1869,9 +1893,57 @@ fn open_closures_and_their_counts_equal_the_reference() {
                     let context = format!("round {round}, union {union}: {text}");
                     assert_same_rows(&native, &expected, &context);
                 }
+                let count = |select: &str, group: &str, oracle: bool| {
+                    let text = format!("SELECT {select} {dataset} WHERE {{ {group} }}");
+                    let query = SparqlParser::new().parse_query(&text).unwrap();
+                    let results = match oracle {
+                        true => reference(&snapshot, &query, &options),
+                        false => evaluate_query(&snapshot, &query, &options),
+                    };
+                    rows(results.unwrap(), false)
+                };
+                let pairs = count("?a ?b", &group, true);
+                for _ in 0..16 {
+                    let mut end = || match ends.below(8) {
+                        0 => format!("<{EX}lone{}>", ends.below(5)),
+                        1 => format!("<{EX}nowhere>"),
+                        _ => format!("<{EX}n{}>", ends.below(nodes)),
+                    };
+                    let (mut a, mut b) = (end(), end());
+                    if ends.below(4) == 0 {
+                        b = a.clone();
+                    }
+                    // A third from the pairs the path connects (a literal is no subject): the
+                    // connected ones don't hang on the seed's luck.
+                    if !pairs.is_empty()
+                        && ends.below(3) == 0
+                        && let Some((from, to)) = ends.pick(&pairs).split_once('\t')
+                        && from.starts_with('<')
+                    {
+                        (a, b) = (from.to_owned(), to.to_owned());
+                    }
+                    let pair = format!("{a}\t{b}");
+                    let held = pairs.iter().filter(|&row| *row == pair).count();
+                    let between = group.replace("?a", &a).replace("?b", &b);
+                    let itself = match a == b && path.ends_with('*') {
+                        true => count("*", &between, true).len(),
+                        false => 0,
+                    };
+                    assert_eq!(
+                        count("*", &between, false).len(),
+                        held.max(itself),
+                        "round {round}, union {union}, {dataset}: {between}"
+                    );
+                    joined += usize::from(held > 0 && a != b);
+                    apart += usize::from(held.max(itself) == 0);
+                }
             }
         }
     }
+    assert!(
+        joined > 200 && apart > 200,
+        "{joined} pairs of two ends connected, {apart} not"
+    );
 }
 
 /// A path over the merge of graphs answers as it does over one graph that holds their
@@ -3404,6 +3476,36 @@ fn three_answers(
     }
 }
 
+/// The variables and rows native gives for `text`, a drawn query with a LIMIT, within
+/// [`BUDGET_MIB`], or why it gives none.
+fn limited_part(
+    snapshot: &nrese_engine::Snapshot,
+    text: &str,
+    setting: Setting,
+) -> Result<(Vec<String>, Vec<String>), String> {
+    let query = SparqlParser::new()
+        .parse_query(text)
+        .map_err(|e| e.to_string())?;
+    let options = QueryOptions {
+        resources: nrese_sparql::Resources {
+            memory: nrese_exec::Envelope::new(Some(BUDGET_MIB << 20), None),
+            ..Default::default()
+        },
+        ..setting.options()
+    };
+    let mut names = Vec::new();
+    let rows = caught(|| {
+        let results = evaluate_query(snapshot, &query, &options).map_err(|e| e.to_string())?;
+        if let QueryResults::Solutions(solutions) = &results {
+            names = (solutions.variables().iter())
+                .map(|v| v.as_str().to_owned())
+                .collect();
+        }
+        try_rows_with(results, false, false).map_err(|e| e.to_string())
+    })?;
+    Ok((names, rows))
+}
+
 /// The memory each evaluation of [`mixed_differential`] may hold.
 const BUDGET_MIB: usize = 512;
 
@@ -3863,10 +3965,39 @@ fn mixed_differential(base: u64, settings: &[Setting]) {
                         .steps,
                 )
             };
+            let mut failing = drawn.text.clone();
             match verdict(&answers, plan, &drawn.text) {
                 Verdict::Agree => {
                     all_fail += usize::from(answers.all_fail());
-                    continue;
+                    let Ok(whole) = &answers.native else {
+                        continue;
+                    };
+                    if drawn.ordered
+                        || drawn.order_dependent
+                        || drawn.reduced
+                        || has_extremes(&drawn.text)
+                        || variables(&snapshot, &query) == ["ASK"]
+                    {
+                        continue;
+                    }
+                    // Of an unordered answer a LIMIT may give any rows, as many as it says. It
+                    // is written before a VALUES that ends the query.
+                    let (limit, offset) = (1 + query_case % 5, query_case % 3);
+                    let slice = format!(" LIMIT {limit} OFFSET {offset}");
+                    let end = match drawn.source.ends_with("| query-values") {
+                        true => drawn.text.rfind(" VALUES ").unwrap(),
+                        false => drawn.text.len(),
+                    };
+                    failing.insert_str(end, &slice);
+                    let given = limit.min(whole.len().saturating_sub(offset));
+                    let part = limited_part(&snapshot, &failing, setting);
+                    if part.is_ok_and(|(names, rows)| {
+                        names == variables(&snapshot, &query)
+                            && rows.len() == given
+                            && is_part(&rows, whole)
+                    }) {
+                        continue;
+                    }
                 }
                 Verdict::Known(shape) => {
                     let judged = match answers.reference {
@@ -3906,7 +4037,7 @@ fn mixed_differential(base: u64, settings: &[Setting]) {
                 }
                 Verdict::Disagree => {}
             }
-            failures.push(format!("{context}: {}", drawn.text));
+            failures.push(format!("{context}: {failing}"));
             let Some(dir) = &collect else {
                 continue;
             };
@@ -3943,7 +4074,7 @@ fn mixed_differential(base: u64, settings: &[Setting]) {
                 "=== {context}\nsetting: {setting:?}\nsource: {}\nshapes: {}\nquery: {}\nnamed: {named}\nnamed verdict: {verdict}\n",
                 drawn.source,
                 shapes.join(" ; "),
-                drawn.text,
+                failing,
             ));
             records.push_str(&format!("differs: {}\n", answers.odd(&drawn.text)));
             records.push_str(&listed_or_error("native", &answers.native));
@@ -6819,7 +6950,7 @@ fn joins_over_graph_sets_by_probes_and_by_scans_equal_the_reference() {
 fn exists_pattern(rng: &mut Rng) -> String {
     let p = |rng: &mut Rng| format!("<{EX}p{}>", rng.below(4));
     let outer = |rng: &mut Rng| rng.pick(&["?a", "?b", "?c"]).to_string();
-    match rng.below(17) {
+    match rng.below(24) {
         0 => format!("?b {} ?x", p(rng)),
         1 => format!("?x {} {}", p(rng), outer(rng)),
         // Correlated filters at the top.
@@ -6861,18 +6992,29 @@ fn exists_pattern(rng: &mut Rng) -> String {
             p(rng),
             outer(rng)
         ),
-        _ => format!("{{ SELECT ?b WHERE {{ ?b {} ?y }} LIMIT 1 }}", p(rng)),
+        16 => format!("{{ SELECT ?b WHERE {{ ?b {} ?y }} LIMIT 1 }}", p(rng)),
+        // Triple patterns alone: over two values of the row, meeting in one value, linked
+        // through a variable of their own, with one twice, and sharing nothing with the row.
+        17 => format!("?a {} {}", p(rng), outer(rng)),
+        18 => format!("?a ?x {}", outer(rng)),
+        19 => format!("?b {} ?x ; {} ?y", p(rng), p(rng)),
+        20 => format!("?x {} ?b . ?b {} ?y", p(rng), p(rng)),
+        21 => format!("?b {} ?x . ?x {} ?y", p(rng), p(rng)),
+        22 => format!("?x {} ?x . ?x {} {}", p(rng), p(rng), outer(rng)),
+        _ => format!("?x {} ?y", p(rng)),
     }
 }
 
 /// `EXISTS` over any pattern and anywhere an expression may stand (FILTER, inside `||`
 /// and `!`, BIND, an OPTIONAL's condition, under GRAPH), correlated with the outer
 /// solution in every way, on outer solutions with unbound variables: equal to the reference evaluator,
-/// and on the native executor wherever the correlation allows.
+/// and on the native executor wherever the correlation allows. MINUS of the same patterns
+/// too. Each query runs by the estimates, and with index joins forced and switched off, so
+/// that the pattern is looked up at the rows' values wherever it can be.
 #[test]
 fn exists_equal_the_reference() {
     let mut rng = Rng::seeded(20_260_937);
-    let (mut checked, mut native_runs, mut with_solutions) = (0, 0, 0);
+    let (mut checked, mut native_runs, mut with_solutions, mut looked) = (0, 0, 0, 0);
     let covered = |checked: usize, native_runs: usize, with_solutions: usize| {
         native_runs * 10 > checked * 7 && with_solutions * 2 > checked
     };
@@ -6884,18 +7026,29 @@ fn exists_equal_the_reference() {
         load_spread_over_graphs(&engine, &mut rng);
         let snapshot = engine.snapshot();
         for query_case in 0..50 {
-            let outer = format!(
-                "?a <{EX}p{}> ?b . {}",
-                rng.below(4),
-                if rng.below(2) == 0 {
-                    format!("OPTIONAL {{ ?b <{EX}p{}> ?c }}", rng.below(4))
-                } else {
-                    format!("?b <{EX}p{}> ?c", rng.below(4))
-                }
-            );
+            let outer = match rng.below(8) {
+                // Rows given: a term no statement has, a literal, one unbound, one twice.
+                0 => format!(
+                    "VALUES (?a ?b) {{ (<{EX}e1> 3) (<{EX}e2> UNDEF) (<{EX}none> <{EX}e1>) (<{EX}e1> 3) (\"s1\"@en <{EX}e2>) }}"
+                ),
+                1 => format!("VALUES ?b {{ <{EX}e1> <{EX}e2> 3 <{EX}e1> }}"),
+                // No rows.
+                2 => format!("?a <{EX}none> ?b"),
+                _ => format!(
+                    "?a <{EX}p{}> ?b . {}",
+                    rng.below(4),
+                    if rng.below(2) == 0 {
+                        format!("OPTIONAL {{ ?b <{EX}p{}> ?c }}", rng.below(4))
+                    } else {
+                        format!("?b <{EX}p{}> ?c", rng.below(4))
+                    }
+                ),
+            };
             let exists = exists_pattern(&mut rng);
+            // Outside an EXISTS, which puts the row's value in, a LIMIT may give any row.
+            let whole = exists.replace(" LIMIT 1", "");
             let not = if rng.below(3) == 0 { "NOT " } else { "" };
-            let text = match rng.below(7) {
+            let text = match rng.below(10) {
                 0 | 1 => format!("SELECT * WHERE {{ {outer} FILTER {not}EXISTS {{ {exists} }} }}"),
                 2 => format!(
                     "SELECT * WHERE {{ {outer} FILTER(BOUND(?c) || {not}EXISTS {{ {exists} }}) }}"
@@ -6908,6 +7061,14 @@ fn exists_equal_the_reference() {
                 ),
                 5 => format!(
                     "SELECT * WHERE {{ GRAPH ?g {{ {outer} FILTER {not}EXISTS {{ {exists} }} }} }}"
+                ),
+                6 => format!(
+                    "SELECT * WHERE {{ GRAPH <{EX}g0> {{ {outer} FILTER {not}EXISTS {{ {exists} }} }} }}"
+                ),
+                7 => format!("SELECT * WHERE {{ {outer} MINUS {{ {whole} }} }}"),
+                8 => format!(
+                    "SELECT * WHERE {{ GRAPH {} {{ {outer} MINUS {{ {whole} }} }} }}",
+                    rng.pick(&["?g", "<http://example.com/g1>"])
                 ),
                 _ => format!(
                     "SELECT ?a (COUNT(*) AS ?n) WHERE {{ {outer} FILTER {not}EXISTS {{ {exists} }} }} GROUP BY ?a"
@@ -6933,14 +7094,30 @@ fn exists_equal_the_reference() {
                 );
                 native_runs += 1;
             }
-            let native = rows(evaluate_query(&snapshot, &query, &options).unwrap(), false);
             let oracle = QueryOptions { ..options.clone() };
             let expected = rows(reference(&snapshot, &query, &oracle).unwrap(), false);
-            assert_same_rows(&native, &expected, &context);
+            for index_joins in [None, Some(true), Some(false)] {
+                let options = QueryOptions {
+                    index_joins,
+                    ..options.clone()
+                };
+                let native = rows(evaluate_query(&snapshot, &query, &options).unwrap(), false);
+                assert_same_rows(&native, &expected, &format!("{context}, {index_joins:?}"));
+            }
+            let forced = QueryOptions {
+                index_joins: Some(true),
+                ..options
+            };
+            let plan = explain_query(&snapshot, &query, &forced).unwrap();
+            looked += usize::from(plan.steps.iter().any(|s| s.operator == "index look"));
             checked += 1;
-            with_solutions += usize::from(!native.is_empty());
+            with_solutions += usize::from(!expected.is_empty());
         }
     }
+    assert!(
+        looked * 20 > checked,
+        "{checked} checked, {looked} looked up at the rows' values"
+    );
     assert!(
         covered(checked, native_runs, with_solutions),
         "{checked} checked, {native_runs} native (a quarter of the EXISTS patterns are correlated deeper than the native executor takes), {with_solutions} with solutions"

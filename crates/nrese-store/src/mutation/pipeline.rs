@@ -17,7 +17,7 @@ use super::record::ReasoningRunRecord;
 use super::ticket::{MutationTicket, publishing};
 use crate::config::ShaclGate;
 use crate::delta::MutationDeltaPreview;
-use crate::error::StoreError;
+use crate::error::{StoreError, StoreResult};
 use crate::graph_store::{GraphDeleteReport, GraphTarget, GraphWriteReport, GraphWriteRequest};
 use crate::service::{ConsistencyReport, PublicationBasis, StoreService, severity};
 use crate::update::{SparqlUpdateRequest, UpdateExecutionReport};
@@ -61,6 +61,10 @@ impl Drop for MutationPipeline {
 }
 
 impl MutationPipeline {
+    /// The write path of a store whose inferences are in line with `reasoner`'s rules already
+    /// ([`Self::open`] brings them in line). Over another store, reads until its first write
+    /// have the inferences as they are stored, `not-certified` unless the store's record
+    /// vouches for them.
     pub fn new(store: Arc<StoreService>, reasoner: Arc<ReasonerService>) -> Self {
         let rules = reasoner
             .config()
@@ -79,6 +83,16 @@ impl MutationPipeline {
             #[cfg(any(test, feature = "fault-points"))]
             holds: Arc::default(),
         }
+    }
+
+    /// The write path of `store` under `reasoner`'s rules, the inferences brought in line with
+    /// them first ([`StoreService::settle_inferences`]): how a program that embeds the store
+    /// opens it. After a write that didn't finish, or a change of rules, that is a rebuild, and
+    /// its error (the process's memory limit, say) is returned. A store has one pipeline at a
+    /// time: opening another replaces its rules and mode.
+    pub fn open(store: Arc<StoreService>, reasoner: Arc<ReasonerService>) -> StoreResult<Self> {
+        store.settle_inferences(reasoner.config())?;
+        Ok(Self::new(store, reasoner))
     }
 
     pub(crate) fn prepare_from_start(self) -> Arc<Self> {
@@ -277,7 +291,15 @@ impl MutationPipeline {
     ) -> Result<MutationCommitReport, MutationError> {
         let kind = command.kind();
         let known_error = |error| ticket.end_error(error);
-        let store_error = |source| known_error(MutationError::Store { kind, source });
+        // Every store refusal of this write as its writer may be told it, the SHACL gate's
+        // and the preflight's included (`ReadScope::told_refusal`).
+        let store_error = |source| {
+            // A write's envelope has no limit of its own ([`StoreService::envelope`]).
+            let source = requester
+                .read
+                .told_refusal(source, &self.store.envelope(None));
+            known_error(MutationError::Store { kind, source })
+        };
         write_stop.check_entry()?;
         // A read replica's content is its primary's: refused before anything is interned.
         if let Err(refused) = self.store.refuse_on_replica() {

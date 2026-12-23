@@ -299,7 +299,7 @@ impl Effective {
 }
 
 /// A repository's settings, in its directory.
-const SETTINGS_FILE: &str = "repository.json";
+pub(crate) const SETTINGS_FILE: &str = "repository.json";
 
 /// The default repository's id.
 pub const DEFAULT_REPOSITORY: &str = "nrese";
@@ -532,10 +532,10 @@ impl Catalog {
             })?;
         effective.apply(&store);
         store.log_shacl_gate_state(DEFAULT_REPOSITORY);
-        let default = Repository::new(
-            MutationPipeline::new(Arc::new(store), Arc::new(effective.reasoner(&reasoner))),
-            default_settings,
-        );
+        let default =
+            MutationPipeline::open(Arc::new(store), Arc::new(effective.reasoner(&reasoner)))
+                .map_err(|error| CatalogError::of_store(&error))?;
+        let default = Repository::new(default, default_settings);
         let root = matches!(template.mode, StoreMode::OnDisk)
             .then(|| template.data_dir.join("repositories"));
         let repositories = Self {
@@ -597,6 +597,13 @@ impl Catalog {
                         unavailable(id, why);
                         continue;
                     }
+                }
+                // A store opens only in its own role; one of another is left as it is.
+                if let Err(error @ crate::StoreError::OtherRole { .. }) =
+                    crate::store_role::check(&entry.path(), crate::StoreRole::Repository)
+                {
+                    tracing::warn!(%error, "left as it is");
+                    continue;
                 }
                 if !valid(&id) {
                     tracing::warn!(repository = %id, "a repository id that can't be created any more (it starts or ends with '.' or is a device name): opened as it is; copy it into a repository with another id to move the data directory between systems");
@@ -684,26 +691,10 @@ impl Catalog {
         if let Some(services) = services {
             store.set_service_client(services.0);
         }
-        if !self.template.replica {
-            match reasoner.config().materialised_program() {
-                Some(program) if !store.reasoning_is_current(&program) => {
-                    store
-                        .rematerialise(&program)
-                        .map_err(|error| CatalogError::of_store(&error))?;
-                }
-                Some(_) => {}
-                None => {
-                    store
-                        .clear_inferred()
-                        .map_err(|error| CatalogError::of_store(&error))?;
-                }
-            }
-        }
-        store.log_shacl_gate_state(id);
-        Ok(Repository::new(
-            MutationPipeline::new(Arc::new(store), Arc::new(reasoner)),
-            settings,
-        ))
+        let pipeline = MutationPipeline::open(Arc::new(store), Arc::new(reasoner))
+            .map_err(|error| CatalogError::of_store(&error))?;
+        pipeline.store().log_shacl_gate_state(id);
+        Ok(Repository::new(pipeline, settings))
     }
 
     /// Where repository `id`'s settings are kept (`None` in memory).
@@ -1623,6 +1614,32 @@ mod tests {
         );
     }
 
+    /// Spec: a change of a repository's reasoning to `owl2-dl` publishes the new inferences
+    /// under that mode: a reader between their publication and the settings' reads them so.
+    #[test]
+    fn a_change_to_owl2_dl_publishes_the_new_closure_under_it() {
+        use super::{DEFAULT_REPOSITORY, RepositorySettings};
+        let store = crate::StoreService::new(crate::StoreConfig::in_memory()).unwrap();
+        let config =
+            nrese_reasoner::ReasonerConfig::for_mode(nrese_reasoner::ReasoningMode::Owl2Rl);
+        let reasoner = nrese_reasoner::ReasonerService::new(config);
+        let catalog = super::Catalog::open(store, reasoner).unwrap();
+        let repository = catalog.get(DEFAULT_REPOSITORY).unwrap();
+        let store = std::sync::Arc::clone(repository.pipeline.read().store());
+        assert!(!store.publication_report().dl_mode, "setup");
+        let seen = std::rc::Rc::new(std::cell::Cell::new(None));
+        let record = std::rc::Rc::clone(&seen);
+        crate::service::hooks::AFTER_PUBLICATION.set(Some(Box::new(move || {
+            record.set(Some(store.publication_report().dl_mode));
+        })));
+        let dl = RepositorySettings {
+            reasoning: Some("owl2-dl".to_owned()),
+            ..RepositorySettings::default()
+        };
+        catalog.change(DEFAULT_REPOSITORY, dl).unwrap();
+        assert_eq!(seen.get(), Some(true));
+    }
+
     fn on_disk(dir: &std::path::Path) -> super::Catalog {
         let store = crate::StoreService::new(crate::StoreConfig::on_disk(dir)).unwrap();
         super::Catalog::open(
@@ -1780,12 +1797,22 @@ mod tests {
         catalog
             .create("probe", RepositorySettings::default())
             .unwrap();
+        // A start, the repositories' directory unsyncable, the default store's not: as in the
+        // server, that store's inferences are in line before the catalogue opens.
+        let start = || {
+            crate::metadata::tests::FAIL_DIR_SYNC.set(false);
+            let store = crate::StoreService::new(crate::StoreConfig::on_disk(dir.path())).unwrap();
+            let rules = nrese_reasoner::ReasonerConfig::default();
+            store.settle_inferences(&rules).unwrap();
+            crate::metadata::tests::FAIL_DIR_SYNC.set(true);
+            super::Catalog::open(store, nrese_reasoner::ReasonerService::new(rules)).unwrap()
+        };
         crate::metadata::tests::FAIL_DIR_SYNC.set(true);
         let removal = catalog.delete("probe");
         drop(catalog);
         // Two starts with the folder unsyncable: nothing in memory remembers the removal.
-        drop(on_disk(dir.path()));
-        let catalog = on_disk(dir.path());
+        drop(start());
+        let catalog = start();
         let recreated = catalog.create("probe", RepositorySettings::default());
         crate::metadata::tests::FAIL_DIR_SYNC.set(false);
         assert!(
