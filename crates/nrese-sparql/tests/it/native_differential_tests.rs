@@ -1602,6 +1602,13 @@ fn limits_stop_early_with_rows_of_the_full_result() {
         for quad in &quads {
             tx.insert(quad.as_ref());
         }
+        // Of the first 9,000 only the last 1,000 have a partner in the larger pattern.
+        for (p, held) in [("early", i < 9_000), ("late", i >= 8_000)] {
+            if held {
+                let quad = Quad::new(s.clone(), ex(p), ex("x"), GraphName::DefaultGraph);
+                tx.insert(quad.as_ref());
+            }
+        }
         if i % 4 == 0 {
             let quad = Quad::new(s, ex("extra"), ex("x"), GraphName::DefaultGraph);
             tx.insert(quad.as_ref());
@@ -1610,10 +1617,17 @@ fn limits_stop_early_with_rows_of_the_full_result() {
     tx.commit().unwrap();
     let snapshot = engine.snapshot();
     let options = QueryOptions::default();
+    // As over larger patterns, where a LIMIT reads the first rows of the first alone.
+    let probing = QueryOptions {
+        index_joins: Some(true),
+        ..QueryOptions::default()
+    };
     for body in [
         format!("?s <{EX}type> <{EX}C1> ; <{EX}value> ?v ; <{EX}link> ?t"),
         format!("?s <{EX}type> ?c ; <{EX}link> ?t . ?t <{EX}value> ?v FILTER(?v > 500)"),
         format!("?s <{EX}value> ?v ; <{EX}link> ?t FILTER(?v < 3)"),
+        format!("?s <{EX}early> ?a . ?s <{EX}late> ?b"),
+        format!("?s <{EX}early> ?a . ?s <{EX}late> ?b FILTER(STR(?s) > \"{EX}s85\")"),
         format!("?s <{EX}type> ?c ; <{EX}value> ?v OPTIONAL {{ ?s <{EX}extra> ?t }}"),
         format!(
             "?s <{EX}type> ?c ; <{EX}value> ?v OPTIONAL {{ ?s <{EX}extra> ?t }} FILTER(BOUND(?t))"
@@ -1638,12 +1652,14 @@ fn limits_stop_early_with_rows_of_the_full_result() {
         for limit in [1, 10, 1023, 1024, 1025, 4097, 9000, 20_000, 100_000] {
             let text = format!("SELECT * WHERE {{ {body} }} LIMIT {limit}");
             let query = SparqlParser::new().parse_query(&text).unwrap();
-            let limited = rows(evaluate_query(&snapshot, &query, &options).unwrap(), false);
-            assert_eq!(limited.len(), limit.min(full.len()), "{text}");
-            assert!(
-                is_part(&limited, &full),
-                "{text}: not rows of the full result"
-            );
+            for options in [&options, &probing] {
+                let limited = rows(evaluate_query(&snapshot, &query, options).unwrap(), false);
+                assert_eq!(limited.len(), limit.min(full.len()), "{text}");
+                assert!(
+                    is_part(&limited, &full),
+                    "{text}: not rows of the full result"
+                );
+            }
         }
     }
 }

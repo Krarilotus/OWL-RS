@@ -265,6 +265,36 @@ fn limits_stop_the_joins_early() {
     );
 }
 
+/// Where the patterns are joined by probes, as large ones are, a small LIMIT reads and joins a few
+/// rows of the first: of 3,000, 64 for LIMIT 5, and 200 for a page that ends at row 100. One that
+/// ends at row 200 takes the first morsel, as before.
+#[test]
+fn a_small_limit_reads_a_few_rows_of_the_first_pattern() {
+    let engine = engine();
+    let probing = QueryOptions {
+        index_joins: Some(true),
+        ..QueryOptions::default()
+    };
+    for (slice, scanned, read) in [
+        ("LIMIT 5", 64, 64),
+        ("LIMIT 10 OFFSET 90", 200, 200),
+        ("LIMIT 10 OFFSET 190", 3000, 1024),
+    ] {
+        let query = format!("SELECT * WHERE {{ ?s e:label ?o . ?s e:kind ?k }} {slice}");
+        let text = format!("PREFIX e: <{EX}> {query}");
+        let parsed = SparqlParser::new().parse_query(&text).unwrap();
+        let steps = explain_query(&engine.snapshot(), &parsed, &probing)
+            .unwrap()
+            .steps;
+        let rows = |operator: &str| {
+            let step = steps.iter().find(|s| s.operator == operator);
+            step.map(|s| s.rows)
+        };
+        assert_eq!(rows("scan"), Some(scanned), "{query}: {steps:#?}");
+        assert_eq!(rows("limit pushdown"), Some(read), "{query}: {steps:#?}");
+    }
+}
+
 /// A LIMIT without ORDER BY computes an expression, and reads a pattern under an OPTIONAL, for
 /// the rows it gives alone.
 #[test]

@@ -930,24 +930,35 @@ fn a_limit_over_several_patterns_leaves_nothing_charged() {
         ]
     }));
     let snapshot = engine.snapshot();
-    let options = QueryOptions::default();
-    let text = "SELECT * WHERE { ?s <urn:p> ?o . ?s <urn:q> ?x } LIMIT 10";
-    let Query::Select { pattern, .. } = SparqlParser::new().parse_query(text).unwrap() else {
-        panic!("a SELECT")
-    };
-    let ctx = Context::new(&snapshot, &options, None, None);
-    let before = ctx.budget.used();
-    let answer = ctx.eval(&pattern).ok().expect("room");
-    assert!(answer.table.len() >= 10, "the limit's rows");
-    ctx.consumed(answer);
-    let held = ctx.budget.used() as i64 - before as i64;
-    assert_eq!(
-        held,
-        0,
-        "after the LIMIT's answer was consumed the budget still holds {held} bytes; it should \
-         hold 0 (the first pattern's {ROWS} rows of two columns are {} bytes)",
-        ROWS * 2 * 8
-    );
+    // By probes too, where the first morsel's first rows are read alone: enough of them, and
+    // (no `?o` has an `?x`) none, so that the whole pattern is read after them.
+    for (index_joins, joined, given) in [
+        (None, "?s", 10),
+        (Some(true), "?s", 10),
+        (Some(true), "?o", 0),
+    ] {
+        let options = QueryOptions {
+            index_joins,
+            ..QueryOptions::default()
+        };
+        let text = format!("SELECT * WHERE {{ ?s <urn:p> ?o . {joined} <urn:q> ?x }} LIMIT 10");
+        let Query::Select { pattern, .. } = SparqlParser::new().parse_query(&text).unwrap() else {
+            panic!("a SELECT")
+        };
+        let ctx = Context::new(&snapshot, &options, None, None);
+        let before = ctx.budget.used();
+        let answer = ctx.eval(&pattern).ok().expect("room");
+        assert!(answer.table.len() >= given, "the limit's rows");
+        ctx.consumed(answer);
+        let held = ctx.budget.used() as i64 - before as i64;
+        assert_eq!(
+            held,
+            0,
+            "{text}: after the LIMIT's answer was consumed the budget still holds {held} bytes; \
+             it should hold 0 (the first pattern's {ROWS} rows of two columns are {} bytes)",
+            ROWS * 2 * 8
+        );
+    }
 }
 
 /// Spec (D16-579): the same LIMIT's morsels hold no more than they are charged at any moment
