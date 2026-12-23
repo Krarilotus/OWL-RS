@@ -441,3 +441,67 @@ fn ending(hir: &Hir) -> Option<(Finder<'static>, u128)> {
     }
     None
 }
+
+/// Whether a replacement names a group, as [`xpath_replacement`] reads it: `$1`, or `$01`. `$0` is
+/// the match itself, and an escaped `$` a character.
+pub(super) fn names_a_group(mut replacement: &str) -> bool {
+    while let Some(at) = replacement.find(['\\', '$']) {
+        let escape = replacement[at..].starts_with('\\');
+        replacement = &replacement[at + 1..];
+        if escape {
+            let mut chars = replacement.chars();
+            chars.next();
+            replacement = chars.as_str();
+        } else if (replacement.trim_start_matches('0')).starts_with(|c: char| c.is_ascii_digit()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// XPath's replacement string (F&O 3.1 `fn:replace`) for a pattern with `groups` capturing
+/// groups, in the `regex` crate's syntax: `\$` and `\\` are a literal `$` and `\`; `$` and
+/// the digits after it are the number N of a group: N at most `groups` (0: the whole
+/// match) that group, N above `groups` but at most 9 the empty string, else the last digit
+/// literal and the rest read again. Any other `$` or `\` is an error (FORX0004): `None`.
+pub(super) fn xpath_replacement(replacement: &str, groups: usize) -> Option<String> {
+    let mut out = String::with_capacity(replacement.len() + 8);
+    let mut chars = replacement.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next()? {
+                '$' => out.push_str("$$"),
+                '\\' => out.push('\\'),
+                _ => return None,
+            },
+            '$' => {
+                let mut digits = String::new();
+                while let Some(&d) = chars.peek().filter(|d| d.is_ascii_digit()) {
+                    digits.push(d);
+                    chars.next();
+                }
+                if digits.is_empty() {
+                    return None;
+                }
+                // The longest number that names a group (or is at most 9); the digits
+                // after it are literal. A longer prefix is never a smaller number, so one
+                // pass finds it (a first digit always is at most 9).
+                let limit = groups.max(9);
+                let (mut number, mut take) = (0, 0);
+                for digit in digits.bytes() {
+                    let next = number * 10 + usize::from(digit - b'0');
+                    if next > limit {
+                        break;
+                    }
+                    (number, take) = (next, take + 1);
+                }
+                if number <= groups {
+                    out.push_str(&format!("${{{number}}}"));
+                }
+                out.push_str(&digits[take..]);
+            }
+            c => out.push(c),
+        }
+    }
+    Some(out)
+}

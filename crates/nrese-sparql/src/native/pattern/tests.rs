@@ -5,7 +5,7 @@ use nrese_exec::{Envelope, IdTable};
 use nrese_rdf::{GraphName, Literal, NamedNode, Quad, Variable};
 use nrese_sparql_syntax::algebra::{Expression, Function};
 
-use super::super::expr::{Evaluator, names_a_group, xpath_replacement};
+use super::super::expr::Evaluator;
 use super::super::{FilterMask, Solutions, fast};
 use super::*;
 use crate::QueryEvaluationError;
