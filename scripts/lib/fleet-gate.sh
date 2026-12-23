@@ -22,6 +22,8 @@
 # runs the commit's own scripts/lib/windows-job.ps1 and through it its scripts/check.sh windows.
 # MODE stack (LIST empty): the same job on the same hosts, running scripts/check.sh stack (the stack
 # guard in the release profile) in place of windows (windows-job.ps1's TIER argument). Never a merge gate.
+# NRESE_GATE_BORROW: the gate may run in the host's other lane when its own is taken (gate-job.sh); a
+# landing's job isn't told, so it waits for its own.
 # NRESE_GATE_HOSTS: only these hosts. It follows the job and reads its result: valid only when it
 # is for TREE, LIST_HASH, this tier and IDENTITY (the toolchain and the flags,
 # scripts/lib/gate-key.sh) and left no tracked file changed; for windows also only when the suite
@@ -200,6 +202,7 @@ gate() {
     for var in NRESE_TARGET_CPU RUSTFLAGS NRESE_W3C_OPTIONAL NRESE_GATE_BUDGET_GB; do
       [ -z "${!var:-}" ] || echo "$var = $(q "${!var}")"
     done
+    [ -n "$class" ] || [ -z "${NRESE_GATE_BORROW:-}" ] || echo "NRESE_GATE_BORROW = $(q "$NRESE_GATE_BORROW")"
     echo '[requires]'
     echo "os = $(q "$os")"
     echo "cores = $cores"

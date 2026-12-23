@@ -19,6 +19,10 @@
 # behind it, and no sweep of push's, an older runner's or /verify's (bin-*, target-*, py-*, node-*,
 # wt/target at the cache's root) can match it: quick/ is swept by quick alone, under its lock.
 #
+# NRESE_GATE_BORROW (its submitter's, scripts/lib/fleet-gate.sh): a push gate or a quick check that finds
+# its own directory's lock taken runs in the other's if that is free, all it writes there, and its record
+# says `borrowed`; both taken, it waits for its own. Never the nightly run.
+#
 # Its tools: the tree's toolchain (rust-toolchain.toml), the pinned cargo-nextest and Miri
 # nightly (scripts/lib/gate-tools.txt), the suite's Python packages and, for a push that changes
 # the console, the pinned Node (scripts/lib/gate-node.sh). What one gate could change under another
@@ -57,13 +61,21 @@ quiet() {
 
 # Where this mode's entries live, each mode's under its own lock: push's at the cache's root, quick's
 # under quick/ (above).
-home=$cache tag=gate
-[ "$mode" = quick ] && home=$cache/quick tag=quick
+home=$cache tag=gate other=$cache/quick other_tag=quick lane=
+[ "$mode" = quick ] && home=$cache/quick tag=quick other=$cache other_tag=gate
 mkdir -p "$home"
 exec 9> "$home/lock"
 if ! flock -n 9; then
-  echo "another gate runs on this host: waiting for it"
-  flock 9 || infra "no lock"
+  if [ -n "${NRESE_GATE_BORROW:-}" ] && [ "$mode" != nightly ] && mkdir -p "$other" \
+      && exec 8> "$other/lock" && flock -n 8; then
+    echo "another gate runs on this host: this one runs in $other"
+    exec 9>&8
+    home=$other tag=$other_tag lane=borrowed
+  else
+    echo "another gate runs on this host: waiting for it"
+    flock 9 || infra "no lock"
+  fi
+  exec 8>&-
 fi
 
 # The worktree, at the commit under test: the job's own checkout's (a worktree of the fleet's
@@ -267,7 +279,7 @@ done
 GATE_TIER=$mode GATE_TREE=$tree GATE_LIST=$list_hash GATE_IDENTITY=$identity GATE_CODE=$code \
   GATE_CPU=$(gate_cpu) GATE_HOST=$(hostname) GATE_NEXTEST=$(printf '%s\n' "$runner" | head -1) \
   GATE_CHANGED=$(git status --porcelain --untracked-files=no) GATE_SECONDS=$((SECONDS - began)) GATE_PEAK=$peak \
-  GATE_JOB=${FLEET_JOB:-} GATE_FLEET_HOST=${FLEET_HOST:-} GATE_ATTEMPT=$attempt \
+  GATE_JOB=${FLEET_JOB:-} GATE_FLEET_HOST=${FLEET_HOST:-} GATE_ATTEMPT=$attempt GATE_LANE=$lane \
   python3 "$tool/scripts/lib/gate-record.py" "$out"
 sweep
 exit $code
