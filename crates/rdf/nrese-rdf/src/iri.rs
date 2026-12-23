@@ -603,6 +603,10 @@ fn check_ip_literal(ip: &[u8], offset: usize) -> Result<(), IriParseError> {
 /// RFC 3986 `IPv6address`: eight 16-bit groups, the last two possibly an IPv4 address,
 /// with at most one `::` standing for one or more zero groups.
 fn is_ipv6(ip: &[u8]) -> bool {
+    // The longest is six groups of four digits, each with its ':', and an IPv4 address.
+    if ip.len() > 45 {
+        return false;
+    }
     let text = match std::str::from_utf8(ip) {
         Ok(text) => text,
         Err(_) => return false,
@@ -665,6 +669,7 @@ mod tests {
             "http://[2001:db8::7]/c=GB?objectClass?one",
             "http://[::ffff:192.0.2.128]/",
             "http://[1:2:3:4:5:6:7:8]/",
+            "http://[1111:2222:3333:4444:5555:6666:255.255.255.255]/",
             "http://[v7.fe80::a+en1]/",
             "http://user:pw@host.example/p%20q",
             "http://example.com/Übung",
