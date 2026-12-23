@@ -399,6 +399,9 @@ def verdicts(summary: dict[str, dict], ran: dict | None = None) -> dict[str, dic
         if short:
             eligible = False
             answers += "; repetitions: " + ", ".join(f"{n} of {ran['runs_asked']} ({who})" for who, n in short.items())
+        if (ran or {}).get("exit"):  # it may have ended before its answers were written
+            eligible = False
+            answers += f"; the suite run ended with exit {ran['exit']}"
         if not eligible:
             answers += "; incomplete, disputed or incompatible comparison"
         why = NO_COMPARABLE_TIME if reasons_when_asked(system, s.get("regime") or "") else ""
