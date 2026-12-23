@@ -2688,8 +2688,9 @@ impl StoreService {
 
     /// The one composition of a read's status (T3), on the snapshot `at` it read, after the
     /// status of its `route` (the closure's, the QL report's or the bounds'; asked for only
-    /// where the read's rests on it), each step only taking away. A read of a version no one vouched for, or of an unpublished one passed
-    /// as committed, is `not-certified`: `None` only where the version carries no
+    /// where the read's rests on it), each step only taking away. A read of a version no one
+    /// vouched for, or of an unpublished one passed as committed, is `not-certified`: `None`
+    /// only where the version carries no
     /// certificate, no reasoner was ever registered on the store (clearing the rules
     /// doesn't count) and the inferred stack is empty. Pending
     /// operations aren't reasoned over before the commit, and may delete what their
