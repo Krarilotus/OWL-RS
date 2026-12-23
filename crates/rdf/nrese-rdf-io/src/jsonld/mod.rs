@@ -27,6 +27,10 @@ use nrese_rdf::{Iri, Quad};
 
 pub use from_rdf::{FromRdfOptions, from_rdf};
 
+const I18N: &str = "https://www.w3.org/ns/i18n#";
+const RDF_LANGUAGE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#language";
+const RDF_DIRECTION: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#direction";
+
 /// Reads a remote document for JSON-LD: the IRI asked for in, the document out (or why
 /// not, as text).
 pub type DocumentLoader = Arc<dyn Fn(&str) -> Result<RemoteDocument, String> + Send + Sync>;

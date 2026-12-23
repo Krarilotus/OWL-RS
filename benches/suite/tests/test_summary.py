@@ -667,6 +667,13 @@ class Contracts(unittest.TestCase):
 
 
 class CompetitorCompleteness(unittest.TestCase):
+    """compete.py records; versus.py decides (its interval, spread and floor). So a record names no winner, and only a
+    complete comparison of checked answers has its queries' times summed, on both sides."""
+
+    def times(self, verdict):
+        self.assertEqual([k for k in verdict if "winner" in k], [])
+        return verdict["nrese_query_ms"], verdict["their_query_ms"]
+
     def verdict(self, rows):
         # Pin the fixture's adjudications independently of the repository's datasets.
         with patch("suitekit.summary.adjudications", return_value={}):
@@ -677,8 +684,7 @@ class CompetitorCompleteness(unittest.TestCase):
         rows = [load(), load(system="other"), query("q1", 100), query("q2", 100),
                 query("q1", 1, system="other")]
         _, verdict = self.verdict(rows)
-        self.assertIsNone(verdict["query_winner"])
-        self.assertNotIn("load_winner", verdict)
+        self.assertEqual(self.times(verdict), (None, None))
         self.assertIn("incomplete", verdict["answers"])
 
     def test_failure_wrong_answer_and_cold_timeout_exclude_winners(self):
@@ -688,15 +694,14 @@ class CompetitorCompleteness(unittest.TestCase):
                     query("q1", 0.1, system="other", status=status, repeat=repeat)]
             with self.subTest(status=status, repeat=repeat):
                 _, verdict = self.verdict(rows)
-                self.assertIsNone(verdict["query_winner"])
-                self.assertNotIn("load_winner", verdict)
+                self.assertEqual(self.times(verdict), (None, None))
 
     def test_nrese_failure_or_count_dispute_also_excludes_winners(self):
         for bad in (load(status="failed"), query("q1", 1, rows=2)):
             rows = [load(), load(system="other"), query("q1", 100),
                     query("q1", 1, system="other"), bad]
             _, verdict = self.verdict(rows)
-            self.assertIsNone(verdict["query_winner"])
+            self.assertEqual(self.times(verdict), (None, None))
 
     def test_missing_query_run_or_repeat_excludes_winners(self):
         for missing in [(2, 1), (1, 2), (2, None)]:
@@ -709,7 +714,7 @@ class CompetitorCompleteness(unittest.TestCase):
                             continue
                         rows.append(query("q1", 1, run=run, repeat=repeat, system=system))
             _, verdict = self.verdict(rows)
-            self.assertIsNone(verdict["query_winner"])
+            self.assertEqual(self.times(verdict), (None, None))
 
     def test_estimator_and_noise_are_the_suite_contract(self):
         rows = []
@@ -722,18 +727,18 @@ class CompetitorCompleteness(unittest.TestCase):
         self.assertEqual(summary["other"]["queries"]["q1"]["median_ms"], 2)
         self.assertEqual(summary["other"]["queries"]["q1"]["noise"], 499.5)
 
-    def test_complete_answer_only_comparator_keeps_counts_without_query_winner(self):
+    def test_complete_answer_only_comparator_keeps_counts_without_times(self):
         rows = [load(), load(system="other"), query("q1", 10), query("q1", "", system="other")]
         summary, verdict = self.verdict(rows)
         self.assertTrue(summary["other"]["queries"]["q1"]["complete"])
         self.assertEqual(verdict["answers"], "match")
-        self.assertIsNone(verdict["query_winner"])
+        self.assertEqual(self.times(verdict), (None, None))
 
     def test_client_completion_counts_are_not_answer_disputes(self):
         rows = [load(), load(system="other"), query("q1", 10), query("q1", 1, system="other"),
                 query("clients-8", 10, rows=100), query("clients-8", 1, rows=1000, system="other")]
         _, verdict = self.verdict(rows)
-        self.assertEqual(verdict["query_winner"], "other")
+        self.assertEqual(self.times(verdict), (10, 1))
 
     def test_publication_permission_is_preserved_separately_from_completeness(self):
         rows = [load(), load(system="other"), query("q1", 10), query("q1", 1, system="other")]
@@ -742,7 +747,7 @@ class CompetitorCompleteness(unittest.TestCase):
                 r["publish"] = "permission"
         summary, verdict = self.verdict(rows)
         self.assertTrue(summary["other"]["complete"])
-        self.assertEqual(verdict["query_winner"], "other")
+        self.assertEqual(self.times(verdict), (10, 1))
         self.assertEqual(verdict["publish"], "permission")
 
     def test_an_answer_the_contract_doesnt_time_excludes_winners(self):
@@ -751,8 +756,8 @@ class CompetitorCompleteness(unittest.TestCase):
         Nor from one whose answer capture failed after its timed runs (incomplete). PR #56:
         nor from one no reference checked (unchecked): one rule (answers.timed) for every report."""
         rows = [load(), load(system="other"), query("q1", 10), query("q1", 1, system="other")]
-        for verdict, winner in (("ok", "other"), ("deviates", None), ("wrong", None), ("unqualified", None),
-                                ("incomplete", None), ("unchecked", None)):
+        for verdict, times in (("ok", (10, 1)), ("deviates", (None, None)), ("wrong", (None, None)),
+                               ("unqualified", (None, None)), ("incomplete", (None, None)), ("unchecked", (None, None))):
             record = {"workload": "w", "tier": "t", "regime": "none", "query": "queries/q1.rq", "system": "other",
                       "verdict": "incomplete" if verdict == "unchecked" else verdict,
                       "note": "no reference answered" if verdict == "unchecked" else ""}
@@ -760,8 +765,8 @@ class CompetitorCompleteness(unittest.TestCase):
                 summary = compete.summarise_suite(rows, answers.TimingVerdicts([record]))
             got = compete.verdicts(summary)["other"]
             with self.subTest(verdict=verdict):
-                self.assertEqual(got["query_winner"], winner, f"SPEC answer contract: {got['answers']}")
-                if winner is None:
+                self.assertEqual(self.times(got), times, f"SPEC answer contract: {got['answers']}")
+                if times == (None, None):
                     self.assertIn(verdict, got["answers"])
 
 
@@ -804,7 +809,7 @@ class OneVerdictPerQuery(unittest.TestCase):
         with patch("suitekit.summary.adjudications", return_value={}):
             summary = compete.summarise_suite(rows, versus.answer_verdicts(batch))
         return {"compare": "1 faster" in text, "versus": entry["timed"] == "1/1",
-                "compete": compete.verdicts(summary)["other"]["query_winner"] == "other"}
+                "compete": compete.verdicts(summary)["other"]["their_query_ms"] == 1}
 
     def test_the_worst_record_of_a_query_decides_in_either_order(self):
         for failure, order in itertools.product(("wrong", "incomplete"), ("bad first", "bad last")):

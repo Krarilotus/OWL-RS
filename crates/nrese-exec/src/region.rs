@@ -37,7 +37,6 @@ use std::marker::PhantomData;
 use std::ops::Deref;
 use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
 
 use crate::{Budget, BudgetExceeded, Reservation};
 
@@ -206,24 +205,6 @@ impl<T: Copy, B: Deref<Target = Budget>> Region<T, B> {
             pages: self.pages,
             held: self.held,
         }
-    }
-}
-
-// `as_atomic` views a page-aligned `u64` array as atomics; where `AtomicU64` needs more
-// alignment than `u64` (32-bit x86) that is unsound for an item that isn't page-aligned,
-// and such targets aren't supported: they don't build.
-const _: () = assert!(align_of::<u64>() == align_of::<AtomicU64>());
-
-impl<B: Deref<Target = Budget>> Region<u64, B> {
-    /// Its items as atomics, for threads that write them in parallel.
-    pub fn as_atomic(&mut self) -> &[AtomicU64] {
-        let Some(base) = self.pages.map.base else {
-            return &[];
-        };
-        // SAFETY: a mapping is page-aligned, so aligned for `AtomicU64`, which has the size
-        // and alignment of `u64`; its first `len` items were written, and `&mut self` keeps
-        // any other view of them away while these are lent.
-        unsafe { std::slice::from_raw_parts(base.as_ptr().cast(), self.pages.len) }
     }
 }
 
@@ -751,10 +732,6 @@ mod tests {
             assert_eq!(region.len() as u64, n + 1000);
             assert_eq!(region.as_slice()[123], 123);
             region.as_mut_slice()[123] = 5;
-            for (i, atomic) in region.as_atomic().iter().enumerate().take(10) {
-                atomic.fetch_add(i as u64, std::sync::atomic::Ordering::Relaxed);
-            }
-            assert_eq!(region.as_slice()[9], 18);
             assert!(budget.used() >= region.len() * 8);
             region.shrink_to_fit();
             if !region.moves() {
@@ -766,7 +743,7 @@ mod tests {
             let settled = region.settle();
             assert_eq!(settled.charged(), budget.used());
             let (pages, held) = settled.into_parts();
-            assert_eq!(pages[5], 10, "5, and 5 added through its atomic");
+            assert_eq!((pages[5], pages[123]), (5, 5));
             drop(pages);
             drop(held);
         });
@@ -831,7 +808,6 @@ mod tests {
         for reserve in [true, false] {
             let mut empty: Region<u64, &Budget> = Region::with(&budget, 10, reserve).unwrap();
             assert!(empty.as_slice().is_empty() && empty.as_mut_slice().is_empty());
-            assert!(empty.as_atomic().is_empty());
         }
         // Zero-sized items: no pages, no charge, an aligned address.
         let mut zst: Region<Aligned, &Budget> = Region::new(&budget, 10).unwrap();

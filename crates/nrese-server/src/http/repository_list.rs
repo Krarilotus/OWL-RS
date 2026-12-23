@@ -19,10 +19,11 @@ pub(crate) struct Entry {
 /// Every repository of the catalogue.
 pub(crate) fn entries(state: &AppState) -> Vec<Entry> {
     let writable = state.runtime_posture().sparql_update_enabled;
+    let default_title = state.repositories().title(DEFAULT_REPOSITORY);
     // Those that didn't open at start are listed neither readable nor writable.
     std::iter::once((
         DEFAULT_REPOSITORY.to_owned(),
-        Some("NRESE".to_owned()),
+        Some(default_title.unwrap_or_else(|| "NRESE".to_owned())),
         state.default_unavailable().is_none(),
     ))
     .chain(

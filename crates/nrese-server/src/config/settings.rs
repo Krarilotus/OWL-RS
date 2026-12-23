@@ -1431,7 +1431,7 @@ pub(super) const AUTH_JWT_READ_ROLE: Setting = setting(
     "auth.bearer_jwt.read_role",
     "NRESE_AUTH_JWT_READ_ROLE",
     Text,
-    Unset::Text(crate::auth::bearer_jwt::DEFAULT_READ_ROLE),
+    Unset::Text(crate::auth::DEFAULT_READ_ROLE),
     "The role that may read.",
 );
 
@@ -1439,7 +1439,7 @@ pub(super) const AUTH_JWT_ADMIN_ROLE: Setting = setting(
     "auth.bearer_jwt.admin_role",
     "NRESE_AUTH_JWT_ADMIN_ROLE",
     Text,
-    Unset::Text(crate::auth::bearer_jwt::DEFAULT_ADMIN_ROLE),
+    Unset::Text(crate::auth::DEFAULT_ADMIN_ROLE),
     "The role that may administer.",
 );
 
@@ -1512,7 +1512,7 @@ pub(super) const AUTH_OIDC_READ_ROLE: Setting = setting(
     "auth.oidc_introspection.read_role",
     "NRESE_AUTH_OIDC_READ_ROLE",
     Text,
-    Unset::Text(crate::auth::oidc_introspection::DEFAULT_READ_ROLE),
+    Unset::Text(crate::auth::DEFAULT_READ_ROLE),
     "The role that may read.",
 );
 
@@ -1520,7 +1520,7 @@ pub(super) const AUTH_OIDC_ADMIN_ROLE: Setting = setting(
     "auth.oidc_introspection.admin_role",
     "NRESE_AUTH_OIDC_ADMIN_ROLE",
     Text,
-    Unset::Text(crate::auth::oidc_introspection::DEFAULT_ADMIN_ROLE),
+    Unset::Text(crate::auth::DEFAULT_ADMIN_ROLE),
     "The role that may administer.",
 );
 
