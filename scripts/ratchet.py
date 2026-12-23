@@ -10,7 +10,11 @@ Growth is allowed, with its reason in a file of the package's own, scripts/ratch
     measure<tab>+n<tab>reason
 
 A step's cover is the sum of n over all reason files at its end minus the sum at its start, so an old reason
-covers nothing, edited or renamed. Delete old reason files in a change of their own.
+covers nothing, edited or renamed. Delete old reason files in a change of their own. Large files may grow by
+100 lines together without one (FREE); above that the reason covers the whole growth, and above 300 (MUCH) it
+says how the package splits the file, or where else the code would go.
+
+One list may only shrink, and no reason helps: GROUNDS_NOT_ASKED, once the code has it.
 
 It reads commits, never the work tree, and TIP's own copy of this file judges. Product code is every .rs file
 under crates/ outside tests, benches and examples, without its column-0 `#[cfg(test)] mod x { }` blocks.
@@ -28,16 +32,21 @@ from types import SimpleNamespace
 
 LINE = "refs/remotes/origin/refactor/engine-v2"
 SELF, REASONS = "scripts/ratchet.py", "scripts/ratchet/"
-STEP = 600
+STEP = 600  # a product file with more lines is large
 GUARDED = {
-    "file-steps": f"full {STEP}-line steps of product files",
+    "large-file-lines": f"product lines above the {STEP}th of their file",
     "repeated-texts": "text constants defined again",
     "unused-public": "public items named nowhere else",
     "lint-exceptions": "allow and expect attributes",
     "unsafe-sites": "uses of unsafe",
     "crates-without-forbid": "crate roots without forbid(unsafe_code)",
     "charged": 'functions with "charged" in the name',
+    "opt-outs": "work that opts out of a stop or a charge",
 }
+FREE = {"large-file-lines": 100}
+WHY = {"large-file-lines": "<why this file is the owning place, or what the change does to split it>"}
+MUCH, SPLIT = 300, "<what the package does to split the file, or the name of the module the code would go to instead>"
+LIST, LIST_AT = "GROUNDS_NOT_ASKED", "crates/nrese-store/src/read_claim.rs"
 WORD = re.compile(r"\b[A-Za-z_]\w*\b")
 ITEM = re.compile(r"^[ \t]*pub(?:\([^)]*\))? (?:const |async |unsafe |extern \"C\" )*"
                   r"(?:fn|struct|enum|trait|type|const|static|union) (\w+)", re.M)
@@ -46,6 +55,16 @@ TEXT = re.compile(r"^[ \t]*(?:pub(?:\([^)]*\))? )?const \w+: [^=;]+? =\s*((?:\"(
 LINT = re.compile(r"#!?\[\s*(?:cfg_attr\([^\]]*?\b)?(?:allow|expect)\s*\(")
 FORBID = re.compile(r"#!\[forbid\([^)]*\bunsafe_code\b")
 CHARGED = re.compile(r"\bfn (\w*charged\w*)\s*[<(]")
+OPT_OUT = re.compile(r"\b(?:Poll::unstopped|Poller::never|StopSource::none|StopSignal::never)\("
+                     r"|\b(?:NEVER(?:_CANCELLED)?|Unmetered)\b|\|\| ?false\b")
+# What names an opt-out and is none: an import, the opt-out's own definition.
+NO_OPT_OUT = re.compile(r"\buse [^;]*;|\b(?:const|static|struct|for) (?:NEVER(?:_CANCELLED)?|Unmetered)\b[^;{]*"
+                        r"|\bfn (?:never|unstopped)\([^)]*\)[^;{]*\{[^{}]*\}")
+# Comments (a block one may hold others), then raw strings, strings and characters (a lifetime has no closing quote).
+TOKEN = re.compile(r"""//[^\n]*|/\*(?:/\*.*?\*/|.)*?\*/|\bb?r(#*)".*?"\1|"(?:\\.|[^"\\])*\""""
+                   r"""|'(?:\\u\{\w+\}|\\x\w\w|\\.|[^\\'])'""", re.S)
+DECLARED = re.compile(rf"\b(?:const|static) {LIST}\b")
+ENTRIES = re.compile(rf'const {LIST}: [^=]*=\s*&?\[((?:\s*"[^"\\]*",?)*)\s*\];')
 REASON = re.compile(r"(\S+)\t\+(\d+)\t\s*[^\s<].*")
 
 
@@ -104,6 +123,11 @@ def words(text: str) -> list[str]:
     return WORD.findall(re.sub(r"//.*", "", text))
 
 
+def blank(text: str, literals: bool = True) -> str:
+    """TEXT with its comments, and unless told not to its literals, as spaces: everything else keeps its place."""
+    return TOKEN.sub(lambda m: " " * len(m[0]) if literals or m[0][0] == "/" else m[0], text)
+
+
 def read(text: str, product: bool) -> SimpleNamespace:
     """What one file gives the counts. `again`: the words that keep an item of that name from being unused."""
     if not product:
@@ -117,7 +141,8 @@ def read(text: str, product: bool) -> SimpleNamespace:
         lines=lines, words=tested | counted.keys(), again=tested | {w for w, n in counted.items() if n > 1},
         items=set(ITEM.findall(code)) - set(USED.findall(code)), charged=CHARGED.findall(code),
         texts=[value.strip() for value in TEXT.findall(text) if '"' in value],
-        lints=len(LINT.findall(code)), unsafe=counted["unsafe"], forbids=bool(FORBID.search(code)))
+        lints=len(LINT.findall(code)), unsafe=counted["unsafe"], forbids=bool(FORBID.search(code)),
+        opt_outs=len(OPT_OUT.findall(NO_OPT_OUT.sub("", blank(text)))) if OPT_OUT.search(text) else 0)
 
 
 def count(files: dict[str, SimpleNamespace]) -> dict[str, Counter]:
@@ -130,9 +155,10 @@ def count(files: dict[str, SimpleNamespace]) -> dict[str, Counter]:
     for path, file in files.items():
         if not is_product(path):
             continue
-        found["file-steps"][path] = max(len(file.lines) - 1, 0) // STEP
+        found["large-file-lines"][path] = max(len(file.lines) - STEP, 0)
         found["lint-exceptions"][path] = file.lints
         found["unsafe-sites"][path] = file.unsafe
+        found["opt-outs"][path] = file.opt_outs
         found["crates-without-forbid"][path] = path.endswith(("/src/lib.rs", "/src/main.rs")) and not file.forbids
         found["charged"].update(f"{name} in {path}" for name in file.charged)
         found["unused-public"].update(f"{name} in {path}" for name in file.items - again)
@@ -154,6 +180,17 @@ def reasons(files: dict[str, str]) -> tuple[Counter, set[str]]:
             else:
                 bad.add(f"{path}: {line}")
     return cover, bad
+
+
+def entries(text: str) -> set[str] | None:
+    """The list's entries in TEXT, or None where its code doesn't declare the list."""
+    places = [m.start() for m in DECLARED.finditer(blank(text))]
+    if not places:
+        return None
+    found = ENTRIES.match(blank(text, literals=False), places[0])
+    if len(places) > 1 or not found:
+        raise ValueError(f"{LIST} in {LIST_AT} isn't one array of plain texts")
+    return set(re.findall(r'"[^"]*"', found[1]))
 
 
 def landing_steps(base: str, tip: str) -> list[tuple[str, str]] | None:
@@ -226,12 +263,27 @@ def judge(tip: str, base: str, landing: bool) -> int:
             old, new = counts[start][measure], counts[end][measure]
             growth, cover = new.total() - old.total(), sides[1][0][measure] - sides[0][0][measure]
             print(f"  {measure} {old.total()} -> {new.total()}" + (f", reasons for {cover}" if cover else ""))
-            if growth > max(cover, 0):
-                asked.append(f"{measure}\t+{growth - cover}\t<why>")
+            if growth > max(cover, FREE.get(measure, 0)):
+                large = measure == "large-file-lines"  # every file is named, with its new length
+                why = SPLIT if large and growth > MUCH else WHY.get(measure, "<why>")
+                asked.append(f"{measure}\t+{growth - cover}\t{why}")
                 moved = sorted((new[k] - old[k], k) for k in new.keys() | old.keys() if new[k] != old[k])[::-1]
                 print(f"    {meaning}: {growth} more, and no reason for {growth - cover}")
-                print("".join(f"      {n:+} {key}\n" for n, key in moved[:10])
-                      + (f"      and {len(moved) - 10} more\n" if len(moved) > 10 else ""), end="")
+                now = {p: f", now {len(files[end][p].lines)} lines" for _, p in moved if large and p in files[end]}
+                shown = moved if large else moved[:10]
+                print("".join(f"      {n:+} {key}{now.get(key, '')}\n" for n, key in shown)
+                      + (f"      and {len(moved) - 10} more\n" if len(moved) > len(shown) else ""), end="")
+        old, new = (entries("\n".join(files[c][LIST_AT].lines) if LIST_AT in files[c] else "") for c in (start, end))
+        if new is None and old is not None:
+            raise ValueError(f"{LIST} is gone from {LIST_AT}; an empty one stays")
+        if old is None and new is not None:
+            print(f"  {LIST} is new, starts with {len(new)} distinct entries")
+        elif new is not None:
+            print(f"  {LIST} {len(old)} -> {len(new)} distinct entries")
+            if added := new - old:
+                code = 1
+                print(f"    it may only shrink, no reason helps; new in {LIST_AT}:")
+                print("\n".join(f"      + {entry}" for entry in sorted(added)))
         if asked:
             code = 1
             print(f"  Undo the growth, or give its reason in a file of the package's own, {REASONS}<package>.tsv"
