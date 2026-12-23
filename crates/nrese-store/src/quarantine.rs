@@ -1302,6 +1302,13 @@ impl Collector<'_> {
                 let mut bytes = Vec::new();
                 reader.seek(SeekFrom::Start(start.offset))?;
                 reader.take(length.min(longest)).read_to_end(&mut bytes)?;
+                // A character the cut falls into is left out: its bytes aren't bad ones.
+                if length > longest
+                    && let Err(error) = std::str::from_utf8(&bytes)
+                    && error.error_len().is_none()
+                {
+                    bytes.truncate(error.valid_up_to());
+                }
                 let (text, not_utf8) = match String::from_utf8(bytes) {
                     Ok(text) => (text, false),
                     Err(error) => (String::from_utf8_lossy(error.as_bytes()).into_owned(), true),
@@ -2169,6 +2176,54 @@ mod tests {
                 (bad, "", true),
                 (r#"{"@id": 422"#, "", true),
                 ("e:ss e:pp .", prefix, false),
+            ]
+        );
+    }
+
+    // Spec: docs/design/quarantine.md section 2: a text is cut before a character that would
+    // pass the setting; only bytes that aren't UTF-8 in the file make it `not_utf8`.
+    #[test]
+    fn a_text_cut_inside_a_character_ends_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad_byte = [&b"<ur\xff:a"[..], "é> bad .\n".as_bytes()].concat();
+        let files = [
+            ("a.nt", "<urn:aé> bad .\n".as_bytes()),
+            ("b.nt", "<ur:aé> bad .\n".as_bytes()),
+            ("c.nt", &bad_byte[..]),
+        ];
+        let files = files.map(|(name, line)| {
+            let path = dir.path().join(name);
+            fs::write(&path, line).unwrap();
+            path
+        });
+        let store = crate::StoreService::new(crate::StoreConfig {
+            quarantine_text_bytes: 7,
+            ..crate::StoreConfig::in_memory()
+        })
+        .unwrap();
+        store
+            .bulk_load(&crate::BulkLoadRequest {
+                files: files.to_vec(),
+                replace: false,
+                graph: crate::GraphTarget::DefaultGraph,
+                invalid: None,
+            })
+            .unwrap();
+        let listed = store.quarantine().list(&QuarantineFilter::default());
+        let listed = listed.unwrap();
+        let kept: Vec<_> = listed
+            .iter()
+            .map(|item| &item.statement)
+            .map(|s| (s.text.as_deref().unwrap(), s.truncated, s.not_utf8))
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                // The seventh byte is the first of `é`, then its second.
+                ("<urn:a", true, false),
+                ("<ur:aé", true, false),
+                // A byte that isn't UTF-8 before a cut inside `é`.
+                ("<ur\u{fffd}:a\u{fffd}", true, true),
             ]
         );
     }
