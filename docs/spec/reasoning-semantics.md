@@ -24,7 +24,7 @@ answers under them, [SPARQL 1.1 Entailment Regimes](https://www.w3.org/TR/sparql
 
 ### Unnamed union classes
 
-With `reasoner.unnamed_classes = "skip"`, an unnamed class that has an `owl:unionOf` and occurs only as the object of `rdfs:domain`, `rdfs:range`, `rdf:type`, `rdfs:subClassOf` or `owl:allValuesFrom`, or as the subject of its own definition (its `owl:unionOf` statement and any `rdf:type` statement of it), gets no inferred members: no rule consumes them and no query can name the class. A membership of such a class declared `owl:Class` becomes an `owl:Thing` membership where the ruleset has scm-cls. The closure is otherwise the full one (property test over every ruleset).
+With `reasoner.unnamed_classes = "skip"`, an unnamed class that has an `owl:unionOf` and occurs only as the object of `rdfs:domain`, `rdfs:range`, `rdf:type`, `rdfs:subClassOf` or `owl:allValuesFrom`, or as the subject of its own definition (its `owl:unionOf` statement and any `rdf:type` statement of it), gets no inferred members: no rule consumes them and no query can name the class. A membership of such a class declared `owl:Class` becomes an `owl:Thing` membership where the ruleset has scm-cls. The closure is otherwise the full one (property test over every ruleset), [one limit](../limits.md#unnamed-unions-changed) on writes aside.
 
 ### `rdfs`: a 6-rule RDFS subset
 
