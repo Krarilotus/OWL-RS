@@ -292,17 +292,20 @@ fn within(
 fn a_read_of_both_stacks_holds_its_result_alone() {
     for n in [65_536, 100_000] {
         let limit = 2 * n * 16 + 128;
-        let (engine, ids) = near_limit(n, true);
+        let (engine, _) = near_limit(n, true);
         let scan = |ctx: &Context<'_>, pattern: &ScanPattern| ctx.scan(pattern, None);
         let (whole, _) = within(&engine, None, scan);
         let whole = whole.expect("an unlimited read");
-        let mut rows = whole.clone();
-        rows.sort_unstable();
-        let mut written: Vec<[u64; 2]> = (0..2 * n)
-            .map(|i| [ids[i + 1].raw(), ids[1 + (i * 7) % n].raw()])
-            .collect();
-        written.sort_unstable();
-        assert!(rows == written, "{n}: other rows than written");
+        assert_eq!(whole.len(), 2 * n);
+        // Row by row, in the order the scan reads.
+        let snapshot = engine.snapshot();
+        let pattern = super::join_order_tests::scan(&snapshot, "?s p2 ?o");
+        let (quads, order) = (pattern.quad_pattern(), pattern.permutation_for(None));
+        let one_by_one = snapshot
+            .scan_sorted_in(nrese_engine::ReadModel::Materialised, &quads, order)
+            .expect("sorted")
+            .map(|quad| [quad.subject.raw(), quad.object.raw()]);
+        assert!(one_by_one.eq(whole.iter().copied()), "{n}: other rows");
         let by_column = SCAN_READS.get();
         let (near, refused) = within(&engine, Some(limit), scan);
         let near = near.unwrap_or_else(|e| panic!("{n}: within {limit} bytes: {e}"));
@@ -332,6 +335,10 @@ fn a_range_read_is_answered_where_its_table_has_room() {
         let limit = 2 * n * 16 + 128;
         for inferred in [true, false] {
             let (engine, ids) = near_limit(n, inferred);
+            let mut written: Vec<[u64; 2]> = (0..2 * n)
+                .map(|i| [ids[i + 1].raw(), ids[1 + (i * 7) % n].raw()])
+                .collect();
+            written.sort_unstable_by_key(|&[subject, object]| (object, subject));
             let all = [(ids[1], ids[n])];
             let split = [(ids[1], ids[n - 1]), (ids[n], ids[n])];
             for ranges in [&all[..], &split[..]] {
@@ -343,7 +350,7 @@ fn a_range_read_is_answered_where_its_table_has_room() {
                 };
                 let (whole, _) = within(&engine, None, read);
                 let whole = whole.expect("an unlimited read");
-                assert_eq!(whole.len(), 2 * n, "{case}: rows without a limit");
+                assert!(whole == written, "{case}: other rows than written");
                 let (near, refused) = within(&engine, Some(limit), read);
                 let near = near.unwrap_or_else(|e| panic!("{case}: within {limit} bytes: {e}"));
                 assert!(near == whole, "{case}: other rows within {limit} bytes");
@@ -356,6 +363,67 @@ fn a_range_read_is_answered_where_its_table_has_room() {
             }
         }
     }
+}
+
+/// Spec: two large reads of both stacks at once are answered under a shared limit at which release
+/// 1.5.0 answers both.
+///
+/// - Input: 131,072 rows of `?s p2 ?o` over both stacks after a commit elsewhere, scanned, and read
+///   as two ranges of the objects; 5,308,416 bytes shared, no limit of their own. While one reads,
+///   the other holds what it needs at its peak under that limit.
+/// - Expected: every row.
+#[test]
+fn two_large_reads_at_once_have_room_under_one_shared_limit() {
+    const SHARED: usize = 5_308_416;
+    let n = 65_536;
+    let (engine, ids) = near_limit(n, true);
+    let snapshot = engine.snapshot();
+    let ranges = [(ids[1], ids[n / 4]), (ids[n / 4 + 1], ids[n])];
+    for ranged in [false, true] {
+        let read = |shared: &Arc<nrese_exec::SharedBudget>| {
+            let options = QueryOptions {
+                resources: crate::Resources {
+                    memory: nrese_exec::Envelope::new(None, Some(Arc::clone(shared))),
+                    ..crate::Resources::default()
+                },
+                ..QueryOptions::default()
+            };
+            let ctx = Context::new(&snapshot, &options, None, None);
+            let pattern = scan(&ctx.snapshot, "?s p2 ?o");
+            let order = pattern.permutation_for(Some(&Variable::new_unchecked("o")));
+            let answer = match ranged {
+                true => ctx.scan_ranges(&pattern, order, &ranges, None),
+                false => ctx.scan(&pattern, None),
+            };
+            answer.map(|solutions| {
+                let rows = solutions.table.len();
+                ctx.consumed(solutions);
+                rows
+            })
+        };
+        let alone = nrese_exec::SharedBudget::new(SHARED);
+        assert!(matches!(read(&alone), Ok(rows) if rows == 2 * n));
+        let shared = nrese_exec::SharedBudget::new(SHARED);
+        let other = nrese_exec::Envelope::new(None, Some(Arc::clone(&shared)));
+        let mut held = Reservation::new(Arc::new(other.part()));
+        held.charge(alone.peak()).expect("room for the first");
+        assert!(
+            matches!(read(&shared), Ok(rows) if rows == 2 * n),
+            "ranged {ranged}: refused beside {} bytes",
+            alone.peak()
+        );
+    }
+}
+
+/// Spec: a table the index has no room to write into holds nothing once it is dropped, also
+/// where the first of its columns had its room.
+#[test]
+fn a_table_refused_at_its_second_column_gives_back_the_first() {
+    let budget = Budget::new(1_200);
+    let mut table = scan_columns::Columns::new(&budget, 2);
+    assert!(table.rooms(100).is_err(), "1,600 bytes");
+    drop(table);
+    assert_eq!(budget.used(), 0);
 }
 
 /// Spec: a read over ranges of a cancelled query ends as cancelled, also where its table has no
@@ -392,9 +460,10 @@ fn a_cancelled_range_read_ends_as_cancelled_before_it_is_refused() {
 /// Spec: a list planning read is held once, also while its step takes it over.
 ///
 /// - Input: `a p ?x`, `b p ?x` and `c p ?x` over 128, 2,048 and 3,072 values, none shared: `a`'s
-///   in two commits, `c`'s half inferred; within 30,000 bytes. Planning gets a list of `b` alone,
-///   whose 16,384 bytes don't fit twice.
-/// - Expected: no row, as without a limit, and no error.
+///   and `c`'s in two commits; within 30,000 bytes. Planning gets a list of `b` alone, whose
+///   16,384 bytes don't fit twice.
+/// - Expected: no row, as without a limit, and no error; `b`'s step takes the list over and
+///   scans nothing.
 #[test]
 fn a_list_its_step_takes_over_is_held_once() {
     let engine = loaded(false);
@@ -404,7 +473,7 @@ fn a_list_its_step_takes_over_is_held_once() {
     commit(&engine, false, values("a", 0..64), true);
     commit(&engine, false, values("b", 0..2_048), true);
     commit(&engine, false, values("c", 0..1_536), true);
-    commit(&engine, true, values("c", 1_536..3_072), true);
+    commit(&engine, false, values("c", 1_536..3_072), true);
     commit(&engine, false, values("a", 64..128), true);
     let text = "SELECT ?x WHERE { <http://e/a> <http://e/r> ?x . <http://e/b> <http://e/r> ?x . \
                 <http://e/c> <http://e/r> ?x }";
@@ -420,6 +489,7 @@ fn a_list_its_step_takes_over_is_held_once() {
             ..QueryOptions::default()
         };
         let (lists, snapshot) = (LIST_READS.get(), engine.snapshot());
+        let scans = SCAN_READS.get();
         let rows = match crate::evaluate_query(&snapshot, &query, &options) {
             Ok(QueryResults::Solutions(solutions)) => {
                 solutions.collect::<Result<Vec<_>, _>>().map(|s| s.len())
@@ -429,6 +499,7 @@ fn a_list_its_step_takes_over_is_held_once() {
         };
         assert!(matches!(rows, Ok(0)), "{limit:?}: {rows:?}");
         assert!(LIST_READS.get() > lists, "{limit:?}: planning read no list");
+        assert_eq!(SCAN_READS.get(), scans, "{limit:?}: `b` scanned, not taken");
     }
 }
 

@@ -1106,9 +1106,17 @@ fn range_columns(
         .collect();
     let stop = nrese_exec::NEVER_CANCELLED;
     let table = &mut columns;
-    let room = move |rows| table.iter_mut().map(|column| column.room(rows)).collect();
     let written = snapshot
-        .scan_range_columns_into(model, pattern, order, low, high, components, room, stop)
+        .scan_range_columns_into(
+            model,
+            pattern,
+            order,
+            low,
+            high,
+            components,
+            move |rows| table.iter_mut().map(|column| column.room(rows)).collect(),
+            stop,
+        )
         .expect("an unlimited budget");
     let columns: Vec<Vec<u64>> = columns.iter().map(|column| column.to_vec()).collect();
     assert!(written || columns.iter().all(Vec::is_empty));
@@ -1216,8 +1224,9 @@ fn columns_of_random_stacks_are_the_rows_of_the_scan() {
 /// - Input: 9,000 statements, two a subject, each in one stack: in turn row by row; in turns of
 ///   1,023, 1,024 and 1,025; the first half in one, the rest in the other; every thousandth
 ///   alone in one. And each with the stacks exchanged.
-/// - Expected: the scan's rows, read by column: whole in two orders, and the objects alone, of
-///   which there are two, each 4,500 times.
+/// - Expected: the scan's rows, read by column: whole in two orders; the objects alone, of
+///   which there are two, each 4,500 times; and the subjects from the 51st to the 4,000th, a
+///   range that starts and ends inside a block of the index.
 #[test]
 fn columns_of_two_large_stacks_come_in_the_order_of_the_scan() {
     const ROWS: usize = 9_000;
@@ -1258,6 +1267,17 @@ fn columns_of_two_large_stacks_come_in_the_order_of_the_scan() {
                 let model = ReadModel::Materialised;
                 let rows = columns_as_scanned(&snapshot, model, &pattern, order, components);
                 assert_eq!(rows, Some(ROWS), "turn {turn}, exchanged {exchanged}");
+            }
+            let (model, order) = (ReadModel::Materialised, Permutation::Spog);
+            let (low, high) = (ids[50], ids[3_999]);
+            let scan = snapshot.scan_range_in(model, &all, order, low, high);
+            let rows: Vec<_> = scan.expect("a range").map(|q| q.components()).collect();
+            assert_eq!(rows.len(), 2 * 3_950);
+            let columns = range_columns(&snapshot, model, &all, order, (low, high), whole);
+            let columns = columns.expect("one run a stack");
+            for &c in whole {
+                let scanned: Vec<u64> = rows.iter().map(|row| row[c]).collect();
+                assert!(columns[c] == scanned, "turn {turn}, component {c}");
             }
         }
     }

@@ -3189,6 +3189,7 @@ fn merge_columns(
     let Some((&first, rest)) = keys.split_first() else {
         return Ok(());
     };
+    debug_assert!(components.len() <= 4, "a component twice");
     let [mut left, mut right] = scans.map(Side::new);
     let mut sides = [false; 2 * BLOCK];
     while left.has_row() && right.has_row() {
