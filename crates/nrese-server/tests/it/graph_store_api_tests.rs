@@ -96,7 +96,8 @@ async fn graph_put_honors_content_location_as_base_iri() -> Result<(), Box<dyn s
 
 /// Spec (docs/ops/http-api.md, the Graph Store): `Content-Location` gives the base IRI of a
 /// payload, an absolute one. Another is the client's error, told at the request that sends it,
-/// on every route that reads one and in every format; an absolute one is taken.
+/// on every route that reads one and in every format, also a header that isn't text; an
+/// absolute one is taken, and an empty header is none.
 #[tokio::test]
 async fn a_content_location_that_is_no_absolute_iri_is_refused_on_every_route()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -104,7 +105,7 @@ async fn a_content_location_that_is_no_absolute_iri_is_refused_on_every_route()
         app: &axum::Router,
         (method, uri): (Method, &str),
         (media, body): (&str, &str),
-        base: Option<&str>,
+        base: Option<&[u8]>,
     ) -> Result<axum::response::Response, Box<dyn std::error::Error>> {
         let mut request = Request::builder()
             .uri(uri)
@@ -153,25 +154,39 @@ async fn a_content_location_that_is_no_absolute_iri_is_refused_on_every_route()
     let mut wrong = Vec::new();
     for (method, uri) in &routes {
         for payload in payloads {
-            for base in ["data/file.ttl", "/data/file.ttl", "http://[bad"] {
+            let refused: [&[u8]; 4] = [
+                b"data/file.ttl",
+                b"/data/file.ttl",
+                b"http://[bad",
+                b"http://example.com/\xff",
+            ];
+            for base in refused {
                 let response = send(&app, (method.clone(), uri), payload, Some(base)).await?;
                 let status = response.status();
                 let text = body_text(response).await?;
                 if status != StatusCode::BAD_REQUEST || !text.contains("Content-Location") {
                     wrong.push(format!(
-                        "{method} {uri} {} {base}: {status} {text}",
-                        payload.0
+                        "{method} {uri} {} {}: {status} {text}",
+                        payload.0,
+                        base.escape_ascii()
                     ));
                 }
             }
-            let absolute = Some("http://example.com/data/file.ttl");
-            let response = send(&app, (method.clone(), uri), payload, absolute).await?;
-            if !response.status().is_success() {
+            for base in [&b"http://example.com/data/file.ttl"[..], b""] {
+                // Without a base only a payload of absolute IRIs is taken.
+                if base.is_empty() && payload.0 == "text/turtle" {
+                    continue;
+                }
+                let response = send(&app, (method.clone(), uri), payload, Some(base)).await?;
+                if response.status().is_success() {
+                    continue;
+                }
                 let status = response.status();
                 let text = body_text(response).await?;
                 wrong.push(format!(
-                    "{method} {uri} {} absolute: {status} {text}",
-                    payload.0
+                    "{method} {uri} {} taken {}: {status} {text}",
+                    payload.0,
+                    base.escape_ascii()
                 ));
             }
         }
