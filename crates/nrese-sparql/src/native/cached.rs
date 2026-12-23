@@ -26,6 +26,7 @@ use nrese_sparql_syntax::visit::{Node, triple_bytes};
 use super::cache_key::Encoder;
 use super::{Context, GraphScope, NativeResult, RangedScan, ScanPattern, Solutions};
 use crate::cache::{Claim, Key, Part, PinRequest, ResultCache};
+use crate::dataset::GraphSet;
 use crate::results::{CancellationToken, QueryEvaluationError};
 
 /// The computed terms a result's table holds, as a part numbers them: computed ids are the
@@ -65,9 +66,16 @@ impl Context<'_> {
     ) -> Arc<CacheScope> {
         let admission = self.snapshot.admission();
         let cache = ResultCache::for_admission(&shared, admission, &self.memory);
+        let listed = |set: &GraphSet| match set {
+            GraphSet::Only(graphs) | GraphSet::AllBut(graphs) | GraphSet::Scoped(graphs) => {
+                graphs.len()
+            }
+        };
+        let graphs =
+            self.merge_set.as_ref().map_or(0, listed) + self.named.as_ref().map_or(0, Vec::len);
         let mut encoder = Encoder::default();
-        // What follows takes less than 64 bytes, but for lists of graphs.
-        encoder.bytes.reserve_exact(fixed.len() + 64);
+        // What follows takes 8 bytes for each graph listed, and less than 64 besides.
+        encoder.bytes.reserve_exact(fixed.len() + 64 + 8 * graphs);
         encoder.bytes.extend_from_slice(&fixed);
         encoder.tag(self.model as u8);
         // Every graph, the listed ones, or every graph but the listed ones: each told apart
@@ -993,6 +1001,40 @@ mod tests {
         let (short, long) = (bytes(100), bytes(400));
         assert!(short > 0, "the prefixes were keyed");
         assert!(long < 5 * short, "100 steps: {short} bytes, 400: {long}");
+    }
+
+    /// Spec: what every key of a query starts with is held uncharged until the query ends, so it
+    /// takes no more room than it fills, however many graphs the request lists: 5,000 as the
+    /// default graph and 5,000 by name, within 64 bytes.
+    #[test]
+    fn a_long_list_of_graphs_leaves_no_room_unused_in_a_key() {
+        let engine = nrese_engine::Engine::new(Default::default()).unwrap();
+        let node = NamedNode::new_unchecked("urn:s");
+        let graphs = (0..5000).map(|i| NamedNode::new_unchecked(format!("urn:g{i}")));
+        let graphs: Vec<NamedNode> = graphs.collect();
+        let mut tx = engine.transaction();
+        for graph in &graphs {
+            tx.insert(Quad::new(node.clone(), node.clone(), node.clone(), graph.clone()).as_ref());
+        }
+        tx.commit().unwrap();
+        let mut dataset = crate::QueryDatasetSpecification::new();
+        dataset.set_default_graph(graphs.iter().cloned().map(GraphName::from).collect());
+        dataset.set_available_named_graphs(graphs.into_iter().map(Into::into).collect());
+        let options = QueryOptions {
+            dataset: Some(dataset),
+            result_cache: Some(std::sync::Arc::new(ResultCache::new(1 << 20))),
+            ..QueryOptions::default()
+        };
+        let snapshot = engine.snapshot();
+        let context = super::Context::new(&snapshot, &options, None, None);
+        let start = &context.cache.as_ref().expect("a cache").context;
+        assert!(start.len() > 80_000, "{} bytes: the graphs", start.len());
+        let unused = start.capacity() - start.len();
+        assert!(
+            unused <= 64,
+            "{unused} bytes unused of {}",
+            start.capacity()
+        );
     }
 
     /// The cache keeps no part larger than a quarter of its budget (`crate::cache`): it weighs
