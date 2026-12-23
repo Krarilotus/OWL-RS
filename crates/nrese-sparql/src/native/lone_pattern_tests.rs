@@ -121,13 +121,13 @@ fn a_limited_scan_that_keeps_nothing_stops_when_its_query_does() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// A scan cut short gives the first rows of the whole one, in its order: a join under a LIMIT
-/// goes on in the whole pattern behind the rows it joined first, and would lose rows or join some
-/// twice if the two differed. Here over one run (read by columns) and over runs with deletions,
-/// pending changes and `sameAs` (read quad by quad), one graph, the merge of all, and a merge of
-/// listed graphs, a variable that repeats too.
+/// A scan in stages gives the rows of the whole one, in its order: a join under a LIMIT reads its
+/// first pattern so, and would lose rows or join some twice if the two differed. Here over one run
+/// (read by columns), over one of asserted and one of inferred statements (merged, whole at once),
+/// and over runs with deletions, pending changes and `sameAs` (read quad by quad), one graph, the
+/// merge of all, and a merge of listed graphs, a variable that repeats too.
 #[test]
-fn a_scan_cut_short_gives_the_first_rows_of_the_whole() {
+fn a_scan_in_stages_gives_the_rows_of_the_whole() {
     use nrese_rdf::{GraphName, NamedNode, Quad};
     let iri = |name: String| NamedNode::new_unchecked(format!("http://e/{name}"));
     let same_as = NamedNode::new_unchecked("http://www.w3.org/2002/07/owl#sameAs");
@@ -173,6 +173,16 @@ fn a_scan_cut_short_gives_the_first_rows_of_the_whole() {
     let pending = tx.pending_snapshot();
     tx.commit().unwrap();
     let deleted = engine.snapshot();
+    // One run of asserted statements and one of inferred.
+    let mut tx = engine.transaction();
+    for i in 0..200 {
+        let names = [format!("n{}", 2 * i), "p".to_owned(), format!("i{i}")];
+        let [s, p, o] = names.map(|name| tx.intern(iri(name).as_ref().into()));
+        assert!(tx.insert_inferred(nrese_engine::EncodedTriple::new(s, p, o)));
+    }
+    tx.commit().unwrap();
+    engine.compact();
+    let inferred = engine.snapshot();
     let equal = one_run.with_equality(Some(link));
     let (mut compared, mut wrong) = (0, Vec::new());
     let mut sizes = std::collections::HashMap::new();
@@ -181,6 +191,7 @@ fn a_scan_cut_short_gives_the_first_rows_of_the_whole() {
         ("pending", &pending),
         ("deletions", &deleted),
         ("sameAs", &equal),
+        ("asserted and inferred", &inferred),
     ] {
         for (from, union_default_graph) in [
             ("", false),
@@ -209,8 +220,17 @@ fn a_scan_cut_short_gives_the_first_rows_of_the_whole() {
                 let scan = ctx.scan_pattern(&patterns[0]).expect("terms in the store");
                 for sort in ["x", "y"] {
                     let sort = Variable::new_unchecked(sort);
-                    let rows = |most: Option<usize>| {
-                        let found = ctx.scan_most(&scan, Some(&sort), most).ok().expect("room");
+                    let permutation = scan.permutation_for(Some(&sort));
+                    let mut reading: (Read, Option<_>) = Default::default();
+                    let mut rows = |most: usize, anew: bool| {
+                        if anew {
+                            reading = Default::default();
+                        }
+                        let open = || ctx.quads(&scan, permutation);
+                        let found = ctx
+                            .scan_stage(&scan, permutation, &mut reading, open, most)
+                            .ok()
+                            .expect("room");
                         let rows: Vec<Vec<u64>> = (0..found.table.len())
                             .map(|r| {
                                 (0..found.vars.len())
@@ -218,15 +238,29 @@ fn a_scan_cut_short_gives_the_first_rows_of_the_whole() {
                                     .collect()
                             })
                             .collect();
-                        (found.vars, found.table.sorted_by().to_vec(), rows)
+                        let sorted = found.table.sorted_by().to_vec();
+                        (found.vars, sorted, rows, reading.0.more)
                     };
-                    let (vars, sorted, whole) = rows(None);
+                    let (vars, sorted, whole, more) = rows(usize::MAX, true);
+                    assert!(!more, "{text}: nothing is left of the whole");
                     sizes.insert((view, text.clone(), union_default_graph), whole.len());
                     for most in [1, 2, 64, 100, 5000] {
-                        let first = whole[..most.min(whole.len())].to_vec();
-                        compared += usize::from(whole.len() > most);
-                        if rows(Some(most)) != (vars.clone(), sorted.clone(), first) {
-                            wrong.push(format!("{view}, merged: {union_default_graph}, {text}, by {sort}: the first {most}"));
+                        let (mut given, mut stages, mut right) = (Vec::new(), 0, true);
+                        loop {
+                            let (names, order, next, more) = rows(most, stages == 0);
+                            stages += 1;
+                            right &= names == vars && order == sorted;
+                            // Whole at once, or no more than asked for.
+                            right &= next.len() <= most || (stages == 1 && !more);
+                            given.extend(next);
+                            assert!(given.len() <= whole.len(), "{view}, {text}: rows twice");
+                            if !more {
+                                break;
+                            }
+                        }
+                        compared += usize::from(stages > 1);
+                        if !right || given != whole {
+                            wrong.push(format!("{view}, merged: {union_default_graph}, {text}, by {sort}: {stages} stages of {most}"));
                         }
                     }
                 }
@@ -238,6 +272,112 @@ fn a_scan_cut_short_gives_the_first_rows_of_the_whole() {
     let all = "SELECT *  WHERE { ?x <http://e/p> ?y }";
     let size = |view| sizes[&(view, all.to_owned(), false)];
     assert!(size("sameAs") > size("one run"), "read over the aliases");
+    assert!(
+        size("asserted and inferred") > size("deletions"),
+        "read with the inferred"
+    );
+}
+
+/// Spec: a stage has the rows asked for as long as there are any, also where it ends just before,
+/// at or behind the 65,536 quads after which the query is asked whether to stop, and where only
+/// copies are left, which the merge of all graphs drops. A cancelled query's stage ends within
+/// 65,536 quads, and its next one reads none (docs/architecture/contracts.md: a long read asks its
+/// query's stop as it reads).
+///
+/// - Input: 70,000 statements in two runs, so read quad by quad; the 65,536th and the last ten also
+///   in a second graph.
+///   The query is cancelled as the tenth quad is read.
+/// - Expected: of the default graph and of the merge, the rows asked for, then the rest, each once;
+///   the cancellation, with no more quads read than said above.
+#[test]
+fn a_stage_ends_where_its_rows_do() {
+    use nrese_rdf::{GraphName, NamedNode, Quad};
+    let engine = Engine::new(EngineConfig {
+        background_maintenance: false,
+        compaction: nrese_engine::CompactionPolicy {
+            fanout: 0,
+            ..nrese_engine::CompactionPolicy::default()
+        },
+        ..EngineConfig::default()
+    })
+    .unwrap();
+    let iri = |name: String| NamedNode::new_unchecked(format!("http://e/{name}"));
+    let (all, asked) = (70_000, 1 << 16);
+    for run in [0..all - 20, all - 20..all] {
+        let mut tx = engine.transaction();
+        for i in run {
+            let (s, p, o) = (
+                iri(format!("s{i}")),
+                iri("p".to_owned()),
+                iri("o".to_owned()),
+            );
+            if i == asked - 1 || i >= all - 10 {
+                tx.insert(Quad::new(s.clone(), p.clone(), o.clone(), iri("g".to_owned())).as_ref());
+            }
+            tx.insert(Quad::new(s, p, o, GraphName::DefaultGraph).as_ref());
+        }
+        tx.commit().unwrap();
+    }
+    let snapshot = engine.snapshot();
+    for graph in [Slot::Const(TermId::DEFAULT_GRAPH), Slot::Merged] {
+        for most in [64, asked - 1, asked, asked + 1, all, all + 1] {
+            let token = CancellationToken::new();
+            let options = QueryOptions {
+                resources: crate::Resources {
+                    cancellation: Some(token.clone()),
+                    ..Default::default()
+                },
+                ..QueryOptions::default()
+            };
+            let ctx = Context::new(&snapshot, &options, None, None);
+            let mut scan = join_order_tests::scan(&ctx.snapshot, "?s p ?o");
+            scan.slots[3] = graph.clone();
+            let permutation = scan.permutation_for(None);
+            let (seen, cancel_at) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+            let mut reading: (Read, Option<_>) = Default::default();
+            let mut stage = |most: usize, anew: bool| {
+                if anew {
+                    reading = Default::default();
+                }
+                let open = || {
+                    ctx.quads(&scan, permutation).inspect(|_| {
+                        seen.set(seen.get() + 1);
+                        if seen.get() == cancel_at.get() {
+                            token.cancel();
+                        }
+                    })
+                };
+                let found = ctx.scan_stage(&scan, permutation, &mut reading, open, most)?;
+                Ok::<_, NativeError>((found.table.column(0).to_vec(), reading.0.more))
+            };
+            let case = format!("{graph:?}, {most}");
+            let (mut rows, more) = stage(most, true).ok().expect("the first stage");
+            assert_eq!((rows.len(), more), (most.min(all), most <= all), "{case}");
+            if more {
+                let (rest, more) = stage(all, false).ok().expect("the second stage");
+                assert_eq!((rest.len(), more), (all - most, false), "{case}");
+                rows.extend(rest);
+            }
+            rows.sort_unstable();
+            rows.dedup();
+            assert_eq!(rows.len(), all, "{case}: a row twice");
+            seen.set(0);
+            cancel_at.set(10);
+            let mut read = Vec::new();
+            for anew in [true, false] {
+                let stopped = stage(most, anew).map_err(QueryEvaluationError::from);
+                assert!(
+                    matches!(stopped, Err(QueryEvaluationError::Cancelled)),
+                    "{case}"
+                );
+                read.push(seen.replace(0));
+            }
+            assert!(
+                read[0] <= asked && read[1] == 0,
+                "{case}: {read:?} quads read"
+            );
+        }
+    }
 }
 
 /// Whether `a` is `b` itself, not a copy.

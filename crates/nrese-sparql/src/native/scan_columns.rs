@@ -25,6 +25,10 @@ impl<'b> Columns<'b> {
         }
     }
 
+    pub(super) fn rows(&self) -> usize {
+        self.columns[0].len()
+    }
+
     /// One more row: `row[i]` onto column `i`.
     pub(super) fn push_row(&mut self, row: &[u64]) -> Result<(), BudgetExceeded> {
         debug_assert_eq!(row.len(), self.columns.len());

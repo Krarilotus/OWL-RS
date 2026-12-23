@@ -170,13 +170,26 @@ const NOT_COUNTED: u64 = u64::MAX;
 /// under LIMIT.
 const MIN_MORSEL: usize = 1024;
 
-/// Under a small LIMIT the first morsel's first rows are read alone ([`Context::scan_most`]) and
+/// Under a small LIMIT the first morsel's first rows are read alone ([`Context::scan_stage`]) and
 /// joined first: this many for each one wanted, at least [`MIN_HEAD`], and none where that is
-/// more than [`MAX_HEAD`]. Read row by row, they cost up to a hundredth of a page they don't
-/// fill, whose first pattern is then read whole.
+/// more than [`MAX_HEAD`].
 const HEAD_ROWS: usize = 2;
 const MIN_HEAD: usize = 64;
 const MAX_HEAD: usize = 256;
+
+/// Under a LIMIT, a first pattern of so many statements is read in stages, as far as it is joined.
+const MIN_STAGED: u64 = 8 * MIN_MORSEL as u64;
+
+/// How far a pattern is read ([`Context::scan_stage`]).
+#[derive(Default)]
+struct Read {
+    /// The rows given.
+    rows: usize,
+    /// Read quad by quad, the last statement: its copies in other graphs are dropped.
+    previous: Option<[u64; 3]>,
+    /// Whether rows may be left.
+    more: bool,
+}
 
 /// Rows a streamed LIMIT of one pattern reads at a time ([`Context::limited_scan`]).
 const LIMIT_CHUNK: usize = 4096;
@@ -3733,8 +3746,8 @@ impl<'a> Context<'a> {
                 .into_iter()
                 .find(|v| scans[i].vars().contains(v))
         });
-        // Under a small LIMIT the first pattern's first rows may do: read alone, and the whole
-        // pattern only where they don't. Only where the first morsel probes the other patterns:
+        // Under a small LIMIT the first pattern's first rows may do: read alone, and the next only
+        // where they don't. Only where the first morsel probes the other patterns:
         // its first rows then cost what they cost in it, and none is joined twice. (By three
         // morsels, so that the patterns are large enough beside a head read for nothing.) Each
         // shares a variable with one before it, or the head would read it whole once more.
@@ -3746,12 +3759,24 @@ impl<'a> Context<'a> {
         let head = limit
             .and_then(|limit| limit.checked_mul(HEAD_ROWS))
             .filter(|&rows| rows <= MAX_HEAD && order.len() > 1 && order.iter().all(probes))
-            .filter(|_| !self.as_written && ranged[first].is_none())
-            // Not where its rows may stand behind any number of quads that are none.
-            .filter(|_| (1..order.len()).all(linked) && !scans[first].repeats_variable())
-            .filter(|_| !scans[first].merged() || self.merge_set.is_none())
+            .filter(|_| !self.as_written && (1..order.len()).all(linked))
             .map(|rows| rows.max(MIN_HEAD));
-        let mut partial = false;
+        let whole = limit.is_none() || order.len() == 1 || scans[first].vars().is_empty();
+        let stage = match head {
+            Some(head) if !whole => head,
+            None if !whole && counts[first] >= MIN_STAGED => MIN_MORSEL,
+            _ => usize::MAX,
+        };
+        let permutation = scans[first].permutation_for(join_var.as_ref());
+        let mut reading: (Read, Option<_>) = Default::default();
+        // A stage is as long as all before it, however few rows are wanted: so there are never many.
+        let mut next_rows = |most: usize| {
+            let most = most.max(reading.0.rows);
+            let open = || self.quads(&scans[first], permutation);
+            let rows = self.scan_stage(&scans[first], permutation, &mut reading, open, most)?;
+            Ok::<_, NativeError>((rows, reading.0.more))
+        };
+        let mut more = false;
         // The buffer, if kept: the first two steps' result (their join on their one variable
         // is the intersection of their lists).
         let buffer = if reused.is_none() {
@@ -3786,8 +3811,8 @@ impl<'a> Context<'a> {
                         self.read_solutions(&scans[first], values, held)?
                     }
                     (None, None) => {
-                        let rows = self.scan_most(&scans[first], join_var.as_ref(), head)?;
-                        partial = head.is_some_and(|head| rows.table.len() >= head);
+                        let (rows, left) = next_rows(stage)?;
+                        more = left;
                         rows
                     }
                 };
@@ -3914,7 +3939,7 @@ impl<'a> Context<'a> {
             limited(detail, result.table.len(), start);
             return Ok(result);
         }
-        if result.table.len() <= MIN_MORSEL && !partial {
+        if result.table.len() <= MIN_MORSEL && !more {
             return join_rest(result, filters, joined, false);
         }
         // Caller-side steps (D16-579): each morsel is charged before it is copied, and the
@@ -3922,51 +3947,44 @@ impl<'a> Context<'a> {
         // own charge (the ownership change after the cut) makes these steps go.
         let sorted = result.table.sorted_by().to_vec();
         let mut parts: Vec<Solutions> = Vec::new();
-        let (mut rows, mut from, mut size) = (0, 0, MIN_MORSEL);
+        // `at`: where the stage in hand starts among the first pattern's rows.
+        let (mut rows, mut from, mut at, mut size) = (0, 0, 0, MIN_MORSEL);
         let mut applied = None;
         let mut failed = None;
         // At least one morsel, LIMIT 0 too: the parts' variables come from its joins.
-        loop {
-            // The head brought too few: the whole pattern, whose first rows it is.
-            if partial && from == result.table.len() && (parts.is_empty() || rows < limit) {
-                partial = false;
-                // Before it goes what the head took: its rows, and the room of those that its
-                // joins made and a filter dropped (it is the one part, so an error leaves none).
+        'stages: loop {
+            // The stage is joined: the next. (A filter may leave no row of one.)
+            while more && from == at + result.table.len() && (parts.is_empty() || rows < limit) {
+                at = from;
                 self.consumed(std::mem::take(&mut result));
-                if let Some(part) = parts.pop() {
-                    let room = part.table.bytes_for_rows(part.table.len());
-                    let copy = |part: Solutions| Solutions {
-                        table: part.table.clone(),
-                        ..part
-                    };
-                    parts.push(self.reshaped(part, room, copy)?);
-                }
                 let start = Instant::now();
-                let whole = self.scan(&scans[first], join_var.as_ref());
-                let whole = whole.and_then(|whole| {
-                    let detail = format!("{} (whole)", triples[first]);
-                    self.note("scan", detail, estimate(0), whole.table.len(), start);
-                    self.filter_bound(whole, &mut given.clone())
+                let next = next_rows(size).and_then(|(next, left)| {
+                    more = left;
+                    if self.trace.is_some() {
+                        let detail = format!("{} (next rows)", triples[first]);
+                        self.note("scan", detail, estimate(0), next.table.len(), start);
+                    }
+                    self.filter_bound(next, &mut given.clone())
                 });
-                match whole {
-                    Ok(whole) => result = whole,
+                match next {
+                    Ok(next) => result = next,
                     Err(error) => {
                         failed = Some(error);
-                        break;
+                        break 'stages;
                     }
                 }
             }
-            if !parts.is_empty() && (from >= result.table.len() || rows >= limit) {
+            if !parts.is_empty() && (from >= at + result.table.len() || rows >= limit) {
                 break;
             }
-            let to = (from + size).min(result.table.len());
+            let to = (from + size).min(at + result.table.len());
             // The copy lives beside the first table: charged before it is made.
             let morsel = self.made(result.table.bytes_for_rows(to - from), || {
                 let columns = result
                     .table
                     .columns()
                     .iter()
-                    .map(|column| column[from..to].to_vec())
+                    .map(|column| column[from - at..to - at].to_vec())
                     .collect();
                 Ok(Solutions {
                     vars: result.vars.clone(),
@@ -4002,7 +4020,7 @@ impl<'a> Context<'a> {
                 _ => wanted.clamp(MIN_MORSEL, size.max(MIN_MORSEL).saturating_mul(8)),
             };
         }
-        let first_rows = result.table.len();
+        let first_rows = at + result.table.len();
         // Its rows are in the morsels or not wanted: the first table goes, and its charge.
         self.consumed(result);
         if let Some(error) = failed {
@@ -4015,7 +4033,7 @@ impl<'a> Context<'a> {
             *filters = applied;
         }
         if self.trace.is_some() {
-            let of = match partial {
+            let of = match more {
                 true => format!("about {}", counts[first]),
                 false => first_rows.to_string(),
             };
@@ -5233,23 +5251,38 @@ impl<'a> Context<'a> {
 
     /// Scans one pattern into a table, sorted on `sort_var` first when some permutation can.
     fn scan(&self, scan: &ScanPattern, sort_var: Option<&Variable>) -> NativeResult<Solutions> {
-        self.scan_most(scan, sort_var, None)
+        let permutation = scan.permutation_for(sort_var);
+        let open = || self.quads(scan, permutation);
+        self.scan_stage(scan, permutation, &mut Default::default(), open, usize::MAX)
     }
 
-    /// [`Self::scan`], or only its first `most` rows: the same rows in the same order, which the
-    /// permutation gives both ways.
-    fn scan_most(
+    /// The quads `scan` matches, in `permutation`'s order.
+    fn quads(
         &self,
         scan: &ScanPattern,
-        sort_var: Option<&Variable>,
-        most: Option<usize>,
+        permutation: Permutation,
+    ) -> impl Iterator<Item = nrese_engine::EncodedQuad> + use<'_, 'a> {
+        self.snapshot
+            .scan_sorted_in(self.model, &scan.quad_pattern(), permutation)
+            .expect("permutation_for returns a usable permutation")
+    }
+
+    /// The next `most` rows of [`Self::scan`], behind those `read`: as a block where one run holds
+    /// them, else from the quads that `open` gives, kept for the next stage. Asserted and inferred
+    /// blocks are merged whole.
+    fn scan_stage<I: Iterator<Item = nrese_engine::EncodedQuad>>(
+        &self,
+        scan: &ScanPattern,
+        permutation: Permutation,
+        (read, quads): &mut (Read, Option<I>),
+        open: impl FnOnce() -> I,
+        most: usize,
     ) -> NativeResult<Solutions> {
         let pattern = scan.quad_pattern();
-        let permutation = scan.permutation_for(sort_var);
         let vars = scan.vars();
         let merged = scan.merged();
         // Matches in one run, none deleted: whole columns, decoded a block at a time.
-        if most.is_none() && !merged && !scan.repeats_variable() {
+        if quads.is_none() && !merged && !scan.repeats_variable() {
             let mut components = [0usize; 4];
             let mut n_components = 0usize;
             for i in 0..4 {
@@ -5260,19 +5293,20 @@ impl<'a> Context<'a> {
             }
             // Charged before they are decoded ([`Snapshot::scan_columns_in`]): the table
             // takes over their charge.
-            if let Some(columns) = self
-                .snapshot
-                .scan_columns_in(
-                    self.model,
-                    &pattern,
-                    permutation,
-                    &components[..n_components],
-                    0..usize::MAX,
-                    &self.budget,
-                    &self.read_stop(),
-                )
-                .map_err(part_stopped)?
-            {
+            let block = |rows| {
+                let components = &components[..n_components];
+                let (model, budget, stop) = (self.model, &*self.budget, &self.read_stop());
+                self.snapshot
+                    .scan_columns_in(model, &pattern, permutation, components, rows, budget, stop)
+                    .map_err(part_stopped)
+            };
+            let part = block(read.rows..read.rows.saturating_add(most))?;
+            // Two stacks give no part, but maybe the whole.
+            let whole = part.is_none() && most < usize::MAX;
+            if let Some(columns) = if whole { block(0..usize::MAX)? } else { part } {
+                let rows = columns.columns().first().map_or(0, Vec::len);
+                read.rows += rows;
+                read.more = !whole && rows == most;
                 #[cfg(test)]
                 SCAN_READS.set(SCAN_READS.get() + 1);
                 let sorted = sorted_columns(scan, permutation, &vars);
@@ -5306,16 +5340,26 @@ impl<'a> Context<'a> {
         // Rows known only as they are read: each column charged before it grows.
         let mut columns = scan_columns::Columns::new(&self.budget, vars.len());
         let mut row = vec![0u64; vars.len()];
-        let quads = self
-            .snapshot
-            .scan_sorted_in(self.model, &pattern, permutation)
-            .expect("permutation_for returns a usable permutation");
-        let mut previous: Option<[u64; 3]> = None;
-        let mut kept = 0usize;
-        'quads: for (n, quad) in quads.enumerate() {
-            if n % (1 << 16) == 0 {
-                self.check()?;
+        // One count a quad, as a second one shows in a long scan: those `left` until all rows
+        // wanted may be there, or until the query is asked whether to stop.
+        let (mut left, mut unasked) = (0usize, 0usize);
+        let quads = quads.get_or_insert_with(open);
+        'quads: loop {
+            if left == 0 {
+                let wanted = most - columns.rows();
+                read.more = wanted == 0;
+                if read.more {
+                    break;
+                }
+                if unasked == 0 {
+                    self.check()?;
+                    unasked = 1 << 16;
+                }
+                left = wanted.min(unasked);
+                unasked -= left;
             }
+            let Some(quad) = quads.next() else { break };
+            left -= 1;
             let components = quad.components();
             if merged {
                 if let Some(graphs) = &self.merge_set
@@ -5326,10 +5370,10 @@ impl<'a> Context<'a> {
                 // Graph-last order: the copies of a statement follow each other.
                 // Blank nodes keep their identity: not §13.2's RDF merge (dataset.rs).
                 let statement = [components[0], components[1], components[2]];
-                if previous == Some(statement) {
+                if read.previous == Some(statement) {
                     continue;
                 }
-                previous = Some(statement);
+                read.previous = Some(statement);
             }
             for (slot, positions) in row.iter_mut().zip(&columns_of) {
                 let value = components[positions[0]];
@@ -5342,11 +5386,8 @@ impl<'a> Context<'a> {
             columns
                 .push_row(&row)
                 .map_err(QueryEvaluationError::MemoryLimit)?;
-            kept += 1;
-            if most == Some(kept) {
-                break;
-            }
         }
+        read.rows += columns.rows();
         let (table, held) = columns
             .into_table()
             .map_err(QueryEvaluationError::MemoryLimit)?;
