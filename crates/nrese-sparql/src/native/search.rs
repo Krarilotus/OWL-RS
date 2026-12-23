@@ -20,6 +20,9 @@
 //! | `bds:minRank`, `bds:maxRank` | the ranks to keep |
 //! | `bds:stem` | a language (`"en"`, `"de"`, ...): words match by their Snowball stem, so `"connect"` finds `connected` and `connection` (an NRESE extension; Blazegraph ignores it) |
 //!
+//! A value put in for the variable of `bds:relevance` or `bds:rank` (or written there), as
+//! for one of `text:query`'s or `luc:score`'s below, keeps the matches whose value it is.
+//!
 //! The subject is the matched literal: a simple or language-tagged string that occurs as
 //! the object of a statement in the graph the pattern reads. The matches start the
 //! pattern's joins, so the other triple patterns are read for them only.
@@ -66,9 +69,10 @@ use std::collections::HashMap;
 
 use nrese_engine::{GraphSelector, QuadPattern, TermId, TextQuery, TextScope};
 use nrese_rdf::{Literal, NamedNode, Term, Variable, vocab::rdf};
+use nrese_sparql_syntax::algebra::Expression;
 use nrese_sparql_syntax::term::{NamedNodePattern, TermPattern, TriplePattern};
 
-use nrese_exec::{IdTable, Reservation};
+use nrese_exec::{IdTable, Reservation, UNDEF};
 
 use crate::dataset::GraphSet;
 
@@ -78,13 +82,14 @@ const BDS: &str = "http://www.bigdata.com/rdf/search#";
 const JENA_QUERY: &str = "http://jena.apache.org/text#query";
 const LUC: &str = "http://www.ontotext.com/owlim/lucene#";
 
-/// A search: the variable it binds and its options.
+/// A search: what its literal, relevance and rank are bound to, and its options. Each of
+/// the three is a variable, or the value put in for one, which the match's must be.
 #[derive(Debug, Clone)]
 pub(super) struct Search {
-    matched: Variable,
+    matched: TermPattern,
     query: TextQuery,
-    relevance: Option<Variable>,
-    rank: Option<Variable>,
+    relevance: Option<TermPattern>,
+    rank: Option<TermPattern>,
     min_relevance: Option<f64>,
     min_rank: Option<usize>,
     max_rank: Option<usize>,
@@ -92,10 +97,13 @@ pub(super) struct Search {
     language: Option<String>,
     /// Only literals that are objects of this property (`text:query`'s property).
     property: Option<NamedNode>,
+    /// What joins a `text:query`'s literal to its subject (`?s <property> ?literal`): read as
+    /// stored statements, whatever the property.
+    lookup: Option<TriplePattern>,
 }
 
 impl Search {
-    fn new(matched: Variable, text: String) -> Self {
+    fn new(matched: TermPattern, text: String) -> Self {
         Self {
             matched,
             query: TextQuery {
@@ -111,8 +119,36 @@ impl Search {
             max_rank: None,
             language: None,
             property: None,
+            lookup: None,
         }
     }
+
+    /// What the literal, the relevance and the rank are asked as.
+    fn outputs(&self) -> [Option<&TermPattern>; 3] {
+        [
+            Some(&self.matched),
+            self.relevance.as_ref(),
+            self.rank.as_ref(),
+        ]
+    }
+
+    /// The columns of its rows: the outputs' variables, each once.
+    fn vars(&self) -> Vec<Variable> {
+        let mut vars = Vec::new();
+        for output in self.outputs().into_iter().flatten() {
+            if let TermPattern::Variable(v) = output
+                && !vars.contains(v)
+            {
+                vars.push(v.clone());
+            }
+        }
+        vars
+    }
+}
+
+/// The variable or value a search's output is asked as; `None` for a blank node.
+fn output(term: &TermPattern) -> Option<TermPattern> {
+    (!matches!(term, TermPattern::BlankNode(_))).then(|| term.clone())
 }
 
 /// The local name of a `bds:` predicate.
@@ -164,10 +200,7 @@ pub(super) fn as_written(
     pattern: &nrese_sparql_syntax::algebra::GraphPattern,
     options: &crate::QueryOptions,
 ) -> bool {
-    use nrese_sparql_syntax::{
-        algebra::{Expression, GraphPattern},
-        visit::Node,
-    };
+    use nrese_sparql_syntax::{algebra::GraphPattern, visit::Node};
     let pre_bound = options.pre_bound.as_deref();
     let may_search = |patterns: &[TriplePattern], substituted: bool| {
         patterns.iter().any(|t| match &t.predicate {
@@ -193,14 +226,21 @@ pub(super) fn as_written(
         })
 }
 
+/// Whether `pattern`, as evaluation reads it (what the request puts in is in it), may hold a
+/// search ([`as_written`]'s "may").
+pub(super) fn may_hold(pattern: &nrese_sparql_syntax::algebra::GraphPattern) -> bool {
+    as_written(pattern, &crate::QueryOptions::default())
+}
+
 /// Whether evaluation joins `EXISTS { pattern }` to its rows, whatever they bind, instead of
 /// putting each row's values in: below its filters only triple patterns, paths, `VALUES`,
 /// joins, unions and `GRAPH`, which `exists::correlation_safe` always passes, and which the
-/// rewrites keep so. Not a triple term with variables, which preparation takes apart into a
-/// `BIND` and a `FILTER` after this is decided.
+/// rewrites keep so. Not one that draws, which is evaluated for each row; nor a triple term
+/// with variables, which preparation takes apart into a `BIND` and a `FILTER` after this is
+/// decided.
 fn joined(pattern: &nrese_sparql_syntax::algebra::GraphPattern) -> bool {
     use nrese_sparql_syntax::algebra::GraphPattern;
-    if super::triple_terms::has_open(pattern) {
+    if super::triple_terms::has_open(pattern) || pattern.find(&mut super::pushdown::draw) {
         return false;
     }
     fn plain(pattern: &GraphPattern) -> bool {
@@ -247,22 +287,26 @@ fn luc(triple: &TriplePattern) -> Option<&str> {
     }
 }
 
-/// The searches among `triples` and the other triple patterns; `None` if there is no
+/// The searches among `triples`, the other triple patterns, and the variables made here for
+/// what a search leaves unnamed, which are no variables of the query; `None` if there is no
 /// search.
-pub(super) fn split(triples: &[TriplePattern]) -> Option<(Vec<Search>, Vec<TriplePattern>)> {
+pub(super) fn split(
+    triples: &[TriplePattern],
+) -> Option<(Vec<Search>, Vec<TriplePattern>, Vec<Variable>)> {
     if !triples
         .iter()
         .any(|t| is_jena(t) || bds_search(t).is_some())
     {
         return None;
     }
-    let (mut searches, triples) = match jena(triples) {
-        Some((searches, rest)) => (searches, std::borrow::Cow::Owned(rest)),
-        None => (Vec::new(), std::borrow::Cow::Borrowed(triples)),
+    let (mut searches, triples, private) = match jena(triples) {
+        Some((searches, rest, private)) => (searches, std::borrow::Cow::Owned(rest), private),
+        None => (Vec::new(), std::borrow::Cow::Borrowed(triples), Vec::new()),
     };
     let jena_searches = searches.len();
     for triple in triples.iter() {
         if let Some((matched, text)) = bds_search(triple) {
+            let matched = TermPattern::Variable(matched);
             searches.push(Search::new(matched, text.value().to_owned()));
         }
     }
@@ -274,7 +318,7 @@ pub(super) fn split(triples: &[TriplePattern]) -> Option<(Vec<Search>, Vec<Tripl
         let search = subject_variable(&triple.subject).and_then(|v| {
             searches[jena_searches..]
                 .iter_mut()
-                .find(|s| s.matched == v)
+                .find(|s| s.matched == TermPattern::Variable(v.clone()))
         });
         let (Some(name), Some(search)) = (bds(triple), search) else {
             rest.push(triple.clone());
@@ -284,15 +328,11 @@ pub(super) fn split(triples: &[TriplePattern]) -> Option<(Vec<Search>, Vec<Tripl
             TermPattern::Literal(l) => Some(l.value()),
             _ => None,
         };
-        let variable = match &triple.object {
-            TermPattern::Variable(v) => Some(v.clone()),
-            _ => None,
-        };
         let yes = literal.is_some_and(|l| l.eq_ignore_ascii_case("true"));
         match name {
             "search" => {}
-            "relevance" => search.relevance = variable,
-            "rank" => search.rank = variable,
+            "relevance" => search.relevance = output(&triple.object),
+            "rank" => search.rank = output(&triple.object),
             "matchAllTerms" => search.query.all_words = yes,
             "prefixMatch" => search.query.prefix = yes,
             "minRelevance" => search.min_relevance = literal.and_then(|l| l.parse().ok()),
@@ -304,7 +344,7 @@ pub(super) fn split(triples: &[TriplePattern]) -> Option<(Vec<Search>, Vec<Tripl
             _ => {}
         }
     }
-    Some((searches, rest))
+    Some((searches, rest, private))
 }
 
 /// The items of the RDF list `head` as the parser writes `( ... )` in a pattern
@@ -380,18 +420,18 @@ fn lucene(text: &str) -> (String, bool) {
     (out.join(" "), all_words)
 }
 
-/// The `text:query` patterns among `triples` as searches, each with the triple pattern
-/// that joins its literal to the subject (`?s <property> ?literal`), and the other triple
-/// patterns; `None` if there is none.
-fn jena(triples: &[TriplePattern]) -> Option<(Vec<Search>, Vec<TriplePattern>)> {
-    let (mut searches, mut joins, mut consumed) = (Vec::new(), Vec::new(), Vec::new());
+/// The `text:query` patterns among `triples` as searches with their lookups, the other triple
+/// patterns, and the variables made for a literal or property without a name; `None` if
+/// there is none.
+fn jena(triples: &[TriplePattern]) -> Option<(Vec<Search>, Vec<TriplePattern>, Vec<Variable>)> {
+    let (mut searches, mut consumed) = (Vec::new(), Vec::new());
+    let mut private = Vec::new();
     for (index, triple) in triples.iter().enumerate().filter(|(_, t)| is_jena(t)) {
         let n = searches.len();
-        let fresh =
-            |what: &str| nrese_sparql_syntax::internal::variable(&format!("text-{what}"), n);
-        let variable = |term: &TermPattern| match term {
-            TermPattern::Variable(v) => Some(v.clone()),
-            _ => None,
+        let mut fresh = |what: &str| {
+            let made = nrese_sparql_syntax::internal::variable(&format!("text-{what}"), n);
+            private.push(made.clone());
+            made
         };
         // The subject: ?s, or (?s ?score ?literal ?graph ?property).
         let (outputs, used) = list(&triple.subject, triples)
@@ -413,19 +453,19 @@ fn jena(triples: &[TriplePattern]) -> Option<(Vec<Search>, Vec<TriplePattern>)> 
         let (text, all_words) = lucene(text.value());
         let literal = outputs
             .get(2)
-            .and_then(variable)
-            .unwrap_or_else(|| fresh("literal"));
+            .and_then(output)
+            .unwrap_or_else(|| TermPattern::Variable(fresh("literal")));
         let mut search = Search::new(literal.clone(), text);
         search.query.all_words = all_words;
-        search.relevance = outputs.get(1).and_then(variable);
+        search.relevance = outputs.get(1).and_then(output);
         search.property = property.clone();
         // GraphDB: the score is a statement on the subject.
         if luc(triple).is_some()
             && let Some(score) = triples.iter().position(|t| {
-                luc(t) == Some("score") && t.subject == subject && variable(&t.object).is_some()
+                luc(t) == Some("score") && t.subject == subject && output(&t.object).is_some()
             })
         {
-            search.relevance = variable(&triples[score].object);
+            search.relevance = output(&triples[score].object);
             consumed.push(score);
         }
         for argument in arguments {
@@ -440,15 +480,21 @@ fn jena(triples: &[TriplePattern]) -> Option<(Vec<Search>, Vec<TriplePattern>)> 
             }
         }
         // The property: given, or any (bound to the fifth output if asked for).
-        let predicate: NamedNodePattern = match (&property, outputs.get(4).and_then(variable)) {
-            (Some(p), _) => NamedNodePattern::NamedNode(p.clone()),
-            (None, Some(v)) => NamedNodePattern::Variable(v),
+        let predicate: NamedNodePattern = match (property, outputs.get(4).and_then(output)) {
+            (Some(p), _) | (None, Some(TermPattern::NamedNode(p))) => {
+                NamedNodePattern::NamedNode(p)
+            }
+            (None, Some(TermPattern::Variable(v))) => NamedNodePattern::Variable(v),
+            // A value put in that is no IRI: no property.
+            (None, Some(_)) => {
+                NamedNodePattern::NamedNode(nrese_sparql_syntax::internal::no_term())
+            }
             (None, None) => NamedNodePattern::Variable(fresh("property")),
         };
-        joins.push(TriplePattern {
+        search.lookup = Some(TriplePattern {
             subject,
             predicate,
-            object: TermPattern::Variable(literal),
+            object: literal,
         });
         consumed.push(index);
         searches.push(search);
@@ -459,9 +505,8 @@ fn jena(triples: &[TriplePattern]) -> Option<(Vec<Search>, Vec<TriplePattern>)> 
         .enumerate()
         .filter(|(i, _)| !consumed.contains(i))
         .map(|(_, t)| t.clone())
-        .chain(joins)
         .collect();
-    Some((searches, rest))
+    Some((searches, rest, private))
 }
 
 /// What a search ranks or selects among ([`crate::SearchScope`]): the dictionary's whole
@@ -474,6 +519,201 @@ pub(super) enum SearchIn {
 }
 
 impl Context<'_> {
+    /// The rows of a basic graph pattern as [`split`] took it apart, joined to those
+    /// of `seed`; the variables made for the searches are dropped at the end. The searches run
+    /// first, whatever the seed, and their tables and the seed's are made one by a rule: what
+    /// stands between two tables restricts them before they meet, and no join makes more rows
+    /// than its two tables hold while another step is left. So the triple patterns between
+    /// tables are read first, the fewest statements first, each from the longest waiting table
+    /// it touches. Another table it touches is joined to that one before, if to no more rows
+    /// than the other has: a table of one row meets one of many so, and one of many rows reads
+    /// the pattern first. What nothing ties is joined last. Two searches a statement links
+    /// read the link before they are paired; under `GRAPH ?g` both bind the graph, but their
+    /// lookups still stand between them; a search on its own has no table to meet. The
+    /// patterns are stored statements, a search's lookup too, whatever its property.
+    pub(super) fn searched(
+        &self,
+        (searches, mut triples, private): (Vec<Search>, Vec<TriplePattern>, Vec<Variable>),
+        seed: Option<Solutions>,
+        filters: &mut Vec<(&Expression, Vec<Variable>)>,
+    ) -> NativeResult<Solutions> {
+        let mut tables = Vec::with_capacity(searches.len() + 1);
+        for search in &searches {
+            let start = std::time::Instant::now();
+            let found = self.search(search)?;
+            if self.trace.is_some() {
+                let rows = found.table.len();
+                self.note("text search", format!("{search:?}"), None, rows, start);
+            }
+            tables.push(self.filter_bound(found, filters)?);
+            triples.extend(search.lookup.clone());
+        }
+        tables.extend(seed);
+        // One table meets no other: its triples are read as they stand.
+        let mut rest = Vec::new();
+        if tables.len() == 1 {
+            std::mem::swap(&mut rest, &mut triples);
+        }
+        let touches =
+            |rows: &Solutions, vars: &[Variable]| vars.iter().any(|v| rows.column(v).is_some());
+        // Whether each lies beside the tables, not between them, its statements and variables.
+        let mut patterns: Vec<_> = (triples.into_iter())
+            .map(|t| ((false, 0), super::triple_variables(&t), t))
+            .collect();
+        let full = |tables: &[Solutions]| tables.iter().all(|t| !t.table.is_empty());
+        if tables.len() > 1 && full(&tables) {
+            for (order, _, triple) in &mut patterns {
+                order.1 = self.scan_pattern(triple).map_or(0, |s| {
+                    self.snapshot.estimate_in(self.model, &s.quad_pattern())
+                });
+            }
+            // Beside them: at most one variable is a table's or another pattern's between them.
+            // Each variable with how many hold it, a table as two, a pattern once; and the places
+            // of each pattern's own, three at most.
+            let mut held: Vec<(&Variable, usize)> = Vec::with_capacity(4 * patterns.len());
+            held.extend(tables.iter().flat_map(|t| &t.vars).map(|v| (v, 2)));
+            let mut own = Vec::with_capacity(patterns.len());
+            for (_, vars, _) in &patterns {
+                let (mut count, mut places) = (0, [0; 3]);
+                for v in vars {
+                    let known = held.iter().position(|(other, _)| *other == v);
+                    let at = known.unwrap_or(held.len());
+                    if known.is_none() {
+                        held.push((v, 0));
+                    }
+                    if !places[..count].contains(&at) {
+                        places[count] = at;
+                        count += 1;
+                        held[at].1 += 1;
+                    }
+                }
+                own.push((count, places));
+            }
+            let mut held: Vec<usize> = held.into_iter().map(|(_, holders)| holders).collect();
+            let mut left = usize::MAX;
+            while left != patterns.iter().filter(|p| !p.0.0).count() {
+                self.check()?;
+                left = patterns.iter().filter(|p| !p.0.0).count();
+                for ((order, _, _), (count, places)) in patterns.iter_mut().zip(&own) {
+                    let places = &places[..*count];
+                    if !order.0 && places.iter().filter(|&&at| held[at] > 1).count() < 2 {
+                        order.0 = true;
+                        places.iter().for_each(|&at| held[at] -= 1);
+                    }
+                }
+            }
+        }
+        while tables.len() > 1 && full(&tables) {
+            let next = (0..patterns.len())
+                .filter(|&at| tables.iter().any(|t| touches(t, &patterns[at].1)))
+                .min_by_key(|&at| patterns[at].0);
+            let Some(next) = next else { break };
+            let (_, vars, next) = patterns.remove(next);
+            let at = tables.iter().position(|t| touches(t, &vars)).expect("one");
+            let mut from = at + 1;
+            while let Some(other) = (from..tables.len()).find(|&i| touches(&tables[i], &vars)) {
+                let most = tables[other].table.len();
+                from = other + usize::from(!self.meet(&mut tables, at, other, most, filters)?);
+            }
+            let table = tables.remove(at);
+            tables.push(self.stated_from(table, &[next], filters)?);
+        }
+        // An empty table first, then those that share the most variables, the fewest pairs. While
+        // a third can restrict them, two are joined only for no more rows than the larger has;
+        // where none can be, for twice as many, and so on: the least growth first.
+        let mut times = 1usize;
+        while tables.len() > 1 {
+            let two = (1..tables.len()).flat_map(|b| (0..b).map(move |a| (a, b)));
+            let mut pairs: Vec<_> = two
+                .map(|(a, b)| {
+                    let shared = super::shared_columns(&tables[a], &tables[b]).0.len();
+                    let (rows, others) = (tables[a].table.len(), tables[b].table.len());
+                    let (all, larger) = (rows.saturating_mul(others), rows.max(others));
+                    ((all > 0, std::cmp::Reverse(shared), all), larger, a, b)
+                })
+                .collect();
+            pairs.sort_unstable();
+            let mut met = false;
+            for &((_, _, all), larger, a, b) in &pairs {
+                let most = larger.saturating_mul(times);
+                let bound = pairs.len() > 1 && all > most;
+                let most = if bound { most } else { usize::MAX };
+                if self.meet(&mut tables, a, b, most, filters)? {
+                    met = true;
+                    break;
+                }
+            }
+            times = if met { 1 } else { times.saturating_mul(2) };
+        }
+        let last = tables.pop().expect("a search's table");
+        rest.extend(patterns.into_iter().map(|(_, _, triple)| triple));
+        let result = self.stated_from(last, &rest, filters)?;
+        if private.is_empty() {
+            return Ok(result);
+        }
+        let named: Vec<Variable> = result
+            .vars
+            .iter()
+            .filter(|v| !private.contains(v))
+            .cloned()
+            .collect();
+        self.project(result, &named)
+    }
+
+    /// Joins the table at `b` to the one at `a`, before it, if that makes no more than `most`
+    /// rows; else both stay as they were, and it answers `false`.
+    fn meet(
+        &self,
+        tables: &mut Vec<Solutions>,
+        a: usize,
+        b: usize,
+        most: usize,
+        filters: &mut Vec<(&Expression, Vec<Variable>)>,
+    ) -> NativeResult<bool> {
+        let Some(joined) = self.joined(&tables[a], &tables[b], most)? else {
+            return Ok(false);
+        };
+        self.consumed(tables.remove(b));
+        self.consumed(tables.remove(a));
+        let joined = self.filter_bound(self.produced(joined)?, filters)?;
+        tables.insert(a, joined);
+        Ok(true)
+    }
+
+    /// A match's row over `vars` ([`Search::vars`]); `None` where a variable would have two
+    /// values, or a value put in is another one, as a join drops it.
+    fn hit(
+        &self,
+        search: &Search,
+        vars: &[Variable],
+        found: &nrese_engine::TextMatch,
+        rank: usize,
+    ) -> NativeResult<Option<Vec<u64>>> {
+        let mut row = vec![UNDEF; vars.len()];
+        for (at, output) in search.outputs().into_iter().enumerate() {
+            let Some(output) = output else {
+                continue;
+            };
+            let value = match at {
+                0 => found.id,
+                1 => self.id(&Term::from(Literal::from(found.relevance)))?,
+                _ => self.id(&Term::from(Literal::from(rank as i64)))?,
+            };
+            let before = match output {
+                TermPattern::Variable(v) => {
+                    let column = vars.iter().position(|named| named == v);
+                    std::mem::replace(&mut row[column.expect("an output's column")], value)
+                }
+                TermPattern::Literal(given) => self.id(&Term::from(given.clone()))?,
+                _ => return Ok(None),
+            };
+            if before != UNDEF && before != value {
+                return Ok(None);
+            }
+        }
+        Ok(Some(row))
+    }
+
     /// The literals `search`'s query matches, best first, ranked over what the query's
     /// [`crate::SearchScope`] says: the dictionary's whole index, or the reader's corpus of
     /// the active graphs (under `GRAPH ?g`, the named graphs it may read, merged). Decided
@@ -619,9 +859,7 @@ impl Context<'_> {
         if let Some(variable) = graph_variable {
             return self.search_per_graph(search, variable, property);
         }
-        let mut vars = vec![search.matched.clone()];
-        vars.extend(search.relevance.iter().cloned());
-        vars.extend(search.rank.iter().cloned());
+        let vars = search.vars();
         let mut table = IdTable::new(vars.len());
         let mut rank = 0usize;
         let found = self.found(search, property != Some(None))?;
@@ -646,14 +884,9 @@ impl Context<'_> {
             if search.min_rank.is_some_and(|min| rank < min) {
                 continue;
             }
-            let mut row = vec![found.id];
-            if search.relevance.is_some() {
-                row.push(self.id(&Term::from(Literal::from(found.relevance)))?);
+            if let Some(row) = self.hit(search, &vars, &found, rank)? {
+                table.push_row(&row);
             }
-            if search.rank.is_some() {
-                row.push(self.id(&Term::from(Literal::from(rank as i64)))?);
-            }
-            table.push_row(&row);
         }
         self.produced(Solutions {
             vars,
@@ -680,9 +913,7 @@ impl Context<'_> {
         property: Option<Option<TermId>>,
     ) -> NativeResult<Solutions> {
         let memory = crate::QueryEvaluationError::MemoryLimit;
-        let mut vars = vec![search.matched.clone()];
-        vars.extend(search.relevance.iter().cloned());
-        vars.extend(search.rank.iter().cloned());
+        let vars = search.vars();
         // The rows, and each row's graph, charged to the query's budget before they grow:
         // the rows a literal in many graphs fans out to are refused before they outgrow it.
         // Each charge declared before what it covers: on an error the buffer is freed first,
@@ -729,13 +960,9 @@ impl Context<'_> {
                 {
                     continue;
                 }
-                let mut row = vec![found.id];
-                if search.relevance.is_some() {
-                    row.push(self.id(&Term::from(Literal::from(found.relevance)))?);
-                }
-                if search.rank.is_some() {
-                    row.push(self.id(&Term::from(Literal::from(rank as i64)))?);
-                }
+                let Some(row) = self.hit(search, &vars, &found, rank)? else {
+                    continue;
+                };
                 super::reserve_rows(&mut table, &mut held, 1, usize::MAX).map_err(memory)?;
                 table.push_row(&row);
                 graph_of_row.push(in_graph.raw()).map_err(memory)?;
