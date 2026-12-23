@@ -12,11 +12,14 @@ use nrese_server::policy::PolicyConfig;
 use nrese_store::StoreConfig;
 
 use crate::engine_api_tests::send;
-use crate::support::test_app_with_store_config;
+use crate::support::{store_dir, test_app_with_store_config};
 
 const BASE: &str = "/api/v1/repositories/nrese";
 const SERVER_RULES: &str = "@prefix : <urn:t:> . { ?x :p ?y } => { ?x :byServer ?y } .";
 const OWN_RULES: &str = "@prefix : <urn:t:> . { ?x :p ?y } => { ?x :byOwn ?y } .";
+/// [`OWN_RULES`] as a GraphDB ruleset.
+const OWN_RULESET: &str = "Prefices\n{\n  t : urn:t:\n}\nAxioms\n{\n}\nRules\n{\nId: own\n  \
+    x <t:p> y\n  ------------------------------------\n  x <t:byOwn> y\n}\n";
 
 /// A server's reasoning: `mode`, with its own rules (`server.n3`) if `rules`.
 fn server(mode: ReasoningMode, rules: bool) -> ReasonerConfig {
@@ -94,4 +97,78 @@ async fn deleting_a_repositorys_rules_brings_back_the_servers_reasoning() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+async fn patch(app: &Router, settings: &str) -> serde_json::Value {
+    let media = Some("application/json");
+    let (status, text) = send(app, Method::PATCH, BASE, media, settings).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    serde_json::from_str(&text).unwrap()
+}
+
+/// `PUT …/rules` on a repository that names no reasoning writes none into it: its rules join
+/// the server's mode, in either format, and take the place of the server's rules; on a
+/// `custom` or `disabled` server they run alone.
+#[tokio::test]
+async fn a_repositorys_rules_join_the_servers_mode() {
+    let mut wrong = Vec::new();
+    for (mode, rules, in_effect, expected) in [
+        (
+            ReasoningMode::Owl2Rl,
+            true,
+            "owl2-rl",
+            vec!["ruleset", "own rules"],
+        ),
+        (ReasoningMode::Custom, true, "custom", vec!["own rules"]),
+        (ReasoningMode::Disabled, false, "custom", vec!["own rules"]),
+    ] {
+        for (name, text) in [("own.n3", OWN_RULES), ("own.pie", OWN_RULESET)] {
+            let app = app(StoreConfig::in_memory(), server(mode, rules));
+            insert(&app).await;
+            let view = put_rules(&app, name, text).await;
+            let got = (derived(&app).await, &view["reasoning"]);
+            if got != (expected.clone(), &in_effect.into())
+                || !view["settings"]["reasoning"].is_null()
+            {
+                wrong.push(format!("{mode:?}, {name}: {got:?}, {view}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Such a repository follows the server: started again with another mode, the server's new
+/// mode is the one its rules join.
+#[tokio::test]
+async fn a_repository_with_rules_follows_the_servers_mode() {
+    let dir = store_dir().unwrap();
+    let start = |mode| app(StoreConfig::on_disk(dir.path()), server(mode, false));
+    {
+        let app = start(ReasoningMode::Disabled);
+        insert(&app).await;
+        put_rules(&app, "own.n3", OWN_RULES).await;
+        assert_eq!(derived(&app).await, ["own rules"]);
+    }
+    let app = start(ReasoningMode::Rdfs);
+    assert_eq!(derived(&app).await, ["ruleset", "own rules"]);
+}
+
+/// A repository that names its mode (a client's, or one an earlier `PUT …/rules` wrote) keeps
+/// it when its rules are deleted; `PATCH` with `"reasoning": null` gives it back to the
+/// server, whose rules then count again.
+#[tokio::test]
+async fn a_named_mode_stays_until_it_is_removed() {
+    let app = app(
+        StoreConfig::in_memory(),
+        server(ReasoningMode::Owl2Rl, true),
+    );
+    insert(&app).await;
+    patch(&app, r#"{"reasoning": "owl2-rl"}"#).await;
+    put_rules(&app, "own.n3", OWN_RULES).await;
+    assert_eq!(derived(&app).await, ["ruleset", "own rules"]);
+    let (status, text) = send(&app, Method::DELETE, &format!("{BASE}/rules"), None, "").await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{text}");
+    assert_eq!(derived(&app).await, ["ruleset"]);
+    patch(&app, r#"{"reasoning": null}"#).await;
+    assert_eq!(derived(&app).await, ["ruleset", "server's rules"]);
 }
