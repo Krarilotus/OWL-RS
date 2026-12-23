@@ -2099,6 +2099,25 @@ repeat = 3
 metric = "commits.p50_ms"
 # The proof: the gate on or off as the row says, really asked, and the data conforming still (README.md, `gate.proof`).
 check = { "gate.proof" = "held", "commits.commits" = 50, "shacl.results" = 0 }
+pinned = "gate.proof: Jena 6.3.0's validator, given each row's data, shapes and commits, finds the same: conforming after the commits, and after the violating update not, at the same student"
+route = {}
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "shacl-gate-shapes-change"
+area = "maintenance"
+what = "one commit that changes the shapes, with the SHACL commit gate off and on, on 20,000 people: a constraint added to the one of 1,000 active shapes that has instances (add-constraint), and the last active shape switched off beside 10,000 inactive ones on the same students (switch-off). A process makes one commit, its first, so the time is that commit alone, its update's parsing included. With the gate off the store still compiles the changed shapes once, so on minus off is the rest: compiling the shapes before the commit too, and validating. The gate must use the new shapes afterwards: it refuses two notes on a student, which only the new constraint forbids, and lets a second advisor through, which only the shape switched off forbade"
+semantics = "none"
+data = "churn people=20000 changes=0 active=1000 inactive=10000"
+args = ["--runs", "1", "--shapes", "{data}.active.ttl"]
+sweep = [["--shacl-gate", "off", "--commits", "/src/benches/fast/updates/shacl-gate/add-constraint.ru", "--gate-probe", "/src/benches/fast/updates/shacl-gate/two-notes.ru"], ["--shacl-gate", "enforce", "--commits", "/src/benches/fast/updates/shacl-gate/add-constraint.ru", "--gate-probe", "/src/benches/fast/updates/shacl-gate/two-notes.ru"], ["--shacl-gate", "off", "--commits", "/src/benches/fast/updates/shacl-gate/switch-off.ru", "--gate-passes", "/src/benches/fast/updates/shacl-gate/violating.ru", "--shapes", "{data}.inactive.ttl"], ["--shacl-gate", "enforce", "--commits", "/src/benches/fast/updates/shacl-gate/switch-off.ru", "--gate-passes", "/src/benches/fast/updates/shacl-gate/violating.ru", "--shapes", "{data}.inactive.ttl"]]
+repeat = 10
+metric = "commits.p50_ms"
+# The proof: the gate on or off as the row says, really asked, its new shapes in force, and the data conforming still.
+check = { "gate.proof" = "held", "commits.commits" = 1, "shacl.results" = 0 }
+pinned = "gate.proof: Jena 6.3.0's validator, given each row's data, shapes and commit, finds the same: conforming before and after; the two notes a violation at that student under the new shapes only, the second advisor under the old ones only"
 route = {}
 cap_gb = 4
 systems = []
