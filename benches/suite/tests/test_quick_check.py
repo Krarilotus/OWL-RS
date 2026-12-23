@@ -145,8 +145,8 @@ class QuickOnTheFleet(fixture.Repo):
 # A workspace of alpha, beta depending on alpha, gamma nested under crates/rdf/, and nrese-server (the
 # generated views' crate); alpha and gamma have probes. HAS_NEXTEST says whether cargo-nextest is there;
 # TREE_FAILS makes cargo tree fail (1: for every crate, else for the one it names); a build admission call
-# holding FAIL fails, one holding EMPTY selects no test (nextest then fails, 4, unless told
-# --no-tests=pass; cargo test passes, 0 passed), as does one ending in EMPTY_AT_END. nextest's list: alpha's random_walk, ignored under
+# holding FAIL fails, one holding EMPTY selects no test (it fails, 4, unless told to pass:
+# scripts/tests-ran.sh), as does one ending in EMPTY_AT_END. nextest's list: alpha's random_walk, ignored under
 # IGNORED; beta's random_walk and explore::walk.
 CARGO = """#!/bin/sh
 echo "cargo $*" >> "$CALLS"
@@ -187,8 +187,7 @@ case "$*" in
     printf '{"rust-suites":{"alpha":{"testcases":{"random_walk":%s}},"beta":{"testcases":{"random_walk":%s,"explore::walk":%s}}}}\\n' \\
       "$alpha" "$runs" "$runs" ;;
   *"${EMPTY:-no empty selection}"*|*"${EMPTY_AT_END:-no empty selection}")
-    case "$*" in nextest*--no-tests=pass*) ;; nextest*) exit 4 ;; *) echo "test result: ok. 0 passed; 0 failed" ;; esac ;;
-  test*) echo "test result: ok. 1 passed; 0 failed" ;;
+    case "$NRESE_NO_TESTS $*" in none-there*|*--no-tests=pass*) ;; *) exit 4 ;; esac ;;
 esac
 exit 0
 """
@@ -441,14 +440,15 @@ class QuickTier(unittest.TestCase):
 
     def test_no_unit_tests_or_probes_pass_and_no_drift_test_fails_under_both_runners(self):
         # Spec (review r1, 3): a changed crate with no unit tests, or a probes module with none, passes
-        # those steps; the generated views' test gone fails its step; the same under nextest and cargo test.
+        # those steps (the probes under nextest, which the tier's job requires); the generated views' test gone fails its step.
         # The unit tests' run ends in `-p alpha --lib`; the seeds step's fallback run of alpha's lib goes on
         # (`-- random`), and its own empty run fails that step (test_a_line_selecting_no_test_that_runs...).
-        cases = (({"EMPTY_AT_END": "-p alpha --lib"}, 0, "unit tests"), ({"EMPTY": "probes::"}, 0, "probes"),
+        cases = (({"EMPTY_AT_END": "-p alpha --lib"}, 0, "unit tests"), ({"EMPTY": "probes::"}, None, "probes"),
                  ({"EMPTY": "generated_views"}, 1, "generated views"))
         for has in ("", "1"):
             for empty, want, step in cases:
                 with self.subTest(nextest=bool(has), empty=empty):
+                    want = want if want is not None else int(not has)
                     code, steps, _, out = self.tier("quick", ALPHA, HAS_NEXTEST=has, **empty)
                     self.assertEqual((code, step in steps, steps.get(step) == 0), (want, True, want == 0),
                                      f"SPEC quick-empty\n{out}")
@@ -606,26 +606,6 @@ class QuickTier(unittest.TestCase):
                         ran = [c for c in calls if c.startswith("guarded nextest run") and "explore::walk" in c]
                         self.assertEqual((code, len(ran)), (want, 1 - int(switch)),
                                          f"SPEC the required version or no verdict\n{out}\n{calls}")
-        finally:
-            path.write_text(original, newline="\n")
-
-    def test_a_count_that_cannot_be_read_fails_as_none(self):
-        # Spec (review of 20 Dec 2026, round 3, W2): under cargo test each line passes only on a count of the
-        # tests it ran that was read and is above zero. Where the count can't be read (BASH_ENV breaks the
-        # runner's awk), every line fails as having run none, the second planted to run none as well.
-        path = self.repo / "scripts/lib/source-scans.txt"
-        original = path.read_text()
-        fault = self.root / "awk-breaks.sh"
-        fault.write_text('awk() {\n  [ "${FUNCNAME[1]}" != listed_targets ] || return 2\n  command awk "$@"\n}\n',
-                         newline="\n")
-        path.write_text("beta:lib:explore::walk\nbeta:lib:random_walk\n", newline="\n")
-        try:
-            for mode in ("push", "quick"):
-                for planted in ({}, {"BASH_ENV": fault.as_posix()}):
-                    with self.subTest(mode=mode, awk_breaks=bool(planted)):
-                        code, steps, calls, out = self.tier(mode, ["docs/a.md"], EMPTY_AT_END="random_walk", **planted)
-                        self.assertEqual((code, steps.get("source scans", 0) != 0), (1, True),
-                                         f"SPEC a line that ran none, or whose count is unread, fails\n{out}\n{calls}")
         finally:
             path.write_text(original, newline="\n")
 

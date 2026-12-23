@@ -456,11 +456,17 @@ guard_notices() {
     }' "$killed" 2> /dev/null || true
 }
 started=$EPOCHSECONDS
+# A run of tests says how many ran, and fails on none (scripts/tests-ran.sh); at a terminal its reader sees.
+run=(cargo) said="$* "
+case " ${said#+* }" in
+  *" --no-run "*) ;;
+  " test "* | " nextest run "* | " miri test "*) [ -t 1 ] || run=(bash "$ROOT/scripts/tests-ran.sh" cargo) ;;
+esac
 set +e
 if command -v nice >/dev/null 2>&1; then
-  nice -n 15 cargo "$@"
+  nice -n 15 "${run[@]}" "$@"
 else
-  cargo "$@"
+  "${run[@]}" "$@"
 fi
 code=$?
 set -e
