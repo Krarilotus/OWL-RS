@@ -877,7 +877,7 @@ pub(crate) fn left_out_within(
 }
 
 /// [`reads_differently`] of `snapshot`'s whole `ontology`, `equal` its [`equal_terms`]; `None`
-/// where `stop`, asked by its walk of the descriptions ([`polled`]), ended it.
+/// where `stop`, asked by its walks, ended it.
 fn by_ontology_within(
     snapshot: &Snapshot,
     ontology: &Ontology,
@@ -899,13 +899,11 @@ fn by_ontology_within(
         let mut equal = snapshot.quads_for_pattern_in(ReadModel::Materialised, &equal);
         equal.any(|q| q.object != t)
     };
-    let poll = polled(stop);
+    let mut poll = Poll::new(stop).ok()?;
     for predicate in describing(snapshot) {
         let stated = any_graph(None, Some(predicate), None);
         for quad in snapshot.quads_for_pattern_in(ReadModel::Asserted, &stated) {
-            if poll.ask() {
-                return None;
-            }
+            poll.tick(1).ok()?;
             if quad.subject.kind() == TermKind::BlankNode && equated(quad.subject) {
                 return Some(Some(format!(
                     "a blank node that describes a class, a property or a data range, or is a \
@@ -915,21 +913,29 @@ fn by_ontology_within(
             }
         }
     }
-    let punned = nrese_owl::profile::punned(ontology).into_iter();
-    let equated = punned.map(TermId::from_raw).find(|&t| equated(t));
-    Some(equated.map(|t| {
-        let name = snapshot.decode(t);
-        let name = name.map_or_else(|| format!("term {}", t.raw()), |name| name.to_string());
-        format!(
-            "{name} is a class or property name and an individual equal to another, which OWL 2 \
-             DL equates as individuals only: {ONLY}, or give the individual its own IRI"
-        )
-    }))
+    // Every name, declared or built in: the rules alone may call one an individual.
+    let names = nrese_owl::profile::signature_within(ontology, &mut poll).ok()?;
+    let id = |iri: &&str| snapshot.lookup(NamedNodeRef::new_unchecked(iri).into());
+    let builtin = nrese_owl::BUILTIN_ANNOTATIONS.iter().filter_map(id);
+    let names = names.names.into_iter().chain(builtin.map(TermId::raw));
+    let mut names: Vec<u64> = poll.collect(names).ok()?;
+    poll.sort(&mut names).ok()?;
+    for name in names {
+        poll.tick(1).ok()?;
+        if equated(TermId::from_raw(name)) {
+            let term = snapshot.decode(TermId::from_raw(name));
+            let name = term.map_or_else(|| format!("term {name}"), |term| term.to_string());
+            return Some(Some(format!(
+                "{name} is a class or property name and an individual equal to another, which \
+                 OWL 2 DL equates as individuals only: {ONLY}, or give the individual its own IRI"
+            )));
+        }
+    }
+    Some(None)
 }
 
-/// The predicates `snapshot` has that make a blank node describe a class, a data range or an
-/// inverse property (*Mapping to RDF* Tables 11 to 13), or a list's cell. The rules read and
-/// equate one whether an axiom uses it or not (cls-oo), so the store is asked, not the ontology.
+/// The predicates `snapshot` has that make a blank node describe a class, a data range, an
+/// inverse (*Mapping to RDF* Tables 11 to 13) or a list. The rules read one no axiom uses too.
 fn describing(snapshot: &Snapshot) -> impl Iterator<Item = TermId> {
     let id = |iri: &str| snapshot.lookup(NamedNodeRef::new_unchecked(iri).into());
     let v = nrese_owl::Vocabulary::new(&|iri| id(iri).map(TermId::raw));

@@ -55,7 +55,9 @@ impl SystemStore {
         if config.mode == StoreMode::OnDisk {
             return Err(StoreError::ScratchOnDisk);
         }
-        StoreService::new(config).map(Self)
+        let mut store = StoreService::new(config)?;
+        store.role = StoreRole::System;
+        Ok(Self(store))
     }
 
     /// The system store of a server whose repository store has `repository`'s settings, on

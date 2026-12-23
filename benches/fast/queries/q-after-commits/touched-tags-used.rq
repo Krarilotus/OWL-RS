@@ -1,0 +1,2 @@
+PREFIX e: <http://example.org/fast/>
+SELECT DISTINCT ?t WHERE { ?p e:tag ?t }
