@@ -1,0 +1,1 @@
+large-file-lines	+1	a check of one setting stands with the others in StoreConfig::validate, which takes the file just over the bound

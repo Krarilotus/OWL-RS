@@ -214,7 +214,7 @@ Set by `budgets.result_cache` (`NRESE_QUERY_CACHE_BYTES`; older key `store.query
 
 | Key | Env | Type | Default | Scope | Meaning |
 |---|---|---|---|---|---|
-| <a id="shacl.shapes_graph"></a>`shacl.shapes_graph` | `NRESE_SHACL_SHAPES_GRAPH` | text: an IRI | `http://rdf4j.org/schema/rdf4j#SHACLShapeGraph` (the graph RDF4J and GraphDB use) | start | The graph whose shapes `GET /dataset/shacl` validates against ([http-api.md](http-api.md#shacl-validation)) and the gate uses |
+| <a id="shacl.shapes_graph"></a>`shacl.shapes_graph` | `NRESE_SHACL_SHAPES_GRAPH` | text: an IRI | `http://rdf4j.org/schema/rdf4j#SHACLShapeGraph` (the graph RDF4J and GraphDB use) | start | The graph whose shapes `GET /dataset/shacl` validates against ([http-api.md](http-api.md#shacl-validation)) and the gate uses. It is a named graph: `urn:x-arq:DefaultGraph` and `urn:x-rdflib:default`, names of the default graph, are refused |
 | <a id="shacl.gate"></a>`shacl.gate` | `NRESE_SHACL_GATE` | choice: `off`, `report`, `enforce` | `off` | start | SHACL as a commit gate (below) |
 | <a id="shacl.gate_severity"></a>`shacl.gate_severity` | `NRESE_SHACL_GATE_SEVERITY` | choice: `violation`, `warning`, `info` | `violation` | start | The least severity `enforce` rejects |
 | <a id="shacl.reject_results"></a>`shacl.reject_results` | `NRESE_SHACL_REJECT_RESULTS` | limit: count, `0` or `"unlimited"` for no count limit | `10` | start | The most results and the most validation failures listed in a SHACL refusal |
