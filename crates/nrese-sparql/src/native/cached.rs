@@ -26,6 +26,7 @@ use nrese_sparql_syntax::visit::{Node, triple_bytes};
 use super::cache_key::Encoder;
 use super::{Context, GraphScope, NativeResult, RangedScan, ScanPattern, Solutions};
 use crate::cache::{Claim, Key, Part, PinRequest, ResultCache};
+use crate::dataset::GraphSet;
 use crate::results::{CancellationToken, QueryEvaluationError};
 
 /// The computed terms a result's table holds, as a part numbers them: computed ids are the
@@ -65,7 +66,16 @@ impl Context<'_> {
     ) -> Arc<CacheScope> {
         let admission = self.snapshot.admission();
         let cache = ResultCache::for_admission(&shared, admission, &self.memory);
+        let listed = |set: &GraphSet| match set {
+            GraphSet::Only(graphs) | GraphSet::AllBut(graphs) | GraphSet::Scoped(graphs) => {
+                graphs.len()
+            }
+        };
+        let graphs =
+            self.merge_set.as_ref().map_or(0, listed) + self.named.as_ref().map_or(0, Vec::len);
         let mut encoder = Encoder::default();
+        // What follows takes 8 bytes for each graph listed, and less than 64 besides.
+        encoder.bytes.reserve_exact(fixed.len() + 64 + 8 * graphs);
         encoder.bytes.extend_from_slice(&fixed);
         encoder.tag(self.model as u8);
         // Every graph, the listed ones, or every graph but the listed ones: each told apart
@@ -134,9 +144,10 @@ impl Context<'_> {
     }
 
     /// An encoder holding the start of every key of this context: its options and the
-    /// active graph.
-    fn key_start(&self, scope: &CacheScope) -> Encoder {
+    /// active graph. Its room is reserved once, `weight` bytes, no more than its key was charged.
+    fn key_start(&self, scope: &CacheScope, weight: usize) -> Encoder {
         let mut encoder = Encoder::default();
+        encoder.bytes.reserve_exact(weight);
         encoder.bytes.extend_from_slice(&scope.context);
         match &*self.graph.borrow() {
             GraphScope::Default => encoder.tag(b'd'),
@@ -162,9 +173,10 @@ impl Context<'_> {
         &self,
         scope: &CacheScope,
         pattern: &GraphPattern,
+        weight: usize,
         first: bool,
     ) -> Option<(Arc<[u8]>, Vec<Variable>)> {
-        let mut encoder = self.key_start(scope);
+        let mut encoder = self.key_start(scope, weight);
         if first {
             encoder.tag(b'S');
         }
@@ -224,7 +236,7 @@ impl Context<'_> {
                 None => evaluate(),
             };
         }
-        let Some((key, vars)) = self.cache_key(scope, pattern, first) else {
+        let Some((key, vars)) = self.cache_key(scope, pattern, weight, first) else {
             if pin.is_some() {
                 return Err(QueryEvaluationError::Argument(
                     "the query can't be pinned: it calls RAND, NOW, UUID, STRUUID or BNODE, \
@@ -445,13 +457,15 @@ impl Context<'_> {
 /// (parts of renamed queries share answers), but these bytes hold the names in their header.
 /// `None` if the query isn't cached (no cache, a volatile query, pre-bound variables). These
 /// are its part bytes: the cache keys them by the admission's snapshot. The mode the query is
-/// evaluated in ([`Context::for_query`]) is not among them: it follows from them.
+/// evaluated in ([`Context::for_query`]) is not among them: it follows from them. `weight` is
+/// what the caller charged for them.
 pub(crate) fn output_key(
     snapshot: &nrese_engine::Snapshot,
     query: &nrese_sparql_syntax::Query,
     options: &crate::QueryOptions,
     format: &str,
     context: &[u8],
+    weight: usize,
 ) -> Option<Arc<[u8]>> {
     use nrese_sparql_syntax::Query;
     if options.pre_bound.is_some() {
@@ -471,7 +485,7 @@ pub(crate) fn output_key(
         return None;
     }
     let scope = ctx.cache.as_ref()?;
-    let mut encoder = ctx.key_start(scope);
+    let mut encoder = ctx.key_start(scope, weight);
     encoder.tag(b'S');
     // The answer is the context's reading of `snapshot`, which the cache keys it by: where
     // the context reads another view of it (canonical answers read a view with an identity
@@ -628,7 +642,7 @@ impl Context<'_> {
                     .iter()
                     .map(|(_, read)| keys.applies_from(read))
                     .collect();
-                let mut encoder = self.key_start(scope);
+                let mut encoder = self.key_start(scope, 0);
                 encoder.tag(b'Q');
                 let start = encoder.bytes.len();
                 let mut link = [0u8; 32];
@@ -840,7 +854,7 @@ mod tests {
                     let first = ctx.first.take();
                     assert_eq!(first, !shown, "{text}");
                     let (scope, _) = ctx.admission().unwrap();
-                    let key = |first| ctx.cache_key(scope, &pattern, first).expect("a key");
+                    let key = |first| ctx.cache_key(scope, &pattern, 0, first).expect("a key");
                     (key(first), key(false))
                 };
                 let ((alone, whole), (limited, _)) = (keys(false), keys(true));
@@ -997,7 +1011,7 @@ mod tests {
                 let prepared = crate::native::native_pattern(&query, &cached, &ctx, false);
                 let (pattern, ..) = prepared.unwrap();
                 let (scope, token) = ctx.admission().unwrap();
-                let (key, _) = ctx.cache_key(scope, &pattern, true).expect("a key");
+                let (key, _) = ctx.cache_key(scope, &pattern, 0, true).expect("a key");
                 let claim = scope.cache.claim(token, &key, None);
                 assert!(matches!(claim, crate::cache::Claim::Compute(_)), "claimed");
                 claimed.send(()).unwrap();
@@ -1088,7 +1102,7 @@ mod tests {
             let query = SparqlParser::new()
                 .parse_query(&format!("SELECT ?s WHERE {{ ?s <urn:ex:p> {object} }}"))
                 .unwrap();
-            super::output_key(&snapshot, &query, &options, "text/csv", b"").unwrap()
+            super::output_key(&snapshot, &query, &options, "text/csv", b"", 0).unwrap()
         };
         assert_ne!(key("?term"), key("_:term"));
         assert_eq!(key("_:term"), key("_:renamed"));
@@ -1117,9 +1131,9 @@ mod tests {
             result_cache: Some(std::sync::Arc::new(ResultCache::new(1 << 20))),
             ..QueryOptions::default()
         };
-        let plain = super::output_key(&snapshot, &query, &options, "text/csv", b"").unwrap();
+        let plain = super::output_key(&snapshot, &query, &options, "text/csv", b"", 0).unwrap();
         options.dataset.as_mut().unwrap().include_scoped_inference();
-        let scoped = super::output_key(&snapshot, &query, &options, "text/csv", b"").unwrap();
+        let scoped = super::output_key(&snapshot, &query, &options, "text/csv", b"", 0).unwrap();
         assert_ne!(plain, scoped);
     }
 
@@ -1157,7 +1171,7 @@ mod tests {
             ..QueryOptions::default()
         };
         let key = |canonical: bool| {
-            super::output_key(&snapshot, &query, &options(canonical), "text/csv", b"")
+            super::output_key(&snapshot, &query, &options(canonical), "text/csv", b"", 0)
                 .expect("an answer that is cached")
         };
         let (canonical, given) = (key(true), key(false));
@@ -1190,7 +1204,7 @@ mod tests {
                 ql: ql.map(|(c, l)| std::sync::Arc::new(QlRewriting::new(c).with_limits(l))),
                 ..QueryOptions::default()
             };
-            super::output_key(&snapshot, &query, &options, "text/csv", b"")
+            super::output_key(&snapshot, &query, &options, "text/csv", b"", 0)
                 .expect("an answer that is cached")
         };
         let base = (
@@ -1277,6 +1291,40 @@ mod tests {
         let (short, long) = (bytes(100), bytes(400));
         assert!(short > 0, "the prefixes were keyed");
         assert!(long < 5 * short, "100 steps: {short} bytes, 400: {long}");
+    }
+
+    /// Spec: what every key of a query starts with is held uncharged until the query ends, so it
+    /// takes no more room than it fills, however many graphs the request lists: 5,000 as the
+    /// default graph and 5,000 by name, within 64 bytes.
+    #[test]
+    fn a_long_list_of_graphs_leaves_no_room_unused_in_a_key() {
+        let engine = nrese_engine::Engine::new(Default::default()).unwrap();
+        let node = NamedNode::new_unchecked("urn:s");
+        let graphs = (0..5000).map(|i| NamedNode::new_unchecked(format!("urn:g{i}")));
+        let graphs: Vec<NamedNode> = graphs.collect();
+        let mut tx = engine.transaction();
+        for graph in &graphs {
+            tx.insert(Quad::new(node.clone(), node.clone(), node.clone(), graph.clone()).as_ref());
+        }
+        tx.commit().unwrap();
+        let mut dataset = crate::QueryDatasetSpecification::new();
+        dataset.set_default_graph(graphs.iter().cloned().map(GraphName::from).collect());
+        dataset.set_available_named_graphs(graphs.into_iter().map(Into::into).collect());
+        let options = QueryOptions {
+            dataset: Some(dataset),
+            result_cache: Some(std::sync::Arc::new(ResultCache::new(1 << 20))),
+            ..QueryOptions::default()
+        };
+        let snapshot = engine.snapshot();
+        let context = super::Context::new(&snapshot, &options, None, None);
+        let start = &context.cache.as_ref().expect("a cache").context;
+        assert!(start.len() > 80_000, "{} bytes: the graphs", start.len());
+        let unused = start.capacity() - start.len();
+        assert!(
+            unused <= 64,
+            "{unused} bytes unused of {}",
+            start.capacity()
+        );
     }
 
     /// The cache keeps no part larger than a quarter of its budget (`crate::cache`): it weighs
