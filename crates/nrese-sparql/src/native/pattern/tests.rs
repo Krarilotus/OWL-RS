@@ -152,12 +152,28 @@ fn tables_are_charged_for_the_names_of_groups_they_keep() {
 fn hundreds_of_patterns_on_one_thread_reserve_the_growth_of_one() {
     let (envelope, patterns) = patterns(64 << 20);
     let get = |i: usize| patterns.get(&format!("^{i}k[ab]+$"), "", false).unwrap();
-    let first = get(0);
     for _ in 0..2 {
         assert!((0..500).all(|i| get(i).is_match(&format!("{i}kabba"))));
     }
     // None had to go to make room for another.
-    assert!(Arc::ptr_eq(&first, &get(0)), "{} bytes", envelope.used());
+    let known = patterns.known.lock().unwrap().len();
+    assert_eq!(known, 500, "{} bytes", envelope.used());
+}
+
+/// Spec: a request that searches on one thread pays for what one search adds, not two, whichever
+/// thread of the process that is.
+#[test]
+fn a_request_on_one_thread_pays_for_one_seat() {
+    let search = || {
+        let (envelope, patterns) = patterns(1 << 30);
+        let pattern = patterns.get("^a+k$", "", false).expect("compiles");
+        assert!(pattern.is_match("aak"));
+        let used = envelope.used();
+        assert!(used < 2 * Tables::ALLOWANCE, "{used}");
+    };
+    for _ in 0..2 {
+        std::thread::spawn(search).join().unwrap();
+    }
 }
 
 /// Spec: where a request has room for one searching thread only, the others take turns with it:

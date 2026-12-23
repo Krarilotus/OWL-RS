@@ -135,9 +135,13 @@ struct Tables {
     budget: Arc<Budget>,
     /// The same, for what the request can do without: its refusals aren't the request's.
     spare: Arc<Budget>,
-    /// Made with the first pattern that needs them; the first then stays paid for.
-    seats: OnceLock<Box<[Seat]>>,
+    /// Made with the first pattern that needs them; the first then stays paid for. It is the seat of
+    /// the thread that made them, whose number goes before.
+    seats: OnceLock<(usize, Box<[Seat]>)>,
 }
+
+static THREADS: AtomicUsize = AtomicUsize::new(0);
+thread_local!(static THREAD: usize = THREADS.fetch_add(1, Relaxed));
 
 /// On cache lines of its own: each thread writes to its seat for every text.
 #[derive(Debug, Default)]
@@ -203,7 +207,7 @@ impl Tables {
             let threads = 1 + std::thread::available_parallelism().map_or(1, usize::from);
             let mut seats: Box<[Seat]> = (0..threads).map(|_| Seat::default()).collect();
             seats[0].0.get_mut().held = Some(held);
-            seats
+            (THREAD.with(|own| *own), seats)
         });
         Ok(())
     }
@@ -212,18 +216,17 @@ impl Tables {
     /// paid for and free; else the first, once the request's search there has ended.
     #[inline]
     fn take(&self) -> parking_lot::MutexGuard<'_, Taken> {
-        static THREADS: AtomicUsize = AtomicUsize::new(0);
-        thread_local!(static OWN: usize = THREADS.fetch_add(1, Relaxed));
-        let seats = self.seats.get().expect("made with the pattern");
-        let own = seats[OWN.with(|own| *own) % seats.len()].0.try_lock();
+        let (first, seats) = self.seats.get().expect("made with the pattern");
+        let own = THREAD.with(|own| own.wrapping_sub(*first)) % seats.len();
+        let own = seats[own].0.try_lock();
         if let Some(mut own) = own
             && own.paid(&self.spare)
         {
             return own;
         }
-        let mut free = seats.iter().filter_map(|seat| seat.0.try_lock());
-        let paid = free.find(|taken| taken.held.is_some());
-        paid.unwrap_or_else(|| seats[0].0.lock())
+        let free = seats.iter().filter_map(|seat| seat.0.try_lock());
+        let mut paid = free.filter(|taken| taken.held.is_some());
+        paid.next().unwrap_or_else(|| seats[0].0.lock())
     }
 
     /// Runs `search`, over `bytes` of text, on `pattern`'s tables.
@@ -233,8 +236,7 @@ impl Tables {
             return search(&mut own.lock().unwrap_or_else(PoisonError::into_inner));
         }
         let mut taken = pattern.tables.take();
-        let last = taken.last;
-        if taken.sets.get(last).is_none_or(|set| set.id != pattern.id) {
+        if (taken.sets.get(taken.last)).is_none_or(|set| set.id != pattern.id) {
             taken.turn(pattern);
         }
         let last = taken.last;
@@ -248,7 +250,8 @@ impl Tables {
 
     /// Gives back every seat but the first where nobody searches; `all`: the first's tables too.
     fn give_back(&self, all: bool) {
-        for (i, seat) in self.seats.get().into_iter().flatten().enumerate() {
+        let seats = self.seats.get().map_or(&[][..], |(_, seats)| seats);
+        for (i, seat) in seats.iter().enumerate() {
             match seat.0.try_lock() {
                 Some(mut taken) if i > 0 => *taken = Taken::default(),
                 Some(mut taken) if all => taken.clear(),
@@ -514,10 +517,10 @@ impl Patterns {
         let groups = hir.properties().explicit_captures_len();
         drop(written);
         // The slowest search has a row for each state with a place for each group's two ends, twice.
-        // They are counted where they may be many: a state takes 32 bytes of the program at least.
+        // They are counted where they may be many: a state takes 24 bytes of the program at least.
         let program = regex.memory_usage();
         let slots = regex.group_info().slot_len();
-        let mut rows = program / 2 * slots;
+        let mut rows = program * 2 / 3 * slots;
         if capture && rows > build::PROGRAM {
             rows = 16 * slots * build::states(&hir);
         }
