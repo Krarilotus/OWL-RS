@@ -149,10 +149,11 @@ fn a_transfers_charge_lasts_as_long_as_its_pending_statements() {
 /// too deep, before what it has kept uses up its writes' memory is refused for that, not for
 /// the memory; `<d>` and `<e>` aren't writable. Of several graphs a deletion's is named, also
 /// where an earlier solution makes only the refused insertion; a term nested too deep comes
-/// before a refused graph, with one byte for the writes as without a limit. Guards: a transfer
-/// from a graph that holds nothing, or that the requester doesn't see, changes nothing and
-/// succeeds; into a writable graph the memory is what refuses. After each, the transaction
-/// holds no change, nothing is committed, and nothing stays charged. Every row is checked.
+/// before a refused graph, with one byte for the writes as without a limit. A `MOVE` empties
+/// its source, so it asks for that graph too, after its target. Guards: a transfer from a
+/// graph that holds nothing, or that the requester doesn't see, adds nothing to `<d>`, which
+/// is empty, and succeeds; into a writable graph the memory is what refuses. After every row
+/// here the transaction holds no change, nothing is committed, and nothing stays charged.
 #[test]
 fn a_missing_right_is_told_before_the_memory() {
     let engine = store();
@@ -163,6 +164,9 @@ fn a_missing_right_is_told_before_the_memory() {
     }
     let mut tx = engine.transaction();
     assert!(tx.insert(Quad::new(ex("s"), ex("p"), deepest, ex("deep")).as_ref()));
+    // `<e>` holds what `<a>` does.
+    let fill = update("ADD <ex:a> TO <ex:e>");
+    apply_update(&mut tx, &fill, &UpdateOptions::default()).unwrap();
     tx.commit().unwrap();
     let all_but = |names: &[&str]| {
         let seen = ["a", "b", "c", "d", "e", "none", "deep"].into_iter();
@@ -183,6 +187,8 @@ fn a_missing_right_is_told_before_the_memory() {
         ("ADD <ex:a> TO <ex:d>".to_owned(), "d"),
         ("COPY <ex:a> TO <ex:d>".to_owned(), "d"),
         ("MOVE <ex:a> TO <ex:d>".to_owned(), "d"),
+        ("MOVE <ex:e> TO <ex:c>".to_owned(), "e"),
+        ("MOVE <ex:e> TO <ex:d>".to_owned(), "d"),
         (into("d"), "d"),
         (
             from_a("DELETE { GRAPH <ex:a> { ?s ?p ?o } } INSERT { GRAPH <ex:d> { ?s ?p ?o } }"),
