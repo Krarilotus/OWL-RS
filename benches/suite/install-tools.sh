@@ -22,8 +22,8 @@ FUSEKI_VERSION=${FUSEKI_VERSION:-6.0.0} # the integration workload's project pin
 RUST_IMAGE=rust:$(sed -n 's/^channel = "\(.*\)"/\1/p' "$ROOT/rust-toolchain.toml")-bookworm
 
 PULLED=(
-  "adfreiburg/qlever:commit-0998359ab0"
-  "ghcr.io/oxigraph/oxigraph:0.5.13"
+  "adfreiburg/qlever:0.7.0"
+  "ghcr.io/oxigraph/oxigraph:0.5.14"
   "openlink/virtuoso-opensource-7:7.2.17"
   "ontotext/graphdb:11.5.2"
   "oxfordsemantic/rdfox:7.6b"
@@ -38,7 +38,7 @@ PULLED=(
 )
 # image=build context, relative to benches/
 BUILT=(
-  "nrese-bench/jena:6.2.0=competitors/jena"
+  "nrese-bench/jena:6.3.0=competitors/jena"
   "nrese-bench/jena-reasoner=reasoning/jena"
   "nrese-bench/owlrl-oracle=reasoning/oracle"
   "nrese-bench/nemo=reasoning/nemo"

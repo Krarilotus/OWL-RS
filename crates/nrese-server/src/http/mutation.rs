@@ -129,9 +129,7 @@ fn map_error(policy: &PolicyConfig, error: MutationError, timeout_message: &str)
         MutationError::Cancelled => ApiError::timeout(timeout_message.to_owned()),
         error @ MutationError::Retired => ApiError::busy(error.to_string()),
         error @ MutationError::RightsChanged => ApiError::RightsChanged(error.to_string()),
-        error @ (MutationError::Gate(_) | MutationError::Poisoned) => {
-            ApiError::internal(error.to_string())
-        }
+        error @ MutationError::Gate(_) => ApiError::internal(error.to_string()),
     }
 }
 
