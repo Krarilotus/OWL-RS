@@ -244,31 +244,66 @@ fn descriptions_equated_as_individuals_are_never_told_sound() {
     }
 }
 
-/// The same where only an enumeration no axiom uses names the two nodes: the rules type its
-/// members (cls-oo), so both have the value `:x` everything has, and the inverse-functional
-/// property equates them. The data have a model with `:p` empty: with the two inverses used by
-/// an axiom, with neither used, and with the enumeration on a node that annotates another
-/// statement.
+/// The same where no axiom names the two nodes as individuals: the rules type the members of
+/// every enumeration (cls-oo), give both the value `:x` and equate them by the
+/// inverse-functional property. Each case's data have a model without the pattern: with the
+/// descriptions used by an axiom, with none used, with the enumeration on a node that annotates
+/// another statement, with the value from that node's own second form (which leaves the rules
+/// alone to answer), and with two lists' first cells for the descriptions.
 #[test]
-fn descriptions_an_unused_enumeration_equates_are_never_told_sound() {
-    let inverses = "_:u owl:inverseOf :p . _:v owl:inverseOf :q .";
+fn descriptions_only_the_rules_equate_are_never_told_sound() {
+    let inverses = ":p a owl:ObjectProperty . _:u owl:inverseOf :p . _:v owl:inverseOf :q .";
     let used = "_:u rdfs:subPropertyOf _:v .";
     let members = "a owl:Class ; owl:oneOf ( _:u _:v )";
     let annotates = "a owl:Axiom ; owl:annotatedSource :x ; owl:annotatedProperty :q ; \
                      owl:annotatedTarget :x";
-    for (what, enumeration) in [
-        ("used", format!("{used} [] {members} .")),
-        ("unused", format!("[] {members} .")),
-        ("annotating", format!("{used} [] {members} ; {annotates} .")),
+    let value = "owl:onProperty :q ; owl:hasValue :x";
+    let all = format!("owl:Thing rdfs:subClassOf [ a owl:Restriction ; {value} ] .");
+    let rdf = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+    let cell =
+        |node: &str, first: &str| format!("{node} <{rdf}first> {first} ; <{rdf}rest> <{rdf}nil> .");
+    let lists = format!(
+        "{} {} [] owl:intersectionOf _:u . :A a owl:Class . :B a owl:Class . :x a :A .",
+        cell("_:u", ":A"),
+        cell("_:v", ":B")
+    );
+    let mut wrong = Vec::new();
+    for (what, data, pattern) in [
+        (
+            "used",
+            format!("{inverses} {used} [] {members} . {all}"),
+            ":x :p :x",
+        ),
+        (
+            "unused",
+            format!("{inverses} [] {members} . {all}"),
+            ":x :p :x",
+        ),
+        (
+            "annotating",
+            format!("{inverses} {used} [] {members} ; {annotates} . {all}"),
+            ":x :p :x",
+        ),
+        (
+            "annotating, two forms",
+            format!("{inverses} [] {members} ; {annotates} ; {value} ."),
+            ":x :p :x",
+        ),
+        (
+            "list cells",
+            format!("{lists} [] {members} . {all}"),
+            ":x a :B",
+        ),
     ] {
-        eprintln!("ENUMERATION {what}");
         let (dl, _, _) = committed(&format!(
-            ":p a owl:ObjectProperty . :q a owl:ObjectProperty , owl:InverseFunctionalProperty . \
-             {inverses} {enumeration} :x :q :x . owl:Thing rdfs:subClassOf \
-             [ a owl:Restriction ; owl:onProperty :q ; owl:hasValue :x ] ."
+            ":q a owl:ObjectProperty , owl:InverseFunctionalProperty . :x :q :x . {data}"
         ));
-        true_never_sound(&dl, ":x :p :x");
+        let (answers, status) = query(&dl, &format!("ASK {{ {pattern} }}"));
+        if answers != ["true"] || status.shared.sound {
+            wrong.push(format!("{what}: {answers:?} {:?}", status.reasons()));
+        }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// The same for data ranges: the rules type `:d`'s value by the range of `:e` and clash
