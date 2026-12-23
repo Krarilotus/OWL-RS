@@ -560,9 +560,9 @@ impl<'e> Transaction<'e> {
         self.pending.contains_named_graph(graph)
     }
 
-    /// Named graphs that are non-empty including pending changes, in id order.
-    pub fn named_graphs(&self) -> Vec<TermId> {
-        self.pending.named_graphs()
+    /// Named graphs that are `asked` for and non-empty including pending changes, in id order.
+    pub fn named_graphs(&self, asked: impl Fn(TermId) -> bool) -> Vec<TermId> {
+        self.pending.named_graphs(asked)
     }
 
     /// Returns the id of `term`, adding it to the dictionary if needed. Invariant: `term` nests

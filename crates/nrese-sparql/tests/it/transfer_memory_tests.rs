@@ -12,7 +12,10 @@ use std::sync::Arc;
 use nrese_engine::{EncodedQuad, Engine, EngineConfig, QuadPattern, ReadModel, Transaction};
 use nrese_exec::Envelope;
 use nrese_rdf::{Literal, NamedNode, Quad};
-use nrese_sparql::{QueryEvaluationError, Resources, UpdateError, UpdateOptions, apply_update};
+use nrese_sparql::{
+    QueryEvaluationError, Resources, UpdateError, UpdateOptions, apply_update,
+    apply_update_with_writes,
+};
 use nrese_sparql_syntax::SparqlParser;
 
 const EX: &str = "http://example.com/";
@@ -140,4 +143,82 @@ fn a_transfers_charge_lasts_as_long_as_its_pending_statements() {
     tx.commit().unwrap();
     assert_eq!(envelope.used(), 0, "a commit releases the charge");
     assert_eq!(committed(&engine).0, before.0 + N as u64);
+}
+
+/// Spec: a right the requester lacks is told before the memory a change would take. With
+/// writes held to a quarter of what they need, and `<d>` not writable, a transfer into `<d>`
+/// and a `DELETE`/`INSERT … WHERE` that reaches `<d>` at its first solution are refused for
+/// `<d>`, nothing committed or left charged. Guards, the same answers whatever the memory:
+/// a transfer from a graph that holds nothing, or that the requester doesn't see, changes
+/// nothing and succeeds; of several graphs an update may not change, a deletion's is named;
+/// into a graph that is writable the memory is what refuses. Every row is checked.
+#[test]
+fn a_missing_right_is_told_before_the_memory() {
+    let engine = store();
+    let all_but = |names: &[&str]| {
+        let seen = ["a", "b", "c", "d", "e", "none"].into_iter();
+        Some(Arc::new(nrese_sparql::GraphAccess {
+            patterns: nrese_sparql::GraphPatterns {
+                graphs: (seen.filter(|name| !names.contains(name)))
+                    .map(|name| format!("{EX}{name}"))
+                    .collect(),
+                ..nrese_sparql::GraphPatterns::default()
+            },
+            ..nrese_sparql::GraphAccess::default()
+        }))
+    };
+    let from_a = |change: &str| format!("{change} WHERE {{ GRAPH <ex:a> {{ ?s ?p ?o }} }}");
+    let into = |graph: &str| from_a(&format!("INSERT {{ GRAPH <ex:{graph}> {{ ?s ?p ?o }} }}"));
+    let rows = [
+        ("ADD <ex:a> TO <ex:d>".to_owned(), "d"),
+        ("COPY <ex:a> TO <ex:d>".to_owned(), "d"),
+        ("MOVE <ex:a> TO <ex:d>".to_owned(), "d"),
+        (into("d"), "d"),
+        (
+            from_a("DELETE { GRAPH <ex:a> { ?s ?p ?o } } INSERT { GRAPH <ex:d> { ?s ?p ?o } }"),
+            "d",
+        ),
+        (
+            from_a("DELETE { GRAPH <ex:e> { ?s ?p ?o } } INSERT { GRAPH <ex:d> { ?s ?p ?o } }"),
+            "e",
+        ),
+        ("ADD <ex:none> TO <ex:d>".to_owned(), "nothing"),
+        ("COPY <ex:b> TO <ex:d>".to_owned(), "nothing"),
+        ("ADD <ex:a> TO <ex:c>".to_owned(), "memory"),
+        (into("c"), "memory"),
+    ];
+    let before = committed(&engine);
+    let mut wrong = Vec::new();
+    for (text, expected) in rows {
+        let writes = Envelope::new(Some(N * size_of::<EncodedQuad>() / 4), None);
+        let mut tx = charged(&engine, &writes);
+        let options = UpdateOptions {
+            access: all_but(&["b"]),
+            writable: all_but(&["d", "e"]),
+            ..UpdateOptions::default()
+        };
+        let result = apply_update_with_writes(&mut tx, &update(&text), &options, &writes);
+        let told = match &result {
+            Ok(()) => match tx.pending() {
+                (0, 0) => "nothing".to_owned(),
+                changes => format!("{changes:?}"),
+            },
+            Err(UpdateError::Forbidden(graph)) => (graph.to_string())
+                .trim_matches(['<', '>'])
+                .trim_start_matches(EX)
+                .to_owned(),
+            Err(UpdateError::Evaluation(QueryEvaluationError::MemoryLimit(_))) => {
+                "memory".to_owned()
+            }
+            Err(error) => error.to_string(),
+        };
+        drop(tx);
+        if told != expected || committed(&engine) != before || writes.used() != 0 {
+            wrong.push(format!(
+                "{text}: {told}, not {expected}; {} bytes left charged",
+                writes.used()
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
