@@ -410,7 +410,8 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   super-property of an annotation property, or another kind of property made its
   sub-property; `rdfs:label`, `rdfs:comment` and the other built-in ones count without a
   declaration), a punned name (one IRI as a class or
-  property and as an individual), or an empty intersection or union (`owl:intersectionOf
+  property and as an individual, or one blank node as the description of a class, property or
+  data range and as an individual), or an empty intersection or union (`owl:intersectionOf
   rdf:nil`, used or not) leaves the rules-only route: reads that were `complete` by the rules
   alone lose that or take a slower way. Where none of the SHACL properties used as predicates also
   has an OWL use, their statements are read as SHACL content, with no OWL meaning: a shape's
