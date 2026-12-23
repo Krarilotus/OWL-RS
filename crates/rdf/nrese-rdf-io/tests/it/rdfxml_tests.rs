@@ -1,10 +1,13 @@
 //! RDF/XML beyond the W3C suite: real documents, and the writer's output.
 
 use std::collections::BTreeSet;
+use std::io::Read;
 use std::path::Path;
 
 use nrese_rdf::{Dataset, Quad};
 use nrese_rdf_io::{RdfFormat, RdfParser, RdfSerializer};
+
+use crate::turtle_tests::Trickle;
 
 /// `NRESE_W3C_REQUIRED` set and not empty (check.sh and CI set it). P07's
 /// `nrese-corpus::required()` replaces this.
@@ -377,8 +380,8 @@ fn recovering_rdf_xml_gives_the_elements_it_skips() {
 }
 
 /// The span of what is skipped is exact wherever it starts: at an element that fails in its own
-/// start tag, further in, or as the document's root, at text between two elements, and after a
-/// byte order mark or a comment.
+/// start tag, further in, or as the document's root, at text of any kind between two elements,
+/// and after a byte order mark or a comment; read whole and byte by byte.
 #[test]
 fn a_skipped_span_is_exact_wherever_it_starts() {
     let names = "xmlns:r=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:e=\"http://example.org/ns#\"";
@@ -395,22 +398,29 @@ fn a_skipped_span_is_exact_wherever_it_starts() {
         (format!("{mark}{wrapper}"), "stray", "</r:RDF>"),
         // The line break is the text's.
         (format!("{wrapper}{comment}"), "\nstray", "</r:RDF>"),
+        (wrapper.clone(), "<![CDATA[é]]>", "</r:RDF>"),
+        (wrapper, "&missing;", "</r:RDF>"),
         (mark.to_owned(), &root, ""),
         (format!("{comment}\n"), &root, "\n"),
     ] {
         let document = format!("{before}{skipped}{after}");
-        let spans: Vec<_> = RdfParser::from_format(RdfFormat::RdfXml)
-            .recovering()
-            .for_slice(document.as_bytes())
-            .filter_map(Result::err)
-            .map(|error| match error {
-                nrese_rdf_io::RdfParseError::Syntax(error) => error.statement().map(|statement| {
-                    let span = &statement.span;
-                    document[span.start.offset as usize..span.end.offset as usize].to_owned()
-                }),
-                error => panic!("{error}"),
-            })
-            .collect();
-        assert_eq!(spans, [Some(skipped.to_owned())], "{document}");
+        let parser = || RdfParser::from_format(RdfFormat::RdfXml).recovering();
+        // A byte order mark is known in one piece only.
+        let (mark, rest) = document.as_bytes().split_at(3);
+        let pieces = mark.chain(Trickle(rest));
+        let whole: Vec<_> = parser().for_slice(document.as_bytes()).collect();
+        for items in [whole, parser().for_reader(pieces).collect()] {
+            let errors = items.into_iter().filter_map(Result::err);
+            let spans: Vec<_> = errors
+                .map(|error| match error {
+                    nrese_rdf_io::RdfParseError::Syntax(error) => {
+                        let span = &error.statement().expect("a skipped statement").span;
+                        document[span.start.offset as usize..span.end.offset as usize].to_owned()
+                    }
+                    error => panic!("{error}"),
+                })
+                .collect();
+            assert_eq!(spans, [skipped], "{document}");
+        }
     }
 }
