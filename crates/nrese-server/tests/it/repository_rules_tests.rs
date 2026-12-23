@@ -172,3 +172,49 @@ async fn a_named_mode_stays_until_it_is_removed() {
     patch(&app, r#"{"reasoning": null}"#).await;
     assert_eq!(derived(&app).await, ["ruleset", "server's rules"]);
 }
+
+/// The `PUT`'s answer says in words what the repository reasons with: whose mode it is, that
+/// its rules run alone where they do, and which rules of the server's no longer apply.
+#[tokio::test]
+async fn the_answer_says_what_the_repository_reasons_with() {
+    let own = "this repository's rules 'own.n3'";
+    let unused = "the server's rules 'server.n3' don't apply";
+    let mut wrong = Vec::new();
+    for (server, named, words) in [
+        (
+            server(ReasoningMode::Owl2Rl, true),
+            None,
+            format!("the server's mode owl2-rl with {own}; {unused}"),
+        ),
+        (
+            server(ReasoningMode::Owl2Rl, false),
+            None,
+            format!("the server's mode owl2-rl with {own}"),
+        ),
+        (
+            server(ReasoningMode::Custom, true),
+            None,
+            format!("{own} alone; {unused}"),
+        ),
+        (
+            server(ReasoningMode::Disabled, false),
+            None,
+            format!("{own} alone"),
+        ),
+        (
+            server(ReasoningMode::Owl2Rl, true),
+            Some(r#"{"reasoning": "rdfs"}"#),
+            format!("this repository's mode rdfs with {own}; {unused}"),
+        ),
+    ] {
+        let app = app(StoreConfig::in_memory(), server);
+        if let Some(settings) = named {
+            patch(&app, settings).await;
+        }
+        let view = put_rules(&app, "own.n3", OWN_RULES).await;
+        if view["reasons_with"] != words {
+            wrong.push(format!("want {words:?}: {view}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
