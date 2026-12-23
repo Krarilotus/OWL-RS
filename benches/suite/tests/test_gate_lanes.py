@@ -22,7 +22,7 @@ READS = (".githooks/pre-push", "benches/suite/suitekit/", "benches/suite/tests/t
          "rust-toolchain.toml", "scripts/cargo-guarded.sh", "scripts/check.sh", "scripts/lib/*", "scripts/ratchet.py")
 
 ZERO = fixture.ZERO
-LINE = "refs/heads/refactor/engine-v2"
+LINE, MAIN = "refs/heads/refactor/engine-v2", "refs/heads/main"
 
 
 class BorrowedPass(fixture.Repo):
@@ -36,9 +36,10 @@ class BorrowedPass(fixture.Repo):
         self.fleet("done", self.tree(tip), tier="windows", separate=True)
 
     def gated(self, ref, tip, base):
-        """A push of TIP to REF from BASE: (its exit is 0, the push gates submitted so far, what it said)."""
+        """A push of TIP to REF from BASE: (its exit is 0, the push gates it submitted, what it said)."""
+        before = set(self.fake.glob("job-*.toml"))
         done = self.push((ref, tip, ref, base))
-        jobs = [path.read_text() for path in self.fake.glob("job-*.toml")]
+        jobs = [path.read_text() for path in set(self.fake.glob("job-*.toml")) - before]
         return done.returncode == 0, sum("windows-job.ps1" not in job for job in jobs), done.stdout + done.stderr
 
     def passes(self):
@@ -48,43 +49,46 @@ class BorrowedPass(fixture.Repo):
 
     def test_a_pass_from_a_borrowed_lane_serves_a_package_and_never_a_landing(self):
         # Spec (23 Dec 2026, hole 2): such a pass lets a package's push through and is remembered for its exact
-        # files and for fewer; a push that lands, exact or fewer, is gated again, and lands on its own lane's
-        # pass. Scripts from before the lanes, which look for `<key> |`, don't find the marked one.
+        # files and for fewer; a push that lands, or one to main, exact or fewer, is gated again, and lands on
+        # its own lane's pass. Scripts from before the lanes, which look for `<key> |`, don't find the marked one.
         first = self.commit("a.txt", "a changed\n")
         tip = self.commit("b.txt", "b changed\n")
         self.answer(tip, ["a.txt", "b.txt"], "borrowed")
         package = [self.gated("refs/heads/pkg/x", tip, ZERO)]
         self.fleet("pending", separate=True)
         package += [self.gated("refs/heads/pkg/y", tip, ZERO), self.gated("refs/heads/pkg/x", tip, first)]
-        self.assertEqual([p[:2] for p in package], [(True, 1)] * 3, f"SPEC borrowed-serves-a-package\n{package}")
-        for submitted, base in ((2, self.base), (3, first)):
-            landing = self.gated(LINE, tip, base)
-            self.assertEqual(landing[:2], (False, submitted), f"SPEC borrowed-never-lands\n{landing[2]}")
+        self.assertEqual([p[:2] for p in package], [(True, 1), (True, 0), (True, 0)], f"SPEC borrowed-serves-a-package\n{package}")
+        for ref, base in ((LINE, self.base), (LINE, first), (MAIN, self.base), (MAIN, first)):
+            with self.subTest(ref=ref, files="all" if base == self.base else "fewer"):
+                landing = self.gated(ref, tip, base)
+                self.assertEqual(landing[:2], (False, 1), f"SPEC borrowed-never-lands\n{landing[2]}")
         self.assertEqual([key[-1] for key in self.passes()], ["borrowed"], "SPEC borrowed-unseen-by-older-scripts")
         self.answer(tip, ["a.txt", "b.txt"])
         own = self.gated(LINE, tip, self.base)
         self.fleet("pending", separate=True)
         again = self.gated(LINE, tip, self.base)
-        self.assertEqual((own[:2], again[:2]), ((True, 4), (True, 4)), f"SPEC own-lane-lands\n{own[2]}{again[2]}")
+        self.assertEqual((own[:2], again[:2]), ((True, 1), (True, 0)), f"SPEC own-lane-lands\n{own[2]}{again[2]}")
 
     def test_a_landings_own_gate_that_ran_in_a_borrowed_lane_is_no_verdict(self):
-        # Spec (as above): nor does a landing take the result of its own job when that ran in a borrowed lane.
+        # Spec (as above): nor does either take the result of its own job when that ran in a borrowed lane.
         tip = self.commit("a.txt", "a changed\n")
         self.answer(tip, ["a.txt"], "borrowed")
-        landing = self.gated(LINE, tip, self.base)
-        self.assertEqual((landing[0], self.passes()), (False, []), f"SPEC borrowed-never-lands\n{landing[2]}")
+        for ref in (LINE, MAIN):
+            with self.subTest(ref=ref):
+                landing = self.gated(ref, tip, self.base)
+                self.assertEqual((landing[0], self.passes()), (False, []), f"SPEC borrowed-never-lands\n{landing[2]}")
 
     def test_a_package_may_borrow_and_a_landing_is_not_told(self):
         # Spec (as above): the submitter's variable reaches a package's gate, so it may borrow, and never a
-        # landing's, which waits for its own lane; unset, no gate is told.
+        # landing's or main's, which waits for its own lane; unset, no gate is told.
         tip = self.commit("a.txt", "a changed\n")
         self.fleet("pending")
         for value in ("", "1"):
             self.env["NRESE_GATE_BORROW"] = value
-            for ref, base in (("refs/heads/pkg/x", ZERO), (LINE, self.base)):
+            for ref, base in (("refs/heads/pkg/x", ZERO), (LINE, self.base), (MAIN, self.base)):
                 self.gated(ref, tip, base)
-        jobs = [(self.fake / f"job-{n}.toml").read_text() for n in range(4)]
-        self.assertEqual(['NRESE_GATE_BORROW = "1"' in job for job in jobs], [False, False, True, False],
+        jobs = [(self.fake / f"job-{n}.toml").read_text() for n in range(6)]
+        self.assertEqual(['NRESE_GATE_BORROW = "1"' in job for job in jobs], [False] * 3 + [True, False, False],
                          "SPEC landing-never-borrows")
 
 
