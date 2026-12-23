@@ -12,7 +12,7 @@ use crate::QueryEvaluationError;
 
 fn patterns(limit: usize) -> (Envelope, Patterns) {
     let envelope = Envelope::new(Some(limit), None);
-    let patterns = Patterns::within(Arc::new(envelope.part()), None);
+    let patterns = Patterns::within(Arc::new(envelope.part()), None, None);
     (envelope, patterns)
 }
 
@@ -98,7 +98,7 @@ fn searches_hold_no_more_than_their_requests_are_charged() {
     let pool = rayon::ThreadPoolBuilder::new().num_threads(threads);
     let envelope = Envelope::new(Some(4 << 30), None);
     let requests: Vec<Patterns> = (0..4)
-        .map(|_| Patterns::within(Arc::new(envelope.part()), None))
+        .map(|_| Patterns::within(Arc::new(envelope.part()), None, None))
         .collect();
     let texts = ["é ".repeat(3000), "ab".repeat(20), "ab a".repeat(4000)];
     let written: Vec<String> = (0..8)
@@ -266,12 +266,12 @@ fn a_text_past_the_limit_is_refused_before_it_takes_memory() {
     let peak = envelope.peak();
     // The second is as long once each `.` is escaped.
     for (text, flags) in [
-        ("a".repeat(build::TEXT + 1), ""),
-        (".".repeat(build::TEXT / 2 + 1), "q"),
+        ("a".repeat(Patterns::TEXT + 1), ""),
+        (".".repeat(Patterns::TEXT / 2 + 1), "q"),
     ] {
         let refused = patterns.get(&text, flags, false).unwrap_err();
         assert!(
-            matches!(refused, PatternError::Limit(PatternLimit::Text)),
+            matches!(refused, PatternError::Limit(PatternLimit::Text(_))),
             "{flags}: {refused:?}"
         );
     }
@@ -285,7 +285,7 @@ fn a_text_past_the_limit_is_refused_before_it_takes_memory() {
 fn a_stopped_request_gets_no_pattern() {
     let token = CancellationToken::new();
     let envelope = Envelope::new(Some(64 << 20), None);
-    let patterns = Patterns::within(Arc::new(envelope.part()), Some(token.clone()));
+    let patterns = Patterns::within(Arc::new(envelope.part()), Some(token.clone()), None);
     drop(patterns.get("a", "", false).expect("compiles"));
     let charged = (envelope.used(), envelope.peak());
     token.cancel();
@@ -327,8 +327,11 @@ fn a_filter_matches_no_text_after_the_stop() {
     for ahead in [true, false] {
         let token = CancellationToken::new();
         let budget = Arc::new(Budget::unlimited());
-        let evaluator =
-            Evaluator::with_base(None).with_patterns(Patterns::within(budget, Some(token.clone())));
+        let evaluator = Evaluator::with_base(None).with_patterns(Arc::new(Patterns::within(
+            budget,
+            Some(token.clone()),
+            None,
+        )));
         let compiled = fast::compile(&expression, &snapshot, &evaluator).expect("compiles");
         let mask = FilterMask {
             snapshot: &snapshot,
@@ -364,7 +367,7 @@ fn an_error_after_a_stop_is_the_stop() {
     };
     let another = || QueryEvaluationError::Argument("another".to_owned());
     let stop = QueryEvaluationError::Cancelled.to_string();
-    let limit = Refused::Pattern(PatternLimit::Text);
+    let limit = Refused::Pattern(PatternLimit::Text(1));
     assert_eq!(ends(Refused::Stopped, another()), stop);
     assert_eq!(ends(limit, QueryEvaluationError::Cancelled), stop);
     assert_eq!(ends(limit, another()), another().to_string());
@@ -377,7 +380,11 @@ fn each_limit_refuses_by_its_name() {
     let (_, patterns) = patterns(1 << 30);
     let refused = |text: &str, flags: &str| patterns.get(text, flags, false).unwrap_err();
     for (text, flags, limit) in [
-        ("a".repeat(build::TEXT + 1), "", PatternLimit::Text),
+        (
+            "a".repeat(Patterns::TEXT + 1),
+            "",
+            PatternLimit::Text(Patterns::TEXT),
+        ),
         (
             format!("{}a{}", "(".repeat(251), ")".repeat(251)),
             "",

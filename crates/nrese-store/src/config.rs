@@ -64,6 +64,9 @@ pub struct StoreConfig {
     /// unlimited. A query that asks for more than is left fails with
     /// [`StoreError::is_server_memory_limit`](crate::StoreError::is_server_memory_limit).
     pub total_query_memory_bytes: usize,
+    /// The longest text of a regular expression in a query, an update or a shapes graph, in bytes
+    /// (`budgets.pattern_text`); 0 is unlimited.
+    pub pattern_text_bytes: usize,
     /// The memory the process may hold before a long operation (a materialisation, the
     /// reasoning of a commit) stops with [`StoreError::ProcessMemoryLimit`]
     /// instead of taking the machine; 0 is no limit. By default three quarters of what the
@@ -455,6 +458,7 @@ impl StoreConfig {
             reader_corpus_bytes: nrese_engine::DEFAULT_READER_CORPUS_BYTES,
             reader_corpus_tuning: nrese_engine::CorpusTuning::DEFAULT,
             total_query_memory_bytes: 0,
+            pattern_text_bytes: nrese_sparql::value::Patterns::TEXT,
             process_memory_bytes: ProcessMemory::Default,
             huge_pages: DEFAULT_HUGE_PAGES,
             reasoning_release: DEFAULT_REASONING_RELEASE,

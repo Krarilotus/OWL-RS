@@ -11,8 +11,6 @@ use regex_syntax::hir::{
 
 use super::{PatternError, PatternLimit};
 
-/// The longest text, in bytes.
-pub(super) const TEXT: usize = 1 << 18;
 /// The ranges of all classes, each class counted where it stands: 4 MiB of them.
 const RANGES: usize = 1 << 17;
 /// The characters whose cases are looked up, one by one, under the flag `i`: about half a second.
@@ -25,7 +23,7 @@ pub(super) const SMALL: usize = 1 << 17;
 /// one of more texts than this is slower than the search without it.
 const TABLE: usize = 1 << 10;
 /// A longer text gets no table, unless it is a list of words: to look for its fixed texts multiplies
-/// out what is optional, up to seconds at [`TEXT`].
+/// out what is optional, up to seconds for a long one.
 const AIDED: usize = 4 << 10;
 /// A match of at most so many bytes makes no large table: the library takes 250 texts at most.
 const SHORT_MATCH: usize = 8;
@@ -37,8 +35,8 @@ const LAZY: usize = 1 << 20;
 
 /// The most that building a text of `len` bytes holds, its program within `program`: the classes,
 /// the programs and a table at their limits, and the syntax trees, linear in the text. A fit, with
-/// room to spare, to the most found in a search for the worst text. Were that wrong, [`TEXT`]
-/// bounds what it is wrong by.
+/// room to spare, to the most found in a search for the worst text. Were that wrong, the limit on
+/// a text bounds what it is wrong by.
 pub(super) fn ceiling(len: usize, program: usize) -> usize {
     (4 << 20) + 5 * program + (len << 10)
 }
@@ -56,9 +54,6 @@ pub(super) fn build(
     program: usize,
     stopped: &dyn Fn() -> bool,
 ) -> Result<Built, PatternError> {
-    if text.len() > TEXT {
-        return Err(PatternError::Limit(PatternLimit::Text));
-    }
     let tree = ast::parse::Parser::new()
         .parse(text)
         .map_err(|error| match error.kind() {

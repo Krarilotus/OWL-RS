@@ -126,7 +126,7 @@ pub(crate) fn supported(expr: &Expression) -> bool {
 /// parallel filters and aggregates share one.
 #[derive(Default)]
 pub struct Evaluator {
-    patterns: Patterns,
+    patterns: Arc<Patterns>,
     /// The query's `BASE`, against which `IRI()` resolves a relative IRI.
     base: Option<Iri<String>>,
     /// `NOW()`: one instant for the whole query, taken when first asked for.
@@ -243,9 +243,13 @@ impl Evaluator {
     }
 
     /// With the patterns of a request ([`Patterns::within`]).
-    pub(super) fn with_patterns(mut self, patterns: Patterns) -> Self {
+    pub(super) fn with_patterns(mut self, patterns: Arc<Patterns>) -> Self {
         self.patterns = patterns;
         self
+    }
+
+    pub(super) fn patterns(&self) -> Arc<Patterns> {
+        Arc::clone(&self.patterns)
     }
 
     /// Runs `evaluate` for solution number `solution`: what `BNODE(label)` keeps apart.

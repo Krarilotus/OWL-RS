@@ -731,8 +731,15 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   header already sent, and its body is cut: on HTTP/1.1 the chunked body never gets its last chunk. Treat a body without its end as no answer, whatever its status and header say.
   Over HTTP/1.0, SPARQL query, EXPLAIN, Graph Store and RDF4J statements reads return `426 Upgrade Required` for readers without access to every graph, so set the proxy's upstream protocol to HTTP/1.1 if it defaults to HTTP/1.0 (as nginx does before 1.29.7).
 - Some phases run to their end after a stop: the executor's selection and sorting (seconds at 10 M rows on a term
-  key), one call of a regular expression (seconds for adversarial megabyte literals), and the graph kernel's
-  sorts and set-up arrays.
+  key), one call of a regular expression (seconds for adversarial megabyte literals), the compilation of one (about
+  half a second at most), and the graph kernel's sorts and set-up arrays.
+- A regular expression (`REGEX`, `REPLACE`, `sh:pattern`) is refused by name where its text is longer than
+  [`budgets.pattern_text`](ops/config-reference.md#budgets.pattern_text) (256 KiB, about 29,000 plain words), it
+  nests groups more than 250 deep, its classes (`\W`, `\p{L}`, `[…]`) come to more than 131,072 ranges of
+  characters, or it compiles to more than 1 MiB. The limits on classes count for a text of more than 128 bytes; many
+  large classes under the flag `i` reach them first. Compiled patterns and the tables of their searches count
+  toward the query's memory: while it compiles one a query needs about 5 MiB, 10 MiB for a larger one, and about
+  1 KiB for each byte of its text; and 5 MiB for each thread that searches.
 
 ## Storage and transactions
 

@@ -768,6 +768,37 @@ fn old_violations_are_not_the_shapes_writes_where_memory_is_short() {
     }
 }
 
+/// Spec (`budgets.pattern_text`): a pattern longer than the store's limit is refused by the
+/// setting's name in an update and in a shape; one at the limit is accepted, and without a limit any.
+#[test]
+fn a_pattern_past_the_stores_limit_is_refused_in_updates_and_shapes() {
+    let pattern = "a".repeat(40);
+    let filtered =
+        format!("INSERT {{ ex:s ex:p 1 }} WHERE {{ FILTER REGEX(\"b\", \"{pattern}|b\") }}");
+    let shaped = format!(
+        "INSERT DATA {{ GRAPH <{DEFAULT_SHAPES_GRAPH}> {{
+            ex:S sh:targetNode ex:a ; sh:pattern \"{pattern}|b\" }} }}"
+    );
+    for (limit, accepted) in [(41, false), (42, true), (0, true)] {
+        let pipeline = pipeline_with(StoreConfig {
+            pattern_text_bytes: limit,
+            ..StoreConfig::in_memory()
+        });
+        for write in [&filtered, &shaped] {
+            let written = update(&pipeline, write);
+            assert_eq!(written.is_ok(), accepted, "{limit}, {write}: {written:?}");
+            let mut told = String::new();
+            let mut error = written.as_ref().err().map(|e| e as &dyn std::error::Error);
+            while let Some(e) = error {
+                told.push_str(&e.to_string());
+                error = e.source();
+            }
+            let named = told.contains("budgets.pattern_text");
+            assert_eq!(named, !accepted, "{write}: {told}");
+        }
+    }
+}
+
 /// Spec: a report that fits the write's envelope can still have
 /// results omitted if their refusal text cannot fit alongside it.
 #[test]

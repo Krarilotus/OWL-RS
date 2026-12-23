@@ -93,6 +93,17 @@ their own: a cancellation reaches the operator's caller typed, before it charges
 cache's share from the number of parts (at most 64), never from the pool, so the run one at a time is the run on
 one worker.
 
+A regular expression a client sends is storage of its request, built, kept and searched with in one place
+(`nrese_sparql::value::Patterns`, `crates/nrese-sparql/src/native/pattern.rs`); no other code compiles one. Its
+request reserves the most a build can hold, builds it in stages that each stop at a limit (its text, its nesting,
+its classes, its program), then holds what the library reports for as long as anything holds the pattern. That
+reserve is a fit to a search for the worst text, not a bound by construction: a new version of the library needs
+that search again. The tables of its searches are the request's too: each searching thread has a seat, with room
+reserved for the most one search adds, and moves what its tables hold to its charge as it goes. No request waits
+for another's search. Where a request has no room for a seat more, its threads take turns; where it has none for a
+new pattern, those nobody uses and the tables of free seats go first. A stop is asked for before each text; one
+build and one match run to their end.
+
 Known bypasses:
 
 - `crates/nrese-store/src/statements.rs:212`: Pattern matching materializes decoded quads in a plain growing vector.
@@ -109,7 +120,7 @@ Known bypasses:
 - `crates/nrese-dl/src/context/memory.rs:11`: `Observer` maintains its own sampled capacity counters and per-task limit beside a shared `Gauge`.
 - `crates/nrese-dl/src/tableau/engine.rs:628`: Solver checks estimated current bytes then `Gauge::follow` (:645); this observes after growth rather than enforcing every allocation beforehand.
 - `crates/nrese-engine/src/term/vectors.rs:136`: Vector-space growth parses literals and pushes persistent vectors without a budget parameter; :287 only reports bytes.
-- `crates/nrese-shacl/src/compile.rs:58`: `compile_until` builds the shapes and uses a walk stack, both linear in the compiled shapes graph and uncharged.
+- `crates/nrese-shacl/src/compile.rs`: `compile_with` builds the shapes and uses a walk stack, both linear in the compiled shapes graph and uncharged; their regular expressions are charged.
 - `crates/nrese-shacl/src/validate.rs:143`: Validator precomputes class/subclass lists into a plain map at :159 without reserving this container there.
 - `crates/nrese-sparql/src/native/mod.rs:1173`: `Solutions` owns a plain IdTable without carrying its charge; manual produced/consumed accounting elsewhere must stay synchronized.
 - `crates/nrese-exec/src/graph.rs:118`: Plain closure produces a growing IdTable with no budget argument.
@@ -122,8 +133,7 @@ What stays outside a request's envelope in v1.5, by design (users read the short
 - Outside: the full-text index and the text order, built at first need and kept; operators' working state
   (`OPTIONAL`'s keys, `ORDER BY`'s decoded terms, `GROUP BY`'s ids, the aggregates' members, the table of `MINUS`
   and `NOT EXISTS`, `CONTAINS`'s view of the dictionary, `BIND`'s copy, `FILTER`'s mask); a cyclic count's working
-  state; the sample of `EXPLAIN`'s cyclic estimate; the range hints' counts; the per-query cache of compiled regular
-  expressions, and `REPLACE`'s output; a vector charged only after it was allocated (`adopt_vec`); the keys and
+  state; the sample of `EXPLAIN`'s cyclic estimate; the range hints' counts; `REPLACE`'s output; a vector charged only after it was allocated (`adopt_vec`); the keys and
   values a charged map holds apart from its table; the request's and its parts' bookkeeping; the planner's small
   temporaries (a few words per pattern of a basic graph pattern, at most 4,096 states of the join order's exact
   search, the characteristic-set search's copies, bounded at 2¹⁶ steps); cache entries still held after the cache

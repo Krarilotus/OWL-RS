@@ -42,6 +42,7 @@ pub(super) fn parse_store_config(
         },
         total_query_memory_bytes: settings::MAX_TOTAL_QUERY_MEMORY_BYTES
             .read_memory_limit(source, machine)? as usize,
+        pattern_text_bytes: (settings::PATTERN_TEXT.read_bytes_limit(source)?).unwrap_or(0),
         huge_pages: settings::HUGE_PAGES.read_choice(
             source,
             &[

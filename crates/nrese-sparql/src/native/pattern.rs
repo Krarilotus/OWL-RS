@@ -25,8 +25,10 @@ use crate::{CancellationToken, Resources};
 /// A limit of this engine on one pattern: no error in the pattern.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum PatternLimit {
-    #[error("is a regular expression of more than {} KiB: a limit of this engine, not an error in the expression", build::TEXT >> 10)]
-    Text,
+    #[error(
+        "is a regular expression of more than {0} bytes (budgets.pattern_text): a limit of this engine, not an error in the expression"
+    )]
+    Text(usize),
     #[error(
         "is a regular expression that nests groups too deeply: a limit of this engine, not an error in the expression"
     )]
@@ -342,28 +344,43 @@ fn forget_unused(known: &mut KnownPatterns) {
 pub struct Patterns {
     tables: Arc<Tables>,
     cancellation: Option<CancellationToken>,
+    /// The longest text, in bytes.
+    text: usize,
     known: Mutex<KnownPatterns>,
 }
 
 impl Default for Patterns {
     /// Nobody pays: an evaluator outside a request.
     fn default() -> Self {
-        Self::within(Arc::new(Budget::unlimited()), None)
+        Self::within(Arc::new(Budget::unlimited()), None, None)
     }
 }
 
 impl Patterns {
+    /// The longest text where a request doesn't say ([`Resources::pattern_text`]): a list of some
+    /// 29,000 words. A build at this length reserves 256 MiB, and ends within half a second.
+    pub const TEXT: usize = 1 << 18;
+
     pub fn of(resources: &Resources) -> Self {
         Self::within(
             Arc::new(resources.memory.part()),
             resources.cancellation.clone(),
+            resources.pattern_text,
         )
     }
 
-    pub(super) fn within(budget: Arc<Budget>, cancellation: Option<CancellationToken>) -> Self {
+    pub(super) fn within(
+        budget: Arc<Budget>,
+        cancellation: Option<CancellationToken>,
+        text: Option<usize>,
+    ) -> Self {
         Self {
             tables: Arc::new(Tables::new(budget)),
             cancellation,
+            text: match text {
+                Some(0) => usize::MAX,
+                text => text.unwrap_or(Self::TEXT),
+            },
             known: Mutex::default(),
         }
     }
@@ -414,8 +431,8 @@ impl Patterns {
         let literal = flags.contains('q');
         let escaped = |&c: &char| literal && regex_syntax::is_meta_character(c);
         let built = text.len() + 4 * applied(flags).count() + text.chars().filter(escaped).count();
-        if built > build::TEXT {
-            return Err(PatternError::Limit(PatternLimit::Text));
+        if built > self.text {
+            return Err(PatternError::Limit(PatternLimit::Text(self.text)));
         }
         let budget = Arc::clone(&self.tables.budget);
         // Its key, its fixed text and its place in the map, which grows to twice its size.

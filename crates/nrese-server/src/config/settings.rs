@@ -1243,6 +1243,14 @@ pub(super) const MAX_QUERY_BYTES: Setting = setting(
 )
 .with_older(&["policy.limits.max_query_bytes"]);
 
+pub(super) const PATTERN_TEXT: Setting = setting(
+    "budgets.pattern_text",
+    "NRESE_PATTERN_TEXT",
+    Limit(Some(Bytes)),
+    Unset::Bytes(nrese_sparql::value::Patterns::TEXT as u64),
+    "The text of a regular expression in a query, an update or a shape (0 or unlimited: none).",
+);
+
 pub(super) const MAX_UPDATE_BYTES: Setting = setting(
     "budgets.update_size",
     "NRESE_MAX_UPDATE_BYTES",
@@ -1716,6 +1724,7 @@ pub const SETTINGS: &[Setting] = &[
     GRAPH_READ_TIMEOUT_MS,
     GRAPH_WRITE_TIMEOUT_MS,
     MAX_QUERY_BYTES,
+    PATTERN_TEXT,
     MAX_UPDATE_BYTES,
     MAX_RDF_UPLOAD_BYTES,
     QUERY_CACHE_BYTES,
