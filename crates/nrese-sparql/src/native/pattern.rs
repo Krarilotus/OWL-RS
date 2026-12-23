@@ -162,6 +162,8 @@ struct Set {
     cache: Box<meta::Cache>,
     /// Whether its pattern is past [`Tables::LARGE`].
     large: bool,
+    /// What its report leaves out: heads, and the names of the groups, shared with the pattern.
+    beside: usize,
     charged: usize,
 }
 
@@ -270,35 +272,33 @@ impl Taken {
         let at = self.sets.binary_search_by_key(&pattern.id, |set| set.id);
         self.last = at.unwrap_or_else(|at| {
             let cache = Box::new(pattern.regex.create_cache());
-            let large = pattern.regex.memory_usage() > Tables::LARGE;
-            let (id, charged) = (pattern.id, 0);
-            self.sets.insert(
-                at,
-                Set {
-                    id,
-                    cache,
-                    large,
-                    charged,
-                },
-            );
+            let heads = size_of::<meta::Cache>() + size_of::<Set>();
+            let set = Set {
+                id: pattern.id,
+                cache,
+                large: pattern.regex.memory_usage() > Tables::LARGE,
+                beside: 4 * heads + pattern.regex.group_info().memory_usage(),
+                charged: 0,
+            };
+            self.sets.insert(at, set);
             self.unseen = Tables::LOOK;
             at
         });
     }
 
-    /// Charges what the last tables hold: up to four times what the library reports, and their
-    /// heads, or all they can. Without room for it all tables go; the next search makes its own
-    /// again.
+    /// Charges what the last tables hold: up to four times what the library reports, or all they
+    /// can, and what it leaves out. Without room for it all tables go; the next search makes its
+    /// own again.
     fn look(&mut self) {
         let bytes = std::mem::take(&mut self.unseen);
         let (Some(set), Some(held)) = (self.sets.get_mut(self.last), &mut self.held) else {
             return;
         };
-        let heads = size_of::<meta::Cache>() + size_of::<Set>();
-        let now = match set.large || bytes >= Tables::LONG {
-            true => Tables::ALLOWANCE,
-            false => 4 * (set.cache.memory_usage() + heads),
-        };
+        let now = set.beside
+            + match set.large || bytes >= Tables::LONG {
+                true => Tables::ALLOWANCE,
+                false => 4 * set.cache.memory_usage(),
+            };
         if now > set.charged {
             match held.charge(now - set.charged) {
                 Ok(()) => set.charged = now,

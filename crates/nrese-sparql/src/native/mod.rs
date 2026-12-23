@@ -7098,6 +7098,7 @@ impl<'a> Context<'a> {
                     })
                     .collect()
             };
+            self.evaluator.rest();
             self.since
                 .borrow_mut()
                 .last_mut()

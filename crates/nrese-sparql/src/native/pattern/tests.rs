@@ -125,6 +125,27 @@ fn searches_hold_no_more_than_their_requests_are_charged() {
     assert_eq!(envelope.used(), 0);
 }
 
+/// Spec: the tables of a pattern that its request has let go of are charged for all they keep
+/// alive, the names of its groups among it.
+#[test]
+fn tables_are_charged_for_the_names_of_groups_they_keep() {
+    if !alone() {
+        return;
+    }
+    let (envelope, patterns) = patterns(1 << 30);
+    let name = "n".repeat(25_000);
+    let texts: Vec<String> = (0..1000).map(|i| format!("(?P<{name}{i}>a)b")).collect();
+    let ((), uncharged) = measure_within(&envelope, || {
+        for text in &texts {
+            let pattern = patterns.get(text, "", true).expect("compiles");
+            assert_eq!(pattern.replace_all("ab", "$1"), "a");
+            drop(pattern);
+            patterns.forget_unused();
+        }
+    });
+    assert_eq!(uncharged, 0);
+}
+
 /// Spec: the room for what searches add is reserved for each thread, not for each pattern: a
 /// request keeps hundreds of patterns, and their tables, within little memory.
 #[test]
