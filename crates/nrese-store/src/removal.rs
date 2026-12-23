@@ -27,10 +27,11 @@ pub(crate) fn mark_path(root: &Path, id: &str) -> PathBuf {
 }
 
 /// The id a directory entry marks, if it is a mark of a child of the folder: never empty, `.`
-/// or `..` (the folder itself or its parent), before any path is joined. Over-long ids stay.
+/// or `..` (the folder itself or its parent), before any path is joined, and without `~` (no
+/// id has one: such a name is another mark's or trash). Over-long ids stay.
 pub(crate) fn marked(name: &str) -> Option<&str> {
     name.strip_prefix(REMOVED)
-        .filter(|id| !matches!(*id, "" | "." | ".."))
+        .filter(|id| !id.contains('~') && !matches!(*id, "" | "." | ".."))
 }
 
 /// What a probe of a mark found.
@@ -82,7 +83,9 @@ pub(crate) fn reclaim(root: &Path, id: &str) -> Removal {
     let mark = mark_path(root, id);
     let trash = (0..)
         .map(|n| root.join(format!("{TRASH}{id}-{n}")))
-        .find(|path| !path.exists())
+        // The entry itself (a link, dangling too, takes its name); one that can't be read is
+        // met by the move, and whatever lies at a trash name is the server's to delete.
+        .find(|path| !matches!(present(path), Ok(true)))
         .expect("a free name");
     #[cfg(test)]
     tests::BEFORE_MOVE.with_borrow(|hook| {
