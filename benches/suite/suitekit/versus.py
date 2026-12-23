@@ -213,22 +213,19 @@ def planned(run: Path) -> dict[str, dict]:
 
 
 def performed(rows: list[dict], plan: dict, runs: int) -> tuple[set[str], set[str], set[str]]:
-    """A side's queries: those with exactly one usable time for each planned execution and no failure; those that failed on
-    record in every run and never succeeded; and those no plan names."""
-    had, ok, failed = Counter(), set(), set()
+    """A side's queries: those that succeeded in every run, with exactly one usable time for each planned execution; those
+    that did nothing but fail or time out, in every run; and those no plan names, or in a run it doesn't."""
+    had, ended, each = Counter(), defaultdict(set), [str(run + 1) for run in range(runs)]
     for r in rows:
         if r["task"] == "query" and not r["item"].startswith("clients-") and (r.get("cache") or "-") in ("off", "-"):
-            if r["status"] != "ok":
-                failed.add((r["item"], str(r["run"])))
-                continue
-            ok.add(r["item"])
-            if str(r["repeat"]) != "0":
+            ended[r["item"], str(r["run"])].add(r["status"])
+            if str(r["repeat"]) != "0" and r["status"] == "ok":
                 had[r["item"], str(r["run"]), str(r["repeat"])] += 0 <= float(r["ms"] or "nan") < float("inf")
-    each = [str(run + 1) for run in range(runs)]
-    whole = {q for q in plan["queries"] if not any((q, run) in failed for run in each) and {k: n for k, n in had.items() if k[0] == q}
+    strange = {q for q, run in ended if q not in plan["queries"] or run not in each}
+    whole = {q for q in plan["queries"] if all(ended[q, run] == {"ok"} for run in each) and {k: n for k, n in had.items() if k[0] == q}
              == {(q, run, str(n + 1)): 1 for run in each for n in range(plan["repeats"])}}
-    lost = {q for q in plan["queries"] if q not in ok and all((q, run) in failed for run in each)}
-    return whole, lost, (ok | {q for q, _ in failed}) - set(plan["queries"])
+    lost = {q for q in plan["queries"] if all(ended[q, run] and ended[q, run] <= {"failed", "timeout"} for run in each)}
+    return whole, lost, strange
 
 
 def missed(runs: list[Path], cells: dict[str, dict | None], rows: dict[str, list[dict]], answered: dict[str, dict[str, set]],
