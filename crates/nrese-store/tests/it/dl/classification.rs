@@ -597,6 +597,34 @@ fn an_irregular_el_ontology_is_answered_completely_by_the_el_classifier() {
     assert!(report.equivalent_to_thing.is_empty());
 }
 
+/// A range nothing judges, on a data property no class uses, takes no subsumption away: the EL
+/// classifier's answer is the report's, never complete, and names the datatype; asked again, the
+/// kept answer says the same. An inconsistency it finds stands.
+#[test]
+fn an_irregular_el_ontology_beside_a_datatype_in_doubt_keeps_the_el_answer() {
+    const JSON: &str = ":born a owl:DatatypeProperty ; rdfs:range rdf:JSON .";
+    let dl = pipeline_proven();
+    insert(&dl, &format!("{IRREGULAR} {JSON}")).expect("ontology");
+    for asked in ["first", "again"] {
+        let report = dl
+            .store()
+            .classify(&ReadScope::All)
+            .expect("classification");
+        assert_eq!(report.engine, "el", "{asked}: {:?}", report.incomplete);
+        for sup in ["D", "E", "G"] {
+            assert!(has(&report.subsumptions, "A", sup), "{asked}: {report:?}");
+        }
+        assert_eq!(report.consistency.as_str(), "unknown", "{asked}");
+        let named = |r: &String| r.contains("rdf-syntax-ns#JSON");
+        assert!(report.incomplete.iter().any(named), "{asked}: {report:?}");
+    }
+    let nothing = irregular(&format!(
+        "{JSON} owl:Thing rdfs:subClassOf :A . :D rdfs:subClassOf owl:Nothing ."
+    ));
+    assert_eq!(nothing.engine, "el", "{:?}", nothing.incomplete);
+    assert_eq!(nothing.consistency.as_str(), "inconsistent");
+}
+
 /// Structural Specification §11.2 rejects the hierarchy, while EL++ completion
 /// proves the subsumptions without a regular role order.
 #[test]
