@@ -950,6 +950,37 @@ fn a_limit_over_several_patterns_leaves_nothing_charged() {
     );
 }
 
+/// Spec: an ASK's pattern is copied where values are put in, and the copy, held while it is
+/// evaluated, is charged; without values nothing is copied, nor charged. Here the pattern holds a
+/// literal of 64 KiB.
+#[test]
+fn an_ask_with_values_put_in_is_charged_for_its_copy() {
+    const LONG: usize = 1 << 16;
+    let engine = default_store([("s".to_owned(), "p".to_owned(), "o".to_owned())]);
+    let snapshot = engine.snapshot();
+    let text = format!(
+        "ASK {{ ?this <urn:p> ?v FILTER(?v != \"{}\") }}",
+        "x".repeat(LONG)
+    );
+    let query = SparqlParser::new().parse_query(&text).unwrap();
+    let charged = |pre_bound| {
+        let options = QueryOptions {
+            pre_bound,
+            ..QueryOptions::default()
+        };
+        let ctx = Context::new(&snapshot, &options, None, None);
+        let before = ctx.budget.used();
+        let prepared = native_pattern(&query, &options, &ctx, false).unwrap();
+        let after = ctx.budget.used();
+        drop(prepared);
+        after - before
+    };
+    assert_eq!(charged(None), 0, "the query's own pattern");
+    let this = (Variable::new_unchecked("this"), Term::from(node("s")));
+    let with_value = charged(Some(Arc::new(HashMap::from([this]))));
+    assert!(with_value >= LONG, "{with_value} bytes for the copy");
+}
+
 /// Spec: one solution answers an ASK, and the evaluation stops at it: within memory that has no
 /// room for all solutions it answers, evaluated or written, without a result cache and with one,
 /// which then holds no more than that solution: the same pattern's SELECT still gives them all.
@@ -974,7 +1005,8 @@ fn an_ask_answers_without_room_for_all_solutions() {
             SparqlParser::new().parse_query(&text).unwrap()
         };
         let (ask, select) = (query("ASK"), query("SELECT *"));
-        for cache in [None, Some(Arc::new(crate::ResultCache::new(1 << 26)))] {
+        let cache = crate::ResultCache::new(1 << 26).admitting_all();
+        for cache in [None, Some(Arc::new(cache))] {
             let mut options = QueryOptions {
                 result_cache: cache,
                 ..QueryOptions::default()

@@ -865,8 +865,8 @@ mod tests {
     }
 
     /// Spec: over one cache an ASK, the SELECT of its pattern, that SELECT pinned, and a SELECT of
-    /// a subquery with `LIMIT 1` answer as each does alone, in every order; also where the query
-    /// draws a value and so has no key, and without a cache.
+    /// a subquery with `LIMIT 1` answer as each does alone, in every order; also with the ASK
+    /// pinned, where the query draws a value and so has no key, and without a cache.
     #[test]
     fn an_ask_and_the_selects_of_its_pattern_answer_in_every_order() {
         const ROWS: usize = 300;
@@ -890,12 +890,15 @@ mod tests {
             }
         };
         let cached = || QueryOptions {
-            result_cache: Some(std::sync::Arc::new(ResultCache::new(1 << 20))),
+            result_cache: Some(std::sync::Arc::new(
+                ResultCache::new(1 << 20).admitting_all(),
+            )),
             ..QueryOptions::default()
         };
+        // Not triple patterns alone, whose rows the cache isn't asked for as a whole.
         for (body, rows, drawn) in [
-            ("?s <urn:p> ?o", ROWS, false),
-            ("?s <urn:p> ?o . ?s <urn:q> ?x", ROWS, false),
+            ("{ SELECT ?s { ?s <urn:p> ?o } }", ROWS, false),
+            ("VALUES ?x { <urn:x> } ?s <urn:q> ?x", ROWS, false),
             ("{ ?s <urn:p> ?o } UNION { ?s <urn:q> ?o }", 2 * ROWS, false),
             ("?s <urn:p> ?o OPTIONAL { ?o <urn:q> ?x }", ROWS, false),
             ("?s <urn:p> ?o FILTER(?o != <urn:o0>)", ROWS - 1, false),
@@ -907,7 +910,7 @@ mod tests {
             let queries = [
                 (format!("ASK {{ {body} }}"), false, 1),
                 (select.clone(), false, rows),
-                (select, !drawn, rows),
+                (select.clone(), !drawn, rows),
                 (
                     format!("SELECT * {{ {{ SELECT * {{ {body} }} LIMIT 1 }} }}"),
                     false,
@@ -942,6 +945,23 @@ mod tests {
                     "no cache: {text}"
                 );
             }
+            if !drawn {
+                // The ASK pinned holds its one solution, and the SELECT after it all rows.
+                let cache = std::sync::Arc::new(ResultCache::new(1 << 20));
+                let options = |pin| QueryOptions {
+                    result_cache: Some(std::sync::Arc::clone(&cache)),
+                    pin,
+                    ..QueryOptions::default()
+                };
+                let pin = crate::PinRequest {
+                    name: "ask".into(),
+                    query: queries[0].0.clone(),
+                };
+                assert_eq!(run(&queries[0].0, &options(Some(pin))), 1);
+                let pins: Vec<_> = cache.pins().into_iter().map(|pin| pin.rows).collect();
+                assert_eq!(pins, [1], "pinned: {body}");
+                assert_eq!(run(&select, &options(None)), rows, "after the pin: {body}");
+            }
         }
     }
 
@@ -967,8 +987,9 @@ mod tests {
         let outdated = engine.snapshot();
         add(300);
         let snapshot = engine.snapshot();
+        let cache = std::sync::Arc::new(ResultCache::new(1 << 20).admitting_all());
         let cached = QueryOptions {
-            result_cache: Some(std::sync::Arc::new(ResultCache::new(1 << 20))),
+            result_cache: Some(std::sync::Arc::clone(&cache)),
             ..QueryOptions::default()
         };
         let mut little = cached.clone();
@@ -999,27 +1020,39 @@ mod tests {
             ("no room for the key", long.as_str(), &snapshot, &little),
             ("outdated", plain, &outdated, &cached),
         ] {
+            let hits = cache.stats().hits;
             assert_eq!(rows(body, snapshot, options), 1, "{way}");
+            let found = cache.stats().hits - hits;
+            assert_eq!(found, u64::from(way == "found"), "{way}: hits");
         }
         // Another thread claims the part, and gives it up while this one waits for it.
         let joined = "?s <urn:p> ?o . ?o <urn:none>? ?s2";
         let (claimed, wait) = std::sync::mpsc::channel();
+        let (snapshot, cached) = (&snapshot, &cached);
         std::thread::scope(|threads| {
-            threads.spawn(|| {
+            // It owns the sender: should it fail first, nobody waits for its word.
+            threads.spawn(move || {
                 let query = ask(joined);
-                let ctx = crate::native::Context::for_query(&snapshot, &query, &cached);
-                let prepared = crate::native::native_pattern(&query, &cached, &ctx, false);
+                let ctx = crate::native::Context::for_query(snapshot, &query, cached);
+                let prepared = crate::native::native_pattern(&query, cached, &ctx, false);
                 let (pattern, ..) = prepared.unwrap();
                 let (scope, token) = ctx.admission().unwrap();
                 let (key, _) = ctx.cache_key(scope, &pattern, 0, true).expect("a key");
-                let claim = scope.cache.claim(token, &key, None);
-                assert!(matches!(claim, crate::cache::Claim::Compute(_)), "claimed");
+                let crate::cache::Claim::Compute(computing) = scope.cache.claim(token, &key, None)
+                else {
+                    panic!("a part nobody has or computes")
+                };
                 claimed.send(()).unwrap();
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                drop(claim);
+                // A part larger than the cache is wanted only by another query that waits for it.
+                let waited = (0..2_000).any(|_| {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    computing.wants(1 << 21, std::time::Duration::ZERO)
+                });
+                drop(computing);
+                assert!(waited, "within ten seconds the other query waits");
             });
-            wait.recv().unwrap();
-            assert_eq!(rows(joined, &snapshot, &cached), 1, "a claim given up");
+            wait.recv().expect("the part is claimed");
+            assert_eq!(rows(joined, snapshot, cached), 1, "a claim given up");
         });
     }
 
@@ -1072,7 +1105,8 @@ mod tests {
             let query = SparqlParser::new()
                 .parse_query(&format!("ASK {{ {body} }}"))
                 .unwrap();
-            for result_cache in [None, Some(std::sync::Arc::new(ResultCache::new(1 << 20)))] {
+            let cache = ResultCache::new(1 << 20).admitting_all();
+            for result_cache in [None, Some(std::sync::Arc::new(cache))] {
                 let options = QueryOptions {
                     result_cache,
                     ..QueryOptions::default()

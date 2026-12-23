@@ -826,6 +826,11 @@ fn native_pattern<'q>(
     // ASK needs one solution: LIMIT 1 lets the evaluation stop at it.
     let pattern = match form {
         Form::Ask if !ctx.as_written && !shown => {
+            // Its copy with the values put in, below: charged before it is made.
+            if let (Some(_), Cow::Borrowed(pattern)) = (&options.pre_bound, &pattern) {
+                let bytes = nrese_sparql_syntax::visit::Node::Pattern(pattern).held_bytes();
+                ctx.budget.charge(bytes)?;
+            }
             ctx.first.set(true);
             pattern
         }
