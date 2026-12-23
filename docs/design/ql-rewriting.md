@@ -125,9 +125,9 @@ triples of the group connected with it are read as one basic graph pattern, befo
 term's parts are taken out; the others stay where they are, a text search and its options
 among them. A path from the label to itself that may take no step says nothing beside a triple
 that holds the label, and goes. In three cases the label matches stored terms only, and the
-answer says so (§7): another path, or a text search, uses it; a `BIND` between draws a value;
-or neither side can move across the `BIND`s between, which read a variable of the triples before
-them, and bind one of those after them or read it while it may be unbound.
+answer says so (§7): another path uses it, or a text search binds it; a `BIND` between draws a
+value; or neither side can move across the `BIND`s between, which read a variable of the triples
+before them, and bind one of those after them or read it while it may be unbound.
 
 **Tree witnesses** (Kikot et al.), per basic graph pattern: a connected set `tᵢ` of the
 pattern's existential variables (blank nodes, and variables nothing outside the pattern

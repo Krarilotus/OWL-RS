@@ -503,8 +503,9 @@ impl<'a> Parser<'a> {
 
     /// The triples of `subject` and its properties; the last one takes the subject and
     /// each verb's last object its verb, without a copy. What the ends add stands directly
-    /// before the step that holds them, the paths first: a path ends a basic graph pattern
-    /// ([`block`]), and a search reads its lists in its own.
+    /// before the step that holds them, in their order. Where one step holds both ends, the
+    /// triples after the last path of either stand next to it: a path ends a basic graph pattern
+    /// ([`block`]), and a search reads the lists of both ends in its own.
     fn add_properties(
         &mut self,
         subject: Focused<TermPattern>,
@@ -549,18 +550,21 @@ impl<'a> Parser<'a> {
                     let mut added: Vec<(usize, Vec<TripleOrPath>)> = (ends.into_iter().flatten())
                         .map(|(term, patterns)| (step(&term), patterns))
                         .collect();
-                    if let [(first, all), (second, more)] = &mut added[..]
+                    if let [(first, one), (second, other)] = &mut added[..]
                         && first == second
                     {
-                        all.append(more);
+                        let path = |p: &TripleOrPath| matches!(p, TripleOrPath::Path { .. });
+                        let near = |end: &mut Vec<_>| {
+                            end.split_off(end.iter().rposition(path).map_or(0, |last| last + 1))
+                        };
+                        let near = [near(one), near(other)];
+                        one.append(other);
+                        one.extend(near.into_iter().flatten());
                     }
                     // The later step first: the earlier one's place holds.
                     added.sort_by_key(|(step, _)| std::cmp::Reverse(*step));
                     for (step, patterns) in added {
-                        let path = |p: &TripleOrPath| matches!(p, TripleOrPath::Path { .. });
-                        let (paths, triples): (Vec<_>, Vec<_>) =
-                            patterns.into_iter().partition(path);
-                        out.splice(step..step, paths.into_iter().chain(triples));
+                        out.splice(step..step, patterns);
                     }
                 }
             }

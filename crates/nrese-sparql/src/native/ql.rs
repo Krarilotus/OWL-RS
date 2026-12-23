@@ -245,8 +245,8 @@ fn drop_loops(inputs: &mut Vec<GraphPattern>) {
 /// Brings the triples connected with a label on both sides of the group's `BIND`s to one side:
 /// those after them before, unless they name a variable the `BIND`s bind or may read unbound;
 /// else those before them after, unless the `BIND`s read a variable of theirs. Not across an
-/// expression that draws, which has a value for each solution before it. What only a search's
-/// list or option binds may be unbound; its call binds what it finds.
+/// expression that draws, which has a value for each solution before it. A search binds what it
+/// says ([`super::search::taken`]), not what its triples name.
 fn across_bind(inputs: &mut Vec<GraphPattern>, labels: &HashSet<Variable>) {
     let [GraphPattern::Extend { inner, bindings }, after @ ..] = &mut inputs[..] else {
         return;
@@ -275,11 +275,12 @@ fn across_bind(inputs: &mut Vec<GraphPattern>, labels: &HashSet<Variable>) {
     while let Some(node) = stack.pop() {
         if let NodeMut::Pattern(p) = node {
             if let GraphPattern::Bgp { patterns } = p {
-                let lists = patterns.iter().any(|t| !moves(t, false));
-                patterns.retain(|t| {
-                    !matches!(&t.predicate, NamedNodePattern::NamedNode(p)
-                        if super::search::names_option(p.as_str()) || lists && in_list(p))
-                });
+                let (own, bound) = super::search::taken(patterns);
+                let mut own = own.into_iter();
+                patterns.retain(|_| own.next() == Some(false));
+                let nil = rdf::NIL.into_owned();
+                let binds = |v: Variable| TriplePattern::new(v.clone(), nil.clone(), v);
+                patterns.extend(bound.into_iter().map(binds));
             }
             stack.extend(p.children_mut());
         }
@@ -352,9 +353,10 @@ fn taken(
 }
 
 /// The triples of a group's `inputs` that are connected with one of `labels` made one basic
-/// graph pattern, where the first of them stands. Triples no variable connects with it stay
-/// where they are: no cross product is added. A variable that two inputs mention as written
-/// isn't existential in the pattern it is moved to: [`written`] keeps it mentioned beside it.
+/// graph pattern, after the input the first of them stands in: none enters a pattern whose
+/// search could take it. Triples no variable connects with it stay where they are: no cross
+/// product is added. A variable that two inputs mention as written isn't existential in the
+/// pattern it is moved to: [`written`] keeps it mentioned beside it.
 fn gather(inputs: &mut Vec<GraphPattern>, labels: &HashSet<Variable>) {
     let (mut seen, mut twice) = (HashSet::new(), HashSet::new());
     for input in inputs.iter() {
@@ -375,16 +377,23 @@ fn gather(inputs: &mut Vec<GraphPattern>, labels: &HashSet<Variable>) {
         }
     }
     let roots = crate::plan::components(keys.iter().map(|key: &Vec<_>| &key[..]));
-    let homes: Vec<usize> = roots.into_iter().map(|r| triples[r].0).collect();
-    let mut moved = false;
-    for ((i, t), home) in triples.into_iter().zip(homes) {
-        moved |= i != home;
-        if let GraphPattern::Bgp { patterns } = &mut inputs[home] {
-            patterns.push(t);
+    let homes: Vec<usize> = roots.iter().map(|&r| triples[r].0).collect();
+    let moves: HashSet<usize> = (roots.iter().zip(&homes).zip(&triples))
+        .filter(|((_, home), (i, _))| *home != i)
+        .map(|((root, _), _)| *root)
+        .collect();
+    let mut one: std::collections::BTreeMap<usize, Vec<TriplePattern>> = Default::default();
+    for ((i, t), root) in triples.into_iter().zip(roots) {
+        match &mut inputs[i] {
+            GraphPattern::Bgp { patterns } if !moves.contains(&root) => patterns.push(t),
+            _ => one.entry(root).or_default().push(t),
         }
     }
-    if moved {
+    if !one.is_empty() {
         inputs.push(written(twice));
+    }
+    for (root, patterns) in one.into_iter().rev() {
+        inputs.insert(homes[root] + 1, GraphPattern::Bgp { patterns });
     }
 }
 
@@ -404,22 +413,29 @@ fn is_written(pattern: &GraphPattern) -> bool {
         if variables.first() == Some(&internal::variable("written", 0)))
 }
 
-/// Whether `t` may stand in another pattern of its group. A text search may not: it reads the
-/// pattern it is written in, its options and, with `lists`, the lists beside it. Nor may a
-/// variable predicate, into which one may be put.
-fn moves(t: &TriplePattern, lists: bool) -> bool {
+/// Whether `t` may stand in another pattern of its group where no search takes it: not a
+/// statement in a search's vocabulary, which a search there could take, nor one with a variable
+/// predicate, into which a search may be put.
+fn plain(t: &TriplePattern) -> bool {
     matches!(&t.predicate, NamedNodePattern::NamedNode(p)
-        if !super::search::names_search(p.as_str()) && !(lists && in_list(p)))
+        if !super::search::names_search(p.as_str()))
 }
 
-fn in_list(predicate: &NamedNode) -> bool {
-    [rdf::FIRST, rdf::REST].contains(&predicate.as_ref())
-}
-
-/// The triples of a pattern that stay in it, and those that may move.
+/// The triples of a pattern that stay in it, those its searches take among them, and those that
+/// may move.
 fn parted(patterns: Vec<TriplePattern>) -> (Vec<TriplePattern>, Vec<TriplePattern>) {
-    let lists = patterns.iter().any(|t| !moves(t, false));
-    patterns.into_iter().partition(|t| !moves(t, lists))
+    let mut own = super::search::taken(&patterns).0.into_iter();
+    (patterns.into_iter()).partition(|t| own.next() == Some(true) || !plain(t))
+}
+
+/// Whether an end of the triple at a place in `patterns` takes part in their joins: of a triple a
+/// search takes, only what the search binds. A list's nodes don't, nor a slot it leaves unbound.
+fn joins(patterns: &[TriplePattern]) -> impl Fn(usize, &TermPattern) -> bool + use<> {
+    let (own, bound) = super::search::taken(patterns);
+    move |at, end| match end {
+        TermPattern::BlankNode(b) => !own[at] || bound.contains(&internal::blank_variable(b)),
+        _ => true,
+    }
 }
 
 /// The variables of `t`, its blank nodes as the ones they stand for.
@@ -435,29 +451,18 @@ fn touched(t: &TriplePattern) -> Vec<Variable> {
 
 /// The blank nodes of `pattern` that a node other than their own mentions: a second basic
 /// graph pattern or path; and those any node mentions by the variable a blank node stands for
-/// (as the triple-term lowering writes it). A `SERVICE` pattern is its endpoint's, and a node of
-/// a list beside a search is the search's: it reads the list by its blank nodes.
+/// (as the triple-term lowering writes it). A `SERVICE` pattern is its endpoint's.
 fn shared_blanks(pattern: &GraphPattern) -> (HashSet<BlankNode>, HashSet<BlankNode>) {
     let mut first: HashMap<BlankNode, usize> = HashMap::new();
-    let (mut shared, mut lists) = (HashSet::new(), HashSet::new());
+    let mut shared = HashSet::new();
     let mut node = 0;
     pattern.find_local(|n| {
         let terms: Vec<&TermPattern> = match n {
             Node::Pattern(GraphPattern::Bgp { patterns }) => {
-                if patterns.iter().any(|t| !moves(t, false)) {
-                    lists.extend(patterns.iter().filter_map(|t| {
-                        match (&t.subject, &t.predicate) {
-                            (TermPattern::BlankNode(b), NamedNodePattern::NamedNode(p))
-                                if in_list(p) =>
-                            {
-                                Some(b.clone())
-                            }
-                            _ => None,
-                        }
-                    }));
-                }
-                (patterns.iter())
-                    .flat_map(|t| [&t.subject, &t.object])
+                let joins = joins(patterns);
+                (patterns.iter().enumerate())
+                    .flat_map(|(at, t)| [(at, &t.subject), (at, &t.object)])
+                    .filter_map(|(at, end)| joins(at, end).then_some(end))
                     .collect()
             }
             Node::Pattern(GraphPattern::Path {
@@ -478,7 +483,6 @@ fn shared_blanks(pattern: &GraphPattern) -> (HashSet<BlankNode>, HashSet<BlankNo
     if first.is_empty() {
         return Default::default();
     }
-    shared.retain(|b| !lists.contains(b));
     let mut variables = HashSet::new();
     pattern.on_used_variable(&mut |v| {
         variables.insert(v.clone());
@@ -521,9 +525,13 @@ fn as_variables(pattern: &mut GraphPattern, shared: &HashSet<BlankNode>) {
             NodeMut::Pattern(p) => {
                 match p {
                     GraphPattern::Bgp { patterns } => {
-                        for t in patterns {
-                            term(&mut t.subject, shared);
-                            term(&mut t.object, shared);
+                        let joins = joins(patterns);
+                        for (at, t) in patterns.iter_mut().enumerate() {
+                            for end in [&mut t.subject, &mut t.object] {
+                                if joins(at, end) {
+                                    term(end, shared);
+                                }
+                            }
                         }
                     }
                     GraphPattern::Path {

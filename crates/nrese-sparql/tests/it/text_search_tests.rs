@@ -1872,7 +1872,7 @@ fn an_update_s_search_keeps_its_argument_list_beside_a_path() {
 fn a_path_in_an_object_s_own_properties_ends_a_search_s_pattern() {
     let engine = engine_of(
         "@prefix ex: <http://example.com/> .
-         ex:a ex:l \"alpha\" ; ex:in ex:x . ex:x ex:p ex:b .",
+         ex:a ex:l \"alpha\" ; ex:in ex:x . ex:x ex:p ex:b . ex:u ex:p ex:a .",
     );
     let wrong = wrong_answers(
         &engine,
@@ -1891,6 +1891,21 @@ fn a_path_in_an_object_s_own_properties_ends_a_search_s_pattern() {
                 "a repeated step, the score before it",
                 "SELECT ?s ?r { ?s luc:idx \"alpha\" ; luc:score ?r ; ex:in [ ex:p+ ex:b ] }",
                 &[&["a", "1"]],
+            ),
+            (
+                "a repeated step between them, in brackets",
+                "SELECT ?u ?r { ?u ex:p [ luc:idx \"alpha\" ; ex:in+ ex:x ; luc:score ?r ] }",
+                &[],
+            ),
+            (
+                "a repeated step before both, in brackets",
+                "SELECT ?u ?r { ?u ex:p [ ex:in+ ex:x ; luc:idx \"alpha\" ; luc:score ?r ] }",
+                &[&["u", "1"]],
+            ),
+            (
+                "a list at one end, a repeated step in the other",
+                "SELECT ?o { (ex:l \"alpha\") ^text:query [ ex:in ?o ; ex:in+ ex:x ] }",
+                &[&["x"]],
             ),
         ],
     );
@@ -2061,6 +2076,24 @@ fn a_values_before_a_search_s_groups_starts_the_join() {
     answers_as_written(&one, "an unconnected VALUES", &query, &[&["s0", "1"]]);
 }
 
+/// Spec: SPARQL 1.1 §18.5 Join, within a query's memory: a group after a `VALUES` is a pattern of
+/// its own: one statement picks its one subject, before it meets the 3,000 hits, which share a
+/// hub with 3,000 subjects, 9,000,000 pairs.
+#[test]
+fn a_group_after_a_values_is_joined_whole() {
+    let n = 3000;
+    let data: String = (0..n)
+        .map(|i| format!("ex:s{i} ex:link ex:hub . ex:hub ex:l \"needle {i}\" .\n"))
+        .collect();
+    let engine = engine_of(&format!(
+        "@prefix ex: <http://example.com/> . ex:s0 a ex:Chosen .\n{data}"
+    ));
+    let query = "SELECT ?s ?l { { ?l bds:search \"needle\" } { ?k ex:l ?l } VALUES ?v { 1 } \
+                 { ?s a ex:Chosen . ?s ex:link ?k } }";
+    let rows = rows_within(&engine, 64 << 20, query);
+    assert_eq!(rows.map(|rows| rows.len()), Ok(n));
+}
+
 /// Spec: SPARQL 1.1 §18.5 Join: groups side by side in a part of the query that holds no search
 /// are joined as in any query, and so are those with a relation computed from geometries, which
 /// no statement holds. `ex:a`, labelled "needle", lies in `ex:box` and is a `ex:T` that `ex:p`
@@ -2166,7 +2199,6 @@ fn two_searches_meet_before_the_groups_beside_them() {
         ),
         (format!("{rare} {needle} {pairs}"), n, false),
         (format!("{pairs} {needle} {rare}"), n, false),
-        (format!("VALUES ?s {{ ex:s0 }} {pairs} {rare}"), 1, false),
         (
             format!(
                 "{needle} {{ ?m bds:search \"rare\" }} {{ ?k rdfs:label ?l }} {{ ?k rdfs:label ?m }}"

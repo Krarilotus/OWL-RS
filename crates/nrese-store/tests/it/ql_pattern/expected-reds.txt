@@ -136,12 +136,10 @@ witness-48 native/on # short: label-in-a-path: a blank node a path to another no
 witness-48 print/on # short: label-in-a-path: a blank node a path to another node uses matches stored terms only
 witness-48 store/on # short: label-in-a-path: a blank node a path to another node uses matches stored terms only
 witness-48 written/on # short: label-in-a-path: a blank node a path to another node uses matches stored terms only
-witness-50 display/on # short: label-in-a-search: a blank node in a search's own list matches stored terms only
-witness-50 native/on # short: label-in-a-search: a blank node in a search's own list matches stored terms only
 witness-50 print/on # refused: the printer states it can't express it: rdf:first and rdf:rest are of the schema vocabulary
-witness-50 store/on # short: label-in-a-search: a blank node in a search's own list matches stored terms only
-witness-50 written/on # short: label-in-a-search: a blank node in a search's own list matches stored terms only
 witness-51 print/on # refused: the printer states it can't express it: rdf:first and rdf:rest are of the schema vocabulary
+witness-52 print/on # refused: the printer states it can't express it: rdf:first and rdf:rest are of the schema vocabulary
+witness-53 print/on # refused: the printer states it can't express it: rdf:first and rdf:rest are of the schema vocabulary
 record-091 native/on # count: two anonymous chains project to one added empty mapping, the chase keeps both
 record-091 store/on # count: two anonymous chains project to one added empty mapping, the chase keeps both
 record-091 written/on # count: two anonymous chains project to one added empty mapping, the chase keeps both

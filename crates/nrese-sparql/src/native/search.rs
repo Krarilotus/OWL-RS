@@ -185,12 +185,6 @@ pub(super) fn names_search(iri: &str) -> bool {
     iri == JENA_QUERY || iri.starts_with(BDS) || iri.starts_with(LUC)
 }
 
-/// Whether `iri` is a search's option, not its call: `bds:search`, `text:query` or an index.
-pub(super) fn names_option(iri: &str) -> bool {
-    iri.strip_prefix(BDS).is_some_and(|name| name != "search")
-        || iri.strip_prefix(LUC) == Some("score")
-}
-
 /// Whether a query is evaluated as written: asked so in `options`, or its pattern may hold a
 /// search anywhere, in an `EXISTS` too. A search reads the group it is written in whole,
 /// which the rewrites and routes that move triple patterns between groups don't know.
@@ -376,6 +370,20 @@ fn split_from(triples: &[TriplePattern], before: usize) -> Option<Parts> {
         }
     }
     Some((searches, rest, private))
+}
+
+/// Which of `triples` their searches take ([`split`]: calls, options, lists), by place; and the
+/// variables the searches bind in every row, a blank node as the one it stands for.
+pub(super) fn taken(triples: &[TriplePattern]) -> (Vec<bool>, Vec<Variable>) {
+    let Some((searches, left, _)) = split(triples) else {
+        return (vec![false; triples.len()], Vec::new());
+    };
+    let mut left = left.iter().peekable();
+    let own = triples.iter().map(|t| left.next_if_eq(&t).is_none());
+    let lookups = searches.iter().filter_map(|s| s.lookup.as_ref());
+    let bound = lookups.flat_map(super::triple_variables);
+    let bound = bound.chain(searches.iter().flat_map(Search::vars));
+    (own.collect(), bound.collect())
 }
 
 /// The items of the RDF list `head` as the parser writes `( ... )` in a pattern

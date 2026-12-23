@@ -323,6 +323,30 @@ query: SELECT ?s ?x WHERE { [ :q+ :v ; <http://www.w3.org/1999/02/22-rdf-syntax-
 kept: ?s ?x
 hand: :s :a
 
+name: a label on a list's node, beside a search that reads no list
+data: :a a :C ; :label "alpha" . :cell rdf:first :v ; rdf:rest rdf:nil .
+query: SELECT ?x WHERE { ?x :p _:m . VALUES ?k { 1 } _:m <http://www.w3.org/1999/02/22-rdf-syntax-ns#first> :v . ?l <http://www.bigdata.com/rdf/search#search> "alpha" }
+kept: ?x
+hand: none
+
+name: a label on a list's node, beside a variable predicate
+data: :a a :C ; :label "alpha" . :cell rdf:first :v ; rdf:rest rdf:nil .
+query: SELECT ?x WHERE { ?x :p _:m . VALUES ?k { 1 } _:m <http://www.w3.org/1999/02/22-rdf-syntax-ns#first> :v . :a ?pred "alpha" }
+kept: ?x
+hand: none
+
+name: a label on both sides of a BIND that reads the rank every hit has, in an OPTIONAL
+data: :a a :C ; :label "alpha" ; :rank 1 .
+query: SELECT ?x ?hit WHERE { VALUES ?x { :a } OPTIONAL { ?l <http://www.bigdata.com/rdf/search#search> "alpha" ; <http://www.bigdata.com/rdf/search#rank> ?r . ?x :p _:m . BIND(BOUND(?x) && BOUND(?r) AS ?ok) ?x :p _:m ; :rank ?r } BIND(IF(BOUND(?ok), :yes, :no) AS ?hit) }
+kept: ?x
+hand: :yes :a
+
+name: a label on both sides of a BIND that reads what a search leaves unbound
+data: :a a :C ; :label "alpha" ; :link :z .
+query: SELECT ?g ?hit ?n WHERE { ?l <http://www.bigdata.com/rdf/search#search> "alpha", ?g . :a :link _:m . BIND(IF(BOUND(?g), :yes, :no) AS ?hit) ?g :link _:m . { ?n :p [] } }
+kept: ?g ?n
+hand: :a :no :a
+
 name: a label on both sides of a BIND that reads what a search certainly binds, in an OPTIONAL
 data: :a a :C ; :label "alpha" .
 query: SELECT ?s ?hit WHERE { VALUES ?s { :a } OPTIONAL { { ?s <http://jena.apache.org/text#query> "alpha" } UNION { VALUES ?s { :a } } ?x :p _:m . BIND(sameTerm(?s, ?x) AS ?z) ?s :p _:m } BIND(IF(BOUND(?z), :yes, :no) AS ?hit) }
