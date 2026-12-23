@@ -2074,8 +2074,9 @@ impl Snapshot {
         if bound >= 4 || plan.exclude_default_graph || !supported {
             return None;
         }
-        plan.low[bound] = low.raw();
-        plan.high[bound] = high.raw();
+        // Within the pattern's own range there: `AnyNamed` starts past the default graph.
+        plan.low[bound] = plan.low[bound].max(low.raw());
+        plan.high[bound] = plan.high[bound].min(high.raw());
         Some(plan)
     }
 
