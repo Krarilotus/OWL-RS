@@ -20,7 +20,7 @@ pub fn below_floor_warnings<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
 
 /// What `f` returns, and the messages of its warning events on this thread that start with
 /// `words`, in order.
-pub(crate) fn warnings_from<R>(words: &'static str, f: impl FnOnce() -> R) -> (R, Vec<String>) {
+pub fn warnings_from<R>(words: &'static str, f: impl FnOnce() -> R) -> (R, Vec<String>) {
     let events = std::sync::Arc::new(Mutex::new(Vec::new()));
     let subscriber = Warnings(words, std::sync::Arc::clone(&events));
     let result = tracing::subscriber::with_default(subscriber, f);

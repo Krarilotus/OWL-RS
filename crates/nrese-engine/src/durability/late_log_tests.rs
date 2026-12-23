@@ -2,7 +2,7 @@
 
 use super::tests::{config, quad};
 use super::wal::{list_segments, wal_dir};
-use crate::Engine;
+use crate::{Engine, StoreLock};
 
 fn commit(engine: &Engine, n: u64) {
     let mut tx = engine.transaction();
@@ -13,9 +13,16 @@ fn commit(engine: &Engine, n: u64) {
 /// Spec (docs/spec/02-storage-and-transactions.md, recovery): an open whose newest segments
 /// start after the next revision and hold no record warns once, naming every revision that may
 /// be missing. With the next commit in the last of them there is nothing left to warn of, nor
-/// after a checkpoint that leaves a new, empty segment after it.
+/// after a checkpoint that leaves a new, empty segment after it. Whoever locked the directory.
 #[test]
 fn a_log_that_starts_late_is_warned_of_once_until_the_next_commit() {
+    warned_of_once_until_the_next_commit(|dir| Engine::open(dir, config()));
+    warned_of_once_until_the_next_commit(|dir| {
+        Engine::open_locked(dir, StoreLock::acquire(dir)?, config())
+    });
+}
+
+fn warned_of_once_until_the_next_commit(open: fn(&std::path::Path) -> crate::EngineResult<Engine>) {
     let dir = tempfile::tempdir().unwrap();
     let engine = Engine::open(dir.path(), config()).unwrap();
     commit(&engine, 1);
@@ -27,11 +34,7 @@ fn a_log_that_starts_late_is_warned_of_once_until_the_next_commit() {
     let named = |first: u64| path.with_file_name(format!("{first:020}.wal"));
     std::fs::copy(&path, named(7)).unwrap();
     std::fs::rename(&path, named(5)).unwrap();
-    let open = || {
-        crate::fault_points::warnings_from("revision", || {
-            Engine::open(dir.path(), config()).unwrap()
-        })
-    };
+    let open = || crate::fault_points::warnings_from("revision", || open(dir.path()).unwrap());
     let (engine, warnings) = open();
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert!(

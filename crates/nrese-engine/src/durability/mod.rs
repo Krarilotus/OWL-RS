@@ -291,14 +291,17 @@ pub(crate) struct Recovered {
 
 impl Durable {
     /// Locks `root`, recovers checkpoint + WAL into `dictionary`, and opens the WAL for
-    /// appending. The replay merges runs per `policy` within `compaction_memory`.
+    /// appending. The replay merges runs per `policy` within `compaction_memory`. Under `lock`,
+    /// the caller has locked `root` and checked it. `restoring`: a restore's replay, which
+    /// refuses a log with revisions missing.
     pub(crate) fn open(
         root: &Path,
         dictionary: &std::sync::Arc<Dictionary>,
         policy: &CompactionPolicy,
         compaction_memory: Option<u64>,
         config: DurabilityConfig,
-        restore_lock: Option<StoreLock>,
+        lock: Option<StoreLock>,
+        restoring: bool,
     ) -> EngineResult<Recovered> {
         // Durably named, every level of it: commits acknowledged in it must
         // not lose the directory that holds them. A root found: its holders' syncs are left to
@@ -314,8 +317,7 @@ impl Durable {
         // Whether the open changes the store on disk: then what it changed, and the names
         // with it, are synced before it returns, as before.
         let mut changed = !found;
-        let restoring = restore_lock.is_some();
-        let lock = match restore_lock {
+        let lock = match lock {
             Some(lock) => lock,
             None => {
                 let lock = StoreLock::acquire(root)?;

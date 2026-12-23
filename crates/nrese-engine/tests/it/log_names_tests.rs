@@ -9,7 +9,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use nrese_engine::{
-    BulkMode, DurabilityConfig, Engine, EngineConfig, RestoreReport, RestoreStop, StoreLock,
+    BulkMode, DurabilityConfig, Engine, EngineConfig, EngineResult, RestoreReport, RestoreStop,
+    StoreLock,
 };
 use nrese_rdf::Quad;
 
@@ -18,6 +19,17 @@ use crate::durability_tests::{config, contents, frame_starts, label, segments};
 /// The log format written now, and the one before it.
 const NOW: &[u8; 8] = b"NRESEWL6";
 const BEFORE: &[u8; 8] = b"NRESEWL5";
+
+/// A way to open the store of a directory.
+type Open = fn(&Path, EngineConfig) -> EngineResult<Engine>;
+
+/// Each of them: the open locks the directory, or its caller did.
+const OPENS: [(&str, Open); 2] = [
+    ("open", |dir, config| Engine::open(dir, config)),
+    ("open_locked", |dir, config| {
+        Engine::open_locked(dir, StoreLock::acquire(dir)?, config)
+    }),
+];
 
 fn small_segments() -> EngineConfig {
     EngineConfig {
@@ -94,12 +106,13 @@ fn store_of(history: &History, image: u64, files: Files<'_>) -> tempfile::TempDi
 
 /// Opens the store, which must be at `revision` with `model`.
 fn opened(
+    open: Open,
     dir: &Path,
     config: &EngineConfig,
     (revision, model): (u64, &HashSet<Quad>),
     when: &str,
 ) -> Result<Engine, String> {
-    let engine = Engine::open(dir, config.clone()).map_err(|error| format!("{when}: {error}"))?;
+    let engine = open(dir, config.clone()).map_err(|error| format!("{when}: {error}"))?;
     let found = engine.stats().revision;
     if found != revision {
         return Err(format!("{when}: at revision {found}, not {revision}"));
@@ -114,6 +127,7 @@ fn opened(
 /// one more commit, a checkpoint that completes and one more commit, reopened after each: what
 /// went missing, if anything did.
 fn lived_through(
+    open: Open,
     config: &EngineConfig,
     dir: &Path,
     reached: u64,
@@ -129,7 +143,7 @@ fn lived_through(
             made => Err(format!("the commit of revision {at} made {made}")),
         }
     };
-    let engine = opened(dir, config, (reached, &model), "the first open")?;
+    let engine = opened(open, dir, config, (reached, &model), "the first open")?;
     let mut now = reached;
     for _ in 0..commits {
         now = add(&engine, &mut model)?;
@@ -143,16 +157,22 @@ fn lived_through(
         return Err("the checkpoint wasn't stopped".to_owned());
     }
     drop(engine);
-    let engine = opened(dir, config, (now, &model), "after the stopped checkpoint")?;
+    let engine = opened(
+        open,
+        dir,
+        config,
+        (now, &model),
+        "after the stopped checkpoint",
+    )?;
     now = add(&engine, &mut model)?;
     drop(engine);
-    let engine = opened(dir, config, (now, &model), "after a commit")?;
+    let engine = opened(open, dir, config, (now, &model), "after a commit")?;
     engine
         .checkpoint()
         .map_err(|error| format!("a checkpoint: {error}"))?;
     now = add(&engine, &mut model)?;
     drop(engine);
-    opened(dir, config, (now, &model), "after the checkpoint").map(drop)
+    opened(open, dir, config, (now, &model), "after the checkpoint").map(drop)
 }
 
 /// Every commit of the store of `files`, which reaches revision `reached`, stays: with one to
@@ -161,11 +181,15 @@ fn lived_through(
 fn keeps_every_commit(image: u64, files: Files<'_>, reached: u64) {
     let history = history();
     let mut lost = Vec::new();
-    for (segments, config) in [("usual", config()), ("small", small_segments())] {
-        for commits in 1..=4 {
-            let dir = store_of(&history, image, files);
-            if let Err(why) = lived_through(&config, dir.path(), reached, commits) {
-                lost.push(format!("{segments} segments, {commits} commits: {why}"));
+    for (way, open) in OPENS {
+        for (segments, config) in [("usual", config()), ("small", small_segments())] {
+            for commits in 1..=4 {
+                let dir = store_of(&history, image, files);
+                if let Err(why) = lived_through(open, &config, dir.path(), reached, commits) {
+                    lost.push(format!(
+                        "{way}, {segments} segments, {commits} commits: {why}"
+                    ));
+                }
             }
         }
     }
@@ -297,8 +321,10 @@ fn an_open_writes_nothing_whatever_the_segments_are_named() {
     for (name, image, log) in stores {
         let dir = store_of(&history, image, log);
         let before = files(dir.path());
-        drop(Engine::open(dir.path(), config()).unwrap());
-        assert!(files(dir.path()) == before, "{name}: the open wrote");
+        for (way, open) in OPENS {
+            drop(open(dir.path(), config()).unwrap());
+            assert!(files(dir.path()) == before, "{name}: {way} wrote");
+        }
     }
 }
 

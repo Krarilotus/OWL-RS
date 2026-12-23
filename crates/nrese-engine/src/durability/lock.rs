@@ -88,6 +88,7 @@ impl StoreLock {
             compaction_memory,
             config,
             Some(self),
+            true,
         )?;
         Ok((
             recovered.durable._lock,
