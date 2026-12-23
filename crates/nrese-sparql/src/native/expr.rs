@@ -7,7 +7,7 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use md5::{Digest, Md5};
 use nrese_rdf::Iri;
@@ -122,11 +122,18 @@ pub(crate) fn supported(expr: &Expression) -> bool {
     }
 }
 
+/// A compiled pattern; `None` if it doesn't compile.
+type SharedRegex = Option<Arc<Regex>>;
+
+/// The patterns of a query whose search tables stay until its end ([`Evaluator::regex`]).
+const SHARED_PATTERNS: usize = 16;
+
 /// Evaluates expressions; caches compiled regular expressions per query. Thread-safe, so
 /// parallel filters and aggregates share one.
 #[derive(Default)]
 pub struct Evaluator {
-    regexes: Mutex<HashMap<(String, String), Option<Regex>>>,
+    /// Each with whether its rows share it.
+    regexes: Mutex<HashMap<(String, String), (SharedRegex, bool)>>,
     /// The query's `BASE`, against which `IRI()` resolves a relative IRI.
     base: Option<Iri<String>>,
     /// `NOW()`: one instant for the whole query, taken when first asked for.
@@ -256,14 +263,25 @@ impl Evaluator {
     }
 
     /// The compiled `pattern` with `flags`, cached per query; `None` if it doesn't compile.
-    /// A clone shares the compiled program, so matching runs outside the lock.
-    fn regex(&self, pattern: &str, flags: &str) -> Option<Regex> {
-        self.regexes
+    /// Matching runs outside the lock. The rows share a pattern whose arguments `written` are
+    /// constants, and with it the search tables matching builds; any other is a clone, whose
+    /// tables go with it, so that patterns from the rows don't gather theirs. The number
+    /// bounds the constants a row's values become ([`super::substitute`]).
+    fn regex(&self, pattern: &str, flags: &str, written: [Option<&Expression>; 2]) -> SharedRegex {
+        let constant = |x: &Expression| matches!(x, Expression::Literal(_));
+        let mut regexes = self
+            .regexes
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let share = regexes.len() < SHARED_PATTERNS && written.into_iter().flatten().all(constant);
+        let (regex, shared) = regexes
             .entry((pattern.to_owned(), flags.to_owned()))
-            .or_insert_with(|| compile_regex(pattern, flags))
-            .clone()
+            .or_insert_with(|| (compile_regex(pattern, flags).map(Arc::new), share))
+            .clone();
+        match shared {
+            true => regex,
+            false => regex.map(|regex| Arc::new(Regex::clone(&regex))),
+        }
     }
 
     /// Effective boolean value of `expr` for FILTER: errors and unbound values are false.
@@ -494,7 +512,7 @@ impl Evaluator {
                 } else {
                     String::new()
                 };
-                let regex = self.regex(&pattern, &flags)?;
+                let regex = self.regex(&pattern, &flags, [args.get(1), args.get(3)])?;
                 // A pattern that matches the empty string is an error (FORX0003).
                 if regex.is_match("") {
                     return None;
@@ -660,7 +678,7 @@ impl Evaluator {
                     Some(_) => string(&arg(2)?)?.0,
                     None => String::new(),
                 };
-                let regex = self.regex(&pattern, &flags)?;
+                let regex = self.regex(&pattern, &flags, [args.get(1), args.get(2)])?;
                 Some(boolean_term(regex.is_match(&text)))
             }
             Function::IsIri => arg(0).map(|t| boolean_term(t.is_named_node())),

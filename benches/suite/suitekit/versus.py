@@ -15,8 +15,10 @@ An entry, per case (or workload tier) and comparator:
 | `checked` | per case: `answers.json` where its queries have captured verdicts; in a batch that recorded answers, `none: no verdict captured` where the case has none, so nothing of it is timed; `relation counts` for a rule engine's `reason` alone; `counts only` for a run that recorded no answers at all (timed by its counts, as compare and compete do) |
 | `timed` | queries both answered right and completely, of those both ran; for a rule engine, `reason` (its materialisation), timed only where its relation counts (`count:REL`) passed their checks |
 | `time` | NRESE / comparator: the sum of the timed queries' medians, its 95 % bootstrap interval |
-| `verdict` | `win` (NRESE faster beyond max(10 %, spread) and 2 ms, the interval below 1), `loss` (the other way round), `tie`, or `no-verdict` (nothing timed both answered right) |
-| `load`, `memory` | NRESE / comparator: the median load time; the median serve peak, with its kind, only where both sides' peaks are `anon-kernel` (memory in use, never cache: the owner's kind across systems, 13 Oct 2026); otherwise `refused`, naming the kinds, and no ratio (11 Nov 2026: `docker stats` counts active page cache, charged to whichever container touched a page first, and ranked engines differently on two hosts) |
+| `verdict` | `win` (NRESE faster beyond max(10 %, spread) and 2 ms, the interval below 1), `loss` (the other way round), `tie`, or `no-verdict` (nothing timed both answered right, or `why`) |
+| `why` | why a system has no verdict whatever it answered: it reasons when it is first asked (Jena's rules) |
+| `load` | NRESE / comparator: the median load time, only where both sides' rows declare that it holds the same (`load time: ...` in their notes, adapters.py); else both times and what each holds, no ratio |
+| `memory` | NRESE / comparator: the median serve peak, with its kind, only where both sides' peaks are `anon-kernel` (memory in use, never cache: the owner's kind across systems, 13 Oct 2026); otherwise `refused`, naming the kinds, and no ratio (11 Nov 2026: `docker stats` counts active page cache, charged to whichever container touched a page first, and ranked engines differently on two hosts) |
 
 A ratio below 1 is NRESE ahead. Cache modes are compared like with like: NRESE with its
 result cache off against a system's off, or against one without a cache.
@@ -28,6 +30,7 @@ import statistics
 from collections import defaultdict
 from pathlib import Path
 
+from .adapters import adapter
 from .answers import TimingVerdicts, timed as answer_timed
 from .compare import CROSS_SYSTEM_KIND, bootstrap_ratio, thin
 from .schema import read
@@ -36,6 +39,35 @@ THRESHOLD, MIN_MS = 0.10, 2.0
 # A rule engine's materialisation, timed beside the queries: a key no query's id can be, as no file
 # name holds a NUL (a query file named reason.rq is the query `reason`).
 REASON = "\0reason"
+
+
+# Why such a system has no verdict: its load doesn't hold its reasoning, and its queries are timed after it ran.
+NO_COMPARABLE_TIME = "it reasons when it is first asked; no comparable time yet"
+
+
+def reasons_when_asked(system: str, regime: str) -> bool:
+    found = adapter(system)
+    return found is not None and regime not in ("none", "-", "") and found.lazy(regime)
+
+
+def whole_repetitions(rows: list[dict], cache: str) -> set[str]:
+    """The repetitions of a system's rows whose every step ended: its load, its server's start, the count where it ran,
+    and each query asked in the cache mode `cache`, whatever its answer (a failed query is judged by itself)."""
+    seen, loaded, failed = defaultdict(set), set(), set()
+    for r in rows:
+        if r["status"] == "skipped" or r["item"].startswith("clients-"):
+            continue
+        asked = seen[r["run"]]
+        if r["task"] == "query" and r["item"] != "*":
+            if (r.get("cache") or "-") in (cache, "-"):
+                asked.add(r["item"])
+        elif r["status"] != "ok" and (r["item"] in ("", "*")):
+            failed.add(r["run"])
+        elif r["task"] == "load":
+            loaded.add(r["run"])
+    every = set().union(*seen.values())
+    loads = any(r["task"] == "load" for r in rows)  # a rule engine's kit may have none
+    return {run for run, asked in seen.items() if run not in failed and asked == every and (run in loaded or not loads)}
 
 
 def number(text) -> float | None:
@@ -63,6 +95,21 @@ def answer_verdicts(directory: Path) -> TimingVerdicts:
         found = [v for d, path in zip(data, paths)
                  for v in (d["verdicts"] if "verdicts" in d else Recorder.load([path], None, adjudications()).verdicts())]
     return TimingVerdicts(found)
+
+
+def span(rows: list[dict]) -> str:
+    """What the load time of a system's rows holds, as every one of them declares it; "" where none or not all do."""
+    found = {(r.get("note") or "").partition("load time: ")[2].partition(";")[0]
+             for r in rows if r["task"] == "load" and r["status"] == "ok"}
+    return found.pop() if len(found) == 1 else ""
+
+
+def repetitions_asked(run: Path) -> int:
+    """The repetitions a suite run was asked for (its manifest); 0 where it doesn't say."""
+    try:
+        return int(json.loads((run / "manifest.json").read_text(encoding="utf-8"))["invocations"][-1]["protocol"]["runs"])
+    except (OSError, ValueError, KeyError, IndexError, TypeError):
+        return 0
 
 
 def side(rows: list[dict], cache: str) -> dict:
@@ -93,7 +140,8 @@ def side(rows: list[dict], cache: str) -> dict:
             out["checks"][r["item"]].add(r["status"])
         elif r["task"] == "load" and r["status"] == "ok" and number(r["ms"]) is not None:
             out["load"].append(number(r["ms"]))
-        elif r["task"] == "serve" and number(r["peak_mib"]) is not None:
+        elif (r["task"] == "serve" and number(r["peak_mib"]) is not None
+              and (r.get("cache") or "-") in (cache, "-")):  # the server of the mode compared, not of the other
             out["peaks"].append(number(r["peak_mib"]))
             out["kind"].add(r.get("memory_kind") or ("sampled" if r.get("runtime") == "docker" else "lifetime"))
     return out
@@ -128,7 +176,12 @@ def versus(directory: Path, home_turfs: dict[str, str] | None = None) -> list[di
     from .ledger import run_directories
     runs = run_directories(directory) if directory.is_dir() else []
     # Runs of a batch number their repetitions alike: each keeps its own.
-    rows = [r | {"run": f"{run.name}:{r['run']}"} if len(runs) > 1 else r for run in runs for r in read(run / "results.csv")]
+    rows, asked = [], defaultdict(int)
+    for run in runs:
+        own = read(run / "results.csv")
+        rows += [r | {"run": f"{run.name}:{r['run']}"} if len(runs) > 1 else r for r in own]
+        for key in {(r["workload"], r["tier"], r["system"]) for r in own}:
+            asked[key] += repetitions_asked(run)
     verdicts = answer_verdicts(directory)
     by: dict[tuple, list[dict]] = defaultdict(list)
     for r in rows:
@@ -145,6 +198,19 @@ def versus(directory: Path, home_turfs: dict[str, str] | None = None) -> list[di
         name = case if workload == "fast" else f"{workload} {tier}"
         both = sorted(set(nrese["status"]) & set(other["status"]))
         problems, checked, recorded, bad = [], False, bool(verdicts), set()
+        # The same plain data holds the same statements: a store that counts others loaded others.
+        held = [{r["rows"] for r in own if r["task"] == "count" and not r["item"] and r["status"] == "ok" and r["rows"] != ""}
+                for own in (ours, mine)]
+        if mine[0]["regime"] == "none" and all(held) and held[0] != held[1]:
+            problems.append(f"statements: {'/'.join(sorted(held[1]))} against NRESE's {'/'.join(sorted(held[0]))}")
+            bad |= set(both)
+        # Every repetition asked for, whole and on both sides, or no ratio: the missing ones may be the slow ones.
+        begun = max(len({r["run"] for r in own}) for own in (ours, mine))
+        for who, own in (("nrese", ours), (system, mine)):
+            n, wanted = len(whole_repetitions(own, "off")), max(asked[(workload, tier, who)], begun)
+            if n < wanted:
+                problems.append(f"repetitions: {n} of {wanted} ({who})")
+                bad |= set(both)
         for who, s, own in (("nrese", nrese, ours), (system, other, mine)):
             for q in both:
                 if q == REASON:
@@ -179,17 +245,22 @@ def versus(directory: Path, home_turfs: dict[str, str] | None = None) -> list[di
             if failed and REASON in both:
                 problems.append(f"reason unchecked ({who})")
                 bad.add(REASON)
-        timed = [q for q in both if q not in bad]
+        why = NO_COMPARABLE_TIME if reasons_when_asked(system, mine[0]["regime"]) else ""
+        timed = [q for q in both if q not in bad and not why]
         verdict, time = judge(nrese, other, timed)
         entry = {"case": name, "semantics": semantics or "-", "system": system, "run": directory.name,
                  "home_turf": (home_turfs or {}).get(case, ""), "publish": other["publish"],
                  "answers": "ok" if not problems else "; ".join(problems[:6]) + (" ..." if len(problems) > 6 else ""),
                  "checked": ("counts only" if not recorded else "answers.json" if checked
                              else "relation counts" if both == [REASON] else "none: no verdict captured"),
-                 "timed": f"{len(timed)}/{len(both)}", "verdict": verdict, **({"time": time} if time else {})}
+                 "timed": f"{len(timed)}/{len(both)}", "verdict": verdict, **({"time": time} if time else {}),
+                 **({"why": why} if why else {})}
         load = ratio(nrese["load"], other["load"])
         if load is not None:
-            entry["load"] = load
+            held = span(ours), span(mine)
+            entry["load"] = load if held[0] and held[0] == held[1] else {
+                "nrese_ms": statistics.median(nrese["load"]), "their_ms": statistics.median(other["load"]),
+                "nrese_holds": held[0], "their_holds": held[1]}
         peak = ratio(nrese["peaks"], other["peaks"])
         if peak is not None:
             kinds = "/".join(sorted(nrese["kind"] | other["kind"])) or "unknown"

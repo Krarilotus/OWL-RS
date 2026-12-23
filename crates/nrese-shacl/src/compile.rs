@@ -9,7 +9,7 @@ use std::str::FromStr;
 
 use nrese_engine::{GraphSelector, TermId, TermKind};
 use nrese_rdf::{Term, Variable};
-use nrese_sparql::value::{Value, compile_regex};
+use nrese_sparql::value::{Matcher, Value, compile_regex};
 use nrese_sparql::{CancellationToken, ReadView};
 use nrese_sparql_syntax::{Query, SparqlParser};
 
@@ -664,7 +664,7 @@ impl<V: ReadView> Compiler<'_, V> {
                 .literal(pattern)
                 .and_then(|pattern| compile_regex(pattern.value(), &flags));
             match regex {
-                Some(regex) => out.push(Constraint::Pattern(regex)),
+                Some(regex) => out.push(Constraint::Pattern(Matcher::new(regex))),
                 None => self.error(node, "sh:pattern isn't a valid regular expression"),
             }
         }

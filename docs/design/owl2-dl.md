@@ -241,7 +241,7 @@ not by syntax alone (B, review §3 gap 4). The budgets are configurable and reco
 Telemetry is there from the first day (B's list), so that the thresholds come from ORE and
 Oxford runs, not guesses:
 - `contexts_created`, `contexts_saturated`, `clauses_generated`, `max_clause_head_width`;
-- `equality_literals_generated`, `nominal_contexts`, `successor_edges`, `peak_agenda_size`;
+- `equality_literals_generated`, `successor_edges`, `peak_agenda_size`;
 - `max_rss`, `cpu_time`, `wall_time`;
 - `tableau_fallback_modules`, `fallback_module_axioms`, `proof_nodes`.
 
@@ -339,7 +339,6 @@ struct HotNode {                     // expansion and blocking data only: one ca
     parent: u32, representative: u32, label: u32, first_edge: u32,
     last_edge: u32, todo: u32, existentials: u32, blocker: u32,
     depth: u32, nominal_level: u32, flags: u32, cold: u32,
-    blocking_hash: u128,
 }
 ```
 

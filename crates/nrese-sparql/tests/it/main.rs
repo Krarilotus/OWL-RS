@@ -8,6 +8,7 @@ mod date_time_range_tests;
 mod depth_tests;
 mod differential_tests;
 mod equality_answer_tests;
+mod exists_from_rows_tests;
 mod federation_tests;
 mod function_tests;
 mod geosparql_scope_tests;

@@ -1156,7 +1156,7 @@ class Driver(unittest.TestCase):
                     patch.object(driver, "checkout_state", return_value={"commit": "c" * 40, "dirty": dirty}), \
                     patch.object(driver.receipts, "object_ids", return_value={"benches/competitors/jena": "t" * 40}):
                 calls.clear()
-                suite.ensure_images({"nrese-bench/jena:6.2.0": "competitors/jena"})
+                suite.ensure_images({"nrese-bench/jena:6.3.0": "competitors/jena"})
                 build = next(c for c in calls if "build" in c)
                 self.assertEqual(f"owlrs.built-from=benches/competitors/jena@{'t' * 40}" in build, labelled)
 
