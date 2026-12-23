@@ -15,6 +15,8 @@ An entry, per case (or workload tier) and comparator:
 | `checked` | per case: `answers.json` where its queries have captured verdicts; in a batch that recorded answers, `none: no verdict captured` where the case has none, so nothing of it is timed; `relation counts` for a rule engine's `reason` alone; `counts only` for a run that recorded no answers at all (timed by its counts, as compare and compete do) |
 | `timed` | queries both answered right and completely, of those both ran; for a rule engine, `reason` (its materialisation), timed only where its relation counts (`count:REL`) passed their checks |
 | `time` | NRESE / comparator: the sum of the timed queries' medians, its 95 % bootstrap interval |
+| `client` | whose times `time` and `verdict` hold: `prompt`, the client that acknowledges at once (prompt.csv), wherever both sides have that view; else `plain`, for either system, and then the verdict claims no lead; `-` where no query is timed |
+| `plain_client` | beside a `prompt` verdict: both sides' times as a plain client saw them, waits of its connection included; no ratio |
 | `verdict` | `win` (NRESE faster beyond max(10 %, spread) and 2 ms, the interval below 1), `loss` (the other way round), `tie`, or `no-verdict` (nothing timed both answered right, or `why`) |
 | `why` | why a system has no verdict whatever it answered: it reasons when it is first asked (Jena's rules) |
 | `load` | NRESE / comparator: the median load time, only where both sides' rows declare that it holds the same (`load time: ...` in their notes, adapters.py); else both times and what each holds, no ratio |
@@ -33,7 +35,7 @@ from pathlib import Path
 from .adapters import adapter
 from .answers import TimingVerdicts, timed as answer_timed
 from .compare import CROSS_SYSTEM_KIND, bootstrap_ratio, thin
-from .schema import read
+from .schema import prompt_view, read, read_prompt
 
 THRESHOLD, MIN_MS = 0.10, 2.0
 # A rule engine's materialisation, timed beside the queries: a key no query's id can be, as no file
@@ -171,15 +173,23 @@ def judge(nrese: dict, other: dict, timed: list[str]) -> tuple[str, dict]:
                      "threshold": round(threshold, 3), "nrese_ms": round(ours, 3), "their_ms": round(theirs, 3)}
 
 
+def seen(entry: dict) -> str:
+    """What stands beside the entry's verdict wherever it is shown (an entry from before the views: a plain client's)."""
+    return " (plain client)" if entry.get("client", "plain") == "plain" else ""
+
+
 def versus(directory: Path, home_turfs: dict[str, str] | None = None) -> list[dict]:
     """The entries of one suite run: each comparator against NRESE on each tier they share."""
     from .ledger import run_directories
     runs = run_directories(directory) if directory.is_dir() else []
     # Runs of a batch number their repetitions alike: each keeps its own.
-    rows, asked = [], defaultdict(int)
+    rows, prompt, asked = [], defaultdict(list), defaultdict(int)
     for run in runs:
+        named = lambda found: [r | {"run": f"{run.name}:{r['run']}"} if len(runs) > 1 else r for r in found]
         own = read(run / "results.csv")
-        rows += [r | {"run": f"{run.name}:{r['run']}"} if len(runs) > 1 else r for r in own]
+        rows += named(own)
+        for r in named(read_prompt(run)):
+            prompt[(r["workload"], r["tier"], r["system"])].append(r)
         for key in {(r["workload"], r["tier"], r["system"]) for r in own}:
             asked[key] += repetitions_asked(run)
     verdicts = answer_verdicts(directory)
@@ -192,7 +202,13 @@ def versus(directory: Path, home_turfs: dict[str, str] | None = None) -> list[di
         ours = by.get((workload, tier, "nrese"))
         if system == "nrese" or not ours:
             continue
-        # Like with like: result caches off (a system without one has none to turn off).
+        # Like with like: both sides as the client that acknowledges at once saw them, or both as the plain one did;
+        # result caches off (a system without one has none to turn off).
+        plain = side(ours, "off"), side(mine, "off")
+        views = [prompt[(workload, tier, who)] for who in ("nrese", system)]
+        client = "prompt" if all(views) else "plain"
+        if client == "prompt":
+            ours, mine = prompt_view(ours, views[0]), prompt_view(mine, views[1])
         nrese, other = side(ours, "off"), side(mine, "off")
         case, _, semantics = tier.partition("~")
         name = case if workload == "fast" else f"{workload} {tier}"
@@ -253,8 +269,11 @@ def versus(directory: Path, home_turfs: dict[str, str] | None = None) -> list[di
                  "answers": "ok" if not problems else "; ".join(problems[:6]) + (" ..." if len(problems) > 6 else ""),
                  "checked": ("counts only" if not recorded else "answers.json" if checked
                              else "relation counts" if both == [REASON] else "none: no verdict captured"),
-                 "timed": f"{len(timed)}/{len(both)}", "verdict": verdict, **({"time": time} if time else {}),
+                 "timed": f"{len(timed)}/{len(both)}", "client": client if set(both) - {REASON} else "-",
+                 "verdict": verdict, **({"time": time} if time else {}),
                  **({"why": why} if why else {})}
+        if client == "prompt" and (theirs := judge(*plain, timed)[1]):
+            entry["plain_client"] = {k: theirs[k] for k in ("nrese_ms", "their_ms")}
         load = ratio(nrese["load"], other["load"])
         if load is not None:
             held = span(ours), span(mine)

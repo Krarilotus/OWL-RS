@@ -32,6 +32,7 @@ import tomllib
 import uuid
 from collections import defaultdict
 from collections.abc import Mapping
+from functools import cached_property
 from pathlib import Path
 
 from .adapters import ADAPTERS, Context, Endpoint, Nrese, adapter, count_all, post, timed_out
@@ -259,6 +260,11 @@ class Suite:
     def writer(self, writer: Writer):
         self._writer = writer
 
+    @cached_property
+    def prompt_writer(self) -> Writer:
+        """The run's prompt.csv (schema.py), created at its first row."""
+        return Writer(self.results / "prompt.csv", echo=lambda line: print(f"{line} (acknowledged at once)"), checkout=self.root)
+
     # --- helpers ---
     def say(self, text: str):
         print(text, flush=True)
@@ -281,9 +287,35 @@ class Suite:
                                 timeout=timeout, environ=environ).returncode
 
     def emit(self, base: dict, **fields):
-        result = Result(**{**base, **fields})
+        row = {**base, **fields}
+        if row.pop("prompt", False):
+            self.prompt_writer.write(Result(**row))
+            return
+        result = Result(**row)
         self.writer.write(result)
         self.written.append(result)
+
+    @cached_property
+    def prompt_library(self) -> Path | None:
+        """The library that makes the client acknowledge at once (prompt_ack.c); None without Linux and a C compiler."""
+        library = self.results / "logs" / "prompt_ack.so"
+        try:
+            built = sys.platform == "linux" and self.host_command(
+                ["cc", "-shared", "-fPIC", "-O2", "-o", str(library), str(self.root / "benches/suite/prompt_ack.c"), "-ldl"],
+                library.with_suffix(".log")) == 0
+        except OSError:
+            built = False
+        return library if built else None
+
+    def client(self, command: list[str], log: Path, prompt: bool):
+        """Runs the harness's client, for the prompt view acknowledging at once: refused where it never did."""
+        if not prompt:
+            self.host_command(command, log)
+            return
+        told = log.with_suffix(".acks")
+        self.host_command(command, log, environ={**os.environ, "LD_PRELOAD": str(self.prompt_library), "PROMPT_ACK_COUNT": str(told)})
+        if not told.exists():
+            raise ValueError("the client acknowledged nothing at once")
 
     def stop_server(self, ctx: Context, system, base: dict, served: bool):
         """Stops a system's server; a server that served gets its serve row: its peak with the
@@ -687,15 +719,20 @@ class Suite:
                           ms="" if system.answers_only else ms, rows=n if n is not None else "",
                           note=error or ("the rules run at this first query" if system.lazy(regime) else ""))
             if plan.queries or plan.external:
-                for i, mode in enumerate(modes):
+                # The suite's own queries are asked a second time by a client that acknowledges at once.
+                both = (not (self.args.dry_run or plan.external or system.answers_only) and self.prompt_library
+                        and self.runtime.direct(endpoint.server, endpoint.query))
+                views = [(mode, prompt) for mode in modes for prompt in ((False, True) if both else (False,))]
+                for i, (mode, prompt) in enumerate(views):
                     if i > 0:
-                        # A restart in the next mode: the cache starts empty, so each
-                        # query's first execution is a miss in every mode.
+                        # A restart for the next view: every cache starts empty, so each
+                        # query's first execution is a miss in every mode and for either client.
                         if not system.persistent or in_memory:
                             break
-                        self.stop_server(ctx, system, {**base, "cache": modes[i - 1]}, served=True)
+                        self.stop_server(ctx, system, {**base, "cache": views[i - 1][0]}, served=True)
                         endpoint = None
                         ctx.cache = mode
+                        base["prompt"] = prompt
                         endpoint = system.serve(ctx, store, regime)
                     if plan.external:
                         self.external(ctx, plan, key, endpoint, {**base, "cache": mode}, run)
@@ -741,17 +778,20 @@ class Suite:
                                      key, base["cache"], run, query, ctx.logs, self.args.query_timeout_s)
 
     def queries(self, ctx: Context, plan, key: str, system, endpoint: Endpoint, base: dict, run: int):
-        suffix = "" if base["cache"] == "-" else f"-cache-{base['cache']}"
+        prompt = base.get("prompt", False)
+        suffix = ("" if base["cache"] == "-" else f"-cache-{base['cache']}") + ("-prompt" if prompt else "")
+        answers = None if prompt else self.answers  # they are the plain view's
+        address = self.runtime.direct(endpoint.server, endpoint.query) if prompt else endpoint.query
         report = ctx.logs / f"queries{suffix}.json"
         selected = sorted(plan.queries.glob("*.rq"))
         # A log is replayed as it is: each entry once, in order, without a warm-up.
         warmup, runs = ("0", "1") if plan.replay else ("1", str(self.args.query_runs))
-        if self.answers and not plan.replay:
+        if answers and not plan.replay:
             for query in selected:
                 item = (plan.workload, plan.tier, base["regime"], query.name)
                 self.answers.expect(item, key, tuple(plan.all_inputs()))
                 self.answers.check(item, plan.answers.get(query.stem))
-        command = [self.harness(), "query-mix", "--endpoint", endpoint.query, "--queries", str(plan.queries),
+        command = [self.harness(), "query-mix", "--endpoint", str(address), "--queries", str(plan.queries),
                    "--label", key, "--warmup", warmup, "--runs", runs,
                    "--timeout-s", str(self.args.query_timeout_s), "--report-json", str(report)]
         if self.args.order == "shuffled" and not plan.replay:
@@ -765,7 +805,7 @@ class Suite:
             # than allowing a failed launcher to reuse it as this run's success.
             if not self.args.dry_run and report.exists():
                 raise ValueError(f"report already exists: {report}")
-            self.host_command(command, ctx.logs / f"queries{suffix}.txt")
+            self.client(command, ctx.logs / f"queries{suffix}.txt", prompt)
             if self.args.dry_run:
                 return
             mix = json.loads(report.read_text(encoding="utf-8"))
@@ -778,7 +818,7 @@ class Suite:
         except (OSError, ValueError, KeyError, TypeError) as e:
             error = f"invalid query report: {e}"
             self.emit(base, task="query", item="*", status="failed", note=error)
-            if self.answers and not plan.replay:
+            if answers and not plan.replay:
                 for query in selected:
                     self.answers.capture(capped_post, endpoint.query,
                                          (plan.workload, plan.tier, base["regime"], query.name),
@@ -789,12 +829,12 @@ class Suite:
             # Concurrent clients, one level at a time: the slowest query's p99 as the time,
             # completed queries as rows, queries per second in the note.
             level = ctx.logs / f"clients-{clients}{suffix}.json"
-            self.host_command([self.harness(), "query-mix", "--endpoint", endpoint.query, "--queries",
-                               str(plan.queries), "--label", key, "--warmup", "0", "--runs", "1",
-                               "--timeout-s", str(self.args.query_timeout_s), "--clients", str(clients),
-                               "--duration-s", str(plan.duration_s), "--report-json", str(level)],
-                              ctx.logs / f"clients-{clients}{suffix}.txt")
             try:
+                self.client([self.harness(), "query-mix", "--endpoint", str(address), "--queries",
+                             str(plan.queries), "--label", key, "--warmup", "0", "--runs", "1",
+                             "--timeout-s", str(self.args.query_timeout_s), "--clients", str(clients),
+                             "--duration-s", str(plan.duration_s), "--report-json", str(level)],
+                            ctx.logs / f"clients-{clients}{suffix}.txt", prompt)
                 throughput = json.loads(level.read_text(encoding="utf-8")).get("throughput")
             except (OSError, ValueError):
                 throughput = None
@@ -828,7 +868,7 @@ class Suite:
                 self.emit(base, task="query", item=q["id"], repeat=i, status="wrong" if wrong else "ok",
                           ms="" if system.answers_only or latency is None else latency,
                           rows=q.get("rows") if q.get("rows") is not None else "", note=note)
-        if self.answers and not plan.replay:
+        if answers and not plan.replay:
             failures = {q["id"]: q["error"] for q in queries if q.get("error")}
             for query in selected:
                 self.answers.capture(capped_post, endpoint.query, (plan.workload, plan.tier, base["regime"], query.name),

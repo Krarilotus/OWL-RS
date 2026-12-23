@@ -70,6 +70,9 @@ the DL performance plan ([docs/design/owl2-dl-performance.md](../docs/design/owl
 - **Every system's strengths count.** Nothing is switched off to level the field.
   - Systems with a result cache run twice: cache off (repeated runs measure evaluation), then, after a restart, cache on (what a user sending the query again sees).
   - Both lines are reported.
+- **Two views of the client.** Some servers send a small answer in pieces and wait for the client's acknowledgement, which Linux delays by 40 ms on a reused connection. Every system's queries are therefore asked twice, by the same client from the same start (a server started afresh, its caches empty): as a plain client, and acknowledging at once at the server's own address.
+  - The second view alone gives the verdict; the first stands beside it, waits of its connection included.
+  - A comparison with only the first (a store that can't start again on its data, a benchmark's own driver) says **plain client** beside its verdict and claims no lead.
 - **Defaults first, tuning documented.** Each system runs with its documented defaults and the vendor's recommended settings for the workload. Any further tuning is in its adapter, with the reason, and applies to every run.
 - **The measurement infrastructure must accommodate the task.** Complete answer
   recording and validation belong to the harness. Their CPU, memory, disk and time

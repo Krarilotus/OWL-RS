@@ -21,6 +21,10 @@
 | recall | approximate search: the share of the true nearest found (recall@k, k = rows), 0 to 1; its times compare only at equal recall (empty: an exact answer) |
 | memory_kind | the kind of peak_mib (suitekit/compare.py, "Memory, by kind"): `anon-kernel` (a container's anonymous plus kernel memory from memory.stat), `unknown` (it couldn't be read: no peak, the note says why); empty in rows written before 11 Nov 2026 and by runtimes that don't say, where readers take the runtime's (docker: `sampled`, `docker stats`) |
 
+results.csv holds what a plain client saw. `prompt.csv` beside it holds the same queries as the same client saw them
+acknowledging at once (../prompt_ack.c), by the server's own address: in a file of its own, so that no reader pools
+the two. suitekit/versus.py takes its verdict from there.
+
 The results of systems with publish = permission stay in the result files; `suite.py
 report` leaves them out unless asked (and they may not leave the machine without the
 vendor's written consent: benches/competitors/README.md).
@@ -145,3 +149,13 @@ def header(path: Path) -> list[str]:
 def read(path: Path) -> list[dict]:
     with open(path, newline="", encoding="utf-8") as f:
         return list(csv.DictReader(f))
+
+
+def read_prompt(run: Path) -> list[dict]:
+    """The query rows a run's client saw that acknowledges at once (prompt.csv, beside results.csv)."""
+    return read(run / "prompt.csv") if (run / "prompt.csv").exists() else []
+
+
+def prompt_view(rows: list[dict], prompt: list[dict]) -> list[dict]:
+    """A run's rows with those of `prompt` (its queries, and what failed there) in the place of the plain client's queries."""
+    return [r for r in rows if r["task"] != "query"] + [r for r in prompt if r["task"] == "query" or r["status"] != "ok"]

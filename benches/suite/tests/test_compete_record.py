@@ -175,7 +175,7 @@ class BothViews(unittest.TestCase):
                     {"queries": [{"id": "q1", "rows": 1, "first_ms": ms, "latencies_ms": [ms]}]}), encoding="utf-8")
                 return 0
 
-            suite.say, suite.host_command, suite.prompt_library = Mock(), client, lambda: root / "library.so"
+            suite.say, suite.host_command, suite.prompt_library = Mock(), client, root / "library.so"
             suite.runtime.direct = lambda server, url: url
             store = SimpleNamespace(**{**dict(
                 result_cache=True, persistent=True, answers_only=False, in_memory=lambda regime: False, lazy=lambda regime: False,

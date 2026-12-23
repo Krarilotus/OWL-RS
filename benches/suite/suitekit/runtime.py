@@ -24,6 +24,7 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -539,6 +540,10 @@ class Runtime:
     def url(self, spec: Spec) -> str:
         return f"http://127.0.0.1:{self.port}"
 
+    def direct(self, server: Server, url: str) -> str | None:
+        """`url` at the server's own address, past any mapped port; None where this host can't reach it."""
+        return url
+
     # --- stores: where a system keeps its data for one run ---
     def new_store(self, name: str) -> str:
         path = self.owned_path(str(self.scratch / name))
@@ -700,6 +705,16 @@ class DockerRuntime(Runtime):
     def alive(self, server):
         out = run_quiet(["docker", "inspect", "-f", "{{.State.Running}}", server.spec.name])
         return out.stdout.strip() == "true"
+
+    def direct(self, server, url):
+        spec = server.spec
+        found = run_quiet(["docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{println .IPAddress}}{{end}}", spec.name])
+        try:
+            address = found.stdout.split()[0]
+            socket.create_connection((address, spec.port), 5).close()
+        except (IndexError, OSError):
+            return None
+        return url.replace(self.url(spec), f"http://{address}:{spec.port}", 1)
 
     def logs(self, server) -> str:
         out = run_quiet(["docker", "logs", server.spec.name])

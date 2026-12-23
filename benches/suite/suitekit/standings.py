@@ -15,6 +15,7 @@ from pathlib import Path
 
 from . import cases as registry
 from .compare import CROSS_SYSTEM_KIND
+from .versus import seen
 from .ledger import PRE_RESET, PRE_RESET_NOTE, load_records, page_date, pre_reset
 
 VERDICTS = ("win", "tie", "loss", "no-verdict")
@@ -99,7 +100,7 @@ def home_turf(records: list[dict], systems: dict, catalog: list[dict]) -> list[s
                 verdicts.append(f"{c['name']}: {'ran (local)' if found else 'not measured'}")
             elif found:
                 e, r = max(found, key=lambda er: str(er[1].get("started", "")))
-                verdicts.append(f"{c['name']}: {e['verdict']} {str(r.get('started', ''))[:10]}"
+                verdicts.append(f"{c['name']}: {e['verdict']}{seen(e)} {str(r.get('started', ''))[:10]}"
                                 + (PRE_RESET if pre_reset(r) else ""))
             else:
                 verdicts.append(f"{c['name']}: not measured")
@@ -130,7 +131,9 @@ def render(records: list[dict], systems: dict, root: Path) -> str:
         "reference systems; a wrong, missing or unchecked answer is never timed), then NRESE's time over the "
         "queries both answered right, as NRESE / contender with its 95 % bootstrap interval (below 1: NRESE "
         "faster). **win**: faster beyond max(10 %, the spread) and 2 ms, the interval below 1; **loss**: the "
-        "other way round; **tie**: neither; **no-verdict**: nothing both answered right. A rule engine's time is its "
+        "other way round; **tie**: neither; **no-verdict**: nothing both answered right. The time is that of a client that "
+        "acknowledges at once; a verdict marked **(plain client)** has only a plain client's times, which can hold waits of "
+        "its connection: it claims no lead and is counted apart. A rule engine's time is its "
         "materialisation (`reason`), timed only where its derived relations' counts passed their checks. Load and memory "
         "(serve peak, with its kind) as the same ratio. A case marked ★ is the contender's home turf "
         "([cases/](cases/README.md) `home_turf`).",
@@ -178,7 +181,9 @@ def render(records: list[dict], systems: dict, root: Path) -> str:
             lines.append(f"| {system} | - | - | - | not measured yet |")
             continue
         def counts(subset):
-            return " / ".join(str(sum(1 for e, _ in subset if e["verdict"] == v)) for v in VERDICTS)
+            plain = sum(1 for e, _ in subset if seen(e))
+            return (" / ".join(str(sum(1 for e, _ in subset if e["verdict"] == v and not seen(e))) for v in VERDICTS)
+                    + (f"; plain client: {plain}" if plain else ""))
         turf = [er for er in rows if er[0].get("home_turf") == system]
         wrong = sum(1 for e, _ in rows if e["answers"] != "ok")
         latest = max(str(r.get("started", ""))[:10] for _, r in rows)
@@ -198,7 +203,7 @@ def render(records: list[dict], systems: dict, root: Path) -> str:
                       if "ratio" in memory and memory.get("kind") == CROSS_SYSTEM_KIND
                       else f"no ratio ({memory.get('kind', 'unknown')})")
             sections.append(f"| {e['case']}{star} | {e.get('semantics', '-')} | {e['answers']} | {e.get('timed', '-')} | "
-                            f"{cell_time(e)} | **{e['verdict']}** | {cell_load(e)} | {memory} | "
+                            f"{cell_time(e)} | **{e['verdict']}**{seen(e)} | {cell_load(e)} | {memory} | "
                             f"[{r['id']}](runs/{r['id']}.toml) ({r.get('host', '?')}, {str(r.get('commit', '?'))[:7]})"
                             f"{' ' + PRE_RESET if pre_reset(r) else ''} |")
     catalog = registry.load(root / "benches" / "cases") if (root / "benches" / "cases").is_dir() else []

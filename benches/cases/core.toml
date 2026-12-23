@@ -1726,7 +1726,6 @@ check = { "bag.near" = "4f2d9aecdf335b07", "bag.far" = "4f2d9aecdf335b07", "bag.
 route = {}
 cap_gb = 6
 systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]
-not_run = { "qlever:plain" = "its small answers wait on a reused connection, and both ways of measuring that are not yet there" }
 args = ["--runs", "10"]
 est_min = 1
 pinned = "the generator's own search (perf_lab generate, path_ends), and Oxigraph's answers on the same file"
@@ -1743,7 +1742,6 @@ check = { "q.team100.value" = "expect.reached_by_team100", "q.team4000.value" = 
 route = {}
 cap_gb = 6
 systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]
-not_run = { "qlever:plain" = "its small answers wait on a reused connection, and both ways of measuring that are not yet there" }
 args = ["--runs", "3"]
 est_min = 3
 pinned = "the generator's own search, and Oxigraph's answers on the same file"
@@ -2082,7 +2080,6 @@ check = { "q.name.rows" = 1 }
 route = {}
 cap_gb = 6
 systems = ["virtuoso:plain", "qlever:plain", "oxigraph:plain", "jena:plain"]
-not_run = { "qlever:plain" = "its small answers wait on a reused connection, and both ways of measuring that are not yet there" }
 home_turf = "virtuoso"
 
 # --- services ----------------------------------------------------------------------------------
@@ -2844,7 +2841,6 @@ route = {}
 cap_gb = 6
 systems = ["qlever:plain", "virtuoso:plain", "oxigraph:plain", "jena:plain"]
 tracks = { defaults = { QLEVER_SIMULTANEOUS_QUERIES = "1", VIRTUOSO_SERVER_THREADS = "10" }, best = { QLEVER_SIMULTANEOUS_QUERIES = "16" } }
-not_run = { "qlever:plain" = "its small answers wait on a reused connection, and both ways of measuring that are not yet there" }
 home_turf = "qlever"
 
 [[case]]
