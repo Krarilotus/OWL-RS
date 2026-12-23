@@ -1,2 +1,2 @@
-large-file-lines	+133	each write route tells what it did where it ends, and the writer slot refuses where it is taken; both places are in these files, and the shared record, the ticket and the error text are in small ones
+large-file-lines	+143	each write route tells what it did where it ends, a change of the rules only after its way back, and the writer slot refuses where it is taken; those places are in these files, and the shared record, the ticket and the error text are in small ones
 lint-exceptions	+3	the three named callers of the writer slot that a log which takes no more writes doesn't refuse: rules, the OWL 2 DL mode and the query setting change the served record in memory alone
