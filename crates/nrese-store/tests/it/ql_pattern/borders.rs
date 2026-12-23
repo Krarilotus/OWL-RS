@@ -22,6 +22,16 @@ const READ: &str =
 /// A label with a path to itself that `:n` takes twice, once by each alternative.
 const TWICE: &str = "?x :p _:m . _:m (:q*|:t*) _:m . FILTER(?x = :b)";
 
+/// `text`'s answer with `client` for its endpoints.
+fn asked(text: &str, client: Arc<dyn ServiceClient>) -> Result<Answer, String> {
+    let options = QueryOptions {
+        ql: ql(true),
+        services: Some(Services(client)),
+        ..QueryOptions::default()
+    };
+    evaluate(&world().data.snapshot(), &parse(text).unwrap(), &options)
+}
+
 fn world() -> World {
     World::new(&format!("{}{DATA}", restrictions(AXIOMS)), AXIOMS)
 }
@@ -140,13 +150,8 @@ fn a_bind_whose_variable_is_shared_gives_the_value_of_its_place() {
 #[test]
 fn a_bind_a_service_reads_sends_the_value_of_its_place() {
     let endpoint = Arc::new(Endpoint(Mutex::new(Vec::new())));
-    let options = QueryOptions {
-        ql: ql(true),
-        services: Some(Services(endpoint.clone() as Arc<dyn ServiceClient>)),
-        ..QueryOptions::default()
-    };
     let text = format!("SELECT ?v WHERE {{ {READ} SERVICE <http://r/> {{ ?k :mark ?z }} }}");
-    let _ = evaluate(&world().data.snapshot(), &parse(&text).unwrap(), &options);
+    let _ = asked(&text, endpoint.clone());
     let sent = endpoint.0.lock().unwrap().join(" | ");
     assert!(sent.contains("<http://e/none>"), "{sent}");
     assert!(!sent.contains("<http://e/o"), "{sent}");
@@ -229,6 +234,13 @@ fn the_copies_a_path_gives_stay_where_they_count() {
                 {{ SELECT ?x WHERE {{ {some} }} ORDER BY ?x LIMIT 2 }} }}"
             ),
             "(:b)",
+        ),
+        (
+            format!(
+                "SELECT ?y WHERE {{ VALUES ?y {{ 1 }} FILTER EXISTS {{
+                {{ SELECT ?x WHERE {{ {TWICE} }} OFFSET 1 }} }} }}"
+            ),
+            "(1)",
         ),
     ];
     let wrong = wrong(&cases);
@@ -327,4 +339,76 @@ fn a_path_before_a_draw_that_is_read_stays() {
             "{route}: {got:?}"
         );
     }
+}
+
+/// Spec (SPARQL 1.1 Federated Query §2.4, §4): a call whose endpoint is a variable goes to what the
+/// variable is bound to at its place, here to nothing: an error, or with `SILENT` one solution. That
+/// nobody reads what the `BIND` gives makes no call of it.
+#[test]
+fn a_bind_that_calls_an_endpoint_nobody_reads_stays_in_its_place() {
+    for (silent, rows) in [("", None), ("SILENT", Some("(:o1 :b)"))] {
+        let endpoint = Arc::new(Endpoint(Mutex::new(Vec::new())));
+        let text = format!(
+            "SELECT ?x ?to WHERE {{ ?x :t _:m .
+            BIND(EXISTS {{ SERVICE {silent} ?to {{ ?x :check ?z }} }} AS ?unread)
+            _:m :q ?to . {REWRITTEN} }}"
+        );
+        let got = asked(&text, endpoint.clone()).ok().map(|got| got.short());
+        let sent = endpoint.0.lock().unwrap().clone();
+        assert!(sent.is_empty(), "{silent}: {sent:?}, {got:?}");
+        let got = got.as_ref().and_then(|got| got.split_once("rows: "));
+        assert_eq!(got.map(|got| got.1), rows, "{silent}");
+    }
+}
+
+/// An endpoint that answers one row to every call but the first, which gets none.
+struct SecondCall(Mutex<usize>);
+
+impl ServiceClient for SecondCall {
+    fn select(
+        &self,
+        _: &str,
+        _: &str,
+        _: ServiceCall<'_>,
+    ) -> Result<ServiceResults, QueryEvaluationError> {
+        let mut calls = self.0.lock().unwrap();
+        *calls += 1;
+        let rows = vec![vec![Some(Term::from(nrese_rdf::Literal::from(1)))]];
+        Ok(ServiceResults {
+            variables: vec![Variable::new("z").unwrap()],
+            rows: if *calls > 1 { rows } else { vec![] },
+        })
+    }
+}
+
+/// Spec (SPARQL 1.1 §17.4.5.1, §18.5): `RAND()` is evaluated for each solution, a copy too. So an
+/// `EXISTS` holds if one of two copies passes a drawing filter: three times in four, not two.
+#[test]
+fn the_copies_a_path_gives_stay_where_each_draws() {
+    let ones: String = (0..2000).map(|i| format!("{i} ")).collect();
+    let of = |ones: &str, drawn: &str| {
+        format!(
+            "SELECT ?i WHERE {{ VALUES ?i {{ {ones} }} {REWRITTEN}
+            FILTER EXISTS {{ :b :p _:m . _:m (:q*|:t*) _:m . {drawn} }} }}"
+        )
+    };
+    let mut wrong = Vec::new();
+    for drawn in [
+        "FILTER(RAND() < 0.5)",
+        "BIND(RAND() AS ?u) FILTER(?u < 0.5)",
+        "OPTIONAL { :b :t ?c FILTER(RAND() < 0.5) } FILTER(BOUND(?c))",
+    ] {
+        for (route, got) in world().routes(&of(&ones, drawn), true) {
+            let rows = got.unwrap().rows.len();
+            if !(1350..1650).contains(&rows) {
+                wrong.push(format!("{route}: {rows} of 2000: {drawn}"));
+            }
+        }
+    }
+    let call = "LATERAL { SERVICE <http://r/> { :b :check ?z } BIND(RAND() AS ?u) }";
+    let got = asked(&of("1", call), Arc::new(SecondCall(Mutex::new(0)))).unwrap();
+    if got.rows.len() != 1 {
+        wrong.push(format!("{got:?}: {call}"));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
