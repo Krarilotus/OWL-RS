@@ -52,6 +52,8 @@ pub(crate) use pushdown::{certain, per_solution};
 #[cfg(test)]
 mod budget_tests;
 #[cfg(test)]
+mod column_read_tests;
+#[cfg(test)]
 mod graph_scope_tests;
 #[cfg(test)]
 mod graph_tests;
@@ -208,6 +210,15 @@ impl From<NativeError> for QueryEvaluationError {
             NativeError::Unsupported(what) => QueryEvaluationError::Unsupported(what),
             NativeError::Evaluation(error) => error,
         }
+    }
+}
+
+/// The error of a read or an operator's parts ended without their output.
+fn part_stopped(stop: PartStop) -> QueryEvaluationError {
+    match stop {
+        PartStop::Refused(refused) => QueryEvaluationError::MemoryLimit(refused),
+        PartStop::Cancelled => QueryEvaluationError::Cancelled,
+        PartStop::Other(never) => match never {},
     }
 }
 
@@ -2058,6 +2069,12 @@ impl<'a> Context<'a> {
             .cancellation
             .as_ref()
             .map_or(Ok(()), CancellationToken::check)?)
+    }
+
+    /// The query's cancellation, as a column read asks it.
+    fn read_stop(&self) -> impl Fn() -> bool + Sync + '_ {
+        let token = self.cancellation.as_ref();
+        move || token.is_some_and(CancellationToken::is_cancelled)
     }
 
     /// Fails a request that would build a triple term past the ceiling
@@ -4717,9 +4734,12 @@ impl<'a> Context<'a> {
             scan.permutation_for(Some(v)),
             &[position],
             optional,
+            &self.read_stop(),
         );
         let (mut columns, held) = match decoded {
             Ok(Some(columns)) => columns.into_parts(),
+            // Cancelled too: the orderer asks before it plans, and ends the query
+            // ([`Self::with_sets`]).
             Ok(None) | Err(_) => return None,
         };
         Some(List {
@@ -5227,7 +5247,7 @@ impl<'a> Context<'a> {
         let permutation = scan.permutation_for(sort_var);
         let vars = scan.vars();
         let merged = scan.merged();
-        // One run, no deletions, nothing to merge: whole columns, decoded a block at a time.
+        // Matches in one run, none deleted: whole columns, decoded a block at a time.
         if most.is_none() && !merged && !scan.repeats_variable() {
             let mut components = [0usize; 4];
             let mut n_components = 0usize;
@@ -5247,8 +5267,9 @@ impl<'a> Context<'a> {
                     permutation,
                     &components[..n_components],
                     &self.budget,
+                    &self.read_stop(),
                 )
-                .map_err(QueryEvaluationError::MemoryLimit)?
+                .map_err(part_stopped)?
             {
                 #[cfg(test)]
                 SCAN_READS.set(SCAN_READS.get() + 1);
@@ -5448,8 +5469,9 @@ impl<'a> Context<'a> {
                     high,
                     &columns,
                     &self.budget,
+                    &self.read_stop(),
                 )
-                .map_err(memory)?
+                .map_err(part_stopped)?
             {
                 out.extend(decoded.columns()).map_err(memory)?;
                 continue;
@@ -6230,11 +6252,7 @@ impl<'a> Context<'a> {
             // Refused, the part's charge goes with `kept`.
             Ok((out?, kept.results()))
         });
-        let parts = parts.map_err(|stop: PartStop| match stop {
-            PartStop::Refused(refused) => QueryEvaluationError::MemoryLimit(refused),
-            PartStop::Cancelled => QueryEvaluationError::Cancelled,
-            PartStop::Other(never) => match never {},
-        })?;
+        let parts = parts.map_err(part_stopped)?;
         let (mut out, mut charges) = (
             Vec::with_capacity(members.len()),
             Vec::with_capacity(parts.len()),
