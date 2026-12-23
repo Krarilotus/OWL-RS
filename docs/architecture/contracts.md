@@ -229,8 +229,8 @@ classify formatted error strings. Transport ownership follows [ARCHITECTURE.md](
 Known bypasses:
 
 - `crates/nrese-server/src/http/mutation.rs:46`: Repeats query adapter's memory/forbidden/request/server classification.
-- `crates/nrese-server/src/http/rdf4j.rs:259`: Namespace-change adapter maps every store error to internal.
-- `crates/nrese-server/src/http/rdf4j.rs:264`: Separate read adapter recognizes only forbidden versus internal.
+- `crates/nrese-server/src/http/rdf4j.rs:174`: Namespace-change adapter repeats the memory/request/internal split.
+- `crates/nrese-server/src/http/rdf4j.rs:185`: Separate read adapter recognizes only forbidden versus internal.
 - `crates/nrese-server/src/http/admin_dataset.rs:207`: Backup adapter maps all errors to internal.
 - `crates/nrese-server/src/http/shacl.rs:122`: Hand-selects evaluation errors for query mapper, then repeats request/internal split.
 

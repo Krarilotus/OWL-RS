@@ -238,7 +238,8 @@ fn a_conclusions_blank_node_is_its_own() {
 }
 
 /// Admission of a conclusion with a shared data-range DAG must return within
-/// the watchdog even when the request deadline withholds a decision.
+/// the watchdog even when the request deadline withholds a decision: not entailed, or
+/// unknown for its time limit.
 #[test]
 fn admitting_a_shared_expression_dag_stays_within_the_deadline() {
     use std::fmt::Write;
@@ -274,6 +275,9 @@ fn admitting_a_shared_expression_dag_stays_within_the_deadline() {
         !matches!(&result.answer, Entailed::Unknown(why) if !why.contains("time") && !why.contains("dl.timeout")),
         "{result:?}"
     );
+    // `_:r1` is `xsd:integer` and its complement: no value is in it, nor in any `_:ri`. The
+    // premise says nothing of `:d`: with a value of `:d` for `:a`, it holds and the range not.
+    assert!(!matches!(result.answer, Entailed::Yes), "{result:?}");
 }
 
 /// Structural Specification §3.1: an out-of-position reserved name in the
