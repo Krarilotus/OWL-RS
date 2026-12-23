@@ -1958,6 +1958,53 @@ mod churn_tests {
     }
 }
 
+/// The shapes `churn` writes for the cases that commit to them.
+#[cfg(test)]
+mod gate_shapes_tests {
+    /// Spec: one active shape is on people of the data in either file. Beside it stand `active` - 1
+    /// active ones that check nothing, or `inactive` ones on the same people, switched off. Without
+    /// the parameters no such file is written, and the data is the same.
+    #[test]
+    fn one_shape_checks_people_and_the_others_are_idle_or_switched_off() {
+        let path =
+            std::env::temp_dir().join(format!("nrese-gate-shapes-{}.nt", std::process::id()));
+        let path = path.to_string_lossy().into_owned();
+        let written = |more: &[&str]| {
+            let args = ["churn", &path, "people=3", "changes=0"];
+            let args: Vec<String> = args.iter().chain(more).map(|&a| a.to_owned()).collect();
+            super::main(&args).expect("written");
+            ["", ".active.ttl", ".inactive.ttl", ".commits.ru"].map(|end| {
+                let text = std::fs::read_to_string(format!("{path}{end}")).ok();
+                let _ = std::fs::remove_file(format!("{path}{end}"));
+                text
+            })
+        };
+        let [plain, none, neither, _] = written(&[]);
+        assert_eq!((none, neither), (None, None));
+        let [data, active, inactive, _] = written(&["active=4", "inactive=5"]);
+        assert_eq!(data, plain);
+        let checks = |shapes: Option<String>| {
+            let shapes = shapes.expect("the shapes written");
+            let shapes = shapes
+                .lines()
+                .filter(|line| line.contains("a sh:NodeShape"));
+            let mut kinds = [0; 3];
+            for shape in shapes {
+                let on_people = shape.contains("sh:targetClass e:GraduateStudent ");
+                let kind = match (on_people, shape.contains("sh:deactivated true")) {
+                    (true, false) => 0,
+                    (false, false) => 1,
+                    (_, true) => 2,
+                };
+                kinds[kind] += 1;
+            }
+            kinds
+        };
+        assert_eq!(checks(active), [1, 3, 0]);
+        assert_eq!(checks(inactive), [1, 0, 5]);
+    }
+}
+
 /// What the path cases rely on in `social ... paths=1`, searched for in the file it writes.
 #[cfg(test)]
 mod path_ends_tests {
