@@ -3619,6 +3619,16 @@ impl StoreService {
         command: &MutationCommand,
         requester: &crate::Requester,
     ) -> StoreResult<MutationCommitReport> {
+        let publication = RecordPublication::default();
+        publication.told(self.apply_ungated_noted(command, requester, &publication))
+    }
+
+    fn apply_ungated_noted(
+        &self,
+        command: &MutationCommand,
+        requester: &crate::Requester,
+        publication: &RecordPublication,
+    ) -> StoreResult<MutationCommitReport> {
         self.refuse_on_replica()?;
         let mut tx = self.engine.try_transaction()?;
         let receipt = self.ungated_receipt();
@@ -3632,6 +3642,7 @@ impl StoreService {
         if let Some(withheld) = withheld {
             tx.vouch(withheld);
         }
+        tx.note_publication(publication.note(receipt));
         let summary = tx.commit()?;
         #[cfg(test)]
         hooks::run(&hooks::AFTER_WRITE_PUBLICATION);

@@ -213,6 +213,12 @@ impl StoreError {
         }
     }
 
+    /// Whether what met this may be stored though it isn't served: only opening the store again
+    /// tells.
+    pub fn is_unsettled(&self) -> bool {
+        matches!(self, Self::Engine(EngineError::CommitUnsettled { .. }))
+    }
+
     /// For a load that is installed but whose quarantine record couldn't be kept: its
     /// revision and why.
     pub fn unkept_quarantine(&self) -> Option<(u64, &crate::quarantine::QuarantineCommitError)> {
