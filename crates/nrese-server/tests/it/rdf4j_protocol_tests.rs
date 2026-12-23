@@ -11,13 +11,13 @@ use nrese_reasoner::ReasonerConfig;
 use nrese_server::policy::PolicyConfig;
 use nrese_store::StoreConfig;
 
-const REPO: &str = "/repositories/nrese";
+pub(crate) const REPO: &str = "/repositories/nrese";
 
 fn encode(pairs: &[(&str, &str)]) -> String {
     serde_urlencoded::to_string(pairs).unwrap()
 }
 
-async fn send(
+pub(crate) async fn send(
     app: &Router,
     method: Method,
     uri: &str,

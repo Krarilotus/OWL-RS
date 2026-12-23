@@ -48,6 +48,8 @@
 #                                  deny.toml changed, as push has them. Its pass is its own tier's (scripts/lib/gate-key.sh):
 #                                  it never stands for a push pass, lands nothing, and says nothing
 #                                  of the crates depending on them.
+#                                  Before push and quick, here: a guarded count that grew needs its
+#                                  reason in the change (scripts/ratchet.py).
 #        scripts/check.sh windows [COMMIT]
 #                                  the merge check's Windows part, on the fleet only
 #                                  (scripts/lib/fleet-gate.sh windows): COMMIT (default HEAD)
@@ -641,6 +643,19 @@ private_terms() {
   python scripts/lib/private_terms.py "$@"
 }
 
+# A guarded count that grew needs its reason in the same change (scripts/ratchet.py): asked on the submitting
+# machine, which has the history, before a remembered pass, which knows no base. A landing is a push with a landing
+# ref and a given base; leads run a package's tier with the ref alone. Never push_base: by hand that is the upstream.
+ratchet() {
+  local -a landing=()
+  # shellcheck source=lib/gate-key.sh
+  . scripts/lib/gate-key.sh
+  if [ "$mode" = push ] && [ -n "${NRESE_PUSH_BASE:-}" ] && landing_ref "${NRESE_PUSH_REF:-}"; then
+    landing=(--landing "$NRESE_PUSH_BASE")
+  fi
+  python scripts/ratchet.py "$push_commit" "${landing[@]}"
+}
+
 # The steps for files outside the Rust workspace: the guards, then what tests them.
 side_steps() {
   local files=("$@")
@@ -892,6 +907,7 @@ if [ "$mode" = push ] && [ -z "${NRESE_ON_BUILD_HOST:-}" ]; then
       --remote "${NRESE_PUSH_REMOTE:-}"
     exit $?
   fi
+  ratchet || exit $?
 fi
 # The quick check checks one commit too (NRESE_PUSH_COMMIT, else HEAD), on its branch's files: from
 # NRESE_PUSH_BASE, else from where it left origin's refactor/engine-v2, never from its upstream: a
@@ -901,6 +917,7 @@ if [ "$mode" = quick ] && [ -z "${NRESE_ON_BUILD_HOST:-}" ]; then
     || { echo "no commit ${NRESE_PUSH_COMMIT:-HEAD} to check" >&2; exit 2; }
   push_base=${NRESE_PUSH_BASE:-$(git merge-base "$push_commit" refs/remotes/origin/refactor/engine-v2 2> /dev/null)}
   [ -n "$push_base" ] || { echo "no base for the branch: no origin/refactor/engine-v2 (fetch it)" >&2; exit 2; }
+  ratchet || exit $?
   # Its job runs the commit's own gate-job.sh: one from before its quick mode (its entries under the
   # cache's quick/, out of every older sweep) would run push's in its place, or have them swept.
   git show "$push_commit:scripts/lib/gate-job.sh" 2> /dev/null | grep -qF 'home=$cache/quick' \

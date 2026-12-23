@@ -34,7 +34,10 @@ use axum::body::Bytes;
 use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use nrese_rdf::{GraphName, Literal, Term};
+use nrese_rdf::vocab::xsd;
+use nrese_rdf::{GraphName, Literal, NamedNode, Term, Variable};
+use nrese_sparql_results::{QueryResultsFormat, QueryResultsSerializer};
+use nrese_xsd::owl::text::is_xml_char;
 
 use crate::access::AccessView;
 use nrese_store::{
@@ -165,9 +168,13 @@ pub(crate) fn update(
     Ok(request)
 }
 
-/// A store error of a namespace change: the store's fault, or a memory stop as it is
-/// answered on every route ([`crate::http::sparql::memory_stopped`]).
-fn store_error(error: nrese_store::StoreError) -> ApiError {
+/// A store error of a namespace change: 400 for a prefix or namespace it refuses, else the
+/// store's fault, or a memory stop as it is answered on every route
+/// ([`crate::http::sparql::memory_stopped`]).
+pub(crate) fn store_error(error: nrese_store::StoreError) -> ApiError {
+    if error.is_request_error() {
+        return ApiError::bad_request(error.to_string());
+    }
     crate::http::sparql::memory_stopped(&error)
         .unwrap_or_else(|| ApiError::internal(error.to_string()))
 }
@@ -214,94 +221,44 @@ pub(crate) async fn commit(state: &AppState, ops: StatementOps, access: &AccessV
 
 type Ended = Result<HeaderMap, ApiError>;
 
-/// A table of terms as SPARQL results, JSON unless the client prefers XML.
-fn table(headers: &HeaderMap, vars: &[&str], rows: Vec<Vec<Option<Term>>>) -> Response {
+/// A table of terms as SPARQL results, JSON unless the client prefers XML. A character XML
+/// 1.0 can't carry (in a title, prefix or namespace stored before they were refused) is
+/// U+FFFD in the XML form, so that one such value doesn't cost the client the list.
+fn table(
+    headers: &HeaderMap,
+    vars: &[&str],
+    mut rows: Vec<Vec<Option<Term>>>,
+) -> Result<Response, ApiError> {
     let accept = accept_header_value(headers).unwrap_or_default();
     let xml = accept.contains("sparql-results+xml") && !accept.contains("sparql-results+json");
+    let format = match xml {
+        true => QueryResultsFormat::Xml,
+        false => QueryResultsFormat::Json,
+    };
     if xml {
-        let mut out = String::from(
-            "<?xml version=\"1.0\"?>\n<sparql xmlns=\"http://www.w3.org/2005/sparql-results#\">\n<head>",
-        );
-        for var in vars {
-            out.push_str(&format!("<variable name=\"{var}\"/>"));
-        }
-        out.push_str("</head>\n<results>\n");
-        for row in rows {
-            out.push_str("<result>");
-            for (var, value) in vars.iter().zip(row) {
-                let Some(value) = value else { continue };
-                out.push_str(&format!("<binding name=\"{var}\">"));
-                out.push_str(&match value {
-                    Term::NamedNode(n) => format!("<uri>{}</uri>", xml_escape(n.as_str())),
-                    Term::BlankNode(b) => format!("<bnode>{}</bnode>", xml_escape(b.as_str())),
-                    Term::Literal(l) => match (l.language(), l.datatype().as_str()) {
-                        (Some(language), _) => format!(
-                            "<literal xml:lang=\"{}\">{}</literal>",
-                            xml_escape(language),
-                            xml_escape(l.value())
-                        ),
-                        (None, "http://www.w3.org/2001/XMLSchema#string") => {
-                            format!("<literal>{}</literal>", xml_escape(l.value()))
-                        }
-                        (None, datatype) => format!(
-                            "<literal datatype=\"{}\">{}</literal>",
-                            xml_escape(datatype),
-                            xml_escape(l.value())
-                        ),
-                    },
-                    other => format!("<literal>{}</literal>", xml_escape(&other.to_string())),
-                });
-                out.push_str("</binding>");
+        let carried = |text: &str| text.replace(|c: char| !is_xml_char(c), "\u{FFFD}");
+        for term in rows.iter_mut().flatten().flatten() {
+            match term {
+                Term::Literal(l) if l.datatype() == xsd::STRING => {
+                    *term = Literal::new_simple_literal(carried(l.value())).into();
+                }
+                Term::NamedNode(n) => *term = NamedNode::new_unchecked(carried(n.as_str())).into(),
+                _ => {}
             }
-            out.push_str("</result>\n");
         }
-        out.push_str("</results>\n</sparql>\n");
-        return (
-            [(header::CONTENT_TYPE, "application/sparql-results+xml")],
-            out,
-        )
-            .into_response();
     }
-    let bindings: Vec<serde_json::Value> = rows
-        .into_iter()
-        .map(|row| {
-            let mut binding = serde_json::Map::new();
-            for (var, value) in vars.iter().zip(row) {
-                let Some(value) = value else { continue };
-                let json = match value {
-                    Term::NamedNode(n) => serde_json::json!({"type": "uri", "value": n.as_str()}),
-                    Term::BlankNode(b) => serde_json::json!({"type": "bnode", "value": b.as_str()}),
-                    Term::Literal(l) => match (l.language(), l.datatype().as_str()) {
-                        (Some(language), _) => serde_json::json!(
-                            {"type": "literal", "value": l.value(), "xml:lang": language}
-                        ),
-                        (None, "http://www.w3.org/2001/XMLSchema#string") => {
-                            serde_json::json!({"type": "literal", "value": l.value()})
-                        }
-                        (None, datatype) => serde_json::json!(
-                            {"type": "literal", "value": l.value(), "datatype": datatype}
-                        ),
-                    },
-                    other => serde_json::json!({"type": "literal", "value": other.to_string()}),
-                };
-                binding.insert((*var).to_owned(), json);
-            }
-            serde_json::Value::Object(binding)
-        })
-        .collect();
-    let document = serde_json::json!({"head": {"vars": vars}, "results": {"bindings": bindings}});
-    (
-        [(header::CONTENT_TYPE, "application/sparql-results+json")],
-        document.to_string(),
-    )
-        .into_response()
-}
-
-fn xml_escape(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
+    let write = || {
+        let variables = vars.iter().map(|&var| Variable::new_unchecked(var));
+        let mut out = QueryResultsSerializer::from_format(format)
+            .serialize_solutions_to_writer(Vec::new(), variables.collect())?;
+        for row in &rows {
+            let row: Vec<_> = row.iter().map(|v| v.as_ref().map(Term::as_ref)).collect();
+            out.serialize_row(&row)?;
+        }
+        out.finish()
+    };
+    let document = write().map_err(|error| ApiError::internal(error.to_string()))?;
+    Ok(([(header::CONTENT_TYPE, format.media_type())], document).into_response())
 }
 
 fn literal(text: impl Into<String>) -> Option<Term> {
@@ -334,11 +291,11 @@ pub async fn repositories(
             ]
         })
         .collect();
-    Ok(table(
+    table(
         &headers,
         &["uri", "id", "title", "readable", "writable"],
         rows,
-    ))
+    )
 }
 
 /// Creates repository `id` (`PUT /repositories/{id}`) with the settings of the
@@ -621,7 +578,7 @@ pub async fn contexts_get(
         .into_iter()
         .map(|graph| vec![Some(graph)])
         .collect();
-    Ok(table(&headers, &["contextID"], rows))
+    table(&headers, &["contextID"], rows)
 }
 
 pub async fn namespaces_get(
@@ -639,7 +596,7 @@ pub async fn namespaces_get(
         .iter()
         .map(|(prefix, iri)| vec![literal(prefix.as_str()), literal(iri.as_str())])
         .collect();
-    Ok(table(&headers, &["prefix", "namespace"], rows))
+    table(&headers, &["prefix", "namespace"], rows)
 }
 
 pub async fn namespaces_delete(
@@ -675,16 +632,11 @@ pub async fn namespace_put(
     guard::enforce_update_write(&state, &authenticated).await?;
     let state = state.for_repository(&id)?;
     let iri = std::str::from_utf8(&body)
-        .map_err(|_| ApiError::bad_request("the namespace must be UTF-8"))?
-        .trim()
-        .to_owned();
-    if iri.is_empty() {
-        return Err(ApiError::bad_request("the namespace is empty"));
-    }
+        .map_err(|_| ApiError::bad_request("the namespace must be UTF-8"))?;
     state
         .store()
         .namespaces()
-        .set(&prefix, &iri)
+        .set(&prefix, iri)
         .map_err(store_error)?;
     Ok(StatusCode::NO_CONTENT)
 }

@@ -188,6 +188,7 @@ pub fn measure(
     let follower_dir = root.path().join("follower");
     nrese_store::restore_image(&image, &follower_dir)?;
     let follower = StoreService::new(StoreConfig {
+        replica: true,
         wal_archive: false,
         ..on(follower_dir)
     })?;

@@ -17,6 +17,15 @@
 //! - `limited`: a resource limit: two sets that together combine more patterns and
 //!   language ranges than one set of values does (`MAX_PATTERNS`), each kind of text
 //!   apart.
+//!
+//! The data domain holds the map's values and may hold others (*OWL 2 Direct Semantics*
+//! §2.2: `rdfs:Literal` is the whole domain, each datatype a part of it). The sets hold the
+//! map's values only, so beside them a range says whether it may hold values outside the map
+//! (`foreign_over`) and whether it holds every such value (`foreign_under`): a datatype of
+//! the map holds none, `rdfs:Literal` all, a complement those its operand doesn't certainly
+//! hold, and a datatype outside the map, or an enumeration of a literal of one, may hold some.
+//! So a range with no value of the map may still have values, and one that holds every value
+//! of the map may still miss a value outside it.
 
 use std::collections::HashMap;
 
@@ -36,6 +45,11 @@ pub struct Eval {
     pub approximate: Option<String>,
     /// Why it isn't exact, if a resource limit is.
     pub limited: Option<String>,
+    /// Beside `over`: whether it may hold values outside the map (another map's, which a
+    /// datatype outside this one may have).
+    pub foreign_over: bool,
+    /// Beside `under`: whether it holds every value outside the map.
+    pub foreign_under: bool,
 }
 
 /// Why two sets aren't combined.
@@ -49,15 +63,29 @@ impl Eval {
             over: set,
             approximate: None,
             limited: None,
+            foreign_over: false,
+            foreign_under: false,
         }
     }
 
+    /// `rdfs:Literal`: every value, under every map.
+    fn every_value() -> Self {
+        Self {
+            foreign_over: true,
+            foreign_under: true,
+            ..Self::exact(ValueSet::all())
+        }
+    }
+
+    /// Nothing known: every value of the map at most, and values outside it, none certainly.
     fn unknown(why: String) -> Self {
         Self {
             over: ValueSet::all(),
             under: ValueSet::empty(),
             approximate: Some(why),
             limited: None,
+            foreign_over: true,
+            foreign_under: false,
         }
     }
 
@@ -83,6 +111,8 @@ impl Eval {
                 under: ValueSet::empty(),
                 approximate,
                 limited: Some(TOO_MANY_PATTERNS.into()),
+                foreign_over: self.foreign_over,
+                foreign_under: false,
             };
         }
         Self {
@@ -90,6 +120,8 @@ impl Eval {
             under: self.under.intersection(&other.under),
             approximate,
             limited,
+            foreign_over: self.foreign_over && other.foreign_over,
+            foreign_under: self.foreign_under && other.foreign_under,
         }
     }
 
@@ -106,6 +138,8 @@ impl Eval {
                 under: self.under,
                 approximate,
                 limited: Some(TOO_MANY_PATTERNS.into()),
+                foreign_over: true,
+                foreign_under: self.foreign_under,
             };
         }
         Self {
@@ -113,16 +147,33 @@ impl Eval {
             under: self.under.union(&other.under),
             approximate,
             limited,
+            foreign_over: self.foreign_over || other.foreign_over,
+            foreign_under: self.foreign_under || other.foreign_under,
         }
     }
 
+    /// The complement: what this one certainly holds, it certainly doesn't, and the other
+    /// way round, outside the map as within it.
     pub fn not(&self) -> Self {
         Self {
             over: self.under.complement(),
             under: self.over.complement(),
             approximate: self.approximate.clone(),
             limited: self.limited.clone(),
+            foreign_over: !self.foreign_under,
+            foreign_under: !self.foreign_over,
         }
+    }
+
+    /// Whether it has no value under any map: none of the map's, and none outside it.
+    pub fn is_empty(&self) -> bool {
+        self.over.is_empty() && !self.foreign_over
+    }
+
+    /// Whether it holds every value under every map: all of the map's, and every value
+    /// outside it.
+    pub fn holds_every_value(&self) -> bool {
+        self.foreign_under && self.under.complement().is_empty()
     }
 }
 
@@ -245,6 +296,14 @@ impl Ranges {
         })
     }
 
+    /// Whether the literal `term` has a datatype of the OWL 2 datatype map, so that a value
+    /// it has is one of the map's (a literal the source doesn't describe: no).
+    fn of_the_map(&self, term: Term) -> bool {
+        (self.data.literals.get(&term))
+            .and_then(|literal| literal.datatype.as_deref())
+            .is_some_and(|iri| Datatype::from_iri(iri).is_some())
+    }
+
     fn datatype(&self, term: Term) -> Result<Datatype, String> {
         let iri = self
             .data
@@ -281,7 +340,7 @@ impl Ranges {
                 Some(e.clone())
             } else {
                 let found = match self.get(next).clone() {
-                    DataRange::Literal => Some(Eval::exact(ValueSet::all())),
+                    DataRange::Literal => Some(Eval::every_value()),
                     DataRange::Datatype(t) => match self.definitions.get(&t) {
                         Some(_) if definitions.contains(&t) => {
                             Some(Eval::unknown("a cyclic datatype definition".into()))
@@ -293,12 +352,13 @@ impl Ranges {
                             continue 'compute;
                         }
                         None => Some(match self.datatype(t) {
+                            Ok(Datatype::Literal) => Eval::every_value(),
                             Ok(d) => Eval::exact(ValueSet::of(d)),
                             Err(why) => Eval::unknown(why),
                         }),
                     },
                     DataRange::And(xs) => {
-                        let all = Eval::exact(ValueSet::all());
+                        let all = Eval::every_value();
                         waiting.push((next, Waiting::And(all, xs.into_iter())));
                         None
                     }
@@ -315,11 +375,15 @@ impl Ranges {
                     DataRange::OneOf(literals) => {
                         let mut values = Vec::with_capacity(literals.len());
                         let mut approximate = None;
+                        // Only a literal of a datatype outside the map may be a value outside
+                        // it; a value of the map's that isn't represented here is still the map's.
+                        let mut foreign = false;
                         for l in literals {
                             poll.tick(1)?;
                             match self.value(l) {
                                 Ok(v) => values.push(v),
                                 Err(why) => {
+                                    foreign |= !self.of_the_map(l);
                                     approximate.get_or_insert(why);
                                 }
                             }
@@ -329,6 +393,7 @@ impl Ranges {
                             None => Eval::exact(under),
                             Some(why) => Eval {
                                 under,
+                                foreign_over: foreign,
                                 ..Eval::unknown(why)
                             },
                         })

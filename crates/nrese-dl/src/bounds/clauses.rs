@@ -181,8 +181,10 @@ impl<A> Compiler<'_, A> {
                     range,
                     var,
                 } => {
-                    if self.ranges.eval(*range).over.is_empty() {
-                        // `≥ n` (n ≥ 1) over no values: a false disjunct.
+                    if self.ranges.eval(*range).is_empty() {
+                        // `≥ n` (n ≥ 1) over no values, of the map's or outside it: a false
+                        // disjunct. A range with no value of the map may hold values outside
+                        // it, which a model can give (`∃p.¬(every datatype of the map)`).
                         false_atoms += 1;
                         continue;
                     }
@@ -193,6 +195,19 @@ impl<A> Compiler<'_, A> {
                         for &axiom in sources.iter().flatten() {
                             self.program.incomplete.push((axiom, INVENTED_VALUE));
                         }
+                    }
+                    if skolem
+                        && !self
+                            .ranges
+                            .eval(*range)
+                            .under
+                            .count()
+                            .at_least(u64::from(*n))
+                    {
+                        // A model may have to give it values outside the map. A range sure to
+                        // hold n values of the map has witnesses there, all in a range of every
+                        // value of the map; `∃p.:T`, `:T` outside the map, has none.
+                        self.beyond_map.insert(*property);
                     }
                     approx.skolem |= skolem;
                     approx.split |= values.len() > 1;
@@ -207,12 +222,26 @@ impl<A> Compiler<'_, A> {
                         self.skolem_data.push((index, *property));
                     }
                 }
-                HeadAtom::DataIn(range, _) => {
+                HeadAtom::DataIn(range, var) => {
                     let values = self.ranges.eval(*range);
-                    if values.over.is_empty() {
+                    // The properties the body reads the value from: each of its values is one.
+                    let carriers: Vec<Term> = (clause.body.iter())
+                        .filter_map(|atom| match atom {
+                            BodyAtom::Data(p, _, y) if y == var && *p != self.top_data => Some(*p),
+                            _ => None,
+                        })
+                        .collect();
+                    if values.is_empty() {
                         // A value in no values (`≤ 0 d`, `∀ d.⊥`): a false disjunct.
                         false_atoms += 1;
-                    } else if !values.under.complement().is_empty() {
+                    } else if values.holds_every_value() {
+                        // Only a range that holds every value under every map tests nothing.
+                    } else if values.under.complement().is_empty() && !carriers.is_empty() {
+                        // Every value of the map, so only a value outside it fails: checked
+                        // once the rules are complete ([`Compiler::compared_values`]).
+                        approx.data = true;
+                        self.range_carriers.push((index, carriers));
+                    } else {
                         approx.data = true;
                         unchecked.get_or_insert("data values tested against a data range");
                     }

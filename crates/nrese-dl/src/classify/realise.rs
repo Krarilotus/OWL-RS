@@ -17,15 +17,15 @@
 use std::collections::{BTreeSet, HashMap};
 use std::time::Instant;
 
-use nrese_owl::{Ontology, Term};
+use nrese_owl::{Ontology, Term, Vocabulary};
 
 use super::driver::{insert_sorted, intersect_opt, reason, union_into};
 use super::{Classification, Deadline, Options, Profile, Taxonomy, classify};
 use crate::tableau::{self, Answer, At, Labels, Prepared, Probe, ProbeOutcome, Want};
 use crate::verdict::Verdict;
 
-const THING: &str = "http://www.w3.org/2002/07/owl#Thing";
-const NOTHING: &str = "http://www.w3.org/2002/07/owl#Nothing";
+const THING: &str = Vocabulary::iri("owl_thing");
+const NOTHING: &str = Vocabulary::iri("owl_nothing");
 
 /// The individuals' types.
 #[derive(Debug, Clone)]

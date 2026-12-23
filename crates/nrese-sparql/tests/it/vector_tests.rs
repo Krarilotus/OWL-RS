@@ -657,3 +657,106 @@ fn a_filtered_search_that_goes_first_finds_the_true_nearest() {
         "recall@10 {recall:.3} under a one-in-ten filter"
     );
 }
+
+/// Spec: SPARQL 1.1 §18.5: Filter keeps some of the solutions its pattern has, and a subquery,
+/// an arm of a UNION and a GRAPH are patterns evaluated by themselves (§18.2.2, §18.2.4). The
+/// search in each finds the nearest vector of its own
+/// patterns (docs/ops/http-api.md), `a`'s. So a FILTER outside keeps that solution or drops it,
+/// and never makes the search find `b`'s.
+#[test]
+fn a_filter_outside_a_group_changes_nothing_its_vector_search_finds() {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let mut tx = engine.transaction();
+    for (item, values) in [("a", [1.0, 0.0]), ("b", [0.0, 1.0])] {
+        for graph in [GraphName::DefaultGraph, ex("g").into()] {
+            let quad = Quad::new(ex(item), ex("embedding"), vector(&values), graph);
+            tx.insert(quad.as_ref());
+        }
+        let kind = Quad::new(ex(item), ex("kind"), ex("k"), GraphName::DefaultGraph);
+        tx.insert(kind.as_ref());
+    }
+    tx.commit().unwrap();
+    let search = format!(
+        "SERVICE nrv:search {{ ?v nrv:near {} ; nrv:k 1 }}",
+        near(0.0)
+    );
+    let group = format!("?x ex:embedding ?v . {search}");
+    let optional = format!("?x ex:embedding ?v OPTIONAL {{ {search} BIND(1 AS ?one) }}");
+    let mut wrong = Vec::new();
+    let mut ask = |pattern: &str, filter: &str, want: &[&str]| {
+        let query = format!("SELECT ?x {{ {pattern} {filter} }} ORDER BY ?x");
+        let found = rows(&engine, &query, &QueryOptions::default()).concat();
+        if found != want {
+            wrong.push(format!("{query}: got {found:?}, want {want:?}"));
+        }
+    };
+    for apart in [
+        format!("{{ SELECT ?x {{ {group} }} }}"),
+        format!("{{ SELECT DISTINCT ?x {{ {group} }} ORDER BY ?x }}"),
+        format!("{{ SELECT ?x {{ {group} }} LIMIT 5 }}"),
+        format!("{{ SELECT ?x {{ {group} OPTIONAL {{ ?x ex:none ?n }} }} }}"),
+        format!("{{ {group} }} UNION {{ ?x ex:none ?v }}"),
+        format!("GRAPH ex:g {{ {group} }}"),
+        // The search beside an OPTIONAL, a MINUS and a BIND in the subquery's group.
+        format!("{{ SELECT ?x {{ {group} OPTIONAL {{ ?x ex:none ?n }} ?x ex:kind+ ex:k }} }}"),
+        format!("{{ SELECT ?x {{ {group} MINUS {{ ?x ex:none ?n }} ?x ex:kind+ ex:k }} }}"),
+        format!("{{ SELECT ?x {{ {group} BIND(1 AS ?one) ?x ex:kind+ ex:k }} }}"),
+        format!("{{ SELECT ?x {{ {group} }} }} OPTIONAL {{ ?x ex:none ?n }}"),
+    ] {
+        ask(&apart, "", &["a"]);
+        ask(&apart, "FILTER(?x = ex:a)", &["a"]);
+        ask(&apart, "FILTER(?x = ex:b)", &[]);
+    }
+    // Outside an OPTIONAL's group: `b`'s row stays.
+    let beside = format!("?x ex:kind ex:k OPTIONAL {{ {group} }}");
+    ask(&beside, "", &["a", "b"]);
+    ask(&beside, "FILTER(?x = ex:b)", &["b"]);
+    ask(&optional, "FILTER(?x = ex:b)", &["b"]);
+    // The search in an OPTIONAL of its own ranks the vectors before it: `b`'s has no rank.
+    let ranked = search.replace("nrv:k 1", "nrv:k 1 ; nrv:rank ?r");
+    let ranked = format!("?x ex:embedding ?v OPTIONAL {{ {ranked} }}");
+    let ranked = format!("{{ SELECT ?x ?r {{ {ranked} }} }} FILTER(!BOUND(?r))");
+    ask(&ranked, "", &["b"]);
+    ask(&ranked, "FILTER(?x = ex:b)", &["b"]);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec: docs/ops/http-api.md: the search finds the nearest vectors "that satisfy the patterns
+/// joined to it". A FILTER of its own group on what those patterns bind is applied to them
+/// first, as in earlier releases, wherever it is written in the group: after an OPTIONAL, a
+/// MINUS or a BIND and a further pattern, and around braces, which make no group of their own.
+#[test]
+fn a_filter_of_a_vector_search_s_own_group_chooses_its_candidates() {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let mut tx = engine.transaction();
+    for (item, values) in [("a", [1.0, 0.0]), ("b", [0.0, 1.0])] {
+        for (property, object) in [
+            ("embedding", Term::from(vector(&values))),
+            ("kind", ex("k").into()),
+        ] {
+            let quad = Quad::new(ex(item), ex(property), object, GraphName::DefaultGraph);
+            tx.insert(quad.as_ref());
+        }
+    }
+    tx.commit().unwrap();
+    let group = format!(
+        "?x ex:embedding ?v . SERVICE nrv:search {{ ?v nrv:near {} ; nrv:k 1 }}",
+        near(0.0)
+    );
+    let mut wrong = Vec::new();
+    for pattern in [
+        format!("{group} OPTIONAL {{ ?x ex:label ?label }} ?x ex:kind+ ex:k ."),
+        format!("{group} MINUS {{ ?x ex:hidden true }} ?x ex:kind+ ex:k ."),
+        format!("{group} BIND(1 AS ?one) ?x ex:kind+ ex:k ."),
+        format!("{{ {group} BIND(1 AS ?one) }} ?x ex:kind+ ex:k ."),
+    ] {
+        for (filter, want) in [("", "a"), ("FILTER(?x = ex:b)", "b")] {
+            let query = format!("SELECT ?x {{ {pattern} {filter} }}");
+            let found = rows(&engine, &query, &QueryOptions::default()).concat();
+            if found != [want] {
+                wrong.push(format!("{query}: got {found:?}, want {want}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

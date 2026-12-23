@@ -157,6 +157,8 @@ pub fn compile_within<A>(
         max_skolems: options.max_skolems.max(Options::MIN_SKOLEMS),
         ranges,
         skolem_data: Vec::new(),
+        range_carriers: Vec::new(),
+        beyond_map: HashSet::new(),
         top_object,
         top_data,
     };
@@ -199,6 +201,12 @@ pub(super) struct Compiler<'a, A> {
     /// The clauses whose data existential derives a Skolem constant, with its property
     /// ([`Compiler::compared_values`]).
     pub(super) skolem_data: Vec<(usize, Term)>,
+    /// The clauses that test a value against a range of every value of the map, with the
+    /// properties their body reads it from ([`Compiler::compared_values`]).
+    pub(super) range_carriers: Vec<(usize, Vec<Term>)>,
+    /// The properties a data existential gives a Skolem value that may have to lie outside
+    /// the map: its range isn't sure to hold enough values of the map.
+    pub(super) beyond_map: HashSet<Term>,
     /// `owl:topObjectProperty` and `owl:topDataProperty`, which hold for every pair.
     pub(super) top_object: Term,
     pub(super) top_data: Term,
@@ -615,50 +623,56 @@ impl<A> Compiler<'_, A> {
     /// an object position (`x e y → y r x`, inverses the reader accepts on data properties
     /// outside OWL 2 DL) counts as comparing it: the closure follows objects only.
     fn compared_values(&mut self) {
-        self.program.find_compared();
+        // The properties whose values a rule moves to each property, built once and shared by
+        // both closures below.
+        let (into, escapes) = self.program.value_flows();
+        self.program.find_compared(&into);
         // The properties whose values a rule compares, there or where they are moved.
         let mut read: HashSet<Term> = self.program.compared_predicates().clone();
-        // The properties whose values a rule moves to each property.
-        let mut into: HashMap<Term, Vec<Term>> = HashMap::new();
-        for rule in &self.program.rules {
-            for from in &rule.body {
-                let [_, Slot::Const(e), value @ Slot::Var(_)] = from.0 else {
-                    continue;
-                };
-                for to in rule.head.iter().filter(|to| to.0.contains(&value)) {
-                    match to.0 {
-                        [s, Slot::Const(d), _] if s != value => {
-                            if d != e {
-                                into.entry(d).or_default().push(e);
-                            }
-                        }
-                        _ => {
-                            read.insert(e);
-                        }
-                    }
-                }
-            }
-        }
-        let mut todo: Vec<Term> = read.iter().copied().collect();
-        while let Some(d) = todo.pop() {
-            for &e in into.get(&d).into_iter().flatten() {
-                if read.insert(e) {
-                    todo.push(e);
-                }
-            }
-        }
+        read.extend(escapes);
+        super::program::close_over(&mut read, &into);
+        let untracked = self.program.untracked_objects();
+        let ranged = std::mem::take(&mut self.range_carriers);
         // One entry a clause, in clause order, as the clauses' compile lists them.
         let unchecked = &mut self.program.unchecked;
+        let mut mark = |clause: usize, why: &'static str| {
+            if let Err(at) = unchecked.binary_search_by_key(&clause, |&(c, _)| c) {
+                unchecked.insert(at, (clause, why));
+            }
+        };
         for &(clause, property) in &self.skolem_data {
-            if read.contains(&property)
-                && let Err(at) = unchecked.binary_search_by_key(&clause, |&(c, _)| c)
-            {
-                unchecked.insert(
-                    at,
-                    (clause, "a data existential's value a comparison reads"),
-                );
+            if read.contains(&property) {
+                mark(clause, "a data existential's value a comparison reads");
             }
         }
+        // A range of every value of the map fails only for a value outside it. The values its
+        // properties get are those of the properties a rule moves into them (`into`), each a
+        // literal the input or a rule head states, or a Skolem value. A Skolem value can be one
+        // of the map unless its range may lack enough of them (`beyond_map`), so the clause is
+        // checked where every literal is: `Bounds::new` declines to prove consistency where one
+        // outside the map (or ill-typed) is among `range_tested`'s values. A property a rule
+        // gives a value from elsewhere (`untracked`) leaves the clause unchecked. One pass forward
+        // along the flows finds the properties either kind of value reaches; the sources of the
+        // clauses left checked are then closed over together, once.
+        let mut onto: HashMap<Term, Vec<Term>> = HashMap::new();
+        for (&d, sources) in &into {
+            for &e in sources {
+                onto.entry(e).or_default().push(d);
+            }
+        }
+        let mut reached = untracked;
+        reached.extend(&self.beyond_map);
+        super::program::close_over(&mut reached, &onto);
+        let mut tested = HashSet::new();
+        for (clause, carriers) in ranged {
+            if carriers.iter().any(|p| reached.contains(p)) {
+                mark(clause, "data values tested against a data range");
+            } else {
+                tested.extend(carriers);
+            }
+        }
+        super::program::close_over(&mut tested, &into);
+        self.program.range_tested.extend(tested);
     }
 }
 
@@ -667,5 +681,69 @@ fn assertion(source: usize) -> Provenance {
         origin: Origin::Assertion,
         sources: vec![vec![source]],
         approximations: Approximations::default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nrese_owl::Intern;
+
+    use crate::bounds::program::CLOSE_STEPS;
+    use crate::scope::Table;
+
+    /// For a chain of `n` data properties, each a subproperty of the next and each ranged over
+    /// every datatype of the map: the edges the compile's closures followed, and the value
+    /// flows there are.
+    fn closure_work(n: usize) -> (usize, usize) {
+        let union = "DataUnionOf(owl:real xsd:float xsd:double rdf:PlainLiteral xsd:boolean \
+                     xsd:hexBinary xsd:base64Binary xsd:anyURI xsd:dateTime rdf:XMLLiteral)";
+        let mut text = String::from(
+            "Prefix(:=<http://example.org/chain#>)\
+             Prefix(owl:=<http://www.w3.org/2002/07/owl#>)\
+             Prefix(rdf:=<http://www.w3.org/1999/02/22-rdf-syntax-ns#>)\
+             Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)\
+             Ontology(<http://example.org/chain>\n",
+        );
+        for i in 0..n {
+            text.push_str(&format!(
+                "Declaration(DataProperty(:p{i})) DataPropertyRange(:p{i} {union})\n"
+            ));
+            if i + 1 < n {
+                text.push_str(&format!("SubDataPropertyOf(:p{i} :p{})\n", i + 1));
+            }
+        }
+        text.push(')');
+        let mut table = Table::default();
+        let (o, _) = nrese_owl::read_functional(&text, &mut table);
+        assert!(o.diagnostics.is_empty(), "{:?}", o.diagnostics);
+        let normalised = nrese_owl::normalise(&o);
+        let before = CLOSE_STEPS.with(|steps| steps.get());
+        let program = super::compile(&o, &normalised, &mut |iri| table.iri_id(iri));
+        let steps = CLOSE_STEPS.with(|steps| steps.get()) - before;
+        let chain: Vec<_> = (0..n)
+            .map(|i| table.iri_id(&format!("http://example.org/chain#p{i}")))
+            .collect();
+        assert!(
+            chain.iter().all(|p| program.range_tested().contains(p)),
+            "every range is checked over the closure's values"
+        );
+        let flows = program.value_flows().0.values().map(Vec::len).sum();
+        (steps, flows)
+    }
+
+    /// The compile closes over the value flows a fixed number of times (the compared
+    /// predicates, the values a comparison reads, and the range clauses: at most four), each
+    /// following a flow at most once, so its work grows with the flows, not with the flows
+    /// times the range clauses.
+    #[test]
+    fn range_clauses_follow_each_value_flow_a_bounded_number_of_times() {
+        for n in [40, 80] {
+            let (steps, flows) = closure_work(n);
+            assert!(flows >= n - 1, "the chain's flows at {n}: {flows}");
+            assert!(
+                steps <= 4 * flows,
+                "{steps} edges followed over {flows} flows at {n} clauses"
+            );
+        }
     }
 }

@@ -269,7 +269,7 @@ enum Text {
 
 /// The terms of a case's document, as the functional-syntax reader interns them.
 #[derive(Debug, Default)]
-struct Table {
+pub(crate) struct Table {
     terms: Vec<Text>,
     ids: HashMap<Text, Term>,
 }
