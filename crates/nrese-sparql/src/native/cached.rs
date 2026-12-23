@@ -883,6 +883,8 @@ mod tests {
             ("?s <urn:p> ?o", ROWS, false),
             ("?s <urn:p> ?o . ?s <urn:q> ?x", ROWS, false),
             ("{ ?s <urn:p> ?o } UNION { ?s <urn:q> ?o }", 2 * ROWS, false),
+            ("?s <urn:p> ?o OPTIONAL { ?o <urn:q> ?x }", ROWS, false),
+            ("?s <urn:p> ?o FILTER(?o != <urn:o0>)", ROWS - 1, false),
             ("?s <urn:p> ?o BIND(STR(?o) AS ?t)", ROWS, false),
             ("?s <urn:p> ?o BIND(RAND() AS ?t)", ROWS, true),
         ] {
@@ -1005,6 +1007,71 @@ mod tests {
             wait.recv().unwrap();
             assert_eq!(rows(joined, &snapshot, &cached), 1, "a claim given up");
         });
+    }
+
+    /// Spec: one solution is enough of an ASK's root alone. What stands in it is evaluated whole:
+    /// an EXISTS whose one match is not its pattern's first, and a count of 300 rows in a subquery,
+    /// in a LATERAL and in an EXISTS; so the answer is true, and with another count false.
+    #[test]
+    fn what_stands_in_an_ask_is_evaluated_whole() {
+        let engine = nrese_engine::Engine::new(Default::default()).unwrap();
+        let mut tx = engine.transaction();
+        let node = |name: String| NamedNode::new_unchecked(format!("urn:{name}"));
+        for i in 0..300 {
+            for p in ["p", "q"] {
+                let (s, p, o) = (
+                    node(format!("s{i}")),
+                    node(p.to_owned()),
+                    node("o".to_owned()),
+                );
+                tx.insert(Quad::new(s, p, o, GraphName::DefaultGraph).as_ref());
+            }
+        }
+        tx.commit().unwrap();
+        let snapshot = engine.snapshot();
+        let count = "{ SELECT (COUNT(*) AS ?n) { ?a <urn:p> ?b } }";
+        let last = "VALUES ?s { <urn:s299> }";
+        for (body, answer) in [
+            (format!("{last} FILTER EXISTS {{ ?s <urn:q> ?x }}"), true),
+            (
+                format!("{last} FILTER NOT EXISTS {{ ?s <urn:q> ?x }}"),
+                false,
+            ),
+            (
+                format!("?s <urn:p> ?o FILTER(?s = <urn:s299> && EXISTS {{ ?s <urn:q> ?x }})"),
+                true,
+            ),
+            (format!("{last} {{ ?s <urn:q> ?x }}"), true),
+            (format!("{count} FILTER(?n = 300)"), true),
+            (format!("{count} FILTER(?n = 1)"), false),
+            (format!("{last} LATERAL {count} FILTER(?n = 300)"), true),
+            (
+                format!("{last} LATERAL {{ ?s <urn:q> ?x }} FILTER(?x = <urn:o>)"),
+                true,
+            ),
+            (
+                format!("{last} FILTER EXISTS {{ {count} FILTER(?n = 300) }}"),
+                true,
+            ),
+            (format!("{last} MINUS {{ ?s <urn:q> ?x }}"), false),
+        ] {
+            let query = SparqlParser::new()
+                .parse_query(&format!("ASK {{ {body} }}"))
+                .unwrap();
+            for result_cache in [None, Some(std::sync::Arc::new(ResultCache::new(1 << 20)))] {
+                let options = QueryOptions {
+                    result_cache,
+                    ..QueryOptions::default()
+                };
+                // Again, from what the first left in the cache.
+                for _ in 0..2 {
+                    match evaluate_query(&snapshot, &query, &options).unwrap() {
+                        QueryResults::Boolean(found) => assert_eq!(found, answer, "{body}"),
+                        _ => unreachable!("an ASK"),
+                    }
+                }
+            }
+        }
     }
 
     #[test]
