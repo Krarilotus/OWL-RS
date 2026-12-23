@@ -289,7 +289,13 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
 - Under `owl2-dl`, a commit whose consistency check isn't decided
   (a budget or the timeout) goes through, and `dl.consistency` reads `unknown`. No answer is then
   complete ([consistency](spec/reasoning-semantics.md#consistency)). Raise `dl.timeout`
-  and the `dl.*` budgets ([configuration](ops/config-reference.md#reasoner)).
+  and the `dl.*` budgets ([configuration](ops/config-reference.md#reasoner)). At the defaults a
+  SPARQL update over HTTP has 60 s (`budgets.update_timeout`), its OWL 2 DL check included,
+  while the check's own limit (`dl.timeout`) is 30 min: an update whose time runs out during
+  the check is answered `408`, and nothing is written. To let such an update finish, raise
+  `budgets.update_timeout` or lower `dl.timeout`, leaving time for the rest of the update;
+  where the check runs out of its own time without a decision, the update can go through, with
+  `dl.consistency` reading `unknown`.
 - Under `owl2-dl`, the datatypes of the standard vocabularies outside the OWL 2 datatype map
   (`xsd:date`, `xsd:gYear`, `xsd:duration` and the like) have no values the checks read.
   Where such a value can decide a clash (under a range, a functional property or a
@@ -558,7 +564,10 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   ([what a commit does](what-it-covers.md#what-a-commit-does),
   [storage](spec/02-storage-and-transactions.md#bulk-loads)), so neither SHACL nor the OWL 2 DL
   consistency check runs. To have the checks, load over HTTP (Graph Store), or validate after
-  the load with `GET /dataset/shacl`.
+  the load with `GET /dataset/shacl`. When a bulk load publishes a new revision, the store's
+  `consistency` reads `unknown` and reasoned answers are `not-certified` until the next rebuild
+  of the inferences; the rebuild applies the rules, and under `owl2-dl` it records no verdict
+  of the full OWL 2 DL check.
 - Under `owl2-dl`, a large `owl:sameAs` class is proven member by member, which can be slow. At a budget the answer
   is `sound-only` and partial. Proofs per class are planned for v1.6. Raise `dl.timeout` and the `dl.*` budgets.
 - Under `owl2-dl`, a read whose candidates the exact services must each refute (all members of

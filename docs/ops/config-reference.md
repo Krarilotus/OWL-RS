@@ -48,7 +48,7 @@ The Default column starts with the default as the file writes it, in code (`4GiB
 - `nrese-server config-schema` prints the JSON Schema of the configuration file (2020-12; of the commit it is built from): every key with its type, allowed values, default (`default`, but for `budgets.result_cache`), description, environment variable (`x-env`), older keys (`x-older-keys`), and `writeOnly` for credentials. Editors and the console can validate and complete `config.toml` with it. Its output is committed beside this page as [config-schema.json](config-schema.json); a test fails when it differs from what the code generates.
 - The schema's allowed values are each choice's canonical names. The aliases a row names (such as `store.mode`'s `durable`) are accepted as well, from the file, the environment and `--set` alike; an editor that validates against the schema flags them.
 - A value of the wrong kind (text for a flag, a negative number) is a startup error that names the key.
-- `nrese-server check-config [--config FILE]` loads and validates the configuration (file, then environment overrides), prints the main effective settings and exits ([commands](server-setup.md#commands)). It doesn't print every setting: `budgets.process_memory`, `budgets.huge_pages`, `budgets.reasoning_release`, the `dl.*` settings and the `store.reader_*` settings are among those it leaves out. Credentials are never printed: authentication and AI show their mode and provider only. `reasoner.semantics` shows the ruleset and its semantic fingerprint (the stored inferences are rebuilt when it changes).
+- `nrese-server check-config [--config FILE]` loads the configuration (file, then environment overrides), checks the server's own settings, prints the main effective settings and exits ([commands](server-setup.md#commands)). The store's own rules are checked when it opens, so a value that breaks them passes `check-config` and stops the start: an empty `store.data_dir` on disk or an empty `store.ontology_path`, a `shacl.shapes_graph` that is not an IRI, `rdf.max_triple_term_depth` above 128, `reasoner.ql_hub_degree` below 2, and `reasoner.support_sets` below 1. It doesn't print every setting: `budgets.process_memory`, `budgets.huge_pages`, `budgets.reasoning_release`, the `dl.*` settings and the `store.reader_*` settings are among those it leaves out. Credentials are never printed: authentication and AI show their mode and provider only. `reasoner.semantics` shows the ruleset and its semantic fingerprint (the stored inferences are rebuilt when it changes).
 
 ## Minimal example
 
@@ -275,7 +275,7 @@ What each `reasoner.mode` value follows is under [reasoning](../what-it-covers.m
     | <a id="dl.explanation_tests"></a>`dl.explanation_tests` (`NRESE_DL_EXPLANATION_TESTS`), count | `unlimited` | The entailment tests one explanation or a rejection's evidence runs; past them the justification is known-entailing, not minimal (an explanation is undecided if none could run). `dl.timeout` bounds it otherwise |
     | <a id="dl.lower_bound_timeout"></a>`dl.lower_bound_timeout` (`NRESE_DL_LOWER_BOUND_TIMEOUT_MS`), duration | `60s` | A route threshold, not a budget: past it a classification's Horn lower bound stops and the hypertableau tests the classes; never more than half of what is left of `dl.timeout` (`unlimited`: only that half). 60 s because ORE's ore_ont_7127 (65 k classes) needs 3.9 s for it and then no test, where 65 k tests take 43 s |
     | <a id="dl.max_join"></a>`dl.max_join` (`NRESE_DL_MAX_JOIN`), count | `1048576` | Route thresholds of the context core, with `dl.max_join_steps`: a join past them goes to the hypertableau, which is cheaper there than finishing it (the ORE development set) |
-    | <a id="dl.max_join_steps"></a>`dl.max_join_steps` (`NRESE_DL_MAX_JOIN_STEPS`), count | `65536` | As `dl.max_join`, for a classification |
+    | <a id="dl.max_join_steps"></a>`dl.max_join_steps` (`NRESE_DL_MAX_JOIN_STEPS`), count | `65536` | Route threshold of the context core in a classification: past this many steps the join stops and the hypertableau checks the affected classes. The consistency check (the commit gate, exact DL queries) uses `dl.max_join` only |
 - with any mode but `disabled`:
   - `nrese-server load` and startup materialise the closure (startup skips it when `reasoning.state` in the data directory records that the inferred stack is current for this build's semantics; `/version` reports them as `reasoning_semantics`, e.g. `owl2-rl v4 <fingerprint>`)
   - what each mode derives and omits: [reasoning-semantics.md](../spec/reasoning-semantics.md)
@@ -365,7 +365,7 @@ The same settings have older names, which still work: `policy.limits.max_query_b
 
 ## Policy rate limits
 
-These settings limit the requests of each kind in a window, and a request over the limit gets `429`.
+These settings limit the requests of each kind, read, write and administration, that the server accepts in a window, counted together for all clients: once the count reaches the limit, further requests of that kind that reach the rate check get `429` until the window ends. `window_secs = 0` turns the limits off.
 
 | Key | Env | Type | Default | Scope | Meaning |
 |---|---|---|---|---|---|
@@ -503,7 +503,7 @@ All AI settings are scope start.
 | <a id="ai.provider"></a>`ai.provider` | `NRESE_AI_PROVIDER` | choice: `disabled`, `gemini`, `openrouter` | `disabled` | Who makes the suggestions; `gemini` and `openrouter` need their API key (a startup error without it) |
 | <a id="ai.model"></a>`ai.model` | `NRESE_AI_MODEL` | text | `gemini-2.5-flash` | The provider's model |
 | <a id="ai.timeout_ms"></a>`ai.timeout_ms` | `NRESE_AI_TIMEOUT_MS` | integer (milliseconds, no unit) | `20000` | Per suggestion request |
-| <a id="ai.max_suggestions"></a>`ai.max_suggestions` | `NRESE_AI_MAX_SUGGESTIONS` | integer | `4` | How many suggestions the model is asked for |
+| <a id="ai.max_suggestions"></a>`ai.max_suggestions` | `NRESE_AI_MAX_SUGGESTIONS` | integer | `4` | How many suggestions the model is asked for. Its answer is passed on as it comes, whatever its count, and an answer with no suggestion is an error: with `0`, a model that follows the request returns an empty list, which the server rejects |
 | <a id="ai.system_prompt"></a>`ai.system_prompt` | `NRESE_AI_SYSTEM_PROMPT` | text | `You generate concise SPARQL query ideas for an RDF and OWL knowledge graph. Return strict JSON only. Prefer safe read queries. Use prefixes only when you can justify them from the prompt or context. If uncertain, use full IRIs.` | The system prompt of suggestion requests |
 
 ### Gemini
