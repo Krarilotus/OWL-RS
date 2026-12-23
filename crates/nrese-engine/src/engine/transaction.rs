@@ -695,6 +695,7 @@ impl<'e> Transaction<'e> {
     /// Returns `false` if it was already asserted; asserting an inferred quad returns `true`
     /// (it becomes explicit). Growth past the room [`Self::try_reserve_inserts`] reserved is
     /// uncharged here ([`Self::try_insert_encoded`] charges it).
+    /// In a raised store none may be a language string's without a language: nothing checks it.
     pub fn insert_encoded(&mut self, quad: EncodedQuad) -> bool {
         let changed = self.pending.insert_asserted(quad);
         self.assert_unanswered(changed)

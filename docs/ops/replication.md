@@ -63,7 +63,7 @@ keeps them. Bulk loads and rematerialisations write a checkpoint, not records.
 A replica that asks for records the log no longer holds gets 410 Gone. It keeps serving
 what it has and reports the error in its status. To catch up, it starts again from an
 empty data directory: it takes a fresh image. With `store.wal_archive = true` on the
-primary, only bulk loads and rematerialisations send replicas back to an image.
+primary, bulk loads, rematerialisations and an [upgrade](#upgrading) send replicas back to an image.
 `nrese-server prune-archive REVISION` removes archived segments that every replica has.
 
 ## Upgrading
@@ -74,7 +74,7 @@ the new format ([upgrading](server-setup.md#upgrading)).
 - A replica keeps the earlier format, since its primary may be older, and so do the images taken of
   it. It is brought to the new one when it is opened as a primary. Its other repositories, which
   aren't replicated, stay as they are until then too.
-- A primary in the new format serves no record of its log from before it. A replica gets 410 Gone and
+- A primary in the new format serves no record of its log in the earlier one. A replica gets 410 Gone and
   needs a new image if it was behind at the upgrade, or if the upgrade changed the primary's
   statements or inferences. One that was level with a primary that changed neither goes on.
 

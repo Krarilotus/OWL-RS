@@ -170,6 +170,7 @@ impl<'e> BulkLoad<'e> {
     /// they hand its batch over). Only a triple term can nest too deep, and one the check
     /// didn't take is the caller's error, a panic as that term is interned
     /// ([`crate::Dictionary::intern`]).
+    /// Nor may a language string without a language be among them: nothing checks it.
     pub fn add_checked_at(&self, chunk: u32, batch: u32, quads: &[Quad]) {
         let mut scratch = self.scratch.lock().pop().unwrap_or_default();
         let encoded = self.engine.shared.dictionary.intern_quads_pending(

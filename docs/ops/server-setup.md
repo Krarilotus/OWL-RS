@@ -463,7 +463,7 @@ Both versions lock a data directory the same way, so an old and a new process ne
 open at once.
 
 To roll back: earlier versions don't open a store in the new format. They stop with "… uses an
-unsupported storage format; reload the data into a new directory" and change nothing. The way
+unsupported storage format; reload the data into a new directory" and change no data. The way
 back is the copy of the data directory, or the image backup, taken before the first start of the
 new version; one taken later is in the new format too. An N-Quads export can be loaded into any
 version at any time, but it holds only the stated statements of one repository: not its settings,

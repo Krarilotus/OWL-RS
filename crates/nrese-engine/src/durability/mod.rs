@@ -765,7 +765,7 @@ impl Durable {
         )?;
         if raise && raised == Some(false) {
             tracing::warn!(
-                "The store in {} is now in the format of v1.5.2. Earlier versions can't open it. The way back is an N-Quads export or a backup from before.",
+                "The store in {} is now in the format of v1.5.2. Earlier versions can't open it. The way back is a copy of its directory or a backup from before.",
                 root.display()
             );
         }

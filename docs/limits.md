@@ -143,7 +143,7 @@ come with. What is in is on
   ([the quarantine's directory](design/quarantine.md#3-where-it-is-kept)). A shape that asks for
   `rdf:langString` stops nothing: the log names the violation. One in a triple term nested more than
   128 levels deep stays. A replica gets
-  the change with a new image of its primary, and `print-query` and `backup` change nothing and give the
+  the change with a new image of its primary, and `print-query` and `backup` don't convert and give the
   count. Until then the literal is answered as it was stored. A stored ruleset that names such a
   literal keeps its meaning and can still derive it. An application that embeds the store derives
   the inferences again after such an open, as after an ontology preload: until it does, reads see
