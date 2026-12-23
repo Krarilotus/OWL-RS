@@ -303,4 +303,9 @@ fn a_pattern_within_the_size_limit_is_matched_and_an_invalid_one_is_an_error() {
     ] {
         assert_eq!(labels_kept(condition), Ok(kept), "{condition}");
     }
+    // So is one with an unknown flag, however long it is.
+    for (pattern, flags) in [(".".repeat(1 << 17), "zq"), ("a".repeat(1 << 18), "z")] {
+        let condition = format!(r#"COALESCE(REGEX(?l, "{pattern}", "{flags}"), true)"#);
+        assert_eq!(labels_kept(&condition), Ok(2), "{flags}");
+    }
 }

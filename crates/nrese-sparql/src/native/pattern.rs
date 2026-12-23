@@ -288,12 +288,13 @@ impl Patterns {
                 .as_ref()
                 .map_or(Err(PatternError::Invalid), |p| Ok(Arc::clone(p)));
         }
+        if flags.contains(|flag: char| !"ismxq".contains(flag)) {
+            return Err(PatternError::Invalid);
+        }
         // As it is built: each flag that applies as `(?i)` in front, and escaped under q.
         let literal = flags.contains('q');
-        let applied = |&f: &char| f == 'i' || (f != 'q' && !literal);
         let escaped = |&c: &char| literal && regex_syntax::is_meta_character(c);
-        let applied = 4 * flags.chars().filter(applied).count();
-        let built = text.len() + applied + text.chars().filter(escaped).count();
+        let built = text.len() + 4 * applied(flags).count() + text.chars().filter(escaped).count();
         if built > build::TEXT {
             return Err(PatternError::Limit(PatternLimit::Text));
         }
@@ -356,14 +357,8 @@ impl Patterns {
     ) -> Result<Pattern, (PatternError, Reservation)> {
         let literal = flags.contains('q');
         let mut written = String::new();
-        for flag in flags.chars() {
-            match flag {
-                'i' | 's' | 'm' | 'x' if !literal || flag == 'i' => {
-                    written.extend(["(?", flag.encode_utf8(&mut [0; 4]), ")"]);
-                }
-                'i' | 's' | 'm' | 'x' | 'q' => {}
-                _ => return Err((PatternError::Invalid, held)),
-            }
+        for flag in applied(flags) {
+            written.extend(["(?", flag.encode_utf8(&mut [0; 4]), ")"]);
         }
         match literal {
             true => regex_syntax::escape_into(text, &mut written),
@@ -401,6 +396,12 @@ impl Patterns {
             _held: held,
         })
     }
+}
+
+/// The flags of `flags` that a pattern is built with: under q only i applies.
+fn applied(flags: &str) -> impl Iterator<Item = char> {
+    let literal = flags.contains('q');
+    (flags.chars()).filter(move |&flag| flag == 'i' || (flag != 'q' && !literal))
 }
 
 /// What a pattern holds beside what the library reports: its settings, and the heads of its pool.
