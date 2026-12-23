@@ -1437,12 +1437,12 @@ fn scans_everywhere(pattern: &GraphPattern, graph: &Variable, spatial: bool) -> 
 
 /// True if `expression` holds an `EXISTS` at any depth.
 fn contains_any_exists(expression: &Expression) -> bool {
-    expression.find(&mut |node| {
-        matches!(
-            node,
-            nrese_sparql_syntax::visit::Node::Expression(Expression::Exists(_))
-        )
-    })
+    expression.find(&mut is_exists)
+}
+
+fn is_exists(node: nrese_sparql_syntax::visit::Node<'_>) -> bool {
+    use nrese_sparql_syntax::visit::Node;
+    matches!(node, Node::Expression(Expression::Exists(_)))
 }
 
 fn supported_term(term: &TermPattern) -> bool {
@@ -2492,7 +2492,8 @@ impl<'a> Context<'a> {
     /// ([`Context::bgp`]), an OPTIONAL needs only `limit` rows of its left side (a left join
     /// keeps every left row; not of a vector search, which ranks them all), a projection
     /// passes it through, and an expression over one pattern is evaluated for the rows kept, if
-    /// they are few ([`Context::few_of`]). Anything else is evaluated whole.
+    /// they are few ([`Context::few_of`]). Anything else is evaluated whole: so is an OPTIONAL
+    /// with an `EXISTS` that may hold a call, which a row cut off may be the one to need.
     fn eval_limited(&self, pattern: &GraphPattern, limit: usize) -> NativeResult<Solutions> {
         match pattern {
             GraphPattern::Project { inner, variables } => {
@@ -2504,6 +2505,9 @@ impl<'a> Context<'a> {
                 right,
                 expression,
             } if !self.as_written
+                && !(self.calls_required
+                    && (expression.as_ref().is_some_and(contains_any_exists)
+                        || right.find(&mut is_exists)))
                 && !matches!(&**right, GraphPattern::Service { name, .. } if vectors::is_search(name)) =>
             {
                 let mut left = self.eval_limited(left, limit)?;
@@ -2557,10 +2561,12 @@ impl<'a> Context<'a> {
     }
 
     /// Whether `limit` rows, its OFFSET's included, are few of those of `pattern`, one triple
-    /// pattern or expressions over one: no more than their number's root. What is evaluated
-    /// whole is kept in the result cache for the next page, what stops is made anew for each:
-    /// up to there, pages of ten make a twentieth of the whole between them, whatever a row
-    /// costs. What a page of a join costs isn't known before.
+    /// pattern or expressions over one: no more than the root of its count. What is evaluated
+    /// whole is kept in the result cache for the next page, what stops is evaluated anew for
+    /// each: up to there, pages of ten evaluate about a twentieth of the pattern's rows between
+    /// them (550 of 10,000). That bounds the rows evaluated, not the scan: where a variable
+    /// repeats in the pattern, each page reads until it has its rows. What a page of a join
+    /// costs isn't known before.
     fn few_of(&self, limit: usize, pattern: &GraphPattern) -> bool {
         match pattern {
             GraphPattern::Extend { inner, .. } => self.few_of(limit, inner),
@@ -5768,6 +5774,12 @@ impl<'a> Context<'a> {
         };
         reserve_rows(&mut chunk, &mut chunk_held, chunk_rows, chunk_rows).map_err(memory)?;
         let mut row = vec![0u64; width];
+        // The query's stop is asked by the quads read, kept or not; it ends the read.
+        let read = Cell::new(0usize);
+        let goes_on = |_: &nrese_engine::EncodedQuad| {
+            read.set(read.get() + 1);
+            !read.get().is_multiple_of(1 << 16) || self.check().is_ok()
+        };
         // The merged default graph is read in a graph-last order, where the copies of a
         // statement are adjacent, and all but the first are skipped (of a merge of listed
         // graphs, those in other graphs first). One of the two reads, unboxed.
@@ -5778,7 +5790,7 @@ impl<'a> Context<'a> {
                 .expect("permutation_for returns a usable permutation");
             let mut previous: Option<[u64; 3]> = None;
             let graphs = self.merge_set.as_ref();
-            sorted.filter(move |quad| {
+            sorted.take_while(&goes_on).filter(move |quad| {
                 if graphs.is_some_and(|graphs| !graphs.contains(&self.snapshot, self.model, quad)) {
                     return false;
                 }
@@ -5792,6 +5804,7 @@ impl<'a> Context<'a> {
         let own = (!scan.merged()).then(|| {
             self.snapshot
                 .quads_for_pattern_in(self.model, &scan.quad_pattern())
+                .take_while(&goes_on)
         });
         let mut quads = merged
             .into_iter()
@@ -5830,6 +5843,7 @@ impl<'a> Context<'a> {
                 }
             }
             if more.is_none() {
+                self.check()?;
                 break;
             }
         }
