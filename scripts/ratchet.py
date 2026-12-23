@@ -10,8 +10,9 @@ Growth is allowed, with its reason in a file of the package's own, scripts/ratch
     measure<tab>+n<tab>reason
 
 A step's cover is the sum of n over all reason files at its end minus the sum at its start, so an old reason
-covers nothing, edited or renamed. Delete old reason files in a change of their own. Large files may grow by a
-few lines together without one (FREE); above that the reason covers the whole growth.
+covers nothing, edited or renamed. Delete old reason files in a change of their own. Large files may grow by
+100 lines together without one (FREE); above that the reason covers the whole growth, and above 300 (MUCH) it
+says how the package splits the file, or where else the code would go.
 
 One list may only shrink, and no reason helps: GROUNDS_NOT_ASKED, once the code has it.
 
@@ -42,8 +43,9 @@ GUARDED = {
     "charged": 'functions with "charged" in the name',
     "opt-outs": "work that opts out of a stop or a charge",
 }
-FREE = {"large-file-lines": 25}
+FREE = {"large-file-lines": 100}
 WHY = {"large-file-lines": "<why this file is the owning place, or what the change does to split it>"}
+MUCH, SPLIT = 300, "<what the package does to split the file, or the name of the module the code would go to instead>"
 LIST, LIST_AT = "GROUNDS_NOT_ASKED", "crates/nrese-store/src/read_claim.rs"
 WORD = re.compile(r"\b[A-Za-z_]\w*\b")
 ITEM = re.compile(r"^[ \t]*pub(?:\([^)]*\))? (?:const |async |unsafe |extern \"C\" )*"
@@ -262,10 +264,11 @@ def judge(tip: str, base: str, landing: bool) -> int:
             growth, cover = new.total() - old.total(), sides[1][0][measure] - sides[0][0][measure]
             print(f"  {measure} {old.total()} -> {new.total()}" + (f", reasons for {cover}" if cover else ""))
             if growth > max(cover, FREE.get(measure, 0)):
-                asked.append(f"{measure}\t+{growth - cover}\t{WHY.get(measure, '<why>')}")
+                large = measure == "large-file-lines"  # every file is named, with its new length
+                why = SPLIT if large and growth > MUCH else WHY.get(measure, "<why>")
+                asked.append(f"{measure}\t+{growth - cover}\t{why}")
                 moved = sorted((new[k] - old[k], k) for k in new.keys() | old.keys() if new[k] != old[k])[::-1]
                 print(f"    {meaning}: {growth} more, and no reason for {growth - cover}")
-                large = measure == "large-file-lines"  # every file is named, with its new length
                 now = {p: f", now {len(files[end][p].lines)} lines" for _, p in moved if large and p in files[end]}
                 shown = moved if large else moved[:10]
                 print("".join(f"      {n:+} {key}{now.get(key, '')}\n" for n, key in shown)
