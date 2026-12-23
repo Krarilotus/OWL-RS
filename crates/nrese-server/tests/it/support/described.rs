@@ -1,0 +1,138 @@
+//! Every answer a tested server gives is one its OpenAPI description lists: [`build_app`]
+//! serves the product's app and compares each answer's route, method, status and media type
+//! with the description. An answer that isn't described fails the test that got it; on an app
+//! served on a socket, it closes the connection.
+//!
+//! Not compared: response bodies, and servers started as a process of their own.
+
+use std::sync::OnceLock;
+
+use axum::Router;
+use axum::extract::{MatchedPath, Request};
+use axum::http::{Method, StatusCode, header};
+use axum::middleware::Next;
+use axum::response::Response;
+use nrese_server::AppState;
+use serde_json::Value;
+use utoipa::OpenApi;
+
+/// Routes the description leaves out, by their path or the path they are under. It describes
+/// the engine API (`/api/v1`); these are:
+const NOT_DESCRIBED: [&str; 11] = [
+    // the RDF4J REST protocol and GraphDB's repository calls, described by those projects;
+    "/protocol",
+    "/repositories",
+    "/rest",
+    // pages for a browser;
+    "/",
+    "/console",
+    "/ops",
+    "/ui",
+    // what a supervisor or a metrics collector reads (docs/ops/http-api.md).
+    "/healthz",
+    "/readyz",
+    "/version",
+    "/metrics",
+];
+
+/// The operator routes of earlier releases, and the engine API's routes with their handlers.
+const EARLIER: [(&str, &str); 8] = [
+    ("capabilities", "capabilities"),
+    ("health/extended", "health"),
+    ("diagnostics/runtime", "diagnostics"),
+    ("diagnostics/reasoning", "repositories/{id}/reasoning"),
+    ("dataset/summary", "repositories/{id}/summary"),
+    ("admin/dataset/backup", "repositories/{id}/backup"),
+    ("admin/dataset/restore", "repositories/{id}/restore"),
+    ("admin/dataset/image", "repositories/{id}/image"),
+];
+
+/// The product's app, each of its answers compared with the description.
+pub fn build_app(state: AppState) -> Router {
+    nrese_server::build_app(state).layer(axum::middleware::from_fn(compare))
+}
+
+async fn compare(request: Request, next: Next) -> Response {
+    let method = request.method().clone();
+    let route = request.extensions().get::<MatchedPath>().cloned();
+    let response = next.run(request).await;
+    // Without a route, the answer is the router's own 404.
+    if let Some(route) = route {
+        let media = response.headers().get(header::CONTENT_TYPE);
+        let media = media.map(|value| value.to_str().expect("a media type is ASCII"));
+        let media = media.map(|value| value.split(';').next().unwrap_or_default().trim());
+        if let Err(finding) = described(&method, route.as_str(), response.status(), media) {
+            panic!("{finding}");
+        }
+    }
+    response
+}
+
+/// The path that describes `route`: its own, or for a route that serves the default
+/// repository or clients of an earlier release, the engine API's route with the same handler.
+fn described_path(route: &str) -> String {
+    let repository = "/api/v1/repositories/{id}";
+    if route == "/dataset" {
+        return format!("{repository}/sparql");
+    }
+    if let Some(capability) = route.strip_prefix("/dataset/") {
+        return format!("{repository}/{capability}");
+    }
+    if let Some(ai) = route.strip_prefix("/api/ai/") {
+        return format!("/api/v1/ai/{ai}");
+    }
+    let earlier = route.strip_prefix("/ops/api/");
+    let earlier = earlier.and_then(|old| EARLIER.iter().find(|(from, _)| *from == old));
+    earlier.map_or_else(|| route.to_owned(), |(_, to)| format!("/api/v1/{to}"))
+}
+
+/// Whether the description lists an answer of `status` as `media` to `method` on `route`; if
+/// not, what is missing.
+fn described(
+    method: &Method,
+    route: &str,
+    status: StatusCode,
+    media: Option<&str>,
+) -> Result<(), String> {
+    static DESCRIPTION: OnceLock<Value> = OnceLock::new();
+    let description = DESCRIPTION.get_or_init(|| {
+        let description = nrese_server::http::openapi::ApiDoc::openapi();
+        serde_json::to_value(description).expect("the description is JSON")
+    });
+    let path = described_path(route);
+    let answer = format!("{method} {route}: {status} as {media:?}");
+    let Some(item) = description["paths"].get(&path) else {
+        let left_out = NOT_DESCRIBED.iter().any(|root| {
+            let under = path.strip_prefix(root);
+            under.is_some_and(|rest| rest.is_empty() || (*root != "/" && rest.starts_with('/')))
+        });
+        return match left_out {
+            true => Ok(()),
+            false => Err(format!("{answer}: {path} is not described")),
+        };
+    };
+    // The router answers HEAD by GET where the route has no HEAD of its own.
+    let own = item.get(method.as_str().to_lowercase());
+    let head = *method == Method::HEAD;
+    let Some(operation) = own.or_else(|| item.get("get").filter(|_| head)) else {
+        return match status {
+            StatusCode::METHOD_NOT_ALLOWED => Ok(()),
+            _ => Err(format!("{answer}: the method is not described")),
+        };
+    };
+    let Some(listed) = operation["responses"].get(status.as_str()) else {
+        return Err(format!("{answer}: the status is not described"));
+    };
+    let reference = listed["$ref"].as_str().and_then(|to| to.strip_prefix('#'));
+    let listed = reference.map_or(Some(listed), |to| description.pointer(to));
+    let listed = listed.expect("a reference names a component")["content"].as_object();
+    match media {
+        Some(media) if listed.is_some_and(|content| content.contains_key(media)) => Ok(()),
+        // An answer to HEAD may leave out what the body would be (RFC 9110 §9.3.2).
+        None if head || listed.is_none_or(serde_json::Map::is_empty) => Ok(()),
+        _ => Err(format!(
+            "{answer}: the media type is not described; listed: {:?}",
+            listed.map(|content| content.keys().collect::<Vec<_>>())
+        )),
+    }
+}

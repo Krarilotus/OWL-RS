@@ -6,13 +6,12 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use nrese_reasoner::ReasonerConfig;
-use nrese_server::build_app;
 use nrese_server::federation::HttpServiceClient;
 use nrese_server::policy::PolicyConfig;
 use nrese_store::{FederationConfig, StoreConfig, StoreService};
 use tower::util::ServiceExt;
 
-use crate::support::{body_text, test_app_with_store, test_state_with_store_config};
+use crate::support::{body_text, build_app, test_app_with_store, test_state_with_store_config};
 
 const EX: &str = "http://example.com/";
 

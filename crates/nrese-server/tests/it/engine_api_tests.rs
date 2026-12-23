@@ -1131,7 +1131,7 @@ fn import_with_quarantine_failure() -> (Router, std::sync::Arc<StoreService>) {
     .unwrap();
     let store = state.store();
     store.quarantine().fail_next_commit();
-    (nrese_server::build_app(state), store)
+    (crate::support::build_app(state), store)
 }
 
 #[tokio::test]
@@ -1280,7 +1280,7 @@ async fn quarantine_failure_in_server_file_import_says_load_again() {
     )
     .unwrap();
     state.store().quarantine().fail_next_commit();
-    let app = nrese_server::build_app(state);
+    let app = crate::support::build_app(state);
     let (status, body) = send(
         &app,
         Method::POST,
@@ -1313,7 +1313,7 @@ fn import_on_disk(
     .unwrap();
     let store = state.store();
     fail(&store);
-    (nrese_server::build_app(state), store)
+    (crate::support::build_app(state), store)
 }
 
 /// The load of the one record the store's quarantine lists.
@@ -1391,7 +1391,7 @@ async fn kept_quarantine_without_publication_fails_import_jobs_saying_when_to_re
         let store = state.store();
         store.quarantine().fail_next_placement_sync();
         store.quarantine().fail_next_record_removal();
-        let app = nrese_server::build_app(state);
+        let app = crate::support::build_app(state);
         let (status, text) = send(&app, Method::POST, uri, Some(content_type), body).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{uri}: {text}");
         let started: serde_json::Value = serde_json::from_str(&text).unwrap();
@@ -1420,7 +1420,7 @@ async fn kept_quarantine_answer_names_the_file_the_store_kept() {
         ReasonerConfig::default(),
     )
     .unwrap();
-    let app = nrese_server::build_app(state.clone());
+    let app = crate::support::build_app(state.clone());
     let json = Some("application/json");
     let (status, text) = send(&app, Method::PUT, "/api/v1/repositories/r2", json, "{}").await;
     assert_eq!(status, StatusCode::CREATED, "{text}");
@@ -1500,7 +1500,7 @@ async fn published_server_file_import_job_says_not_to_load_again() {
     )
     .unwrap();
     state.store().quarantine().fail_next_commit();
-    let app = nrese_server::build_app(state);
+    let app = crate::support::build_app(state);
     let (status, body) = send(
         &app,
         Method::POST,

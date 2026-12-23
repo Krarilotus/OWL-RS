@@ -6,8 +6,11 @@ use nrese_store::{StoreConfig, StoreService};
 use tower::util::ServiceExt;
 
 use nrese_server::policy::PolicyConfig;
-use nrese_server::{AppState, DeploymentPosture, build_app};
+use nrese_server::{AppState, DeploymentPosture};
 
+pub use described::build_app;
+
+mod described;
 pub mod held_service;
 
 pub fn test_app() -> Result<axum::Router, Box<dyn std::error::Error>> {

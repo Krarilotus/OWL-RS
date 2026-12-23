@@ -366,7 +366,7 @@ async fn run_import_hold_case(case: &str, patch_body: String, expected_regime: O
         ReasonerConfig::for_mode(ReasoningMode::Owl2Rl),
     )
     .expect("server state");
-    let app = nrese_server::build_app(state.clone());
+    let app = crate::support::build_app(state.clone());
 
     let hold = state.hold_before_rebuild();
     let import_app = app.clone();
@@ -475,7 +475,7 @@ async fn explicit_rebuild_held_across_rule_change_serves_new_rules_not_retired_r
         ReasonerConfig::for_mode(ReasoningMode::Owl2Rl),
     )
     .expect("server state");
-    let app = nrese_server::build_app(state.clone());
+    let app = crate::support::build_app(state.clone());
 
     let seeded = send(
         &app,
@@ -561,7 +561,7 @@ async fn import_ends_with_load_revision_when_repository_becomes_unavailable_befo
         ReasonerConfig::for_mode(ReasoningMode::Owl2Rl),
     )
     .expect("server state");
-    let app = nrese_server::build_app(state.clone());
+    let app = crate::support::build_app(state.clone());
 
     let repo_id = "unavailable-during-import";
     let created = send(
@@ -696,7 +696,7 @@ async fn removing_repository_during_import_rebuild_ends_not_found_unserved_and_r
         ReasonerConfig::for_mode(ReasoningMode::RdfsPlus),
     )
     .expect("server state");
-    let app = nrese_server::build_app(state.clone());
+    let app = crate::support::build_app(state.clone());
 
     let repo_id = "removed-during-import";
     let repo_uri = format!("/api/v1/repositories/{repo_id}");
@@ -950,7 +950,7 @@ async fn removing_on_disk_repository_during_import_refuses_recreate_until_old_st
         ReasonerConfig::for_mode(ReasoningMode::RdfsPlus),
     )
     .expect("server state");
-    let app = nrese_server::build_app(state.clone());
+    let app = crate::support::build_app(state.clone());
 
     let repo_id = "removed-on-disk-during-import";
     let repo_uri = format!("/api/v1/repositories/{repo_id}");
