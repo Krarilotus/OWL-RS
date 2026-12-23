@@ -862,10 +862,11 @@ pub(crate) fn admit_and_prepare(
                 }
                 _ => d.is_fatal(),
             };
+            o.diagnostics.retain(|d| !consistency::aside(d));
             if let Some(d) = findings
                 .iter()
                 .find(|d| blocks_j(d))
-                .or_else(|| premise.diagnostics.iter().find(|d| d.denies_model()))
+                .or_else(|| o.diagnostics.iter().find(|d| d.denies_model()))
             {
                 return Err(Entailed::Unknown(format!(
                     "the joint ontology isn't well-formed OWL 2 DL: {}",

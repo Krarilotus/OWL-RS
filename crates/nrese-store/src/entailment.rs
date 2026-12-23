@@ -631,7 +631,7 @@ impl StoreService {
         let treatments = &self.config().dl.treatments;
         let task = self.dl_stop(Some(deadline));
         let stop = || cancel.is_cancelled() || task.reached();
-        let Ok((premise, read_statements)) =
+        let Ok((mut premise, read_statements)) =
             source::read_premise(snapshot, treatments, true, &stop)
         else {
             let why = source::stopped("the premise", &task);
@@ -641,7 +641,11 @@ impl StoreService {
             });
         };
         let budget = gate::budget(self, Some(cancel), &memory);
-        let checked = consistency::check_before(&premise, &budget, deadline);
+        // The engines run without what `doubt` names: a model of theirs then settles nothing.
+        let findings = premise.diagnostics.clone();
+        let doubt = consistency::set_aside(&mut premise, snapshot);
+        let mut checked = consistency::check_before(&premise, &budget, deadline);
+        premise.diagnostics = findings;
         if let Verdict::Unknown(why) = &checked.verdict {
             let answer = Entailed::Unknown(format!("the premise: {why}"));
             return Ok(DlEvidence {
@@ -650,6 +654,9 @@ impl StoreService {
             });
         }
         let inconsistent = checked.verdict == Verdict::Inconsistent;
+        if let (false, Some(why)) = (inconsistent, &doubt) {
+            checked.verdict = Verdict::Unknown(why.clone());
+        }
         #[cfg(test)]
         crate::service::hooks::run(&crate::service::hooks::AFTER_DL_PREMISE);
         // Over an inconsistent premise too, the answer waits for the conclusion's admission,
@@ -822,16 +829,12 @@ impl StoreService {
             })
             .collect();
         let fresh = fresh?;
-        Ok(DlEvidence {
-            answer: entails_prepared_within(
-                prepared,
-                !read.anonymous.is_empty(),
-                &fresh,
-                &budget,
-                deadline,
-            ),
-            premise: checked.verdict,
-        })
+        let blank = !read.anonymous.is_empty();
+        let answer = match entails_prepared_within(prepared, blank, &fresh, &budget, deadline) {
+            Entailed::No => doubt.map_or(Entailed::No, Entailed::Unknown),
+            told => told,
+        };
+        reply(checked.verdict, answer)
     }
 }
 

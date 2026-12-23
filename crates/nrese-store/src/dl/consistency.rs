@@ -209,16 +209,19 @@ fn naming_before(
     checked
 }
 
-/// Whether `d` is a restriction of OWL 2 DL the source breaks where every axiom is read still:
-/// what the engines prove beside it holds.
+/// Whether `d` is a restriction of OWL 2 DL the source breaks where the engines reason from a
+/// part of the source still, so that what they prove holds: of two definitions of a datatype
+/// they read one, and an axiom over a misplaced `owl:topDataProperty` not at all.
 pub(crate) fn aside(d: &nrese_owl::Diagnostic) -> bool {
     d.denies_model() && matches!(d, nrese_owl::Diagnostic::GlobalRestriction { .. })
 }
 
 /// Takes the findings [`aside`] out of `ontology`, so that the engines start. That they find a
-/// model says nothing for the source then, for the reason returned.
-pub(crate) fn set_aside(ontology: &mut Ontology, name: &dyn Fn(u64) -> String) -> Option<String> {
-    let why = left_out_by(ontology, aside, name, &mut Poll::unstopped()).expect("never stops");
+/// model says nothing for the source then, for the reason returned, its terms as `at` has them.
+pub(crate) fn set_aside(ontology: &mut Ontology, at: &nrese_engine::Snapshot) -> Option<String> {
+    let written = |t| as_written(at.decode(TermId::from_raw(t))?);
+    let name = |t| written(t).unwrap_or_else(|| nameless(t));
+    let why = left_out_by(ontology, aside, &name, &mut Poll::unstopped()).expect("never stops");
     ontology.diagnostics.retain(|d| !aside(d));
     why
 }

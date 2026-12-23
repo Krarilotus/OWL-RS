@@ -244,9 +244,7 @@ fn run<T>(
         .map(|limit| limit.saturating_sub(started.elapsed()));
     match read {
         Ok(mut ontology) => {
-            let written = |t| consistency::as_written(snapshot.decode(TermId::from_raw(t))?);
-            let name = |t| written(t).unwrap_or_else(|| consistency::nameless(t));
-            let why = consistency::set_aside(&mut ontology, &name);
+            let why = consistency::set_aside(&mut ontology, snapshot);
             let mut found = super::gate::cancellable(&stop, |cancel| {
                 options.tableau.cancel = Some(cancel);
                 engine(&ontology, &options)
