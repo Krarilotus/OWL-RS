@@ -242,9 +242,11 @@ fn on_one_writing_thread(test: impl Future<Output = ()>) {
     runtime.block_on(test);
 }
 
-/// The writing thread's syncs of the directory `dir` fail from now on; `None` ends it.
+/// The syncs of the directory `dir` fail from now on, on the writing thread and on this one,
+/// where a route that hands its write to no other thread runs; `None` ends it.
 async fn fail_syncs_of(dir: Option<PathBuf>) {
     let arm = move || fail_dir_sync_of(dir.as_deref().map(|dir| (dir, ErrorKind::Other)));
+    arm();
     tokio::task::spawn_blocking(arm).await.unwrap();
 }
 
