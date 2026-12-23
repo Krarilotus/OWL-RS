@@ -365,11 +365,61 @@ query: SELECT ?s ?n WHERE { ?s <http://www.ontotext.com/owlim/lucene#idx> "alpha
 kept: ?s ?n
 hand: none
 
-name: a variable a search leaves unbound, in a NOT EXISTS
+name: a call a LATERAL's subject undoes, whose unread output an EXISTS reads
+data: :a a :C . :b <http://www.bigdata.com/rdf/search#search> "alpha" .
+query: SELECT ?g WHERE { VALUES ?l { :b } LATERAL { ?l <http://www.bigdata.com/rdf/search#search> "alpha", ?g . FILTER NOT EXISTS { :a :p ?g } } }
+kept: ?g
+hand: "alpha"
+
+name: a rank a search a LATERAL makes leaves unbound, which the rewriting makes one with a node
+data: :a a :C . :s :label "alpha" .
+query: SELECT ?g WHERE { VALUES ?q { "alpha" } LATERAL { :a :p _:m . ?g :p _:m . ?l <http://www.bigdata.com/rdf/search#search> ?q ; <http://www.bigdata.com/rdf/search#rank> ?g, ?r } }
+kept: ?g
+hand: :a
+
+name: a stored score without a search beside a label on both sides of a BIND, in an OPTIONAL
+data: :a a :C ; <http://www.ontotext.com/owlim/lucene#score> 7 ; :rank 7 .
+query: SELECT ?hit WHERE { VALUES ?x { :a } OPTIONAL { ?x <http://www.ontotext.com/owlim/lucene#score> ?r ; :p _:m . BIND(BOUND(?x) && BOUND(?r) AS ?ok) ?x :p _:m ; :rank ?r } BIND(IF(BOUND(?ok), :yes, :no) AS ?hit) }
+kept: ?x
+hand: :yes
+
+name: a blank node as a stored score, without a search
+data: :a a :C . :s <http://www.ontotext.com/owlim/lucene#score> 1, 2 .
+query: SELECT ?x WHERE { :s <http://www.ontotext.com/owlim/lucene#score> _:b . ?x :p [] }
+oracle: SELECT ?x WHERE { ?x :p [] }
+kept: ?x
+hand: :a
+
+name: a blank node as a stored score, beside a search of another node
+data: :a a :C . :s :label "alpha" ; <http://www.ontotext.com/owlim/lucene#score> 1, 2 .
+query: SELECT ?x WHERE { :s <http://www.ontotext.com/owlim/lucene#score> _:b . ?l <http://www.bigdata.com/rdf/search#search> "alpha" . ?x :p [] }
+oracle: SELECT ?x WHERE { ?x :p [] }
+kept: ?x
+hand: :a
+
+name: a label on both sides of a BIND that reads a rank a LATERAL's option takes away
+data: :a a :C ; :link :z . :s :label "alpha" .
+query: SELECT ?hit ?n WHERE { VALUES ?op { <http://www.bigdata.com/rdf/search#rank> } LATERAL { ?l <http://www.bigdata.com/rdf/search#search> "alpha" ; <http://www.bigdata.com/rdf/search#rank> ?g ; ?op ?r . :a :link _:m . BIND(IF(BOUND(?g), :yes, :no) AS ?hit) ?g :link _:m } ?n :p [] }
+kept: ?n
+hand: :no :a
+
+name: a label on the node of a list whose tail a LATERAL gives
 data: :a a :C ; :link :z . :s :label "alpha", "beta" ; :tag :t ; rdf:first :wrong ; rdf:rest rdf:nil .
-query: SELECT ?l WHERE { ?l <http://www.bigdata.com/rdf/search#search> "alpha", ?g . FILTER NOT EXISTS { :a :p ?g . VALUES ?v { 1 } ?n :p [] } }
-kept: ?l
-hand: none
+query: SELECT ?x ?n WHERE { VALUES ?tail { <http://www.w3.org/1999/02/22-rdf-syntax-ns#nil> } LATERAL { _:m <http://www.w3.org/1999/02/22-rdf-syntax-ns#first> ?x ; <http://www.w3.org/1999/02/22-rdf-syntax-ns#rest> ?tail ; <http://jena.apache.org/text#query> "alpha" . VALUES ?v { 1 } _:m :tag :t } ?n :p [] }
+kept: ?x ?n
+hand: :a :s
+
+name: a label on the node of a list with a variable as its tail, without a search
+data: :b :p :cell . :cell rdf:first :v ; rdf:rest rdf:nil .
+query: SELECT ?x WHERE { _:m <http://www.w3.org/1999/02/22-rdf-syntax-ns#first> :v ; <http://www.w3.org/1999/02/22-rdf-syntax-ns#rest> ?tail . VALUES ?k { 1 } ?x :p _:m }
+kept: ?x
+hand: :b
+
+name: a predicate a LATERAL gives beside a pattern of its own
+data: :a a :C . :s :label "alpha" .
+query: SELECT ?s ?x WHERE { VALUES ?q { :label } LATERAL { ?s ?q ?o . ?x :p [] } }
+kept: ?s ?x
+hand: :s :a
 
 name: a score of a variable the rewriting makes one with a search's
 data: :a a :C ; :label "alpha" . :s :label "alpha" ; a :C .

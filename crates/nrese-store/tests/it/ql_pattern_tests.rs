@@ -1195,6 +1195,114 @@ fn an_output_a_search_leaves_unbound_holds_no_label() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Spec (SPARQL 1.1 §18.6): a variable the solution outside leaves unbound is free in an `EXISTS`,
+/// so an anonymous individual may stand for it. The rewriting holds it to the data's terms, and the
+/// answer says so (docs/design/ql-rewriting.md §7).
+const LEFT_UNBOUND: [&str; 2] = [
+    "SELECT ?l WHERE { ?l bds:search \"alpha\", ?g . FILTER NOT EXISTS { :a :p ?g } }",
+    "SELECT ?l WHERE { VALUES ?q { \"alpha\" } LATERAL { ?l bds:search ?q ; bds:rank ?g, ?r .
+        FILTER NOT EXISTS { :a :p ?g } } }",
+];
+
+/// The number of rows of `text` over a `:C` and a label, and its status.
+fn told(more: &str, text: &str) -> (usize, String) {
+    let data = format!(
+        "{}:a a :C . :s :label \"alpha\" . {more}",
+        restrictions(AXIOMS)
+    );
+    let world = World::new(&data, AXIOMS);
+    let request = SparqlQueryRequest::all(format!("{PREFIXES}{text}"));
+    let result = world.on.execute_query(&request).unwrap();
+    let told = result.completeness.expect("a status").header();
+    (solutions(&result.payload).1.len(), told)
+}
+
+#[test]
+fn an_exists_over_a_variable_left_unbound_is_not_told_complete() {
+    for text in LEFT_UNBOUND {
+        let (rows, told) = told("", text);
+        assert!(rows == 0 || told.starts_with("unsound;"), "{text}: {told}");
+    }
+}
+
+#[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+fn an_exists_reads_an_output_a_search_leaves_unbound_freely() {
+    assert_eq!(told("", LEFT_UNBOUND[0]).0, 0);
+}
+
+#[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+fn an_exists_reads_a_rank_a_later_search_leaves_unbound_freely() {
+    assert_eq!(told("", LEFT_UNBOUND[1]).0, 0);
+}
+
+/// The value put in makes the search two statements, which bind `?g`: the row is certain.
+#[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+fn an_exists_over_a_statement_a_lateral_makes_of_a_search_is_told_complete() {
+    let stored = ":b <http://www.bigdata.com/rdf/search#search> \"alpha\" .";
+    let text = "SELECT ?g WHERE { VALUES ?l { :b } LATERAL { ?l bds:search \"alpha\", ?g .
+        FILTER NOT EXISTS { :a :p ?g } } }";
+    let (rows, told) = told(stored, text);
+    assert!(rows == 1 && told.starts_with("complete;"), "{rows}, {told}");
+}
+
+/// Spec (SPARQL 1.1 §18.6, SEP-0006): a value put in from outside a `LATERAL` or an `EXISTS` holds
+/// in an `EXISTS` inside it too. No node is known to have `:zz`, `:a` or `:b` as its `:p`.
+#[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+fn an_exists_inside_a_lateral_reads_the_value_put_in() {
+    let text = "SELECT ?z ?n WHERE { VALUES ?z { :a :zz } LATERAL { ?n :p [] .
+        FILTER NOT EXISTS { ?x :p ?z } } }";
+    assert_eq!(told("", text).0, 2);
+}
+
+#[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+fn a_not_exists_inside_a_not_exists_reads_the_value_put_in() {
+    let text = "SELECT ?y WHERE { VALUES ?y { :b } FILTER NOT EXISTS { ?n :p [] .
+        FILTER NOT EXISTS { :a :p ?y } } }";
+    assert_eq!(told("", text).0, 0);
+}
+
+#[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+fn an_exists_inside_an_exists_reads_the_value_put_in() {
+    let text = "SELECT ?y WHERE { VALUES ?y { :b } FILTER EXISTS { ?n :p [] .
+        FILTER EXISTS { :a :p ?y } } }";
+    assert_eq!(told("", text).0, 0);
+}
+
+/// Spec (docs/design/ql-rewriting.md §2, docs/ops/http-api.md, Full-text search): a call takes its
+/// list, whose blank nodes are no statement's, also where a `LATERAL` completes it: the label used
+/// again beyond a `VALUES` or a `BIND` is the other pattern's own, and `:a` has an anonymous `:p`.
+#[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+fn a_label_on_the_list_of_a_call_a_lateral_completes_is_free_elsewhere() {
+    let text = "SELECT ?x ?y WHERE { VALUES ?w { \"alpha\" } LATERAL { _:m rdf:first ?y ;
+        rdf:rest rdf:nil ; text:query ?w . BIND(1 AS ?k) ?x :p _:m } }";
+    assert_eq!(told("", text).0, 1);
+}
+
+#[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+fn a_label_among_the_outputs_of_a_call_a_lateral_completes_is_free_elsewhere() {
+    let text = "SELECT ?x ?y WHERE { VALUES ?w { \"alpha\" } LATERAL {
+        (?y ?r ?o _:m) text:query ?w . VALUES ?k { 1 } ?x :p _:m } }";
+    assert_eq!(told("", text).0, 1);
+}
+
+/// Spec (docs/design/ql-rewriting.md §2): a label on both sides of a `BIND` is one existential. The
+/// `BIND` reads a rank that every hit has, whatever word the `LATERAL` puts in.
+#[test]
+#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
+fn a_label_across_a_bind_that_reads_a_rank_a_lateral_completes_is_one_existential() {
+    let text = "SELECT ?x WHERE { VALUES ?w { \"alpha\" } LATERAL { ?l bds:search ?w ;
+        bds:rank ?r . ?x :p _:m . BIND(BOUND(?x) && BOUND(?r) AS ?k) ?x :p _:m ; :rank ?r } }";
+    assert_eq!(told(":a :rank 1 .", text).0, 1);
+}
+
 /// Spec (docs/design/ql-rewriting.md §1): the rewriting reads the default graph. What it doesn't
 /// read, a named graph's pattern or an aggregate's `EXISTS`, stays as it is written beside a
 /// group that is rewritten: no `VALUES` in the query that runs, nor in the printed one.

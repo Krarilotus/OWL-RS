@@ -142,6 +142,12 @@ witness-52 print/on # refused: the printer states it can't express it: rdf:first
 witness-53 print/on # refused: the printer states it can't express it: rdf:first and rdf:rest are of the schema vocabulary
 witness-57 print/on # refused: the printer states it can't express it: rdf:first and rdf:rest are of the schema vocabulary
 witness-58 print/on # beyond: printed-search: a search takes a variable for its score and no blank node, which is printed as one
+witness-61 print/on # refused: the printer states it can't express it: a variable predicate
+witness-62 print/on # refused: the printer states it can't express it: a variable predicate
+witness-64 print/on # refused: the printer states it can't express it: a variable predicate
+witness-65 print/on # refused: the printer states it can't express it: rdf:first and rdf:rest are of the schema vocabulary
+witness-66 print/on # refused: the printer states it can't express it: rdf:first and rdf:rest are of the schema vocabulary
+witness-67 print/on # refused: the printer states it can't express it: a variable predicate
 record-091 native/on # count: two anonymous chains project to one added empty mapping, the chase keeps both
 record-091 store/on # count: two anonymous chains project to one added empty mapping, the chase keeps both
 record-091 written/on # count: two anonymous chains project to one added empty mapping, the chase keeps both
