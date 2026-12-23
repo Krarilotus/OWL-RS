@@ -167,13 +167,14 @@ gate_passed_file() { printf '%s/nrese-gate-passed\n' "$(git rev-parse --git-comm
 
 # The gates submitted: a line `<gate_key of the TREE, for windows too> | <job> <commit> <class or -> [<job>@<host>
 # it re-checks]` in <git-common-dir>/nrese-gate-submitted, written by scripts/lib/fleet-gate.sh before the job
-# exists. It says where to look for a result, never what the result was.
+# exists, each from a fresh line. It says where to look for a result, never what the result was.
 gate_noted_file() { printf '%s/nrese-gate-submitted\n' "$(git rev-parse --git-common-dir)"; }
-gate_note() { printf '%s | %s\n' "$1" "$2" >> "$(gate_noted_file)"; }
+gate_note() { printf '\n%s | %s\n' "$1" "$2" >> "$(gate_noted_file)"; }
 # gate_noted KEY: the jobs noted for KEY (their lines after the key), the newest first.
 gate_noted() {
-  awk -v k="$1 | " 'index($0, k) == 1 { l[++n] = substr($0, length(k) + 1) } END { while (n) print l[n--] }' \
-    "$(gate_noted_file)" 2> /dev/null
+  k="$1 | " awk 'BEGIN { k = ENVIRON["k"] }  # as it is: -v would read its backslashes
+    index($0, k) == 1 { l[++n] = substr($0, length(k) + 1) }
+    END { while (n) print l[n--] }' "$(gate_noted_file)" 2> /dev/null
 }
 
 # gate_pass KEY: the record of a pass for KEY (where it ran), if one is recorded.

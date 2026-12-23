@@ -842,7 +842,7 @@ case "$1" in
   submit) n=$(( $(cat "$FAKE/n" 2> /dev/null || echo 0) + 1 )); echo $n > "$FAKE/n"
           cp "$2" "$FAKE/job-$n.toml"; echo gate-$n ;;
   status) [ -e "$FAKE/status-$2" ] || { echo "no job $2" >&2; exit 1; }
-          cat "$FAKE/status-$2" ;;
+          cat "$FAKE/status-$2"; [ ! -e "$FAKE/failing-$2" ] ;;
   cancel) echo "$2" >> "$FAKE/cancelled" ;;
   results) [ ! -e "$FAKE/ended-$2" ] || { cat "$FAKE/ended-$2"; exit 1; }
            [ "$3" = --json ] && printf '{"path": "%s"}\\n' "$FAKE/results-$2" || echo "$FAKE/results-$2" ;;

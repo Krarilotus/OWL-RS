@@ -20,16 +20,27 @@ READS = (".gitattributes", ".githooks/pre-push", "benches/hosts.toml", "benches/
 
 LINE = "refs/heads/refactor/engine-v2"
 FAILING = {"code": 1, "steps": [{"name": "test", "code": 1, "seconds": 1}]}
-# In every script: a second of its own for each job's id, a kill -9 of the follower at the fleet call $KILL_AT,
-# and, once results are asked for with $FAKE/twin there, a newer job of the same gate noted, gate-9.
+# In every script: a second of its own for each job's id ($SECOND: that one), a kill -9 of the follower at the
+# fleet call $KILL_AT; once results are asked for with $FAKE/twin there, a newer job of the same gate noted,
+# gate-9; between two polls the answer $FAKE/next, if there, becomes job $NEXT's; and with $FAKE/known there
+# the fleet knows each job by its own id from its submission.
 SHIM = r"""
-date() { if [ "$*" = +%s ]; then echo $((1000 + $(cat "$FAKE/n" 2> /dev/null || echo 0))); else command date "$@"; fi; }
+date() {
+  [ "$*" = +%s ] || { command date "$@"; return; }
+  echo "${SECOND:-$((1000 + $(cat "$FAKE/n" 2> /dev/null || echo 0)))}"
+}
+sleep() { [ ! -e "$FAKE/next" ] || mv "$FAKE/next" "$FAKE/status-$NEXT"; command sleep "$@"; }
 timeout() {
   [ -z "${KILL_AT:-}" ] || [[ "$* " != *"/fleet $KILL_AT "* ]] || { kill -9 $$; exit 1; }
   if [ -e "$FAKE/twin" ] && [[ $* == *"/fleet results "* ]]; then
     rm "$FAKE/twin"
     sed -n '$s/ | [^ ]* / | gate-9 /p' .git/nrese-gate-submitted > "$FAKE/line"
     cat "$FAKE/line" >> .git/nrese-gate-submitted
+  fi
+  if [ -e "$FAKE/known" ] && [[ $* == *"/fleet submit "* ]]; then
+    local n=gate-$(($(cat "$FAKE/n") + 1)) id
+    id=$(sed -n 's/^id = "\(.*\)"/\1/p' "${!#}")
+    cp "$FAKE/status-$n" "$FAKE/status-$id" && cp -r "$FAKE/results-$n" "$FAKE/results-$id"
   fi
   command timeout "$@"
 }
@@ -74,6 +85,12 @@ class Survives(fixture.Repo):
         (self.fake / f"status-{job}").write_text(json.dumps({"state": state, "host": "shared-host"}))
         if ended:
             (self.fake / f"ended-{job}").write_text(json.dumps({"error": f"{job} has no results yet", "result": ended}))
+
+    def followed(self, job, **call):
+        """The call that finds JOB running, and between two polls as it stands now."""
+        (self.fake / f"status-{job}").rename(self.fake / "next")
+        (self.fake / f"status-{job}").write_text(json.dumps({"state": "running", "host": "shared-host"}))
+        return self.call(NEXT=job, **call)
 
     def ends(self, job, state, host="shared-host", **result):
         """JOB ended with a whole record of the tip's push gate for a.txt, changed by RESULT."""
@@ -160,6 +177,62 @@ class Survives(fixture.Repo):
                 code, said = self.call()
                 self.assertEqual((code, len(self.passes())), (want, int(want == 0)), f"SPEC newer-failed\n{said}")
 
+    def test_neither_a_confirmation_nor_a_replacement_hides_a_newer_failure(self):
+        # Another call's job fails while this call has its first; then this call's second one passes.
+        for name in ("confirmation", "replacement"):
+            with self.subTest(name):
+                self.forget()
+                if name == "confirmation":
+                    self.ends("gate-1", "failed", host="dev-host", **FAILING)
+                    self.ends("gate-2", "done")
+                else:
+                    self.ends(self.left(), "done", tree="0" * 40)
+                    self.ends("gate-2", "done")
+                self.ends("gate-9", "failed", **FAILING)
+                (self.fake / "twin").touch()
+                code, said = self.call()
+                self.assertEqual((code, len(self.sent()), self.passes()), (75, 2, []), f"SPEC hidden-failure\n{said}")
+
+    def test_a_calls_own_failure_doesnt_hold_the_pass_that_re_checks_it(self):
+        # The job taken up has no record that counts, its replacement fails on an unconfirmed host, and the
+        # confirmation passes.
+        self.ends(self.left(), "done", tree="0" * 40)
+        self.ends("gate-2", "failed", host="dev-host", **FAILING)
+        self.ends("gate-3", "done")
+        (self.fake / "known").touch()
+        code, said = self.call()
+        self.assertEqual((code, len(self.sent()), len(self.passes())), (0, 3, 1), f"SPEC own-failure\n{said}")
+
+    def test_a_torn_note_doesnt_hide_the_next_one(self):
+        self.ends(self.left(), "done")
+        with (self.repo / ".git" / "nrese-gate-submitted").open("a", newline="\n") as notes:
+            notes.write("push " + self.tree(self.tip)[:17])
+        self.ends(self.left(NRESE_GATE_RERUN="1"), "failed", **FAILING)
+        code, said = self.call()
+        self.assertEqual((code, len(self.sent()), self.passes()), (1, 2, []), f"SPEC torn-note\n{said}")
+
+    def test_two_calls_in_one_second_have_two_jobs(self):
+        # Their last part has six digits or more: the fleet leaves such a part out of the name it finds a
+        # gate's earlier runs by.
+        ids = [self.left(NRESE_GATE_RERUN="1", SECOND="1798059999") for _ in range(2)]
+        self.assertEqual(len(set(ids)), 2, f"SPEC own-id: {ids}")
+        for job in ids:
+            self.assertRegex(job, rf"^gate-push-{self.tree(self.tip)[:10]}-1798059999-\d{{6,}}$", "SPEC own-id")
+
+    def test_a_gate_is_found_under_flags_with_backslashes(self):
+        self.env["RUSTFLAGS"] = "-Lnative=C:\\temp\\lib"
+        self.ends(self.left(), "failed", **FAILING)
+        code, said = self.call()
+        self.assertEqual((code, len(self.sent())), (1, 1), f"SPEC literal-key\n{said}")
+
+    def test_a_status_call_that_failed_is_no_answer(self):
+        job = self.left()
+        self.stands(job, "cancelled")
+        (self.fake / f"failing-{job}").touch()
+        self.stands("gate-2", "blocked")
+        code, said = self.call()
+        self.assertEqual((code, len(self.sent())), (75, 1), f"SPEC failed-call\n{said}")
+
     def test_a_pass_the_fleets_silence_kept_from_the_list_is_found_by_the_next_call(self):
         # First the fleet doesn't answer for a twin, then for the job itself: nothing is recorded and nothing
         # submitted. Once it answers (the twin never became a job), the finished job is taken up.
@@ -201,12 +274,27 @@ class Survives(fixture.Repo):
         code, said = self.call(ref=LINE)
         self.assertEqual((code, self.passes(), len(self.sent())), (75, [], 2), f"SPEC borrowed-never-lands\n{said}")
 
+    def test_a_failure_in_a_borrowed_lane_stops_a_landing_too(self):
+        self.ends(self.left(), "failed", lane="borrowed", **FAILING)
+        code, said = self.call(ref=LINE)
+        self.assertEqual((code, len(self.sent())), (1, 1), f"SPEC borrowed-failure\n{said}")
+
     def test_after_a_cancelled_job_the_next_call_submits_and_the_first_says_who_cancelled_it(self):
         self.stands(self.left(), "cancelled")
         self.stands("gate-2", "cancelled", by="t3:another")
         code, said = self.call()
         self.assertEqual((code, len(self.sent()), "cancelled by t3:another" in said), (75, 2, True),
                          f"SPEC cancelled\n{said}")
+
+    def test_a_job_cancelled_while_a_second_caller_follows_it_is_submitted_by_the_next(self):
+        job = self.left()
+        self.stands(job, "cancelled", by="t3:another")
+        code, said = self.followed(job)
+        self.assertEqual((code, len(self.sent()), "cancelled by t3:another" in said, self.cancelled()),
+                         (75, 1, True, False), f"SPEC cancelled-followed\n{said}")
+        self.stands("gate-2", "blocked")
+        _, said = self.call()
+        self.assertEqual(len(self.sent()), 2, f"SPEC cancelled-followed\n{said}")
 
     def test_a_job_the_fleet_ended_at_its_start_deadline_is_no_failure_of_the_tree(self):
         # What the fleet answers then (seen in a run of 23 Dec 2026): failed, this cause, no results.
@@ -224,6 +312,10 @@ class Survives(fixture.Repo):
                 code, said = self.call(NRESE_GATE_MAX_S="1", NRESE_GATE_EST_MIN="0")
                 self.assertEqual((code, len(self.sent()), self.cancelled()), (75, 1, False),
                                  f"SPEC never-cancels\n{said}")
+        self.ends(job, "done")
+        code, said = self.followed(job)
+        self.assertEqual((code, len(self.sent()), self.passes(), self.cancelled()),
+                         (0, 1, [f"{self.tip} fleet:{job}@shared-host cpu=znver3"], False), f"SPEC follows\n{said}")
 
     def test_a_landing_follows_only_a_job_of_its_own_class(self):
         for state in ("pending", "running"):
@@ -237,10 +329,12 @@ class Survives(fixture.Repo):
                 self.assertEqual(len(self.sent()), before + 2, f"SPEC own-class\n{said}")
 
     def test_a_job_carries_the_latest_start_its_follower_waits_for(self):
-        # The start window, or where a start the fleet expects may hold it open, the limit less the estimate.
+        # The start window, or where a start the fleet expects may hold it open, the limit less the estimate; a
+        # minute at least (the fleet refuses 0).
         del self.env["NRESE_GATE_START_S"]
         for tier, env, want in (("push", {"NRESE_GATE_START_S": "2400", "NRESE_GATE_MAX_S": "3000"}, 40),
                                 ("push", {"NRESE_GATE_START_S": "100", "NRESE_GATE_MAX_S": "100"}, 2),
+                                ("push", {"NRESE_GATE_START_S": "0", "NRESE_GATE_MAX_S": "10"}, 1),
                                 ("windows", {}, 141)):  # 10,800 s less 39 min; its window is 30 min
             with self.subTest(tier=tier, **env):
                 self.stands(f"gate-{len(self.sent()) + 1}", "blocked")
@@ -257,6 +351,13 @@ class Survives(fixture.Repo):
         self.assertEqual((code, len(self.sent()), self.passes()),
                          (0, 2, [f"{self.tip} fleet:{confirming}@shared-host cpu=znver3 re-checking "
                                  "fleet:gate-1@dev-host (failed there)"]), f"SPEC taken-up-recheck\n{said}")
+
+    def test_a_confirming_run_taken_up_from_an_unconfirmed_host_is_no_pass(self):
+        self.ends("gate-1", "failed", host="dev-host", **FAILING)
+        self.call(kill="status gate-2")
+        self.ends(re.search(r'^id = "(.*)"$', self.sent()[-1], re.M).group(1), "done", host="dev-host-wsl")
+        code, said = self.call()
+        self.assertEqual((code, self.passes()), (75, []), f"SPEC unconfirmed-confirms\n{said}")
 
     def test_a_gate_that_doesnt_say_where_it_ran_is_no_pass(self):
         # The gate exits 0 and leaves nothing, or its place without the commit it ran on.

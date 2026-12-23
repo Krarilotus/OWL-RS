@@ -34,8 +34,9 @@
 # never started is passed over. A landing takes up a waiting or running job of its own class only (a
 # package's can be stopped for timed work). A job taken up is judged as any, and never cancelled here; where
 # its record is no verdict, this call submits its own. The newest job decides: if it failed, that is the
-# verdict until NRESE_GATE_REPAIR, and no older job's pass is recorded over it. NRESE_GATE_RERUN: a new job in any case; so is a nightly
-# run, whose pass is its day's. Whoever drops a commit cancels its job by hand (it says how).
+# verdict until NRESE_GATE_REPAIR, and no older job's pass is recorded over it. NRESE_GATE_RERUN: a new job
+# in any case; so is a nightly run, whose pass is its day's. Whoever drops a commit cancels its job by hand
+# (it says how).
 # NRESE_GATE_REPAIR: what was repaired since this gate failed for a cause outside the tree, and the
 # evidence. The fleet refuses a failed job's rerun without it, and escalates the same failure again.
 #
@@ -167,13 +168,17 @@ job=$(mktemp)
 trap 'rm -f "$job"' EXIT
 key=$(gate_key "$mode" "$tree" "$list_hash" "$identity")
 fresh=${NRESE_GATE_RERUN:-} rechecks=""
+mine=""  # the jobs this call had, taken up or submitted, the first one first
+# In an id after its second: two calls in one second have two jobs. Six digits, which the fleet leaves out of
+# the name it keeps a job's history by.
+own=$(printf -- '-%06d' $$)
 # The latest start a follower waits for, in minutes: its window's end or, where the fleet expects a start in
 # time, the limit less the estimate. A job left behind that hasn't started by then the fleet ends.
 start_deadline=$(awk -v s="$start_s" -v m="$max_s" -v e="$est" \
-  'BEGIN { l = m - e * 60; if (l < s) l = s; l /= 60; print int(l) + (l > int(l)) }')
+  'BEGIN { l = m - e * 60; if (l < s) l = s; l /= 60; if (l < 1) l = 1; print int(l) + (l > int(l)) }')
 [ "$mode" != nightly ] || fresh=1
 
-# take_up: the newest job noted for this gate as this call's (sets fleet_id, noted, ran_on, rechecks), if
+# take_up: the newest job noted for this gate as this call's (sets fleet_id, mine, ran_on, rechecks), if
 # it is one to follow (above).
 take_up() {
   local id on its_class first state
@@ -186,7 +191,7 @@ take_up() {
       done) ;;
       *) return 1 ;;
     esac
-    fleet_id=$id fleet_taken=1 noted=$id ran_on=$on rechecks=$first
+    fleet_id=$id fleet_taken=1 mine=$id ran_on=$on rechecks=$first
     fleet_say "taken up ($state; submitted before for $on): nothing new is submitted"
     return 0
   done < <(gate_noted "$key")
@@ -212,7 +217,8 @@ gate() {
 # submit HOSTS: a new job, noted before it exists.
 submit() {
   # The first job's id at the outside check's second (below); a re-check's at its own.
-  noted="gate-$mode-${tree:0:10}-${stamp:-$(date +%s)}" ran_on=$commit stamp="" fleet_id="" fleet_taken=""
+  local noted="gate-$mode-${tree:0:10}-${stamp:-$(date +%s)$own}"
+  mine="${mine:+$mine }$noted" ran_on=$commit stamp="" fleet_id="" fleet_taken=""
   {
     echo "id = $(q "$noted")"
     echo 'group = "gate"'
@@ -304,7 +310,7 @@ except OSError:
 want = {"tier": mode, "tree": tree, "list_hash": list_hash, "identity": identity,
         "w3c_optional": bool(w3c), "tracked_changes": "", "job": job, "fleet_host": host,
         "attempt": attempt, "summary": True, "runtime": runtime or None}
-if own_lane:  # never on a borrowed lane's result
+if own_lane and state == "done":  # never a borrowed lane's pass; a failure there is one
     want["lane"] = None
 wrong = [f"{k} {r.get(k)!r}, not {v!r}" for k, v in want.items() if r.get(k) != v]
 steps = r.get("steps") or []
@@ -330,7 +336,7 @@ EOF
 # -outside after the tier, at the same second. Its hosts: the private overlay's [fleet] gate_outside
 # (benches/suite/suitekit/hosts.py fleet), or NRESE_GATE_OUTSIDE_HOSTS; with neither it isn't submitted,
 # and the run says so. NRESE_GATE_NO_OUTSIDE: not submitted.
-stamp=$(date +%s)
+stamp=$(date +%s)$own
 outside_hosts=""
 if [ "$mode" = nightly ] && [ -z "${NRESE_GATE_NO_OUTSIDE:-}" ]; then
   outside_hosts=${NRESE_GATE_OUTSIDE_HOSTS:-$(fleet_hosts gate_outside 2> /dev/null)}
@@ -383,6 +389,9 @@ fi
 
 gate "${NRESE_GATE_HOSTS:-}"
 first=$fleet_id first_host=$host
+# A confirming run taken up, as one submitted below.
+[[ $verdict != passed* || -z $rechecks || $unconfirmed != *" $host "* ]] \
+  || no_verdict "a confirmation from $host, unconfirmed itself, doesn't count (NRESE_GATE_RERUN=1 starts anew)"
 if [[ $verdict == failed* && $unconfirmed == *" $host "* ]]; then
   sed -n '/^=== summary/,$p' "$log"
   confirm=${NRESE_GATE_CONFIRM_HOSTS:-$(fleet_hosts "$confirm_list")} || no_verdict "can't read confirmation hosts"
@@ -404,7 +413,10 @@ if [[ $verdict == failed* && $unconfirmed == *" $host "* ]]; then
 fi
 case $verdict in
   passed*)
-    while read -r newer _ && [ "$newer" != "$noted" ]; do
+    # Back to the first job this call had: neither a confirmation nor a replacement hides a failure since. A
+    # newer job that still runs doesn't hold the pass.
+    while read -r newer _ && [ "$newer" != "${mine%% *}" ]; do
+      [[ " $mine " != *" $newer "* ]] || continue
       state=$(fleet_job_now "$newer") || no_verdict "it passed, but the fleet doesn't say how the newer $newer stands"
       case $state in failed | lost) no_verdict "it passed, but the newer $newer, which decides, didn't ($state)" ;; esac
     done < <(gate_noted "$key")

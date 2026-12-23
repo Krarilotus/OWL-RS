@@ -94,8 +94,8 @@ print(functools.reduce(lambda j, k: j[k], sys.argv[1].split("."), answer) or "")
 
 fleet_job_now() {
   local said state
-  said=$(timeout --kill-after=10 30 "$fleet_bin" status "$1" --json 2>&1)
-  [[ $said != "no job $1"* ]] || { echo unknown; return; }
+  said=$(timeout --kill-after=10 30 "$fleet_bin" status "$1" --json 2>&1) \
+    || { [ "${said%$'\r'}" = "no job $1" ] && echo unknown; return; }
   state=$(printf '%s\n' "$said" | fleet_field state)
   if [ "$state" = done ] || [ "$state" = failed ]; then
     said=$(timeout --kill-after=10 300 "$fleet_bin" results "$1" --json 2>&1)
