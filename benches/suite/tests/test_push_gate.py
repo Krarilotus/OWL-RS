@@ -468,6 +468,59 @@ class PushGate(Repo):
                          f"SPEC push-base: a stale engine-v2 is refused before the fleet\n{done.stderr}")
         self.assertIn("fetch first", done.stderr)
 
+    def merged(self):
+        """A package published with a.txt changed, which then took in the line (its c.txt moved):
+        its published head and the new one."""
+        self.git(self.repo, "checkout", "-q", "--detach", self.base)
+        line = self.commit("c.txt", "the line moved\n")
+        self.git(self.repo, "push", "-q", "origin", "HEAD:refs/heads/refactor/engine-v2")
+        self.git(self.repo, "checkout", "-q", "--detach", self.base)
+        published = self.commit("a.txt", "a changed\n")
+        self.git(self.repo, "merge", "-q", "--no-ff", "-m", "the line", line)
+        return published, self.git(self.repo, "rev-parse", "HEAD")
+
+    def test_a_package_that_took_in_the_line_is_gated_on_its_own_files(self):
+        # Spec (23 Dec 2026): once a package took in the line, its push is gated on what it changes against the line,
+        # as its landing is, not on the line's files too; so the pass of its tier run by hand serves the push.
+        published, tip = self.merged()
+        self.fleet("done", self.tree(tip), ["a.txt"])
+        by_hand = subprocess.run([BASH, "scripts/check.sh", "push"], cwd=self.repo, capture_output=True, text=True,
+                                 env=self.env, timeout=120, stdin=subprocess.DEVNULL)
+        self.assertEqual((by_hand.returncode, [files for _, _, files in self.jobs()]), (0, [["a.txt"]]), by_hand.stderr)
+        self.fleet("pending")
+        done = self.push(("refs/heads/pkg/x", tip, "refs/heads/pkg/x", published))
+        self.assertEqual((done.returncode, len(self.jobs())), (0, 1), f"SPEC merged-line\n{done.stdout}{done.stderr}")
+
+    def test_only_a_package_and_a_line_that_answers_narrow_the_range(self):
+        # Spec (as above): a push that lands, on the line or a release branch, or goes to main keeps the range from
+        # what the remote has; so does a package's where the remote's line can't be told.
+        published, tip = self.merged()
+        self.fleet("pending")
+        refs = ("refactor/engine-v2", "release/v9", "main", "pkg/x")
+        for ref in refs:
+            if ref == "pkg/x":
+                self.git(self.origin, "update-ref", "-d", "refs/heads/refactor/engine-v2")
+            self.push(("refs/heads/x", tip, f"refs/heads/{ref}", published))
+        self.assertEqual([files for _, _, files in self.jobs()], [["c.txt"]] * len(refs), "SPEC merged-line: narrowed")
+
+    def test_no_replace_ref_or_graft_moves_the_line_for_a_package(self):
+        # Spec (as above): the commits as stored. One that made the line, moved on since, seem to hold the pushed
+        # commit would leave its files out.
+        published, tip = self.merged()
+        self.git(self.repo, "checkout", "-q", "--detach", f"{tip}^2")
+        line = self.commit("b.txt", "the line moved on\n")
+        self.git(self.repo, "push", "-q", "origin", "HEAD:refs/heads/refactor/engine-v2")
+        (self.repo / ".git/info").mkdir(exist_ok=True)
+        self.fleet("pending")
+        for spoil in (lambda: self.git(self.repo, "replace", "--graft", line, tip),
+                      lambda: (self.git(self.repo, "replace", "-d", line),
+                               self.git(self.repo, "replace", f"{tip}^2", tip)),
+                      lambda: (self.git(self.repo, "replace", "-d", f"{tip}^2"),
+                               (self.repo / ".git/info/grafts").write_text(f"{line} {tip}\n", newline="\n"))):
+            spoil()
+            self.push(("refs/heads/x", tip, "refs/heads/pkg/x", published))
+        self.assertEqual([files for _, _, files in self.jobs()], [["a.txt"]] * 3, "SPEC merged-line: the stored commits")
+
     def test_only_the_push_urls_own_branch_answers(self):
         # Spec (as above): the answer is refactor/engine-v2's own row from the URL the push goes to; a longer ref
         # that ends in that name, or a URL Git rewrites for the read, answers nothing (no base, no job).

@@ -873,7 +873,7 @@ exec_changed() {
 # fails: an empty list would gate nothing. A rename is listed by both its names (what was read
 # from where it left changed too), and a path as it is, not quoted (gate_files).
 
-gate_files() { git -c core.quotePath=false "$@"; }
+gate_files() { GIT_NO_REPLACE_OBJECTS=1 git -c core.quotePath=false "$@"; }
 changed_files() {
   if [ "$1" = commit ] && git rev-parse -q --verify MERGE_HEAD > /dev/null; then
     comm -12 <(gate_files diff --no-renames --name-only --cached HEAD | sort) \
@@ -916,6 +916,16 @@ if [ "$mode" = push ] && [ -z "${NRESE_ON_BUILD_HOST:-}" ]; then
     exit $?
   fi
   ratchet || exit $?
+  # A package that took in the line since its published head: its files are what it changes against the line, as
+  # for its tier by hand and a landing on that line, not the line's too. The files only: the names check above
+  # read the whole range. Never a push that lands or goes to main (may_borrow), and only where the remote the
+  # push goes to tells its line; the commits as stored, no replace ref or graft.
+  if may_borrow "${NRESE_PUSH_REF:-}" && line=$(engine_v2_at "${NRESE_PUSH_REMOTE:-}") \
+    && left=$(export GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=/dev/null
+      left=$(git merge-base "$push_commit" "$line" 2> /dev/null) \
+        && [ -n "$(git rev-list -1 "$left" --not "$push_base" 2> /dev/null)" ] && echo "$left"); then
+    push_base=$left
+  fi
 fi
 # The quick check checks one commit too (NRESE_PUSH_COMMIT, else HEAD), on its branch's files: from
 # NRESE_PUSH_BASE, else from where it left origin's refactor/engine-v2, never from its upstream: a
