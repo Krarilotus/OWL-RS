@@ -186,6 +186,12 @@ pub(super) fn names_search(iri: &str) -> bool {
     iri == JENA_QUERY || iri.starts_with(BDS) || iri.starts_with(LUC)
 }
 
+/// Whether `iri` is a search's call, not its option: `bds:search`, `text:query` or an index.
+pub(super) fn names_call(iri: &str) -> bool {
+    let option = iri.strip_prefix(BDS).is_some_and(|name| name != "search");
+    names_search(iri) && !option && iri.strip_prefix(LUC) != Some("score")
+}
+
 /// Whether a query is evaluated as written: asked so in `options`, or its pattern may hold a
 /// search anywhere, in an `EXISTS` too. A search reads the group it is written in whole,
 /// which the rewrites and routes that move triple patterns between groups don't know.

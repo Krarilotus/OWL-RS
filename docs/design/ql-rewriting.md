@@ -125,10 +125,20 @@ triples of the group connected with it are read as one basic graph pattern, befo
 term's parts are taken out; the others stay where they are, a text search and its options
 among them. A path from the label to itself that may take no step says nothing beside a triple
 that holds the label, and goes. In three cases the label matches stored terms only, and the
-answer says so (§7): another path uses it, or a text search binds it, or names it before a
-`LATERAL` completes its call; a `BIND` between draws a value; or neither side can move across
-the `BIND`s between, which read a variable of the triples before them, and bind one of those
-after them or read it while it may be unbound.
+answer says so (§7): another path uses it, or a text search binds it, or could once values are
+put in; a `BIND` between draws a value; or neither side can move across the `BIND`s between,
+which read a variable of the triples before them, and bind one of those after them or read it
+while it may be unbound.
+
+**A text search in the pattern** stays as it is written, its options and lists with it. Whether a
+triple is part of one can change when a `LATERAL` or an `EXISTS` puts values in after the
+rewriting, so nothing is concluded from a pattern where another triple could become a call (a
+variable predicate, a call without its word) or where a list beside a call has a variable as its
+tail: its search triples and list cells stay, and none of their variables counts as bound. In a
+pattern without a search every triple is an ordinary one, a stored score too. Where a branch makes
+a search's variable one with another, the search's stands for both; where it makes it one with a
+constant, or with a variable of a search too, the search is a pattern of its own there, joined with
+the rest: it may leave the variable unbound.
 
 **Tree witnesses** (Kikot et al.), per basic graph pattern: a connected set `tᵢ` of the
 pattern's existential variables (blank nodes, and variables nothing outside the pattern
@@ -355,7 +365,9 @@ conservatively:
 **Per query:** `sound-only` when an atom reads an affected term, when a pattern reached a
 bound (§5), when a predicate or class is a variable, or when a pattern the rewriting doesn't
 enter (`SERVICE`, a property path, an aggregate's `EXISTS`) reads a term the rewriting
-would change or an affected term. Under a negation each of these is `unsound` instead
+would change or an affected term. So does an `EXISTS` with such a term over a variable that the
+solution outside may leave unbound (an `OPTIONAL`'s, a search's): it takes only stored terms for
+it. Under a negation each of these is `unsound` instead
 (§1). Each reason names the term and the hazard. Where several hazards or terms could be
 named, the reason takes the least by the text a reader is told of the term, then by the
 hazard's kind, never the first by the store's ids, so it is the same whatever order the
