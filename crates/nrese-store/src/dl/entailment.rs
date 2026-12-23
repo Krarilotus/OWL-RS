@@ -18,7 +18,7 @@ use nrese_owl::{
 };
 
 use super::consistency::{self, Budget, Verdict};
-use nrese_owl::diagnostics::{UNDEFINED, UNJUDGED};
+use nrese_owl::diagnostics::{MISPLACED_TOP, UNDEFINED, UNJUDGED};
 
 mod batch;
 pub(crate) use batch::{Batch, Test, compile};
@@ -860,6 +860,11 @@ pub(crate) fn admit_and_prepare(
                         || (axioms.iter().all(Option::is_none)
                             && conclusion.anonymous.contains(&node))
                 }
+                // A restriction that premise and conclusion share is read once, as the premise's.
+                Diagnostic::GlobalRestriction {
+                    what: MISPLACED_TOP,
+                    ..
+                } => true,
                 // The premise's own, which its check has weighed. An undefined datatype's axiom is
                 // only the first to name it. Any other finding may be a definition's of the
                 // conclusion, whichever axiom it gives.

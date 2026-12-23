@@ -108,6 +108,8 @@ impl<A: ?Sized> OntologyData<A> {
 /// impossible literals noticed or not (`vocab::literals_judged`).
 pub const UNDEFINED: &str = "undefined datatype";
 pub const UNJUDGED: &str = "undefined datatype whose literals aren't judged";
+/// What one says of `owl:topDataProperty` where it is no superproperty (§11.2).
+pub const MISPLACED_TOP: &str = "owl:topDataProperty outside the superproperty position";
 
 /// A problem found while reading.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
