@@ -9,9 +9,11 @@ answer, by two different programs, out of a job the fleet calls done, its result
 from __future__ import annotations
 
 import importlib.util
+import io
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 READS = ("benches/count/report.py",)
 
@@ -21,10 +23,8 @@ count = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(count)
 
 FIVE = ["commit", "request", "rebuild", "classify-horn", "classify-tableau"]
-# What `fleet results JOB --json`'s `result` said of three real jobs, one for each way to end.
-DONE = {"cause": "succeeded", "note": "all 1 steps done", "state": "done"}
-FAILED = {"cause": "exit:1", "note": "exit 1", "state": "failed"}
-CANCELLED = {"cause": "cancelled", "note": "cancelled", "state": "cancelled"}
+# The `state` in `fleet results JOB --json`'s `result`, from three real jobs, one for each way to end.
+DONE, FAILED, CANCELLED = {"state": "done"}, {"state": "failed"}, {"state": "cancelled"}
 
 
 class Report(unittest.TestCase):
@@ -33,7 +33,9 @@ class Report(unittest.TestCase):
         self.addCleanup(self.scratch.cleanup)
         self.out = Path(self.scratch.name)
         self.write("pair.txt", "a" * 40 + " " + "b" * 40)
-        self.write("sha256.txt", "1  before\n2  after")
+        self.write("sha256.txt", "1" * 64 + "  before\n" + "2" * 64 + "  after")
+        self.write("host.txt", "host h")
+        self.write("tools-after.txt", "release: 1")
         self.write("complete", "")
         # Each process costs 1,000,000 and the larger size 1,000,000 more, on both sides, in every run.
         self.rows = {(side, case, calls, run): [1_000_000 + 1_000_000 * (calls == max(sizes)), 0, f"calls {calls}"]
@@ -51,15 +53,21 @@ class Report(unittest.TestCase):
     def report(self, result=DONE) -> tuple[str, dict[str, str]]:
         self.write("counts.tsv", "\n".join("\t".join(map(str, (*key, *row))) for key, row in self.rows.items()))
         text = count.report("j", {"result": result, "run_path": str(self.out)})
+        return text, self.table(text)
+
+    def table(self, text: str) -> dict[str, str]:
         table = [x.strip("| ").split(" | ") for x in text.splitlines() if x.startswith("| ")][1:]
         self.assertEqual([case for case, _ in table], FIVE)
-        return text, dict(table)
+        return dict(table)
+
+    def none(self, text: str, starts: str):
+        """TEXT is a report without a count, each of its five rows starting with STARTS."""
+        for said in self.table(text).values():
+            self.assertTrue(said.startswith(starts), said)
+        self.assertIn("0 of 5 cases compared", text)
 
     def assert_none(self, starts: str, **given):
-        text, rows = self.report(**given)
-        self.assertIn("0 of 5 cases compared", text)
-        for said in rows.values():
-            self.assertTrue(said.startswith(starts), said)
+        self.none(self.report(**given)[0], starts)
 
     def test_its_first_lines_say_that_it_decides_nothing_and_what_it_cannot_see(self):
         for result in (DONE, FAILED):
@@ -96,11 +104,10 @@ class Report(unittest.TestCase):
                     self.assertTrue(said.startswith(label), said)
                     self.assertTrue(said.endswith(f"threshold 1 %: equal runs differ by up to {why}"), said)
 
-    def test_a_case_without_every_valid_run_has_no_count_and_the_others_keep_theirs(self):
+    def test_a_case_with_a_failed_run_has_no_count_and_the_others_keep_theirs(self):
         key = ("after", "commit", 60, 3)
         good = {k: list(v) for k, v in self.rows.items()}
-        for what, change in {"a run missing": lambda: self.rows.pop(key),
-                             "a run that failed": lambda: self.rows[key].__setitem__(1, 1),
+        for what, change in {"a run that failed": lambda: self.rows[key].__setitem__(1, 1),
                              "a run that counted nothing": lambda: self.rows[key].__setitem__(0, 0),
                              "a run without an answer": lambda: self.rows[key].__setitem__(2, ""),
                              "a run with another answer": lambda: self.rows[key].__setitem__(2, "calls 1"),
@@ -121,7 +128,7 @@ class Report(unittest.TestCase):
 
     def test_one_program_on_both_sides_is_not_compared(self):
         # Two counts of one binary say "no difference" whatever the code.
-        self.write("sha256.txt", "1  before\n1  after")
+        self.write("sha256.txt", "1" * 64 + "  before\n" + "1" * 64 + "  after")
         self.assert_none("not compared: both sides are one program")
 
     def test_sides_the_job_refused_are_not_comparable(self):
@@ -139,9 +146,39 @@ class Report(unittest.TestCase):
             with self.subTest(result=result):
                 self.assert_none("no count: the job is", result=result)
 
-    def test_an_unfinished_result_gives_no_count(self):
-        (self.out / "complete").unlink()
-        self.assert_none("no count: the job's result isn't complete")
+    def test_a_result_that_is_not_whole_gives_five_rows_without_a_count(self):
+        # Spec (README.md, "What a row says"): no figure from a file that is missing, cut or damaged, however
+        # good the rest is. Every file is whole again for the next line of the table.
+        self.report()
+        whole = {f.name: f.read_bytes() for f in self.out.iterdir()}
+        counts, sums, pair = whole["counts.tsv"], whole["sha256.txt"], whole["pair.txt"]
+        first = counts.split(b"\n")[0]
+        for what, name, damaged in [
+                ("no mark of a finished job", "complete", None), ("no counts", "counts.tsv", None),
+                ("one program's hash cut", "sha256.txt", b"1" * 64 + b"  before\n" + b"1" * 10 + b"\n"),
+                ("the hashes under other names", "sha256.txt", sums.replace(b"before", b"other")),
+                ("the second commit cut", "pair.txt", pair[:42] + b"\n"), ("no text", "pair.txt", b"\xff\xfe"),
+                ("a run missing", "counts.tsv", counts.replace(first + b"\n", b"")),
+                ("a run twice", "counts.tsv", counts + first + b"\n"),
+                ("a row cut", "counts.tsv", counts.replace(first, first[:20])),
+                ("the last row cut", "counts.tsv", counts[:-3]),
+                ("a count that is no number", "counts.tsv", counts.replace(first, first.replace(b"1000000", b"1e6")))]:
+            with self.subTest(what):
+                for file, content in whole.items():
+                    (self.out / file).write_bytes(content)
+                (self.out / name).unlink() if damaged is None else (self.out / name).write_bytes(damaged)
+                self.assertNotEqual(damaged, whole[name])
+                self.none(count.report("j", {"result": DONE, "run_path": str(self.out)}), "no count: ")
+
+    def test_the_job_s_state_is_read_before_its_files_and_an_unreadable_answer_of_the_fleet_is_no_state(self):
+        self.write("sha256.txt", "")
+        (self.out / "pair.txt").write_bytes(b"\xff\xfe")
+        self.none(count.report("j", {"result": FAILED, "run_path": str(self.out)}), "no count: the job is failed")
+        for given in ("", '{"result": {"state": "do', "[]", '{"result": null}', '{"result": {"state": "done"}}'):
+            with self.subTest(given), mock.patch("sys.stdin", io.StringIO(given)), \
+                    mock.patch("sys.stdout", io.StringIO()) as said:
+                self.assertEqual(count.main(["report", "j"]), 0)
+                self.none(said.getvalue(), "no count: ")
 
 
 if __name__ == "__main__":
