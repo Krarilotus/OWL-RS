@@ -1161,7 +1161,7 @@
             ]
           },
           "diverged": {
-            "description": "Set when this replica stopped following: at its primary's latest revision its counts\ndiffer from the primary's, the primary's latest revision is before its own, the\nprimary's records don't continue its dictionary, or the primary's log no longer holds\nits next revision. It isn't ready, and starts again from an empty data directory.",
+            "description": "Set when this replica stopped following: at its primary's latest revision its counts\ndiffer from the primary's, the primary's latest revision is before its own, or the\nprimary's records don't continue its dictionary. It isn't ready, and starts again from\nan empty data directory. Set too while the primary's log doesn't hold its next revision:\nit isn't ready, but goes on asking, and the next round that succeeds clears it.",
             "type": [
               "string",
               "null"

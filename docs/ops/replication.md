@@ -28,8 +28,7 @@ data must still fit one machine; partitioning across machines is a later step.
   - A replica stops following where a well-formed answer says the primary's latest revision
     is before its own, where the first record it hasn't applied doesn't start the dictionary
     where its own ends, or where, at the primary's latest revision, the counts the primary
-    reports differ from its own, and where the primary's log no longer holds its next revision
-    ([below](#falling-behind)). It logs why, asks no more and isn't ready (`diverged` in its
+    reports differ from its own. It logs why, asks no more and isn't ready (`diverged` in its
     status). A restart clears this: it follows again at once, and its
     rounds check it again.
 - **Both** need an on-disk store.
@@ -61,9 +60,10 @@ address (a redirect is reported as the primary's error).
 The primary's log holds the records since its last checkpoint, unless `store.wal_archive`
 keeps them. Bulk loads and rematerialisations write a checkpoint, not records.
 
-A replica that asks for records the log no longer holds gets 410 Gone and stops following:
-it isn't ready (`diverged`, with why in its status), and still answers reads with what it
-has. To catch up, it starts again from an empty data directory: it takes a fresh image.
+A replica that asks for records the log no longer holds gets 410 Gone. It isn't ready then
+(`diverged`, with why in its status), and still answers reads with what it has. It goes on
+asking, with a growing pause, and is ready again once a round succeeds. Where the log stays
+gone, start it again from an empty data directory: it takes a fresh image.
 With `store.wal_archive = true` on the primary, only bulk loads and rematerialisations
 send replicas back to an image.
 `nrese-server prune-archive REVISION` removes archived segments that every replica has.
@@ -73,10 +73,10 @@ send replicas back to an image.
 - `GET /api/v1/replication/status`: the mode, this server's revision, and on a replica the
   primary's revision when last asked, the lag in revisions, the records applied, the last
   contact, the last error, whether a round has come to its verdict since the start
-  (`checked`) and why it stopped following, if it did (`diverged`).
+  (`checked`) and why it is out of line with its primary, if it is (`diverged`).
 - `/metrics` on a replica: `nrese_replication_lag_revisions`,
   `nrese_replication_records_applied_total`, `nrese_replication_healthy` (0 after a failed
-  attempt, and once the replica stopped following: its status's `diverged` says why).
+  attempt, and while the replica is out of line: its status's `diverged` says why).
 
 ## Limits of this first step
 

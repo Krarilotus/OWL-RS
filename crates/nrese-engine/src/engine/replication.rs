@@ -24,9 +24,11 @@ use crate::error::{EngineError, EngineResult};
 /// (released) between listing and opening.
 const OPEN_ATTEMPTS: usize = 3;
 
-/// The log segments of the store at `root` that may hold `after + 1` or later, in order,
-/// archived ones first, each open. Segments are named after their first revision. `None`
-/// when they kept moving through every attempt: the log is being cut faster than it is read.
+/// The log segments of the store at `root` that may hold `after + 1` or later, in order, each
+/// open. The log is listed before the archive: a segment moves only from the one to the other,
+/// so it is seen in at least one; of two copies the log's is read, the only one that grows.
+/// Segments are named after their first revision. `None` when they kept moving through every
+/// attempt: the log is being cut faster than it is read.
 fn open_segments(
     root: &std::path::Path,
     after: u64,
@@ -35,7 +37,7 @@ fn open_segments(
     'list: loop {
         attempt += 1;
         let mut segments = Vec::new();
-        for dir in [wal::archive_dir(root), wal::wal_dir(root)] {
+        for dir in [wal::wal_dir(root), wal::archive_dir(root)] {
             #[cfg(test)]
             if !segments.is_empty() {
                 tests::between_the_listings();

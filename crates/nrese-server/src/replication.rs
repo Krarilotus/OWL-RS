@@ -13,9 +13,10 @@
 //!   metrics.
 //!
 //! A replica behind what the primary's log holds (a checkpoint covered it, or a bulk load
-//! or rematerialisation wrote no records) can't catch up from the log: it stops following,
-//! its status says why, and it starts again from an empty data directory. The primary keeps
-//! its log for replicas that fall behind with `store.wal_archive = true`.
+//! or rematerialisation wrote no records) can't catch up from the log: it isn't ready, its
+//! status says why, and it goes on asking; where that stays, it starts again from an empty data
+//! directory. The primary keeps its log for replicas that fall behind with
+//! `store.wal_archive = true`.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -119,12 +120,14 @@ pub struct ReplicationState {
 }
 
 /// Whether a round came to its verdict since the start ([`ReplicationStatus::checked`]), and
-/// why this replica stopped following, if it did ([`ReplicationStatus::diverged`]): a replica
-/// that stopped following has been checked.
+/// why this replica isn't in line with its primary, if it isn't
+/// ([`ReplicationStatus::diverged`]): then it has been checked. It has stopped following unless
+/// it `asks_on`, until a round succeeds.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Verdict {
     checked: bool,
     diverged: Option<String>,
+    asks_on: bool,
 }
 
 /// `GET /api/v1/replication/status`.
@@ -152,9 +155,10 @@ pub struct ReplicationStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
     /// Set when this replica stopped following: at its primary's latest revision its counts
-    /// differ from the primary's, the primary's latest revision is before its own, the
-    /// primary's records don't continue its dictionary, or the primary's log no longer holds
-    /// its next revision. It isn't ready, and starts again from an empty data directory.
+    /// differ from the primary's, the primary's latest revision is before its own, or the
+    /// primary's records don't continue its dictionary. It isn't ready, and starts again from
+    /// an empty data directory. Set too while the primary's log doesn't hold its next revision:
+    /// it isn't ready, but goes on asking, and the next round that succeeds clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diverged: Option<String>,
     /// A replica's: whether a round has come to its verdict since this server started,
@@ -204,9 +208,15 @@ impl ReplicationState {
         }
     }
 
-    /// Why this replica stopped following, if it did: then it isn't ready.
+    /// Why this replica isn't in line with its primary, if it isn't: then it isn't ready.
     pub fn diverged(&self) -> Option<String> {
         self.verdict.lock().diverged.clone()
+    }
+
+    /// [`Self::diverged`], where this replica stopped following for it.
+    fn stopped(&self) -> Option<String> {
+        let verdict = self.verdict.lock();
+        verdict.diverged.clone().filter(|_| !verdict.asks_on)
     }
 
     pub fn is_diverged(&self) -> bool {
@@ -217,16 +227,26 @@ impl ReplicationState {
     /// it); the round's error.
     fn diverge(&self, why: String) -> anyhow::Error {
         tracing::error!("replication: {why}");
+        self.out_of_line(why, false)
+    }
+
+    /// [`Self::diverge`], or where it `asks_on` until a round succeeds.
+    fn out_of_line(&self, why: String, asks_on: bool) -> anyhow::Error {
         *self.verdict.lock() = Verdict {
             checked: true,
             diverged: Some(why.clone()),
+            asks_on,
         };
+        self.failed(why.clone());
         anyhow::anyhow!(why)
     }
 
     /// A round came to its verdict, and this replica follows on.
     fn settled(&self) {
-        self.verdict.lock().checked = true;
+        *self.verdict.lock() = Verdict {
+            checked: true,
+            ..Verdict::default()
+        };
     }
 
     fn contact(&self, primary_revision: u64, records: usize, error: Option<String>) {
@@ -626,7 +646,7 @@ async fn round(
     applying: &Applying,
 ) -> anyhow::Result<usize> {
     let replication = state.replication();
-    if let Some(why) = replication.diverged() {
+    if let Some(why) = replication.stopped() {
         anyhow::bail!(why);
     }
     let config = &replication.config;
@@ -639,13 +659,15 @@ async fn round(
         let mut response = begin(authorised(client.get(url), config), Some(HEADERS)).await?;
         let status = response.status();
         if status == reqwest::StatusCode::GONE {
-            // For good: a log never holds again what it let go.
-            return Err(replication.diverge(format!(
-                "the primary's log no longer holds revision {}: start this replica again from \
-                 an empty data directory (the primary keeps its log for replicas with \
-                 store.wal_archive = true)",
+            // Asked again: a proxy may have answered, or an older primary as it moved a
+            // segment to its archive.
+            let why = format!(
+                "the primary's log no longer holds revision {}: this replica asks again; where \
+                 that stays, start this replica again from an empty data directory (the primary \
+                 keeps its log for replicas with store.wal_archive = true)",
                 after.saturating_add(1)
-            )));
+            );
+            return Err(replication.out_of_line(why, true));
         }
         if !status.is_success() {
             anyhow::bail!(
@@ -828,7 +850,7 @@ pub fn follow(state: AppState) -> anyhow::Result<Follower> {
         let mut pause = poll;
         loop {
             let result = round(&client, &primary, &state, &owned).await;
-            if state.replication().is_diverged() {
+            if state.replication().stopped().is_some() {
                 break;
             }
             match result {

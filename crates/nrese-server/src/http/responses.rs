@@ -248,7 +248,7 @@ pub fn build_readiness_response(state: &AppState) -> StatusResponse {
     }
 }
 
-/// `starting`, `quarantined`, `diverged` (a replica that stopped following its primary) or
+/// `starting`, `quarantined`, `diverged` (a replica out of line with its primary) or
 /// `ready`: ready exactly where [`AppState::is_ready`] is.
 fn readiness_status(
     state: &AppState,
