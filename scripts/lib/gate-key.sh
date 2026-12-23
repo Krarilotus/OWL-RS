@@ -118,12 +118,13 @@ gate_contracts_list() { [ -z "${NRESE_CONTRACTS:-}" ] || printf '%s\n' $NRESE_CO
 # gate_python RUNTIME: the key's name of RUNTIME (gate_runtime), `python=<id>`.
 gate_python() { printf 'python=%s\n' "$(printf '%s\n' "$1" | git hash-object --stdin | cut -c1-12)"; }
 
-# own_repository URL: whether URL is the project's own repository: the one [workspace.package] repository in this
-# checkout's Cargo.toml, as it is, with .git, or an https one's ssh form, git@HOST:PATH.git. False when none can be read.
+# own_repository URL: whether URL is the project's own repository: the one [workspace.package] repository in HEAD's
+# Cargo.toml (never the one on disk), as it is, with .git, or an https one's ssh form, git@HOST:PATH.git. False when
+# none can be read.
 own_repository() {
   local own
-  own=$(python -I -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["repository"])' \
-    2> /dev/null | tr -d '\r')
+  own=$(GIT_NO_REPLACE_OBJECTS=1 git cat-file blob HEAD:Cargo.toml 2> /dev/null | python -I -c 'import sys, tomllib
+print(tomllib.load(sys.stdin.buffer)["workspace"]["package"]["repository"])' 2> /dev/null | tr -d '\r')
   [ -n "$own" ] || return 1
   [ "$1" != "$own" ] && [ "$1" != "$own.git" ] || return 0
   [[ $own == https://*/* ]] && own=${own#https://} && [ "$1" = "git@${own%%/*}:${own#*/}.git" ]
