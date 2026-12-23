@@ -22,8 +22,19 @@ import fast
 import release_gate as rg
 from suitekit import hosts
 
-# The step: the gate's build of the revision (its directory by bin_of), then compete on that build.
-STEP = ('set -e; export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"; rev=$1; case=$2; systems=$3; runs=$4; '
+# The CPUs the step really gets, before any work: the least of nproc and of every quota and cpuset from its cgroup up; 0 where
+# none can be read. Kept in cores.txt and compete.json; fewer than the plan's, and the job stops.
+CORES = ("""at=${NRESE_CGROUP:-/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)}; """
+         """export NRESE_STEP_CORES=$(while [ -n "$at" ]; do cat "$at/cpu.max" "$at/cpuset.cpus.effective" 2>/dev/null || :; """
+         """[ "$at" != "${at%/*}" ] || break; at=${at%/*}; done | awk -v least="$(nproc)" '{ seen = 1; n = least + 0 } """
+         """NF == 2 && $1 != "max" { n = $1 / $2 } """
+         """NF == 1 { n = 0; k = split($1, part, ","); for (i = 1; i <= k; i++) n += split(part[i], e, "-") == 2 ? e[2] - e[1] + 1 : 1 } """
+         """n < least + 0 { least = n } END { print (seen ? least : 0) }'); """
+         """echo "$NRESE_STEP_CORES of $NRESE_SUITE_CPUS" > "$FLEET_OUT/cores.txt"; """
+         """awk -v got="$NRESE_STEP_CORES" -v asked="$NRESE_SUITE_CPUS" 'BEGIN { exit got + 0 < asked + 0 }' || { """
+         """echo "stopped before any work: the step gets $NRESE_STEP_CORES CPUs, its plan asks for $NRESE_SUITE_CPUS" >&2; exit 4; }; """)
+# The step: that check, the gate's build of the revision (its directory by bin_of), then compete on that build.
+STEP = ('set -e; export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"; ' + CORES + 'rev=$1; case=$2; systems=$3; runs=$4; '
         'export NRESE_GATE_DIR="$HOME/owlrs/$GATE_NAME" GATE="$HOME/owlrs/$GATE_NAME" GATE_BIN="$HOME/owlrs/gate-v2-bin"; '
         'trap "bash scripts/release-gate.sh clean; docker image rm nrese-bench/dl-reference:$GATE_NAME >/dev/null 2>&1 || true" EXIT; '
         # The fleet runs a step its host stopped once more under the same id: the pins of the stopped run name images

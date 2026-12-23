@@ -648,7 +648,7 @@ def compete(args) -> int:
     cases = fast.select(fast.load_cases(), args)
     only = set(args.systems.split(",")) if args.systems else None
     stamp = datetime.datetime.now().strftime("%Y-%m-%d-%H%M")
-    report = {"started": stamp, "git": fast.manifest.git(fast.ROOT), "nrese": timed_build(), "cases": {}}
+    report = {"started": stamp, "git": fast.manifest.git(fast.ROOT), "nrese": timed_build(), "cores": os.environ.get("NRESE_STEP_CORES", ""), "cases": {}}
     licensed = getattr(args, "licensed", False)
     batch = fast.hosts.evidence_path(results_home() / stamp, fast.hosts.private_session(), fast.ROOT)
     report_path = fast.hosts.evidence_path(batch / "compete.json", fast.hosts.private_session(), fast.ROOT)
