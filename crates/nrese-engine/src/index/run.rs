@@ -43,11 +43,17 @@ impl PermutationRun {
     }
 
     /// Tombstones among the positions `start..end`. O(1) without tombstones, else
-    /// O((end - start) / 64).
+    /// O((end - start) / 64). Asked for every group of a walk: a run without any costs no call.
+    #[inline]
     pub(crate) fn tombstones_in(&self, start: usize, end: usize) -> u64 {
         if self.tombstones.is_empty() || start >= end {
             return 0;
         }
+        self.marks_in(start, end)
+    }
+
+    /// [`Self::tombstones_in`] of a run that has some, `start` before `end`.
+    fn marks_in(&self, start: usize, end: usize) -> u64 {
         let (first, last) = (start / 64, (end - 1) / 64);
         #[cfg(any(test, all(feature = "witness", debug_assertions)))]
         crate::witness::add(
