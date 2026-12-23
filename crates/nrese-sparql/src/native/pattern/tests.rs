@@ -498,6 +498,24 @@ fn each_limit_refuses_by_its_name() {
     assert!(matches!(refused("a", "z"), PatternError::Invalid));
 }
 
+/// Spec (`docs/limits.md`): classes are estimated, rather too high: one ASCII digit, written as
+/// 6,000 classes in 180 brackets, is refused under the flag `i`, as a limit of the engine and no
+/// error in the expression.
+#[test]
+fn one_class_repeated_in_many_brackets_is_refused_as_a_limit() {
+    let (_, patterns) = patterns(1 << 30);
+    let (open, close) = ("[".repeat(180), "]".repeat(180));
+    let text = format!("(?-u){open}{}{close}", r"\d".repeat(6000));
+    let plain = patterns.get(&text, "", false);
+    assert!(plain.is_ok_and(|p| p.is_match("7") && !p.is_match("a")));
+    let refused = patterns.get(&text, "i", false).unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        "is a regular expression with too many large character classes (such as \\W or \\p{L}): a \
+         limit of this engine, not an error in the expression"
+    );
+}
+
 /// Spec: a list of dates or fields is no list of large classes under the flag `i` either: a digit,
 /// a space or a word character has no other case to look up. A flag counts where it holds: not
 /// after its group, nor once it is switched off, and without `u` a class is of ASCII.

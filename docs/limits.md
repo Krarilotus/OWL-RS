@@ -740,7 +740,8 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   bytes its classes (`\W`, `\p{L}`, `[…]`) are estimated before they are expanded, rather too high, and refused past
   about a million ranges of characters, every other case under the flag `i` counted as one, or past 134 million
   characters looked up for another case: some 1,400 times `\W`, 280 times `\p{L}` under `i`, or 40 times
-  `[\S&&[^,]]` under `i`. No setting changes these two.
+  `[\S&&[^,]]` under `i`. Classes in nested brackets are counted again at each bracket: 6,000 times `\d` in 180 of
+  them are refused under `i`. No setting changes these two.
 - Compiled patterns and the tables of their searches count toward the memory of their request. While it compiles
   one, a request needs about 5 MiB free, 10 MiB for a text of more than 128 bytes or one that compiles to more than
   128 KiB, and about 1 KiB for each byte of its text; many large classes take up to 30 MiB more. For each thread
