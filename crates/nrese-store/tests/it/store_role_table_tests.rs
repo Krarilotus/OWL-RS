@@ -437,7 +437,7 @@ fn an_unknown_format_is_refused_before_a_role_is_written() {
                 };
                 std::fs::create_dir_all(&dir).expect("a directory");
                 drop(Engine::open(&dir, EngineConfig::default()).expect("a new store"));
-                std::fs::write(dir.join(&name), magic).expect("written");
+                std::fs::write(dir.join(&name), [&magic[..], &[0; 24]].concat()).expect("written");
                 let before = contents(&dir);
                 let Err(error) = open(data.path(), &dir) else {
                     panic!("{name}, {way}: opened");
