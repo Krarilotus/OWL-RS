@@ -156,18 +156,18 @@ class Ratchet(unittest.TestCase):
                               'fn g() { h("NEVER https://x.org", "two\nlines, NEVER", r#"a "NEVER" b"#) }\n'
                               "/* NEVER /* nested */ and\n   Unmetered */\n"}, self.base))
 
-    def test_large_files_may_grow_by_25_lines_together_and_no_more_without_a_reason(self):
+    def test_large_files_may_grow_by_100_lines_together_and_no_more_without_a_reason(self):
         big, other, small, new = (SRC + name for name in ("big.rs", "other.rs", "small.rs", "new.rs"))
         start = self.commit({big: long(1000), other: long(800), small: long(100)}, self.base)
         self.on_line(start)
         for name, files, growth in (
-                ("25 more", {big: long(1025)}, 0), ("26 more", {big: long(1026)}, 26),
-                ("26 more in two files", {big: long(1013), other: long(813)}, 26),
-                ("a file crosses 600 by 25", {small: long(625)}, 0), ("by 26", {small: long(626)}, 26),
-                ("a new file of 700", {new: long(700)}, 100),
+                ("100 more", {big: long(1100)}, 0), ("101 more", {big: long(1101)}, 101),
+                ("101 more in two files", {big: long(1050), other: long(851)}, 101),
+                ("a file crosses 600 by 100", {small: long(700)}, 0), ("by 101", {small: long(701)}, 101),
+                ("a new file of 750", {new: long(750)}, 150),
                 ("moved from a large file into a small one", {big: long(700), new: long(300)}, 0),
                 ("one shrinks by more than another grows", {big: long(900), other: long(890)}, 0),
-                ("one shrinks by less than another grows", {big: long(990), other: long(850)}, 40)):
+                ("one shrinks by less than another grows", {big: long(950), other: long(970)}, 120)):
             with self.subTest(name):
                 tip = self.commit(files, start)
                 self.asks(name, tip, f"large-file-lines\t+{growth}") if growth else self.passes(name, tip)
@@ -175,24 +175,36 @@ class Ratchet(unittest.TestCase):
     def test_growth_of_large_files_is_named_and_its_reason_covers_all_of_it(self):
         start = self.commit({SRC + "big.rs": long(1000), SRC + "other.rs": long(800)}, self.base)
         self.on_line(start)
-        out = self.asks("large: named", self.commit({SRC + "big.rs": long(1050), SRC + "other.rs": long(790)}, start),
-                        "large-file-lines\t+40")
-        for said in (f"+50 {SRC}big.rs, now 1050 lines\n", f"-10 {SRC}other.rs, now 790 lines\n", "owning place"):
+        out = self.asks("large: named", self.commit({SRC + "big.rs": long(1150), SRC + "other.rs": long(790)}, start),
+                        "large-file-lines\t+140")
+        for said in (f"+150 {SRC}big.rs, now 1150 lines\n", f"-10 {SRC}other.rs, now 790 lines\n", "owning place"):
             self.assertIn(said, out, "SPEC large: what grew, what shrank, their length, and what the reason has to say")
-        for n, left in ((15, 25), (39, 1), (40, 0)):
+        for n, left in ((40, 100), (139, 1), (140, 0)):
             tip = self.commit({reasons("x"): f"large-file-lines\t+{n}\tbig.rs is the owning place\n"})
             self.asks("large: a part", tip, f"large-file-lines\t+{left}") if left else self.passes("large: all", tip)
-        many = {f"{SRC}x{n}.rs": long(601 + n) for n in range(12)}
-        out = self.asks("large: many", self.commit(many, start), "large-file-lines\t+78")
+        many = {f"{SRC}x{n}.rs": long(610 + n) for n in range(12)}
+        out = self.asks("large: many", self.commit(many, start), "large-file-lines\t+186")
         self.assertEqual([path for path in many if f" {path}, now " not in out], [], f"SPEC large: all named\n{out}")
 
-    def test_in_a_train_each_merge_has_its_own_25_lines(self):
-        one, two = (self.commit({SRC + name: long(620)}, self.base) for name in ("x.rs", "y.rs"))
+    def test_above_300_lines_of_growth_the_reason_has_to_say_more(self):
+        start = self.commit({SRC + "big.rs": long(1000)}, self.base)
+        self.on_line(start)
+        texts = []
+        for growth, given in ((101, 0), (300, 0), (301, 0), (301, 201)):  # the growth decides, not what is left of it
+            files = {SRC + "big.rs": long(1000 + growth), reasons("x"): f"large-file-lines\t+{given}\ta part\n"}
+            out = self.asks("large: text", self.commit(files, start), f"large-file-lines\t+{growth - given}")
+            texts += re.findall(r"(?m)^large-file-lines\t\+\d+\t(<.*>)$", out)
+        self.assertEqual([text == texts[0] for text in texts], [True, True, False, False], f"SPEC large: text\n{texts}")
+        self.assertEqual(texts[2], texts[3], "SPEC large: text")
+        self.assertRegex(texts[2], "split.* or .*module", "SPEC large: how it is split, or the module's name")
+
+    def test_in_a_train_each_merge_has_its_own_100_lines(self):
+        one, two = (self.commit({SRC + name: long(680)}, self.base) for name in ("x.rs", "y.rs"))
         train = self.merge(self.base, one, two)
         self.passes("large: a train", train, landing=self.base)
-        self.asks("large: the same as one step", train, "large-file-lines\t+40")
-        more = self.merge(train, self.commit({SRC + "z.rs": long(626)}, self.base))
-        self.asks("large: a merge of its own", more, "large-file-lines\t+26", landing=self.base)
+        self.asks("large: the same as one step", train, "large-file-lines\t+160")
+        more = self.merge(train, self.commit({SRC + "z.rs": long(701)}, self.base))
+        self.asks("large: a merge of its own", more, "large-file-lines\t+101", landing=self.base)
 
     def test_a_reason_for_a_count_that_is_gone_covers_nothing_and_fails_nothing(self):
         out = self.passes("gone count", self.commit({reasons("x"): "file-steps\t+1\tan old reason\n"}, self.base))
