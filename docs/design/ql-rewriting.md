@@ -119,6 +119,30 @@ generalisations):
   that need an RL rule to fire on an anonymous individual. Such a miss is never silent:
   §7.
 
+**A blank node label on both sides of a path, a `VALUES` or a `BIND`** is one existential
+(SPARQL 1.1 Query's erratum query-17 lets a label be reused across property paths). The
+triples of the group connected with it are read as one basic graph pattern, before a triple
+term's parts are taken out; the others stay where they are, a text search and its options
+among them. A path from the label to itself that may take no step says nothing beside a triple
+that holds the label, and goes. In three cases the label matches stored terms only, and the
+answer says so (§7): another path uses it, or a text search binds it, or could once values are
+put in; a `BIND` between draws a value, or the query has a `SERVICE` anywhere, whose call may be
+made for the solutions before a `BIND` (not one written as the vector search `nrv:search`; one whose
+variable only becomes that counts); or neither side can move across the `BIND`s between, which read
+a variable of the triples before them, and bind one of those after them or read it while it may be
+unbound.
+
+**A text search in the pattern** stays in it, its options and lists with it. Whether a triple is part
+of one can change after the rewriting, when a `LATERAL` puts in what its left side binds, or an
+`EXISTS` that isn't joined what the solution outside binds. So where such a name stands in a triple
+of a search's vocabulary or of a list, nothing is concluded from the pattern's search: its triples
+and list cells stay, none of their variables counts as bound, and a blank node of theirs that
+another pattern uses matches stored terms only. In every other pattern what the search takes and
+binds is known. An option no search takes, a stored score say, is an ordinary triple in a pattern
+without a search, and read as a stored statement beside one, whatever a branch makes one with its
+subject. Where a branch makes a search's variable one with another term, that term is written into the
+search's triples too, and the variable gets its value after them.
+
 **Tree witnesses** (Kikot et al.), per basic graph pattern: a connected set `tᵢ` of the
 pattern's existential variables (blank nodes, and variables nothing outside the pattern
 uses: not projected, not in another pattern, filter, `BIND`, grouping or ordering) and
@@ -344,7 +368,9 @@ conservatively:
 **Per query:** `sound-only` when an atom reads an affected term, when a pattern reached a
 bound (§5), when a predicate or class is a variable, or when a pattern the rewriting doesn't
 enter (`SERVICE`, a property path, an aggregate's `EXISTS`) reads a term the rewriting
-would change or an affected term. Under a negation each of these is `unsound` instead
+would change or an affected term. So does an `EXISTS` with such a term over a variable that the
+solution outside may leave unbound (an `OPTIONAL`'s, a search's): it takes only stored terms for
+it. Under a negation each of these is `unsound` instead
 (§1). Each reason names the term and the hazard. Where several hazards or terms could be
 named, the reason takes the least by the text a reader is told of the term, then by the
 hazard's kind, never the first by the store's ids, so it is the same whatever order the
@@ -444,7 +470,7 @@ functional and inverse functional properties, keys, maximum cardinalities, same
 individuals), `allValuesFrom`, `hasValue` and `hasSelf` on the right, reflexive
 properties, recursive chains and class definitions (an RL rule through its own conclusion
 at another individual), a variable predicate or class, the schema vocabulary in a query,
-property paths over inferred properties, complex class assertions. NRESE's own status goes
+property paths over inferred properties, complex class assertions, a text search. NRESE's own status goes
 with a printed query (`# NRESE completeness: …` on the command line): where NRESE says
 `sound-only` (§7), the printed query gives the same answers and says the same. DL answers
 (the `owl2-dl` bounds) aren't printed.

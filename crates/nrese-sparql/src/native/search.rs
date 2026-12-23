@@ -186,6 +186,12 @@ pub(super) fn names_search(iri: &str) -> bool {
     iri == JENA_QUERY || iri.starts_with(BDS) || iri.starts_with(LUC)
 }
 
+/// Whether `iri` is a search's call, not its option: `bds:search`, `text:query` or an index.
+pub(super) fn names_call(iri: &str) -> bool {
+    let option = iri.strip_prefix(BDS).is_some_and(|name| name != "search");
+    names_search(iri) && !option && iri.strip_prefix(LUC) != Some("score")
+}
+
 /// Whether a query is evaluated as written: asked so in `options`, or its pattern may hold a
 /// search anywhere, in an `EXISTS` too. A search reads the group it is written in whole,
 /// which the rewrites and routes that move triple patterns between groups don't know.
@@ -228,7 +234,7 @@ pub(super) fn as_written(
 
 /// Whether `pattern`, as evaluation reads it (what the request puts in is in it), may hold a
 /// search ([`as_written`]'s "may").
-pub(super) fn may_hold(pattern: &nrese_sparql_syntax::algebra::GraphPattern) -> bool {
+pub(crate) fn may_hold(pattern: &nrese_sparql_syntax::algebra::GraphPattern) -> bool {
     as_written(pattern, &crate::QueryOptions::default())
 }
 
@@ -269,7 +275,7 @@ pub(super) fn is_jena(triple: &TriplePattern) -> bool {
 }
 
 pub(super) fn invokes_search(triples: &[TriplePattern]) -> bool {
-    jena(triples).is_some() || triples.iter().any(|triple| bds_search(triple).is_some())
+    jena(triples, 0).is_some() || triples.iter().any(|triple| bds_search(triple).is_some())
 }
 
 fn bds_search(triple: &TriplePattern) -> Option<(Variable, &Literal)> {
@@ -290,16 +296,39 @@ fn luc(triple: &TriplePattern) -> Option<&str> {
 /// The searches among `triples`, the other triple patterns, and the variables made here for
 /// what a search leaves unnamed, which are no variables of the query; `None` if there is no
 /// search.
-pub(super) fn split(
-    triples: &[TriplePattern],
-) -> Option<(Vec<Search>, Vec<TriplePattern>, Vec<Variable>)> {
+pub(super) fn split(triples: &[TriplePattern]) -> Option<Parts> {
+    split_from(triples, 0)
+}
+
+/// What [`split`] gives.
+type Parts = (Vec<Search>, Vec<TriplePattern>, Vec<Variable>);
+
+/// The searches among `patterns` and the other triples of all of them, each pattern [`split`]
+/// on its own: a search reads the options and lists of the pattern it is written in only.
+pub(super) fn split_each(patterns: &[&[TriplePattern]]) -> Parts {
+    let mut all = Parts::default();
+    for triples in patterns {
+        match split_from(triples, all.0.len()) {
+            Some((searches, rest, private)) => {
+                all.0.extend(searches);
+                all.1.extend(rest);
+                all.2.extend(private);
+            }
+            None => all.1.extend_from_slice(triples),
+        }
+    }
+    all
+}
+
+/// [`split`] after `before` other searches, whose made variables these don't share.
+fn split_from(triples: &[TriplePattern], before: usize) -> Option<Parts> {
     if !triples
         .iter()
         .any(|t| is_jena(t) || bds_search(t).is_some())
     {
         return None;
     }
-    let (mut searches, triples, private) = match jena(triples) {
+    let (mut searches, triples, private) = match jena(triples, before) {
         Some((searches, rest, private)) => (searches, std::borrow::Cow::Owned(rest), private),
         None => (Vec::new(), std::borrow::Cow::Borrowed(triples), Vec::new()),
     };
@@ -345,6 +374,20 @@ pub(super) fn split(
         }
     }
     Some((searches, rest, private))
+}
+
+/// Which of `triples` their searches take ([`split`]: calls, options, lists), by place; and the
+/// variables the searches bind in every row, a blank node as the one it stands for.
+pub(super) fn taken(triples: &[TriplePattern]) -> (Vec<bool>, Vec<Variable>) {
+    let Some((searches, left, _)) = split(triples) else {
+        return (vec![false; triples.len()], Vec::new());
+    };
+    let mut left = left.iter().peekable();
+    let own = triples.iter().map(|t| left.next_if_eq(&t).is_none());
+    let lookups = searches.iter().filter_map(|s| s.lookup.as_ref());
+    let bound = lookups.flat_map(super::triple_variables);
+    let bound = bound.chain(searches.iter().flat_map(Search::vars));
+    (own.collect(), bound.collect())
 }
 
 /// The items of the RDF list `head` as the parser writes `( ... )` in a pattern
@@ -423,11 +466,11 @@ fn lucene(text: &str) -> (String, bool) {
 /// The `text:query` patterns among `triples` as searches with their lookups, the other triple
 /// patterns, and the variables made for a literal or property without a name; `None` if
 /// there is none.
-fn jena(triples: &[TriplePattern]) -> Option<(Vec<Search>, Vec<TriplePattern>, Vec<Variable>)> {
+fn jena(triples: &[TriplePattern], before: usize) -> Option<Parts> {
     let (mut searches, mut consumed) = (Vec::new(), Vec::new());
     let mut private = Vec::new();
     for (index, triple) in triples.iter().enumerate().filter(|(_, t)| is_jena(t)) {
-        let n = searches.len();
+        let n = before + searches.len();
         let mut fresh = |what: &str| {
             let made = nrese_sparql_syntax::internal::variable(&format!("text-{what}"), n);
             private.push(made.clone());

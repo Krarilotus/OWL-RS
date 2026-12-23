@@ -1642,6 +1642,611 @@ fn a_text_query_reads_its_property_s_statements() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Each of `cases` (its name, query and answers) that gives other answers, optimised or as
+/// written, with what it gives.
+fn wrong_answers(engine: &Engine, cases: &[(&str, &str, &[&[&str]])]) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for (name, query, want) in cases {
+        for as_written in [false, true] {
+            let options = QueryOptions {
+                as_written,
+                ..QueryOptions::default()
+            };
+            let got = sorted(rows(engine, query, &options));
+            if got != table(want) {
+                wrong.push(format!("{name}, as_written={as_written}: {got:?}: {query}"));
+            }
+        }
+    }
+    wrong
+}
+
+/// Every statement (its graph, `-` for the default one, then its terms) that `update` leaves
+/// of `data`, the quads of an `INSERT DATA`.
+fn left_by(data: &str, update: &str) -> Vec<Vec<String>> {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    for text in [&format!("INSERT DATA {{ {data} }}"), update] {
+        let update = SparqlParser::new()
+            .parse_update(&format!("{PREFIXES}{text}"))
+            .unwrap_or_else(|e| panic!("{e}: {text}"));
+        let mut tx = engine.transaction();
+        nrese_sparql::apply_update(&mut tx, &update, &nrese_sparql::UpdateOptions::default())
+            .unwrap();
+        tx.commit().unwrap();
+    }
+    sorted(rows(
+        &engine,
+        "SELECT ?g ?s ?p ?o { { ?s ?p ?o } UNION { GRAPH ?g { ?s ?p ?o } } }",
+        &QueryOptions::default(),
+    ))
+}
+
+/// Spec: SPARQL 1.1 Update §3.1.3.3: `DELETE WHERE` matches its triples as one pattern and
+/// deletes what they match, so a search there reads its options and its one hit's statement
+/// goes. The statements it can't delete, with a literal as subject, are left out (§3.1.3).
+#[test]
+fn delete_where_deletes_what_a_search_matches() {
+    assert_eq!(
+        left_by(
+            "ex:a ex:p \"alpha\" . ex:b ex:p \"beta\"",
+            "DELETE WHERE { ?o bds:search \"alpha\" ; bds:rank ?r . ?s ex:p ?o }",
+        ),
+        table(&[&["-", "b", "p", "beta"]])
+    );
+}
+
+/// Spec: SPARQL 1.1 Update §3.1.3.3 with Query §18.2.2.5: in `DELETE WHERE` the triples of
+/// one `GRAPH` block are one basic graph pattern, matched in and deleted from that graph; those
+/// of two blocks are two, also for the same graph, so an option in another block is a
+/// statement no data has.
+#[test]
+fn delete_where_reads_a_search_within_its_graph_block() {
+    let data = "ex:a ex:p \"alpha\" GRAPH ex:g { ex:a ex:p \"alpha\" . ex:b ex:p \"beta\" }";
+    let kept: &[&[&str]] = &[&["-", "a", "p", "alpha"], &["g", "b", "p", "beta"]];
+    let all: &[&[&str]] = &[
+        &["-", "a", "p", "alpha"],
+        &["g", "a", "p", "alpha"],
+        &["g", "b", "p", "beta"],
+    ];
+    let mut wrong = Vec::new();
+    for (name, update, want) in [
+        (
+            "a named graph",
+            "DELETE WHERE { GRAPH ex:g { ?o bds:search \"alpha\" ; bds:rank ?r . ?s ex:p ?o } }",
+            kept,
+        ),
+        (
+            "a variable graph",
+            "DELETE WHERE { GRAPH ?g { ?o bds:search \"alpha\" ; bds:rank ?r . ?s ex:p ?o } }",
+            kept,
+        ),
+        (
+            "a block for each triple",
+            "DELETE WHERE { GRAPH ex:g { ?o bds:search \"alpha\" } GRAPH ex:g { ?o bds:rank ?r } \
+             GRAPH ex:g { ?s ex:p ?o } }",
+            all,
+        ),
+    ] {
+        let left = left_by(data, update);
+        if left != table(want) {
+            wrong.push(format!("{name} leaves {left:?}: {update}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec: SPARQL 1.1 §18.2.2.4 and §18.2.2.5: paths are translated first, then adjacent triple
+/// patterns are collected. An inverse and a sequence of single steps become triples, so a
+/// search's option after them is in its basic graph pattern; a path that stays one is no
+/// triple pattern, and after it the option is a statement no data has.
+#[test]
+fn a_path_that_stays_a_path_ends_a_search_s_pattern() {
+    let engine = engine_of(
+        "@prefix ex: <http://example.com/> .
+         ex:a ex:p \"alpha\", ex:b . ex:b ex:q ex:c .",
+    );
+    let none: &[&[&str]] = &[];
+    let ranked: &[&[&str]] = &[&["alpha", "1"]];
+    let wrong = wrong_answers(
+        &engine,
+        &[
+            (
+                "no path between",
+                "SELECT ?o ?r { ex:a ex:p+ ex:b . ?o bds:search \"alpha\" ; bds:rank ?r }",
+                ranked,
+            ),
+            (
+                "an inverse step",
+                "SELECT ?o ?r { ?o bds:search \"alpha\" . ex:b ^ex:p ex:a . ?o bds:rank ?r }",
+                ranked,
+            ),
+            (
+                "a sequence of steps",
+                "SELECT ?o ?r { ?o bds:search \"alpha\" . ex:a ex:p/ex:q ex:c . ?o bds:rank ?r }",
+                ranked,
+            ),
+            (
+                "a repeated step",
+                "SELECT ?o ?r { ?o bds:search \"alpha\" . ex:a ex:p+ ex:b . ?o bds:rank ?r }",
+                none,
+            ),
+            (
+                "a sequence with a repeated step",
+                "SELECT ?o ?r { ?o bds:search \"alpha\" . ex:a ex:p/ex:q+ ex:c . ?o bds:rank ?r }",
+                none,
+            ),
+        ],
+    );
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec: SPARQL 1.1 §4.2.3 and §4.1.4: a list or `[ … ]` stands for triples of its own beside
+/// the triple whose object it is. That triple is a path's translated step where the verb is a
+/// path (§18.2.2.4), so a `text:query` reads its arguments whatever path stands beside it:
+/// `ex:a`, whose `ex:l` is "alpha", is found, and what leads to it.
+#[test]
+fn a_search_keeps_its_argument_list_beside_a_path() {
+    let engine = engine_of(
+        "@prefix ex: <http://example.com/> .
+         @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+         ex:a ex:l \"alpha\" ; ex:r ex:b ; ex:tag ex:g . ex:u ex:p ex:a . ex:s ex:q ex:a .
+         ex:w ex:q ( ex:a ) . ex:u ex:t ex:v . ex:a rdf:reifies <<( ex:u ex:t ex:v )>> .",
+    );
+    let wrong = wrong_answers(
+        &engine,
+        &[
+            (
+                "a property list",
+                "SELECT ?s { ?s ex:r+ ex:b ; text:query (ex:l \"alpha\") }",
+                &[&["a"]],
+            ),
+            (
+                "a path's last step",
+                "SELECT ?u { ?u ex:p+/text:query (ex:l \"alpha\") }",
+                &[&["u"]],
+            ),
+            (
+                "the same, its steps written apart",
+                "SELECT ?u { ?u ex:p+ ?mid . ?mid text:query (ex:l \"alpha\") }",
+                &[&["u"]],
+            ),
+            (
+                "an inverted path's last step",
+                "SELECT ?u { (ex:l \"alpha\") ^(ex:p+/text:query) ?u }",
+                &[&["u"]],
+            ),
+            (
+                "a path in its subject's own properties",
+                "SELECT ?v { [ ex:r+ ex:b ; ex:tag ?v ] text:query (ex:l \"alpha\") }",
+                &[&["g"]],
+            ),
+            (
+                "the same with the call inverted",
+                "SELECT ?v { (ex:l \"alpha\") ^text:query [ ex:r+ ex:b ; ex:tag ?v ] }",
+                &[&["g"]],
+            ),
+            (
+                "lists at both ends, one with a path beside it",
+                "SELECT ?s { [ ex:r+ ex:b ; \
+                 <http://www.w3.org/1999/02/22-rdf-syntax-ns#first> \"alpha\" ; \
+                 <http://www.w3.org/1999/02/22-rdf-syntax-ns#rest> \
+                 <http://www.w3.org/1999/02/22-rdf-syntax-ns#nil> ] ^text:query (?s ?score) }",
+                &[&["a"]],
+            ),
+            (
+                "in an object's own property list",
+                "SELECT ?s { ?s ex:q [ ex:r+ ex:b ; text:query (ex:l \"alpha\") ] }",
+                &[&["s"]],
+            ),
+            (
+                "in a member of a list",
+                "SELECT ?s { ?s ex:q ( [ ex:r+ ex:b ; text:query (ex:l \"alpha\") ] ) }",
+                &[&["w"]],
+            ),
+            (
+                "in an annotation (SPARQL 1.2)",
+                "SELECT ?r { ex:u ex:t ex:v ~ ?r {| text:query (ex:l \"alpha\") ; ex:r+ ex:b |} }",
+                &[&["a"]],
+            ),
+        ],
+    );
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec: the same in an update's WHERE (SPARQL 1.1 Update §3.1.3): the tag of the subject the
+/// search finds is inserted.
+#[test]
+fn an_update_s_search_keeps_its_argument_list_beside_a_path() {
+    let left = left_by(
+        "ex:a ex:l \"alpha\" ; ex:r ex:b ; ex:tag ex:g",
+        "INSERT { ex:out ex:found ?v } \
+         WHERE { [ ex:r+ ex:b ; ex:tag ?v ] text:query (ex:l \"alpha\") }",
+    );
+    let found = ["-", "out", "found", "g"].map(str::to_owned).to_vec();
+    assert!(left.contains(&found), "{left:?}");
+}
+
+/// Spec: SPARQL 1.1 §4.1.4 and §18.2.2.5: the triples of an object's `[ … ]` stand with the
+/// triple that holds it. A path among them that stays a path ends the search's basic graph
+/// pattern there, so a score asked for after it is a statement no data has; without one the
+/// score is the search's.
+#[test]
+fn a_path_in_an_object_s_own_properties_ends_a_search_s_pattern() {
+    let engine = engine_of(
+        "@prefix ex: <http://example.com/> .
+         ex:a ex:l \"alpha\" ; ex:in ex:x . ex:x ex:p ex:b . ex:u ex:p ex:a .",
+    );
+    let wrong = wrong_answers(
+        &engine,
+        &[
+            (
+                "a step",
+                "SELECT ?s ?r { ?s luc:idx \"alpha\" ; ex:in [ ex:p ex:b ] ; luc:score ?r }",
+                &[&["a", "1"]],
+            ),
+            (
+                "a repeated step",
+                "SELECT ?s ?r { ?s luc:idx \"alpha\" ; ex:in [ ex:p+ ex:b ] ; luc:score ?r }",
+                &[],
+            ),
+            (
+                "a repeated step, the score before it",
+                "SELECT ?s ?r { ?s luc:idx \"alpha\" ; luc:score ?r ; ex:in [ ex:p+ ex:b ] }",
+                &[&["a", "1"]],
+            ),
+            (
+                "a repeated step between them, in brackets",
+                "SELECT ?u ?r { ?u ex:p [ luc:idx \"alpha\" ; ex:in+ ex:x ; luc:score ?r ] }",
+                &[],
+            ),
+            (
+                "a repeated step before both, in brackets",
+                "SELECT ?u ?r { ?u ex:p [ ex:in+ ex:x ; luc:idx \"alpha\" ; luc:score ?r ] }",
+                &[&["u", "1"]],
+            ),
+            (
+                "a list at one end, a repeated step in the other",
+                "SELECT ?o { (ex:l \"alpha\") ^text:query [ ex:in ?o ; ex:in+ ex:x ] }",
+                &[&["x"]],
+            ),
+        ],
+    );
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec: SPARQL 1.1 §5.1 and §18.2.2.5: a VALUES ends a basic graph pattern and a FILTER
+/// doesn't: a search after the one keeps its option across the other, and an option on the
+/// VALUES' other side is a statement no data has.
+#[test]
+fn a_search_after_a_values_keeps_its_option_across_a_filter() {
+    let engine = alpha_engine();
+    let wrong = wrong_answers(
+        &engine,
+        &[
+            (
+                "across a FILTER",
+                "SELECT ?o ?r { VALUES ?k { 1 } ?o bds:search \"alpha\" . FILTER(?k = 1) \
+                 ?o bds:relevance ?r }",
+                &[&["alpha one", "1"]],
+            ),
+            (
+                "across the VALUES",
+                "SELECT ?o ?r { ?o bds:search \"alpha\" . VALUES ?k { 1 } FILTER(?k = 1) \
+                 ?o bds:relevance ?r }",
+                &[],
+            ),
+        ],
+    );
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec: SPARQL 1.1 §5.1: triple patterns with filters among them are one basic graph
+/// pattern, so a list written out before a FILTER, one with a group inside too, is still the
+/// argument of the search after it.
+#[test]
+fn a_search_reads_its_list_across_a_filter_with_a_group_inside() {
+    let engine = engine_of(
+        "@prefix ex: <http://example.com/> .
+         ex:a ex:l \"alpha\" ; ex:r ex:b .",
+    );
+    let list = "_:k <http://www.w3.org/1999/02/22-rdf-syntax-ns#first> \"alpha\" ; \
+                <http://www.w3.org/1999/02/22-rdf-syntax-ns#rest> \
+                <http://www.w3.org/1999/02/22-rdf-syntax-ns#nil> .";
+    for filter in ["FILTER(true)", "FILTER EXISTS { ex:a ex:r ex:b }"] {
+        let query = format!("SELECT ?s {{ {list} {filter} ?s text:query _:k }}");
+        answers_as_written(&engine, filter, &query, &[&["a"]]);
+    }
+}
+
+/// Spec: SPARQL 1.1 §18.2.2.6: two groups side by side are joined, which the hits of a search
+/// in one can start (`search_results_seed_the_joins`): of 5,000 labels, types and edges one is
+/// the hit's, and no step reads more rows than that, however many groups each hang on the one
+/// before and whichever is written first.
+#[test]
+fn a_group_beside_a_search_is_reached_from_its_hits() {
+    let labels: String = (0..5000)
+        .map(|i| match i {
+            4321 => "ex:s4321 rdfs:label \"needle\" ; a ex:T ; ex:p ex:o4321 .\n".to_owned(),
+            i => format!("ex:s{i} rdfs:label \"hay {i}\" ; a ex:T ; ex:p ex:o{i} .\n"),
+        })
+        .collect();
+    let engine = engine_of(&format!(
+        "@prefix ex: <http://example.com/> .
+         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+         {labels}"
+    ));
+    let options = QueryOptions::default();
+    let mut wrong = Vec::new();
+    for query in [
+        "SELECT ?s { { ?o bds:search \"needle\" } { ?s rdfs:label ?o } }",
+        "SELECT ?s { { ?s rdfs:label ?o } { ?o bds:search \"needle\" } }",
+        "SELECT ?s { { ?o bds:search \"needle\" } { ?s rdfs:label ?o } { ?s a ex:T } { ?s ex:p ?x } }",
+        "SELECT ?s { { ?s ex:p ?x } { ?s a ex:T } { ?s rdfs:label ?o } { ?o bds:search \"needle\" } }",
+    ] {
+        assert_eq!(
+            rows(&engine, query, &options),
+            table(&[&["s4321"]]),
+            "{query}"
+        );
+        let explanation = explain_query(&engine.snapshot(), &parsed(query), &options).unwrap();
+        let steps: Vec<(&str, u64)> = explanation
+            .steps
+            .iter()
+            .map(|s| (s.operator.as_str(), s.rows))
+            .collect();
+        if !steps.contains(&("text search", 1)) || steps.iter().any(|(_, rows)| *rows > 1) {
+            wrong.push(format!("{query}: {steps:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    // Asked to evaluate as written, each group is read where it stands: every label.
+    let written = QueryOptions {
+        as_written: true,
+        ..QueryOptions::default()
+    };
+    let query = parsed("SELECT ?s { { ?o bds:search \"needle\" } { ?s rdfs:label ?o } }");
+    let explanation = explain_query(&engine.snapshot(), &query, &written).unwrap();
+    assert!(explanation.steps.iter().any(|step| step.rows == 5000));
+    // An output the search leaves unbound (the graph) is compatible with every subject.
+    let unbound = "SELECT ?m { { (?s ?score ?l ?g) text:query \"needle\" } { ?g rdfs:label ?m } }";
+    assert_eq!(
+        count(&engine, &parsed(unbound), &options),
+        5000,
+        "{unbound}"
+    );
+}
+
+/// Spec: SPARQL 1.1 §18.5 Join, within a query's memory: beside a third input, a search that
+/// shares no variable with it doesn't come first. 3,000 subjects, each with its own label and
+/// every label a hit: 3,000 answers in 64 MiB, where the search and the `VALUES` alone make
+/// 9,000,000 pairs (two columns of ids, 144 MB).
+#[test]
+fn a_search_beside_two_inputs_makes_no_cross_product() {
+    let n = 3000;
+    let labels: String = (0..n)
+        .map(|i| format!("ex:s{i} rdfs:label \"needle {i}\" .\n"))
+        .collect();
+    let engine = engine_of(&format!(
+        "@prefix ex: <http://example.com/> .
+         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+         {labels}"
+    ));
+    let subjects: String = (0..n).map(|i| format!("ex:s{i} ")).collect();
+    let query = parsed(&format!(
+        "SELECT ?s {{ VALUES ?s {{ {subjects} }} {{ ?s rdfs:label ?l }} \
+         {{ ?l bds:search \"needle\" }} }}"
+    ));
+    let options = QueryOptions {
+        resources: nrese_sparql::Resources {
+            memory: nrese_exec::Envelope::new(Some(64 << 20), None),
+            ..Default::default()
+        },
+        ..QueryOptions::default()
+    };
+    assert_eq!(count(&engine, &query, &options), n);
+}
+
+/// Spec: SPARQL 1.1 §18.5 Join, within a query's memory: a `VALUES` before the groups beside a
+/// search starts the join, though the search is broader. 3,000 subjects share one hub, which has
+/// 3,000 labels, every one a hit: 3,000 answers for the one subject named, in 64 MiB, where the
+/// subjects of every hit make 9,000,000 rows. A `VALUES` that shares nothing changes no answer.
+#[test]
+fn a_values_before_a_search_s_groups_starts_the_join() {
+    let n = 3000;
+    let data: String = (0..n)
+        .map(|i| format!("ex:s{i} ex:link ex:hub . ex:hub rdfs:label \"needle {i}\" .\n"))
+        .collect();
+    let prefixes = "@prefix ex: <http://example.com/> .
+         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .";
+    let engine = engine_of(&format!("{prefixes}\n{data}"));
+    let groups = "{ ?s ex:link ?k } { ?k rdfs:label ?l } { ?l bds:search \"needle\" }";
+    let query = parsed(&format!(
+        "SELECT ?s ?l {{ VALUES ?s {{ ex:s0 }} {groups} }}"
+    ));
+    let options = QueryOptions {
+        resources: nrese_sparql::Resources {
+            memory: nrese_exec::Envelope::new(Some(64 << 20), None),
+            ..Default::default()
+        },
+        ..QueryOptions::default()
+    };
+    assert_eq!(count(&engine, &query, &options), n);
+    let one = engine_of(&format!(
+        "{prefixes} ex:s0 ex:link ex:hub . ex:hub rdfs:label \"needle\" ."
+    ));
+    let query = format!("SELECT ?s ?n {{ VALUES ?n {{ 1 }} {groups} }}");
+    answers_as_written(&one, "an unconnected VALUES", &query, &[&["s0", "1"]]);
+}
+
+/// Spec: SPARQL 1.1 §18.5 Join, within a query's memory: a group after a `VALUES` is a pattern of
+/// its own: one statement picks its one subject, before it meets the 3,000 hits, which share a
+/// hub with 3,000 subjects, 9,000,000 pairs.
+#[test]
+fn a_group_after_a_values_is_joined_whole() {
+    let n = 3000;
+    let data: String = (0..n)
+        .map(|i| format!("ex:s{i} ex:link ex:hub . ex:hub ex:l \"needle {i}\" .\n"))
+        .collect();
+    let engine = engine_of(&format!(
+        "@prefix ex: <http://example.com/> . ex:s0 a ex:Chosen .\n{data}"
+    ));
+    let query = "SELECT ?s ?l { { ?l bds:search \"needle\" } { ?k ex:l ?l } VALUES ?v { 1 } \
+                 { ?s a ex:Chosen . ?s ex:link ?k } }";
+    let rows = rows_within(&engine, 64 << 20, query);
+    assert_eq!(rows.map(|rows| rows.len()), Ok(n));
+}
+
+/// Spec: SPARQL 1.1 §18.6, within a query's memory: two searches under `GRAPH ?g` meet over the
+/// subjects they both find in a graph, not over the graph alone, whose 3,000 hits on each side
+/// are 9,000,000 pairs, in one group or in two.
+#[test]
+fn searches_under_a_graph_variable_meet_over_their_subjects() {
+    let n = 3000;
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let data: String = (0..n)
+        .map(|i| format!("ex:s{i} ex:l \"alpha {i}\", \"beta {i}\" . "))
+        .collect();
+    let text = format!("{PREFIXES}INSERT DATA {{ GRAPH ex:g {{ {data} }} }}");
+    let update = SparqlParser::new().parse_update(&text).unwrap();
+    let mut tx = engine.transaction();
+    nrese_sparql::apply_update(&mut tx, &update, &nrese_sparql::UpdateOptions::default()).unwrap();
+    tx.commit().unwrap();
+    for groups in [
+        "{ ?s text:query \"alpha\" } { ?s text:query \"beta\" }",
+        "?s text:query \"alpha\" . ?s text:query \"beta\"",
+    ] {
+        let query = format!("SELECT ?g ?s {{ GRAPH ?g {{ {groups} }} }}");
+        let rows = rows_within(&engine, 64 << 20, &query);
+        assert_eq!(rows.map(|rows| rows.len()), Ok(n), "{query}");
+    }
+}
+
+/// Spec: SPARQL 1.1 §18.5 Join: groups side by side in a part of the query that holds no search
+/// are joined as in any query, and so are those with a relation computed from geometries, which
+/// no statement holds. `ex:a`, labelled "needle", lies in `ex:box` and is a `ex:T` that `ex:p`
+/// leads from.
+#[test]
+fn groups_away_from_a_search_and_geometries_beside_one_are_joined() {
+    let engine = engine_of(
+        "@prefix ex: <http://example.com/> .
+         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+         @prefix geo: <http://www.opengis.net/ont/geosparql#> .
+         ex:box geo:asWKT \"POLYGON((0 0, 10 0, 10 10, 0 10, 0 0))\"^^geo:wktLiteral .
+         ex:a geo:asWKT \"POINT(1 1)\"^^geo:wktLiteral ; rdfs:label \"needle\" ; a ex:T ; ex:p ex:o .
+         ex:b geo:asWKT \"POINT(20 2)\"^^geo:wktLiteral ; rdfs:label \"needle too\" ; a ex:T .",
+    );
+    let (hits, groups) = (
+        "{ ?l bds:search \"needle\" } { ?s rdfs:label ?l }",
+        "{ ?s a ex:T } { ?s ex:p ?o }",
+    );
+    let within = "<http://www.opengis.net/ont/geosparql#sfWithin>";
+    let one: &[&[&str]] = &[&["a"]];
+    let cases = [
+        (
+            "a subquery",
+            format!("{hits} {{ SELECT ?s {{ {groups} }} }}"),
+            one,
+        ),
+        (
+            "an OPTIONAL",
+            format!("{hits} OPTIONAL {{ {groups} }} FILTER(BOUND(?o))"),
+            one,
+        ),
+        (
+            "an EXISTS",
+            format!("{hits} FILTER EXISTS {{ {groups} }}"),
+            one,
+        ),
+        (
+            "a UNION",
+            format!("{{ {hits} {{ ?s ex:p ?n }} }} UNION {{ {groups} }}"),
+            &[&["a"], &["a"]],
+        ),
+        (
+            "a geometry relation after them",
+            format!("{hits} {{ ?s {within} ex:box }}"),
+            one,
+        ),
+        (
+            "one before them",
+            format!("{{ ?s {within} ex:box . ?s a ex:T }} {hits}"),
+            one,
+        ),
+        (
+            "one between them",
+            format!(
+                "{{ ?l bds:search \"needle\" }} {{ ?s {within} ?box }} {{ ?s rdfs:label ?l }} {{ ?box <http://www.opengis.net/ont/geosparql#asWKT> ?w }} FILTER(?box != ?s)"
+            ),
+            one,
+        ),
+    ];
+    let cases: Vec<(&str, String, &[&[&str]])> = (cases.into_iter())
+        .map(|(name, pattern, want)| (name, format!("SELECT ?s {{ {pattern} }}"), want))
+        .collect();
+    let cases: Vec<(&str, &str, &[&[&str]])> = (cases
+        .iter()
+        .map(|(name, query, want)| (*name, query.as_str(), *want)))
+    .collect();
+    let wrong = wrong_answers(&engine, &cases);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec: SPARQL 1.1 §18.5 Join, within a query's memory: beside searches in groups of their own
+/// a plain group is read from the rows, never on its own. 3,000 labels of one hub are hits of
+/// the one search, one of them of the other, and 3,000 subjects link to the hub: its labels and
+/// its subjects are 9,000,000 pairs, the answers 3,000, in 64 MiB. So too after a `VALUES`,
+/// and where a triple joins the two searches' hits. A request to evaluate as written has each
+/// group evaluated on its own, which the first of these queries allows.
+#[test]
+fn two_searches_meet_before_the_groups_beside_them() {
+    let n = 3000;
+    let data: String = (0..n)
+        .map(|i| {
+            let rare = if i == 0 { "rare " } else { "" };
+            format!("ex:s{i} ex:link ex:hub . ex:hub rdfs:label \"needle {rare}{i}\" .\n")
+        })
+        .collect();
+    let engine = engine_of(&format!(
+        "@prefix ex: <http://example.com/> .
+         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+         {data}"
+    ));
+    let (needle, rare) = ("{ ?l bds:search \"needle\" }", "{ ?l bds:search \"rare\" }");
+    let pairs = "{ ?k rdfs:label ?l . ?s ex:link ?k }";
+    for (groups, n, as_written) in [
+        (
+            format!("{needle} {rare} {{ ?k rdfs:label ?l }} {{ ?s ex:link ?k }}"),
+            n,
+            false,
+        ),
+        (
+            format!("{needle} {rare} {{ ?k rdfs:label ?l }} {{ ?s ex:link ?k }}"),
+            n,
+            true,
+        ),
+        (format!("{rare} {needle} {pairs}"), n, false),
+        (format!("{pairs} {needle} {rare}"), n, false),
+        (
+            format!(
+                "{needle} {{ ?m bds:search \"rare\" }} {{ ?k rdfs:label ?l }} {{ ?k rdfs:label ?m }}"
+            ),
+            n,
+            false,
+        ),
+    ] {
+        let query = parsed(&format!("SELECT ?s ?l {{ {groups} }}"));
+        let options = QueryOptions {
+            as_written,
+            resources: nrese_sparql::Resources {
+                memory: nrese_exec::Envelope::new(Some(64 << 20), None),
+                ..Default::default()
+            },
+            ..QueryOptions::default()
+        };
+        assert_eq!(count(&engine, &query, &options), n, "{groups} {as_written}");
+    }
+}
+
 /// Spec: two searches whose subjects a statement links cost no pair of their subjects: 300
 /// subjects share one literal, two or three on each side, 90,000 pairs past the 1 MiB given, and
 /// one statement links `a0` to `b0`.
