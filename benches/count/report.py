@@ -33,11 +33,13 @@ def plan() -> list[str]:
     return [f"{run} {case} {calls}" for run in range(1, RUNS + 1) for case, sizes in CASES.items() for calls in sizes]
 
 
-def work(counts: dict, side: str, case: str) -> tuple[int, float, list[str]] | str:
-    """The case's work and spread at SIDE with its answers, or why there is none."""
+def work(counts: dict, side: str, case: str, cases: dict = CASES, runs_each: int = RUNS) -> tuple[int, float, list[str]] | str:
+    """The case's work and spread at SIDE with its answers, or why there is none. Fewer than five runs keep their
+    highest and lowest in the spread."""
+    cut = 1 if runs_each >= 5 else 0
     medians, ranges, answers = [], [], []
-    for calls in CASES[case]:
-        runs = [counts[side, case, calls, run] for run in range(1, RUNS + 1)]
+    for calls in cases[case]:
+        runs = [counts[side, case, calls, run] for run in range(1, runs_each + 1)]
         for run, (ir, code, answer) in enumerate(runs, 1):
             if code != 0 or ir <= 0 or not answer:
                 return f"{side}, {calls} calls, run {run}: exit {code}, {ir} instructions"
@@ -45,7 +47,7 @@ def work(counts: dict, side: str, case: str) -> tuple[int, float, list[str]] | s
             return f"{side}, {calls} calls: runs answered differently"
         values = sorted(ir for ir, _, _ in runs)
         medians.append(statistics.median(values))
-        ranges.append(values[-2] - values[1])
+        ranges.append(values[-1 - cut] - values[cut])
         answers.append(runs[0][2])
     done = medians[1] - medians[0]
     if done <= 0:
@@ -69,12 +71,13 @@ def row(counts: dict, case: str) -> tuple[bool, str]:
     return True, said + (f"; threshold {100 * threshold:g} %: {SEARCH[case]}" if case in SEARCH else "")
 
 
-def alike(said: str) -> dict[str, tuple[bool, str]]:
-    return dict.fromkeys(CASES, (False, said))
+def alike(said: str, cases: dict = CASES) -> dict[str, tuple[bool, str]]:
+    return dict.fromkeys(cases, (False, said))
 
 
-def finished(out: Path) -> tuple[str, dict[str, tuple[bool, str]], str]:
-    """A finished job's pair, rows and tools, from files that are whole: OSError or ValueError for any that isn't."""
+def finished(out: Path, cases: dict = CASES, runs: int = RUNS, row=row, itself: bool = False) -> tuple[str, dict[str, tuple], str]:
+    """A finished job's pair, rows and tools, from files that are whole: OSError or ValueError for any that isn't.
+    With ITSELF, one program on both sides is compared: a plan that was asked for one commit twice."""
     def lines(name: str, form: str = r"(?s).*\n") -> list[str]:
         text = (out / name).read_text(encoding="utf-8")
         if not re.fullmatch(form, text):
@@ -86,19 +89,19 @@ def finished(out: Path) -> tuple[str, dict[str, tuple[bool, str]], str]:
     where = "; ".join(lines("host.txt") + [x for x in lines("tools-after.txt") if x.startswith(("release: ", "Linker: "))])
     for name, said in (("broken.txt", "no count: failed on AFTER"), ("refused.txt", "not comparable")):
         if (out / name).exists():
-            return pair, alike(f"{said}: {'; '.join(lines(name))}"), where
+            return pair, alike(f"{said}: {'; '.join(lines(name))}", cases), where
     before, after = lines("sha256.txt", r"[0-9a-f]{64}  before\n[0-9a-f]{64}  after\n")
-    if before[:64] == after[:64]:
-        return pair, alike("not compared: both sides are one program"), where
+    if before[:64] == after[:64] and not itself:
+        return pair, alike("not compared: both sides are one program", cases), where
     counts, read = {}, lines("counts.tsv")
     for line in read:
         side, case, calls, run, ir, code, answer = line.split("\t")
         counts[side, case, int(calls), int(run)] = int(ir), int(code), answer
-    planned = {(side, case, calls, run) for side in ("before", "after") for case, sizes in CASES.items()
-               for calls in sizes for run in range(1, RUNS + 1)}
+    planned = {(side, case, calls, run) for side in ("before", "after") for case, sizes in cases.items()
+               for calls in sizes for run in range(1, runs + 1)}
     if counts.keys() != planned or len(read) != len(planned):
         raise ValueError("counts.tsv")
-    return pair, {case: row(counts, case) for case in CASES}, where
+    return pair, {case: row(counts, case) for case in cases}, where
 
 
 def report(job: str, given: object) -> str:
