@@ -876,12 +876,6 @@ pub(crate) fn left_out_within(
     )))
 }
 
-/// [`by_ontology_within`], never stopped.
-#[cfg(test)]
-fn by_ontology(snapshot: &Snapshot, ontology: &Ontology) -> Option<String> {
-    by_ontology_within(snapshot, ontology, equal_terms(snapshot), &|| false).expect("never stops")
-}
-
 /// [`reads_differently`] of `snapshot`'s whole `ontology`, `equal` its [`equal_terms`]; `None`
 /// where `stop`, asked by its walk of the descriptions ([`polled`]), ended it.
 fn by_ontology_within(
