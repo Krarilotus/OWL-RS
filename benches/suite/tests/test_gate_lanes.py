@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import subprocess
 import time
 import unittest
 
@@ -77,6 +78,18 @@ class BorrowedPass(fixture.Repo):
             with self.subTest(ref=ref):
                 landing = self.gated(ref, tip, self.base)
                 self.assertEqual((landing[0], self.passes()), (False, []), f"SPEC borrowed-never-lands\n{landing[2]}")
+
+    def test_a_pass_that_cant_say_where_it_ran_is_none(self):
+        # Spec (review of 23 Dec 2026, 1): the file that says where a gate ran, and so in which lane, can't be
+        # made (check.sh's second mktemp of the gate fails): no pass is kept, which would have lost its mark.
+        full = self.root / "full.sh"
+        full.write_text('mktemp() { [ "${0##*/}" != check.sh ] || [ -z "${list:-}" ] || [ -n "${where+x}" ] || return 1\n'
+                        '  command mktemp "$@"; }\n', newline="\n")
+        tip = self.commit("a.txt", "a changed\n")
+        self.answer(tip, ["a.txt"], "borrowed")
+        self.env["BASH_ENV"] = full.as_posix()
+        lost = self.gated("refs/heads/pkg/x", tip, ZERO)
+        self.assertEqual((self.passes(), lost[:2]), ([], (False, 1)), f"SPEC borrowed-keeps-its-mark\n{lost[2]}")
 
     def test_a_package_may_borrow_and_a_landing_is_not_told(self):
         # Spec (as above): the submitter's variable reaches a package's gate, so it may borrow, and never a
@@ -174,15 +187,19 @@ class Lanes(quick.GateHost):
     def test_no_gate_changes_what_another_runs_with(self):
         # Spec (hole 1): a push that changes the console runs in the borrowed lane; meanwhile the push lane's
         # own gate, one not told of lanes as an older script isn't, pins other tools, changes no console and
-        # sweeps over budget. The first still runs the nightly, the cargo-nextest and the Node it pinned.
+        # sweeps over budget. The first still runs the nightly, the cargo-nextest and the Node it pinned. While
+        # it works no other gate gets the borrowed lane's lock; once it has ended, one does.
         self.pin_all("0.9.1", "nightly-A")
         release, _ = self.locked(self.lanes["push"] / "lock")
         first = self.gate("first", files=["apps/nrese-console/a.ts"], hold=True, NRESE_GATE_BORROW="1")
         release()
         self.pin_all("0.9.2", "nightly-B")
         self.assertEqual(self.ended(self.gate("second", NRESE_HOST_CACHE_GB="0")), 0, self.log())
+        probe = ["flock", "-n", str(self.lanes["quick"] / "lock"), "true"]
+        during = subprocess.run(probe).returncode
         (self.root / "first-hold.go").touch()
         self.assertEqual(self.ended(first), 0)
+        self.assertEqual((during, subprocess.run(probe).returncode), (1, 0), "SPEC lane-held")
         got = {name: (lane, saw["nightly"], saw["nextest"]) for name in ("first", "second")
                for lane, saw in [self.ran(name, "push")]}
         self.assertEqual((got, self.ran("first", "push")[1]["node"]),
