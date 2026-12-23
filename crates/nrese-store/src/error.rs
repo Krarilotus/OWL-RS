@@ -230,8 +230,7 @@ impl StoreError {
         }
     }
 
-    /// Whether what met this may be stored though it isn't served: only opening the store again
-    /// tells.
+    /// Whether what met this may be stored unserved: only opening the store again tells.
     pub fn is_unsettled(&self) -> bool {
         matches!(
             self,

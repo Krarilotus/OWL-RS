@@ -74,6 +74,52 @@ fn a_rules_clash_by_load_that_owl2_dl_reads_differently_is_undecided() {
     assert_eq!(error.to_string(), why.text(violations));
 }
 
+/// A store on disk that holds [`ANNOTATION_CLASH`] and no inferences, opened again.
+fn unreasoned(dir: &std::path::Path) -> Arc<StoreService> {
+    let store = StoreService::new(StoreConfig::on_disk(dir)).expect("store");
+    crate::support::load_past_the_pipeline(&store, &format!("{PREFIXES}{ANNOTATION_CLASH}"));
+    drop(store);
+    Arc::new(StoreService::new(StoreConfig::on_disk(dir)).expect("store"))
+}
+
+fn dl_reasoner() -> Arc<ReasonerService> {
+    let config = ReasonerConfig::for_mode(ReasoningMode::Owl2Dl);
+    Arc::new(ReasonerService::new(config))
+}
+
+/// Spec: an open whose rebuild is published but not recorded returns that error, and the store
+/// its caller still holds reads as `owl2-dl` does: the rules' clash is undecided, and no
+/// conclusion follows from it. The record's file can't be written: a directory has the name it
+/// is written under.
+#[test]
+fn a_store_whose_open_failed_to_record_its_inferences_gives_no_answer_on_an_undecided_clash() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = unreasoned(dir.path());
+    std::fs::create_dir(dir.path().join("reasoning.state.tmp")).unwrap();
+    let opened = MutationPipeline::open(Arc::clone(&store), dl_reasoner());
+    assert!(
+        matches!(opened, Err(StoreError::Installed { .. })),
+        "{opened:?}"
+    );
+    let answer = store.entails(rules(), &conclusion(":x a :E ."));
+    let error = answer.expect_err("no answer on an undecided premise");
+    let ConsistencyStatus::Undecided { violations, why } = store.consistency() else {
+        panic!("{:?}", store.consistency());
+    };
+    assert_eq!(why, WhyUndecided::ReadsDifferently);
+    assert_eq!(error.to_string(), why.text(violations));
+}
+
+/// Spec: the report of the rebuild an open makes says of the data what the store does after it.
+#[test]
+fn the_report_of_an_opens_rebuild_says_undecided_as_the_store_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let dl = MutationPipeline::open(unreasoned(dir.path()), dl_reasoner()).expect("opened");
+    let report = dl.store().last_materialisation().expect("a rebuild");
+    assert_eq!(report.consistency.verdict, "undecided");
+    assert_eq!(dl.store().consistency().as_str(), "undecided");
+}
+
 /// Where the detection doesn't fire, a rules clash by load stays inconsistent.
 #[test]
 fn a_plain_rules_clash_by_load_stays_inconsistent() {
