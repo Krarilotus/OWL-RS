@@ -605,6 +605,7 @@ fn compile_rule(
         body,
         guards,
         head,
+        source: None,
     };
     if !rule.fits() {
         return Err(super::n3::too_many_atoms());
@@ -784,10 +785,9 @@ Consistency: self_friend
 /// points to them: each compiles. They are Ontotext's files and aren't in this repository.
 #[cfg(test)]
 #[test]
+#[ignore = "needs GraphDB's rulesets: NRESE_PIE_DIR names their directory"]
 fn graphdb_rulesets_compile() {
-    let Some(dir) = std::env::var_os("NRESE_PIE_DIR") else {
-        return;
-    };
+    let dir = std::env::var_os("NRESE_PIE_DIR").expect("NRESE_PIE_DIR");
     let mut failures = Vec::new();
     let mut files: Vec<_> = std::fs::read_dir(&dir)
         .expect("NRESE_PIE_DIR")

@@ -237,6 +237,7 @@ mod tests {
             body,
             guards: Vec::new(),
             head: Head::Facts(head),
+            source: None,
         }
     }
 

@@ -4,15 +4,10 @@ use nrese_rdf::Quad;
 
 use super::case::{Case, Evaluation, Step, quads};
 use super::gaps::EntryPoint;
+use super::observe::{Count, Deviation};
 use crate::incremental_tests::{Rng, fuzz};
 
 const SAME_AS: &str = "http://www.w3.org/2002/07/owl#sameAs";
-/// Restriction for the known gap `shapes-change-repeats-shared-result`, removed with it: a
-/// drawn case is left out whole, before any comparison, where full validation through the
-/// shapes change entry point reports a new result more than once (one result reached by two
-/// routes). Decided from full validation alone; every nesting still draws from all shapes,
-/// and a result with one reporting route, nested or not, is compared.
-const SHAPES_CHANGES_MAY_REPEAT: bool = false;
 const OBJECTS: [&str; 5] = ["\"a\"", "\"a\"@en", "\"a\"@de", "1", "\"1\"^^xsd:decimal"];
 const TEMPLATES: [&str; 2] = [
     "SELECT $this ?value WHERE { $this <http://example.com/p0> ?value FILTER(isLiteral(?value)) }",
@@ -26,11 +21,37 @@ fn seed(index: u64) -> u64 {
     value ^ (value >> 31)
 }
 
+/// Every second case holds no `owl:sameAs`: only without equality are the two orders of names
+/// compared with each other, and nearly every free draw has some.
 pub(super) fn case(index: u64) -> Case {
-    let rng = &mut Rng(seed(index));
-    if index.is_multiple_of(4) {
-        return equality_case(rng, index / 4);
+    let (draw, equality) = (index / 2, index.is_multiple_of(2));
+    if !equality {
+        return drawn_case(&mut Rng(seed(!draw)), false);
     }
+    let rng = &mut Rng(seed(draw));
+    if draw.is_multiple_of(4) {
+        return equality_case(rng, draw / 4);
+    }
+    drawn_case(rng, true)
+}
+
+/// Random data, shapes and changes; `owl:sameAs` among the statements only with `equality`.
+fn drawn_case(rng: &mut Rng, equality: bool) -> Case {
+    let quad = |rng: &mut Rng, inferred| {
+        loop {
+            let quad = quad(rng, inferred);
+            if equality || quad.predicate.as_str() != SAME_AS {
+                return quad;
+            }
+        }
+    };
+    let initial = |rng: &mut Rng, max, inferred| {
+        let mut quads = Vec::new();
+        for _ in 0..rng.below(max) {
+            add(&mut quads, quad(rng, inferred));
+        }
+        quads
+    };
     let mut asserted = initial(rng, 14, false);
     let mut inferred = initial(rng, 8, true);
     let mut case = Case::new(shapes(rng), "", Step::default());
@@ -132,23 +153,25 @@ fn equality_case(rng: &mut Rng, index: u64) -> Case {
     case
 }
 
-/// The known gap whose trigger a drawn case's `evaluations` hold, if a restriction leaves it out.
-pub(super) fn left_out(evaluations: &[Evaluation]) -> Option<&'static str> {
-    let repeats = |evaluation: &Evaluation| {
-        let new = |key| !evaluation.before.results.contains_key(key);
-        evaluation.entry == EntryPoint::Shapes
-            && (evaluation.after.results.iter()).any(|(key, count)| *count > 1 && new(key))
-    };
-    (!SHAPES_CHANGES_MAY_REPEAT && evaluations.iter().any(repeats))
-        .then_some("shapes-change-repeats-shared-result")
-}
-
-fn initial(rng: &mut Rng, max: u64, inferred: bool) -> Vec<Quad> {
-    let mut quads = Vec::new();
-    for _ in 0..rng.below(max) {
-        add(&mut quads, quad(rng, inferred));
+/// The known gap `shapes-change-repeats-shared-result`, removed with it: a shapes change reports
+/// a new result as often as full validation reaches it, not once. Takes exactly those counts
+/// out of the `deviation` of `evaluation`'s change report, and nothing else; whether it took any.
+pub(super) fn excuse_repeats(evaluation: &Evaluation, deviation: &mut Deviation) -> bool {
+    if evaluation.entry != EntryPoint::Shapes {
+        return false;
     }
-    quads
+    let deviating = deviation.results.len();
+    for (key, &reached) in &evaluation.after.results {
+        let key = format!("{key:?}");
+        let repeated = Count {
+            expected: 1,
+            actual: reached,
+        };
+        if reached > 1 && deviation.results.get(&key) == Some(&repeated) {
+            deviation.results.remove(&key);
+        }
+    }
+    deviation.results.len() < deviating
 }
 
 fn difference(left: &[Quad], right: &[Quad]) -> Vec<Quad> {

@@ -353,10 +353,11 @@ fn literal_read_over_reopened_subproperty(
 }
 
 /// On reopen with matching rules, unrestricted OWL 2 QL reads stay complete with
-/// this data and restricted reads by support keep the grant cap. OWL 2 RL withholds both
-/// reads for possible literal equality until a rebuild.
+/// this data and restricted reads by support keep the grant cap; neither is given the
+/// reopen as a reason, since OWL 2 QL equates no literals. OWL 2 RL withholds both reads
+/// for possible literal equality until a rebuild.
 #[test]
-fn reopened_literal_reads_by_support_follow_the_matching_program() {
+fn reopened_literal_reads_follow_the_matching_program() {
     use nrese_reasoner::rulesets::Ruleset;
     use nrese_store::ReadScope;
 

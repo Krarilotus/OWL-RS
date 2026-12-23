@@ -1033,6 +1033,22 @@ impl<'a, R: Read> TurtleParser<'a, R> {
     /// An IRI reference, decoded and resolved against the base, into `self.resolved`.
     fn resolve_iri(&mut self, token: &Token) -> Step<()> {
         let escaped = matches!(token.kind, Kind::IriRef { escaped: true });
+        // Checked once: neither accepts a byte of `NOT_IN_IRI`. What they refuse is read again
+        // below, for its first fault.
+        if !escaped
+            && !self.settings.unchecked
+            && let Ok(text) = std::str::from_utf8(&self.input.data()[token.text.clone()])
+        {
+            match &self.base {
+                Some(base) if base.resolve_into(text, &mut self.resolved).is_ok() => return Ok(()),
+                None if Iri::parse(text).is_ok() => {
+                    self.resolved.clear();
+                    self.resolved.push_str(text);
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
         self.scratch.clear();
         let checked = match std::str::from_utf8(&self.input.data()[token.text.clone()]) {
             Ok(text) if escaped => decode_iri(text, &mut self.scratch),

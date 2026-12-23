@@ -127,7 +127,8 @@ come with. What is in is on
   update applied. A triple term pattern only matches stored terms, so it matches none deeper
   and refuses nothing. Another server's refusal over `SERVICE` follows SERVICE's own rules,
   `SILENT` included. A query or update is refused even where the deeper term is only built for
-  a row a later step drops. RDF 1.2 sets no such limit: the refusal is this server's. The SPARQL
+  a row a later step drops, but not for one that a `LIMIT` or an `ASK` never reaches.
+  RDF 1.2 sets no such limit: the refusal is this server's. The SPARQL
   results readers (XML, TSV, JSON) read a triple term to about 64 levels only: a deeper
   binding returned by another server over `SERVICE` fails the call, and under `SERVICE SILENT`
   its bindings are dropped.
@@ -753,6 +754,9 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   other, so a check made inside one of them (is this item still unclaimed?) can pass in both. A read, then a write
   that depends on it, fits in one SPARQL update (`DELETE … INSERT … WHERE`), which is one
   commit.
+- The [quarantine](design/quarantine.md#2-what-is-kept) keeps at most 256 MiB of contexts (prefixes, a JSON-LD
+  `@context`) for one load. A statement quarantined past that keeps its text without its context, and re-admitting
+  it takes a corrected text that needs none or brings its own.
 - A stop signal during start-up acts as a kill, and on Windows a service stop or
   `taskkill /F` ends the server without letting its requests finish. Acknowledged commits
   are kept either way ([stopping](ops/server-setup.md#stopping)). On Windows, stop it

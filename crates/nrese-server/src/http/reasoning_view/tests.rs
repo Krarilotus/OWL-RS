@@ -7,6 +7,10 @@ use crate::http::operator_diagnostics;
 use crate::policy::PolicyConfig;
 use crate::state::AppState;
 
+/// Spec: openapi.json, `reasoning`: the ruleset, the last run, consistency, diagnostics; the
+/// fields are those the console reads (`ReasoningDiagnostics` in its types.ts), and
+/// `last_materialisation` (reasoning-semantics.md). The store is empty: nothing has run or been
+/// materialised.
 #[tokio::test]
 async fn reasoning_diagnostics_includes_reject_diagnostics_baseline() {
     let store = StoreService::new(StoreConfig::default()).expect("store should initialize");
@@ -22,10 +26,27 @@ async fn reasoning_diagnostics_includes_reject_diagnostics_baseline() {
     let body = to_bytes(response.into_body(), usize::MAX)
         .await
         .expect("body should read");
-    let text = String::from_utf8(body.to_vec()).expect("body should be utf-8");
+    let json: serde_json::Value = serde_json::from_slice(&body).expect("body should be JSON");
 
-    assert!(text.contains("reject_diagnostics"));
-    assert!(text.contains("rule-premises-plus-commit-delta-attribution"));
-    assert!(text.contains("owl-equality-reasoning"));
-    assert!(text.contains("\"last_materialisation\":null"), "{text}");
+    assert_eq!(json["revision"], 0, "{json}");
+    assert_eq!(json["mode"], "owl2-rl", "{json}");
+    let capabilities = json["capabilities"].as_array().expect("capabilities");
+    let equality = capabilities
+        .iter()
+        .find(|capability| capability["feature"] == "owl-equality-reasoning");
+    assert_eq!(
+        equality.expect("OWL 2 RL reasons with equality")["enabled_by_default"],
+        true
+    );
+    assert!(json["last_run"].is_null(), "{json}");
+    // Present and null, not left out.
+    assert_eq!(
+        json.get("last_materialisation"),
+        Some(&serde_json::Value::Null),
+        "{json}"
+    );
+    assert_eq!(
+        json["reject_diagnostics"]["strategy"],
+        "rule-premises-plus-commit-delta-attribution"
+    );
 }

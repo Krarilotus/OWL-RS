@@ -797,6 +797,7 @@ fn reasoner_rules(program: &bounds::Program, values: &Values) -> Vec<ir::Rule> {
                 .map(|&(a, b)| ir::Guard::NotEqual(slot(a), slot(b)))
                 .collect(),
             head: ir::Head::Facts(r.head.iter().map(atom).collect()),
+            source: None,
         })
         .collect()
 }

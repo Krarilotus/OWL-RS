@@ -188,9 +188,18 @@ pub(crate) fn compare(
         .cloned()
         .map(|key| (key, 1))
         .collect();
+    let expected = Observation {
+        results: expected,
+        failures: after.failures.clone(),
+    };
+    difference(&expected, actual)
+}
+
+/// Every key the two observations count differently.
+pub(crate) fn difference(expected: &Observation, actual: &Observation) -> Deviation {
     Deviation {
-        results: delta(&expected, &actual.results, |key| format!("{key:?}")),
-        failures: delta(&after.failures, &actual.failures, Clone::clone),
+        results: delta(&expected.results, &actual.results, |key| format!("{key:?}")),
+        failures: delta(&expected.failures, &actual.failures, Clone::clone),
     }
 }
 

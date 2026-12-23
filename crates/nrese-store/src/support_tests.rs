@@ -4,6 +4,7 @@
 use nrese_sparql::ReadView;
 
 use super::*;
+use crate::order_of_names_tests::{in_reverse, name};
 
 const EX: &str = "http://example.com/";
 
@@ -218,6 +219,15 @@ fn statements(snapshot: &Snapshot) -> [Vec<EncodedQuad>; 2] {
     })
 }
 
+/// A snapshot's asserted and inferred statements ([`statements`]) by value.
+fn by_value(snapshot: &Snapshot) -> [std::collections::BTreeSet<String>; 2] {
+    statements(snapshot).map(|quads| {
+        (quads.into_iter())
+            .map(|quad| snapshot.decode_quad(quad).unwrap().to_string())
+            .collect()
+    })
+}
+
 /// Spec (PR #50): a pending read costs its delta, and reads exactly what the
 /// gathering read (`gathered`), by support and seeing every inference. Seeded stores of 10 to 90
 /// subjects typed in a class chain (`C0 ⊑ … ⊑ C4`, in the default graph) across five graphs,
@@ -225,7 +235,8 @@ fn statements(snapshot: &Snapshot) -> [Vec<EncodedQuad>; 2] {
 /// the view adds them). Each store gets three rounds of changes, checked after each (a request's
 /// later operations): inserts and deletes of memberships in every graph and the default graph,
 /// among them base-inferred statements asserted now, view-added ones asserted where the reader
-/// reads, and deletions; each kind must occur.
+/// reads, and deletions; each kind must occur. A second store, given a second order of the
+/// fresh names, reads its own gathered one too, and both stores read the same.
 #[test]
 fn a_pending_read_is_the_gathered_one() {
     use nrese_rdf::{GraphName, NamedNode, Quad};
@@ -263,16 +274,17 @@ fn a_pending_read_is_the_gathered_one() {
                 data.push(member(s, 3 + rng.below(2), 3 + rng.below(3)));
             }
         }
-        let schema: String = (0..4)
+        let schema: Vec<Quad> = (0..4)
             .map(|c| {
-                format!(
-                    "<urn:t:C{c}> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <urn:t:C{}> . ",
-                    c + 1
+                Quad::new(
+                    iri(format!("C{c}")),
+                    NamedNode::new_unchecked("http://www.w3.org/2000/01/rdf-schema#subClassOf"),
+                    iri(format!("C{}", c + 1)),
+                    GraphName::DefaultGraph,
                 )
             })
             .collect();
-        let quads: String = data
-            .iter()
+        let quads: String = (schema.iter().chain(&data))
             .map(|q| {
                 let triple = format!("{} {} {}", q.subject, q.predicate, q.object);
                 match &q.graph_name {
@@ -281,18 +293,23 @@ fn a_pending_read_is_the_gathered_one() {
                 }
             })
             .collect();
-        let store = crate::StoreService::new(crate::StoreConfig::in_memory()).unwrap();
-        let reasoner =
-            nrese_reasoner::ReasonerService::new(nrese_reasoner::ReasonerConfig::default());
-        crate::MutationPipeline::new(Arc::new(store.clone()), Arc::new(reasoner))
-            .execute_update(&crate::SparqlUpdateRequest::new(format!(
-                "INSERT DATA {{ {schema} {quads} }}"
-            )))
-            .unwrap();
-        store
-            .rematerialise(nrese_reasoner::rulesets::Ruleset::Owl2Rl)
-            .unwrap();
-        store.use_reasoning_rules(Some(nrese_reasoner::rulesets::Ruleset::Owl2Rl.into()));
+        let reversed = in_reverse(schema.iter().chain(&data));
+        let [store, other] = [&[][..], &reversed].map(|first| {
+            let store = crate::StoreService::new(crate::StoreConfig::in_memory()).unwrap();
+            name(&store, first);
+            let reasoner =
+                nrese_reasoner::ReasonerService::new(nrese_reasoner::ReasonerConfig::default());
+            crate::MutationPipeline::new(Arc::new(store.clone()), Arc::new(reasoner))
+                .execute_update(&crate::SparqlUpdateRequest::new(format!(
+                    "INSERT DATA {{ {quads} }}"
+                )))
+                .unwrap();
+            store
+                .rematerialise(nrese_reasoner::rulesets::Ruleset::Owl2Rl)
+                .unwrap();
+            store.use_reasoning_rules(Some(nrese_reasoner::rulesets::Ruleset::Owl2Rl.into()));
+            store
+        });
         let access = Arc::new(GraphAccess {
             graphs: (1..=reach).map(|g| format!("urn:t:g{g}")).collect(),
             default_graph: true,
@@ -300,16 +317,19 @@ fn a_pending_read_is_the_gathered_one() {
             inferred_by_support: seed % 2 == 0,
             ..GraphAccess::default()
         });
-        let reading = Reading::of(
-            store.supports(),
-            store.support_compilation(),
-            &crate::ReadScope::Graphs(Arc::clone(&access)),
-            &store.envelope(None),
-            None,
-        )
-        .1
-        .unwrap();
+        let [reading, other_reading] = [&store, &other].map(|store| {
+            Reading::of(
+                store.supports(),
+                store.support_compilation(),
+                &crate::ReadScope::Graphs(Arc::clone(&access)),
+                &store.envelope(None),
+                None,
+            )
+            .1
+            .unwrap()
+        });
         let mut tx = store.engine().transaction();
+        let mut other_tx = other.engine().transaction();
         let view = reading.committed(tx.base()).unwrap();
         // Dictionary 3.0: a view showing facts its published base doesn't
         // infer (asserted out of the reader's reach) is an addition and unpublished; one
@@ -329,6 +349,7 @@ fn a_pending_read_is_the_gathered_one() {
                 if rng.below(4) == 0 && !data.is_empty() {
                     let gone = data.swap_remove(rng.below(data.len() as u64) as usize);
                     deleted += usize::from(tx.remove(gone.as_ref()));
+                    other_tx.remove(gone.as_ref());
                     continue;
                 }
                 let quad = member(rng.below(subjects), rng.below(5), rng.below(6));
@@ -349,16 +370,22 @@ fn a_pending_read_is_the_gathered_one() {
                     view_added += usize::from(in_view && !of_base && readable);
                 }
                 tx.insert(quad.as_ref());
+                other_tx.insert(quad.as_ref());
                 data.push(quad);
             }
+            let read = |reading: &Reading, tx: &Transaction<'_>, order: &str| {
+                let pending = reading.pending(tx, &Arc::new(Budget::unlimited())).unwrap();
+                assert_eq!(
+                    statements(&pending),
+                    statements(&gathered(reading, tx)),
+                    "seed {seed}, round {round}, {order} order of names"
+                );
+                by_value(&pending)
+            };
             assert_eq!(
-                statements(
-                    &reading
-                        .pending(&tx, &Arc::new(Budget::unlimited()))
-                        .unwrap()
-                ),
-                statements(&gathered(&reading, &tx)),
-                "seed {seed}, round {round}"
+                read(&reading, &tx, "first"),
+                read(&other_reading, &other_tx, "second"),
+                "seed {seed}, round {round}, across the orders of names"
             );
         }
     }

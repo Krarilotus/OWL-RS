@@ -17,9 +17,9 @@ store whose asserted data is inconsistent. This one holds statements that are no
 
 1. A bulk load loads every valid statement. Each invalid one goes into the repository's
    quarantine: its text verbatim (within the limits of §2), file, the document's line, the
-   reason, and the load. RDF/XML and JSON-LD are the exception: the record has no text and
-   no line, and stands for the whole node element or top-level node object the parser
-   skipped, which can hold several statements. An error after which the parser reads no
+   reason, and the load. In RDF/XML and JSON-LD the record stands for the whole outermost
+   node element or top-level node object the parser skipped, which can hold several
+   statements. An error after which the parser reads no
    further stops the load and commits nothing: malformed XML or JSON, any error in N3 or
    Binary RDF, a read error, and a file that ends inside a statement or a directive, which
    may be cut off (its error says so, with the line the statement starts on). A last
@@ -47,8 +47,11 @@ store whose asserted data is inconsistent. This one holds statements that are no
 The parser reports the statement an error is in (`RdfSyntaxError::statement`): its span in
 the document, from its first character to where parsing resumed after it, the `@base` and
 `@prefix` directives in effect, and its TriG block's graph. The line formats give the
-line; Turtle and TriG the statement up to its `.` (the recovery's own unit). The loader
-reads the span's bytes back from the file: built on the error path only.
+line; Turtle and TriG the statement up to its `.` (the recovery's own unit); RDF/XML the
+outermost node element and JSON-LD the element of the document's array, by their byte
+offsets. The loader reads the span's bytes back from the file, and counts the lines before
+an RDF/XML or JSON-LD one there, once over the file for all of a load's errors: built on the
+error path only.
 
 A record (`QuarantinedStatement`, one JSON line):
 
@@ -59,17 +62,18 @@ A record (`QuarantinedStatement`, one JSON line):
 | `reason` | the parser's message |
 | `format` | the file's format, as its extension |
 | `text` | the statement verbatim; `truncated` past 1 MiB, `not_utf8` where its bytes aren't UTF-8 (then lossy) |
-| `context` | the directives in effect (Turtle, TriG), as `@base`/`@prefix` lines |
+| `context` | what was in effect: `@base`/`@prefix` lines (Turtle, TriG); the document type, where it declares entities, and the `rdf:RDF` start tag (RDF/XML); the document's `@context` (JSON-LD). An RDF/XML or JSON-LD one past 1 MiB is left out, as is any once the contexts of the load's records together would pass 256 MiB, and the record `truncated` |
 | `graph` | its TriG block's graph |
 | `target` | the load's graph for a triple format (none: the default graph) |
 | `base` | the base IRI the file was read with |
 | `blank_nodes` | the prefix the load gave its blank-node labels |
 
 With `context`, `graph`, `target` and `base` the text reads on its own, into the place the
-load would have put it. RDF/XML and JSON-LD give the reason only, no text and no line
-(`line` and `column` 0; an RDF/XML reason starts with the byte offset where the parser
-kept one): their recovery skips an element whose end the parser knows only after the
-error. Re-admitting one takes the fixed text.
+load would have put it; a JSON-LD text without a context is read as an array's one element,
+which it was. A record with its context left out takes a fix that brings its own; so does an
+RDF/XML or JSON-LD record of an earlier version, which has no text, context or line. In
+JSON-LD the fix for these, and for any `truncated` record without a context, is a whole
+document.
 
 ## 3. Where it is kept
 
@@ -121,12 +125,13 @@ with the quarantine its directory has. A store in memory keeps them in memory.
 Costs nothing without errors: the directory and a load's file come with its first
 invalid statement. On the success path a load creates one collector (its id and file list),
 the Turtle parser copies four counters per statement (where it starts, resolved to a line
-only for an error), and the line formats do nothing new.
+only for an error), the RDF/XML parser one offset per element and, once, the document's
+start, the JSON-LD parser one range per element, and the line formats do nothing new.
 
 ## 4. Re-admission
 
 `quarantine::readmit(pipeline, requester, ticket, id, Readmission)` builds the statement's
-document (its directives, its TriG block, the text kept or the fix given, the repairs
+document (its context, its TriG block, the text kept or the fix given, the repairs
 asked for applied in order), parses it (still invalid: an error, the statement stays
 open), and applies it as `MutationCommand::Statements` (an `Add` of that payload, into the
 load's graph for a triple format) through `MutationPipeline::apply`: the same gates,
@@ -147,7 +152,8 @@ Repairs (`Repair`), on request only:
 
 - `percent-encode-iris`: inside `<…>`, a `%` that starts no escape becomes `%25`, and a
   character IRIs can't hold (space, `"`, `{`, `}`, `|`, `^`, `` ` ``, controls) its
-  percent-encoded UTF-8; strings and comments stay as they are. The Claros case.
+  percent-encoded UTF-8; strings and comments stay as they are. The Claros case. Refused
+  for RDF/XML and JSON-LD, which don't write IRIs so.
 
 Blank nodes: the load gave its labels a prefix (`blank_nodes`), so the statement's
 `_:b1` is the store's `_:<prefix>b1`. The pipeline's payloads get fresh blank nodes
@@ -180,6 +186,5 @@ discard ID…|readmit ID [--repair percent-encode-iris] [--text TEXT]`.
 
 - The HTTP endpoints and CLI of §5, once the API is agreed.
 - Blank nodes kept the load's on re-admission (§4): the write path's extension.
-- RDF/XML and JSON-LD text: the recovery would have to return the element's span.
 - A Turtle-load case in the fast suite: the cost claim of §3 is measured on N-Triples
   loads and by a parse timing of a generated Turtle file (performance.md lab log).

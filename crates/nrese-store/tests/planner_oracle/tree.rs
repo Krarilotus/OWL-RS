@@ -321,7 +321,6 @@ impl Tree {
                 )
             }
             "vector" => {
-                case.vector = true;
                 // At least 100 local rows, fifty per hit wanted: the search
                 // goes first and probes the group from each hit.
                 generator::vectors(&mut case.data, 100 + self.rng.below(40));

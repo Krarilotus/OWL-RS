@@ -233,3 +233,97 @@ fn graphdb_rulesets_are_read_as_user_rules() {
         "{rejected:?}"
     );
 }
+
+/// A refusal's evidence is the premises that clash. Spec: README, a refused write says why;
+/// OWL 2 Profiles §4.3, Table 4: `eq-diff1` over `eq-ref` (`x owl:sameAs x`) forbids
+/// `x owl:differentFrom x`, which has one name where its other form has two.
+/// A user's consistency rule may have a built-in rule's name, here `eq-diff1` and the datatype
+/// check's `prp-adp-value`, or another user rule's: the report shows the premises of the rule
+/// that fired and no other fact, and says what a built-in rule means of that rule alone.
+#[test]
+fn a_refusal_shows_the_premises_of_the_broken_rule_among_rules_of_one_name() {
+    const NAMED: &str = r#"
+Prefices { ex : http://example.com/ }
+Rules
+{
+Consistency: eq-diff1
+  x <ex:parent> y
+  y <ex:parent> x
+  ---------------
+
+Consistency: two_forms
+  x <ex:p> y      [Constraint x != y]
+  ---------------
+
+Consistency: two_forms
+  x <ex:q> y
+  ---------------
+
+Consistency: prp-adp-value
+  a <ex:parent> b
+  b <ex:parent> c
+  c <ex:parent> d
+  d <ex:parent> e
+  ---------------
+}
+"#;
+    const DIFFERENT: &str = "(resources declared different are the same)";
+    const USERS: &str = "(a consistency rule is violated)";
+    let owl = "http://www.w3.org/2002/07/owl#";
+    let user = Arc::new(UserRules::pie("named.pie", NAMED).expect("the ruleset compiles"));
+    let different = |a: &str, b: &str| format!("<{EX}{a}> <{owl}differentFrom> <{EX}{b}>");
+    let fact = |a: &str, p: &str, b: &str| format!("<{EX}{a}> <{EX}{p}> <{EX}{b}>");
+    let mut wrong = Vec::new();
+    for rules in [None, Some(user)] {
+        let users = rules.is_some();
+        // The facts written beside the broken rule's premises, its premises, its reason.
+        let itself = vec![different("eve", "eve")];
+        let mut cases = vec![("one name", vec![], itself, DIFFERENT)];
+        if users {
+            let both = vec![fact("eve", "parent", "ben"), fact("ben", "parent", "eve")];
+            cases.push(("the user's", vec![], both, USERS));
+            let (guarded, second) = (fact("eve", "p", "eve"), fact("eve", "q", "eve"));
+            cases.push(("the second fires", vec![guarded], vec![second], USERS));
+            let line = ["ann", "ben", "cid", "dan", "eve"];
+            let line = line.windows(2).map(|w| fact(w[0], "parent", w[1]));
+            cases.push(("a datatype check's name", vec![], line.collect(), USERS));
+        }
+        for (case, beside, premises, reason) in cases {
+            let config = ReasonerConfig::for_mode(ReasoningMode::Owl2Rl)
+                .with_rules(rules.clone())
+                .expect("a mode for the rules");
+            let store = StoreService::new(in_memory_store_config()).expect("store");
+            let pipeline =
+                MutationPipeline::new(Arc::new(store), Arc::new(ReasonerService::new(config)));
+            let result = pipeline.apply(
+                insert(&[beside, premises.clone()].concat().join(" . ")),
+                &nrese_store::Requester::all(),
+                &MutationTicket::new(),
+            );
+            let Err(MutationError::Rejected(reject)) = result else {
+                panic!("{case}: a refusal, not {result:?}");
+            };
+            // A user rule's report is beside the built-in rules' where both are kept.
+            let reports = reject.explanation.iter();
+            let reports = reports.chain(reject.rule_reject.iter().map(|(report, _)| report));
+            let mut shown = Vec::new();
+            for report in reports {
+                let mut evidence: Vec<String> = (report.evidence.iter())
+                    .map(|e| format!("<{}> <{}> <{}>", e.subject, e.predicate, e.object))
+                    .collect();
+                evidence.sort();
+                let names = [DIFFERENT, USERS].map(|r| report.summary.contains(r).then_some(r));
+                shown.push((evidence, names.into_iter().flatten().collect::<Vec<_>>()));
+            }
+            let mut expected = premises.clone();
+            expected.sort();
+            if !shown.contains(&(expected, vec![reason])) {
+                wrong.push(format!("user rules: {users}, {case}: {shown:#?}"));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "other premises or reasons shown: {wrong:#?}"
+    );
+}

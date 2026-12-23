@@ -2836,6 +2836,7 @@ fn rewrite_rule(rule: &Rule, classes: &EqualityClasses) -> Rule {
             Head::Facts(atoms) => Head::Facts(atoms.iter().map(atom).collect()),
             Head::Inconsistent => Head::Inconsistent,
         },
+        source: rule.source,
     }
 }
 
@@ -4202,7 +4203,7 @@ pub(crate) fn check<S: Source + ?Sized>(
             }
             let group = match *id {
                 Some(group) => group,
-                None => match found.group(&rule.name, rule.variables()) {
+                None => match found.group_of(rule.id(), rule.variables()) {
                     Some(group) => *id.insert(group),
                     None => return Ok(true),
                 },

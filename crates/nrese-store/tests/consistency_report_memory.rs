@@ -125,8 +125,8 @@ fn a_commit_is_rejected_when_not_one_violation_can_be_listed() {
 
 /// A pool with no room beyond what the commit needs without any check (as above), and a
 /// rule whose atoms both have facts that never join: nothing fires, so
-/// nothing is charged and the consistent commit is accepted; a budget without room for a list
-/// that stays empty is no inconsistency.
+/// nothing is charged and the consistent commit is accepted, with its two statements in the
+/// store; a budget without room for a list that stays empty is no inconsistency.
 #[test]
 fn a_consistent_commit_is_accepted_whatever_room_the_list_has() {
     let rules = "@prefix : <http://example.com/> .\n{ ?s :p ?x . ?s :q ?y } => false .\n";
@@ -138,4 +138,5 @@ fn a_consistent_commit_is_accepted_whatever_room_the_list_has() {
     let pipeline = pipeline_of(own_peak(command()), rules);
     let result = pipeline.apply(command(), &Requester::all(), &MutationTicket::new());
     assert!(result.is_ok(), "a consistent commit: {result:?}");
+    assert_eq!(pipeline.store().stats().expect("stats").quad_count, 2);
 }

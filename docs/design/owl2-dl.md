@@ -1038,7 +1038,8 @@ decide what can be decided soundly, and say exactly why where it can't. `nrese_d
 answers consistency
 (`beyond::consistency`) and classification (`beyond::classify`); every answer is certified by
 a model the independent checker verifies, or follows by monotonicity from part of the
-input, never assumed.
+input, never assumed. `beyond` works in the library and its examples; the server doesn't
+reach it.
 
 **What is outside OWL 2 DL, and what is done with it:**
 

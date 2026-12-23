@@ -1,4 +1,4 @@
-mod case;
+pub(super) mod case;
 mod draw;
 mod gaps;
 mod matrix;
@@ -15,7 +15,7 @@ fn matrix() {
 }
 
 // Spec: under drawn data, inferred and shapes changes, each change report holds exactly
-// the introduced keys and the later validation's failures.
+// the introduced keys and the later validation's failures, in two orders of the fresh names.
 #[test]
 fn random_changes() {
     random::run();

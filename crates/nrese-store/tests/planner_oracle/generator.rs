@@ -10,7 +10,6 @@ pub struct Case {
     pub data: Vec<String>,
     pub query: Query,
     pub remote: Option<&'static str>,
-    pub vector: bool,
 }
 
 impl Case {
@@ -21,7 +20,6 @@ impl Case {
             data,
             query,
             remote: None,
-            vector: false,
         }
     }
 }
@@ -49,12 +47,6 @@ pub const PLACES: &[&str] = &[
     "service",
     "vector",
 ];
-
-// Whether the engine under test has a vector index; a tree without one
-// skips the seeds that search it. And whether its EXPLAIN reports rewrites;
-// without either, the cells that need it say they are unsupported.
-pub const VECTOR_INDEX: bool = true;
-pub const EXPLAIN_REWRITES: bool = true;
 
 pub fn keys(n: usize) -> String {
     (0..n).map(|i| i.to_string()).collect::<Vec<_>>().join(" ")

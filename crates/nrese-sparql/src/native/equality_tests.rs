@@ -859,12 +859,12 @@ const JSON: &str = "application/sparql-results+json";
 
 /// [`ask`] answered on `snapshot` within `limit` bytes as a store answers it: from the
 /// output cache's bytes where it holds them, else written as JSON and, once written whole,
-/// offered to it. The bytes, or the write's error as text.
+/// offered to it. The bytes, or the write's error.
 fn ask_written(
     snapshot: &Snapshot,
     cache: &Arc<crate::ResultCache>,
     limit: usize,
-) -> Result<String, String> {
+) -> Result<String, crate::WriteResultsError> {
     let (query, options) = (ask(), asking(Some(cache), limit));
     let slot = match crate::cached_output(snapshot, &query, &options, JSON, b"") {
         crate::CachedOutput::Hit(bytes, _) => return Ok(String::from_utf8_lossy(&bytes).into()),
@@ -885,7 +885,7 @@ fn ask_written(
             slot.offer(out.clone(), None, started.elapsed());
             Ok(String::from_utf8_lossy(&out).into())
         }
-        Some(Err(error)) => Err(format!("{error:?}")),
+        Some(Err(error)) => Err(error),
         None => panic!("an ASK is written as JSON"),
     }
 }
@@ -942,7 +942,12 @@ fn an_ask_refused_for_memory_leaves_no_false_in_the_result_cache() {
     );
     let written = ask_written(&snapshot, &shared, low);
     assert!(
-        matches!(&written, Err(error) if error.contains("MemoryLimit")),
+        matches!(
+            written,
+            Err(crate::WriteResultsError::Evaluation(
+                crate::QueryEvaluationError::MemoryLimit(_)
+            ))
+        ),
         "written under {low} bytes: {written:?}"
     );
     assert_eq!(

@@ -40,15 +40,20 @@ pub const MAX_STATEMENT_TEXT: usize = 1 << 20;
 
 /// The statement a syntax error is in: where it is in the document, and what reading it
 /// again on its own needs. A recovering parser ([`crate::RdfParser::recovering`]) goes
-/// on after it. Known for the line formats and for Turtle and TriG; built only for an
-/// error, so input without errors costs nothing.
+/// on after it. Known for every format it goes on in; built only for an error, so input
+/// without errors costs nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SkippedStatement {
     /// Its text in the document: from its first character to where parsing resumed after
-    /// it (the line's end in N-Triples and N-Quads, past its `.` in Turtle and TriG).
+    /// it (the line's end in N-Triples and N-Quads, past its `.` in Turtle and TriG, the
+    /// end of the outermost node element in RDF/XML and of the array's element in JSON-LD).
+    /// RDF/XML and JSON-LD give the offsets only, no lines
+    /// ([`RdfSyntaxError::knows_lines`]).
     pub span: Range<TextPosition>,
-    /// The directives in effect there (Turtle, TriG), as `@base` and `@prefix` lines: with
-    /// them its text reads on its own. Empty where nothing is in effect.
+    /// What is in effect there, with which its text reads on its own: `@base` and `@prefix`
+    /// lines (Turtle, TriG), the document type, where it declares entities, on a line and the
+    /// `rdf:RDF` start tag (RDF/XML), the document's `@context` (JSON-LD). Empty where
+    /// nothing is.
     pub context: String,
     /// The graph block it is in (TriG), in N-Triples syntax (`<iri>` or `_:label`).
     pub graph: Option<String>,

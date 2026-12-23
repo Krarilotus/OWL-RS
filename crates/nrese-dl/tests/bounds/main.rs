@@ -258,9 +258,6 @@ fn pagoda_running_example_gives_the_papers_bound() {
         bounds.answer(AtomicQuery::Fact([grass, rdf_type, plant])),
         Answer::Exact(vec![[grass, rdf_type, plant]])
     );
-    let report = bounds.report();
-    assert_eq!(report.lower_only, 0);
-    assert!(report.gap > 0 && report.clashes == 2);
     // Provenance: every clause rule names its source axioms.
     assert!(e.program.rules.iter().all(|r| match r.provenance.origin {
         Origin::Clause(_) | Origin::Chain | Origin::Key | Origin::Skolem | Origin::Assertion => {

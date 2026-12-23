@@ -2212,6 +2212,7 @@ mod budget_tests {
             body,
             guards: Vec::new(),
             head: Head::Facts(vec![head]),
+            source: None,
         }
     }
 

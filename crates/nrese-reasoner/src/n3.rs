@@ -201,6 +201,7 @@ impl Compiler {
             body: compiled,
             guards,
             head,
+            source: None,
         };
         if !rule.fits() {
             return Err(too_many_atoms());
