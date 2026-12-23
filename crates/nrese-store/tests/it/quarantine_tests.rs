@@ -890,9 +890,11 @@ fn a_load_reports_as_many_statements_as_it_lost() {
         ("a.jsonld", &json, r#"{"@id": "urn:s", "urn:p": {"@value": "2", "@language": @@}, "urn:q": 1}"#, "42", r#""en""#, Some(1)),
         ("a.jsonld", &alone, r#"{"@context": {"id": "@id"}, "@graph": [{"@context": {"id": "urn:id"}, "id": null, "@type": @@}]}"#, "42", r#""urn:C""#, Some(1)),
         ("a.nt", &lines, "<urn:s> <urn:p> <@@> .", "bad iri", "urn:o", None),
-        ("a.nt", &lines, r#"VERSION "1.2"@@"#, " .", "", None),
-        ("a.nt", &lines, r#"VERSION@@ "1.2""#, ":", "", None),
-        ("a.nq", &lines, r#"VERSION@@ "1.2""#, ":", "", None),
+        ("a.nt", &lines, r#"VERSION "1.2"@@"#, " .", "", Some(0)),
+        ("a.nq", &lines, r#"VERSION@@ "1.2""#, ":", "", Some(0)),
+        // Two on one line, as when files are joined without the first one's last line end.
+        ("a.nt", &lines, "<urn:s> <urn:p> <urn:a> .@@<urn:s> <urn:p> <urn:b> .", " ", "\n", Some(1)),
+        ("a.nq", &lines, r#"VERSION "1.2"@@<urn:s> <urn:p> <urn:a> ."#, " ", "\n", Some(0)),
     ] {
         let loaded = |text: &str| {
             let dir = tempdir().unwrap();
