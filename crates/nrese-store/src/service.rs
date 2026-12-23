@@ -1919,7 +1919,8 @@ impl StoreService {
     }
 
     /// Takes back what the marker says of literals, before a commit over `base` that equates two is
-    /// logged: a failure fails the commit. A marker that was removed stays so.
+    /// logged: a failure fails the commit. A marker removed because the inferences are to change
+    /// isn't made again; one that couldn't be written after a rebuild can be, and is true then.
     pub(crate) fn literals_equated(
         &self,
         writer: nrese_engine::WriterHeld<'_>,
