@@ -118,21 +118,10 @@ gate_contracts_list() { [ -z "${NRESE_CONTRACTS:-}" ] || printf '%s\n' $NRESE_CO
 # gate_python RUNTIME: the key's name of RUNTIME (gate_runtime), `python=<id>`.
 gate_python() { printf 'python=%s\n' "$(printf '%s\n' "$1" | git hash-object --stdin | cut -c1-12)"; }
 
-# landing_ref REF: whether a push to REF lands its commit: on the line, refactor/engine-v2, or on a
-# release branch cut from it at a freeze, release/<name>. Such a push takes the merge check's
-# Windows part besides its push tier (.githooks/pre-push), and both tiers' jobs are merge gates on
-# the fleet (scripts/lib/fleet-gate.sh).
-landing_ref() {
-  case $1 in
-    refs/heads/refactor/engine-v2 | refs/heads/release/?*) return 0 ;;
-    *) return 1 ;;
-  esac
-}
-
-# engine_v2_at URL: refactor/engine-v2's commit as the repository at URL has it now. Nothing (and false) when that
-# can't be told: no URL, one Git would rewrite to another for the read, no answer within 30 s, a failed read, or not
-# exactly one row of that full name. Its output goes to a file and its errors nowhere, so a transport helper it leaves behind holds
-# no pipe this waits on; only Git's own exit counts.
+# engine_v2_at URL: refactor/engine-v2's commit as the repository at URL has it now. Nothing (and false)
+# when that can't be told: no URL, one Git would rewrite to another for the read, no answer within 30 s, a
+# failed read, or not exactly one row of that full name. Its output goes to a file and its errors nowhere,
+# so a transport helper it leaves behind holds no pipe this waits on; only Git's own exit counts.
 engine_v2_at() {
   local listed answered
   [ -n "$1" ] && [ "$(git ls-remote --get-url "$1" 2> /dev/null)" = "$1" ] || return 1
@@ -143,6 +132,17 @@ engine_v2_at() {
   answered=$?
   rm -f "$listed"
   return $answered
+}
+
+# landing_ref REF: whether a push to REF lands its commit: on the line, refactor/engine-v2, or on a
+# release branch cut from it at a freeze, release/<name>. Such a push takes the merge check's
+# Windows part besides its push tier (.githooks/pre-push), and both tiers' jobs are merge gates on
+# the fleet (scripts/lib/fleet-gate.sh).
+landing_ref() {
+  case $1 in
+    refs/heads/refactor/engine-v2 | refs/heads/release/?*) return 0 ;;
+    *) return 1 ;;
+  esac
 }
 
 gate_passed_file() { printf '%s/nrese-gate-passed\n' "$(git rev-parse --git-common-dir)"; }
