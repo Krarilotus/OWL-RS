@@ -607,9 +607,8 @@ pub(crate) fn delete_insert(
         return Err(QueryEvaluationError::Unsupported(what));
     }
     let as_written = search::as_written(&pattern, options);
-    let mut ctx = Context::in_mode(snapshot, options, using, base, as_written);
-    ctx.draws = pattern.find(&mut pushdown::draw);
-    (ctx.calls_required, ctx.grouped_calls) = sideways::calls(&pattern);
+    let found = sideways::calls(&pattern);
+    let ctx = Context::in_mode(snapshot, options, using, base, as_written, found);
     let pattern = match as_written {
         true => pattern,
         false => optimised(pattern, &mut Vec::new(), &ctx)?,
@@ -1791,10 +1790,8 @@ impl<'a> Context<'a> {
         let pattern = pattern_and_form(query).0;
         let as_written = search::as_written(pattern, options);
         let (dataset, base) = (query_dataset(query), query_base(query));
-        let mut ctx = Self::in_mode(snapshot, options, dataset, base, as_written);
-        ctx.draws = pattern.find(&mut pushdown::draw);
-        (ctx.calls_required, ctx.grouped_calls) = sideways::calls(pattern);
-        ctx
+        let found = sideways::calls(pattern);
+        Self::in_mode(snapshot, options, dataset, base, as_written, found)
     }
 
     /// Whether `part` draws a value: a route that evaluates it more or less often than the
@@ -1812,17 +1809,20 @@ impl<'a> Context<'a> {
         dataset: Option<&nrese_sparql_syntax::algebra::QueryDataset>,
         base: Option<&nrese_rdf::Iri<String>>,
     ) -> Self {
-        Self::in_mode(snapshot, options, dataset, base, options.as_written)
+        let unread = (false, false, true);
+        Self::in_mode(snapshot, options, dataset, base, options.as_written, unread)
     }
 
     /// [`Self::new`], evaluating as written if `as_written`: decided before the result
     /// cache's scope is, which keys by it.
+    /// The answers of [`sideways::calls`] come with it: the context, a large one, is built in place.
     fn in_mode(
         snapshot: &'a Snapshot,
         options: &QueryOptions,
         dataset: Option<&nrese_sparql_syntax::algebra::QueryDataset>,
         base: Option<&nrese_rdf::Iri<String>>,
         as_written: bool,
+        (calls_required, grouped_calls, draws): (bool, bool, bool),
     ) -> Self {
         use crate::dataset::{DefaultGraph, ResolvedDataset};
         let resolved = ResolvedDataset::resolve(
@@ -1879,10 +1879,10 @@ impl<'a> Context<'a> {
             store_default,
             as_written,
             asked_as_written: options.as_written,
-            draws: true,
-            calls_required: false,
+            draws,
+            calls_required,
             in_exists: Cell::new(false),
-            grouped_calls: false,
+            grouped_calls,
             spatial_rewrite: !options.geosparql_stated_only,
             cross_chunk_rows: options.cross_chunk_rows.unwrap_or(CROSS_CHUNK_ROWS).max(1),
             stream_rows: options.stream_rows,

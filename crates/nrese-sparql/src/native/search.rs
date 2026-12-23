@@ -222,7 +222,7 @@ pub(super) fn as_written(
         })
     };
     options.as_written
-        || pattern.find(&mut |node| match node {
+        || super::sideways::root(pattern).find(&mut |node| match node {
             Node::Pattern(GraphPattern::Bgp { patterns }) => may_search(patterns, false),
             Node::Pattern(GraphPattern::Lateral { right, .. }) => substituted(right),
             Node::Expression(Expression::Exists(inner)) => {
