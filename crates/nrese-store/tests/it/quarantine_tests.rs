@@ -844,71 +844,82 @@ fn rdf_xml_broken_inside_a_bad_element_stops_the_load() {
     assert_eq!(store.quarantine().open_count(), 0);
 }
 
-/// The count a load reports is the count it lost: what the corrected file loads more. An element
-/// or statement skipped for one bad term takes its other statements with it. A table, a case a
-/// line: the file's name, the document around a statement, the statement, what is wrong in it and
-/// what is right.
+/// The count a load reports is the count it lost: what the corrected file gives more, duplicates
+/// included. An element or statement skipped for one bad term takes its other statements with it.
+/// Where the count may be too low the report says so, and it is one at least and never too high. A
+/// table, a case a line: the file's name, the document around a statement, the statement with `@@`
+/// for what is wrong, the wrong text, the right one, and whether the count is known.
 #[rustfmt::skip]
 #[test]
 fn a_load_reports_as_many_statements_as_it_lost() {
+    let alone = |s: &str| s.to_owned();
     let xml = |s: &str| format!(r#"<r:RDF xml:base="urn:x:" xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:e="urn:e:"><r:Description r:about="urn:a" e:p="1"/>{s}<e:C r:about="urn:z"/></r:RDF>"#);
     let turtle = |s: &str| format!("@prefix e: <urn:e:> .\ne:a e:p 1 .\n{s}\ne:z a e:C .\n");
     let trig = |s: &str| format!("@prefix e: <urn:e:> .\ne:g {{ e:a e:p 1 . {s} e:z a e:C . }}\n");
     let json = |s: &str| format!(r#"[{{"@id": "urn:a", "urn:p": 1}}, {s}, {{"@id": "urn:z", "@type": "urn:C"}}]"#);
-    let context = |s: &str| format!(r#"{{"@context": {{"id": "@id", "p": "urn:p", "l": {{"@id": "urn:l", "@container": "@set"}}}}, "@graph": [{s}, {{"id": "urn:z", "p": 1}}]}}"#);
-    let quads = |s: &str| format!("<urn:a> <urn:p> \"1\" .\n{s}\n<urn:z> <urn:p> \"1\" .\n");
+    let lines = |s: &str| format!("<urn:a> <urn:p> \"1\" .\n{s}\n<urn:z> <urn:p> \"1\" .\n");
     let long = format!(r#"<r:Description r:about="urn:s"><e:p r:resource="@@"/><e:q>{}</e:q><e:r>3</e:r></r:Description>"#, "long ".repeat(300_000));
+    // Cut at 1 MiB, right after `1.`, it would read as a whole statement.
+    let cut = format!("<urn:s> <urn:p> {}1.5 ; <urn:q> <@@> .", " ".repeat((1 << 20) - 18));
     let mut wrong = Vec::new();
-    for (name, document, statement, bad, good) in [
-        ("a.rdf", &xml as &dyn Fn(&str) -> String, r#"<r:Description r:about="urn:s"><e:p>1</e:p><e:q r:resource="@@"/><e:r>3</e:r><e:t>4</e:t></r:Description>"#, "bad iri", "urn:o"),
-        ("a.rdf", &xml, r#"<e:C r:about="@@"><e:p>1</e:p><e:q>2</e:q><e:r><e:D r:about="urn:d"/></e:r></e:C>"#, "bad iri", "urn:s"),
-        ("a.rdf", &xml, r#"<r:Description r:about="@@"/>"#, "bad iri", "urn:s"),
-        ("a.rdf", &xml, &long, "bad iri", "urn:o"),
-        ("a.ttl", &turtle, "e:s e:p 1 ; e:q 2 ; e:r <@@> .", "bad iri", "urn:o"),
-        ("a.ttl", &turtle, "e:s e:p 1, 2 ; e:q ( <@@> 3 ) ; e:r [ e:p 3 ] .", "a%&b", "urn:o"),
-        ("a.trig", &trig, "e:s e:p 1 ; e:r <@@> .", "bad iri", "urn:o"),
-        ("a.jsonld", &json, r#"{"@id": @@, "urn:p": 1, "urn:q": [2, 3]}"#, "42", r#""urn:s""#),
-        ("a.jsonld", &json, r#"{"@id": "urn:s", "urn:p": 1, "urn:q": {"@value": "2", "@type": @@}, "urn:r": 3, "urn:t": 4}"#, "5", r#""urn:D""#),
-        ("a.jsonld", &json, r#"{"@id": "urn:s", "@type": ["urn:C", @@], "urn:p": [{"@id": "urn:t", "urn:q": 1}, 2]}"#, "5", r#""urn:D""#),
-        ("a.jsonld", &context, r#"{"id": "urn:s", "p": 1, "l": [{"id": @@, "p": [1, 2]}, "3"]}"#, "42", r#""urn:t""#),
-        ("a.nt", &quads, "<urn:s> <urn:p> <@@> .", "bad iri", "urn:o"),
+    for (name, document, statement, bad, good, known) in [
+        ("a.rdf", &xml as &dyn Fn(&str) -> String, r#"<r:Description r:about="urn:s"><e:p>1</e:p><e:q r:resource="@@"/><e:r>3</e:r><e:t>4</e:t></r:Description>"#, "bad iri", "urn:o", true),
+        ("a.rdf", &xml, r#"<e:C r:about="@@"><e:p>1</e:p><e:q>2</e:q><e:r><e:D r:about="urn:d"/></e:r></e:C>"#, "bad iri", "urn:s", true),
+        ("a.rdf", &xml, r#"<r:Description r:about="@@"/>"#, "bad iri", "urn:s", true),
+        ("a.rdf", &xml, &long, "bad iri", "urn:o", true),
+        // Its base is relative to the file's.
+        ("a.rdf", &alone, r#"<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:e="urn:e:" xml:base="sub/"><e:C r:about="@@" e:p="1"/></r:RDF>"#, "bad iri", "s", true),
+        ("a.rdf", &xml, r#"<r:Description r:about="urn:s"><@@:p>1</@@:p><e:q>2</e:q></r:Description>"#, "x", "e", false),
+        ("a.ttl", &turtle, "e:s e:p 1, 1 ; e:q 2 ; e:r <@@> .", "bad iri", "urn:o", true),
+        ("a.ttl", &turtle, "e:s e:p 1, 2 ; e:q ( <@@> 3 ) ; e:r [ e:p 3 ] .", "a%&b", "urn:o", true),
+        ("a.ttl", &turtle, "@prefix f@@ <urn:f:> .", "", ":", true),
+        ("a.ttl", &turtle, "e:s e:p 1 ; e:q 2 @@ 3 .", "", ",", false),
+        ("a.ttl", &turtle, "<urn:s> <urn:p> <urn:a@@ , <urn:b> .", "", ">", false),
+        ("a.ttl", &turtle, &cut, "bad iri", "urn:o", false),
+        ("a.trig", &trig, "e:s e:p 1 ; e:r <@@> .", "bad iri", "urn:o", true),
+        ("a.trig", &trig, "<urn:s> <urn:p> <urn:a@@ , <urn:b> .", "", ">", false),
+        ("a.trig", &trig, &cut, "bad iri", "urn:o", false),
+        ("a.trig", &alone, "<urn:g> { <urn:s> <urn:p> 1 ; <urn:q> <@@> }", "bad iri", "urn:o", false),
+        ("a.jsonld", &json, r#"{"@id": @@, "urn:p": [1, 1], "urn:q": 2}"#, "42", r#""urn:s""#, false),
+        ("a.jsonld", &json, r#"{"@id": "urn:s", "urn:p": {"@value": "2", "@language": @@}, "urn:q": 1}"#, "42", r#""en""#, false),
+        ("a.jsonld", &alone, r#"{"@context": {"id": "@id"}, "@graph": [{"@context": {"id": "urn:id"}, "id": null, "@type": @@}]}"#, "42", r#""urn:C""#, false),
+        ("a.nt", &lines, "<urn:s> <urn:p> <@@> .", "bad iri", "urn:o", true),
+        ("a.nt", &lines, r#"VERSION "1.2"@@"#, " .", "", true),
+        ("a.nq", &lines, r#"VERSION "1.2"@@"#, " .", "", true),
     ] {
-        let inserted = |text: &str| {
+        let loaded = |text: &str| {
             let dir = tempdir().unwrap();
             let file = dir.path().join(name);
             fs::write(&file, document(&statement.replace("@@", text))).unwrap();
             let store = StoreService::new(StoreConfig::in_memory()).unwrap();
             load(&store, &[&file], GraphTarget::DefaultGraph)
         };
-        let (report, corrected) = (inserted(bad), inserted(good));
-        assert_eq!(corrected.quarantined, 0, "{statement:.200}");
-        let lost = corrected.inserted - report.inserted;
-        let counts = (report.quarantined, report.quarantined_at_least, report.quarantined_records);
-        if counts != (lost, false, 1) {
-            wrong.push(format!("{name} {statement:.120}: {counts:?} for {lost}"));
+        let (report, corrected) = (loaded(bad), loaded(good));
+        assert_eq!((report.quarantined_records, corrected.quarantined_records), (1, 0), "{name} {statement:.120}");
+        let (lost, count) = (corrected.parsed - report.parsed, report.quarantined);
+        let right = if known { count == lost } else { (1..=lost).contains(&count) };
+        if !right || report.quarantined_at_least == known {
+            wrong.push(format!("{name} {statement:.120}: {count} for {lost}, at least: {}", report.quarantined_at_least));
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// Where more than a term is wrong, what was skipped can't be read to its end: the count is what
-/// could be read, never more than was lost, and says that there may be more.
+/// Counting what was lost changes nothing of what is loaded: a node without an `@id` after a
+/// skipped element keeps its own name, and isn't taken for the next file's.
 #[test]
-fn a_count_that_may_be_too_low_says_so() {
-    let xml = r#"<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:e="urn:e:"><r:Description r:about="urn:s"><x:p>1</x:p><e:q>2</e:q></r:Description></r:RDF>"#;
-    let json = r#"[{"@context": 5, "@id": "urn:s", "urn:p": 1, "urn:q": 2}]"#;
-    for (name, document, lost) in [
-        ("a.rdf", xml, 2),
-        ("a.ttl", "@prefix e: <urn:e:> .\ne:s e:p 1 ; e:q 2 3 .\n", 2),
-        ("a.jsonld", json, 2),
-    ] {
-        let dir = tempdir().unwrap();
+fn a_skipped_element_leaves_the_names_of_later_nodes() {
+    let dir = tempdir().unwrap();
+    let files = [
+        ("a.jsonld", r#"[{"@id": 42, "urn:q": 0}, {"urn:p": 1}]"#),
+        ("b.jsonld", r#"[{"urn:other": 2}, {"urn:p": 1}]"#),
+    ]
+    .map(|(name, document)| {
         let file = dir.path().join(name);
         fs::write(&file, document).unwrap();
-        let store = StoreService::new(StoreConfig::in_memory()).unwrap();
-        let report = load(&store, &[&file], GraphTarget::DefaultGraph);
-        assert_eq!((report.inserted, report.quarantined_records), (0, 1));
-        assert!(report.quarantined_at_least, "{name}: {report:?}");
-        assert!((1..=lost).contains(&report.quarantined), "{report:?}");
-    }
+        file
+    });
+    let store = StoreService::new(StoreConfig::in_memory()).unwrap();
+    let report = load(&store, &[&files[0], &files[1]], GraphTarget::DefaultGraph);
+    assert_eq!((report.parsed, report.inserted), (3, 3));
 }
