@@ -298,7 +298,7 @@ impl Effective {
 }
 
 /// A repository's settings, in its directory.
-const SETTINGS_FILE: &str = "repository.json";
+pub(crate) const SETTINGS_FILE: &str = "repository.json";
 
 /// The default repository's id.
 pub const DEFAULT_REPOSITORY: &str = "nrese";
@@ -592,6 +592,13 @@ impl Catalog {
                     continue;
                 }
                 if !existing(&id) || !entry.path().is_dir() || removed.contains(&id) {
+                    continue;
+                }
+                // A store opens only in its own role; one of another is left as it is.
+                if let Err(error @ crate::StoreError::OtherRole { .. }) =
+                    crate::store_role::check(&entry.path(), crate::StoreRole::Repository)
+                {
+                    tracing::warn!(%error, "left as it is");
                     continue;
                 }
                 if !valid(&id) {

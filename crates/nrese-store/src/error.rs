@@ -136,6 +136,13 @@ pub enum StoreError {
     /// the server's own state is opened only beside its repository.
     #[error("a scratch store is in memory only; nothing was opened")]
     ScratchOnDisk,
+    /// The store directory `dir` holds a store of another role, `role`: it opens only in the
+    /// role it was made for, and nothing was written there.
+    #[error("{} holds {role} and opens as nothing else; nothing was opened", dir.display())]
+    OtherRole {
+        dir: PathBuf,
+        role: crate::StoreRole,
+    },
     /// Under `owl2-dl` with exact answers asked for (`dl.answers = exact`), or for an OWL 2
     /// DL explanation that wasn't decided, or for a statement the rules' search found no
     /// derivation of within its limit: the store can't prove the answers complete, for the
@@ -387,6 +394,7 @@ impl StoreError {
             | Self::CompactPrimary
             | Self::NotAReplica
             | Self::ScratchOnDisk
+            | Self::OtherRole { .. }
             // Answered by the transport as what it is (the query is fine; its answers
             // can't be proven complete).
             | Self::Incomplete(_) => false,
