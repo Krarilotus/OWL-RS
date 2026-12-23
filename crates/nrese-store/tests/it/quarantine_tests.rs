@@ -846,46 +846,53 @@ fn rdf_xml_broken_inside_a_bad_element_stops_the_load() {
 
 /// The count a load reports is the count it lost: what the corrected file gives more, duplicates
 /// included. An element or statement skipped for one bad term takes its other statements with it.
-/// Where the count may be too low the report says so, and it is one at least and never too high. A
+/// Where that isn't certain the report says that there may be more, and it is never too high. A
 /// table, a case a line: the file's name, the document around a statement, the statement with `@@`
-/// for what is wrong, the wrong text, the right one, and whether the count is known.
+/// for what is wrong, the wrong text, the right one, and the count where it isn't certain.
 #[rustfmt::skip]
 #[test]
 fn a_load_reports_as_many_statements_as_it_lost() {
     let alone = |s: &str| s.to_owned();
     let xml = |s: &str| format!(r#"<r:RDF xml:base="urn:x:" xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:e="urn:e:"><r:Description r:about="urn:a" e:p="1"/>{s}<e:C r:about="urn:z"/></r:RDF>"#);
     let turtle = |s: &str| format!("@prefix e: <urn:e:> .\ne:a e:p 1 .\n{s}\ne:z a e:C .\n");
-    let trig = |s: &str| format!("@prefix e: <urn:e:> .\ne:g {{ e:a e:p 1 . {s} e:z a e:C . }}\n");
+    let trig = |s: &str| format!("@prefix e: <urn:e:> .\ne:g {{ e:a e:p 1 .\n{s}\ne:z a e:C . }}\n");
     let json = |s: &str| format!(r#"[{{"@id": "urn:a", "urn:p": 1}}, {s}, {{"@id": "urn:z", "@type": "urn:C"}}]"#);
     let lines = |s: &str| format!("<urn:a> <urn:p> \"1\" .\n{s}\n<urn:z> <urn:p> \"1\" .\n");
     let long = format!(r#"<r:Description r:about="urn:s"><e:p r:resource="@@"/><e:q>{}</e:q><e:r>3</e:r></r:Description>"#, "long ".repeat(300_000));
     // Cut at 1 MiB, right after `1.`, it would read as a whole statement.
     let cut = format!("<urn:s> <urn:p> {}1.5 ; <urn:q> <@@> .", " ".repeat((1 << 20) - 18));
     let mut wrong = Vec::new();
-    for (name, document, statement, bad, good, known) in [
-        ("a.rdf", &xml as &dyn Fn(&str) -> String, r#"<r:Description r:about="urn:s"><e:p>1</e:p><e:q r:resource="@@"/><e:r>3</e:r><e:t>4</e:t></r:Description>"#, "bad iri", "urn:o", true),
-        ("a.rdf", &xml, r#"<e:C r:about="@@"><e:p>1</e:p><e:q>2</e:q><e:r><e:D r:about="urn:d"/></e:r></e:C>"#, "bad iri", "urn:s", true),
-        ("a.rdf", &xml, r#"<r:Description r:about="@@"/>"#, "bad iri", "urn:s", true),
-        ("a.rdf", &xml, &long, "bad iri", "urn:o", true),
+    for (name, document, statement, bad, good, at_least) in [
+        ("a.rdf", &xml as &dyn Fn(&str) -> String, r#"<r:Description r:about="urn:s"><e:p>1</e:p><e:q r:resource="@@"/><e:r>3</e:r><e:t>4</e:t></r:Description>"#, "bad iri", "urn:o", None),
+        ("a.rdf", &xml, r#"<e:C r:about="@@"><e:p>1</e:p><e:q>2</e:q><e:r><e:D r:about="urn:d"/></e:r></e:C>"#, "bad iri", "urn:s", None),
+        ("a.rdf", &xml, r#"<r:Description r:about="@@"/>"#, "bad iri", "urn:s", None),
+        ("a.rdf", &xml, &long, "bad iri", "urn:o", None),
         // Its base is relative to the file's.
-        ("a.rdf", &alone, r#"<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:e="urn:e:" xml:base="sub/"><e:C r:about="@@" e:p="1"/></r:RDF>"#, "bad iri", "s", true),
-        ("a.rdf", &xml, r#"<r:Description r:about="urn:s"><@@:p>1</@@:p><e:q>2</e:q></r:Description>"#, "x", "e", false),
-        ("a.ttl", &turtle, "e:s e:p 1, 1 ; e:q 2 ; e:r <@@> .", "bad iri", "urn:o", true),
-        ("a.ttl", &turtle, "e:s e:p 1, 2 ; e:q ( <@@> 3 ) ; e:r [ e:p 3 ] .", "a%&b", "urn:o", true),
-        ("a.ttl", &turtle, "@prefix f@@ <urn:f:> .", "", ":", true),
-        ("a.ttl", &turtle, "e:s e:p 1 ; e:q 2 @@ 3 .", "", ",", false),
-        ("a.ttl", &turtle, "<urn:s> <urn:p> <urn:a@@ , <urn:b> .", "", ">", false),
-        ("a.ttl", &turtle, &cut, "bad iri", "urn:o", false),
-        ("a.trig", &trig, "e:s e:p 1 ; e:r <@@> .", "bad iri", "urn:o", true),
-        ("a.trig", &trig, "<urn:s> <urn:p> <urn:a@@ , <urn:b> .", "", ">", false),
-        ("a.trig", &trig, &cut, "bad iri", "urn:o", false),
-        ("a.trig", &alone, "<urn:g> { <urn:s> <urn:p> 1 ; <urn:q> <@@> }", "bad iri", "urn:o", false),
-        ("a.jsonld", &json, r#"{"@id": @@, "urn:p": [1, 1], "urn:q": 2}"#, "42", r#""urn:s""#, false),
-        ("a.jsonld", &json, r#"{"@id": "urn:s", "urn:p": {"@value": "2", "@language": @@}, "urn:q": 1}"#, "42", r#""en""#, false),
-        ("a.jsonld", &alone, r#"{"@context": {"id": "@id"}, "@graph": [{"@context": {"id": "urn:id"}, "id": null, "@type": @@}]}"#, "42", r#""urn:C""#, false),
-        ("a.nt", &lines, "<urn:s> <urn:p> <@@> .", "bad iri", "urn:o", true),
-        ("a.nt", &lines, r#"VERSION "1.2"@@"#, " .", "", true),
-        ("a.nq", &lines, r#"VERSION "1.2"@@"#, " .", "", true),
+        ("a.rdf", &alone, r#"<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:e="urn:e:" xml:base="sub/"><e:C r:about="@@" e:p="1"/></r:RDF>"#, "bad iri", "s", None),
+        ("a.rdf", &xml, r#"<r:Description r:about="urn:s"><@@:p>1</@@:p><e:q>2</e:q></r:Description>"#, "x", "e", Some(1)),
+        ("a.ttl", &turtle, "e:s e:p 1, 1 ; e:q ( <@@> 3 ) ; e:r [ e:p 3 ] .", "a%&b", "urn:o", None),
+        ("a.ttl", &turtle, r#"e:s e:p 1 ; e:q "x"@@ ."#, "@abcdefghijk", "@en", None),
+        ("a.ttl", &turtle, "e:s e:p 1, 1 ; e:q 2 ; e:r <@@> .", "bad iri", "urn:o", Some(4)),
+        ("a.ttl", &turtle, "e:s e:p 1 ; e:q 2 @@ 3 .", "", ",", Some(1)),
+        ("a.ttl", &turtle, "<urn:s> <urn:p> <urn:a@@ , <urn:b> .", "", ">", Some(1)),
+        ("a.ttl", &turtle, "<urn:s> <urn:p> <urn:a@@ , 2 . # > .", "", ">", Some(1)),
+        ("a.ttl", &turtle, &cut, "bad iri", "urn:o", Some(1)),
+        // A directive holds nothing; without its dot it may have taken a statement with it.
+        ("a.ttl", &turtle, "@prefix f@@ <urn:f:> .", "", ":", Some(0)),
+        ("a.ttl", &alone, "@prefix e: <urn:e:>@@\ne:s e:p 1, 2 .\n", "", " .", Some(0)),
+        ("a.trig", &alone, "@prefix e: <urn:e:>@@\ne:s e:p 1, 2 .\n", "", " .", Some(0)),
+        ("a.trig", &trig, "e:s e:p 1 ; e:r <@@> .", "a%&b", "urn:o", None),
+        ("a.trig", &trig, "<urn:s> <urn:p> <urn:a@@ , <urn:b> .", "", ">", Some(1)),
+        ("a.trig", &trig, "<urn:s> <urn:p> <urn:a@@ , 2 . # > .", "", ">", Some(1)),
+        ("a.trig", &trig, &cut, "bad iri", "urn:o", Some(1)),
+        ("a.trig", &alone, "<urn:g> { <urn:s> <urn:p> 1 ; <urn:q> <@@> }", "bad iri", "urn:o", Some(1)),
+        ("a.jsonld", &json, r#"{"@id": @@, "urn:p": [1, 1], "urn:q": 2}"#, "42", r#""urn:s""#, Some(1)),
+        ("a.jsonld", &json, r#"{"@id": "urn:s", "urn:p": {"@value": "2", "@language": @@}, "urn:q": 1}"#, "42", r#""en""#, Some(1)),
+        ("a.jsonld", &alone, r#"{"@context": {"id": "@id"}, "@graph": [{"@context": {"id": "urn:id"}, "id": null, "@type": @@}]}"#, "42", r#""urn:C""#, Some(1)),
+        ("a.nt", &lines, "<urn:s> <urn:p> <@@> .", "bad iri", "urn:o", None),
+        ("a.nt", &lines, r#"VERSION "1.2"@@"#, " .", "", None),
+        ("a.nt", &lines, r#"VERSION@@ "1.2""#, ":", "", None),
+        ("a.nq", &lines, r#"VERSION@@ "1.2""#, ":", "", None),
     ] {
         let loaded = |text: &str| {
             let dir = tempdir().unwrap();
@@ -897,8 +904,8 @@ fn a_load_reports_as_many_statements_as_it_lost() {
         let (report, corrected) = (loaded(bad), loaded(good));
         assert_eq!((report.quarantined_records, corrected.quarantined_records), (1, 0), "{name} {statement:.120}");
         let (lost, count) = (corrected.parsed - report.parsed, report.quarantined);
-        let right = if known { count == lost } else { (1..=lost).contains(&count) };
-        if !right || report.quarantined_at_least == known {
+        let right = count == at_least.unwrap_or(lost) && count <= lost;
+        if !right || report.quarantined_at_least != at_least.is_some() {
             wrong.push(format!("{name} {statement:.120}: {count} for {lost}, at least: {}", report.quarantined_at_least));
         }
     }
