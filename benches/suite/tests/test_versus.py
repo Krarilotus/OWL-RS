@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import itertools
 import json
 import shutil
 import subprocess
@@ -249,17 +250,32 @@ class Lead(unittest.TestCase):
                     self.assertEqual("time" in found, not why)
                     self.assertIn(why or "", found.get("why", ""))
 
-    def test_a_lead_by_every_verdict_and_outcome_of_a_query(self):
-        """A failure is on record in the rows, never in the verdict alone: an answer that is `incomplete` where every
-        execution succeeded was never captured."""
-        right = {("ok", True), ("reference", True), ("integer-type", True)}
-        for ahead, behind in (("nrese", "qlever"), ("qlever", "nrese")):
-            for who, leads in ((ahead, right), (behind, right | {("wrong", True), ("incomplete", False), ("unsupported", False)})):
-                for verdict in (*answers.PRECEDENCE, "a verdict of no name here", None):
-                    for succeeded in (True, False):
-                        with self.subTest(ahead=ahead, of=who, verdict=verdict, succeeded=succeeded):
-                            found = self.entry(ahead_by(ahead), lambda d: (answer(who, verdict)(d), succeeded or rows(who, timed_out)(d))[2:])
-                            self.assertEqual(found["lead"], (verdict, succeeded) in leads)
+    def test_a_lead_by_every_verdict_and_every_outcome_of_a_query_s_runs(self):
+        """NRESE is ahead. It leads where its own query succeeded in all three runs and its answer is right, its integers in whatever
+        integer type; where the other side's succeeded in all three and its answer is right or wrong; or where the other side's failed or timed out in all
+        three and its answer is incomplete or unsupported. Nothing else leads."""
+        def leads(who, outcomes, verdict):
+            if set(outcomes) == {"ok"}:
+                return verdict in ("ok", "reference", "integer-type") or who == "qlever" and verdict == "wrong"
+            return who == "qlever" and set(outcomes) <= {"failed", "timeout"} and verdict in ("incomplete", "unsupported")
+
+        for who in ("nrese", "qlever"):
+            for outcomes in itertools.product(("ok", "wrong", "failed", "timeout"), repeat=3):
+                def ended(r):
+                    status = outcomes[int(r["run"]) - 1]
+                    if status in ("ok", "wrong"):
+                        return {**r, "status": status}
+                    return {**r, "status": status, "ms": "", "rows": ""} if r["repeat"] == "1" else None
+
+                with tempfile.TemporaryDirectory() as tmp:
+                    run(Path(tmp), ahead_by("nrese"), prompt=ahead_by("nrese"))
+                    rows(who, ended)(Path(tmp))
+                    judged = (Path(tmp) / "prompt-answers.json").read_text(encoding="utf-8")
+                    for verdict in (*answers.PRECEDENCE, "a verdict of no name here", None):
+                        with self.subTest(of=who, outcomes=outcomes, verdict=verdict):
+                            (Path(tmp) / "prompt-answers.json").write_text(judged, encoding="utf-8")
+                            answer(who, verdict)(Path(tmp))
+                            self.assertEqual(versus.versus(Path(tmp))[0]["lead"], leads(who, outcomes, verdict))
 
     def test_a_tie_leads_nowhere_and_hides_no_missing_check(self):
         for change, verdict in ((None, "tie"), (answer("qlever", None), "no-verdict")):
