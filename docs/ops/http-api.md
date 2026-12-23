@@ -398,9 +398,9 @@ The engine API is one repository-scoped API for what the server does, the same f
 
 | The repository | It reasons with |
 |---|---|
-| names a mode (`reasoning`) | that mode with the rules added, whatever their format; with `custom` the rules are the whole program |
+| names a mode (`reasoning`) | that mode with the rules added, whatever their format; with `custom` the rules are the whole program. `disabled`, named, takes no rules: the two together are refused (`400`) |
 | names none, and the rules are Notation3 | the server's mode with the repository's rules. No mode is written into the repository, so it follows the server when the server's mode changes. On a server without reasoning the rules run alone |
-| names none, and the rules are a GraphDB ruleset (`.pie`) | the ruleset alone: it is a whole program, and the repository becomes `custom` |
+| names none, and the rules are a GraphDB ruleset (`.pie`) | the ruleset alone, as `custom`: it is a whole program. `PUT …/rules` also writes `custom` into the repository, so Notation3 rules sent later run alone too; a ruleset sent among the JSON settings writes no mode |
 
 - **One set of rules.** A repository's rules take the place of the server's own ([`reasoner.rules`](config-reference.md#reasoner.rules)). The answer to the `PUT` says in words what the repository now reasons with (`reasons_with`, also in the repository's own JSON).
 - **After `DELETE`** a repository that names no mode, or `custom`, reasons as the server does again, with the server's rules. One that names another mode keeps it.
