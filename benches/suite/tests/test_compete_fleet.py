@@ -20,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "fast"))
 import isolation  # noqa: E402,F401
 import compete_fleet  # noqa: E402
 import fast  # noqa: E402
+from test_job_namespace import BASH  # noqa: E402  (Git's bash on Windows, not WSL's launcher)
 
 CASE = {"name": "mixed", "cap_gb": 4, "semantics": "none", "data": "gen:x", "tool": "tableau",
         "systems": ["oxigraph:plain", "jena:plain", "hermit:dl", "elk:el", "graphdb:plain", "qlever:rewritten"]}
@@ -138,24 +139,24 @@ class CompeteJobs(unittest.TestCase):
                 self.assertEqual(jobs, [])
                 self.assertEqual(not_run, reasons)
 
-    @unittest.skipUnless(shutil.which("bash"), "needs bash")
+    @unittest.skipUnless(BASH, "needs bash")
     def test_a_step_the_fleet_runs_again_forgets_the_images_its_stopped_run_pinned(self):
         # Spec 9: a step its host stopped runs again under the job's id. The images it built are gone or built anew.
         with tempfile.TemporaryDirectory() as tmp:
             scripts, pins = Path(tmp) / "scripts", Path(tmp) / "locks/pins"
             shutil.copytree(fast.ROOT / "scripts/lib", scripts / "lib")
             (Path(tmp) / "benches/suite").mkdir(parents=True)  # a checkout's, which the library looks up
-            (scripts / "release-gate.sh").write_text('[ "$1" = clean ] || { ls "$NRESE_LOCK_DIR/pins"; exit 3; }\n')
+            (scripts / "release-gate.sh").write_text('[ "$1" = clean ] || { ls "$NRESE_LOCK_DIR/pins"; exit 3; }\n', newline="\n")
             docker = Path(tmp) / ".local/bin/docker"  # the step's cleanup calls it: never the host's
             docker.parent.mkdir(parents=True)
-            docker.write_text("#!/bin/sh\n")
+            docker.write_text("#!/bin/sh\n", newline="\n")
             docker.chmod(0o755)
             pins.mkdir(parents=True)
             for job in ("this-job", "another-job"):
                 (pins / f"{job}.tsv").write_text("nrese-bench/nemo\tsha256:gone\n")
-            done = subprocess.run(["bash", *step(made()[0][0])[1:]], cwd=tmp, capture_output=True, text=True, timeout=60,
+            done = subprocess.run([BASH, *step(made()[0][0])[1:]], cwd=tmp, capture_output=True, text=True, timeout=60,
                                   env={**os.environ, "HOME": tmp, "FLEET_JOB": "this-job", "GATE_NAME": "this-job",
-                                       "NRESE_LOCK_DIR": str(Path(tmp) / "locks")})
+                                       "NRESE_LOCK_DIR": (Path(tmp) / "locks").as_posix()})
         self.assertEqual((done.returncode, done.stdout.split()), (3, ["another-job.tsv"]), done.stderr)
 
     def test_a_job_waits_on_free_capacity_and_never_starts_after_its_deadline(self):
