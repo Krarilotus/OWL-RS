@@ -1815,6 +1815,22 @@ fn axioms_outside_the_profile_are_answered_or_reported() {
             ),
             format!("ASK {{ <{E}a> a <{E}A> }}"),
         ),
+        // An intersection that names one class twice is that class (OWL 2 Direct Semantics,
+        // Table 4), on the left of an inclusion and in that direction of an equivalence.
+        (
+            format!(
+                "{head}[ a owl:Class ; owl:intersectionOf ( :A :A ) ] rdfs:subClassOf :B .
+                 :a a :A ."
+            ),
+            format!("ASK {{ <{E}a> a <{E}B> }}"),
+        ),
+        (
+            format!(
+                "{head}:B owl:equivalentClass [ a owl:Class ; owl:intersectionOf ( :A :A ) ] .
+                 :a a :A ."
+            ),
+            format!("ASK {{ <{E}a> a <{E}B> }}"),
+        ),
     ];
     // Not entailed: a missed loop must not certify `true` (sound-only is no cover).
     let negated = [(
