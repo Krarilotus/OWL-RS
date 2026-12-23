@@ -159,6 +159,10 @@ pub struct StoreConfig {
     /// it a statement is kept without its context, and says so
     /// ([`crate::QuarantinedStatement::truncated`]).
     pub quarantine_context_bytes: u64,
+    /// The longest text kept of one quarantined statement, and the longest RDF/XML or JSON-LD
+    /// context, in bytes (`store.quarantine_text_bytes`). Of a longer text the start is kept, a
+    /// longer context is left out; the record says so.
+    pub quarantine_text_bytes: u64,
     /// On disk: keep the WAL segments checkpoints cover in `wal-archive/` of the data
     /// directory (point-in-time restore; see `nrese_engine::DurabilityConfig::wal_archive`).
     pub wal_archive: bool,
@@ -364,6 +368,9 @@ pub const DEFAULT_CHECKPOINT_AFTER_WAL_BYTES: u64 = 256 << 20;
 /// The contexts one load's quarantined statements keep together: 256 MiB.
 pub const DEFAULT_QUARANTINE_CONTEXT_BYTES: u64 = 256 << 20;
 
+/// The longest text kept of one quarantined statement: 1 MiB.
+pub const DEFAULT_QUARANTINE_TEXT_BYTES: u64 = 1 << 20;
+
 /// Default query result cache: 64 MiB.
 pub const DEFAULT_QUERY_CACHE_BYTES: usize = 64 << 20;
 
@@ -485,6 +492,7 @@ impl StoreConfig {
             compaction_memory_bytes: 0,
             invalid_statements: crate::quarantine::InvalidStatements::Quarantine,
             quarantine_context_bytes: DEFAULT_QUARANTINE_CONTEXT_BYTES,
+            quarantine_text_bytes: DEFAULT_QUARANTINE_TEXT_BYTES,
             wal_archive: false,
             wal_damage: nrese_engine::WalDamage::Refuse,
             index_encoding: nrese_engine::IndexEncoding::Fast,

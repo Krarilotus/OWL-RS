@@ -480,6 +480,27 @@
       },
       "choices": null,
       "delimiter": null,
+      "doc": "The longest text kept of one quarantined statement, and the longest RDF/XML or JSON-LD context: of a longer text the start is kept, a longer context is left out, and the record is marked so.",
+      "env": "NRESE_QUARANTINE_TEXT_BYTES",
+      "fallback_env": null,
+      "key": "store.quarantine_text_bytes",
+      "kind": "amount",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": "bytes",
+      "unset": {
+        "kind": "default",
+        "value": "1MiB"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
       "doc": "A file loaded at startup; a missing file is a startup error.",
       "env": "NRESE_ONTOLOGY_PATH",
       "fallback_env": null,

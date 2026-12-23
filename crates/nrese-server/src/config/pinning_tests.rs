@@ -84,6 +84,7 @@ fn every_default_is_pinned() {
         compaction_memory_bytes: 0,
         invalid_statements: nrese_store::InvalidStatements::Quarantine,
         quarantine_context_bytes: 256 * MIB as u64,
+        quarantine_text_bytes: MIB as u64,
         wal_archive: false,
         wal_damage: nrese_store::WalDamage::Refuse,
         index_encoding: nrese_store::IndexEncoding::Fast,

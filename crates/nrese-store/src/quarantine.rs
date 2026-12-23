@@ -45,8 +45,6 @@ const RESOLUTIONS: &str = "resolutions.jsonl";
 const PARTIAL: &str = "partial";
 /// Quarantined statements a load report names (the first in its files' order).
 pub const EXAMPLES: usize = 5;
-/// The longest text kept of one statement; a longer one is kept truncated, and marked so.
-const MAX_TEXT: u64 = nrese_rdf_io::MAX_STATEMENT_TEXT as u64;
 /// Quarantined statements logged one by one (the rest are only counted).
 const LOGGED: u64 = 20;
 
@@ -96,8 +94,9 @@ pub struct QuarantinedStatement {
     /// and JSON-LD written before their text was kept have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
-    /// The text is the first `MAX_TEXT` bytes of a longer statement, or its `context` was left
-    /// out: an RDF/XML or JSON-LD one longer than that, or any past
+    /// The text is the first [`crate::StoreConfig::quarantine_text_bytes`] of a longer
+    /// statement, or its `context` was left out: an RDF/XML or JSON-LD one longer than that, or
+    /// any past
     /// [`crate::StoreConfig::quarantine_context_bytes`].
     #[serde(default, skip_serializing_if = "is_false")]
     pub truncated: bool,
@@ -237,6 +236,8 @@ pub struct Quarantine {
     dir: Option<PathBuf>,
     /// [`crate::StoreConfig::quarantine_context_bytes`].
     contexts_bound: u64,
+    /// [`crate::StoreConfig::quarantine_text_bytes`].
+    text_bound: u64,
     state: Mutex<State>,
     /// Held by a resolution from its check to its record: one per statement.
     resolving: Mutex<()>,
@@ -293,7 +294,7 @@ impl Quarantine {
     pub(crate) fn open(
         dir: Option<&Path>,
         recovered: u64,
-        contexts_bound: u64,
+        config: &crate::StoreConfig,
     ) -> StoreResult<Self> {
         let dir = dir.map(|dir| dir.join(DIR));
         let mut state = State::default();
@@ -389,7 +390,8 @@ impl Quarantine {
         }
         Ok(Self {
             dir,
-            contexts_bound,
+            contexts_bound: config.quarantine_context_bytes,
+            text_bound: config.quarantine_text_bytes,
             state: Mutex::new(state),
             resolving: Mutex::new(()),
             unknown: std::sync::atomic::AtomicBool::new(false),
@@ -1274,6 +1276,7 @@ impl Collector<'_> {
     pub(crate) fn add(&self, file: usize, error: &RdfSyntaxError) -> StoreResult<()> {
         let source = &self.files[file];
         let skipped = error.statement();
+        let longest = self.quarantine.text_bound;
         let mut start = skipped.map_or(error.location().start, |s| s.span.start);
         let n = self.count.fetch_add(1, Ordering::Relaxed);
         if n < LOGGED {
@@ -1298,18 +1301,18 @@ impl Collector<'_> {
                 let length = skipped.span.end.offset.saturating_sub(start.offset);
                 let mut bytes = Vec::new();
                 reader.seek(SeekFrom::Start(start.offset))?;
-                reader.take(length.min(MAX_TEXT)).read_to_end(&mut bytes)?;
+                reader.take(length.min(longest)).read_to_end(&mut bytes)?;
                 let (text, not_utf8) = match String::from_utf8(bytes) {
                     Ok(text) => (text, false),
                     Err(error) => (String::from_utf8_lossy(error.as_bytes()).into_owned(), true),
                 };
-                (Some(text), length > MAX_TEXT, not_utf8)
+                (Some(text), length > longest, not_utf8)
             }
         };
         let mut context = skipped.map_or("", |s| s.context.as_str());
         let length = context.len() as u64;
         // Left out whole: part of an RDF/XML or JSON-LD one reads as nothing.
-        if length > MAX_TEXT && matches!(source.format, RdfFormat::RdfXml | RdfFormat::JsonLd)
+        if length > longest && matches!(source.format, RdfFormat::RdfXml | RdfFormat::JsonLd)
             || inner.contexts + length > self.quarantine.contexts_bound
         {
             (context, truncated) = ("", true);
@@ -2115,6 +2118,57 @@ mod tests {
                 (Some(bad), context, false),
                 (Some(bad), "", true),
                 (Some("e:s e:p ."), "", true),
+            ]
+        );
+    }
+
+    // Spec: docs/design/quarantine.md section 2: a text longer than
+    // `store.quarantine_text_bytes` keeps its start, and an RDF/XML or JSON-LD context longer
+    // than it is left out; both are marked. A Turtle context isn't bounded by it.
+    #[test]
+    fn a_statements_text_and_document_context_are_kept_up_to_the_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad = r#"{"@id": 42}"#;
+        let json = |name: &str, context: &str| {
+            let path = dir.path().join(name);
+            let document =
+                format!(r#"{{"@context": {context}, "@graph": [{bad}, {{"@id": 422}}]}}"#);
+            fs::write(&path, document).unwrap();
+            path
+        };
+        let fits = json("a.jsonld", r#"{"p":"u:p"}"#);
+        let longer = json("b.jsonld", r#"{"p":"u:pp"}"#);
+        let turtle = dir.path().join("c.ttl");
+        fs::write(&turtle, "@prefix e: <urn:e:> .\ne:ss e:pp .\n").unwrap();
+        let store = crate::StoreService::new(crate::StoreConfig {
+            quarantine_text_bytes: bad.len() as u64,
+            ..crate::StoreConfig::in_memory()
+        })
+        .unwrap();
+        store
+            .bulk_load(&crate::BulkLoadRequest {
+                files: vec![fits, longer, turtle],
+                replace: false,
+                graph: crate::GraphTarget::DefaultGraph,
+                invalid: None,
+            })
+            .unwrap();
+        let listed = store.quarantine().list(&QuarantineFilter::default());
+        let listed = listed.unwrap();
+        let kept: Vec<_> = listed
+            .iter()
+            .map(|item| &item.statement)
+            .map(|s| (s.text.as_deref().unwrap(), &*s.context, s.truncated))
+            .collect();
+        let (context, prefix) = (r#"{"p":"u:p"}"#, "@prefix e: <urn:e:> .\n");
+        assert_eq!(
+            kept,
+            [
+                (bad, context, false),
+                (r#"{"@id": 422"#, context, true),
+                (bad, "", true),
+                (r#"{"@id": 422"#, "", true),
+                ("e:ss e:pp .", prefix, false),
             ]
         );
     }

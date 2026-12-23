@@ -33,9 +33,8 @@ struct Detail {
     too_deep: Option<nrese_rdf::TermTooDeep>,
 }
 
-/// The longest text of a skipped statement a consumer keeps whole (a quarantine), and so the
-/// most a recovering Turtle or TriG parser reads ahead for a string's closing quote: a
-/// statement longer than that can't be kept, and past it the error ends the document.
+/// The most a recovering Turtle or TriG parser reads ahead for a string's closing quote: past
+/// it the error ends the document.
 pub const MAX_STATEMENT_TEXT: usize = 1 << 20;
 
 /// The statement a syntax error is in: where it is in the document, and what reading it
