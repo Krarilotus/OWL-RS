@@ -868,7 +868,7 @@ def ensure_data(spec: str) -> dict:
         return {}
     if spec.startswith("concat:"):
         target = data_file(spec)
-        parts = " ".join(data_file(part) for part in spec[len("concat:"):].split("+"))
+        parts = " ".join(f"'{data_file(part)}'" for part in spec[len("concat:"):].split("+"))
         if OPTIONS["prepared"]:
             if files(f"test -s {target}").returncode != 0:
                 raise RuntimeError(f"missing input: {spec} was not prepared (fast.py prepare)")
@@ -884,11 +884,11 @@ def ensure_data(spec: str) -> dict:
         # restored). A failed making leaves nothing beside it (a TARGET.* there is a sidecar).
         part = f"{target}.{ns.name('part', ROOT)}"
         with ns.lock(FAST_LOCK):
-            done = files(f"set -e; trap 'rm -f {part} {part}.parts' EXIT; for p in {parts}; do test -f \"$p\"; done\n"
+            done = files(f"set -e; trap \"rm -f '{part}' '{part}.parts'\" EXIT; for p in {parts}; do test -f \"$p\"; done\n"
                          f"sums=$(sha256sum {parts} | cut -d' ' -f1)\n"
-                         f"[ -s {target} ] && [ \"$sums\" = \"$(cat {target}.parts 2>/dev/null)\" ] && exit 0\n"
-                         f"cat {parts} > {part}; printf '%s\\n' \"$sums\" > {part}.parts\n"
-                         f"rm -f {target}.parts; mv -f {part} {target}; mv -f {part}.parts {target}.parts")
+                         f"[ -s '{target}' ] && [ \"$sums\" = \"$(cat '{target}.parts' 2>/dev/null)\" ] && exit 0\n"
+                         f"cat {parts} > '{part}'; printf '%s\\n' \"$sums\" > '{part}.parts'\n"
+                         f"rm -f '{target}.parts'; mv -f '{part}' '{target}'; mv -f '{part}.parts' '{target}.parts'")
         if done.returncode != 0:
             raise RuntimeError(f"missing input: {spec} wasn't made from its parts: {done.stderr.strip()[-200:]}")
         return {}
@@ -911,11 +911,12 @@ def ensure_data(spec: str) -> dict:
         print(f"  generating {path}", flush=True)
         folder, name = path.rsplit("/", 1)
         stage = f"{folder}/.{ns.name('gen', ROOT)}"
-        script = (f"rm -rf {stage} && mkdir -p {stage} && /target/release/examples/perf_lab generate {kind} "
-                  f"{stage}/{name} {' '.join(params)} > {stage}/{name}.expect.json"
-                  f" && for f in {stage}/{name}.*; do case $f in *.expect.json) ;; *) mv -f $f {folder}/ ;; esac; done"
-                  f" && mv -f {stage}/{name} {path} && mv -f {stage}/{name}.expect.json {path}.expect.json"
-                  f" && rm -rf {stage} && cat {path}.expect.json")
+        # Every path quoted: natively they are the data folder's, which can hold a space.
+        script = (f"rm -rf '{stage}' && mkdir -p '{stage}' && /target/release/examples/perf_lab generate {kind} "
+                  f"'{stage}/{name}' {' '.join(params)} > '{stage}/{name}.expect.json'"
+                  f" && for f in '{stage}/{name}.'*; do case $f in *.expect.json) ;; *) mv -f \"$f\" '{folder}/' ;; esac; done"
+                  f" && mv -f '{stage}/{name}' '{path}' && mv -f '{stage}/{name}.expect.json' '{path}.expect.json'"
+                  f" && rm -rf '{stage}' && cat '{path}.expect.json'")
         code, out, err, _ = container("gen", 8, ["bash", "-c", script], measured=False)
     if code != 0:
         raise RuntimeError(f"generating {spec} failed: {err[-500:]}")
@@ -3007,13 +3008,13 @@ def clean(args) -> int:
     import shutil
     if runtime() == "native":
         shutil.rmtree(SCRATCH, ignore_errors=True)
-        files(f"rm -rf {VOLUME_SCRATCH}")
+        files(f"rm -rf '{VOLUME_SCRATCH}'")
         print(f"removed {SCRATCH} and {VOLUME_SCRATCH}")
         if args.data:
             shutil.rmtree(FAST_DATA, ignore_errors=True)
             print(f"removed the generated data {FAST_DATA}")
         return 0
-    files(f"rm -rf {VOLUME_SCRATCH}")
+    files(f"rm -rf '{VOLUME_SCRATCH}'")
     removed = [] if not args.build else ns.clean(ROOT, OWNER, run=docker)
     shutil.rmtree(SCRATCH, ignore_errors=True)
     print(f"removed {SCRATCH} and {VOLUME_SCRATCH}" + (f"; this checkout's {', '.join(removed)}" if removed else ""))
