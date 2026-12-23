@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 
 use nrese_store::{
     CancellationToken, MutationCommand, MutationPipeline, MutationTicket, PreparedQuery, ReadScope,
-    ReceiptKind, Requester, ShaclGate, ShaclValidationRequest, SparqlUpdateRequest, StoreService,
+    ReceiptKind, Requester, ShaclGate, ShaclValidation, ShaclValidationRequest,
+    SparqlUpdateRequest, StoreService,
 };
 
 use crate::CountingSink;
@@ -164,14 +165,16 @@ pub struct Receipts {
 /// The `gate` section, after the commits of `receipts`: whether the SHACL gate did what `policy`
 /// says. `proof` is `held`, or says which of three points failed:
 /// 1. the receipts: every commit checked under a gate that is on, none under one that is off;
-/// 2. the violating update of the file `probe`: refused at its node, the first its update names,
-///    or let through;
-/// 3. the data the commits left: conforming, by a validation of the whole store.
+/// 2. the update of the first of `probes`, which violates a shape: refused at its node, the first
+///    it names, or let through by a gate that is off; and that of the second, which violated a
+///    shape until the commits changed it: let through;
+/// 3. the data: a validation of the whole store finds after the commits what `before` found.
 pub fn gate(
     pipeline: &MutationPipeline,
     policy: ShaclGate,
     receipts: &Receipts,
-    probe: Option<&Path>,
+    before: Option<&ShaclValidation>,
+    probes: [Option<&Path>; 2],
 ) -> Result<String, Box<dyn std::error::Error>> {
     let store = pipeline.store();
     let on = policy != ShaclGate::Off;
@@ -182,40 +185,55 @@ pub fn gate(
             "1 the receipts: {checked} of {commits} commits checked"
         ));
     }
-    let left = store.validate_shacl(
+    let found = |validation: &ShaclValidation| {
+        let results = validation.report.results.iter();
+        let mut found: Vec<String> = results.map(|result| format!("{result:?}")).collect();
+        found.sort();
+        found
+    };
+    let left = found(&store.validate_shacl(
         &ReadScope::All,
         &ShaclValidationRequest::default(),
         &CancellationToken::new(),
-    )?;
-    let results = left.report.results.len();
-    let update = probe.map(std::fs::read_to_string).transpose()?;
-    let update = update.unwrap_or_default();
-    let pattern = update.split_once('{').map_or("", |(_, pattern)| pattern);
-    let node = pattern.split(['<', '>']).nth(1).unwrap_or_default();
-    let outcome = pipeline.apply(
-        MutationCommand::Update(SparqlUpdateRequest::new(update.clone())),
-        &Requester::all(),
-        &MutationTicket::new(),
-    );
-    let (as_it_should, outcome) = match outcome {
-        Ok(_) => (!on, "let through".to_owned()),
-        Err(e) => {
-            let why = e.to_string();
-            (
-                on && why.contains(&format!("<{node}>")),
-                format!("refused: {why}"),
-            )
+    )?);
+    let mut outcomes = Vec::new();
+    for (file, refused) in probes.into_iter().zip([on, false]) {
+        let Some(file) = file else { continue };
+        let update = std::fs::read_to_string(file)?;
+        let pattern = update.split_once('{').map_or("", |(_, pattern)| pattern);
+        let node = pattern.split(['<', '>']).nth(1).unwrap_or_default();
+        let outcome = pipeline.apply(
+            MutationCommand::Update(SparqlUpdateRequest::new(update.clone())),
+            &Requester::all(),
+            &MutationTicket::new(),
+        );
+        let (as_it_should, outcome) = match outcome {
+            Ok(_) => (!refused, "let through".to_owned()),
+            Err(e) => {
+                let why = e.to_string();
+                let there = !node.is_empty() && why.contains(&format!("<{node}>"));
+                (refused && there, format!("refused: {why}"))
+            }
+        };
+        if !as_it_should {
+            failed.push(format!("2 the update at <{node}>: {outcome}"));
         }
-    };
-    if node.is_empty() || !as_it_should {
-        failed.push(format!("2 the violating update at <{node}>: {outcome}"));
+        outcomes.push(outcome);
     }
-    if results > 0 || !left.applicable {
-        failed.push(format!(
-            "3 the data: {results} results, anything checked: {}",
-            left.applicable
-        ));
+    if outcomes.is_empty() {
+        failed.push("2 the update: none to ask the gate with".into());
     }
+    match before {
+        Some(before) if before.applicable && found(before) == left => {}
+        Some(before) => failed.push(format!(
+            "3 the data: {} results before the commits, {} after; anything checked before: {}",
+            before.report.results.len(),
+            left.len(),
+            before.applicable
+        )),
+        None => failed.push("3 the data: no validation before the commits".into()),
+    }
+    let (results, outcome) = (left.len(), outcomes.join("; "));
     let proof = match failed.is_empty() {
         true => "held".to_owned(),
         false => format!("failed: {}", failed.join("; ")),

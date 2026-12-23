@@ -5,7 +5,8 @@
 //!     [--store DIR] [--load FILE]... --queries DIR [--runs 5] [--warmup 1] [--batch 1 [--batch-queries A,B]] \
 //!     [--timeout-s 120] [--only SUBSTRING] [--label NAME] [--json OUT] [--baseline JSON] \
 //!     [--explain] [--qerror] [--format tsv|json|xml|csv] [--shapes FILE]
-//!     [--shacl-report FILE] [--shacl-gate off|enforce [--gate-probe FILE]] [--reason MODE]
+//!     [--shacl-report FILE] [--shacl-gate off|enforce [--gate-probe FILE] [--gate-passes FILE]]
+//!     [--reason MODE]
 //!     [--rules FILE.n3] [--reason-runs 1] [--results DIR] [--routes]
 //!     [--commits FILE [--first-read]] [--then-commits FILE]... [--readers 0] [--clients N --duration-s 10] [--threads N]
 //!     [--export FILE]
@@ -81,8 +82,9 @@
 //!   the time but not without effect on it, so only a case that needs it asks.
 //!   `--shacl-gate off|enforce` sets the store's SHACL commit gate for `--commits` (shapes from
 //!   `--shapes`), and the report's `gate` proves what it did (`modes::gate`): the commits it
-//!   checked, whether it refused `--gate-probe FILE`, one update that violates a shape, and
-//!   whether the commits left the data conforming.
+//!   checked; whether it then refused `--gate-probe FILE`, one update that violates a shape, and
+//!   let `--gate-passes FILE` through, one that did until the commits changed the shapes; and
+//!   whether a validation of the whole store found the same before and after the commits.
 //!   `--clients N` runs the query set on N threads for `--duration-s`. `--threads N` sizes the thread pool (1: single-threaded). `--export`
 //!   writes the store's statements, inferred ones included, as N-Triples (the closure the
 //!   stores without reasoning load). `--canonicalize` canonicalises blank nodes.
@@ -471,6 +473,7 @@ struct Args {
     shacl_report: Option<PathBuf>,
     shacl_gate: Option<ShaclGate>,
     gate_probe: Option<PathBuf>,
+    gate_passes: Option<PathBuf>,
     reason: Option<ReasoningMode>,
     rules: Option<PathBuf>,
     reason_runs: usize,
@@ -535,6 +538,7 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
         shacl_report: None,
         shacl_gate: None,
         gate_probe: None,
+        gate_passes: None,
         reason: None,
         rules: None,
         reason_runs: 1,
@@ -610,6 +614,7 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
                 })
             }
             "--gate-probe" => args.gate_probe = Some(value()?.into()),
+            "--gate-passes" => args.gate_passes = Some(value()?.into()),
             "--reason" => {
                 let name = value()?;
                 args.reason = Some(
@@ -1676,6 +1681,7 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
         }
         phases.push(("reason", phase.json()));
     }
+    let mut validated = None;
     if let Some(shapes) = &args.shapes {
         all_read(&store.bulk_load(&BulkLoadRequest {
             files: vec![shapes.clone()],
@@ -1719,6 +1725,7 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
                 samples.join(", ")
             ),
         ));
+        validated = last.filter(|_| args.shacl_gate.is_some());
     }
     if let Some(access) = &args.support_reader {
         report.sections.extend(support::measure(
@@ -1789,8 +1796,8 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
         }
         phases.push(("commits", phase.json()));
         if let (Some(policy), Some(receipts)) = (args.shacl_gate, &receipts) {
-            let probe = args.gate_probe.as_deref();
-            let gate = modes::gate(&pipeline, policy, receipts, probe)?;
+            let probes = [args.gate_probe.as_deref(), args.gate_passes.as_deref()];
+            let gate = modes::gate(&pipeline, policy, receipts, validated.as_ref(), probes)?;
             report.sections.push(("gate", gate));
         }
     }
