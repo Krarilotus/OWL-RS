@@ -884,6 +884,7 @@ fn by_ontology_within(
     equal: bool,
     stop: &dyn Fn() -> bool,
 ) -> Option<Option<String>> {
+    use nrese_owl::vocab::OWL;
     if let Some(why) = left_out(ontology, &consistency::nameless) {
         return Some(Some(why));
     }
@@ -913,11 +914,14 @@ fn by_ontology_within(
             }
         }
     }
-    // Every name, declared or built in: the rules alone may call one an individual.
+    // Every name, an annotation's and the header's too: the rules alone may call one an
+    // individual.
     let names = nrese_owl::profile::signature_within(ontology, &mut poll).ok()?;
-    let id = |iri: &&str| snapshot.lookup(NamedNodeRef::new_unchecked(iri).into());
-    let builtin = nrese_owl::BUILTIN_ANNOTATIONS.iter().filter_map(id);
-    let names = names.names.into_iter().chain(builtin.map(TermId::raw));
+    let id = |iri: &str| snapshot.lookup(NamedNodeRef::new_unchecked(iri).into());
+    let header = ["imports", "versionIRI"].map(|p| id(&format!("{OWL}{p}")).map(TermId::raw));
+    let names = (names.names.into_iter())
+        .chain(ontology.annotation_uses.iter().copied())
+        .chain(header.into_iter().flatten());
     let mut names: Vec<u64> = poll.collect(names).ok()?;
     poll.sort(&mut names).ok()?;
     for name in names {
