@@ -86,6 +86,11 @@ async fn every_engine_api_route_is_described() {
         unrouted.is_empty(),
         "descriptions without a route: {unrouted:?}"
     );
+    // Open to anyone is what the router serves before the login, and nothing else.
+    let open = routes_in("let public =", "let authenticated =", "");
+    let anyone = serde_json::json!([{}]);
+    described.retain(|(path, method)| doc["paths"][path][method]["security"] == anyone);
+    assert_eq!(described, open);
     // The schemas the description refers to are in it.
     let text = doc.to_string();
     for schema in [
@@ -132,6 +137,7 @@ type Sent = (
 const SPARQL_QUERY: &str = "application/sparql-query";
 const SPARQL_UPDATE: &str = "application/sparql-update";
 const FORM: &str = "application/x-www-form-urlencoded";
+const PROBLEM: &str = "application/problem+json";
 const ASK: &str = "ASK {}";
 const INSERT: &str = "INSERT DATA { <urn:ex:s> <urn:ex:p> <urn:ex:o> }";
 const ASK_FORM: &str = "query=ASK%20%7B%7D";
@@ -242,12 +248,19 @@ async fn sparql_protocol_description_matches_its_handlers() {
     for (at, request) in refused {
         let (status, media) = send(&app, request).await;
         let response = &operation(at)["responses"][status.to_string()];
+        assert_eq!(media, PROBLEM, "{request:?}: {status}");
         let described = response["content"]
             .as_object()
-            .map(|c| c.keys().collect::<Vec<_>>());
+            .map(|c| c.keys().map(String::as_str).collect::<BTreeSet<_>>());
+        // A syntax error is plain text where the configuration says so
+        // (docs/ops/http-api.md, "Status codes").
+        let expected = match status {
+            400 => BTreeSet::from([PROBLEM, "text/plain"]),
+            _ => BTreeSet::from([PROBLEM]),
+        };
         assert_eq!(
             described,
-            Some(vec![&media]),
+            Some(expected),
             "{request:?}: {status} {response}"
         );
     }

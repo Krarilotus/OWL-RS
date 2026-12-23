@@ -115,8 +115,9 @@ fn described(
     let own = item.get(method.as_str().to_lowercase());
     let head = *method == Method::HEAD;
     let Some(operation) = own.or_else(|| item.get("get").filter(|_| head)) else {
+        // A method the route doesn't take is refused, after the login where the route asks one.
         return match status {
-            StatusCode::METHOD_NOT_ALLOWED => Ok(()),
+            StatusCode::METHOD_NOT_ALLOWED | StatusCode::UNAUTHORIZED => Ok(()),
             _ => Err(format!("{answer}: the method is not described")),
         };
     };
@@ -130,6 +131,8 @@ fn described(
         Some(media) if listed.is_some_and(|content| content.contains_key(media)) => Ok(()),
         // An answer to HEAD may leave out what the body would be (RFC 9110 §9.3.2).
         None if head || listed.is_none_or(serde_json::Map::is_empty) => Ok(()),
+        // An error to HEAD has no body, so no client reads one by the type it names.
+        Some(_) if head && !status.is_success() => Ok(()),
         _ => Err(format!(
             "{answer}: the media type is not described; listed: {:?}",
             listed.map(|content| content.keys().collect::<Vec<_>>())
