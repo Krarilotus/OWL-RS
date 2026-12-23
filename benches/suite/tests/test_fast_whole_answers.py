@@ -11,7 +11,9 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -52,7 +54,7 @@ def measured(case: dict, queries: list[dict], files: dict[str, str] | None = Non
 
         def container(name, cap_gb, command, *args, **kwargs):
             commands.append(command[-1])
-            if command[-1].startswith(f"rm -rf /out/results/{case['name']} && "):
+            if command[-1].startswith(f"rm -rf '/out/results/{case['name']}' && "):
                 if not clears:
                     return 1, "", "rm: cannot remove", 1
                 shutil.rmtree(answers)
@@ -146,6 +148,40 @@ class WholeAnswer(unittest.TestCase):
         for clears, status in ((True, "ok"), (False, "failed")):
             with self.subTest(clears=clears):
                 self.assertEqual(self.status(files={"top": self.ANSWER}, stale={"top": self.ANSWER}, clears=clears), status)
+
+    @unittest.skipUnless(os.name == "posix", "the native runtime's shell")
+    def test_a_space_in_a_native_path_clears_the_case_s_folders_and_none_beside_them(self):
+        # The commands as they are, in a shell, on folders of this test's own. Split at its space, `ROOT/my work/...` is
+        # `ROOT/my` (`beside`) and a path relative to the working directory, ROOT too.
+        perf_lab = """#!/bin/sh
+while [ $# -gt 0 ]; do case $1 in --json) json=$2;; --results) results=$2;; --store) store=$2;; esac; shift; done
+[ -z "$results" ] && exit 0  # the setup's
+[ ! -e "${store%/*}/old" ] || exit 4
+mkdir -p "$results" && printf '?s\\n100\\n99\\n' > "$results/top.out"
+echo '{"sum_p50_ms": 1.0, "queries": [{"name": "top", "rows": 2, "p50_ms": 1.0, "samples_ms": [1.0]}]}' > "$json"
+"""
+        store = ["--store", "{scratch}/store"]
+        for own in ({}, {"args": store, "fresh_scratch": True}, {"args": store, "setup": store}):
+            with self.subTest(own=own), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                self.assertNotRegex(str(root), r"\s")  # else the failing command could leave this test's folder
+                out, scratch = root / "my work/out", root / f"my work{fast.VOLUME_SCRATCH}/whole"
+                old, left, beside = out / "results/whole/gone.out", scratch / "old", root / "my/kept"
+                for path in (old, left, beside, root / "target/release/examples/perf_lab"):
+                    path.parent.mkdir(parents=True)
+                    path.write_text(perf_lab)
+                (root / "target/release/examples/perf_lab").chmod(0o755)
+                dirs = {"/target": root / "target", "/out": out, "/fast": root / "my work/fast", "/src": ROOT}
+
+                def native(name, cap_gb, command, *args, **kwargs):
+                    done = subprocess.run([fast.native(c, dirs) for c in command], cwd=root, capture_output=True, text=True)
+                    return done.returncode, done.stdout, done.stderr, 1
+
+                case = {**CASE, "queries": "q-topk", "check": {"answers.top": digest(self.ANSWER)}, **own}
+                with patch.object(fast, "SCRATCH", out), patch.object(fast, "container", native):
+                    record = fast.measure(case, "whole", 1, {}, {}, "none")
+                self.assertTrue(beside.exists(), "a folder beside the case's is gone")
+                self.assertEqual((record["status"], old.exists()), ("ok", False), record["notes"])
 
     def test_only_a_case_that_checks_whole_answers_has_them_written(self):
         # Writing an answer executes the query once more: never in a case that didn't ask for it.
