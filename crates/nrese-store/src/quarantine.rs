@@ -2173,7 +2173,11 @@ mod tests {
         let kept: Vec<_> = listed
             .iter()
             .map(|item| &item.statement)
-            .map(|s| (s.text.as_deref().unwrap(), &*s.context, s.truncated))
+            .map(|s| {
+                // Without the line of the file's own base IRI, which a Turtle context starts with.
+                let context = &s.context[s.context.find("@prefix").unwrap_or(0)..];
+                (s.text.as_deref().unwrap(), context, s.truncated)
+            })
             .collect();
         let (context, prefix) = (r#"{"p":"u:p"}"#, "@prefix e: <urn:e:> .\n");
         assert_eq!(
