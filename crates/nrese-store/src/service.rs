@@ -238,10 +238,12 @@ pub(crate) struct PublicationBasis {
     /// asserted statements it was decided on.
     annotations: Kept<Option<String>, nrese_engine::AssertedIdentity>,
     /// What a read's status asks of the whole version, for a reader of every graph: the first
-    /// `owl:imports` unread, whether two different terms are equal, whether a triple term is held.
+    /// `owl:imports` unread, whether two different terms are equal, whether a triple term is held,
+    /// what is told of a key without a property.
     pub(crate) unread_import: Kept<Option<String>>,
     pub(crate) equal_terms: Kept<bool>,
     pub(crate) triple_terms: Kept<bool>,
+    pub(crate) key_without_property: Kept<Option<String>>,
     shacl_receipt: receipt::PublicationReceipt,
 }
 
@@ -301,15 +303,17 @@ impl PublicationBasis {
     /// `decide(snapshot)`, a function of what `identity` names of it, decided once per
     /// publication: kept in `slot` from the first snapshot that shares the publication's state,
     /// and taken by a snapshot only where its identity is the one it was decided on (a pending or
-    /// private one has its own). Decided outside the slot: no read waits for another's decision,
-    /// only for a concurrent `set` to store its value.
+    /// private one has its own). A snapshot with a read budget decides for itself alone: its
+    /// reads may be cut off. Decided outside the slot: no read waits for another's decision, only
+    /// for a concurrent `set` to store its value.
     pub(crate) fn kept<T: Clone, I: PartialEq>(
         snapshot: &Snapshot,
         slot: fn(&Self) -> &Kept<T, I>,
         identity: I,
         decide: impl FnOnce(&Snapshot) -> T,
     ) -> T {
-        let slot = Self::of(snapshot).map(slot);
+        let basis = Self::of(snapshot).filter(|_| !snapshot.has_read_budget());
+        let slot = basis.map(slot);
         if let Some((at, kept)) = slot.and_then(|slot| slot.get())
             && *at == identity
         {
@@ -1404,6 +1408,7 @@ impl StoreService {
             unread_import: Default::default(),
             equal_terms: Default::default(),
             triple_terms: Default::default(),
+            key_without_property: Default::default(),
             shacl_receipt: receipt::PublicationReceipt::new(receipt),
         })
     }
@@ -2993,6 +2998,12 @@ impl StoreService {
             ),
         };
         status.incomplete("rules", reason);
+        let access = prepared.access().map(|a| &**a);
+        if status.regime == Some(nrese_sparql::Regime::Owl2Rl)
+            && let Some(key) = crate::dl::query::key_without_property(at.snapshot(), access)
+        {
+            status.incomplete("rules", key);
+        }
         certify_closure(
             &mut status,
             prepared.reads(),

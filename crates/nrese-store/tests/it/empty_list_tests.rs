@@ -2,10 +2,11 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
+use nrese_sparql::{GraphAccess, GraphPatterns};
 use nrese_store::{
     ConsistencyStatus, InvalidStatements, MutationCommand, MutationCommitReport, MutationError,
-    MutationPipeline, MutationTicket, QlRewritingMode, ReadModel, Requester, SparqlQueryRequest,
-    SparqlUpdateRequest, StoreConfig, StoreError, StoreService,
+    MutationPipeline, MutationTicket, QlRewritingMode, ReadModel, ReadScope, Requester,
+    SparqlQueryRequest, SparqlUpdateRequest, StoreConfig, StoreError, StoreService,
 };
 use serde_json::Value;
 
@@ -257,10 +258,10 @@ fn an_empty_intersection_can_be_rebuilt_after_reopening() {
 }
 
 /// Spec: OWL 2 Profiles §4.3 tables 4–7 and 9 give no conclusions or violations
-/// from absent list members or pairs. An empty key still binds two instances
-/// through their class, so it equates them. As with the empty intersection in
-/// table 6 and OWL 2 Structural Specification §8.1.1, the expected answers are
-/// those of the partial rules, including when equality reaches the empty list.
+/// from absent list members or pairs. A key has at least one property (OWL 2
+/// Structural Specification §9.5), so an empty one equates nothing. As with the empty
+/// intersection in table 6 and §8.1.1 there, the expected answers are those of the
+/// partial rules, including when equality reaches the empty list.
 #[test]
 fn other_empty_list_rules_keep_their_answers() {
     let cases = [
@@ -338,6 +339,190 @@ fn other_empty_list_rules_keep_their_answers() {
             }
         }
     });
+}
+
+/// The reasons in a read of `:x :p ?o` that name a key without a property, and the read's word.
+fn told_of_a_key(store: &StoreService, scope: ReadScope) -> (Vec<String>, String) {
+    let query = format!("{PREFIXES}SELECT ?o {{ :x :p ?o }}");
+    let result = store.execute_query(&SparqlQueryRequest::new(query, scope));
+    let status = result.expect("read").completeness.expect("a status");
+    let texts = status.reasons.iter().map(|r| r.text.clone());
+    let named = texts.filter(|t| t.contains("a key without a property"));
+    (named.collect(), status.as_str().to_owned())
+}
+
+/// Spec: a key has at least one property (OWL 2 Structural Specification §9.5). An answer over
+/// the plain `owl2-rl` closure says once that the data holds one without, naming its class: by
+/// a commit and after a rebuild, the list written as `rdf:nil` or equal to it. With the OWL 2
+/// QL rewriting on, whose report names what OWL 2 leaves out, no answer is `complete`, and the
+/// key written as `rdf:nil` is named once too. A key with a property isn't named; neither is
+/// any under `rdfs`, or under `owl2-ql` with the rewriting off, whose rules read no keys.
+#[test]
+fn an_answer_over_the_owl2_rl_closure_names_a_key_without_a_property() {
+    use QlRewritingMode::{Off, On};
+    let (rl, nil) = (ReasoningMode::Owl2Rl, ":C owl:hasKey rdf:nil .");
+    let equal = ":C owl:hasKey :l . :l owl:sameAs rdf:nil .";
+    let mut cases = vec![
+        ("representatives", ReasoningMode::Owl2Ql, Off, nil, 0),
+        ("representatives", ReasoningMode::Rdfs, Off, nil, 0),
+    ];
+    for equality in ["representatives", "replicate", "compact"] {
+        cases.extend([
+            (equality, rl, Off, nil, 1),
+            (equality, rl, Off, equal, 1),
+            (equality, rl, Off, ":C owl:hasKey ( :k ) .", 0),
+            (equality, rl, On, nil, 1),
+            (equality, rl, On, equal, 0),
+        ]);
+    }
+    let mut wrong = Vec::new();
+    for (equality, mode, ql_rewriting, key, times) in cases {
+        for rebuilt in [false, true] {
+            let store = StoreService::new(StoreConfig {
+                ql_rewriting,
+                ..config(equality, in_memory_store_config())
+            });
+            let writer = pipeline(store.expect("store"), mode);
+            let data = format!("{key} :x a :C ; :p :v .");
+            if rebuilt {
+                load_past_the_pipeline(writer.store(), &format!("{PREFIXES}{data}"));
+                rebuild(writer.store(), mode).expect("rebuilt");
+            } else {
+                insert(&writer, &data).expect("committed");
+            }
+            let (named, word) = told_of_a_key(writer.store(), ReadScope::All);
+            let class = "a key without a property: <http://example.com/C>";
+            if named.len() != times
+                || named.iter().any(|t| !t.contains(class))
+                || (mode == rl && !key.contains(":k") && word == "complete")
+            {
+                wrong.push(format!(
+                    "{equality}, {mode:?}, {ql_rewriting:?}, {key} rebuilt {rebuilt}: {named:?}, \
+                     {word}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec (docs/spec/reasoning-semantics.md, "Graph scope"): what a reader of some graphs is told
+/// depends on the graphs they read alone, whether they see every inference or those their
+/// graphs support. They are told of a key a graph they read states with `rdf:nil`; of several,
+/// the class whose name sorts first, whatever the store met first. A list equal to `rdf:nil`
+/// is told to a reader of every graph alone: the equality may stand in a graph they can't
+/// read. By support such a list is one the rules can't build ("List limits" there), and the
+/// read is told `not-certified`, without reasons.
+#[test]
+fn a_reader_of_some_graphs_is_told_of_the_keys_their_graphs_state() {
+    let two = "GRAPH :open { :A owl:hasKey rdf:nil . :B owl:hasKey rdf:nil }";
+    let (a, c) = ("<http://example.com/A>", "<http://example.com/C>");
+    let unnamed = "an unnamed class";
+    // The commits, the class named to a reader of every graph, and to one of some graphs.
+    let cases: [(&[&str], &str, Option<&str>); 8] = [
+        (&["GRAPH :open { :C owl:hasKey rdf:nil }"], c, Some(c)),
+        (&["GRAPH :hidden { :C owl:hasKey rdf:nil }"], c, None),
+        (
+            &["GRAPH :open { :C owl:hasKey :l . :l owl:sameAs rdf:nil }"],
+            c,
+            None,
+        ),
+        (
+            &["GRAPH :open { :C owl:hasKey :l } GRAPH :hidden { :l owl:sameAs rdf:nil }"],
+            c,
+            None,
+        ),
+        (&[two], a, Some(a)),
+        (&["GRAPH :hidden { :B :seen :g }", two], a, Some(a)),
+        (
+            &["GRAPH :hidden { :A owl:hasKey rdf:nil } GRAPH :open { :B owl:hasKey rdf:nil }"],
+            a,
+            Some("<http://example.com/B>"),
+        ),
+        (
+            &["GRAPH :open { [] owl:hasKey rdf:nil }"],
+            unnamed,
+            Some(unnamed),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (commits, every, some) in cases {
+        let store = StoreService::new(in_memory_store_config()).expect("store");
+        let writer = pipeline(store, ReasoningMode::Owl2Rl);
+        for data in commits.iter().chain(&[":x a :C ; :p :v ."]) {
+            insert(&writer, data).expect("committed");
+        }
+        let reader = |inferred_by_support| {
+            ReadScope::Graphs(Arc::new(GraphAccess {
+                patterns: GraphPatterns {
+                    graphs: vec!["http://example.com/open".to_owned()],
+                    default_graph: true,
+                    ..GraphPatterns::default()
+                },
+                inferred: true,
+                inferred_by_support,
+                ..GraphAccess::default()
+            }))
+        };
+        let by_support = match commits.iter().any(|data| data.contains(":l")) {
+            true => "not-certified",
+            false => "sound-only",
+        };
+        for (scope, class, told) in [
+            (ReadScope::All, Some(every), "sound-only"),
+            (reader(false), some, "sound-only"),
+            (reader(true), some, by_support),
+        ] {
+            let text = |class| {
+                format!("the data holds a key without a property: {class}; OWL 2 has no such key")
+            };
+            let (named, word) = told_of_a_key(writer.store(), scope.clone());
+            if named != Vec::from_iter(class.map(text)) || word != told {
+                wrong.push(format!("{commits:?}, {scope:?}: {word} {named:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec: an answer tells of the key the data holds when it is asked: after a commit that adds
+/// one, one whose class sorts first, or takes them away, and after a rebuild under `owl2-rl` of
+/// data the rules hadn't read. Each status is read twice, as the second may be kept.
+#[test]
+fn the_next_answer_names_the_key_the_data_holds_then() {
+    let mode = ReasoningMode::Owl2Rl;
+    let store = StoreService::new(in_memory_store_config()).expect("store");
+    let writer = pipeline(store, mode);
+    insert(&writer, ":x a :C ; :p :v .").expect("committed");
+    let mut wrong = Vec::new();
+    let mut check = |after: &str, class: Option<&str>| {
+        for read in ["first", "second"] {
+            let (named, _) = told_of_a_key(writer.store(), ReadScope::All);
+            let class = class.map(|c| format!("property: <http://example.com/{c}>;"));
+            if named.len() != class.iter().len()
+                || !named.iter().zip(&class).all(|(n, c)| n.contains(c))
+            {
+                wrong.push(format!("{after}, {read} read: {named:?}"));
+            }
+        }
+    };
+    check("no key", None);
+    for (change, class) in [
+        ("INSERT DATA { :C owl:hasKey rdf:nil }", Some("C")),
+        ("INSERT DATA { :A owl:hasKey rdf:nil }", Some("A")),
+        ("DELETE DATA { :A owl:hasKey rdf:nil }", Some("C")),
+        ("DELETE DATA { :C owl:hasKey rdf:nil }", None),
+    ] {
+        update(&writer, change).expect("committed");
+        check(change, class);
+    }
+    load_past_the_pipeline(
+        writer.store(),
+        &format!("{PREFIXES} :B owl:hasKey rdf:nil ."),
+    );
+    rebuild(writer.store(), mode).expect("rebuilt");
+    check("a load and a rebuild", Some("B"));
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// What a short list's question is, under `owl2-dl` by the OWL 2 Mapping to RDF, under

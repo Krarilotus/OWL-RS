@@ -1,8 +1,9 @@
 //! What a status asks of the whole version (is an `owl:imports` unread, are two different terms
-//! equal, is a triple term held) is worked out once a version. Spec: the answer ends with the
-//! version. After a commit, a rebuild or a change of rules the next query is told what holds
-//! then; a transaction is told of its own state, and a reader of some graphs of theirs alone.
-//! Each status is read twice: the second read may take what the first one worked out.
+//! equal, is a triple term held, is there a key without a property) is worked out once a
+//! version. Spec: the answer ends with the version. After a commit, a rebuild or a change of
+//! rules the next query is told what holds then; a transaction is told of its own state, and a
+//! reader of some graphs of theirs alone. Each status is read twice: the second read may take
+//! what the first one worked out.
 
 use std::sync::Arc;
 
@@ -25,6 +26,8 @@ use crate::{
 const IMPORT: &str = "no ontology with that IRI is loaded";
 const EQUAL: &str = "the rules' copies of annotation statements";
 const TRIPLE: &str = "the data read holds a triple term";
+/// The closure's status gives it. With the rewriting on, the rewriting's report does instead.
+const KEY: &str = "the data holds a key without a property";
 
 /// An annotation property's statement, which an equality of two terms may copy.
 const DATA: &str = ":note a owl:AnnotationProperty . :a :note \"Rex\" . \
@@ -36,6 +39,7 @@ const UNREAD: &str = ":o a owl:Ontology ; owl:imports :missing .";
 const HEADER: &str = ":missing a owl:Ontology .";
 /// A second value of the functional property: the rules derive `:c owl:sameAs :d`.
 const SECOND: &str = ":s :f :d .";
+const EMPTY_KEY: &str = ":C owl:hasKey () .";
 
 fn store() -> Arc<StoreService> {
     let config = StoreConfig {
@@ -57,16 +61,16 @@ fn request(scope: ReadScope) -> SparqlQueryRequest {
     SparqlQueryRequest::new(format!("{PREFIXES}{READ}"), scope)
 }
 
-/// The word and those of the three reasons that a claim gives.
+/// The word and those of the four reasons that a claim gives.
 fn told(claim: Option<nrese_store::Claim>) -> (String, Vec<&'static str>) {
     let claim = claim.expect("a reasoned read has a status");
     let gives = |part: &&str| claim.reasons.iter().any(|r| r.text.contains(part));
-    let reasons = [IMPORT, EQUAL, TRIPLE].into_iter().filter(gives).collect();
-    (claim.as_str().to_owned(), reasons)
+    let reasons = [IMPORT, EQUAL, TRIPLE, KEY].into_iter().filter(gives);
+    (claim.as_str().to_owned(), reasons.collect())
 }
 
-/// Adds to `wrong` each of two reads of `scope` that isn't told `reasons`; a reader of every
-/// graph is told `complete` exactly where there are none.
+/// Adds to `wrong` each of two reads of `scope` that isn't told `reasons`; with the rewriting
+/// on, a reader of every graph is told `complete` exactly where there are none.
 fn check(
     store: &StoreService,
     scope: &ReadScope,
@@ -77,8 +81,9 @@ fn check(
     for read in ["first", "second"] {
         let result = store.execute_query(&request(scope.clone())).expect("read");
         let (word, gave) = told(result.completeness);
-        let every = matches!(scope, ReadScope::All);
-        if gave != reasons || every && (word == "complete") != reasons.is_empty() {
+        let rewritten =
+            matches!(scope, ReadScope::All) && store.ql_rewriting() == QlRewritingMode::On;
+        if gave != reasons || rewritten && (word == "complete") != reasons.is_empty() {
             wrong.push(format!("{case}, {read} read: {word} {gave:?}"));
         }
     }
@@ -149,14 +154,17 @@ fn a_rebuild_under_other_rules_changes_what_the_next_query_is_told() {
 /// the committed version's readers, whichever reads first.
 #[test]
 fn a_transaction_is_told_of_its_own_state() {
+    use QlRewritingMode::{Off, On};
     let mut wrong = Vec::new();
     for committed_first in [true, false] {
-        for (held, pending, inside, outside) in [
-            ("", UNREAD, &[IMPORT][..], &[][..]),
-            (UNREAD, HEADER, &[], &[IMPORT]),
-            ("", ":a owl:sameAs :b .", &[EQUAL], &[]),
+        for (rewriting, held, pending, inside, outside) in [
+            (On, "", UNREAD, &[IMPORT][..], &[][..]),
+            (On, UNREAD, HEADER, &[], &[IMPORT]),
+            (On, "", ":a owl:sameAs :b .", &[EQUAL], &[]),
+            (Off, "", EMPTY_KEY, &[KEY], &[]),
         ] {
             let pipeline = pipeline();
+            pipeline.store().set_ql_rewriting(rewriting);
             insert(&pipeline, held).expect("held");
             let store = pipeline.store();
             let case = format!("{held:?} held, {pending:?} pending, {committed_first}");
@@ -202,6 +210,8 @@ fn a_reader_of_some_graphs_is_told_of_theirs_alone() {
         (true, QlRewritingMode::On, term, TRIPLE),
         (false, QlRewritingMode::Off, UNREAD, IMPORT),
         (false, QlRewritingMode::Off, term, TRIPLE),
+        (true, QlRewritingMode::Off, EMPTY_KEY, KEY),
+        (false, QlRewritingMode::Off, EMPTY_KEY, KEY),
     ] {
         let some = ReadScope::Graphs(Arc::new(GraphAccess {
             patterns: GraphPatterns {

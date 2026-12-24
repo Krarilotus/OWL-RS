@@ -1665,6 +1665,36 @@ const BUILT_IN_ONTOLOGIES: [&str; 4] = [
     "http://www.w3.org/2001/XMLSchema",
 ];
 
+/// What a read of the plain `owl2-rl` closure is told of a key without a property, which OWL 2
+/// doesn't have (Structural Specification §9.5): of several, the class whose name sorts first,
+/// so that the order the store met them in, which a graph the reader can't read may decide,
+/// doesn't show. A reader of every graph is told of `owl:hasKey rdf:nil` and of a list equal to
+/// `rdf:nil`; one of some graphs (`access`) only of the first, stated in a graph it reads: the
+/// equality may stand in one it can't.
+pub(crate) fn key_without_property(
+    snapshot: &Snapshot,
+    access: Option<&nrese_sparql::GraphAccess>,
+) -> Option<String> {
+    let told = |snapshot: &Snapshot| {
+        let id = |iri: &str| snapshot.lookup(NamedNodeRef::new_unchecked(iri).into());
+        let nil = id("http://www.w3.org/1999/02/22-rdf-syntax-ns#nil")?;
+        let key = id("http://www.w3.org/2002/07/owl#hasKey")?;
+        let model = access.map_or(ReadModel::Materialised, |_| ReadModel::Asserted);
+        let class = (snapshot.quads_for_pattern_in(model, &any_graph(None, Some(key), Some(nil))))
+            .filter(|q| access.is_none_or(|a| a.patterns.allows_id(snapshot, q.graph)))
+            .map(|q| match snapshot.decode(q.subject) {
+                Some(class @ Term::NamedNode(_)) => class.to_string(),
+                // A label would differ from load to load; it sorts after every `<iri>`.
+                _ => "an unnamed class".to_owned(),
+            })
+            .min()?;
+        Some(format!(
+            "the data holds a key without a property: {class}; OWL 2 has no such key"
+        ))
+    };
+    of_the_version(snapshot, access, |kept| &kept.key_without_property, told)
+}
+
 /// The first ontology an asserted `owl:imports` names that the statements a read reasons over
 /// don't hold (OWL 2 Structural Specification §3.4): no `<t> a owl:Ontology` and no
 /// `?o owl:versionIRI <t>` among them, and not a W3C vocabulary ([`BUILT_IN_ONTOLOGIES`], with
