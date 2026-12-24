@@ -79,9 +79,7 @@ load-brf = { case = "load-brf", crates = "load", load = true, data = "documents 
 limit-join-deep = { case = "limit-join-deep", crates = "query", query = "limit-join-deep/page", data = "pages rows=100000 partners=3 inferred=2000", calls = 80, compare = "rows", rows = 10, route = ["index join"] }
 inferred-page = { case = "inferred-page", crates = "query", query = "inferred-page/page", data = "pages rows=100000 partners=3 inferred=2000", args = ["--reason", "rdfs"], calls = 30, compare = "rows", rows = 10, route = ["index join"] }
 lookup-limit-again = { case = "lookup-limit", crates = "query", query = "lookup-limit/limit", calls = 60000, compare = "bag", cache = "all hits", rows = 1 }
-lookup-limit-each = { case = "lookup-limit", crates = "query", query = "lookup-limit/limit", calls = 2500, compare = "bag", cache = "no hits", subject = "u1234", rows = 2500 }
 lookup-ask-again = { case = "lookup-ask", crates = "query", query = "lookup-ask/ask", calls = 60000, compare = "bag", cache = "all hits", rows = 1 }
-lookup-ask-each = { case = "lookup-ask", crates = "query", query = "lookup-ask/ask", calls = 2500, compare = "bag", cache = "no hits", subject = "u1234", rows = 2500 }
 filter-regex = { case = "filter-regex", crates = "query", query = "filter-regex/ten", data = "labels rows=5000", calls = 12, compare = "bag", rows = 1, value = "0", route = ["key count"] }
 replace-short = { case = "replace-short", crates = "query", query = "replace-short/replace", data = "labels rows=5000", calls = 1, compare = "bag", rows = 1, value = "272626", route = ["group"], bound = -0.95 }
 fits = { case = "fits", crates = "query", query = "fits/both", data = "pages rows=0 both=131072", args = ["--reason", "rdfs"], after = "one", fits = 2760000, compare = "bag", rows = 131072, route = ["scan"] }

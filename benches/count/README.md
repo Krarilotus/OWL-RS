@@ -105,8 +105,9 @@ night of the line, so that you see the package and not the whole line. "-" is a 
 - **The perf labs' features:** the lab is an example, so it is built with its side's dev-dependencies. What they
   turn on and a server doesn't have is counted too; the report names where the sides differ.
 - **The result cache** keeps a part of a query only if it took 20 microseconds or more. Under the counter all
-  takes longer, so the cached rows also count keeping what a server would let go. The rows with another subject
-  at each call hold the lab's own work for each query file too, which waters a change down.
+  takes longer, so the cached rows also count keeping what a server would let go. The row with another subject
+  at each call holds the lab's own work for each query file too, which waters a change down. An ASK and a LIMIT
+  with changing subjects aren't counted: equal runs lay too far apart.
 
 **What reads as no more here and may be slower,** besides time, memory, disk, waiting and HTTP: what a process
 does once (its start, the first execution, the first half of a load); parsing, in the rows of a repeated query;
