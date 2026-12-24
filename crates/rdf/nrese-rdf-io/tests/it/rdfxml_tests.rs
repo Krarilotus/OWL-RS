@@ -1,7 +1,6 @@
 //! RDF/XML beyond the W3C suite: real documents, and the writer's output.
 
 use std::collections::BTreeSet;
-use std::io::Read;
 use std::path::Path;
 
 use nrese_rdf::{Dataset, Quad};
@@ -415,9 +414,7 @@ fn a_skipped_span_is_exact_wherever_it_starts() {
     ] {
         let document = format!("{before}{skipped}{after}");
         let parser = || RdfParser::from_format(RdfFormat::RdfXml).recovering();
-        // A byte order mark is known in one piece only.
-        let (mark, rest) = document.as_bytes().split_at(3);
-        let pieces = mark.chain(Trickle(rest));
+        let pieces = Trickle(document.as_bytes());
         let whole: Vec<_> = parser().for_slice(document.as_bytes()).collect();
         for items in [whole, parser().for_reader(pieces).collect()] {
             let errors = items.into_iter().filter_map(Result::err);
