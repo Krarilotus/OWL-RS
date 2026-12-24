@@ -150,7 +150,9 @@ pub fn main(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             churn(&params, &mut nt, &commits)?
         }
         "documents" => documents(&params, &mut nt, out)?,
+        "kinds" => kinds(&params, &mut nt)?,
         "labels" => labels(&params, &mut nt)?,
+        "outer" => outer(&params, &mut nt)?,
         "pages" => pages(&params, &mut nt)?,
         "ql-memberships" => ql_memberships(&params, &mut nt, &commits)?,
         "batches" => batches(&params, &mut nt, &commits)?,
@@ -1004,6 +1006,52 @@ fn documents(p: &Params, nt: &mut Nt, out: &str) -> std::io::Result<Expect> {
     rdf.flush()?;
     let mut e = Expect::new();
     e.insert("node_statements".into(), json!(10 * nodes));
+    Ok(e)
+}
+
+/// `rows` statements of one predicate whose object is an IRI in every `keep`th and a literal in the
+/// others: a filter on the kind of term keeps `rows / keep`.
+fn kinds(p: &Params, nt: &mut Nt) -> std::io::Result<Expect> {
+    let (rows, keep) = (p.get("rows", 100_000), p.get("keep", 100).max(1));
+    for i in 0..rows {
+        let object = match i % keep == keep - 1 {
+            true => ex(format!("o{i}")),
+            false => "\"drop\"".to_owned(),
+        };
+        nt.t(&ex(format!("x{i}")), &ex("kind"), &object)?;
+    }
+    let mut e = Expect::new();
+    e.insert("kept".into(), json!(rows / keep));
+    Ok(e)
+}
+
+/// For an EXISTS under OWL 2 QL: `rows` outer rows, every second one with one of `values` values;
+/// inside, `matches` rows of `p`, over all those values, and as many of `k`, with the same subjects
+/// or, with `apart=1`, other ones, so that nothing joins. An axiom generates `p`, as QL rewrites it.
+fn outer(p: &Params, nt: &mut Nt) -> std::io::Result<Expect> {
+    let (rows, values) = (p.get("rows", 20), p.get("values", 100).max(1));
+    let (matches, apart) = (p.get("matches", 20), p.get("apart", 0) == 1);
+    nt.t("_:r", &rdf("type"), &owl("Restriction"))?;
+    nt.t("_:r", &owl("onProperty"), &ex("p"))?;
+    nt.t("_:r", &owl("someValuesFrom"), &owl("Thing"))?;
+    nt.t(&ex("C"), &rdfs("subClassOf"), "_:r")?;
+    nt.t(&ex("a"), &rdf("type"), &ex("C"))?;
+    for i in 0..rows {
+        nt.t(&ex(format!("s{i}")), &ex("in"), &ex("all"))?;
+        if i % 2 == 0 {
+            let value = ex(format!("g{}", i / 2 % values));
+            nt.t(&ex(format!("s{i}")), &ex("v"), &value)?;
+        }
+    }
+    for i in 0..matches {
+        let value = ex(format!("g{}", i % values));
+        nt.t(&ex(format!("m{i}")), &ex("p"), &value)?;
+        let other = if apart { i + matches } else { i };
+        let end = ex(format!("z{}", i % 7));
+        nt.t(&ex(format!("m{other}")), &ex("k"), &end)?;
+    }
+    let mut e = Expect::new();
+    e.insert("rows".into(), json!(rows));
     Ok(e)
 }
 
@@ -2146,6 +2194,34 @@ mod page_text_and_document_tests {
         assert!(rows("own").is_empty() && rows("pair").is_empty());
         assert_eq!((rows("both").len(), rows("other").len()), (40, 40));
         assert!(!rows("both").iter().any(|s| rows("other").contains(s)));
+    }
+
+    /// Spec: one object in `keep` is an IRI. Of the outer rows half have a value, and the pattern
+    /// inside has every one of them; its two parts share their subjects, or none.
+    #[test]
+    fn filters_and_exists_find_what_they_are_asked_to() {
+        let lines = |kind: &str, params: &[&str]| {
+            let file = written(kind, params, &[""]).remove(0);
+            let text = String::from_utf8(file).expect("text");
+            text.lines().map(str::to_owned).collect::<Vec<_>>()
+        };
+        let kinds = lines("kinds", &["rows=300", "keep=100"]);
+        assert_eq!(kinds.len(), 300);
+        assert_eq!(kinds.iter().filter(|line| !line.contains('"')).count(), 3);
+        for (apart, shared) in [("apart=0", 60), ("apart=1", 0)] {
+            let lines = lines("outer", &["rows=40", "values=10", "matches=60", apart]);
+            let column = |p: &str, at: usize| -> BTreeSet<String> {
+                let p = super::ex(p);
+                let rows = lines
+                    .iter()
+                    .filter(|line| line.split(' ').nth(1) == Some(p.as_str()));
+                rows.map(|line| line.split(' ').nth(at).expect("a term").to_owned())
+                    .collect()
+            };
+            assert_eq!((column("in", 0).len(), column("v", 0).len()), (40, 20));
+            assert_eq!(column("v", 2), column("p", 2));
+            assert_eq!(column("p", 0).intersection(&column("k", 0)).count(), shared);
+        }
     }
 
     /// Spec: the length the texts have once each word is cut at its last `ing` to one character.
