@@ -1,0 +1,1 @@
+large-file-lines	+16	a LIMIT over one pattern reads and stops in native/mod.rs, so what a dropped quad costs is decided there

@@ -5989,22 +5989,38 @@ impl<'a> Context<'a> {
                 .expect("permutation_for returns a usable permutation");
             let mut previous: Option<[u64; 3]> = None;
             let graphs = self.merge_set.as_ref();
-            let mut dropped = 0usize;
+            // A plain list is looked through here: most quads may be of graphs outside it.
+            let (list, graphs) = match graphs {
+                Some(crate::dataset::GraphSet::Only(list)) => (Some(&list[..]), None),
+                other => (None, other),
+            };
+            let mut first = move |quad: &nrese_engine::EncodedQuad| {
+                if list.is_some_and(|list| !list.contains(&quad.graph))
+                    || graphs.is_some_and(|g| !g.contains(&self.snapshot, self.model, quad))
+                {
+                    return false;
+                }
+                let components = quad.components();
+                let statement = [components[0], components[1], components[2]];
+                let first = previous != Some(statement);
+                previous = Some(statement);
+                first
+            };
+            // Dropped until the stop is asked: the last of them ends the search as well.
+            let mut left = 1usize << 16;
             std::iter::from_fn(move || {
                 loop {
-                    let quad = sorted.next()?;
-                    if graphs.is_none_or(|g| g.contains(&self.snapshot, self.model, &quad)) {
-                        let components = quad.components();
-                        let statement = [components[0], components[1], components[2]];
-                        if previous != Some(statement) {
-                            previous = Some(statement);
-                            return Some(quad);
+                    let quad = sorted.find(|quad| {
+                        first(quad) || {
+                            left -= 1;
+                            left == 0
                         }
+                    })?;
+                    if left > 0 {
+                        return Some(quad);
                     }
-                    dropped += 1;
-                    if dropped.is_multiple_of(1 << 16) && self.check().is_err() {
-                        return None;
-                    }
+                    left = 1 << 16;
+                    self.check().ok()?;
                 }
             })
         });
