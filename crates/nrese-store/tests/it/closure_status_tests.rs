@@ -2455,7 +2455,7 @@ fn path_compares_literal_subjects(query: &str) {
 fn a_readers_status_doesnt_follow_what_they_cant_read() {
     use std::sync::Arc;
 
-    use nrese_sparql::GraphAccess;
+    use nrese_sparql::{GraphAccess, GraphPatterns};
     use nrese_store::Claim;
     use nrese_store::{ReadScope, SparqlUpdateRequest};
 
@@ -2483,8 +2483,11 @@ fn a_readers_status_doesnt_follow_what_they_cant_read() {
         store.rematerialise(ruleset).unwrap();
         store.use_reasoning_rules(Some(ruleset.into()));
         let scope = ReadScope::Graphs(Arc::new(GraphAccess {
-            graphs: vec!["http://example.com/open".to_owned()],
-            default_graph: true,
+            patterns: GraphPatterns {
+                graphs: vec!["http://example.com/open".to_owned()],
+                default_graph: true,
+                ..GraphPatterns::default()
+            },
             inferred: true,
             inferred_by_support: true,
             ..GraphAccess::default()
@@ -2598,7 +2601,7 @@ fn no_query_with_a_triple_term_is_complete_under_owl_2() {
 fn a_readers_status_follows_the_triple_terms_they_may_read() {
     use std::sync::Arc;
 
-    use nrese_sparql::GraphAccess;
+    use nrese_sparql::{GraphAccess, GraphPatterns};
     use nrese_store::{ReadScope, SparqlUpdateRequest};
 
     use crate::support::Writes;
@@ -2662,8 +2665,11 @@ fn a_readers_status_follows_the_triple_terms_they_may_read() {
             store.rematerialise(ruleset).unwrap();
             store.use_reasoning_rules(Some(ruleset.into()));
             let scope = ReadScope::Graphs(Arc::new(GraphAccess {
-                graphs: vec!["http://example.com/open".to_owned()],
-                default_graph,
+                patterns: GraphPatterns {
+                    graphs: vec!["http://example.com/open".to_owned()],
+                    default_graph,
+                    ..GraphPatterns::default()
+                },
                 inferred: true,
                 inferred_by_support: true,
                 ..GraphAccess::default()
@@ -2712,7 +2718,7 @@ fn a_readers_status_follows_the_triple_terms_they_may_read() {
 fn a_typed_read_whose_claim_is_withheld_carries_no_ql_report() {
     use std::sync::Arc;
 
-    use nrese_sparql::GraphAccess;
+    use nrese_sparql::{GraphAccess, GraphPatterns};
     use nrese_store::{ReadScope, SparqlUpdateRequest};
 
     use crate::support::Writes;
@@ -2735,8 +2741,11 @@ fn a_typed_read_whose_claim_is_withheld_carries_no_ql_report() {
     store.rematerialise(Ruleset::Owl2Rl).unwrap();
     store.use_reasoning_rules(Some(Ruleset::Owl2Rl.into()));
     let access = Arc::new(GraphAccess {
-        graphs: vec!["http://example.com/g1".to_owned()],
-        default_graph: true,
+        patterns: GraphPatterns {
+            graphs: vec!["http://example.com/g1".to_owned()],
+            default_graph: true,
+            ..GraphPatterns::default()
+        },
         inferred: true,
         inferred_by_support: true,
         ..GraphAccess::default()

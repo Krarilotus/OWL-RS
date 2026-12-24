@@ -283,7 +283,7 @@ impl Context<'_> {
         for final_ in &plan.finals {
             solutions = match final_ {
                 Final::Copy(target, column) => {
-                    self.extend(solutions, target, &Expression::Variable(column.clone()))?
+                    self.extend(solutions, target, &Expression::Variable(column.clone()), 0)?
                 }
                 Final::Average { target, sum, count } => {
                     let zero = Expression::Literal(nrese_rdf::Literal::from(0i64));
@@ -298,7 +298,7 @@ impl Context<'_> {
                             Box::new(Expression::Variable(count.clone())),
                         )),
                     );
-                    self.extend(solutions, target, &average)?
+                    self.extend(solutions, target, &average, 0)?
                 }
             };
         }

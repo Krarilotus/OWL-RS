@@ -2,7 +2,7 @@
 
 use nrese_engine::{EncodedQuad, EncodedTriple, Engine, EngineConfig};
 use nrese_rdf::{Literal, vocab::xsd};
-use nrese_sparql::GraphAccess;
+use nrese_sparql::{GraphAccess, GraphPatterns};
 
 use super::*;
 use crate::{ReadScope, SparqlQueryRequest};
@@ -88,7 +88,10 @@ fn a_restricted_spelling_reason_does_not_inspect_hidden_data() {
     let prepared = query(
         OBJECTS,
         Some(GraphAccess {
-            graphs: vec!["urn:public".into()],
+            patterns: GraphPatterns {
+                graphs: vec!["urn:public".into()],
+                ..GraphPatterns::default()
+            },
             inferred: true,
             ..GraphAccess::default()
         }),

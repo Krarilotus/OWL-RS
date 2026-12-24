@@ -590,7 +590,7 @@ async fn stopped_creation(
     // Its files are durably gone: no directory, and no tombstone keeping the id taken.
     let root = dir.path().join("data").join("repositories");
     assert!(!root.join("made").exists(), "its directory stayed");
-    assert!(!root.join("~removed-made").exists(), "its tombstone stayed");
+    assert!(!root.join("~deleted-made").exists(), "its tombstone stayed");
     let (again, _, text) = send(&app, ADMIN, method, uri, None).await?;
     assert_eq!(again, created, "the id isn't free again: {text}");
     Ok((status, retry, body))

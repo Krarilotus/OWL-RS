@@ -7,7 +7,8 @@ use std::sync::Arc;
 use nrese_engine::{Engine, EngineConfig};
 use nrese_rdf::{GraphName, Literal, NamedNode, Quad};
 use nrese_sparql::{
-    GraphAccess, QueryOptions, QueryResults, UpdateOptions, apply_update, evaluate_query,
+    GraphAccess, GraphPatterns, QueryOptions, QueryResults, UpdateOptions, apply_update,
+    evaluate_query,
 };
 use nrese_sparql_syntax::SparqlParser;
 
@@ -61,7 +62,10 @@ fn with(access: GraphAccess, union_default_graph: bool) -> QueryOptions {
 fn queries_read_only_the_graphs_they_may() {
     let engine = engine();
     let public = GraphAccess {
-        prefixes: vec![format!("{EX}g/pub/")],
+        patterns: GraphPatterns {
+            prefixes: vec![format!("{EX}g/pub/")],
+            ..GraphPatterns::default()
+        },
         ..GraphAccess::default()
     };
     let all = "SELECT * WHERE { ?s ?p ?o }";
@@ -118,8 +122,11 @@ fn queries_read_only_the_graphs_they_may() {
     );
     // The default graph when it is readable; an exact graph IRI.
     let mixed = GraphAccess {
-        graphs: vec![format!("{EX}g/secret")],
-        default_graph: true,
+        patterns: GraphPatterns {
+            graphs: vec![format!("{EX}g/secret")],
+            default_graph: true,
+            ..GraphPatterns::default()
+        },
         ..GraphAccess::default()
     };
     assert_eq!(count(&engine, all, &with(mixed.clone(), false)), 2);
@@ -131,7 +138,10 @@ fn queries_read_only_the_graphs_they_may() {
 fn update_where_clauses_read_only_the_graphs_they_may() {
     let engine = engine();
     let public = GraphAccess {
-        prefixes: vec![format!("{EX}g/pub/")],
+        patterns: GraphPatterns {
+            prefixes: vec![format!("{EX}g/pub/")],
+            ..GraphPatterns::default()
+        },
         ..GraphAccess::default()
     };
     // Copying everything into a graph reads only what the user may.
@@ -165,7 +175,10 @@ fn update_where_clauses_read_only_the_graphs_they_may() {
 fn clear_all_clears_the_graphs_the_user_sees() {
     let engine = engine();
     let public = Arc::new(GraphAccess {
-        prefixes: vec![format!("{EX}g/pub/")],
+        patterns: GraphPatterns {
+            prefixes: vec![format!("{EX}g/pub/")],
+            ..GraphPatterns::default()
+        },
         ..GraphAccess::default()
     });
     let options = UpdateOptions {
@@ -186,7 +199,10 @@ fn clear_all_clears_the_graphs_the_user_sees() {
     let engine = self::engine();
     let options = UpdateOptions {
         access: Some(Arc::new(GraphAccess {
-            prefixes: vec![format!("{EX}g/pub/")],
+            patterns: GraphPatterns {
+                prefixes: vec![format!("{EX}g/pub/")],
+                ..GraphPatterns::default()
+            },
             ..GraphAccess::default()
         })),
         writable: Some(Arc::new(GraphAccess::default())),

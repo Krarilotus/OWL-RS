@@ -538,8 +538,11 @@ fn a_reader_of_some_graphs_is_told_alike_with_a_hidden_literal_equality_and_with
 /// (`inferred = "visible"`) or, `by_support`, those its graphs support.
 fn reader_of_open(by_support: bool) -> nrese_store::ReadScope {
     nrese_store::ReadScope::Graphs(Arc::new(nrese_sparql::GraphAccess {
-        graphs: vec!["http://example.com/open".to_owned()],
-        default_graph: true,
+        patterns: nrese_sparql::GraphPatterns {
+            graphs: vec!["http://example.com/open".to_owned()],
+            default_graph: true,
+            ..nrese_sparql::GraphPatterns::default()
+        },
         inferred: true,
         inferred_by_support: by_support,
         ..nrese_sparql::GraphAccess::default()
