@@ -1665,6 +1665,29 @@ const BUILT_IN_ONTOLOGIES: [&str; 4] = [
     "http://www.w3.org/2001/XMLSchema",
 ];
 
+/// What a read of the `owl2-rl` closure is told of a key without a property (`owl:hasKey
+/// rdf:nil`, or a list equal to it), which OWL 2 doesn't have (Structural Specification §9.5)
+/// and the rules read as no axiom. The QL rewriting's report and `owl2-dl` name it themselves.
+/// A reader of some graphs (`access`) is told of one a graph it reads states: an inferred one
+/// may rest on a graph it can't read.
+pub(crate) fn key_without_property(
+    snapshot: &Snapshot,
+    access: Option<&std::sync::Arc<nrese_sparql::GraphAccess>>,
+) -> Option<String> {
+    let id = |iri: &str| snapshot.lookup(NamedNodeRef::new_unchecked(iri).into());
+    let nil = id("http://www.w3.org/1999/02/22-rdf-syntax-ns#nil")?;
+    let key = id("http://www.w3.org/2002/07/owl#hasKey")?;
+    let model = access.map_or(ReadModel::Materialised, |_| ReadModel::Asserted);
+    let class = (snapshot.quads_for_pattern_in(model, &any_graph(None, Some(key), Some(nil))))
+        .find(|q| access.is_none_or(|a| a.patterns.allows_id(snapshot, q.graph)))?
+        .subject;
+    let class = snapshot.decode(class)?;
+    Some(format!(
+        "the data holds a key without a property: {class}; OWL 2 has no such key, and it makes \
+         no two individuals the same"
+    ))
+}
+
 /// The first ontology an asserted `owl:imports` names that the statements a read reasons over
 /// don't hold (OWL 2 Structural Specification §3.4): no `<t> a owl:Ontology` and no
 /// `?o owl:versionIRI <t>` among them, and not a W3C vocabulary ([`BUILT_IN_ONTOLOGIES`], with
