@@ -1664,7 +1664,7 @@ struct Context<'a> {
     /// ([`Context::numeric_pass`]), kept for the whole evaluation. Keyed by the expression
     /// itself, not its address: patterns made during the evaluation (substituted
     /// subqueries) come and go, and a freed address may hold another expression next.
-    numbers: RefCell<HashMap<(Expression, Variable), nrese_exec::IdMap<Number>>>,
+    numbers: RefCell<Numbers>,
     /// The numbers remembered since each open save point, innermost last ([`Self::save`]).
     since: RefCell<Vec<Remembered>>,
     /// Table charges detached from reservations while an attempt can be retried.
@@ -2385,7 +2385,7 @@ impl<'a> Context<'a> {
     fn save(&self) -> SavePoint {
         let mut since = self.since.borrow_mut();
         since.push(Remembered {
-            numbers: HashMap::new(),
+            numbers: Numbers::new(),
             held: Reservation::new(Arc::clone(&self.budget)),
         });
         let tables = self.table_charges.get();
@@ -7476,7 +7476,7 @@ impl<'a> Context<'a> {
             drop(std::mem::replace(
                 found,
                 Remembered {
-                    numbers: HashMap::new(),
+                    numbers: Numbers::new(),
                     held: Reservation::new(Arc::clone(&self.budget)),
                 },
             ));
@@ -8046,16 +8046,20 @@ fn alias_bytes(alias: &str, term: &Term) -> usize {
         .saturating_add(heap(term))
 }
 
+/// The numbers of an expression by the variable it reads. An expression is looked up some five times
+/// a grouping and may list hundreds of values: so not with the standard library's slower hash.
+type Numbers = hashbrown::HashMap<(Expression, Variable), nrese_exec::IdMap<Number>>;
+
 /// The numbers [`Context::numeric_pass`] remembered since a save point, by expression and
 /// the variable it reads, and their charge: the maps go before it.
 struct Remembered {
-    numbers: HashMap<(Expression, Variable), nrese_exec::IdMap<Number>>,
+    numbers: Numbers,
     held: Reservation,
 }
 
 /// The numbers remembered for `key`: the query's, then those since each open save point.
 fn remembered<'m>(
-    numbers: &'m HashMap<(Expression, Variable), nrese_exec::IdMap<Number>>,
+    numbers: &'m Numbers,
     since: &'m [Remembered],
     key: &(Expression, Variable),
 ) -> impl Iterator<Item = &'m nrese_exec::IdMap<Number>> + Clone {
@@ -8065,14 +8069,11 @@ fn remembered<'m>(
 }
 
 /// `added` into `into`: an expression's map moved where `into` has none for it.
-fn merge_numbers(
-    into: &mut HashMap<(Expression, Variable), nrese_exec::IdMap<Number>>,
-    added: HashMap<(Expression, Variable), nrese_exec::IdMap<Number>>,
-) {
+fn merge_numbers(into: &mut Numbers, added: Numbers) {
     for (key, new) in added {
         match into.entry(key) {
-            std::collections::hash_map::Entry::Occupied(mut known) => known.get_mut().extend(new),
-            std::collections::hash_map::Entry::Vacant(place) => {
+            hashbrown::hash_map::Entry::Occupied(mut known) => known.get_mut().extend(new),
+            hashbrown::hash_map::Entry::Vacant(place) => {
                 place.insert(new);
             }
         }
@@ -8082,10 +8083,7 @@ fn merge_numbers(
 /// Lets go of the numbers of each expression in `numbers` that, with the `held` elsewhere
 /// for it, are more than [`NUMBER_MEMO_ENTRIES`]: a GROUP BY over many distinct values
 /// would hold all their numbers to the end of the query. How many were let go.
-fn past_limit(
-    numbers: &mut HashMap<(Expression, Variable), nrese_exec::IdMap<Number>>,
-    held: impl Fn(&(Expression, Variable)) -> usize,
-) -> usize {
+fn past_limit(numbers: &mut Numbers, held: impl Fn(&(Expression, Variable)) -> usize) -> usize {
     let mut let_go = 0usize;
     numbers.retain(|key, known| {
         let keep = held(key).saturating_add(known.len()) <= NUMBER_MEMO_ENTRIES;
