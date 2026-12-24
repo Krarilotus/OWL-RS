@@ -314,8 +314,8 @@ Shapes are stored like any graph, with `PUT /dataset/data?graph=<the shapes grap
 | Parameter | Meaning |
 |---|---|
 | (none) | Validate every graph, except graphs that hold shapes |
-| `graph=<IRI>` or `default` | Validate one graph |
-| `shapes-graph=<IRI>` | `GET` only: shapes stored in another graph |
+| `graph=<IRI>` or `default` | Validate one graph (`urn:x-arq:DefaultGraph` and `urn:x-rdflib:default` name the default graph) |
+| `shapes-graph=<IRI>` | `GET` only: shapes stored in another named graph (400 for a name of the default graph) |
 | `infer=false` | Validate asserted statements only (the default includes inferred ones) |
 
 The answer is the validation report, with status 200 whether the data conforms or not. A validation changes nothing, and a report that doesn't conform rejects no write. The report comes in two forms.
@@ -450,7 +450,7 @@ Nothing of a request refused with a `4xx` status is applied, except that a refus
 
 | Code | When | What to do |
 |---|---|---|
-| 400 | Syntax error, invalid IRI, malformed RDF, or a commit refused by a consistency check or the [SHACL gate](config-reference.md#shacl.gate) | Fix what `detail` names. A refused commit can also give statements in `reasoner_reject` or validation results and failures in `shacl`. See [syntax](#example-a-sparql-syntax-error), [consistency](#example-a-commit-refused-as-inconsistent) and [SHACL](#example-a-commit-refused-by-shacl) examples. |
+| 400 | Syntax error, invalid IRI, malformed RDF, an answer the asked format can't hold (RDF/XML a predicate that doesn't end in an XML name; XML a control character), or a commit refused by a consistency check or the [SHACL gate](config-reference.md#shacl.gate) | Fix what `detail` names. A refused commit can also give statements in `reasoner_reject` or validation results and failures in `shacl`. See [syntax](#example-a-sparql-syntax-error), [consistency](#example-a-commit-refused-as-inconsistent) and [SHACL](#example-a-commit-refused-by-shacl) examples. |
 | 401, 403 | Authentication or authorisation failed; 403 also for a write to a graph the access policy doesn't let the user write | 401: send credentials the [auth mode](config-reference.md#auth-modes) takes. 403: an administrator grants the role or graph ([graph access](#graph-level-access-control)) |
 | 404 | The surface is disabled, or the named graph doesn't exist | Check the URL, and that the [deployment posture](config-reference.md#server) enables the surface; a named graph without statements doesn't exist ([Graph Store Protocol](#graph-store-protocol)) |
 | 406 | The client accepts no format the result has. Some endpoints send their default format, JSON, instead (RFC 9110 §12.5.1 allows it): `/dataset/classification` and `/dataset/realisation`, the same two under `/api/v1/repositories/{id}/`, and [RDF4J's lists](#rdf4j-lists) | Send an `Accept` the result has ([formats](#result-formats)); at those endpoints, read the answer's `Content-Type` |

@@ -60,6 +60,11 @@ const MAX_STRING: usize = 1 << 30;
 /// arrive, so a record's declared length never allocates more than the document holds.
 const EAGER: usize = 1 << 16;
 
+const NO_SUBJECT: &str = "a subject that is no IRI or blank node";
+const NO_PREDICATE: &str = "a predicate that is no IRI";
+const NO_OBJECT: &str = "a statement without an object";
+const NO_CONTEXT: &str = "a context that is no IRI or blank node";
+
 /// A value as read: a term, a triple term as its values (built when a statement gives it), or
 /// a declared one, shared as it was when the reference was read.
 enum Value {
@@ -335,20 +340,71 @@ impl<R: Read> BinaryParser<R> {
         Ok(())
     }
 
+    /// The declared value referred to inside `above` triple terms, and how deep it nests them.
+    fn reference(&mut self, above: usize) -> Result<&(Arc<Value>, usize), RdfParseError> {
+        let id = self.id()?;
+        let declared = self.declared.get(id);
+        let declared = declared
+            .ok_or_else(|| self.error(format!("a reference to value {id}, never declared")))?;
+        self.within(above + declared.1)?;
+        Ok(declared)
+    }
+
     /// A value inside `above` triple terms, and how deep it nests triple terms itself, through
     /// references too: refused past the ceiling before anything is built.
     fn value(&mut self, above: usize) -> Result<Option<(Value, usize)>, RdfParseError> {
-        let term: Term = match self.byte()? {
+        Ok(Some(match self.byte()? {
             NULL_VALUE => return Ok(None),
             VALUE_REF => {
-                let id = self.id()?;
-                let Some((value, depth)) = self.declared.get(id) else {
-                    return Err(self.error(format!("a reference to value {id}, never declared")));
-                };
-                let (value, depth) = (Value::Shared(Arc::clone(value)), *depth);
-                self.within(above + depth)?;
-                return Ok(Some((value, depth)));
+                let (value, depth) = self.reference(above)?;
+                (Value::Shared(Arc::clone(value)), *depth)
             }
+            TRIPLE_VALUE => self.triple(above)?,
+            kind => (Value::Term(self.plain(kind)?), 0),
+        }))
+    }
+
+    /// A statement's own value, taken as it is read. A declared one or a triple term is copied
+    /// only if it `fits`, asked with the term it is (`None`: a triple term), else it is `refused`.
+    fn term(
+        &mut self,
+        fits: fn(Option<&Term>) -> bool,
+        refused: &str,
+    ) -> Result<Option<Term>, RdfParseError> {
+        let fits = |value: &Value| fits(value.term()).then(|| value.build());
+        let term = match self.byte()? {
+            NULL_VALUE => return Ok(None),
+            VALUE_REF => fits(&self.reference(0)?.0),
+            TRIPLE_VALUE => fits(&self.triple(0)?.0),
+            kind => {
+                let start = self.offset;
+                let term = self.plain(kind)?;
+                // Longer than `EAGER`, or of UTF-16, its strings may have room to spare: a copy has
+                // none.
+                if self.charset == Charset::Utf8 && self.offset - start <= EAGER as u64 {
+                    Some(term)
+                } else {
+                    fits(&Value::Term(term))
+                }
+            }
+        };
+        term.map(Some).ok_or_else(|| self.error(refused))
+    }
+
+    fn triple(&mut self, above: usize) -> Result<(Value, usize), RdfParseError> {
+        self.within(above + 1)?;
+        let subject = self.node(above + 1, false)?;
+        let predicate = self.node(above + 1, true)?;
+        let (object, depth) = self
+            .value(above + 1)?
+            .ok_or_else(|| self.error("a triple term without an object"))?;
+        let parts = Box::new([subject, predicate, object]);
+        Ok((Value::Triple(parts), depth + 1))
+    }
+
+    /// The term of type `kind`, neither a reference nor a triple term.
+    fn plain(&mut self, kind: u8) -> Result<Term, RdfParseError> {
+        Ok(match kind {
             URI_VALUE => {
                 let text = self.string()?;
                 self.iri(text)?.into()
@@ -375,30 +431,19 @@ impl<R: Read> BinaryParser<R> {
                     datatype.map_err(|error| self.error(error.to_string()).untagged())?;
                 Literal::new_typed_literal(label, datatype).into()
             }
-            TRIPLE_VALUE => {
-                self.within(above + 1)?;
-                let subject = self.node(above + 1, false)?;
-                let predicate = self.node(above + 1, true)?;
-                let (object, depth) = self
-                    .value(above + 1)?
-                    .ok_or_else(|| self.error("a triple term without an object"))?;
-                let parts = Box::new([subject, predicate, object]);
-                return Ok(Some((Value::Triple(parts), depth + 1)));
-            }
             other => return Err(self.error(format!("unknown value type {other}"))),
-        };
-        Ok(Some((Value::Term(term), 0)))
+        })
     }
 
-    /// A subject, an IRI or a blank node; or, `iri`, a predicate, an IRI.
+    /// A triple term's subject, an IRI or a blank node; or, `iri`, its predicate, an IRI.
     fn node(&mut self, above: usize, iri: bool) -> Result<Value, RdfParseError> {
         match (self.value(above)?, iri) {
             (Some((value, _)), _) if matches!(value.term(), Some(Term::NamedNode(_))) => Ok(value),
             (Some((value, _)), false) if matches!(value.term(), Some(Term::BlankNode(_))) => {
                 Ok(value)
             }
-            (_, true) => Err(self.error("a predicate that is no IRI")),
-            (_, false) => Err(self.error("a subject that is no IRI or blank node")),
+            (_, true) => Err(self.error(NO_PREDICATE)),
+            (_, false) => Err(self.error(NO_SUBJECT)),
         }
     }
 
@@ -425,24 +470,29 @@ impl<R: Read> BinaryParser<R> {
             match self.byte()? {
                 END_OF_DATA => return Ok(false),
                 STATEMENT => {
-                    let subject = NamedOrBlankNode::try_from(self.node(0, false)?.build())
-                        .expect("checked as read");
-                    let Term::NamedNode(predicate) = self.node(0, true)?.build() else {
-                        unreachable!("checked as read")
+                    let node = |term: Option<&Term>| {
+                        matches!(term, Some(Term::NamedNode(_) | Term::BlankNode(_)))
+                    };
+                    let subject: NamedOrBlankNode = match self.term(node, NO_SUBJECT)? {
+                        Some(Term::NamedNode(node)) => node.into(),
+                        Some(Term::BlankNode(node)) => node.into(),
+                        _ => return Err(self.error(NO_SUBJECT)),
+                    };
+                    let Some(Term::NamedNode(predicate)) = self.term(
+                        |term| matches!(term, Some(Term::NamedNode(_))),
+                        NO_PREDICATE,
+                    )?
+                    else {
+                        return Err(self.error(NO_PREDICATE));
                     };
                     let object = self
-                        .value(0)?
-                        .map(|(value, _)| value.build())
-                        .ok_or_else(|| self.error("a statement without an object"))?;
-                    let graph = match self.value(0)?.map(|(value, _)| value.build()) {
+                        .term(|_| true, NO_OBJECT)?
+                        .ok_or_else(|| self.error(NO_OBJECT))?;
+                    let graph = match self.term(node, NO_CONTEXT)? {
                         None => GraphName::DefaultGraph,
                         Some(Term::NamedNode(node)) => GraphName::NamedNode(node),
                         Some(Term::BlankNode(node)) => GraphName::BlankNode(node),
-                        Some(other) => {
-                            return Err(self.error(format!(
-                                "a context that is no IRI or blank node: {other}"
-                            )));
-                        }
+                        Some(_) => return Err(self.error(NO_CONTEXT)),
                     };
                     self.current = Some(Quad::new(subject, predicate, object, graph));
                     return Ok(true);

@@ -24,6 +24,7 @@ mod json;
 mod parser;
 mod serializer;
 mod solution;
+mod triple;
 mod tsv;
 mod xml;
 

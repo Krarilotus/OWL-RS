@@ -196,6 +196,21 @@
         },
         "description": "The graph, in the format `Accept` asks for (N-Triples by default)"
       },
+      "IncompleteAnswer": {
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            }
+          }
+        },
+        "description": "Exact answers asked for, by `dl-answers=exact` or the server's `dl.answers`, that can't be proven complete",
+        "headers": {
+          "NRESE-Completeness": {
+            "$ref": "#/components/headers/NRESE-Completeness"
+          }
+        }
+      },
       "NotAllowed": {
         "content": {
           "application/problem+json": {
@@ -5617,14 +5632,7 @@
             "$ref": "#/components/responses/TooLarge"
           },
           "422": {
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            },
-            "description": "Exact answers asked for, by `dl-answers=exact` or the server's `dl.answers`, that can't be proven complete"
+            "$ref": "#/components/responses/IncompleteAnswer"
           },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
@@ -6378,7 +6386,12 @@
                 }
               }
             },
-            "description": "The statement holds and the search found no derivation within its limits (4,096 inferred statements examined, up to 16 ordinary derivations kept of each, plus any axiom candidate) nor, under `owl2-dl`, an OWL 2 DL justification; or under `owl2-dl` OWL 2 DL doesn't decide it (problem type `https://nrese.dev/problems/incomplete-answer`)"
+            "description": "The statement holds and the search found no derivation within its limits (4,096 inferred statements examined, up to 16 ordinary derivations kept of each, plus any axiom candidate) nor, under `owl2-dl`, an OWL 2 DL justification; or under `owl2-dl` OWL 2 DL doesn't decide it (problem type `https://nrese.dev/problems/incomplete-answer`)",
+            "headers": {
+              "NRESE-Completeness": {
+                "$ref": "#/components/headers/NRESE-Completeness"
+              }
+            }
           },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
@@ -7268,7 +7281,7 @@
                 }
               }
             },
-            "description": "A syntax error (as `text/plain` where the server is set so); an empty or repeated query, or one in the URL beside one that is the body; a parameter value it doesn't take; `inference-scope` with `infer=false`, a pseudo-graph or no graph in the dataset, a `FROM NAMED` graph that isn't also a `FROM` graph, or inside a transaction with operations pending"
+            "description": "A syntax error (as `text/plain` where the server is set so); an empty or repeated query, or one in the URL beside one that is the body; a parameter value it doesn't take; `inference-scope` with `infer=false`, a pseudo-graph or no graph in the dataset, a `FROM NAMED` graph that isn't also a `FROM` graph, or inside a transaction with operations pending; or a result the asked format can't write (RDF/XML: a predicate that doesn't end in an XML name)"
           },
           "401": {
             "$ref": "#/components/responses/NotAuthenticated"
@@ -7324,14 +7337,7 @@
             "description": "Past `budgets.query_text`, or the query's memory past `budgets.query_memory`"
           },
           "422": {
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            },
-            "description": "Exact answers asked for, by `dl-answers=exact` or the server's `dl.answers`, that can't be proven complete"
+            "$ref": "#/components/responses/IncompleteAnswer"
           },
           "426": {
             "content": {
@@ -7490,7 +7496,7 @@
                 }
               }
             },
-            "description": "A syntax error (as `text/plain` where the server is set so); an empty or repeated query, or one in the URL beside one that is the body; a parameter value it doesn't take; `inference-scope` with `infer=false`, a pseudo-graph or no graph in the dataset, a `FROM NAMED` graph that isn't also a `FROM` graph, or inside a transaction with operations pending"
+            "description": "A syntax error (as `text/plain` where the server is set so); an empty or repeated query, or one in the URL beside one that is the body; a parameter value it doesn't take; `inference-scope` with `infer=false`, a pseudo-graph or no graph in the dataset, a `FROM NAMED` graph that isn't also a `FROM` graph, or inside a transaction with operations pending; or a result the asked format can't write (RDF/XML: a predicate that doesn't end in an XML name)"
           },
           "401": {
             "$ref": "#/components/responses/NotAuthenticated"
@@ -7546,14 +7552,7 @@
             "description": "Past `budgets.query_text`, or the query's memory past `budgets.query_memory`"
           },
           "422": {
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            },
-            "description": "Exact answers asked for, by `dl-answers=exact` or the server's `dl.answers`, that can't be proven complete"
+            "$ref": "#/components/responses/IncompleteAnswer"
           },
           "426": {
             "content": {
@@ -8656,7 +8655,7 @@
                 }
               }
             },
-            "description": "A syntax error (as `text/plain` where the server is set so); an empty or repeated query, or one in the URL beside one that is the body; a parameter value it doesn't take; `inference-scope` with `infer=false`, a pseudo-graph or no graph in the dataset, a `FROM NAMED` graph that isn't also a `FROM` graph, or inside a transaction with operations pending"
+            "description": "A syntax error (as `text/plain` where the server is set so); an empty or repeated query, or one in the URL beside one that is the body; a parameter value it doesn't take; `inference-scope` with `infer=false`, a pseudo-graph or no graph in the dataset, a `FROM NAMED` graph that isn't also a `FROM` graph, or inside a transaction with operations pending; or a result the asked format can't write (RDF/XML: a predicate that doesn't end in an XML name)"
           },
           "401": {
             "$ref": "#/components/responses/NotAuthenticated"
@@ -8705,14 +8704,7 @@
             "description": "Past `budgets.query_text`, or the query's memory past `budgets.query_memory`"
           },
           "422": {
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            },
-            "description": "Exact answers asked for, by `dl-answers=exact` or the server's `dl.answers`, that can't be proven complete"
+            "$ref": "#/components/responses/IncompleteAnswer"
           },
           "426": {
             "content": {
@@ -8878,7 +8870,7 @@
                 }
               }
             },
-            "description": "A syntax error (as `text/plain` where the server is set so); an empty or repeated query, or one in the URL beside one that is the body; a parameter value it doesn't take; `inference-scope` with `infer=false`, a pseudo-graph or no graph in the dataset, a `FROM NAMED` graph that isn't also a `FROM` graph, or inside a transaction with operations pending"
+            "description": "A syntax error (as `text/plain` where the server is set so); an empty or repeated query, or one in the URL beside one that is the body; a parameter value it doesn't take; `inference-scope` with `infer=false`, a pseudo-graph or no graph in the dataset, a `FROM NAMED` graph that isn't also a `FROM` graph, or inside a transaction with operations pending; or a result the asked format can't write (RDF/XML: a predicate that doesn't end in an XML name)"
           },
           "401": {
             "$ref": "#/components/responses/NotAuthenticated"
@@ -8927,14 +8919,7 @@
             "description": "Past `budgets.query_text`, or the query's memory past `budgets.query_memory`"
           },
           "422": {
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            },
-            "description": "Exact answers asked for, by `dl-answers=exact` or the server's `dl.answers`, that can't be proven complete"
+            "$ref": "#/components/responses/IncompleteAnswer"
           },
           "426": {
             "content": {
@@ -9181,7 +9166,7 @@
                 }
               }
             },
-            "description": "Ill-formed shapes, or a parameter value it doesn't take"
+            "description": "Ill-formed shapes, a parameter value it doesn't take, or a report the asked format can't write"
           },
           "401": {
             "$ref": "#/components/responses/NotAuthenticated"
@@ -9293,7 +9278,7 @@
                 }
               }
             },
-            "description": "Ill-formed shapes, or a parameter value it doesn't take"
+            "description": "Ill-formed shapes, a parameter value it doesn't take, or a report the asked format can't write"
           },
           "401": {
             "$ref": "#/components/responses/NotAuthenticated"
@@ -9691,7 +9676,7 @@
                 }
               }
             },
-            "description": "A syntax error (as `text/plain` where the server is set so); an empty or repeated query, or one in the URL beside one that is the body; a parameter value it doesn't take; `inference-scope` with `infer=false`, a pseudo-graph or no graph in the dataset, a `FROM NAMED` graph that isn't also a `FROM` graph, or inside a transaction with operations pending"
+            "description": "A syntax error (as `text/plain` where the server is set so); an empty or repeated query, or one in the URL beside one that is the body; a parameter value it doesn't take; `inference-scope` with `infer=false`, a pseudo-graph or no graph in the dataset, a `FROM NAMED` graph that isn't also a `FROM` graph, or inside a transaction with operations pending; or a result the asked format can't write (RDF/XML: a predicate that doesn't end in an XML name)"
           },
           "401": {
             "$ref": "#/components/responses/NotAuthenticated"
@@ -9747,14 +9732,7 @@
             "description": "Past `budgets.query_text`, or the query's memory past `budgets.query_memory`"
           },
           "422": {
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            },
-            "description": "Exact answers asked for, by `dl-answers=exact` or the server's `dl.answers`, that can't be proven complete"
+            "$ref": "#/components/responses/IncompleteAnswer"
           },
           "426": {
             "content": {
@@ -10026,14 +10004,7 @@
             "description": "Another `Content-Type`, none included"
           },
           "422": {
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            },
-            "description": "Exact answers asked for, by `dl-answers=exact` or the server's `dl.answers`, that can't be proven complete"
+            "$ref": "#/components/responses/IncompleteAnswer"
           },
           "426": {
             "content": {

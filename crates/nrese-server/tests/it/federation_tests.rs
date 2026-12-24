@@ -101,7 +101,7 @@ async fn a_server_asks_another() -> Result<(), Box<dyn std::error::Error>> {
 /// An endpoint that answers every request with `response`, on every connection and for
 /// every request a kept-alive connection brings, and keeps each connection open until its
 /// client closes it, whatever the response's own length says.
-fn canned(response: Vec<u8>) -> std::io::Result<String> {
+pub(super) fn canned(response: Vec<u8>) -> std::io::Result<String> {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let url = format!("http://{}/sparql", listener.local_addr()?);

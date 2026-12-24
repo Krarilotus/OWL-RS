@@ -47,6 +47,11 @@ impl QuerySolution {
         &self.values
     }
 
+    /// [`Self::values`], owned.
+    pub fn into_values(self) -> Vec<Option<Term>> {
+        self.values
+    }
+
     pub fn variables(&self) -> &[Variable] {
         &self.variables
     }
