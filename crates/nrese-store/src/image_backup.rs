@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{StoreError, StoreResult};
+use crate::removal::{self, Mark};
 
 /// The manifest's file name in a backup directory.
 pub const MANIFEST: &str = "manifest.json";
@@ -179,6 +180,7 @@ pub fn restore_until_within(
     let name = manifest.image_name()?;
     let image = backup.join(name);
     check_image(&image, &manifest)?;
+    check_marks(data_dir)?;
     // Segments are named by their first revision; one ends where the next begins. Chosen
     // before the target is created or locked: a refusal leaves it as it was.
     let mut segments: Vec<(u64, PathBuf)> = Vec::new();
@@ -316,6 +318,7 @@ pub fn place_image(
 ) -> StoreResult<ImageManifest> {
     let name = manifest.image_name()?;
     check_image(image, &manifest)?;
+    check_marks(data_dir)?;
     check_unfinished_restore(data_dir)?;
     let holds_store = |dir: &Path| -> bool {
         fs::read_dir(dir).is_ok_and(|entries| {
@@ -351,6 +354,26 @@ pub fn place_image(
     // leave a short image, or one with regions that never landed, under the name.
     place::copy(image, &target).map_err(|e| io(e, image))?;
     Ok(manifest)
+}
+
+/// Refuses a restore into `data_dir` before anything is made there, while a removal's mark of its
+/// name ([`removal::mark`]) lies beside it or can't be read: the removal comes first.
+fn check_marks(data_dir: &Path) -> StoreResult<()> {
+    let dir = std::path::absolute(data_dir).map_err(|e| io(e, data_dir))?;
+    let name = dir.file_name().and_then(|name| name.to_str());
+    let (Some(root), Some(id)) = (dir.parent(), name) else {
+        return Ok(());
+    };
+    let mark = match removal::mark(root, id).map_err(|e| io(e, &removal::mark_path(root, id)))? {
+        Mark::None => return Ok(()),
+        Mark::Decided | Mark::Foreign => removal::mark_path(root, id),
+        Mark::Held => removal::held_path(root, id),
+    };
+    Err(StoreError::Configuration(format!(
+        "{} is there from a removal of this name: start the server once, so that it finishes the \
+         removal, or move that file out of the folder, and then restore",
+        mark.display()
+    )))
 }
 
 fn check_image(image: &Path, manifest: &ImageManifest) -> StoreResult<()> {

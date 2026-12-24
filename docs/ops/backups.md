@@ -16,6 +16,11 @@ An image restores without parsing, and with the archived log it restores to
 derives the inferences again. An export outlives versions and stores. For a whole server, with
 its users and every repository, copy the data directory.
 
+<a id="put-back"></a>**Before you put one repository back** into its folder in `repositories/`, from an image
+or from a copy: if this repository was deleted before, start the server once, or, with the server
+stopped, take its `~deleted-<id>` file out of `repositories/` (an earlier version's is called
+`~removed-<id>`).
+
 ## Image backups
 
 `POST /api/v1/repositories/{id}/image` (administrators) writes an image of the repository's
@@ -31,7 +36,8 @@ the data it protects, so copy it elsewhere.
 Offline, with `store.mode = "on-disk"`, `nrese-server backup DIR` writes the default
 repository's image into `DIR`.
 
-To restore, stop the server and run `nrese-server restore DIR` with the target's configuration.
+To restore, stop the server ([a repository that was deleted](#put-back) needs a step first) and run
+`nrese-server restore DIR` with the target's configuration.
 It checks the image against its manifest and places it in the data directory, which must hold no
 store. The server then opens at the image's revision.
 
