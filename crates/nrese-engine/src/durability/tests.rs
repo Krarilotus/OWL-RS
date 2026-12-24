@@ -107,11 +107,11 @@ impl Later {
             Self::Commit => commit(engine, 2),
             Self::UnchangedCommit => commit(engine, 1),
             Self::UnchangedLoad => {
-                let load = engine.bulk_load(BulkMode::Append);
+                let load = engine.try_bulk_load(BulkMode::Append)?;
                 load.add(&[quad(1)]);
                 load.finish()
             }
-            Self::UnchangedRematerialisation => engine.rematerialisation().finish(Vec::new()),
+            Self::UnchangedRematerialisation => engine.try_rematerialisation()?.finish(Vec::new()),
         }
     }
 
@@ -190,17 +190,17 @@ impl Publication {
     fn run(self, engine: &Engine) -> EngineResult<CommitSummary> {
         match self {
             Self::Load(mode) => {
-                let load = engine.bulk_load(mode);
+                let load = engine.try_bulk_load(mode)?;
                 load.add(&[quad(10), quad(11)]);
                 load.finish()
             }
             Self::Spilled => {
-                let load = engine.bulk_load(BulkMode::Replace);
+                let load = engine.try_bulk_load(BulkMode::Replace)?;
                 load.add(&(10..18).map(quad).collect::<Vec<_>>());
                 load.finish()
             }
             Self::Rematerialisation => {
-                let rematerialisation = engine.rematerialisation();
+                let rematerialisation = engine.try_rematerialisation()?;
                 let id = |node: &NamedNode| {
                     rematerialisation.intern(nrese_rdf::TermRef::NamedNode(node.as_ref()))
                 };
@@ -585,7 +585,7 @@ fn small_segments() -> EngineConfig {
 }
 
 pub(super) fn commit(engine: &Engine, n: u64) -> EngineResult<CommitSummary> {
-    let mut tx = engine.transaction();
+    let mut tx = engine.try_transaction()?;
     tx.insert(quad(n).as_ref());
     tx.commit()
 }
@@ -2278,7 +2278,12 @@ fn a_failed_commit_never_publishes_its_asserted_identity() {
             assert!(commit(&engine, 2).is_err());
             point.set(false);
         }
-        let mut tx = engine.transaction();
+        let mut tx = match engine.try_transaction() {
+            Ok(tx) => tx,
+            // The poisoned log lets nobody write: no identity is made.
+            Err(EngineError::WalPoisoned) if poisoned_first => continue,
+            Err(error) => panic!("{step}: {error:?}"),
+        };
         tx.insert(quad(3).as_ref());
         let reserved = tx.asserted_identity_after();
         point.set(!poisoned_first);
@@ -2306,6 +2311,101 @@ fn a_failed_commit_never_publishes_its_asserted_identity() {
         );
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The log's rotation fails before anything of the commit is written: that commit is refused
+/// as the I/O error it is, its outcome known, and the log takes no more writes.
+#[test]
+fn a_commit_whose_rotation_fails_is_refused_with_the_cause() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(dir.path(), small_segments()).unwrap();
+    commit(&engine, 1).unwrap();
+    fault::FAIL_SEGMENT_PLACED.set(true);
+    let rotated = commit(&engine, 2);
+    fault::FAIL_SEGMENT_PLACED.set(false);
+    assert!(matches!(rotated, Err(EngineError::Io(_))), "{rotated:?}");
+    let next = commit(&engine, 3);
+    assert!(matches!(next, Err(EngineError::WalPoisoned)), "{next:?}");
+}
+
+/// A record whose write is cut off, and one whose journal can't say what it holds, may be on
+/// disk: the commit is told as unsettled with its revision, not as an I/O error, which would
+/// read as nothing written.
+#[test]
+fn a_commit_that_may_be_on_disk_is_told_as_unsettled() {
+    let cut = |engine: &Engine| {
+        fault::FAIL_RECORD_WRITE.set(true);
+        let cut = commit(engine, 2);
+        fault::FAIL_RECORD_WRITE.set(false);
+        cut
+    };
+    let unknown_note = |engine: &Engine| {
+        let mut tx = engine.try_transaction()?;
+        tx.insert(quad(2).as_ref());
+        tx.note_commit(Box::new(|_| {
+            Err(crate::NoteError::Unknown(std::io::Error::other("a test's")))
+        }));
+        tx.commit()
+    };
+    type Step<'a> = &'a dyn Fn(&Engine) -> EngineResult<CommitSummary>;
+    let rows: [(&str, Step<'_>); 2] = [("the record", &cut), ("the journal", &unknown_note)];
+    for (what, step) in rows {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(dir.path(), config()).unwrap();
+        commit(&engine, 1).unwrap();
+        let told = step(&engine);
+        assert_eq!(engine.snapshot().revision(), 1, "{what}");
+        assert!(
+            matches!(told, Err(EngineError::CommitUnsettled { revision: 2 })),
+            "{what}: {told:?}"
+        );
+    }
+}
+
+/// Once a write's outcome is unknown nobody gets the writer slot before a reopen: a bulk load
+/// that waited for it while the write failed is refused before it reads anything, as is every
+/// other way to write.
+#[test]
+fn nobody_gets_the_writer_slot_after_an_unknown_outcome() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(dir.path(), config()).unwrap();
+    commit(&engine, 1).unwrap();
+    let mut tx = engine.transaction();
+    tx.insert(quad(2).as_ref());
+    let queued = std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| engine.try_bulk_load(BulkMode::Append).map(drop));
+        fault::FAIL_RECORD_WRITE.set(true);
+        let cut = tx.commit();
+        fault::FAIL_RECORD_WRITE.set(false);
+        assert!(cut.is_err(), "the setup: {cut:?}");
+        waiting.join().unwrap()
+    });
+    let refused = [
+        ("the queued load", queued),
+        ("a transaction", engine.try_transaction().map(drop)),
+        ("a rebuild", engine.try_rematerialisation().map(drop)),
+    ];
+    for (who, answer) in refused {
+        assert!(
+            matches!(answer, Err(EngineError::WalPoisoned)),
+            "{who}: {answer:?}"
+        );
+    }
+    assert!(engine.transaction_if_idle().is_none());
+}
+
+/// A replica still gets the records its primary served before a write that was cut off.
+#[test]
+fn the_log_before_a_cut_write_is_still_served() {
+    let dir = tempfile::tempdir().unwrap();
+    commit(&Engine::open(dir.path(), config()).unwrap(), 1).unwrap();
+    let engine = Engine::open(dir.path(), config()).unwrap();
+    fault::FAIL_RECORD_WRITE.set(true);
+    let cut = commit(&engine, 2);
+    fault::FAIL_RECORD_WRITE.set(false);
+    assert!(cut.is_err(), "the setup: {cut:?}");
+    let batch = engine.log_since(0, 1 << 20).unwrap();
+    assert_eq!((batch.records, batch.last, batch.latest), (1, 1, 1));
 }
 
 /// Spec: an open whose log has a record that deletes more statements than its stack holds is

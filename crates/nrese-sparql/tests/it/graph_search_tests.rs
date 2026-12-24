@@ -47,8 +47,10 @@ fn engine() -> Engine {
     }
     // One vector per named graph, for the vector search's row.
     for (item, values, graph) in [("v1", [1.0, 0.0], "g1"), ("v2", [0.0, 1.0], "g2")] {
-        let vector =
-            Literal::new_typed_literal(lexical(&values), NamedNode::new_unchecked(DATATYPE));
+        let vector = Literal::new_typed_literal(
+            lexical(&values),
+            nrese_rdf::Datatype::new(NamedNode::new_unchecked(DATATYPE)).unwrap(),
+        );
         tx.insert(Quad::new(ex(item), ex("embedding"), vector, ex(graph)).as_ref());
     }
     tx.commit().unwrap();

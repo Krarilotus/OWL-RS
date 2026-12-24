@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The push tier for each pushed commit, on the fleet (scripts/check.sh push): the commit's own
 # tree, with the files from where the remote has its branch (new there: where it left
-# refactor/engine-v2) to the commit. A ref the push only deletes has no tree to gate. A push to
+# refactor/engine-v2; a package that took in the line since: check.sh, too) to the commit. A ref the push
+# only deletes has no tree to gate. A push to
 # refactor/engine-v2, or to a release branch (release/<name>, scripts/lib/gate-key.sh landing_ref),
 # lands its commit, so it also takes the merge check's Windows part
 # (scripts/check.sh windows): a tree lands only when its push tier passed for that exact tree, and

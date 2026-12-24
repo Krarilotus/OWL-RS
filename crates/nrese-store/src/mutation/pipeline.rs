@@ -265,6 +265,7 @@ impl MutationPipeline {
         requester: &crate::Requester,
         ticket: &MutationTicket,
     ) -> Result<MutationCommitReport, MutationError> {
+        ticket.claim(command.kind())?;
         self.apply_noted(command, requester, ticket, None)
     }
 
@@ -277,8 +278,10 @@ impl MutationPipeline {
         ticket: &MutationTicket,
         note: Option<nrese_engine::CommitNote<'p>>,
     ) -> Result<MutationCommitReport, MutationError> {
+        let kind = command.kind();
         let write_stop = WriteStop::new(self, ticket);
-        write_stop.finish(self.apply_noted_inner(command, requester, ticket, note, &write_stop))
+        let result = self.apply_noted_inner(command, requester, ticket, note, &write_stop);
+        ticket.told(kind, write_stop.finish(result))
     }
 
     fn apply_noted_inner<'p>(
@@ -335,7 +338,8 @@ impl MutationPipeline {
             }
             #[cfg(test)]
             crate::service::hooks::run(&crate::service::hooks::AFTER_PREFLIGHT);
-            let tx = self.store.engine().transaction();
+            let tx = (self.store.engine().try_transaction())
+                .map_err(|error| store_error(error.into()))?;
             let held_since = trace_ql.then(std::time::Instant::now);
             let Some(rules) = &rules else {
                 break (tx, None, held_since);
@@ -346,12 +350,6 @@ impl MutationPipeline {
             }
             let entry = preparation.entry.lock();
             let covered = cached(&entry, ground_key(tx.base())).is_some();
-            if !covered {
-                self.store
-                    .engine()
-                    .check_writable()
-                    .map_err(|error| store_error(error.into()))?;
-            }
             if covered || self.store.config().replica || rayon::current_thread_index().is_some() {
                 break (tx, Some(entry), held_since);
             }
@@ -750,6 +748,9 @@ impl MutationPipeline {
             let quarantined = crate::service::Certificate::assessment(tx.base(), replica).held;
             if quarantined {
                 self.store.forget_marker(writer).map_err(store_error)?;
+            } else if literal_equality {
+                let marked = self.store.literals_equated(writer, tx.base());
+                marked.map_err(store_error)?;
             }
             // The commit's membership changes are noted in the rewriting its publication gets,
             // the store's, before it publishes; a publication without one notes nothing.
@@ -826,7 +827,8 @@ impl MutationPipeline {
             #[cfg(test)]
             crate::service::hooks::run(&crate::service::hooks::BEFORE_REVALIDATION);
             // In quarantine the commit checked only its own facts: revalidate everything, so
-            // the store leaves quarantine once the data is repaired. The commit itself stands.
+            // the store leaves quarantine once the data is repaired. The commit itself stands,
+            // and its caller is told of both.
             if quarantined
                 && let Err(error) = self
                     .store
@@ -834,6 +836,9 @@ impl MutationPipeline {
                 && !(matches!(error, StoreError::MaterialisationCancelled) && self.is_retired())
             {
                 tracing::error!(%error, "revalidation after a commit in quarantine failed");
+                if summary.revision != before {
+                    return Err(store_error(error));
+                }
             }
             return Ok(report);
         }
@@ -1013,6 +1018,8 @@ impl<'a> WriteStop<'a> {
     ) -> MutationError {
         match error {
             StoreError::MaterialisationCancelled => self.caller_error(),
+            // The rebuild's install, not this write's.
+            StoreError::Installed { cause, .. } => store_error(*cause),
             error => store_error(error),
         }
     }

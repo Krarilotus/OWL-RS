@@ -95,11 +95,11 @@ impl StoreLock {
         let root = self.dir.clone();
         let recovered = Durable::open(
             &root,
-            &Dictionary::default(),
+            &std::sync::Arc::new(Dictionary::default()),
             &CompactionPolicy::default(),
             compaction_memory,
             config,
-            Some(self),
+            Some((self, None)),
             true,
         )?;
         Ok((

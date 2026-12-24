@@ -80,7 +80,7 @@ fn server(cache_bytes: usize) -> Result<(axum::Router, AppState), Box<dyn std::e
         policy,
         ReasonerConfig::for_mode(ReasoningMode::Owl2Ql),
     )?;
-    Ok((nrese_server::build_app(state.clone()), state))
+    Ok((crate::support::build_app(state.clone()), state))
 }
 
 async fn update(app: &axum::Router, text: &str) -> Result<(), Box<dyn std::error::Error>> {

@@ -27,7 +27,8 @@ use geo::{
 };
 use geo::{Geometry, MultiPolygon, Point};
 use nrese_exec::{Budget, BudgetExceeded, ChargedVec};
-use nrese_rdf::{Literal, NamedNode, Term};
+use nrese_rdf::vocab::{geosparql, xsd};
+use nrese_rdf::{Literal, Term};
 use wkt::{ToWkt, TryFromWkt};
 
 use super::geo_formats;
@@ -35,9 +36,9 @@ use super::value::boolean_term;
 
 /// The GeoSPARQL function namespace.
 pub(crate) const GEOF: &str = "http://www.opengis.net/def/function/geosparql/";
-const WKT_LITERAL: &str = "http://www.opengis.net/ont/geosparql#wktLiteral";
-const GEOJSON_LITERAL: &str = "http://www.opengis.net/ont/geosparql#geoJSONLiteral";
-const GML_LITERAL: &str = "http://www.opengis.net/ont/geosparql#gmlLiteral";
+const WKT_LITERAL: &str = geosparql::WKT_LITERAL.as_str();
+const GEOJSON_LITERAL: &str = geosparql::GEO_JSON_LITERAL.as_str();
+const GML_LITERAL: &str = geosparql::GML_LITERAL.as_str();
 const CRS84: &str = "http://www.opengis.net/def/crs/OGC/1.3/CRS84";
 const EPSG_4326: &str = "http://www.opengis.net/def/crs/EPSG/0/4326";
 const UOM: &str = "http://www.opengis.net/def/uom/OGC/1.0/";
@@ -255,12 +256,12 @@ fn literal(geometry: &Geometry<f64>, like: &Shape) -> Term {
     match like.format {
         Serialisation::GeoJson if like.crs == CRS84 => Literal::new_typed_literal(
             geo_formats::to_geojson(geometry),
-            NamedNode::new_unchecked(GEOJSON_LITERAL),
+            geosparql::GEO_JSON_LITERAL,
         )
         .into(),
         Serialisation::Gml => Literal::new_typed_literal(
             geo_formats::to_gml(geometry, &like.crs),
-            NamedNode::new_unchecked(GML_LITERAL),
+            geosparql::GML_LITERAL,
         )
         .into(),
         _ => wkt_literal(geometry, &like.crs),
@@ -274,7 +275,7 @@ fn wkt_literal(shape: &Geometry<f64>, crs: &str) -> Term {
     } else {
         format!("<{crs}> {text}")
     };
-    Literal::new_typed_literal(text, NamedNode::new_unchecked(WKT_LITERAL)).into()
+    Literal::new_typed_literal(text, geosparql::WKT_LITERAL).into()
 }
 
 /// The boundary of a geometry (Simple Features): a polygon's rings, a line's end points
@@ -900,13 +901,7 @@ pub(crate) fn call(name: &str, args: &[Term]) -> Option<Term> {
         }
         "getSRID" => {
             let a = shape(0)?;
-            Some(
-                Literal::new_typed_literal(
-                    a.crs,
-                    NamedNode::new_unchecked("http://www.w3.org/2001/XMLSchema#anyURI"),
-                )
-                .into(),
-            )
+            Some(Literal::new_typed_literal(a.crs, xsd::ANY_URI).into())
         }
         "isEmpty" => Some(boolean_term(shape(0)?.geometry.is_empty())),
         "dimension" => {
@@ -927,7 +922,7 @@ pub(crate) fn call(name: &str, args: &[Term]) -> Option<Term> {
             a.geographic().then(|| {
                 Literal::new_typed_literal(
                     geo_formats::to_geojson(&a.geometry),
-                    NamedNode::new_unchecked(GEOJSON_LITERAL),
+                    geosparql::GEO_JSON_LITERAL,
                 )
                 .into()
             })

@@ -1025,7 +1025,10 @@ mod tests {
                         NamedNode::new_unchecked("urn:embedding"),
                         Literal::new_typed_literal(
                             format!("[{vector}]"),
-                            NamedNode::new_unchecked(nrese_engine::vector::DATATYPE),
+                            nrese_rdf::Datatype::new(NamedNode::new_unchecked(
+                                nrese_engine::vector::DATATYPE,
+                            ))
+                            .unwrap(),
                         ),
                         GraphName::DefaultGraph,
                     )
