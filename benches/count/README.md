@@ -81,6 +81,7 @@ share can cost far more time than instructions, so only a time beside a row clea
 has changed since. A row that rose by more than its bound stands with those that counted more, whatever it says
 against the release: a loss of today is easily hidden under a gain of last month. For a package, LAST is the last
 night of the line, so that you see the package and not the whole line. "-" is a row that wasn't the same then.
+Under the table stands whether the perf lab has changed since: a change of a row may then be the lab's.
 
 | It says | When |
 |---|---|
@@ -106,8 +107,8 @@ night of the line, so that you see the package and not the whole line. "-" is a 
   turn on and a server doesn't have is counted too; the report names where the sides differ.
 - **The result cache** keeps a part of a query only if it took 20 microseconds or more. Under the counter all
   takes longer, so the cached rows also count keeping what a server would let go. The row with another subject
-  at each call holds the lab's own work for each query file too, which waters a change down. An ASK and a LIMIT
-  with changing subjects aren't counted: equal runs lay too far apart.
+  at each call holds the lab's own work for each query file too, about two fifths of it, so a change shows
+  smaller there. An ASK and a LIMIT with changing subjects aren't counted: equal runs lay too far apart.
 
 **What reads as no more here and may be slower,** besides time, memory, disk, waiting and HTTP: what a process
 does once (its start, the first execution, the first half of a load); parsing, in the rows of a repeated query;

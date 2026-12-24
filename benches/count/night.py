@@ -34,7 +34,7 @@ PLANTED, FOUND = 1.02, (0.015, 0.025)
 # The rows that stand first, and those of which nothing is known.
 MORE, UNKNOWN = ("more", "gain shrank", "no longer fits"), ("no count", "not comparable", "not compared", "unsteady")
 # What of a row's definition changes nothing of its count.
-BESIDE = ("bound", "case", "compare", "crates", "route", "rows", "value")
+BESIDE = ("bound", "case", "compare", "crates", "route")
 HEAD = """\
 **One thread, in memory, small data, after warm-up, no HTTP.** And instructions alone: what threads share, trips to memory
 and waiting can cost far more time, so "no more" and "fewer" are not level or faster, and only a time clears a row. A large
@@ -299,7 +299,7 @@ def labs(out: Path) -> str:
 def night(job_id: str, given: object, last: dict | None = None) -> dict:
     """The report of JOB from the fleet's answer, as data: its pair, tools, and every row in the table's order; with LAST,
     the same of an earlier job, what each row did since."""
-    said = {"job": job_id, "pair": "", "itself": False, "where": "", "tool": "", "labs": "", "planted": "", "crates": "all", "since": "", "release": release(), "rows": []}
+    said = {"job": job_id, "pair": "", "itself": False, "where": "", "tool": "", "lab": "", "labs": "", "planted": "", "crates": "all", "since": "", "release": release(), "rows": []}
     given, rows = given if isinstance(given, dict) else {}, listed()
     said["of"] = len(rows)
     state = (given.get("result") or {}).get("state")
@@ -313,7 +313,8 @@ def night(job_id: str, given: object, last: dict | None = None) -> dict:
             plan = {"runs": RUNS, "release": release(), "rows": rows} if ended else json.loads((out / "plan.json").read_text(encoding="utf-8"))
             rows, said["release"], said["crates"] = plan["rows"], plan["release"], plan.get("crates", "all")
             said["of"] = plan.get("of", len(rows))
-            said["tool"], said["labs"] = (out / "tool.txt").read_text(encoding="utf-8")[:9], labs(out)
+            (tool, said["lab"]), said["labs"] = ((out / "tool.txt").read_text(encoding="utf-8").split() + [""])[:2], labs(out)
+            said["tool"] = tool[:9]
             before, after = (out / "pair.txt").read_text(encoding="utf-8").split()
             said["itself"] = before == after
             asked = {} if ended else json.loads((out / "asked.json").read_text(encoding="utf-8"))
@@ -334,7 +335,8 @@ def night(job_id: str, given: object, last: dict | None = None) -> dict:
             found = report.alike("no count: the job's result isn't complete or can't be read", rows)
     if last:
         usable = last["pair"].split(" to ")[0] == said["pair"].split(" to ")[0] and any("ratio" in row for row in last["rows"])
-        said["since"] = f"{last['job']}, {last['pair']}" if usable else f"{last['job']} has no counts against the same release"
+        other_lab = "" if last["lab"] == said["lab"] else ", counted with another perf lab, so a change may be the lab's"
+        said["since"] = f"{last['job']}, {last['pair']}{other_lab}" if usable else f"{last['job']} has no counts against the same release"
     then = {row["row"]: row for row in last["rows"]} if last and usable else {}
     for name, (compared, row) in found.items():
         if isinstance(row, str):

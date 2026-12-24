@@ -12,7 +12,7 @@ after=$(git rev-parse HEAD)
 # shellcheck source=job-parts.sh
 . benches/count/job-parts.sh
 echo "$before $head" > "$out/pair.txt"
-echo "$after" > "$out/tool.txt"
+git rev-parse "$after" "$after:crates/nrese-store/examples/perf_lab" > "$out/tool.txt"
 # The release is counted as a commit of this line: it must be the release's tree.
 python3 benches/count/night.py release > "$work/release"
 read -r release tree < "$work/release"
