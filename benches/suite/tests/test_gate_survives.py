@@ -129,16 +129,21 @@ class Survives(fixture.Repo):
     def test_a_follower_that_is_ended_or_hears_nothing_leaves_its_job_to_the_next_call(self):
         # Spec (24 Dec 2026: a check withdrawn from the queue starts again at its end, and an agent's task ends after two
         # hours): off a terminal, a push gate's or quick check's follower that is told to end, or whose fleet is silent past
-        # the cap, cancels nothing, and the next call takes the job up. The Windows part's still cancels its own.
-        for tier, how in (("push", "TERM"), ("quick", "TERM"), ("push", "silent"), ("quick", "silent"), ("windows", "TERM")):
+        # the cap, cancels nothing, and the next call takes the job up. The Windows part's still cancels its own, and so does
+        # a forced rerun's, whose repeat takes no job up and would leave one more each time.
+        for tier, how in (("push", "TERM"), ("quick", "TERM"), ("push", "silent"), ("quick", "silent"), ("windows", "TERM"),
+                          ("push", "TERM, forced")):
             with self.subTest(tier=tier, how=how):
                 self.forget()
                 (self.fake / "cancelled").unlink(missing_ok=True)
-                self.stands("gate-1", "pending" if how == "TERM" else None)
-                ended = {"kill": "status gate-1", "KILL_BY": "TERM"} if how == "TERM" else {"NRESE_FLEET_SILENT_S": "1"}
+                self.stands("gate-1", None if how == "silent" else "pending")
+                ended = {"NRESE_FLEET_SILENT_S": "1"} if how == "silent" else {"kill": "status gate-1", "KILL_BY": "TERM"}
+                cancels = tier == "windows" or "forced" in how
+                if "forced" in how:
+                    ended["NRESE_GATE_RERUN"] = "1"
                 code, said = self.call(tier, **ended)
-                self.assertEqual((code, len(self.sent()), self.cancelled()), (75, 1, tier == "windows"), f"SPEC left\n{said}")
-                if tier != "windows":
+                self.assertEqual((code, len(self.sent()), self.cancelled()), (75, 1, cancels), f"SPEC left\n{said}")
+                if not cancels:
                     self.assertIn("the next call takes it up", said, "SPEC left")
                     self.ends(re.search(r'^id = "(.*)"$', self.sent()[-1], re.M).group(1), "done", tier=tier)
                     code, said = self.call(tier)

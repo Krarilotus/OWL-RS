@@ -10,7 +10,8 @@
 # Linux host with the test role.
 # MODE quick: the same, for scripts/check.sh quick: gate-job.sh mode quick, which keeps a worktree,
 # target and lock of its own on the host, so it never waits behind a push gate. Sized for clippy over the
-# workspace and all tests of the changed crates (at 4 cores 6 to 35 minutes, every crate's 48): est_min 25, and no
+# workspace and all tests of the changed crates (at 4 cores 6 to 35 minutes, every crate's 48 to
+# 57): est_min 25, and no
 # step deadline, as push has none: the wait for its lane's lock would count. Never a merge gate: it lands
 # nothing.
 # MODE nightly (LIST empty): first a job of its own for the outside check (below), then the same, for
@@ -182,6 +183,7 @@ own=$(printf -- '-%06d' $$)
 start_deadline=$(awk -v s="$start_s" -v m="$max_s" -v e="$est" \
   'BEGIN { l = m - e * 60; if (l < s) l = s; l /= 60; if (l < 1) l = 1; print int(l) + (l > int(l)) }')
 [ "$mode" != nightly ] || fresh=1
+[ -z "$fresh" ] || fleet_leave=""  # the next forced call takes no job up: an ended follower's goes with it
 
 # take_up: the newest job noted for this gate as this call's (sets fleet_id, mine, ran_on, rechecks), if
 # it is one to follow (above).
