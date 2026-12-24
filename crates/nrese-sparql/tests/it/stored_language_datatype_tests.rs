@@ -8,8 +8,8 @@ use nrese_engine::{EncodedQuad, Engine, EngineConfig, QuadPattern, ReadModel, Te
 use nrese_rdf::vocab::rdf;
 use nrese_rdf::{Datatype, GraphName, Literal, NamedNode, NamedNodeRef, Quad, Term};
 use nrese_sparql::{
-    GraphAccess, QueryOptions, QueryResults, ResultsFormat, UpdateError, UpdateOptions,
-    apply_update, evaluate_query, write_results,
+    GraphAccess, GraphPatterns, QueryOptions, QueryResults, ResultsFormat, UpdateError,
+    UpdateOptions, apply_update, evaluate_query, write_results,
 };
 use nrese_sparql_results::QueryResultsFormat;
 use nrese_sparql_syntax::SparqlParser;
@@ -219,7 +219,10 @@ fn a_construct_answers_a_stored_literal_as_stored() {
 #[test]
 fn a_copied_literal_needs_the_graphs_right() {
     let writable = GraphAccess {
-        graphs: vec!["urn:open".to_owned()],
+        patterns: GraphPatterns {
+            graphs: vec!["urn:open".to_owned()],
+            ..GraphPatterns::default()
+        },
         ..GraphAccess::default()
     };
     let options = UpdateOptions {

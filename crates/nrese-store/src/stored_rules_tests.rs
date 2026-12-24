@@ -195,30 +195,28 @@ fn a_stored_ruleset_whose_datatype_holds_a_separator_does_not_open() {
 }
 
 /// Spec (`crate::removal`): what a start does with a repository marked for removal is decided
-/// from the mark, before its settings are read: a removal's word deletes it, a mark without the
-/// word holds it as it is, and trash is no repository. Its stored ruleset, which could not open,
-/// is no reason given for any of them.
+/// from the mark, before its settings are read: this version's mark deletes it, an earlier
+/// version's holds it as it is, and trash is no repository. Its stored ruleset, which could not
+/// open, is no reason given for any of them.
 #[test]
 fn the_rules_of_a_repository_marked_for_removal_are_not_read() {
+    use crate::removal::{held_path, mark_path};
     let named = typed(&format!("{RDF}langString\0z"));
-    for (what, mark) in [
-        ("the word", Some("removed\n")),
-        ("no word", Some("")),
-        ("trash", None),
-    ] {
+    for what in ["decided", "held", "trash"] {
         let dir = tempfile::tempdir().expect("temp dir");
         stored(dir.path(), Literal::new_simple_literal("x"), &named);
         let root = dir.path().join("repositories");
         let settings = root.join("r").join("repository.json");
         let before = std::fs::read(&settings).expect("settings");
-        match mark {
-            Some(mark) => std::fs::write(crate::removal::mark_path(&root, "r"), mark),
-            None => std::fs::rename(root.join("r"), root.join("~trash-r-0")),
+        match what {
+            "decided" => std::fs::write(mark_path(&root, "r"), ""),
+            "held" => std::fs::write(held_path(&root, "r"), ""),
+            _ => std::fs::rename(root.join("r"), root.join("~trash-r-0")),
         }
         .expect(what);
         let catalog = open(dir.path()).expect("catalogue");
         assert!(catalog.get("r").is_none(), "{what}: opened");
-        if mark == Some("") {
+        if what == "held" {
             let why = catalog.unavailable("r").expect(what);
             assert!(why.starts_with("held") && !why.contains("premise"), "{why}");
             assert_eq!(std::fs::read(&settings).expect(what), before, "{what}");

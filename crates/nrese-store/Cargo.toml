@@ -58,5 +58,9 @@ nrese-owl = { path = "../nrese-owl", features = ["witness"] }
 nrese-sparql = { path = "../nrese-sparql", features = ["witness"] }
 tempfile = { workspace = true }
 
+# A file-size limit of 0 for the full-volume test (tests/it/full_volume_tests.rs): its safe `setrlimit`.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { version = "1.1", features = ["process"] }
+
 [lints]
 workspace = true

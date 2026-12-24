@@ -43,7 +43,7 @@ pub trait ReadView {
     /// [`Self::named_graphs`] that are in `access`.
     fn allowed_named_graphs(&self, access: &crate::GraphAccess) -> Vec<TermId> {
         self.named_graphs()
-            .filter(|&graph| access.allows_id(self, graph))
+            .filter(|&graph| access.patterns.allows_id(self, graph))
             .collect()
     }
 
@@ -115,7 +115,8 @@ impl<'t, T: PendingView> ReadView for PendingRead<'t, T> {
     }
 
     fn allowed_named_graphs(&self, access: &crate::GraphAccess) -> Vec<TermId> {
-        self.tx.named_graphs(|graph| access.allows_id(self, graph))
+        self.tx
+            .named_graphs(|graph| access.patterns.allows_id(self, graph))
     }
 
     fn contains_named_graph(&self, graph: TermId) -> bool {

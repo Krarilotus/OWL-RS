@@ -163,8 +163,9 @@ pub fn measure(
     let restored_dir = root.path().join("restored");
     let phase = crate::Phase::start();
     let at = Instant::now();
-    let (_, restored_revision, _) =
-        nrese_store::restore_until(&image, &restored_dir, &logs, Some(cut), None)?;
+    // By place: v1.5.0, over which the lab is built too, returns no third part.
+    let restored_revision =
+        nrese_store::restore_until(&image, &restored_dir, &logs, Some(cut), None)?.1;
     let restore_ms = at.elapsed().as_secs_f64() * 1e3;
     let restore_memory = phase.json();
     let at = Instant::now();

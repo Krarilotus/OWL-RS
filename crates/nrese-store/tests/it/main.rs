@@ -24,6 +24,8 @@ mod equality_pending_tests;
 mod equality_rule_names_tests;
 mod explanation_refusal_tests;
 mod explanation_tests;
+#[cfg(target_os = "linux")]
+mod full_volume_tests;
 mod graph_alias_input_tests;
 mod hidden_union_writes;
 mod ill_typed_literal_status_tests;

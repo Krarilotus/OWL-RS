@@ -476,7 +476,7 @@ pub enum Removal {
     /// Its files are deleted.
     Reclaimed,
     /// Its files are still held (or couldn't be deleted): its tombstone (or its directory's
-    /// trash name) keeps it removed, and they are deleted at the next start.
+    /// trash name) keeps it removed, and their deletion is retried at each start.
     Pending,
 }
 
@@ -597,7 +597,7 @@ impl Catalog {
         {
             // Once, before anything is cleared or swept: what earlier runs did here is durable.
             let synced = crate::metadata::sync(root)
-                .inspect_err(|error| tracing::warn!(dir = %root.display(), %error, "folder not synced: no removal mark cleared and no trash deleted at this start"))
+                .inspect_err(|error| tracing::warn!(dir = %root.display(), %error, "folder not synced: no old trash deleted and no removal mark beside no directory cleared at this start"))
                 .is_ok();
             let entries: Vec<_> = entries.flatten().collect();
             let name = |entry: &std::fs::DirEntry| entry.file_name().to_str().map(str::to_owned);
@@ -1436,20 +1436,26 @@ impl Catalog {
                     root.display()
                 )));
             }
-            // A removal whose files weren't deleted: done now, or the id stays taken. A mark
-            // without the word beside no directory is cleared; one that can't be read refuses.
+            // A removal whose files weren't deleted: done now, or the id stays taken. An earlier
+            // version's mark beside no directory is cleared; what can't be read refuses.
             let conflict =
                 |why: &str| Err(CatalogError::Conflict(format!("repository '{id}' {why}")));
             match removal::mark(root, id) {
                 Ok(Mark::None) => {}
-                Ok(Mark::Word) if removal::reclaim(root, id) == Removal::Pending => {
+                Ok(Mark::Decided) if removal::reclaim(root, id) == Removal::Pending => {
                     return conflict(
                         "is still being removed (its files are held); try again later",
                     );
                 }
-                Ok(Mark::Word) => {}
-                Ok(Mark::Other) => {
-                    let mark = removal::mark_path(root, id);
+                Ok(Mark::Decided) => {}
+                Ok(Mark::Foreign) => {
+                    return conflict(&format!(
+                        "can't be created: {} is there and is no removal mark this version makes; stop the server, move it out of the folder, and start the server",
+                        removal::mark_path(root, id).display()
+                    ));
+                }
+                Ok(Mark::Held) => {
+                    let mark = removal::held_path(root, id);
                     let held = match removal::present(&dir) {
                         Ok(false) => crate::metadata::remove(&mark).err(),
                         Ok(true) => Some(std::io::Error::other("its directory is beside it")),
@@ -1457,7 +1463,7 @@ impl Catalog {
                     };
                     if let Some(error) = held {
                         return conflict(&format!(
-                            "is held by {} without the word a removal writes ({error}); stop the server, move it out of the folder, and start the server",
+                            "is held by {}, an earlier version's removal mark ({error}); stop the server, move it out of the folder, and start the server",
                             mark.display()
                         ));
                     }
@@ -1512,11 +1518,11 @@ impl Catalog {
     }
 
     /// Removes repository `id` and its data (one that didn't open too); the default
-    /// repository stays. Its mark is written first (a failure before it is in place leaves the
-    /// repository serving; one after it, not durable, takes it out of service and is no
-    /// success); then it leaves the catalogue, its write path is retired, its own handle on the
-    /// store is dropped, and its files are deleted, at once or, while requests in flight hold
-    /// them, at the next start ([`Removal::Pending`]). On a read replica refused
+    /// repository stays. Its mark is made first (a failure before it is in place leaves the
+    /// repository serving; one after it, or where that can't be read, takes it out of service
+    /// and is no success); then it leaves the catalogue, its write path is retired, its own
+    /// handle on the store is dropped, and its files are deleted, at once or, while requests in
+    /// flight hold them, at a later start ([`Removal::Pending`]). On a read replica refused
     /// ([`CatalogError::Conflict`]) before anything is written or removed.
     pub fn delete(&self, id: &str) -> Result<Removal, CatalogError> {
         self.refuse_on_replica()?;
@@ -1533,7 +1539,7 @@ impl Catalog {
         // Through its own handle: the repository's is dropped before the move.
         let lifecycle = repository.as_ref().map(|r| Arc::clone(&r.lifecycle));
         let _lifecycle = lifecycle.as_ref().map(|lifecycle| lifecycle.lock());
-        // The mark is in place but may not survive a crash: no success, and out of service.
+        // The mark is or may be in place, not known to survive a crash: no success, out of service.
         let written = self.root.as_ref().map(|root| removal::write_mark(root, id));
         if let Some(Err(error)) = &written
             && !error.renamed
@@ -1546,9 +1552,9 @@ impl Catalog {
         if let Some(repository) = repository {
             repository.pipeline.read().retire();
         }
-        if let Some(Err(error)) = written {
+        if let Some(Err(crate::metadata::WriteError { error, .. })) = written {
             let why = format!(
-                "being removed, but its removal mark isn't durable yet ({error}): a crash can lose the removal; DELETE it again once the folder can be synced"
+                "being removed, but its removal mark isn't known to be there and durable ({error}): a crash can lose the removal; DELETE it again once the folder can be read and synced"
             );
             self.unavailable
                 .write()
@@ -1575,15 +1581,16 @@ impl Catalog {
     /// removal is synced, tombstone or not; else why not.
     fn remove_files(&self, root: &std::path::Path, id: &str) -> Result<(), String> {
         let written = removal::write_mark(root, id).map_err(|error| {
-            tracing::warn!(repository = %id, %error, "removal mark not written");
+            tracing::warn!(repository = %id, %error, "removal mark not written, or not durable");
             format!("{}: {error}", removal::mark_path(root, id).display())
         });
         let dir = root.join(id);
         match (removal::reclaim(root, id), written) {
             (Removal::Reclaimed, _) => Ok(()),
-            (Removal::Pending, Ok(())) => {
-                Err(format!("{} is removed at the next start", dir.display()))
-            }
+            (Removal::Pending, Ok(())) => Err(format!(
+                "removing {} is retried at each start",
+                dir.display()
+            )),
             (Removal::Pending, Err(why)) => Err(format!("{why}; its files weren't all removed")),
         }
     }
@@ -1799,17 +1806,18 @@ mod tests {
         let told = created.as_ref().map_err(ToString::to_string).unwrap_err();
         assert!(told.contains("memory limit"), "{told}");
         let root = dir.path().join("repositories");
-        assert!(root.join("~removed-made").exists(), "the tombstone went");
+        assert!(root.join("~deleted-made").exists(), "the tombstone went");
         assert!(
             matches!(&created, Err(CatalogError::Store(why)) if why.contains("removed")),
             "a stopped creation whose files stay told as a stop to send again: {created:?}"
         );
     }
 
-    /// A stopped creation whose tombstone couldn't be written, but whose files were reclaimed,
-    /// left nothing a start could open (the directory's removal is synced): its id is free,
-    /// and the stop is told as it is, to send again. Here a directory holds the tombstone's
-    /// staging name, so its write fails alone.
+    /// A stopped creation whose tombstone couldn't be made, but whose files were reclaimed, left
+    /// nothing a start could open (the directory's removal is synced), and the stop is told as
+    /// it is. Where the make failed and left nothing, the id is free: it is made again. Where an
+    /// entry that is no tombstone was there (a file with content), it stays as it was, and a
+    /// creation of the id is refused with how to move it aside.
     #[test]
     fn a_stopped_creation_reclaimed_without_its_tombstone_is_told_as_the_stop() {
         use super::CatalogError;
@@ -1819,22 +1827,42 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (catalog, settings) = stopping(dir.path());
         let root = dir.path().join("repositories");
-        let tombstone = root.join("~removed-made");
-        std::fs::create_dir_all(root.join("~staging-removed-made")).unwrap();
-        // The premise: the tombstone can't be written.
+        for (id, foreign) in [("failed", false), ("blocked", true)] {
+            let tombstone = root.join(format!("~deleted-{id}"));
+            let at = tombstone.clone();
+            crate::removal::tests::AT_MARK.set(Some(Box::new(move |made| {
+                drop(made?);
+                match foreign {
+                    true => std::fs::write(&at, b"x")?,
+                    false => std::fs::remove_file(&at)?,
+                }
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            })));
+            let created = catalog.create(id, settings.clone());
+            crate::removal::tests::AT_MARK.set(None);
+            // The premise: stopped at the limit, and its directory gone.
+            let told = created.as_ref().map_err(ToString::to_string).unwrap_err();
+            assert!(told.contains("memory limit"), "{told}");
+            assert!(!root.join(id).exists(), "{id}: its directory stayed");
+            assert!(
+                matches!(&created, Err(CatalogError::MemoryStopped { .. })),
+                "{id}: a stopped creation whose files were reclaimed told as a fault: {created:?}"
+            );
+            let entry = std::fs::read(&tombstone).ok();
+            assert_eq!(
+                entry,
+                foreign.then(|| b"x".to_vec()),
+                "{id}: at its tombstone's name"
+            );
+            assert!(catalog.unavailable(id).is_none(), "{id} listed");
+        }
+        // Free: made again, with settings whose start doesn't recompute the inferences.
+        let made = catalog.create("failed", super::RepositorySettings::default());
+        assert!(made.is_ok(), "failed not made again: {made:?}");
+        let again = catalog.create("blocked", settings);
         assert!(
-            crate::removal::write_mark(&root, "made").is_err(),
-            "the tombstone can be written"
-        );
-        let created = catalog.create("made", settings);
-        // The premise: stopped at the limit, its directory gone, and no tombstone.
-        let told = created.as_ref().map_err(ToString::to_string).unwrap_err();
-        assert!(told.contains("memory limit"), "{told}");
-        assert!(!root.join("made").exists(), "its directory stayed");
-        assert!(!tombstone.exists(), "a tombstone was written");
-        assert!(
-            matches!(&created, Err(CatalogError::MemoryStopped { .. })),
-            "a stopped creation whose files were reclaimed told as a fault: {created:?}"
+            matches!(&again, Err(CatalogError::Conflict(why)) if why.contains("move it out of the folder")),
+            "{again:?}"
         );
     }
 
@@ -1890,12 +1918,12 @@ mod tests {
         let recreated = catalog.create("probe", RepositorySettings::default());
         crate::metadata::tests::FAIL_DIR_SYNC.set(false);
         assert!(
-            matches!(&removal, Err(CatalogError::Store(why)) if why.contains("isn't durable yet")),
+            matches!(&removal, Err(CatalogError::Store(why)) if why.contains("isn't known to be there and durable")),
             "{removal:?}"
         );
         let root = dir.path().join("repositories");
         assert!(
-            root.join("~removed-probe").exists(),
+            root.join("~deleted-probe").exists(),
             "a mark cleared unsynced"
         );
         // Refused by the barrier itself (not by a later write the fault also fails), before
@@ -1952,7 +1980,7 @@ mod tests {
         crate::metadata::tests::FAIL_SYNC_AFTER_REMOVE.set(false);
         let root = dir.path().join("repositories");
         assert!(
-            !root.join("~removed-probe").exists() && !root.join("probe").exists(),
+            !root.join("~deleted-probe").exists() && !root.join("probe").exists(),
             "the premise: moved, and the mark unlinked"
         );
         assert_eq!(removal.unwrap(), super::Removal::Pending);

@@ -142,6 +142,8 @@ pub struct Evaluator {
     aliases: std::sync::RwLock<HashMap<String, Term>>,
     /// This query run, in the blank nodes `BNODE(label)` makes.
     run: u64,
+    /// The solution numbers given out ([`Self::number`]).
+    numbered: std::sync::atomic::AtomicU64,
     /// Under canonical answers, the classes the canonical-name function names terms by
     /// ([`super::canonical`]).
     canonical: Option<super::canonical::Names>,
@@ -218,6 +220,15 @@ impl Evaluator {
             run: rand::random(),
             ..Self::default()
         }
+    }
+
+    /// Numbers for the solutions of a table of `rows` rows, the first of them: each is given once
+    /// in a query, whichever worker asks. Never 0, which a FILTER and a sort key evaluate for.
+    /// It assumes that a query makes fewer than 2^64 rows.
+    pub fn number(&self, rows: usize) -> u64 {
+        1 + self
+            .numbered
+            .fetch_add(rows as u64, std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Runs `evaluate` for solution number `solution`: what `BNODE(label)` keeps apart.

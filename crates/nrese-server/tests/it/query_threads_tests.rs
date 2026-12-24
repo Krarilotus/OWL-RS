@@ -26,7 +26,7 @@ const COMMAND: Duration = Duration::from_secs(300);
 const SMALL_STACK: &str = "524288";
 
 /// Shapes whose length is their nesting.
-const NESTED: [&str; 15] = [
+const NESTED: [&str; 16] = [
     "bind-triples",
     "optional",
     "minus",
@@ -39,13 +39,18 @@ const NESTED: [&str; 15] = [
     "exists-correlated",
     "graph-nested",
     "subquery-nested",
+    "limit-nested",
     "path-nested",
     "parentheses",
     "sum",
 ];
 
+/// The shape `limit-nested` in a store without a result cache: each level is evaluated by another
+/// way than through one.
+const UNCACHED: &str = "limit-nested-uncached";
+
 /// The nested shapes a `SERVICE` is asked in the innermost level of (see [`query`]).
-const FEDERATED: [&str; 10] = [
+const FEDERATED: [&str; 11] = [
     "service in optional",
     "service in minus",
     "service in lateral",
@@ -55,6 +60,7 @@ const FEDERATED: [&str; 10] = [
     "service in exists-nested",
     "service in graph-nested",
     "service in subquery-nested",
+    "service in limit-nested",
     "service in lateral-nested",
 ];
 
@@ -180,6 +186,11 @@ fn query(shape: &str, n: usize) -> String {
             "SELECT * WHERE {{ {} ?s ?q ?o {} }}",
             "{ SELECT * WHERE { ".repeat(n),
             "} } ".repeat(n)
+        ),
+        "limit-nested" | UNCACHED => format!(
+            "SELECT * WHERE {{ {} ?s ?q ?o {} }}",
+            "{ SELECT * WHERE { ".repeat(n),
+            "} LIMIT 9 } ".repeat(n)
         ),
         // Sequences and alternatives in turn, each holding the next.
         "path-nested" => format!(
@@ -665,6 +676,9 @@ fn stack_probe() -> Outcome {
         config.shacl_gate = ShaclGate::Enforce(GateSeverity::Violation);
         config.shacl_reject_results = None;
     }
+    if shape == UNCACHED {
+        config.query_cache_bytes = 0;
+    }
     let state = super::support::test_state_with_store_config(
         config,
         PolicyConfig::default(),
@@ -872,6 +886,7 @@ fn the_stack_figures_hold() -> Outcome {
         .iter()
         .map(|shape| (*shape, deepest_of(shape).2))
         .collect();
+    nested.push((UNCACHED, deepest_of(UNCACHED).2));
     nested.push((SHACL, shape_of(CONSTRAINED).1));
     for (shape, levels) in nested {
         let (taken, figure) = (smallest(shape, "deepest")?, base + levels * per_level);

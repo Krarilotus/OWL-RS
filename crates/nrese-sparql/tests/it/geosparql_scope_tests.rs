@@ -10,7 +10,9 @@ use nrese_engine::{
     DurabilityConfig, EncodedTriple, Engine, EngineConfig, Snapshot, SyncPolicy, TermId,
 };
 use nrese_rdf::{GraphName, Literal, NamedNode, Quad, Term};
-use nrese_sparql::{GraphAccess, QueryOptions, QueryResults, evaluate_query, explain_query};
+use nrese_sparql::{
+    GraphAccess, GraphPatterns, QueryOptions, QueryResults, evaluate_query, explain_query,
+};
 use nrese_sparql_syntax::SparqlParser;
 
 const GEO: &str = "http://www.opengis.net/ont/geosparql#";
@@ -291,8 +293,11 @@ fn all() -> impl Iterator<Item = &'static Statement> {
 
 fn public() -> GraphAccess {
     GraphAccess {
-        prefixes: vec![format!("{EX}g/pub/")],
-        default_graph: true,
+        patterns: GraphPatterns {
+            prefixes: vec![format!("{EX}g/pub/")],
+            default_graph: true,
+            ..GraphPatterns::default()
+        },
         inferred: true,
         ..GraphAccess::default()
     }
@@ -313,7 +318,7 @@ fn oracle(case: &Case, canonical: bool) -> (Snapshot, TermId) {
         })
         .collect();
     let copy = |st: &Statement| &copied[all().position(|x| x == st).expect("a statement")];
-    let readable = |st: &&Statement| public().allows_graph(&graph_name(st.3));
+    let readable = |st: &&Statement| public().patterns.allows_graph(&graph_name(st.3));
     match case.oracle {
         Oracle::Readable if case.union_default_graph => commit(
             &engine,
