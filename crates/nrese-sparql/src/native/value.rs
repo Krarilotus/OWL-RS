@@ -629,14 +629,15 @@ pub(crate) fn inline_integer_datatypes(ids: &[u64]) -> Option<(bool, bool)> {
     let Some(&first) = ids.iter().find(|&&raw| raw != UNDEF) else {
         return Some((false, false));
     };
-    let code = u64::from(first >> PAYLOAD_BITS == DERIVED) * ((1 << CODE_BITS) - 1);
+    let derived = first >> PAYLOAD_BITS == DERIVED;
+    if !derived && datatype(first) != INTEGER {
+        return None;
+    }
+    let code = u64::from(derived) * ((1 << CODE_BITS) - 1);
     let as_first = |raw: u64| (raw ^ first) & (u64::MAX << PAYLOAD_BITS | code) == 0;
     let same = ids.iter().take_while(|&&raw| as_first(raw) || raw == UNDEF);
     let rest = &ids[same.count()..];
     let first = datatype(first);
-    if first != INTEGER && first >> CODE_BITS != DERIVED {
-        return None;
-    }
     let (mut several, mut keyless) = (false, first == KEYLESS);
     for chunk in rest.chunks(64) {
         let mut other = false;
@@ -1149,6 +1150,7 @@ mod tests {
             (byte, byte, Some((false, false))),
             (byte, UNDEF, Some((false, false))),
             (byte, integer, Some((true, false))),
+            (byte, id("5", "unsignedShort"), Some((true, false))),
             (UNDEF, integer, Some((false, false))),
             (UNDEF, byte, Some((false, false))),
             (reserved, reserved, Some((false, true))),
@@ -1169,6 +1171,9 @@ mod tests {
             let mut ids = [integer; 200];
             (ids[1], ids[129]) = (byte, last);
             assert_eq!(inline_integer_datatypes(&ids), expected, "{last:x} at 129");
+        }
+        for none in [&[][..], &[UNDEF; 130]] {
+            assert_eq!(inline_integer_datatypes(none), Some((false, false)));
         }
         // Two codes that no datatype has are one datatype.
         let two = [reserved, reserved + 1];
