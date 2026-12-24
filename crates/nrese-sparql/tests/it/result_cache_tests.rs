@@ -298,6 +298,27 @@ fn volatile_parts_are_computed_every_time() {
     assert!(cache.stats().hits >= 1, "{:?}", cache.stats());
 }
 
+/// The arms of a UNION that make a labelled blank node are computed every time: each arm's node is
+/// another, and so is each run's. A cached arm would give one again.
+#[test]
+fn a_union_of_labelled_blank_nodes_is_computed_every_time() {
+    let engine = store_of(&[("a", "p", "b"), ("b", "q", "c")]);
+    let snapshot = engine.snapshot();
+    let cache = Arc::new(ResultCache::new(1 << 20).admitting_all());
+    let options = with_cache(&cache, ReadModel::Materialised);
+    let arm = format!("{{ ?s <{EX}p> ?o . ?o <{EX}q> ?x BIND(BNODE(\"k\") AS ?b) }}");
+    let text = format!("SELECT ?b WHERE {{ {arm} UNION {arm} }}");
+    let mut nodes: Vec<_> = (0..3)
+        .flat_map(|_| select(&snapshot, &text, &options))
+        .collect();
+    assert_eq!(nodes.len(), 6, "a row an arm, three times");
+    nodes.sort();
+    nodes.dedup();
+    assert_eq!(nodes.len(), 6, "{nodes:?}");
+    // The arms' joins came from the cache.
+    assert!(cache.stats().hits >= 1, "{:?}", cache.stats());
+}
+
 /// `query`'s answer on `view` written as TSV, as the store writes it.
 fn tsv(
     view: &impl nrese_sparql::ReadView,

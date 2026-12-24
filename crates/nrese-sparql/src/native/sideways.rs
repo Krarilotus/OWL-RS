@@ -499,11 +499,8 @@ impl Context<'_> {
                 });
                 // `inner` from `from`, then the bindings.
                 let extend = |from: Solutions| -> NativeResult<Solutions> {
-                    let mut solutions = self.eval_from(from, inner)?;
-                    for (variable, expression) in bindings {
-                        solutions = self.extend(solutions, variable, expression)?;
-                    }
-                    Ok(solutions)
+                    let solutions = self.eval_from(from, inner)?;
+                    self.extend_all(solutions, bindings)
                 };
                 if inside {
                     extend(seed)

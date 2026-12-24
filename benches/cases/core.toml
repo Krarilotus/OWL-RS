@@ -2088,6 +2088,113 @@ home_turf = "virtuoso"
 # --- services ----------------------------------------------------------------------------------
 
 [[case]]
+name = "shacl-gate-commit"
+area = "maintenance"
+what = "a small commit with the SHACL commit gate off and on, on 20,000 people: 50 commits a process, each adding one string to a student, a note that no shape reads (unread.ru) or a nickname that one does (read.ru); with the gate on also under 150 shapes, 149 of them on classes without instances (the data's .active.ttl), and under 5 shapes on the same students (gate-5-people). The time is the median commit alone, its update's parsing included. On minus off is the whole gate, compiling the shapes at each commit included"
+semantics = "none"
+data = "churn people=20000 changes=0 active=150"
+args = ["--runs", "1", "--shapes", "/src/benches/fast/shapes/gate-1.ttl", "--gate-probe", "/src/benches/fast/updates/shacl-gate/violating.ru"]
+sweep = [["--shacl-gate", "off", "--commits", "/src/benches/fast/updates/shacl-gate/unread.ru"], ["--shacl-gate", "off", "--commits", "/src/benches/fast/updates/shacl-gate/read.ru"], ["--shacl-gate", "enforce", "--commits", "/src/benches/fast/updates/shacl-gate/unread.ru"], ["--shacl-gate", "enforce", "--commits", "/src/benches/fast/updates/shacl-gate/read.ru"], ["--shacl-gate", "enforce", "--commits", "/src/benches/fast/updates/shacl-gate/read.ru", "--shapes", "{data}.active.ttl"], ["--shacl-gate", "enforce", "--commits", "/src/benches/fast/updates/shacl-gate/read.ru", "--shapes", "/src/benches/fast/shapes/gate-5-people.ttl"]]
+repeat = 3
+metric = "commits.p50_ms"
+# The proof: the gate on or off as the row says, really asked, and the data conforming still (README.md, `gate.proof`).
+check = { "gate.proof" = "held", "commits.commits" = 50, "shacl.results" = 0 }
+pinned = "gate.proof: Jena 6.3.0's validator, given each row's data, shapes and commits, finds the same: conforming after the commits, and after the violating update not, at the same student"
+route = {}
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "shacl-gate-commit-10x"
+area = "maintenance"
+what = "shacl-gate-commit's six rows on ten times the people, 200,000: whether the gate's cost follows the commit or the store, by each row against the same one there"
+semantics = "none"
+data = "churn people=200000 changes=0 active=150"
+args = ["--runs", "1", "--shapes", "/src/benches/fast/shapes/gate-1.ttl", "--gate-probe", "/src/benches/fast/updates/shacl-gate/violating.ru"]
+sweep = [["--shacl-gate", "off", "--commits", "/src/benches/fast/updates/shacl-gate/unread.ru"], ["--shacl-gate", "off", "--commits", "/src/benches/fast/updates/shacl-gate/read.ru"], ["--shacl-gate", "enforce", "--commits", "/src/benches/fast/updates/shacl-gate/unread.ru"], ["--shacl-gate", "enforce", "--commits", "/src/benches/fast/updates/shacl-gate/read.ru"], ["--shacl-gate", "enforce", "--commits", "/src/benches/fast/updates/shacl-gate/read.ru", "--shapes", "{data}.active.ttl"], ["--shacl-gate", "enforce", "--commits", "/src/benches/fast/updates/shacl-gate/read.ru", "--shapes", "/src/benches/fast/shapes/gate-5-people.ttl"]]
+repeat = 3
+metric = "commits.p50_ms"
+# The proof: the gate on or off as the row says, really asked, and the data conforming still (README.md, `gate.proof`).
+check = { "gate.proof" = "held", "commits.commits" = 50, "shacl.results" = 0 }
+pinned = "gate.proof: Jena 6.3.0's validator, given each row's data, shapes and commits, finds the same: conforming after the commits, and after the violating update not, at the same student"
+route = {}
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "shacl-gate-shapes-change"
+area = "maintenance"
+what = "one commit that changes the shapes, with the SHACL commit gate off and on, on 20,000 people: a constraint added to the one of 1,000 active shapes that has instances (add-constraint), and the last active shape switched off beside 10,000 inactive ones on the same students (switch-off). A process makes one commit, its first, so the time is that commit alone, its update's parsing included. With the gate off the store still compiles the changed shapes once, so on minus off is the rest: compiling the shapes before the commit too, and validating; after switch-off no shape is active and nothing is validated, so there it is nearly the second compilation alone. The gate must use the new shapes afterwards: it refuses two notes on a student, which only the new constraint forbids, and lets a second advisor through, which only the shape switched off forbade"
+semantics = "none"
+data = "churn people=20000 changes=0 active=1000 inactive=10000"
+args = ["--runs", "1", "--shapes", "{data}.active.ttl"]
+sweep = [["--shacl-gate", "off", "--commits", "/src/benches/fast/updates/shacl-gate/add-constraint.ru", "--gate-probe", "/src/benches/fast/updates/shacl-gate/two-notes.ru"], ["--shacl-gate", "enforce", "--commits", "/src/benches/fast/updates/shacl-gate/add-constraint.ru", "--gate-probe", "/src/benches/fast/updates/shacl-gate/two-notes.ru"], ["--shacl-gate", "off", "--commits", "/src/benches/fast/updates/shacl-gate/switch-off.ru", "--gate-passes", "/src/benches/fast/updates/shacl-gate/violating.ru", "--shapes", "{data}.inactive.ttl"], ["--shacl-gate", "enforce", "--commits", "/src/benches/fast/updates/shacl-gate/switch-off.ru", "--gate-passes", "/src/benches/fast/updates/shacl-gate/violating.ru", "--shapes", "{data}.inactive.ttl"]]
+repeat = 10
+metric = "commits.p50_ms"
+# The proof: the gate on or off as the row says, really asked, its new shapes in force, and the data conforming still.
+check = { "gate.proof" = "held", "commits.commits" = 1, "shacl.results" = 0 }
+pinned = "gate.proof: Jena 6.3.0's validator, given each row's data, shapes and commit, finds the same: conforming before and after; the two notes a violation at that student under the new shapes only, the second advisor under the old ones only"
+route = {}
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "shacl-gate-refused"
+area = "maintenance"
+what = "a commit that the SHACL commit gate refuses, timed, on 200,000 people: after 20 commits that it accepts, each a nickname, one gives a student a second advisor, whom nobody else has (refused.ru). One refusal a process; the commits before it are shacl-gate-commit-10x's row with the gate on, read.ru and one shape"
+semantics = "none"
+data = "churn people=200000 changes=0"
+args = ["--runs", "1", "--shapes", "/src/benches/fast/shapes/gate-1.ttl", "--gate-probe", "/src/benches/fast/updates/shacl-gate/violating.ru", "--shacl-gate", "enforce", "--commits", "/src/benches/fast/updates/shacl-gate/refused.ru"]
+repeat = 10
+metric = "commits.refused_ms"
+# Refused at the student it is about, after the 20 accepted; the store then holds what it held, by a validation of the whole of it.
+check = { "commits.error" = "has the gate rejects; first: focus node <http://example.org/fast/s7>", "gate.proof" = "held", "commits.commits" = 20, "shacl.results" = 0 }
+pinned = "gate.proof: Jena 6.3.0's validator, given the data and the commits, finds the store violating after the last one, at the same student, and conforming without it"
+route = {}
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "shacl-gate-old-violation"
+area = "maintenance"
+what = "a small commit with the SHACL commit gate off and on, on 200,000 people of whom one violated the shape before (a second advisor, loaded with the data): 20 commits a process, each a new membership of that student (touch-violator) or of another (touch-another), in a department that nobody else is in. All are accepted, since they introduce nothing. The two rows with the gate on differ by what the old violation costs a commit that touches it"
+semantics = "none"
+data = "churn people=200000 changes=0"
+args = ["--runs", "1", "--shapes", "/src/benches/fast/shapes/gate-1.ttl", "--gate-probe", "/src/benches/fast/updates/shacl-gate/second-advisor.ru", "--load", "/src/benches/fast/updates/shacl-gate/old-violation.nt"]
+sweep = [["--shacl-gate", "off", "--commits", "/src/benches/fast/updates/shacl-gate/touch-violator.ru"], ["--shacl-gate", "enforce", "--commits", "/src/benches/fast/updates/shacl-gate/touch-another.ru"], ["--shacl-gate", "enforce", "--commits", "/src/benches/fast/updates/shacl-gate/touch-violator.ru"]]
+repeat = 3
+metric = "commits.p50_ms"
+# The whole store has the one old violation before the commits and, by gate.proof, the same after them.
+check = { "gate.proof" = "held", "commits.commits" = 20, "shacl.results" = 1 }
+pinned = "gate.proof: Jena 6.3.0's validator, given each row's data and commits, finds the one old violation before and after them, and after the violating update that student too"
+route = {}
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "shacl-gate-hard-shapes"
+area = "maintenance"
+what = "commits whose reach the SHACL commit gate finds hard to bound, the gate on, on 200,000 people, 20 commits a process: a new student with an advisor and a department of their own (new-student), a student joining a group of 100, 10,000 or 150,000 (hub-100, hub-10000, hub-150000; the last is past the gate's limit of 100,000 affected nodes), a new subclass of the students' class (new-subclass), and a note that the shape ignores, under a closed shape (unread-20, gate-closed). The base of them all is the first row, that note under the open shape on the same data (unread-20 alone)"
+semantics = "none"
+data = "churn people=200000 changes=0 hubs=1"
+args = ["--runs", "1", "--shapes", "/src/benches/fast/shapes/gate-1.ttl", "--gate-probe", "/src/benches/fast/updates/shacl-gate/violating.ru", "--shacl-gate", "enforce"]
+sweep = [["--commits", "/src/benches/fast/updates/shacl-gate/unread-20.ru"], ["--commits", "/src/benches/fast/updates/shacl-gate/new-student.ru"], ["--commits", "/src/benches/fast/updates/shacl-gate/hub-100.ru"], ["--commits", "/src/benches/fast/updates/shacl-gate/hub-10000.ru"], ["--commits", "/src/benches/fast/updates/shacl-gate/hub-150000.ru"], ["--commits", "/src/benches/fast/updates/shacl-gate/new-subclass.ru"], ["--commits", "/src/benches/fast/updates/shacl-gate/unread-20.ru", "--shapes", "/src/benches/fast/shapes/gate-closed.ttl"]]
+repeat = 3
+metric = "commits.p50_ms"
+# The proof: every commit checked, the violating update refused at its student, and the data conforming still (README.md, `gate.proof`).
+check = { "gate.proof" = "held", "commits.commits" = 20, "shacl.results" = 0 }
+pinned = "gate.proof: Jena 6.3.0's validator, given the data, shapes and commits, finds the same: conforming after the commits, and after the violating update not, at the same student"
+route = {}
+cap_gb = 4
+systems = []
+est_min = 2
+
+[[case]]
 name = "shacl-lubm"
 area = "service"
 what = "SHACL Core and SHACL-SPARQL over LUBM 10's asserted data"

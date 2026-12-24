@@ -902,8 +902,7 @@ impl<R: RunReference> IndexVersion<R> {
             let perm = run.permutation(adapted.permutation);
             let (start, end) = perm.range(&adapted.low, &adapted.high);
             let mut kept = Ok(());
-            perm.keys.groups(start, end, position, |value, i, j| {
-                let count = (j - i) as i64 - 2 * perm.tombstones_in(i, j) as i64;
+            perm.signed_groups(start, end, position, |value, count| {
                 if count > above && kept.is_ok() {
                     kept = out.push((value, count));
                 }
@@ -982,8 +981,7 @@ impl<R: RunReference> IndexVersion<R> {
                         out: &mut ChargedVec<(u64, i64), &'b Budget>|
              -> Result<(), BudgetExceeded> {
                 let mut refused = None;
-                perm.keys.groups(start, end, position, |value, i, j| {
-                    let count = (j - i) as i64 - 2 * perm.tombstones_in(i, j) as i64;
+                perm.signed_groups(start, end, position, |value, count| {
                     if let Err(group) = out.push_within((value, count)) {
                         grow_then_push(out, group, &mut refused);
                     }
@@ -1026,16 +1024,14 @@ impl<R: RunReference> IndexVersion<R> {
                 let mut block = slots[at].lock().unwrap_or_else(|p| p.into_inner());
                 let block: &mut [(u64, i64)] = &mut block;
                 let (mut len, mut own, mut refusal) = (0, ChargedVec::new(part.budget()), None);
-                perm.keys
-                    .groups(cuts[at], cuts[at + 1], position, |value, i, j| {
-                        let count = (j - i) as i64 - 2 * perm.tombstones_in(i, j) as i64;
-                        if let Some(slot) = block.get_mut(len) {
-                            *slot = (value, count);
-                            len += 1;
-                        } else if let Err(group) = own.push_within((value, count)) {
-                            overflow_then_push(&mut own, block, group, &mut refusal);
-                        }
-                    });
+                perm.signed_groups(cuts[at], cuts[at + 1], position, |value, count| {
+                    if let Some(slot) = block.get_mut(len) {
+                        *slot = (value, count);
+                        len += 1;
+                    } else if let Err(group) = own.push_within((value, count)) {
+                        overflow_then_push(&mut own, block, group, &mut refusal);
+                    }
+                });
                 if let Some(error) = refusal {
                     return Err(PartStop::Refused(error));
                 }
