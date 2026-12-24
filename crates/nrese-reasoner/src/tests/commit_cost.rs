@@ -309,10 +309,10 @@ fn a_delete_reads_only_its_own_part_of_a_transitive_property() {
 }
 
 /// Deleting the middle edge of one chain takes a quarter of the chain's squared length in
-/// pairs, and reads in proportion: each node is asked once for the pairs it has, not once for
-/// each pair it loses. Twice the chain is four times the pairs, and so of the facts read.
+/// pairs, and reads in proportion: a round asks each node once for the pairs it has, not once
+/// for each pair it loses. Twice the chain is four times the pairs, and so of the facts read.
 #[test]
-fn a_delete_reads_in_proportion_to_the_pairs_it_takes() {
+fn a_delete_from_the_middle_of_a_chain_reads_in_proportion_to_the_pairs_it_takes() {
     let [short, long] = [20, 40].map(|edges| {
         let middle = edges / 2;
         let deleted = format!("ex:c0n{} rdfs:q ex:c0n{middle}", middle - 1);
@@ -365,7 +365,9 @@ fn edges_deleted_and_inserted_at_once_keep_a_transitive_property_closed() {
             &removed,
         );
         let lost = |t: &Triple| expected.binary_search(t).is_err() && !added.contains(t);
-        both += usize::from(!added.is_empty() && before.iter().any(lost));
+        let gained = added.iter().any(|t| before.binary_search(t).is_err());
+        let p = load(&mut vocabulary, "ex:x rdfs:p ex:x")[0][1];
+        both += usize::from(gained && before.iter().any(|t| t[1] == p && lost(t)));
         assert_eq!(
             maintained, expected,
             "case {case}: {edges:?} without {deleted:?}, with {inserted:?}"
