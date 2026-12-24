@@ -729,3 +729,79 @@ fn a_linked_repository_is_held_and_its_delete_leaves_its_files() {
     assert!(!before.is_empty());
     assert_eq!(files(&target), before, "the linked-to directory's files");
 }
+
+/// Spec (`docs/ops/http-api.md`): a repository that was removed is gone, whatever still ran on it
+/// as its DELETE was answered: no directory of its name is left, also after the next start, which
+/// knows none. An image and an import fail and publish nothing; the planner's statistics aren't
+/// kept. On Windows the open store keeps the directory until the next start removes it, so there
+/// they may end as on a repository that stays.
+#[test]
+fn what_still_runs_on_a_removed_repository_makes_no_directory() {
+    type Late = fn(&crate::StoreService, &Path) -> bool;
+    /// Whether an import of a hundred statements and then `line` fails.
+    fn import(store: &crate::StoreService, files: &Path, line: &str) -> bool {
+        let file = files.join("late.nt");
+        let statements = (0..100).map(|n| format!("<urn:s{n}> <urn:p> <urn:o{n}> .\n"));
+        std::fs::write(&file, statements.collect::<String>() + line).unwrap();
+        let request = crate::BulkLoadRequest {
+            files: vec![file],
+            replace: true,
+            graph: crate::GraphTarget::DefaultGraph,
+            invalid: None,
+        };
+        store.bulk_load(&request).is_err()
+    }
+    // What each does, whether its load spills, and whether it fails.
+    let late: [(&str, u64, Late); 4] = [
+        ("an image", 0, |store, _| {
+            let backups = store.config().data_dir.join("backups");
+            store.backup_image(&backups.join("films-1")).is_err()
+        }),
+        ("an import with a bad statement", 0, |store, files| {
+            import(store, files, "<urn:s> <urn:p> .\n")
+        }),
+        ("an import that spills", 384, |store, files| {
+            import(store, files, "")
+        }),
+        ("the planner's statistics", 0, |store, _| {
+            store.prepare_statistics();
+            true
+        }),
+    ];
+    let mut wrong = Vec::new();
+    for (what, spills_from, run) in late {
+        let [dir, files] = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let place = dir.path().join("repositories").join("films");
+        {
+            let store = crate::StoreService::new(crate::StoreConfig {
+                bulk_load_memory_bytes: spills_from,
+                ..crate::StoreConfig::on_disk(dir.path())
+            })
+            .unwrap();
+            let reasoner = nrese_reasoner::ReasonerConfig::default();
+            let reasoner = nrese_reasoner::ReasonerService::new(reasoner);
+            let catalog = Catalog::open(store, reasoner).unwrap();
+            with_statement(&catalog, "films");
+            let films = Arc::clone(catalog.get("films").unwrap().pipeline.read().store());
+            let revision = films.current_revision();
+            catalog.delete("films").unwrap();
+            let failed = run(&films, files.path());
+            if !cfg!(windows) {
+                if !failed || films.current_revision() != revision {
+                    wrong.push(format!("{what}: ended as if the repository were there"));
+                }
+                if place.exists() {
+                    wrong.push(format!("{what}: its directory is there"));
+                }
+            }
+        }
+        let catalog = on_disk(dir.path());
+        if catalog.get("films").is_some() || catalog.unavailable("films").is_some() {
+            wrong.push(format!("{what}: the next start knows it"));
+        }
+        if place.exists() {
+            wrong.push(format!("{what}: its directory is there after the start"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
