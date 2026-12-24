@@ -805,3 +805,69 @@ fn what_still_runs_on_a_removed_repository_makes_no_directory() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// Spec (`docs/ops/backups.md`): a restore into a repository's directory comes after the removal of
+/// its name is finished: beside a mark of it, this version's, an earlier one's or an entry that is
+/// none, either way of restoring is refused with the mark's path, and nothing is made. Once the
+/// mark is gone the restore goes through, and the next start serves what it holds.
+#[test]
+fn a_restore_comes_after_the_removal_of_its_name() {
+    type Restore = fn(&Path, &Path) -> crate::StoreResult<()>;
+    type Mark = fn(&Path, &str) -> std::path::PathBuf;
+    let restores: [(&str, Restore); 2] = [
+        ("an image", |backup, target| {
+            crate::restore_image(backup, target).map(drop)
+        }),
+        ("an image and its log", |backup, target| {
+            crate::restore_until(backup, target, &[], None, None).map(drop)
+        }),
+    ];
+    let marks: [(Mark, &str); 3] = [(mark_path, ""), (mark_path, "not empty"), (held_path, "")];
+    let backup = tempfile::tempdir().unwrap();
+    {
+        let source = tempfile::tempdir().unwrap();
+        let catalog = on_disk(source.path());
+        with_statement(&catalog, "films");
+        let films = Arc::clone(catalog.get("films").unwrap().pipeline.read().store());
+        films.backup_image(backup.path()).unwrap();
+    }
+    let mut wrong = Vec::new();
+    for (what, restore) in restores {
+        for (mark, held) in marks {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("repositories");
+            drop(on_disk(dir.path()));
+            std::fs::create_dir_all(&root).unwrap();
+            let (mark, target) = (mark(&root, "films"), root.join("films"));
+            std::fs::write(&mark, held).unwrap();
+            let case = format!("{what} beside {} of {held:?}", mark.display());
+            match restore(backup.path(), &target) {
+                Ok(()) => {
+                    wrong.push(format!("{case}: restored"));
+                    continue;
+                }
+                Err(error) if !error.to_string().contains(&mark.display().to_string()) => {
+                    wrong.push(format!("{case}: {error}"));
+                }
+                Err(_) => {}
+            }
+            let left: Vec<_> = (std::fs::read_dir(&root).unwrap())
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            if left != [mark.clone()] || std::fs::read_to_string(&mark).unwrap() != held {
+                wrong.push(format!("{case}: changed: {left:?}"));
+            }
+            std::fs::remove_file(&mark).unwrap();
+            restore(backup.path(), &target).unwrap_or_else(|error| panic!("{case}: {error}"));
+            let catalog = on_disk(dir.path());
+            let served = catalog.get("films").map(|films| {
+                let store = Arc::clone(films.pipeline.read().store());
+                store.engine().stats().quads
+            });
+            if served != Some(1) {
+                wrong.push(format!("{case}: then served {served:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
