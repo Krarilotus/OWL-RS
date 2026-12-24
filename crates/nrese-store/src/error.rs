@@ -157,7 +157,7 @@ pub enum StoreError {
     ExplanationNeedsEveryGraph,
     /// A query's memory refusal as a reader of some graphs is told it
     /// (`Self::without_amounts`): the limit, not the bytes held and asked for. Its view's
-    /// refusal, no limit either (`None`, `shared`: `crate::support::Reading::committed`).
+    /// refusal, no limit either (`None`, `shared`: `crate::scopes::Layer::committed`).
     #[error(
         "{}{} (what the query held and asked for is not reported to a reader of some graphs)",
         memory_refusal(.shared),
@@ -237,7 +237,7 @@ impl StoreError {
             }
             Some(QueryEvaluationError::MemoryLimit(_)) => Some(told),
             // A view's refusal, which an update's `WHERE` carries as its dataset's failure
-            // (`crate::support::as_evaluation`): told as it is.
+            // (`crate::scopes::as_evaluation`): told as it is.
             Some(QueryEvaluationError::Dataset(error)) => match error.downcast_ref::<Self>() {
                 Some(&Self::MemoryLimitWithoutAmounts { limit, shared }) => Some((limit, shared)),
                 _ => None,
@@ -266,7 +266,7 @@ impl StoreError {
 
     /// The process's memory stop ([`Self::ProcessMemoryLimit`], [`Self::MemoryUnreadable`])
     /// this error is, or the one an update's `WHERE` met, which its evaluation carries as
-    /// its dataset's failure (`crate::support::as_evaluation`); `None` for any other error.
+    /// its dataset's failure (`crate::scopes::as_evaluation`); `None` for any other error.
     pub fn process_memory_stop(&self) -> Option<&Self> {
         let stop = match self.evaluation() {
             Some(QueryEvaluationError::Dataset(error)) => error.downcast_ref::<Self>()?,

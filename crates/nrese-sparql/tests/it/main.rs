@@ -3,6 +3,7 @@
 
 mod access_tests;
 mod big_integer_tests;
+mod bnode_label_tests;
 mod calendar_tests;
 mod date_time_range_tests;
 mod depth_tests;

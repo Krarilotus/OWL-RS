@@ -650,7 +650,7 @@ impl<'d> Context<'d> {
                     for r in index.candidates(l) {
                         if let Some(merged) = merge_solutions(l, r) {
                             let keep = match expression {
-                                Some(e) => self.test(e, &merged, graph, outer, 0)?,
+                                Some(e) => self.test(e, &merged, graph, outer)?,
                                 None => true,
                             };
                             if keep {
@@ -667,8 +667,8 @@ impl<'d> Context<'d> {
             }
             GraphPattern::Filter { expr, inner } => {
                 let mut out = Vec::new();
-                for (i, s) in self.eval(inner, graph, outer)?.into_iter().enumerate() {
-                    if self.test(expr, &s, graph, outer, i as u64)? {
+                for s in self.eval(inner, graph, outer)? {
+                    if self.test(expr, &s, graph, outer)? {
                         out.push(s);
                     }
                 }
@@ -715,11 +715,12 @@ impl<'d> Context<'d> {
             // Each binding as an `Extend` of its own, from the first.
             GraphPattern::Extend { inner, bindings } => {
                 let mut out = self.eval(inner, graph, outer)?;
+                let first = self.evaluator.number(out.len());
                 for (variable, expression) in bindings {
                     for (i, s) in out.iter_mut().enumerate() {
                         if !s.contains_key(variable)
                             && let Some(value) =
-                                self.value(expression, s, graph, outer, i as u64)?
+                                self.value(expression, s, graph, outer, first + i as u64)?
                         {
                             s.insert(variable.clone(), value);
                         }
@@ -760,11 +761,11 @@ impl<'d> Context<'d> {
             GraphPattern::OrderBy { inner, expression } => {
                 let solutions = self.eval(inner, graph, outer)?;
                 let mut keyed = Vec::with_capacity(solutions.len());
-                for (i, s) in solutions.into_iter().enumerate() {
+                for s in solutions {
                     let mut keys = Vec::new();
                     for key in expression {
                         let (OrderExpression::Asc(e) | OrderExpression::Desc(e)) = key;
-                        keys.push(self.value(e, &s, graph, outer, i as u64)?);
+                        keys.push(self.value(e, &s, graph, outer, 0)?);
                     }
                     keyed.push((keys, s));
                 }
@@ -854,13 +855,10 @@ impl<'d> Context<'d> {
         solution: &Solution,
         graph: &Graph,
         outer: &Solution,
-        index: u64,
     ) -> Result<bool, QueryEvaluationError> {
         let resolved = self.resolve_exists(expression, solution, graph, outer)?;
         let binding = |v: &Variable| solution.get(v).or_else(|| outer.get(v)).cloned();
-        Ok(self
-            .evaluator
-            .in_solution(index, || self.evaluator.filter(&resolved, &binding)))
+        Ok(self.evaluator.filter(&resolved, &binding))
     }
 
     /// `expression` with each `EXISTS { p }` replaced by its value for `solution`: `p`
@@ -953,8 +951,9 @@ impl<'d> Context<'d> {
                     result.insert(v.clone(), value);
                 }
             }
+            let first = self.evaluator.number(members.len());
             for (target, aggregate) in aggregates {
-                if let Some(value) = self.aggregate(aggregate, &members, graph, outer)? {
+                if let Some(value) = self.aggregate(aggregate, &members, graph, outer, first)? {
                     result.insert(target.clone(), value);
                 }
             }
@@ -969,6 +968,7 @@ impl<'d> Context<'d> {
         members: &[Solution],
         graph: &Graph,
         outer: &Solution,
+        first: u64,
     ) -> Result<Option<Term>, QueryEvaluationError> {
         let integer = |n: usize| Some(Literal::from(n as i64).into());
         match aggregate {
@@ -992,7 +992,7 @@ impl<'d> Context<'d> {
             } => {
                 let mut values = Vec::with_capacity(members.len());
                 for (i, m) in members.iter().enumerate() {
-                    values.push(self.value(expr, m, graph, outer, i as u64)?);
+                    values.push(self.value(expr, m, graph, outer, first + i as u64)?);
                 }
                 // SPARQL 1.1 §18.5.1.4: Avg(M) = "0"^^xsd:integer whenever Count(M) = 0,
                 // including when every row evaluated to an error.
