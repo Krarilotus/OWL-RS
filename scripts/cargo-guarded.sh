@@ -457,12 +457,11 @@ guard_notices() {
 }
 started=$EPOCHSECONDS
 # A run of tests says how many ran, and fails on none (scripts/tests-ran.sh, a pipe: a terminal's colours asked for).
-run=(cargo) args="$* "
-case " ${args#+* }" in
-  *" --no-run "* | *" -- "*"--list "*) ;;
-  " test "* | " nextest run "* | " miri test "*) run=(bash "$ROOT/scripts/tests-ran.sh" cargo)
-    [ ! -t 1 ] || [ -n "${NO_COLOR:-}" ] || export CARGO_TERM_COLOR="${CARGO_TERM_COLOR:-always}" ;;
-esac
+run=(cargo) args=" $* "
+if [[ "${args%% -- *} " =~ \ (test|nextest\ (.*\ )?run)\  && ! $args =~ \ (--no-run|--\ (.*\ )?--list)\  ]]; then
+  run=(bash "$ROOT/scripts/tests-ran.sh" cargo)
+  [ ! -t 1 ] || [ -n "${NO_COLOR:-}" ] || export CARGO_TERM_COLOR="${CARGO_TERM_COLOR:-always}"
+fi
 set +e
 if command -v nice >/dev/null 2>&1; then
   nice -n 15 "${run[@]}" "$@"

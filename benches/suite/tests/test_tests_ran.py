@@ -3,6 +3,7 @@
 import re
 import shutil
 import subprocess
+import time
 import unittest
 
 import isolation
@@ -49,18 +50,24 @@ class TestsRan(unittest.TestCase):
             self.assertEqual(run.stdout.readline(), "on\n", "SPEC live")
             self.assertIn("last words", run.stdout.read(), "SPEC a stop reaches the command")
 
-    def test_a_process_left_behind_and_a_sed_it_cannot_use_have_an_end_of_their_own(self):
-        # Spec: the run ends 10 s after its command at the latest, exit and count kept; without GNU sed none starts.
-        for sed, command, want, said in (("", f"printf '{LIBTEST.format(1, 1, 0, 0)}'; sleep 90 & exit 75", 75, "TESTS RUN: 2 (0 left out)"),
+    def test_it_ends_with_its_command_and_not_before_its_reader(self):
+        # Spec: a process left behind holds nothing up; without GNU sed none starts; a reader's pause cuts nothing (its log fits the pipes).
+        for sed, command, want, said in (("", f"printf '{LIBTEST.format(1, 1, 0, 0)[:-1]}'; sleep 90 & exit 75", 75, "TESTS RUN: 2 (0 left out)"),
                                          ("sed() { echo BSD; }; export -f sed;", "echo ran", 4, "tests-ran.sh: it needs GNU")):
-            done = subprocess.run([RUN[0], "-c", sed + ' exec "$@"', "run", *RUN, command], capture_output=True, encoding="utf-8", timeout=60)
+            done = subprocess.run([RUN[0], "-c", sed + ' exec "$@"', "run", *RUN, command], capture_output=True, encoding="utf-8", timeout=9)
             self.assertEqual((done.returncode, done.stdout[-26:-1] or done.stderr[:26]), (want, said), f"SPEC {done}")
+        with subprocess.Popen([*RUN, f"seq 45000; printf '{LIBTEST.format(1, 0, 0, 0)}no end'"], stdout=subprocess.PIPE, encoding="utf-8") as run:
+            time.sleep(12)
+            lines = run.stdout.read().splitlines()
+        self.assertEqual((run.returncode, len(lines), lines[-2:]), (0, 45003, ["no end", "TESTS RUN: 1 (0 left out)"]), "SPEC a pause")
 
     def test_no_script_or_workflow_runs_rust_tests_past_it(self):
         # Spec: they go through scripts/cargo-guarded.sh, which counts, or this script; a build alone runs none, an
         # echo may quote the call. benches/count/job.sh is still to change: then it goes from here.
-        words = r"(?: [+-]\S+(?: \w\S*)??)*?"
-        run = re.compile(rf"(?<!tests-ran\.sh )\bcargo{words}(?: miri)?{words} (?:t|test|nextest{words} (?:r|run))(?=\s|$)(?![^;&|]*--no-run)")
+        words = r"(?: +[+-]\S+(?: +[^-\s]\S*)??)*?"
+        run = re.compile(rf"(?<!tests-ran\.sh )\bcargo{words}(?: +miri)?{words} +(?:t|test|nextest{words} +(?:r|run))(?![\w-])(?![^;&|]*--no-run)")
+        for call in ("cargo test;", "(cargo test)", "$(cargo test)", 'bash -c "cargo test"', "cargo test|tee", 'cargo -p "$x" test', "cargo t", "cargo nextest --profile x r"):
+            self.assertRegex(call, run, "SPEC seen")
         past = [p.relative_to(isolation.ROOT).as_posix() for read in READS for p in isolation.ROOT.glob(read)
                 for line in p.read_text(encoding="utf-8").replace("\\\n", " ").splitlines() if not line.lstrip().startswith("#")
                 for m in run.finditer(line) if not re.search(r'echo "[^"]*$', line[:m.start()])]
