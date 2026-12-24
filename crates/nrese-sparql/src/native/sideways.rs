@@ -190,17 +190,31 @@ pub(super) fn calls_required_service(pattern: &GraphPattern) -> bool {
     found.is_some()
 }
 
+/// What a query's projection and LIMIT stand around: the plainest is triple patterns alone.
+pub(super) fn root(mut pattern: &GraphPattern) -> &GraphPattern {
+    while let GraphPattern::Project { inner, .. } | GraphPattern::Slice { inner, .. } = pattern {
+        pattern = inner;
+    }
+    pattern
+}
+
 /// Of a query's whole pattern: whether it calls an endpoint without `SILENT` anywhere, one a
 /// variable names too, and whether an OPTIONAL holds a call that isn't its whole right side. A
 /// query without a call is walked once.
-pub(super) fn calls(pattern: &GraphPattern) -> (bool, bool) {
-    let mut any = false;
-    let required = pattern.find_local(|node| match node {
-        Node::Pattern(GraphPattern::Service { name, silent, .. }) => {
+/// And whether it draws a value anywhere ([`pushdown::draw`]), in what an endpoint is sent too.
+pub(super) fn calls(pattern: &GraphPattern) -> (bool, bool, bool) {
+    if matches!(root(pattern), GraphPattern::Bgp { .. }) {
+        return (false, false, false);
+    }
+    let (mut any, mut required, mut draws) = (false, false, false);
+    pattern.find_local(|node| {
+        draws |= pushdown::draw(node);
+        if let Node::Pattern(service @ GraphPattern::Service { name, silent, .. }) = node {
             any = true;
-            (!silent && !super::vectors::is_search(name)).then_some(())
+            required |= !silent && !super::vectors::is_search(name);
+            draws = draws || service.find(&mut pushdown::draw);
         }
-        _ => None,
+        (required && draws).then_some(())
     });
     let is_call = |node: Node<'_>| matches!(node, Node::Pattern(GraphPattern::Service { .. }));
     let grouped = any
@@ -210,7 +224,7 @@ pub(super) fn calls(pattern: &GraphPattern) -> (bool, bool) {
             }
             _ => false,
         });
-    (required.is_some(), grouped)
+    (required, grouped, draws)
 }
 
 /// Whether the seed may go inside a part that reads `read` and whose own pattern

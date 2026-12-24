@@ -122,6 +122,7 @@ pub struct StoreService {
     /// What a classification answers outside OWL 2 DL ([`crate::DlConfig::outside_profile`],
     /// or the repository's own, [`Self::set_outside_profile`]).
     outside_profile: std::sync::Arc<std::sync::RwLock<crate::OutsideProfile>>,
+    role: crate::StoreRole,
     /// The latest full materialisation's report (startup, load, ruleset change).
     last_materialisation:
         std::sync::Arc<std::sync::Mutex<Option<crate::reasoning::MaterialisationReport>>>,
@@ -883,6 +884,7 @@ impl StoreService {
             lists: Default::default(),
             ql_mode: std::sync::Arc::new(std::sync::RwLock::new(ql_mode)),
             outside_profile: std::sync::Arc::new(std::sync::RwLock::new(outside_profile)),
+            role,
             last_materialisation: std::sync::Arc::default(),
             shapes_deferred: Default::default(),
             #[cfg(feature = "fault-points")]
@@ -1643,7 +1645,7 @@ impl StoreService {
     }
 
     /// What the inferred stack is exact for, as the current version's record says
-    /// ([`Certificate::exact`]); `None` if unknown (never materialised, or a write that didn't
+    /// (`Certificate::exact`); `None` if unknown (never materialised, or a write that didn't
     /// maintain the inferences), and for a commit in quarantine until its revalidation's
     /// rebuild assesses the version (held, not assessed): the next commit rebuilds first.
     pub fn reasoning_state(&self) -> Option<crate::ReasoningState> {
@@ -1658,11 +1660,11 @@ impl StoreService {
     }
 
     /// Whether the data is consistent, starting from the current version's rules assessment
-    /// ([`Certificate::assessment`]; see [`crate::reasoning_state`] for the quarantine this
+    /// (`Certificate::assessment`; see [`crate::reasoning_state`] for the quarantine this
     /// reports). `Unknown` on a replica, and where no record the rules registered checked
     /// assessed the version. Under `owl2-dl` or `owl2-ql`, also for no clash where the version
     /// holds an ill-typed literal, which OWL 2 doesn't admit, or the search for one, on this
-    /// first need, stopped ([`Certificate::ill_typed`]). A clean OWL 2 QL assessment
+    /// first need, stopped (`Certificate::ill_typed`). A clean OWL 2 QL assessment
     /// remains undecided until a consistency check can decide it.
     pub fn consistency(&self) -> crate::ConsistencyStatus {
         let snapshot = self.engine.snapshot();
@@ -1717,6 +1719,42 @@ impl StoreService {
         (claim.consistency(), report, quarantined)
     }
 
+    /// Tells at the start of `repository` that it is in quarantine, unless a rebuild since the
+    /// store's open has.
+    pub(crate) fn log_quarantine(&self, repository: &str) {
+        let snapshot = self.engine.snapshot();
+        if self.last_materialisation().is_none() && self.is_quarantined_in(&snapshot) {
+            self.tell_quarantine(&snapshot, Some(repository), None);
+        }
+    }
+
+    /// The one line that tells the quarantine of `snapshot`'s version, and why.
+    fn tell_quarantine(
+        &self,
+        snapshot: &Snapshot,
+        repository: Option<&str>,
+        at_least: Option<bool>,
+    ) {
+        let Some(state) = Self::reasoning_state_at(snapshot) else {
+            return;
+        };
+        let ql = PublicationBasis::ql_at(snapshot).filter(|ql| self.ql_quarantines(ql.status()));
+        let causes = ql.map(|ql| &ql.report().causes);
+        let (ruleset, violations) = (&state.ruleset, state.violations);
+        let text = match ql.map_or(state.consistency(), |ql| ql.status()) {
+            crate::ConsistencyStatus::Undecided { why, .. } => why.text(violations),
+            _ => "the data is inconsistent".to_owned(),
+        };
+        tracing::error!(
+            repository,
+            ruleset,
+            violations,
+            violations_at_least = at_least,
+            ?causes,
+            "{text}; the store is in quarantine until it is repaired"
+        );
+    }
+
     fn disposition_at(
         &self,
         snapshot: &Snapshot,
@@ -1745,7 +1783,6 @@ impl StoreService {
     }
 
     fn quarantined_at(&self, snapshot: &Snapshot, claim: &Claim) -> bool {
-        use crate::ConsistencyStatus::{Inconsistent, Undecided};
         let held = Certificate::assessment(snapshot, self.config.replica).held;
         if claim.ql_report().is_none() {
             return held;
@@ -1755,11 +1792,14 @@ impl StoreService {
                 .is_some_and(|record| record.state.ruleset.contains("+custom:"));
         rule_held
             || PublicationBasis::of(snapshot).is_some_and(|basis| basis.ql_held)
-            || match claim.consistency() {
-                Inconsistent { .. } => true,
-                Undecided { .. } => self.dispose(Route::Published) == Disposition::Quarantined,
-                _ => false,
-            }
+            || self.ql_quarantines(claim.consistency())
+    }
+
+    /// Whether an OWL 2 QL assessment that ends in `status` quarantines what it is of.
+    fn ql_quarantines(&self, status: crate::ConsistencyStatus) -> bool {
+        let undecided = matches!(status, crate::ConsistencyStatus::Undecided { .. });
+        matches!(status, crate::ConsistencyStatus::Inconsistent { .. })
+            || undecided && self.dispose(Route::Published) == Disposition::Quarantined
     }
 
     fn ql_constructs(snapshot: &Snapshot) -> Option<Vec<UndecidedConstruct>> {
@@ -1806,12 +1846,15 @@ impl StoreService {
     /// version's record holds a rules clash, or the consistency policy quarantines its
     /// undecided OWL 2 QL verdict.
     pub fn is_quarantined(&self) -> bool {
-        let snapshot = self.engine.snapshot();
-        if PublicationBasis::ql_at(&snapshot).is_none() {
-            return Certificate::assessment(&snapshot, self.config.replica).held;
+        self.is_quarantined_in(&self.engine.snapshot())
+    }
+
+    fn is_quarantined_in(&self, snapshot: &Snapshot) -> bool {
+        if PublicationBasis::ql_at(snapshot).is_none() {
+            return Certificate::assessment(snapshot, self.config.replica).held;
         }
-        let claim = self.assess(Revision::Committed(&snapshot), Evidence::Publication(None));
-        self.quarantined_at(&snapshot, &claim)
+        let claim = self.assess(Revision::Committed(snapshot), Evidence::Publication(None));
+        self.quarantined_at(snapshot, &claim)
     }
 
     /// The answer and metadata for repository information, from a single held publication.
@@ -2799,7 +2842,7 @@ impl StoreService {
     /// sound, complete only for what it derives, never certain answers under OWL 2 DL. Under
     /// `owl2-dl`, the rules' closure without the bounds, the inferred statements alone or every
     /// statement (`Self::dl_mode`): sound only, unsound where a missing row can make a returned one
-    /// wrong (`NOT EXISTS`, …: [`crate::dl::query::certify_closure`]). As `prepared`'s reader is
+    /// wrong (`NOT EXISTS`, …: `crate::dl::query::certify_closure`). As `prepared`'s reader is
     /// told it (`status_for_its_reader`), but where reasoning is on a reader by support is told
     /// `not-certified` whatever its read tells: its status is its view's, known only as the read
     /// runs. The read's status is the authority; `not-certified` here says nothing of the data.
@@ -4488,7 +4531,6 @@ impl StoreService {
         let consistency = self
             .assess(Revision::Committed(&published), Evidence::Publication(None))
             .consistency_report();
-        drop(published);
         nrese_exec::heap::phase("store: done");
         nrese_engine::memory::release_all();
         #[cfg(test)]
@@ -4501,17 +4543,16 @@ impl StoreService {
             })?;
         self.engine.notify_publication();
         drop(finished);
-        if let Some(why) = undecided {
-            let text = why.text(violations);
-            tracing::error!(ruleset = %rules.name(), violations_at_least, "{text}; the store is in quarantine until it is repaired");
-        } else if violations > 0 {
-            tracing::error!(
-                ruleset = %rules.name(),
-                violations,
-                violations_at_least,
-                "the data is inconsistent: the store is in quarantine until it is repaired"
-            );
+        #[cfg(test)]
+        hooks::run(&hooks::AFTER_REBUILD);
+        // Of what this rebuild published. As `quarantined_at` has it once the rules are
+        // registered, which a change of them does only after its rebuild.
+        let by_ql = PublicationBasis::ql_at(&published).map(|ql| self.ql_quarantines(ql.status()));
+        let by_rules = violations > 0 && (by_ql.is_none() || rules.user().is_some());
+        if self.role == crate::StoreRole::Repository && (by_rules || by_ql == Some(true)) {
+            self.tell_quarantine(&published, None, Some(violations_at_least));
         }
+        drop(published);
         tracing::info!(
             ruleset = %rules.name(),
             revision = summary.revision,
@@ -4864,6 +4905,8 @@ pub(crate) mod hooks {
         pub(crate) static AFTER_QL_MEMORY_RELEASE: Hook = const { RefCell::new(None) };
         /// A rematerialisation has published its inferences and is about to certify them.
         pub(crate) static AFTER_PUBLICATION: Hook = const { RefCell::new(None) };
+        /// A rematerialisation has let the writer slot go and is about to say what it found.
+        pub(crate) static AFTER_REBUILD: Hook = const { RefCell::new(None) };
         /// A write has published and is about to return or refresh its shapes count.
         pub(crate) static AFTER_WRITE_PUBLICATION: Hook = const { RefCell::new(None) };
         /// A replica's log apply has passed a record's stop check and is about to publish it.
