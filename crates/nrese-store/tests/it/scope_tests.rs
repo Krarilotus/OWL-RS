@@ -996,7 +996,7 @@ fn a_refused_pending_change_tells_a_reader_of_some_graphs_the_limit_it_ran_under
 
     let store = store_with_hidden(1, 64 * KIB);
     let add = || {
-        let statements = (0..5_000).map(|i| format!("<urn:s{i}> <urn:p> {i} .\n"));
+        let statements = (0..5_000).map(|i| format!("<urn:s{i}> <urn:p> <urn:o{i}> .\n"));
         StatementOp::Add {
             data: nrese_store::RdfPayload {
                 payload: statements.collect::<String>().into_bytes().into(),
