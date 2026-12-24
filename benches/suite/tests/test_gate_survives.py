@@ -149,6 +149,17 @@ class Survives(fixture.Repo):
                     code, said = self.call(tier)
                     self.assertEqual((code, len(self.sent()), len(self.passes())), (0, 1, 1), f"SPEC left\n{said}")
 
+    def test_a_job_taken_up_and_then_lost_with_its_host_says_so_last(self):
+        # Spec (24 Dec 2026): the call that took it up has no job of its own to ask the fleet about, so it advises no
+        # host, and the next call submits the job again.
+        job = self.left(tier="windows")
+        self.stands(job, "failed", cause="host-lost")
+        code, said = self.followed(job, tier="windows", NRESE_FLEET_SILENT_S="1")
+        self.assertEqual((code, said.strip().splitlines()[-1], len(self.sent())),
+                         (75, "shared-host was lost while it ran: the next call submits it again", 1), f"SPEC lost-taken-up\n{said}")
+        self.call("windows", kill="status gate-2")
+        self.assertEqual(len(self.sent()), 2, "SPEC lost-taken-up: the next call")
+
     def test_a_job_noted_and_never_submitted_is_submitted(self):
         self.call(kill="submit")
         self.assertTrue((self.repo / ".git" / "nrese-gate-submitted").exists(), "SPEC noted-first")

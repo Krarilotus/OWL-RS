@@ -206,21 +206,31 @@ take_up() {
   return 1
 }
 
-# elsewhere: where this call's job was lost with its host, WHERE says which others the fleet would run it on (its check
-# of the same job, under another id and held to no host).
+# elsewhere: where this call's Windows job was lost with its host, WHERE says which others the fleet would run it on (its
+# check of the same job, under another id and held to no host). A lost Linux job the fleet queues again itself, and a
+# confirming run (rechecks) is no first call's to repeat.
 elsewhere() {
-  local others
+  [ "$os" = windows ] && [ -z "$rechecks" ] || return 0
   [ "$(timeout --kill-after=10 60 "$fleet_bin" results "$fleet_id" --json 2> /dev/null | fleet_field result.cause)" = host-lost ] || return 0
+  # One taken up from an earlier call: this one has no job file of its own to ask with.
+  [ -s "$job" ] || { echo "$fleet_host was lost while it ran: the next call submits it again" > "$where"; return; }
   sed -i 's/^id = "\(.*\)"$/id = "\1-again"/; /^hosts = /d' "$job"
-  others=$(timeout --kill-after=10 60 "$fleet_bin" check "$job" --json 2> /dev/null | python -c '
+  timeout --kill-after=10 60 "$fleet_bin" check "$job" --json 2> /dev/null | python -c '
 import json, sys
-print(*[h["host"] for h in json.load(sys.stdin)["jobs"][0]["hosts"] if h["verdict"] != "never" and h["host"] != sys.argv[1]])' \
-    "$fleet_host" 2> /dev/null | tr -d '\r')
-  if [ -n "$others" ]; then
-    echo "$fleet_host was lost while it ran: call again with NRESE_GATE_HOSTS='$others'"
-  else
-    echo "$fleet_host was lost while it ran, and the fleet has no other host for it now"
-  fi > "$where"
+lost, said = sys.argv[1], sys.argv[1] + " was lost while it ran"
+try:
+    hosts = [h for h in json.load(sys.stdin)["jobs"][0]["hosts"] if h["verdict"] != "never" and h["host"] != lost]
+except (ValueError, LookupError, TypeError):
+    sys.exit(print(said + "; the fleet didn\x27t say where else it can run"))
+why = lambda h: h.get("reason_typed") or {}
+closed = [h["host"] for h in hosts if why(h).get("rule") or why(h).get("code") == "unreachable"]
+free = " ".join(h["host"] for h in hosts if h["host"] not in closed)
+held = "closed now: " + " ".join(closed)
+if free:
+    print(said + ": call again with NRESE_GATE_HOSTS=\x27" + free + "\x27" + (" (" + held + ")" if closed else ""))
+else:
+    print(said + ("; " + held + ", and no other can run it" if closed else ", and no other host of the fleet can run it"))' \
+    "$fleet_host" 2> /dev/null | tr -d '\r' > "$where"
 }
 
 # gate HOSTS: one gate job (on one of HOSTS, if any), followed to its end; sets verdict, log, host.
