@@ -111,7 +111,7 @@ A record (`QuarantinedStatement`, one JSON line):
 | field | |
 |---|---|
 | `id` | `<load>.<file>.<offset>`: unique, the same whatever the threads did |
-| `load`, `file`, `line`, `column` | the load, the file as given, where the statement starts (from 1) |
+| `load`, `file`, `line`, `column` | the load, the file as given, where the statement starts (from 1); in N-Triples and N-Quads a line ends in `\n`, `\r` or `\r\n` |
 | `reason` | the parser's message |
 | `format` | the file's format, as its extension |
 | `text` | the statement verbatim; none where the file was changed or gone before it was read back; `truncated` past `store.quarantine_text_bytes` (1 MiB), before a character that would pass it, `not_utf8` where its bytes aren't UTF-8 (then lossy) |
