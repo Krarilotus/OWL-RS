@@ -134,8 +134,9 @@ Paths in a perf-lab result: `reason.inferred`, `reason.rounds`, `reason.p50_ms`,
   makes that copy's log directory, so its figure is higher.
 - `transaction.proof`: with `--transaction`, `held` where every search in the transaction found exactly
   the documents the generator names, the published one after the rollbacks its own, and no commit came
-  beside a transaction. `transaction.walks_first`, `transaction.walks_again`: walks over all documents at
-  the first and at the next searches of a transaction, counted by the engine.
+  beside a transaction. `transaction.lists_first`, `transaction.lists_again`: the lists of the
+  transaction's documents that the engine built, by its own count: the fewest at a first search, the most
+  at the next ones. `transaction.first_p50_ms`, `transaction.again_p50_ms`: summed over the queries.
 - `log.answers`: a digest of a replayed log (`@cache-log`): every entry's rows and, of a one-row
   answer, its value. Both are reported anyway, so the check runs nothing more; the content of the
   longer answers is not in it.

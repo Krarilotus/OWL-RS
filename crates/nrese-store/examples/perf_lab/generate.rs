@@ -1268,7 +1268,7 @@ fn text(p: &Params, rng: &mut Rng, nt: &mut Nt, out: &str) -> std::io::Result<Ex
     let probes = ["w3", "w77", "w1234", "w19999"];
     let mut found = [0u64; 4];
     let mut prefixed = 0u64;
-    let mut texts = Vec::new();
+    let (changed, mut texts) = (p.get("transaction", 0) == 1, Vec::new());
     for i in 0..docs {
         let words: Vec<String> = (0..5 + rng.below(8))
             .map(|_| format!("w{}", rng.skewed(vocabulary)))
@@ -1277,15 +1277,14 @@ fn text(p: &Params, rng: &mut Rng, nt: &mut Nt, out: &str) -> std::io::Result<Ex
             found[k] += u64::from(words.iter().any(|w| w == probe));
         }
         prefixed += u64::from(words.iter().any(|w| w.starts_with("w12")));
-        nt.t(
-            &ex(format!("d{i}")),
-            &rdfs("label"),
-            &format!("\"{}\"", words.join(" ")),
-        )?;
-        texts.push(words.join(" "));
+        let text = words.join(" ");
+        nt.t(&ex(format!("d{i}")), &rdfs("label"), &format!("\"{text}\""))?;
+        if changed {
+            texts.push(text);
+        }
     }
     let mut e = Expect::new();
-    if p.get("transaction", 0) == 1 {
+    if changed {
         transaction(&texts, out)?;
     }
     for (k, probe) in probes.iter().enumerate() {
