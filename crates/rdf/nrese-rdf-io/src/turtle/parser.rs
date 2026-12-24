@@ -757,8 +757,7 @@ impl<'a, R: Read> TurtleParser<'a, R> {
     /// for a string still open there, whatever follows its quote (the document ends inside
     /// it: skipping only the quote would read the string's text as statements); when the
     /// string's end can't be read (the error then held); or when it isn't within
-    /// [`MAX_STATEMENT_TEXT`] bytes: a statement the quarantine couldn't keep, and the search
-    /// would hold the rest of the document.
+    /// [`MAX_STATEMENT_TEXT`] bytes: the search would hold the rest of the document.
     fn skip_malformed(&mut self) -> bool {
         loop {
             let data = &self.input.data()[self.input.position..];

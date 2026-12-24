@@ -45,11 +45,6 @@ const RESOLUTIONS: &str = "resolutions.jsonl";
 const PARTIAL: &str = "partial";
 /// Quarantined statements a load report names (the first in its files' order).
 pub const EXAMPLES: usize = 5;
-/// The longest text kept of one statement; a longer one is kept truncated, and marked so.
-const MAX_TEXT: u64 = nrese_rdf_io::MAX_STATEMENT_TEXT as u64;
-/// The most the contexts of one load's records take together: each record has its own copy,
-/// so a file's errors would otherwise multiply its `@context` or prefixes without end.
-const MAX_CONTEXTS: u64 = 256 << 20;
 /// Quarantined statements logged one by one (the rest are only counted).
 const LOGGED: u64 = 20;
 
@@ -99,8 +94,10 @@ pub struct QuarantinedStatement {
     /// and JSON-LD written before their text was kept have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
-    /// The text is the first `MAX_TEXT` bytes of a longer statement, or its `context` was left
-    /// out: an RDF/XML or JSON-LD one longer than that, or any past `MAX_CONTEXTS`.
+    /// The text is the first [`crate::StoreConfig::quarantine_text_bytes`] of a longer
+    /// statement, or its `context` was left out: an RDF/XML or JSON-LD one longer than that, or
+    /// any past
+    /// [`crate::StoreConfig::quarantine_context_bytes`].
     #[serde(default, skip_serializing_if = "is_false")]
     pub truncated: bool,
     /// The statement's bytes aren't UTF-8: `text` has replacement characters for them.
@@ -237,6 +234,10 @@ pub struct Readmission {
 pub struct Quarantine {
     /// `quarantine/` of the data directory; `None` in memory.
     dir: Option<PathBuf>,
+    /// [`crate::StoreConfig::quarantine_context_bytes`].
+    contexts_bound: u64,
+    /// [`crate::StoreConfig::quarantine_text_bytes`].
+    text_bound: u64,
     state: Mutex<State>,
     /// Held by a resolution from its check to its record: one per statement.
     resolving: Mutex<()>,
@@ -290,7 +291,11 @@ impl Quarantine {
     /// commit's record never made durable, lost under `OsBuffered`, or an older image under
     /// this quarantine) is open again, and taken out of the log before this returns, so that no
     /// later commit at that revision brings it back.
-    pub(crate) fn open(dir: Option<&Path>, recovered: u64) -> StoreResult<Self> {
+    pub(crate) fn open(
+        dir: Option<&Path>,
+        recovered: u64,
+        config: &crate::StoreConfig,
+    ) -> StoreResult<Self> {
         let dir = dir.map(|dir| dir.join(DIR));
         let mut state = State::default();
         if let Some(dir) = dir.as_ref().filter(|dir| dir.exists()) {
@@ -385,6 +390,8 @@ impl Quarantine {
         }
         Ok(Self {
             dir,
+            contexts_bound: config.quarantine_context_bytes,
+            text_bound: config.quarantine_text_bytes,
             state: Mutex::new(state),
             resolving: Mutex::new(()),
             unknown: std::sync::atomic::AtomicBool::new(false),
@@ -809,9 +816,6 @@ impl Quarantine {
         let (millis, sequence) = tests::CLOCK_AND_SEQUENCE
             .take()
             .unwrap_or((millis, sequence));
-        let contexts_bound = MAX_CONTEXTS;
-        #[cfg(test)]
-        let contexts_bound = tests::CONTEXTS_BOUND.take().unwrap_or(contexts_bound);
         let mut load = format!("{millis}-{sequence}");
         if self.dir.is_some() {
             // Opening the store inventories all surviving load files. The process-wide
@@ -835,7 +839,6 @@ impl Quarantine {
             },
             blank_nodes,
             count: AtomicU64::new(0),
-            contexts_bound,
             inner: Mutex::default(),
         }
     }
@@ -1033,6 +1036,18 @@ fn move_to(file: &mut File, at: &mut TextPosition, offset: u64) -> io::Result<()
     }
     at.offset = offset;
     Ok(())
+}
+
+/// Where a text of at most `longest` of `bytes` ends: there, or before the character that
+/// starts before it and ends past it. Bytes that aren't UTF-8 are no character.
+fn cut(bytes: &[u8], longest: u64) -> usize {
+    let end = longest.min(bytes.len() as u64) as usize;
+    let crosses = |&at: &usize| {
+        let valid = bytes[at..].utf8_chunks().next().map(|chunk| chunk.valid());
+        let first = valid.and_then(|valid| valid.chars().next());
+        first.is_some_and(|first| at + first.len_utf8() > end)
+    };
+    (end.saturating_sub(3)..end).find(crosses).unwrap_or(end)
 }
 
 /// The payload format a statement of `format` is admitted in.
@@ -1242,8 +1257,6 @@ pub(crate) struct Collector<'q> {
     target: Option<String>,
     blank_nodes: String,
     count: AtomicU64,
-    /// [`MAX_CONTEXTS`].
-    contexts_bound: u64,
     inner: Mutex<Collecting>,
 }
 
@@ -1275,6 +1288,7 @@ impl Collector<'_> {
     pub(crate) fn add(&self, file: usize, error: &RdfSyntaxError) -> StoreResult<()> {
         let source = &self.files[file];
         let skipped = error.statement();
+        let longest = self.quarantine.text_bound;
         let mut start = skipped.map_or(error.location().start, |s| s.span.start);
         let n = self.count.fetch_add(1, Ordering::Relaxed);
         if n < LOGGED {
@@ -1299,19 +1313,22 @@ impl Collector<'_> {
                 let length = skipped.span.end.offset.saturating_sub(start.offset);
                 let mut bytes = Vec::new();
                 reader.seek(SeekFrom::Start(start.offset))?;
-                reader.take(length.min(MAX_TEXT)).read_to_end(&mut bytes)?;
+                // With what a character that starts before the cut can have after it.
+                let read = length.min(longest.saturating_add(3));
+                reader.take(read).read_to_end(&mut bytes)?;
+                bytes.truncate(cut(&bytes, longest));
                 let (text, not_utf8) = match String::from_utf8(bytes) {
                     Ok(text) => (text, false),
                     Err(error) => (String::from_utf8_lossy(error.as_bytes()).into_owned(), true),
                 };
-                (Some(text), length > MAX_TEXT, not_utf8)
+                (Some(text), length > longest, not_utf8)
             }
         };
         let mut context = skipped.map_or("", |s| s.context.as_str());
         let length = context.len() as u64;
         // Left out whole: part of an RDF/XML or JSON-LD one reads as nothing.
-        if length > MAX_TEXT && matches!(source.format, RdfFormat::RdfXml | RdfFormat::JsonLd)
-            || inner.contexts + length > self.contexts_bound
+        if length > longest && matches!(source.format, RdfFormat::RdfXml | RdfFormat::JsonLd)
+            || inner.contexts + length > self.quarantine.contexts_bound
         {
             (context, truncated) = ("", true);
         }
@@ -1685,9 +1702,6 @@ mod tests {
     thread_local! {
         /// Repeat a candidate load ID across simulated process restarts.
         pub(super) static CLOCK_AND_SEQUENCE: std::cell::Cell<Option<(u128, u64)>> =
-            const { std::cell::Cell::new(None) };
-        /// The next load's bound on its records' contexts, in place of `MAX_CONTEXTS`.
-        pub(super) static CONTEXTS_BOUND: std::cell::Cell<Option<u64>> =
             const { std::cell::Cell::new(None) };
         /// The quarantine directory's sync after a resolution's append fails.
         pub(super) static FAIL_LOG_DIR_SYNC: std::cell::Cell<bool> =
@@ -2092,8 +2106,11 @@ mod tests {
         .unwrap();
         let turtle = dir.path().join("b.ttl");
         fs::write(&turtle, "@prefix e: <urn:e:> .\ne:s e:p .\n").unwrap();
-        CONTEXTS_BOUND.set(Some(2 * context.len() as u64));
-        let store = crate::StoreService::new(crate::StoreConfig::in_memory()).unwrap();
+        let store = crate::StoreService::new(crate::StoreConfig {
+            quarantine_context_bytes: 2 * context.len() as u64,
+            ..crate::StoreConfig::in_memory()
+        })
+        .unwrap();
         store
             .bulk_load(&crate::BulkLoadRequest {
                 files: vec![json, turtle],
@@ -2118,6 +2135,106 @@ mod tests {
                 (Some("e:s e:p ."), "", true),
             ]
         );
+    }
+
+    // Spec: docs/design/quarantine.md section 2: a text longer than
+    // `store.quarantine_text_bytes` keeps its start, and an RDF/XML or JSON-LD context longer
+    // than it is left out; both are marked. A Turtle context isn't bounded by it.
+    #[test]
+    fn a_statements_text_and_document_context_are_kept_up_to_the_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad = r#"{"@id": 42}"#;
+        let json = |name: &str, context: &str| {
+            let path = dir.path().join(name);
+            let document =
+                format!(r#"{{"@context": {context}, "@graph": [{bad}, {{"@id": 422}}]}}"#);
+            fs::write(&path, document).unwrap();
+            path
+        };
+        let fits = json("a.jsonld", r#"{"p":"u:p"}"#);
+        let longer = json("b.jsonld", r#"{"p":"u:pp"}"#);
+        let turtle = dir.path().join("c.ttl");
+        fs::write(&turtle, "@prefix e: <urn:e:> .\ne:ss e:pp .\n").unwrap();
+        let store = crate::StoreService::new(crate::StoreConfig {
+            quarantine_text_bytes: bad.len() as u64,
+            ..crate::StoreConfig::in_memory()
+        })
+        .unwrap();
+        store
+            .bulk_load(&crate::BulkLoadRequest {
+                files: vec![fits, longer, turtle],
+                replace: false,
+                graph: crate::GraphTarget::DefaultGraph,
+                invalid: None,
+            })
+            .unwrap();
+        let listed = store.quarantine().list(&QuarantineFilter::default());
+        let listed = listed.unwrap();
+        let kept: Vec<_> = listed
+            .iter()
+            .map(|item| &item.statement)
+            .map(|s| {
+                // Without the line of the file's own base IRI, which a Turtle context starts with.
+                let context = &s.context[s.context.find("@prefix").unwrap_or(0)..];
+                (s.text.as_deref().unwrap(), context, s.truncated)
+            })
+            .collect();
+        let (context, prefix) = (r#"{"p":"u:p"}"#, "@prefix e: <urn:e:> .\n");
+        assert_eq!(
+            kept,
+            [
+                (bad, context, false),
+                (r#"{"@id": 422"#, context, true),
+                (bad, "", true),
+                (r#"{"@id": 422"#, "", true),
+                ("e:ss e:pp .", prefix, false),
+            ]
+        );
+    }
+
+    // Spec: docs/design/quarantine.md section 2: a text is cut before a character that would
+    // pass the setting; only bytes that aren't UTF-8 in the file make it `not_utf8`.
+    #[test]
+    fn a_text_cut_inside_a_character_ends_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        // The text kept is cut after the seventh byte.
+        let lines: [(&[u8], &str, bool); 5] = [
+            // The first of two bytes of `é`; the second; the third of four.
+            ("<urn:aé> bad .\n".as_bytes(), "<urn:a", false),
+            ("<ur:aé> bad .\n".as_bytes(), "<ur:aé", false),
+            ("<u:a😀> bad .\n".as_bytes(), "<u:a", false),
+            // Inside `é`, after a byte that isn't UTF-8.
+            (b"<ur\xff:a\xc3\xa9> bad .\n", "<ur\u{fffd}:a", true),
+            // The start of a character that doesn't go on: a byte that isn't UTF-8.
+            (b"<urn:a\xc3(> bad .\n", "<urn:a\u{fffd}", true),
+        ];
+        let mut files = Vec::new();
+        for (n, (line, ..)) in lines.iter().enumerate() {
+            let path = dir.path().join(format!("{n}.nt"));
+            fs::write(&path, line).unwrap();
+            files.push(path);
+        }
+        let store = crate::StoreService::new(crate::StoreConfig {
+            quarantine_text_bytes: 7,
+            ..crate::StoreConfig::in_memory()
+        })
+        .unwrap();
+        store
+            .bulk_load(&crate::BulkLoadRequest {
+                files,
+                replace: false,
+                graph: crate::GraphTarget::DefaultGraph,
+                invalid: None,
+            })
+            .unwrap();
+        let listed = store.quarantine().list(&QuarantineFilter::default());
+        let listed = listed.unwrap();
+        let kept: Vec<_> = listed
+            .iter()
+            .map(|item| &item.statement)
+            .map(|s| (s.text.as_deref().unwrap(), s.truncated, s.not_utf8))
+            .collect();
+        assert_eq!(kept, lines.map(|(_, text, bad)| (text, true, bad)));
     }
 
     /// A load of one invalid statement: it publishes nothing.

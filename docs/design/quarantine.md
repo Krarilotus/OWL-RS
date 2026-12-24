@@ -26,9 +26,9 @@ store whose asserted data is inconsistent. This one holds statements that are no
    statement without a line end is not cut: it loads. A Turtle or TriG string still open at
    the end of the file is a cut too, whatever follows its quote (a stray quote with no other
    after it, say). Recovery looks for a malformed string's closing quote within 1 MiB of
-   where the string starts, counted in bytes (§2's limit), whatever the parser has already
+   where the string starts, counted in bytes, whatever the parser has already
    read: past that the load stops too, with the string's line. A malformed statement whose
-   end recovery finds is quarantined however long it is, its text `truncated` past 1 MiB.
+   end recovery finds is quarantined however long it is, its text `truncated` as in §2.
 2. Quarantined statements are not data: queries, reasoning, exports and statistics don't
    see them. By construction: they never reach the engine.
 3. The load warns: its report carries the count, the load's id and the first examples
@@ -65,8 +65,8 @@ A record (`QuarantinedStatement`, one JSON line):
 | `load`, `file`, `line`, `column` | the load, the file as given, where the statement starts (from 1) |
 | `reason` | the parser's message |
 | `format` | the file's format, as its extension |
-| `text` | the statement verbatim; `truncated` past 1 MiB, `not_utf8` where its bytes aren't UTF-8 (then lossy) |
-| `context` | what was in effect: `@base`/`@prefix` lines (Turtle, TriG); the document type, where it declares entities, and the `rdf:RDF` start tag (RDF/XML); the document's `@context` (JSON-LD). An RDF/XML or JSON-LD one past 1 MiB is left out, as is any once the contexts of the load's records together would pass 256 MiB, and the record `truncated` |
+| `text` | the statement verbatim; `truncated` past `store.quarantine_text_bytes` (1 MiB), before a character that would pass it, `not_utf8` where its bytes aren't UTF-8 (then lossy) |
+| `context` | what was in effect: `@base`/`@prefix` lines (Turtle, TriG); the document type, where it declares entities, and the `rdf:RDF` start tag (RDF/XML); the document's `@context` (JSON-LD). An RDF/XML or JSON-LD one past `store.quarantine_text_bytes` is left out, as is any once the contexts of the load's records together would pass `store.quarantine_context_bytes` (256 MiB), and the record `truncated` |
 | `graph` | its TriG block's graph |
 | `target` | the load's graph for a triple format (none: the default graph) |
 | `base` | the base IRI the file was read with |

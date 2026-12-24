@@ -304,9 +304,10 @@ fn a_change_of_access_cut_off_in_the_log_is_told_as_unknown() {
     });
 }
 
-/// Settings or namespaces whose file is in place but may not last, and a rebuild whose
-/// checkpoint may not, asked for or run before an update: each is told as unknown, in the same
-/// words, not as a failure that changed nothing nor with the engine's own text.
+/// Settings or namespaces whose file is in place but may not last, and an import or a rebuild
+/// whose checkpoint may not, the rebuild asked for or run before an update: each is told as
+/// unknown, in the same words, not as a failure that changed nothing nor with the engine's own
+/// text.
 #[test]
 fn an_unknown_outcome_is_told_in_the_same_words_on_every_route() {
     on_one_writing_thread(async {
@@ -315,6 +316,7 @@ fn an_unknown_outcome_is_told_in_the_same_words_on_every_route() {
         let namespace = "/api/v1/repositories/nrese/namespaces/ex";
         let rdf4j = "/repositories/nrese/namespaces/ex";
         let insert = "INSERT DATA { <http://example.org/a> a <http://example.org/Dog> }";
+        let added = "<http://example.org/a> <http://example.org/p> <http://example.org/b> .\n";
         let mut wrong = Vec::new();
         for (method, uri, content_type, body) in [
             (
@@ -324,6 +326,7 @@ fn an_unknown_outcome_is_told_in_the_same_words_on_every_route() {
                 r#"{"title":"After"}"#,
             ),
             (Method::POST, rebuild, "application/json", ""),
+            (Method::POST, IMPORT, "application/n-triples", added),
             (Method::PUT, namespace, "text/plain", "http://example.org/"),
             (Method::DELETE, namespace, "text/plain", ""),
             (Method::PUT, rdf4j, "text/plain", "http://example.org/"),

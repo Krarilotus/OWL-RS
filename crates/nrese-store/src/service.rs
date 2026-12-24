@@ -829,6 +829,7 @@ impl StoreService {
         let quarantine = crate::quarantine::Quarantine::open(
             (config.mode == StoreMode::OnDisk).then_some(config.data_dir.as_path()),
             before,
+            &config,
         )?;
         let raises = config.format == nrese_engine::StoreFormat::Raised && !config.replica;
         if raises && config.mode == StoreMode::OnDisk {

@@ -117,6 +117,8 @@ pub(super) fn parse_store_config(
                 nrese_store::InvalidStatements::Strict,
             ],
         )?,
+        quarantine_context_bytes: settings::QUARANTINE_CONTEXT_BYTES.read_bytes_u64(source)?,
+        quarantine_text_bytes: settings::QUARANTINE_TEXT_BYTES.read_bytes_u64(source)?,
         gates_undecided: settings::GATES_UNDECIDED
             .read_choice(source, &[UndecidedPolicy::Mark, UndecidedPolicy::Refuse])?,
         shacl_gate: parse_shacl_gate(source)?,
