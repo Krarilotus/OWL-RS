@@ -440,7 +440,8 @@ versions can't open it after that:** take the copy in step 1 before it.
   replicas don't carry these files ([limits](../limits.md#language-datatypes)).
 - Each directory gets its file `store.role` ([data directories](#store-role)). One that holds only the
   server's own records, or their remains, no longer opens as a repository until that file says so.
-- With reasoning on, the inferences are derived again once.
+- With reasoning on, a store of v1.5.0 derives its inferences again once. One of v1.5.1 does so only
+  where the upgrade changes what they rest on, as when it converts text values.
 - Each repository is brought over when it opens, `load` and `query` do it too, and `backup` and
   `print-query` leave a store in the format it has.
 - If the memory doesn't hold the change, or the disk its originals, the store opens as it was and

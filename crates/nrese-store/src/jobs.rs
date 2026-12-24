@@ -75,8 +75,8 @@ pub struct JobView {
     /// When it started, in seconds since the Unix epoch, and how long it ran.
     pub started: u64,
     pub elapsed_ms: u64,
-    /// Its report when done. A failed import whose load's effect is known keeps it
-    /// beside its `error`.
+    /// Its report when done. A failed import whose load's effect is known keeps it, with the
+    /// `count` of statements `repaired`, beside its `error`.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "openapi", schema(value_type = Option<Object>))]
     pub report: Option<serde_json::Value>,

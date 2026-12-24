@@ -687,7 +687,7 @@ fn stack_probe() -> Outcome {
         PolicyConfig::default(),
         ReasonerConfig::default(),
     )?;
-    let app = nrese_server::build_app(state.clone());
+    let app = crate::support::build_app(state.clone());
     // On a worker of the runtime, as the server takes a request: its status and its answer,
     // read whole.
     let answer = |uri: &str, kind: &str, body: String| -> Result<(StatusCode, String), String> {

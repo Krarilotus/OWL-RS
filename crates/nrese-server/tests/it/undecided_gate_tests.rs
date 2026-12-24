@@ -334,7 +334,7 @@ async fn consistency_reason_composes_and_survives_the_cache() -> TestResult {
         PolicyConfig::default(),
         ReasonerConfig::for_mode(ReasoningMode::Owl2Ql),
     )?;
-    let app = nrese_server::build_app(state.clone());
+    let app = crate::support::build_app(state.clone());
     assert_eq!(
         post(&app, DATA, TURTLE, FIXTURE).await?.status,
         StatusCode::NO_CONTENT

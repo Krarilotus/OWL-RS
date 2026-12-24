@@ -86,7 +86,7 @@ async fn an_import_whose_quarantine_record_fails_still_recomputes_the_inferences
         )
         .unwrap();
         let store = state.store();
-        let app = nrese_server::build_app(state);
+        let app = crate::support::build_app(state);
         let ntriples = Some("application/n-triples");
         let (status, body) = send(&app, Method::POST, IMPORT, ntriples, BASELINE).await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -200,7 +200,7 @@ async fn a_refusal_in_the_first_write_after_a_load_is_just_that_refusal() {
         )
         .unwrap();
         let store = state.store();
-        let app = nrese_server::build_app(state);
+        let app = crate::support::build_app(state);
         let shapes = (
             Method::PUT,
             "/api/v1/repositories/nrese/shapes",
@@ -273,7 +273,7 @@ fn a_change_of_access_cut_off_in_the_log_is_told_as_unknown() {
                 let config = StoreConfig::on_disk(dir.path());
                 let reasoner = ReasonerConfig::for_mode(ReasoningMode::Disabled);
                 let state = test_state_with_store_config(config, policy(), reasoner).unwrap();
-                nrese_server::build_app(state)
+                crate::support::build_app(state)
             };
             {
                 let app = open();
@@ -357,7 +357,7 @@ fn an_unknown_outcome_is_told_in_the_same_words_on_every_route() {
                     invalid: Some(InvalidStatements::Strict),
                 })
                 .unwrap();
-            let app = nrese_server::build_app(state);
+            let app = crate::support::build_app(state);
             fail_syncs_of(Some(dir.path().join("store"))).await;
             let (status, told) = send(&app, method, uri, Some(content_type), body).await;
             fail_syncs_of(None).await;
@@ -379,7 +379,7 @@ async fn unrecordable(dir: &std::path::Path, mode: ReasoningMode) -> (Router, Ap
         ReasonerConfig::for_mode(mode),
     )
     .unwrap();
-    let app = nrese_server::build_app(state.clone());
+    let app = crate::support::build_app(state.clone());
     let ntriples = Some("application/n-triples");
     let (status, body) = send(&app, Method::POST, IMPORT, ntriples, BASELINE).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -503,7 +503,7 @@ async fn an_import_names_its_quarantine_failure_and_its_rebuilds() {
         )
         .unwrap();
         let store = state.store();
-        let app = nrese_server::build_app(state);
+        let app = crate::support::build_app(state);
         let revision = store.current_revision() + 1;
         if !kept {
             store.quarantine().fail_next_placement_sync();
@@ -555,7 +555,7 @@ fn a_write_after_an_unknown_outcome_is_told_as_refused() {
             test_state_with_store_config(config, PolicyConfig::default(), reasoner).unwrap()
         };
         drop(open());
-        let app = nrese_server::build_app(open());
+        let app = crate::support::build_app(open());
         let insert = |app: Router, name: &'static str| async move {
             let update = format!("INSERT DATA {{ <http://example.org/{name}> a <urn:C> }}");
             let kind = Some("application/sparql-update");

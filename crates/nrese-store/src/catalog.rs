@@ -164,6 +164,7 @@ pub struct RepositorySettings {
     /// e.g. a small one answering an application in seconds beside a large public one.
     /// Applies to repositories other than the default, which keeps the server's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(minimum = 1, maximum = 3600000))]
     pub query_timeout_ms: Option<u64>,
     /// When queries get OWL 2 QL answers through existentials (`auto`, `on`, `off`;
     /// docs/design/ql-rewriting.md §4); the server's `reasoner.ql_rewriting` when absent.
