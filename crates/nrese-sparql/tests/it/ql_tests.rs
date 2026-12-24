@@ -841,13 +841,14 @@ fn the_rewriting_paths_end_in_a_status_at_their_budgets() {
 
 /// Spec: OWL 2 Profiles §3 and ADR-0012, decision 1. Every individual is in `:A`
 /// (`owl:Thing rdfs:subClassOf :A`), so `?v a :A` holds of any individual a statement binds
-/// to `?v`. A query that types six bound variables by `:A` has the one row its statements
-/// give. Asked as a set (`SELECT DISTINCT`, rewritten to its branches alone, without the bag
-/// form's own `FILTER NOT EXISTS`), its branch puts its six conditions in one filter: a level
-/// or two, not a level per condition.
+/// to `?v`, and of no literal. A query that types six bound variables by `:A` has one row:
+/// the statements also bind each `?v` to the literal `"x"`, which each variable's condition
+/// keeps out, so a condition lost gives a second row. Asked as a set (`SELECT DISTINCT`,
+/// rewritten to its branches alone, without the bag form's own `FILTER NOT EXISTS`), its
+/// branch puts its six conditions in one filter: a level or two, not a level per condition.
 #[test]
 fn a_branchs_conditions_are_one_filter_and_give_its_row() {
-    let e = engine("owl:Thing rdfs:subClassOf :A . :s :p :o .");
+    let e = engine("owl:Thing rdfs:subClassOf :A . :s :p :o . :s :p \"x\" .");
     let n = 6;
     let statements: String = (1..=n).map(|i| format!("?s :p ?v{i} . ")).collect();
     let types: String = (1..=n).map(|i| format!("?v{i} a :A . ")).collect();
