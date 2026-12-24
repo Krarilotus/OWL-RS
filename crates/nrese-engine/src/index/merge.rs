@@ -59,7 +59,9 @@ impl Head {
 /// as a call it cost a read over ten runs 11 instructions a match.
 ///
 /// The library forbids that an item changes its order within its heap: so the order is right again
-/// before this returns, and nothing else may change a [`Head`]'s cell.
+/// before this returns, and nothing else may change a [`Head`]'s cell. It relies on an item's
+/// children standing at `2i + 1` and `2i + 2`, which `as_slice` doesn't promise ("arbitrary order"):
+/// the compiler's fixed version and a test over many inputs (`count_tests`) hold it.
 #[inline(always)]
 fn change_top(heads: &BinaryHeap<Head>, key: Key) {
     let heads = heads.as_slice();
