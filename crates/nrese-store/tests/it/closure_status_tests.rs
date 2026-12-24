@@ -2272,6 +2272,118 @@ fn a_join_at_the_start_of_a_path_without_a_reversed_step_stays_complete() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// A chain, `?b` a pattern's object and another's subject: no literal is a subject, so the join
+/// compares no data value.
+const CHAIN: &str = "SELECT ?a ?c { ?a :link ?b . ?b :next ?c }";
+
+/// Spec: a chain over a property of numbers alone, which has no row, and one that reads a number
+/// beside the nodes it joins, as two patterns or a path's sequence, keep their rows and
+/// `complete`, run and planned, under each regime that promises it.
+#[test]
+fn a_chain_that_reads_a_number_stays_complete() {
+    let beside = ":a1 :link :b1 ; :size 7 . :b1 :next :c1 .";
+    let cases = [
+        (":a2 :link 7 . :b1 :next :c1 .", CHAIN, 0),
+        (
+            beside,
+            "SELECT ?a ?c { ?a (:link|:size) ?b . ?b :next ?c }",
+            1,
+        ),
+        (beside, "SELECT ?a ?c { ?a (:link|:size)/:next ?c }", 1),
+    ];
+    let mut wrong = Vec::new();
+    for (regime, store) in PROMISING {
+        for (data, read, found) in cases {
+            let (rows, status) = answer_claims(&store(data), read);
+            eprintln!("{regime}, {read}: {rows} {status:?}");
+            if bound(&rows, "a") != found || !clean_comparison(&status) {
+                wrong.push(format!("{regime}, {read}: {rows} {status:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The control: a chain over nodes alone, or beside a number no pattern reads. Spec: it keeps its
+/// row and `complete`, run and planned, under each regime that promises it.
+#[test]
+fn a_chain_over_nodes_is_complete() {
+    let nodes = ":a1 :link :b1 . :b1 :next :c1 .";
+    let mut wrong = Vec::new();
+    for (regime, store) in PROMISING {
+        for data in [nodes.to_owned(), format!("{nodes} :a2 :size 7 .")] {
+            let (rows, status) = answer_claims(&store(&data), CHAIN);
+            if bound(&rows, "a") != 1 || !clean_comparison(&status) {
+                wrong.push(format!("{regime}, {data}: {rows} {status:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// One property of a node and a number is an object and a data property at once, which OWL 2 DL
+/// doesn't admit (Structural Specification §5.8.1). Spec: under `owl2-ql` with the consistency
+/// assessment on, the chain over it keeps its row and is `sound-only`, the two kinds named, run
+/// and planned.
+#[test]
+fn owl2_ql_leaves_a_chain_over_a_property_of_two_kinds_sound_only() {
+    let data = ":a1 :link :b1 . :b1 :next :c1 . :a2 :link 7 .";
+    let store = closure(data, Ruleset::Owl2Ql, QlRewritingMode::Auto);
+    let (rows, status) = answer_claims(&store, CHAIN);
+    assert_eq!(bound(&rows, "a"), 1, "{rows}");
+    for claim in status {
+        let claim = claim.expect("a claim");
+        let two_kinds = |reason: &nrese_sparql::completeness::Reason| {
+            reason.text.contains("undecided (two-kinds)")
+        };
+        assert!(
+            claim.as_str() == "sound-only" && claim.reasons.iter().any(two_kinds),
+            "{claim:?}"
+        );
+    }
+}
+
+/// A variable that is a subject in one branch alone can be a literal in the others: over
+/// [`SEVEN`], `?n` joins `:a`'s and `:b`'s one value. Spec: each read returns `:a` with `:b` or
+/// isn't `complete`, run and planned, under each regime that promises it.
+#[test]
+fn a_subject_in_one_branch_leaves_a_variable_open_to_data_values() {
+    let reads = [
+        "SELECT ?x ?y { ?x :age ?n . { ?y :age ?n } UNION { ?n :next ?y } FILTER(?x != ?y) }",
+        "SELECT ?x ?y { ?x :age ?n OPTIONAL { ?n :next ?z } ?y :age ?n FILTER(?x != ?y) }",
+    ];
+    let mut wrong = Vec::new();
+    for (regime, store) in PROMISING {
+        for read in reads {
+            let (rows, status) = answer(&store(SEVEN), read);
+            eprintln!("{regime}, {read}: {rows} {status:?}");
+            if !rows.contains("example.com/a\"") && status.contains(&"complete") {
+                wrong.push(format!("{regime}, {read}: {rows} {status:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A text search gives the literals it finds to its subject, and a join with them compares
+/// strings by term: `"rare"^^xsd:token` is the string `"rare"` to OWL 2. Spec: the join finds
+/// `:b` or isn't `complete`, run and planned, under each regime that promises it.
+#[test]
+fn a_join_with_a_text_searchs_literal_compares_data_values() {
+    let data = ":tag a owl:DatatypeProperty . :a :tag \"rare\" . :b :tag \"rare\"^^xsd:token .";
+    let read = "SELECT ?x { ?x :tag ?l . ?l <http://www.bigdata.com/rdf/search#search> \"rare\" }";
+    let mut wrong = Vec::new();
+    for (regime, store) in PROMISING {
+        let (rows, status) = answer(&store(data), read);
+        eprintln!("{regime}: {rows} {status:?}");
+        assert!(rows.contains("example.com/a\""), "{regime}: {rows}");
+        if !rows.contains("example.com/b\"") && status.contains(&"complete") {
+            wrong.push(format!("{regime}: {rows} {status:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// The control for a negated set with a reversed member: a join at its start compares a data
 /// value, and every route already says no more than `sound-only` there (a negated set reads
 /// the vocabulary OWL 2 entails, and the parser turns `!(^:p)` into a path ending at `?n`).
