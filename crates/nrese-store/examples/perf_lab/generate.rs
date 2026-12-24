@@ -1056,7 +1056,8 @@ fn outer(p: &Params, nt: &mut Nt) -> std::io::Result<Expect> {
 }
 
 /// `rows` short texts, a name, a mail address and four words each, under one predicate; and
-/// their length once every word is cut at its last `ing` ([`length_cut`]).
+/// their length once every word is cut at its last `ing` ([`length_cut`]), and how many hold a word
+/// in `ing` with a word in small letters after it ([`ing_then_small`]).
 fn labels(p: &Params, nt: &mut Nt) -> std::io::Result<Expect> {
     const NAMES: [&str; 8] = [
         "Anna", "Boris", "Carla", "Dmitri", "Elena", "Farid", "Greta", "Hugo",
@@ -1066,7 +1067,7 @@ fn labels(p: &Params, nt: &mut Nt) -> std::io::Result<Expect> {
         "north", "painting", "in", "river", "Berlin", "survey", "minutes",
     ];
     let rows = p.get("rows", 5_000);
-    let mut length = 0;
+    let (mut length, mut followed) = (0, 0u64);
     for i in 0..rows {
         let second = NAMES[(i / 8 % 8) as usize].to_lowercase();
         let first = NAMES[(i % 8) as usize];
@@ -1077,11 +1078,24 @@ fn labels(p: &Params, nt: &mut Nt) -> std::io::Result<Expect> {
             text.push_str(WORDS[rng.below(16) as usize]);
         }
         length += length_cut(&text);
+        followed += u64::from(ing_then_small(&text));
         nt.t(&ex(format!("l{i}")), &rdfs("label"), &format!("\"{text}\""))?;
     }
     let mut e = Expect::new();
     e.insert("length_cut".into(), json!(length));
+    e.insert("ing_then_small".into(), json!(followed));
     Ok(e)
+}
+
+/// Whether `\w+ing\s[a-z]+` is somewhere in `text`, whose words one blank parts.
+fn ing_then_small(text: &str) -> bool {
+    let words: Vec<&str> = text.split(' ').collect();
+    words.windows(2).any(|pair| {
+        let ends = pair[0].strip_suffix("ing");
+        let before = ends.and_then(|word| word.chars().last());
+        before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+            && pair[1].starts_with(|c: char| c.is_ascii_lowercase())
+    })
 }
 
 /// The characters of `text` once `\w+ing` is one character wherever it matches: in each run of
@@ -2229,6 +2243,17 @@ mod page_text_and_document_tests {
     fn labels_know_their_length_without_the_words_in_ing() {
         assert_eq!(super::length_cut("the painting of a building"), 12);
         assert_eq!(super::length_cut("ing kingship outings"), 12);
+    }
+
+    /// Spec: a word that ends in `ing`, with something before it, and a small letter after the blank.
+    #[test]
+    fn labels_know_where_a_word_in_ing_is_followed_by_a_small_one() {
+        for text in ["a building of stone", "Anna meeting in Berlin"] {
+            assert!(super::ing_then_small(text), "{text}");
+        }
+        for text in ["the building Berlin", "ing of", "outings of", "a building"] {
+            assert!(!super::ing_then_small(text), "{text}");
+        }
     }
 }
 
