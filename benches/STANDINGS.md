@@ -1,6 +1,6 @@
 # Standings: NRESE against every contender
 
-Generated 2026-12-22 by `python benches/suite/suite.py standings --write` from the run records' `versus` entries ([runs/](runs/README.md)). Don't edit it by hand.
+Generated 2026-12-23 by `python benches/suite/suite.py standings --write` from the run records' `versus` entries ([runs/](runs/README.md)). Don't edit it by hand.
 
 Per case and contender, the newest comparison on each host: answers first (each system against the reference systems; a wrong, missing or unchecked answer is never timed), then NRESE's time over the queries both answered right, as NRESE / contender with its 95 % bootstrap interval (below 1: NRESE faster). **win**: faster beyond max(10 %, the spread) and 2 ms, the interval below 1; **loss**: the other way round; **tie**: neither; **no-verdict**: nothing both answered right. A rule engine's time is its materialisation (`reason`), timed only where its derived relations' counts passed their checks. Load and memory (serve peak, with its kind) as the same ratio. A case marked ★ is the contender's home turf ([cases/](cases/README.md) `home_turf`).
 

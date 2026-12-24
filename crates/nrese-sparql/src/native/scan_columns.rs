@@ -29,6 +29,13 @@ impl<'b> Columns<'b> {
         self.columns[0].len()
     }
 
+    /// Room for exactly `rows` more rows.
+    pub(super) fn reserve(&mut self, rows: usize) -> Result<(), BudgetExceeded> {
+        self.columns
+            .iter_mut()
+            .try_for_each(|column| column.reserve_exact(rows))
+    }
+
     /// One more row: `row[i]` onto column `i`.
     pub(super) fn push_row(&mut self, row: &[u64]) -> Result<(), BudgetExceeded> {
         debug_assert_eq!(row.len(), self.columns.len());

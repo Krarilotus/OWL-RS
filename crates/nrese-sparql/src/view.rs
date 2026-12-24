@@ -40,6 +40,13 @@ pub trait ReadView {
     /// Non-empty named graphs.
     fn named_graphs<'a>(&'a self) -> impl Iterator<Item = TermId> + use<'a, Self>;
 
+    /// [`Self::named_graphs`] that are in `access`.
+    fn allowed_named_graphs(&self, access: &crate::GraphAccess) -> Vec<TermId> {
+        self.named_graphs()
+            .filter(|&graph| access.allows_id(self, graph))
+            .collect()
+    }
+
     fn contains_named_graph(&self, graph: TermId) -> bool;
 
     /// Id of `term` if this view knows it. Must return the same id for the same term for
@@ -104,7 +111,11 @@ impl<'t, T: PendingView> ReadView for PendingRead<'t, T> {
     }
 
     fn named_graphs<'a>(&'a self) -> impl Iterator<Item = TermId> + use<'a, 't, T> {
-        self.tx.named_graphs().into_iter()
+        self.tx.named_graphs(|_| true).into_iter()
+    }
+
+    fn allowed_named_graphs(&self, access: &crate::GraphAccess) -> Vec<TermId> {
+        self.tx.named_graphs(|graph| access.allows_id(self, graph))
     }
 
     fn contains_named_graph(&self, graph: TermId) -> bool {
@@ -185,7 +196,7 @@ impl<'e> ReadView for Transaction<'e> {
     }
 
     fn named_graphs<'a>(&'a self) -> impl Iterator<Item = TermId> + use<'a, 'e> {
-        Transaction::named_graphs(self).into_iter()
+        Transaction::named_graphs(self, |_| true).into_iter()
     }
 
     fn contains_named_graph(&self, graph: TermId) -> bool {

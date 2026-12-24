@@ -54,6 +54,9 @@ BEGIN {
     allow["threads.rs|let thread = std::thread::Builder::new()"] = "the commands thread, at process start"
     allow["main.rs|nrese_server::threads::on_thread(stack, start)"] = "the commands thread, at process start, every command but serve"
     allow["main.rs|let _ = std::thread::Builder::new().spawn(move || {"] = "shutdown deadline log"
+    allow["http/log_tests.rs|tokio::task::spawn_blocking(move || wait(end))"] = "log tests (the end of a producer)"
+    count["http/log_tests.rs|tokio::task::spawn_blocking(move || wait(end))"] = 2
+    allow["http/log_tests.rs|tokio::spawn(async move {"] = "log tests (an AI provider)"
     allow["replication.rs|let task = tokio::spawn(async move {"] = "replication client"
     allow["replication.rs|tokio::spawn(async move {"] = "replication tests"
     count["replication.rs|tokio::spawn(async move {"] = 3
