@@ -136,10 +136,12 @@ pub async fn restore(
 
 /// An image backup of repository `repository`'s latest snapshot into `backups/` of the
 /// default repository's data directory (`<seconds since 1970>`, or `<id>-<seconds>` for
-/// another repository), while writers go on; answers its manifest and directory.
+/// another repository), while writers go on; answers its manifest and directory, or that there is no
+/// such repository where it is removed meanwhile.
 pub async fn image_backup(state: AppState, repository: &str) -> Result<Response, ApiError> {
     state.ensure_serving()?;
-    let backups = state.store().config().data_dir.join("backups");
+    let holder = state.store();
+    let backups = holder.config().data_dir.join("backups");
     let store = state.for_repository(repository)?.store();
     let seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -149,15 +151,29 @@ pub async fn image_backup(state: AppState, repository: &str) -> Result<Response,
         other => format!("{other}-{seconds}"),
     };
     let started = std::time::Instant::now();
+    #[cfg(test)]
+    let tests::Stops([before_claim, claimed]) = tests::STOPS.take();
     let written = tokio::task::spawn_blocking(move || {
-        let dir = claim_backup_dir(&backups, &name)
+        #[cfg(test)]
+        before_claim();
+        let dir = (holder.make_dir(&backups))
+            .and_then(|()| claim_backup_dir(&backups, &name))
             .map_err(|error| ApiError::internal(format!("{}: {error}", backups.display())))?;
+        #[cfg(test)]
+        claimed();
         let manifest = store.backup_image(&dir).map_err(map_backup_error)?;
         Ok::<_, ApiError>((dir, manifest))
     })
     .await
     .map_err(|error| ApiError::internal(error.to_string()))
-    .and_then(|result| result);
+    .and_then(|result| result)
+    .map_err(|error| match state.for_repository(repository) {
+        Ok(_) => error,
+        Err(gone) => {
+            tracing::warn!(%repository, %error, "an image backup failed, and its repository is gone or unavailable");
+            gone
+        }
+    });
     let (dir, manifest) = match written {
         Ok((dir, manifest)) => (Some(dir), Ok(manifest)),
         Err(error) => (None, Err(error)),
@@ -189,7 +205,7 @@ fn claim_backup_dir(backups: &std::path::Path, name: &str) -> std::io::Result<st
         } else {
             backups.join(format!("{name}-{n}"))
         };
-        // Durably named, `backups` too (DUR-3): made elsewhere, the image backup's placement
+        // Durably named, as `backups` is (DUR-3): made elsewhere, the image backup's placement
         // would take it for one provisioned beforehand.
         match nrese_store::place::create_dir(&dir) {
             Ok(()) => return Ok(dir),
@@ -240,6 +256,129 @@ mod tests {
     use nrese_store::DatasetBackupFormat;
 
     use super::parse_restore_format;
+    use crate::repositories::CatalogError;
+    use crate::repository_config::RepositorySettings;
+    use crate::state::AppState;
+
+    pub(super) type Stop = Box<dyn FnOnce() + Send>;
+
+    thread_local! {
+        /// What the next image request of this thread runs before it makes the backup's directory,
+        /// and before it writes there.
+        pub(super) static STOPS: std::cell::Cell<Stops> = std::cell::Cell::default();
+    }
+
+    pub(super) struct Stops(pub(super) [Stop; 2]);
+
+    impl Default for Stops {
+        fn default() -> Self {
+            Self([Box::new(|| ()), Box::new(|| ())])
+        }
+    }
+
+    /// The state of a started server over `config`, without reasoning.
+    fn serving(config: nrese_store::StoreConfig) -> AppState {
+        let state = AppState::new(
+            nrese_store::StoreService::new(config).expect("the store opens"),
+            nrese_reasoner::ReasonerService::new(nrese_reasoner::ReasonerConfig::default()),
+            crate::policy::PolicyConfig::default(),
+            crate::ai::AiSuggestionService::disabled(),
+            crate::runtime_posture::DeploymentPosture::OpenWorkbench,
+        );
+        state.mark_ready();
+        state
+    }
+
+    /// The status and body of an image request for `films`, which has found the repository.
+    async fn image_of_films(state: &AppState) -> (axum::http::StatusCode, String) {
+        use axum::response::IntoResponse as _;
+        let films = state.for_repository("films").expect("films");
+        let answer = super::image_backup(films, "films").await.into_response();
+        let status = answer.status();
+        let body = axum::body::to_bytes(answer.into_body(), usize::MAX).await;
+        let body = body.expect("a body").to_vec();
+        (status, String::from_utf8(body).expect("UTF-8"))
+    }
+
+    /// Spec (`docs/ops/http-api.md`): a repository that was removed is gone. A DELETE answered while
+    /// an image of it is under way, before the image's directory is made or before the image
+    /// is written there, removes it for good: no directory of its name is left, the next start knows
+    /// none, and the image request is told that there is no such repository. Until the request
+    /// ends, no repository of that name can be made, which the old image would go to. On Windows
+    /// the open store keeps the directory until the next start removes it, so there the image is
+    /// written and goes with it.
+    #[tokio::test]
+    async fn a_repository_removed_during_its_image_stays_removed() {
+        let mut wrong = Vec::new();
+        for (at, stop) in ["before its directory", "before it is written"]
+            .into_iter()
+            .enumerate()
+        {
+            let dir = tempfile::tempdir().expect("dir");
+            let config = || nrese_store::StoreConfig::on_disk(dir.path());
+            let place = dir.path().join("repositories").join("films");
+            {
+                let state = serving(config());
+                let settings = RepositorySettings::default;
+                (state.repositories().create("films", settings())).expect("created");
+                let removing = state.clone();
+                let (made, again) = std::sync::mpsc::channel();
+                let mut stops = Stops::default();
+                stops.0[at] = Box::new(move || {
+                    let catalog = removing.repositories();
+                    catalog.delete("films").expect("removed");
+                    let again = catalog.create("films", settings());
+                    made.send(again).expect("the test waits");
+                });
+                STOPS.set(stops);
+                let (status, body) = image_of_films(&state).await;
+                let again = again.try_recv();
+                if !matches!(again, Ok(Err(CatalogError::Conflict(_)))) {
+                    wrong.push(format!("{stop}: made again meanwhile: {again:?}"));
+                }
+                let gone = status == 404 && body.contains("no repository 'films'");
+                if !gone && !cfg!(windows) {
+                    wrong.push(format!("{stop}: answered {status}: {body}"));
+                }
+                if place.exists() && !cfg!(windows) {
+                    wrong.push(format!("{stop}: its directory is there"));
+                }
+            }
+            let state = serving(config());
+            if state.for_repository("films").is_ok() {
+                wrong.push(format!("{stop}: the next start serves it"));
+            }
+            if place.exists() {
+                wrong.push(format!("{stop}: its directory is there after the start"));
+            }
+            let again = (state.repositories()).create("films", RepositorySettings::default());
+            if let Err(error) = again {
+                wrong.push(format!("{stop}: it can't be made again: {error}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Spec (`docs/ops/backups.md`): an image goes into `backups/` of the repository's directory. A
+    /// server in memory has none, so the image makes its data directory.
+    #[tokio::test]
+    async fn an_image_of_a_store_in_memory_makes_its_directory() {
+        let dir = tempfile::tempdir().expect("dir");
+        let state = serving(nrese_store::StoreConfig {
+            data_dir: dir.path().join("a/data"),
+            ..nrese_store::StoreConfig::in_memory()
+        });
+        (state
+            .repositories()
+            .create("films", RepositorySettings::default()))
+        .expect("created");
+        let (status, body) = image_of_films(&state).await;
+        assert_eq!(status, 200, "{body}");
+        let answer: serde_json::Value = serde_json::from_str(&body).expect("JSON");
+        let made = std::path::Path::new(answer["directory"].as_str().expect("a directory"));
+        assert!(made.starts_with(dir.path()), "{body}");
+        nrese_store::read_manifest(made).expect("its manifest");
+    }
 
     /// A backup's directory is durably named: in
     /// `sealed/backups`, where `sealed/backups` exists but can't be opened (mode 0o311), so its
@@ -273,6 +412,7 @@ mod tests {
         }
         std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o755)).unwrap();
         let open = base.path().join("open");
+        std::fs::create_dir(&open).unwrap();
         let first = super::claim_backup_dir(&open, "image");
         let second = super::claim_backup_dir(&open, "image");
         let ok = first.as_ref().is_ok_and(|dir| dir == &open.join("image"))

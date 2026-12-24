@@ -741,6 +741,8 @@ impl Catalog {
             ql_rewriting: effective.ql_rewriting,
             search_scope: effective.search_scope,
             reader_corpus_bytes: effective.reader_corpus_bytes,
+            rules_name_untagged: reasoner.config().names_untagged()
+                || self.reasoner.config().names_untagged(),
             dl: crate::DlConfig {
                 outside_profile: effective.outside_profile,
                 ..self.template.dl.clone()

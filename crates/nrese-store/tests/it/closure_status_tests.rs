@@ -2272,6 +2272,146 @@ fn a_join_at_the_start_of_a_path_without_a_reversed_step_stays_complete() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// A chain, `?b` a pattern's object and another's subject: no literal is a subject, so the join
+/// compares no data value.
+const CHAIN: &str = "SELECT ?a ?c { ?a :link ?b . ?b :next ?c }";
+
+/// Spec: a chain over a property of numbers alone, which has no row, and one that reads a number
+/// beside the nodes it joins, as two patterns or a path's sequence, keep their rows and
+/// `complete`, run and planned, under each regime that promises it.
+#[test]
+fn a_chain_that_reads_a_number_stays_complete() {
+    let beside = ":a1 :link :b1 ; :size 7 . :b1 :next :c1 .";
+    let cases = [
+        (":a2 :link 7 . :b1 :next :c1 .", CHAIN, 0),
+        (
+            beside,
+            "SELECT ?a ?c { ?a (:link|:size) ?b . ?b :next ?c }",
+            1,
+        ),
+        (beside, "SELECT ?a ?c { ?a (:link|:size)/:next ?c }", 1),
+    ];
+    let mut wrong = Vec::new();
+    for (regime, store) in PROMISING {
+        for (data, read, found) in cases {
+            let (rows, status) = answer_claims(&store(data), read);
+            eprintln!("{regime}, {read}: {rows} {status:?}");
+            if bound(&rows, "a") != found || !clean_comparison(&status) {
+                wrong.push(format!("{regime}, {read}: {rows} {status:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The control: a chain over nodes alone, or beside a number no pattern reads. Spec: it keeps its
+/// row and `complete`, run and planned, under each regime that promises it.
+#[test]
+fn a_chain_over_nodes_is_complete() {
+    let nodes = ":a1 :link :b1 . :b1 :next :c1 .";
+    let mut wrong = Vec::new();
+    for (regime, store) in PROMISING {
+        for data in [nodes.to_owned(), format!("{nodes} :a2 :size 7 .")] {
+            let (rows, status) = answer_claims(&store(&data), CHAIN);
+            if bound(&rows, "a") != 1 || !clean_comparison(&status) {
+                wrong.push(format!("{regime}, {data}: {rows} {status:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// One property of a node and a number is an object and a data property at once, which OWL 2 DL
+/// doesn't admit (Structural Specification §5.8.1). Spec: under `owl2-ql` with the consistency
+/// assessment on, the chain over it keeps its row and is `sound-only`, the two kinds named, run
+/// and planned.
+#[test]
+fn owl2_ql_leaves_a_chain_over_a_property_of_two_kinds_sound_only() {
+    let data = ":a1 :link :b1 . :b1 :next :c1 . :a2 :link 7 .";
+    let store = closure(data, Ruleset::Owl2Ql, QlRewritingMode::Auto);
+    let (rows, status) = answer_claims(&store, CHAIN);
+    assert_eq!(bound(&rows, "a"), 1, "{rows}");
+    for claim in status {
+        let claim = claim.expect("a claim");
+        let two_kinds = |reason: &nrese_sparql::completeness::Reason| {
+            reason.text.contains("undecided (two-kinds)")
+        };
+        assert!(
+            claim.as_str() == "sound-only" && claim.reasons.iter().any(two_kinds),
+            "{claim:?}"
+        );
+    }
+}
+
+/// A variable that is a subject in one branch alone can be a literal in the others: over
+/// [`SEVEN`], `?n` joins `:a`'s and `:b`'s one value. Spec: each read returns `:a` with `:b` or
+/// isn't `complete`, run and planned, under each regime that promises it.
+#[test]
+fn a_subject_in_one_branch_leaves_a_variable_open_to_data_values() {
+    let reads = [
+        "SELECT ?x ?y { ?x :age ?n . { ?y :age ?n } UNION { ?n :next ?y } FILTER(?x != ?y) }",
+        "SELECT ?x ?y { ?x :age ?n OPTIONAL { ?n :next ?z } ?y :age ?n FILTER(?x != ?y) }",
+    ];
+    let mut wrong = Vec::new();
+    for (regime, store) in PROMISING {
+        for read in reads {
+            let (rows, status) = answer(&store(SEVEN), read);
+            eprintln!("{regime}, {read}: {rows} {status:?}");
+            if !rows.contains("example.com/a\"") && status.contains(&"complete") {
+                wrong.push(format!("{regime}, {read}: {rows} {status:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A text search gives the literals it finds to its subject, and a join with them compares
+/// strings by term: `"rare"^^xsd:token` is the string `"rare"` to OWL 2. Spec: the join finds
+/// `:b` or isn't `complete`, run and planned, under each regime that promises it.
+#[test]
+fn a_join_with_a_text_searchs_literal_compares_data_values() {
+    let data = ":tag a owl:DatatypeProperty . :a :tag \"rare\" . :b :tag \"rare\"^^xsd:token .";
+    let read = "SELECT ?x { ?x :tag ?l . ?l <http://www.bigdata.com/rdf/search#search> \"rare\" }";
+    let mut wrong = Vec::new();
+    for (regime, store) in PROMISING {
+        let (rows, status) = answer(&store(data), read);
+        eprintln!("{regime}: {rows} {status:?}");
+        assert!(rows.contains("example.com/a\""), "{regime}: {rows}");
+        if !rows.contains("example.com/b\"") && status.contains(&"complete") {
+            wrong.push(format!("{regime}: {rows} {status:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A vector search gives the vector it finds to its subject, and a join with it is by term, as
+/// any join of typed literals (reasoning-semantics, "Values compared by spelling"). Spec: under
+/// `owl2-ql` and `owl2-rl` with the rewriting on, the join is `sound-only` for its two
+/// spellings, run and planned.
+#[test]
+fn a_join_with_a_vector_searchs_literal_compares_data_values() {
+    let data = ":a :embedding \"[1, 0]\"^^<urn:nrese:vector:vector> . \
+                :b :embedding \"[1.0, 0]\"^^<urn:nrese:vector:vector> .";
+    let read = "SELECT ?x { ?x :embedding ?v . SERVICE <urn:nrese:vector:search> { \
+                ?v <urn:nrese:vector:near> \"[1, 0]\" ; <urn:nrese:vector:k> \"1\" } }";
+    for (ruleset, ql) in [
+        (Ruleset::Owl2Ql, QlRewritingMode::Auto),
+        (Ruleset::Owl2Rl, QlRewritingMode::On),
+    ] {
+        let (rows, status) = answer_claims(&closure(data, ruleset, ql), read);
+        assert_eq!(bound(&rows, "x"), 1, "{rows}");
+        for claim in status {
+            let claim = claim.expect("a claim");
+            let mut reasons = claim.reasons.iter();
+            assert!(
+                claim.as_str() == "sound-only"
+                    && reasons.any(|reason| reason.text.contains("two spellings of one value")),
+                "{claim:?}"
+            );
+        }
+    }
+}
+
 /// The control for a negated set with a reversed member: a join at its start compares a data
 /// value, and every route already says no more than `sound-only` there (a negated set reads
 /// the vocabulary OWL 2 entails, and the parser turns `!(^:p)` into a path ending at `?n`).
@@ -2446,13 +2586,16 @@ fn path_compares_literal_subjects(query: &str) {
     }
 }
 
-/// A reader of the default graph and `:open`, with the inferences their graphs support, and
-/// not of `:secret`, under `owl2-ql` and `owl2-rl` with the rewriting on: whether `:p` holds
-/// a number in `:secret` is hidden from them. Spec: their rows and their entire assessment
-/// (status and every reason, of the run, its header, its QL report and the plan, a prepared
-/// query run twice included) are the same with and without `:z :p 7` in `:secret`.
-#[test]
-fn a_readers_status_doesnt_follow_what_they_cant_read() {
+/// What a reader of the default graph and `:open`, with the inferences their graphs support, and
+/// not of `:secret`, is told of `read` over `readable` and, in `:secret`, `secret`: the rows and
+/// the entire assessment (status and every reason), of the run, its header, its QL report and the
+/// plan, a prepared query run twice included. The run's rows and claim are the first two.
+fn told_a_reader_of_some_graphs(
+    (ruleset, ql_rewriting, equality_compact): Reading,
+    readable: &str,
+    secret: &str,
+    read: &str,
+) -> Vec<String> {
     use std::sync::Arc;
 
     use nrese_sparql::{GraphAccess, GraphPatterns};
@@ -2467,66 +2610,172 @@ fn a_readers_status_doesnt_follow_what_they_cant_read() {
             format!("{} {reasons:?}", c.header())
         })
     };
-    let seen = |ruleset: Ruleset, ql: QlRewritingMode, secret: &str| {
-        let store = StoreService::new(StoreConfig {
-            ql_rewriting: ql,
-            ..StoreConfig::in_memory()
-        })
+    let store = StoreService::new(StoreConfig {
+        ql_rewriting,
+        equality_compact,
+        ..StoreConfig::in_memory()
+    })
+    .unwrap();
+    let update =
+        format!("{PREFIXES}INSERT DATA {{ {readable} GRAPH :secret {{ :y :q :z {secret} }} }}");
+    store
+        .execute_update(&SparqlUpdateRequest::new(update))
         .unwrap();
-        let update = format!(
-            "{PREFIXES}INSERT DATA {{ :p a owl:DatatypeProperty . GRAPH :open {{ :a :p \"Rex\" }} \
-             GRAPH :secret {{ :y :p \"Max\" {secret} }} }}"
-        );
+    store.rematerialise(ruleset).unwrap();
+    store.use_reasoning_rules(Some(ruleset.into()));
+    let scope = ReadScope::Graphs(Arc::new(GraphAccess {
+        patterns: GraphPatterns {
+            graphs: vec!["http://example.com/open".to_owned()],
+            default_graph: true,
+            ..GraphPatterns::default()
+        },
+        inferred: true,
+        inferred_by_support: true,
+        ..GraphAccess::default()
+    }));
+    let read = format!("{PREFIXES}{read}");
+    let request = SparqlQueryRequest::new(read, scope);
+    let result = store.execute_query(&request).expect("answered");
+    let mut seen = vec![
+        String::from_utf8(result.payload).unwrap(),
+        said(result.completeness.as_ref()),
+        said(result.ql.as_ref().map(|r| &r.completeness)),
+    ];
+    let prepared = store.prepare_query(&request).expect("prepared");
+    for _ in 0..2 {
+        let (mut run, mut rows) = (None, Vec::new());
         store
-            .execute_update(&SparqlUpdateRequest::new(update))
-            .unwrap();
-        store.rematerialise(ruleset).unwrap();
-        store.use_reasoning_rules(Some(ruleset.into()));
-        let scope = ReadScope::Graphs(Arc::new(GraphAccess {
-            patterns: GraphPatterns {
-                graphs: vec!["http://example.com/open".to_owned()],
-                default_graph: true,
-                ..GraphPatterns::default()
-            },
-            inferred: true,
-            inferred_by_support: true,
-            ..GraphAccess::default()
-        }));
-        let read = format!("{PREFIXES}SELECT DISTINCT ?n {{ GRAPH :open {{ ?s :p ?n }} }}");
-        let request = SparqlQueryRequest::new(read, scope);
-        let result = store.execute_query(&request).expect("answered");
-        let mut seen = vec![
-            String::from_utf8(result.payload).unwrap(),
-            said(result.completeness.as_ref()),
-            said(result.ql.as_ref().map(|r| &r.completeness)),
-        ];
-        let prepared = store.prepare_query(&request).expect("prepared");
-        for _ in 0..2 {
-            let (mut run, mut rows) = (None, Vec::new());
-            store
-                .run_query_reporting(&prepared, &CancellationToken::new(), &mut rows, |s, _| {
-                    run = s;
-                    None
-                })
-                .expect("ran");
-            let plan = store
-                .plan_query(&prepared, &CancellationToken::new())
-                .expect("planned");
-            seen.push(String::from_utf8(rows).unwrap());
-            seen.push(said(run.as_ref()));
-            seen.push(said(plan.completeness.as_ref()));
-        }
-        seen
-    };
+            .run_query_reporting(&prepared, &CancellationToken::new(), &mut rows, |s, _| {
+                run = s;
+                None
+            })
+            .expect("ran");
+        let plan = store
+            .plan_query(&prepared, &CancellationToken::new())
+            .expect("planned");
+        seen.push(String::from_utf8(rows).unwrap());
+        seen.push(said(run.as_ref()));
+        seen.push(said(plan.completeness.as_ref()));
+    }
+    seen
+}
+
+/// A ruleset, the rewriting's mode, and whether equality is compact.
+type Reading = (Ruleset, QlRewritingMode, bool);
+
+/// The regimes under which a reader of some graphs is told a status of the rewriting.
+const READERS: [(&str, Reading); 3] = [
+    ("owl2-ql", (Ruleset::Owl2Ql, QlRewritingMode::Auto, false)),
+    (
+        "owl2-rl rewriting on",
+        (Ruleset::Owl2Rl, QlRewritingMode::On, false),
+    ),
+    (
+        "owl2-rl rewriting on, compact equality",
+        (Ruleset::Owl2Rl, QlRewritingMode::On, true),
+    ),
+];
+
+/// Whether `:p` holds a number in `:secret` is hidden from the reader of
+/// [`told_a_reader_of_some_graphs`]. Spec: they are told the same with and without `:z :p 7` in
+/// `:secret`.
+#[test]
+fn a_readers_status_doesnt_follow_what_they_cant_read() {
+    let readable = ":p a owl:DatatypeProperty . GRAPH :open { :a :p \"Rex\" }";
+    let read = "SELECT DISTINCT ?n { GRAPH :open { ?s :p ?n } }";
     let mut wrong = Vec::new();
-    for (regime, ruleset, ql) in [
-        ("owl2-ql", Ruleset::Owl2Ql, QlRewritingMode::Auto),
-        ("owl2-rl rewriting on", Ruleset::Owl2Rl, QlRewritingMode::On),
-    ] {
-        let (hidden, without) = (seen(ruleset, ql, ". :z :p 7"), seen(ruleset, ql, ""));
+    for (regime, reading) in READERS {
+        let seen = |secret| told_a_reader_of_some_graphs(reading, readable, secret, read);
+        let (hidden, without) = (seen("; :p \"Max\" . :z :p 7"), seen("; :p \"Max\""));
         eprintln!("{regime}, without: {without:#?}\n{regime}, with: {hidden:#?}");
         if hidden != without {
             wrong.push(format!("{regime}: without {without:#?}, with {hidden:#?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Joins of nodes: a chain, whose variable is an object and a subject, and two subjects.
+const NODE_JOINS: [&str; 2] = [CHAIN, "SELECT ?b { ?b :next ?c . ?b :next ?d }"];
+
+/// No literal is a subject, so a join there compares no data value, whoever reads. Spec: under
+/// `owl2-rl` with the rewriting on, a reader of some graphs is told `complete` of each of
+/// [`NODE_JOINS`]. Under `owl2-ql` such a reader is told `sound-only` at best, and under compact
+/// equality, which shows them no inferences (config-reference, "Graph-level access control"),
+/// `not-certified`. None is told that literal evidence could not be checked.
+#[test]
+fn a_reader_of_some_graphs_is_told_complete_of_a_join_of_nodes() {
+    let readable = ":a1 :link :b1 . :b1 :next :c1 .";
+    let mut wrong = Vec::new();
+    for (regime, reading) in READERS {
+        for read in NODE_JOINS {
+            let told = told_a_reader_of_some_graphs(reading, readable, "", read);
+            eprintln!("{regime}, {read}: {told:#?}");
+            let word = match regime {
+                "owl2-ql" => "sound-only;",
+                "owl2-rl rewriting on" => "complete;",
+                _ => "not-certified ",
+            };
+            let unchecked = told.iter().any(|t| t.contains("could not be checked"));
+            if told[0].matches("\"type\":\"uri\"").count() == 0
+                || !told[1].starts_with(word)
+                || unchecked
+            {
+                wrong.push(format!("{regime}, {read}: {told:#?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// An equality can give a joined node a literal's name. Spec: a reader of some graphs who may read
+/// `:b1 owl:sameAs 7` is told of each of [`NODE_JOINS`] that literal evidence could not be
+/// checked, where their status is theirs to be told.
+#[test]
+fn an_equality_with_a_literal_marks_a_join_of_nodes_for_a_reader_who_sees_it() {
+    let readable = ":a1 :link :b1 . :b1 :next :c1 . GRAPH :open { :b1 owl:sameAs 7 }";
+    let mut wrong = Vec::new();
+    for (regime, reading) in READERS.into_iter().filter(|(_, reading)| !reading.2) {
+        for read in NODE_JOINS {
+            let told = told_a_reader_of_some_graphs(reading, readable, "", read);
+            eprintln!("{regime}, {read}: {told:#?}");
+            if !told[1].starts_with("sound-only;") || !told[1].contains("could not be checked") {
+                wrong.push(format!("{regime}, {read}: {told:#?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// What `:secret` holds beside the joins of [`NODE_JOINS`]: an equality of a joined node with a
+/// literal, or numbers and nodes under the properties the joins read, and under another. Spec: a
+/// reader who may not read `:secret` is told the same with each of these as with none, of the
+/// joins of nodes and of joins that compare values.
+#[test]
+fn a_reader_of_some_graphs_learns_nothing_of_a_join_from_what_they_cant_read() {
+    let readable = ":a1 :link :b1 . :b1 :next :c1 .";
+    let secrets = [
+        ". :b1 owl:sameAs 7",
+        ". :z :link 7 ; :next 8",
+        ". :a1 :link :b2 . :b2 :next :c2 ; :size 7",
+    ];
+    let values = [
+        "SELECT ?a ?d { ?a :link ?b . ?d :link ?b }",
+        "SELECT DISTINCT ?b { ?a :link ?b . ?b :next ?c }",
+    ];
+    let mut wrong = Vec::new();
+    for (regime, reading) in READERS {
+        for read in NODE_JOINS.into_iter().chain(values) {
+            let told = |secret| told_a_reader_of_some_graphs(reading, readable, secret, read);
+            let without = told("");
+            for secret in secrets {
+                let with = told(secret);
+                if with != without {
+                    wrong.push(format!(
+                        "{regime}, {read}, {secret}: without {without:#?}, with {with:#?}"
+                    ));
+                }
+            }
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");

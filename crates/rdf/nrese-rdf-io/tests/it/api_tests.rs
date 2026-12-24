@@ -279,6 +279,39 @@ fn recovering_chunks_name_each_errors_line() {
     std::fs::remove_file(&path).unwrap();
 }
 
+/// A part of a file counts the document's lines before it in the file, at its first error. Where
+/// that is gone by then, its errors tell their byte, never a line that isn't the document's.
+#[test]
+fn a_part_that_cant_count_the_lines_before_it_names_none() {
+    let bad = "<http://e/s> <http://e/p> <http://e/a%&b> .\n";
+    let path = std::env::temp_dir().join(format!("nrese-rdf-io-gone-{}.nt", std::process::id()));
+    std::fs::write(&path, bad.repeat(40)).unwrap();
+    let parts = RdfParser::from_format(RdfFormat::NTriples)
+        .recovering()
+        .split_file_for_parallel_parsing(&path, 4)
+        .unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(parts.len(), 4);
+    let mut line = 0;
+    for (part, errors) in parts.into_iter().enumerate() {
+        for error in errors.filter_map(Result::err) {
+            let nrese_rdf_io::RdfParseError::Syntax(syntax) = error else {
+                panic!("a syntax error, not {error}")
+            };
+            let at = syntax.location().start;
+            assert_eq!(at.offset / bad.len() as u64, line, "{syntax}");
+            let place = match part {
+                0 => format!("line {}, ", line + 1),
+                _ => format!("byte {}: ", at.offset),
+            };
+            assert!(syntax.to_string().starts_with(&place), "{part}: {syntax}");
+            assert_eq!(syntax.knows_lines(), part == 0);
+            line += 1;
+        }
+    }
+    assert_eq!(line, 40);
+}
+
 #[test]
 fn errors_say_where() {
     let text = "<http://e/s> <http://e/p> <http://e/o> .\n# a comment\n<http://e/s> <http://e/p> \"open .\n";

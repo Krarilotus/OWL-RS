@@ -1,6 +1,7 @@
 //! A server that upgrades with rules an earlier version accepted: a GraphDB ruleset that names
 //! `"x"^^rdf:langString`, which no program set anew may (RDF 1.2 Concepts §3.3).
 
+use super::language_string_commands_tests::{assert_by_id, iri, log_format, untagged};
 use super::upgrade_tests::{Server, configure};
 
 const LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString";
@@ -20,7 +21,7 @@ fn ruleset(datatype: &str) -> String {
 /// serves all its repositories, and warns once of each, naming the rule and the literal on one
 /// line. The rules run alone where the repository names no mode (docs/ops/http-api.md, "A
 /// repository's own rules"). A change of another setting, the mode taken away included, gives
-/// no further warning.
+/// no further warning. None of these stores holds such a literal, which the log says once of each.
 #[tokio::test]
 async fn a_server_starts_with_the_rules_it_has_and_takes_no_new_ones()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -103,5 +104,117 @@ async fn a_server_starts_with_the_rules_it_has_and_takes_no_new_ones()
         );
     }
     assert_eq!(warnings.len(), rules.len(), "{output}");
+    let none = (output.lines()).filter(|line| line.contains("and the store holds none"));
+    assert_eq!(none.count(), rules.len(), "{output}");
+    Ok(())
+}
+
+/// Spec: a server whose configured rules name such a literal converts no repository, neither one that
+/// follows its rules, which match the values, nor one with reasoning of its own, which can come back
+/// to them. The log says at each start that the values stay and why. One whose reasoning is switched
+/// off, over a start, and on again has the inferences it had. `query` leaves the store as the
+/// server does. A start without these rules converts them all.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_is_converted_unless_rules_it_has_name_an_old_literal()
+-> Result<(), Box<dyn std::error::Error>> {
+    use nrese_engine::{Engine, EngineConfig};
+    use nrese_rdf::{GraphName, Literal, Quad, vocab::rdf};
+    let dir = tempfile::tempdir()?;
+    let data = dir.path().join("data");
+    let of = |id: &str| data.join("repositories").join(id);
+    let stores = [data.clone(), of("follows"), of("own")];
+    for store in &stores {
+        std::fs::create_dir_all(store)?;
+        let engine = Engine::open(store, EngineConfig::default())?;
+        let mut tx = engine.transaction();
+        for (subject, value) in [
+            ("a", untagged("x", rdf::LANG_STRING)),
+            ("b", Literal::new_simple_literal("x")),
+        ] {
+            let quad = Quad::new(iri(subject), iri("p"), value, GraphName::DefaultGraph);
+            assert!(assert_by_id(&mut tx, &quad));
+        }
+        tx.commit()?;
+    }
+    std::fs::write(
+        of("own").join("repository.json"),
+        r#"{"reasoning": "rdfs"}"#,
+    )?;
+    let rules = dir.path().join("server.pie");
+    let text = format!(
+        "Rules\n{{\nId: premise\n  s <urn:p> \"x\"^^<{LANG_STRING}>\n  ---\n  s <urn:is> s\n\n\
+         Id: constraint\n  s <urn:p> o [Constraint o != \"x\"^^<{LANG_STRING}>]\n  ---\n  \
+         s <urn:not> s\n}}\n"
+    );
+    std::fs::write(&rules, text)?;
+    let config = configure(dir.path(), &data)?;
+    let text = std::fs::read_to_string(&config)?;
+    let ours = "[reasoner]\nmode = \"owl2-rl\"\n";
+    assert!(text.contains(ours), "{text}");
+    let theirs = format!(
+        "[reasoner]\nmode = \"custom\"\nrules = \"{}\"\n",
+        rules.display().to_string().replace('\\', "/")
+    );
+    std::fs::write(&config, text.replace(ours, &theirs))?;
+    let formats = || {
+        let formats = stores.iter().map(|store| log_format(store));
+        formats.collect::<Result<Vec<_>, _>>()
+    };
+
+    let who = "SELECT ?s WHERE { ?s <urn:is> ?s FILTER NOT EXISTS { ?s <urn:not> ?s } }";
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_nrese-server"))
+        .current_dir(dir.path())
+        .env("NO_COLOR", "1")
+        .env("NRESE_STORE_MODE", "on-disk")
+        .env("NRESE_DATA_DIR", &data)
+        .env("NRESE_REASONING_MODE", "custom")
+        .env("NRESE_REASONING_RULES", &rules)
+        .args(["query", "--format", "tsv", who])
+        .output()?;
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(String::from_utf8(output.stdout)?, "?s\n<urn:a>\n");
+    assert_eq!(log_format(&data)?, "NRESEWL6");
+
+    // Whether `follows` reasons at a start, and what it is told before the next.
+    for (reasons, told) in [
+        (true, None),
+        (true, Some(r#"{"reasoning": "disabled"}"#)),
+        (false, Some(r#"{"reasoning": null}"#)),
+    ] {
+        let server = Server::start(&config).await?;
+        for (id, reasons) in [("nrese", true), ("follows", reasons)] {
+            let answer = server.query(id, who).await?.concat();
+            assert_eq!(
+                answer.contains("urn:a"),
+                reasons,
+                "{id}, {told:?}: {answer}"
+            );
+            assert!(!answer.contains("urn:b"), "{id}, {told:?}: {answer}");
+        }
+        let output = server.output();
+        let stay: Vec<&str> = (output.lines())
+            .filter(|line| line.contains("1 values of the store in") && line.contains("They stay"))
+            .collect();
+        assert_eq!(stay.len(), stores.len(), "{told:?}: {output}");
+        assert!(stay.iter().any(|line| line.contains("follows")), "{stay:?}");
+        if let Some(change) = told {
+            let path = "/api/v1/repositories/follows";
+            server.send(reqwest::Method::PATCH, path, change).await?;
+        }
+        drop(server);
+        assert_eq!(formats()?, ["NRESEWL6"; 3], "{told:?}");
+    }
+    let server = Server::start(&config).await?;
+    let answer = server.query("follows", who).await?.concat();
+    assert!(
+        answer.contains("urn:a") && !answer.contains("urn:b"),
+        "switched off and on again: {answer}"
+    );
+    drop(server);
+
+    std::fs::write(&config, text)?;
+    drop(Server::start(&config).await?);
+    assert_eq!(formats()?, ["NRESEWL7"; 3]);
     Ok(())
 }

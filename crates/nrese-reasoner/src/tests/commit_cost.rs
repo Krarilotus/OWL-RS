@@ -5,11 +5,14 @@
 //! candidate gets the same answer as a rematerialisation.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::load;
+use super::ontology_generator::rng;
+use super::{load, test_cases};
 use crate::batch::{self, Schema};
 use crate::delta::policy::{Plan, Policy};
-use crate::delta::{MemoryBase, Rules, update_with};
+use crate::delta::{MemoryBase, Rules, VisitsBase, update_with};
+use crate::eval::{Probe, Stopped, Visit};
 use crate::ir::Triple;
 use crate::lists::ListVocabulary;
 use crate::rulesets::Ruleset;
@@ -90,6 +93,10 @@ fn commit(
         .copied()
         .filter(|t| after.binary_search(t).is_err())
         .collect();
+    // What the update is told is new to the state: neither asserted nor inferred before.
+    let inserted: Vec<Triple> = (inserted.iter().copied())
+        .filter(|t| before.binary_search(t).is_err())
+        .collect();
     let base = MemoryBase::new(&after, &stack);
     let policy = Policy {
         force: Some(Plan::Dred),
@@ -98,7 +105,7 @@ fn commit(
     let reads = get(Site::PartnerRead);
     let result = update_with(
         &base,
-        inserted,
+        &inserted,
         deleted,
         compiled,
         None,
@@ -217,4 +224,275 @@ viaC0: (?x rdf:type rdfs:C0) -> (?x rdf:type rdfs:E)";
         .collect();
     assert_eq!(kept, [false, false], "ex:a's types E and D kept");
     assert_eq!(maintained, expected, "rematerialised");
+}
+
+/// A base that counts the facts its scans deliver.
+struct Delivered {
+    base: MemoryBase,
+    facts: AtomicUsize,
+}
+
+impl VisitsBase for Delivered {
+    fn visit(&self, pattern: [Option<u64>; 3], visit: &mut Visit<'_, '_>) {
+        let count = |_| {
+            self.facts.fetch_add(1, Ordering::Relaxed);
+            Ok(true)
+        };
+        visit.filtered(&count, |inner| self.base.visit(pattern, inner));
+    }
+
+    fn size(&self, pattern: [Option<u64>; 3], probe: Probe<'_, '_>) -> Result<usize, Stopped> {
+        self.base.size(pattern, probe)
+    }
+
+    fn holds(&self, fact: Triple, probe: Probe<'_, '_>) -> Result<bool, Stopped> {
+        self.base.holds(fact, probe)
+    }
+
+    fn asserts(&self, fact: Triple, probe: Probe<'_, '_>) -> Result<bool, Stopped> {
+        self.base.asserts(fact, probe)
+    }
+}
+
+/// `rdfs:p` transitive, `rdfs:q` below it, and `rdfs:s` below it and symmetric.
+const TRANSITIVE: &str = "trans: (?x rdfs:p ?y), (?y rdfs:p ?z) -> (?x rdfs:p ?z)
+below: (?x rdfs:q ?y) -> (?x rdfs:p ?y)
+symmetric: (?x rdfs:s ?y) -> (?y rdfs:s ?x)
+under: (?x rdfs:s ?y) -> (?x rdfs:p ?y)";
+
+/// Deletes `deleted`, one `rdfs:q` edge, from the closure of `chains` separate chains of
+/// `edges` such edges: the facts the update reads, and the pairs it removes.
+fn delete_from_chains(chains: usize, edges: usize, deleted: &str) -> (usize, usize) {
+    let mut vocabulary = LocalVocabulary::default();
+    let rules = crate::ir::parse_rules(TRANSITIVE, &mut vocabulary).unwrap();
+    let schema = Schema::owl(&mut vocabulary);
+    let compiled = Rules {
+        rules: &rules,
+        lists: None,
+        schema: &schema,
+        equality: None,
+    };
+    let text: Vec<String> = (0..chains)
+        .flat_map(|c| (0..edges).map(move |i| format!("ex:c{c}n{i} rdfs:q ex:c{c}n{}", i + 1)))
+        .collect();
+    let mut asserted = load(&mut vocabulary, &text.join("\n"));
+    let deleted = load(&mut vocabulary, deleted);
+    asserted.sort_unstable();
+    let before = batch::materialise(&asserted, &rules, None, &schema).derived;
+    asserted.retain(|t| !deleted.contains(t));
+    let stack: Vec<Triple> = (before.iter().copied())
+        .filter(|t| asserted.binary_search(t).is_err() && !deleted.contains(t))
+        .collect();
+    let base = Delivered {
+        base: MemoryBase::new(&asserted, &stack),
+        facts: AtomicUsize::new(0),
+    };
+    let policy = Policy {
+        force: Some(Plan::Dred),
+        ..Policy::default()
+    };
+    let never = crate::eval::NEVER;
+    let result =
+        update_with(&base, &[], &deleted, compiled, None, never, policy).expect("never stopped");
+    assert_eq!(result.insert.len(), 0);
+    (base.facts.into_inner(), result.remove.len())
+}
+
+/// Deleting an edge of a transitive property reads as much beside a thousand separate chains
+/// of that property as beside ten: the pairs that can change are those of its own chain.
+#[test]
+fn a_delete_reads_only_its_own_part_of_a_transitive_property() {
+    // The pairs from the two nodes before the edge to the three after it.
+    let [few, many] = [10, 1000].map(|n| delete_from_chains(n, 4, "ex:c3n1 rdfs:q ex:c3n2"));
+    assert_eq!((few.1, many.1), (6, 6));
+    assert_eq!(few.0, many.0, "facts read beside 10 and 1000 chains");
+}
+
+/// Deleting the middle edge of one chain takes a quarter of the chain's squared length in
+/// pairs, and reads in proportion: a round asks each node once for the pairs it has, not once
+/// for each pair it loses. Twice the chain is four times the pairs, and so of the facts read.
+#[test]
+fn a_delete_from_the_middle_of_a_chain_reads_in_proportion_to_the_pairs_it_takes() {
+    let [short, long] = [20, 40].map(|edges| {
+        let middle = edges / 2;
+        let deleted = format!("ex:c0n{} rdfs:q ex:c0n{middle}", middle - 1);
+        delete_from_chains(1, edges, &deleted)
+    });
+    // From the middle edge's 10 (20) nodes before it to the 11 (21) after it.
+    assert_eq!((short.1, long.1), (110, 420));
+    assert!(
+        long.0 < 5 * short.0,
+        "facts read: {} for 110 pairs, {} for 420",
+        short.0,
+        long.0
+    );
+}
+
+/// Commits that delete and insert edges of a transitive property at once, asserted for itself
+/// or through a property below it, on cyclic graphs of eight nodes: the maintained pairs are
+/// a rematerialisation's.
+#[test]
+fn edges_deleted_and_inserted_at_once_keep_a_transitive_property_closed() {
+    let mut next = rng(0x5ec1_05ed);
+    let mut both = 0;
+    for case in 0..test_cases(300, 5000) {
+        let mut vocabulary = LocalVocabulary::default();
+        let edge = |next: &mut dyn FnMut(usize) -> usize| {
+            let property = ["p", "q", "q", "s"][next(4)];
+            format!("ex:n{} rdfs:{property} ex:n{}", next(8), next(8))
+        };
+        let mut edges: Vec<String> = (0..6 + next(8)).map(|_| edge(&mut next)).collect();
+        edges.sort();
+        edges.dedup();
+        let deleted: Vec<String> = (0..1 + next(3))
+            .map(|_| edges[next(edges.len())].clone())
+            .collect();
+        let mut inserted: Vec<String> = (0..next(3)).map(|_| edge(&mut next)).collect();
+        inserted.retain(|e| !edges.contains(e));
+        let mut facts = |lines: &[String]| {
+            let mut facts = load(&mut vocabulary, &lines.join("\n"));
+            facts.sort_unstable();
+            facts.dedup();
+            facts
+        };
+        let (asserted, added, removed) = (facts(&edges), facts(&inserted), facts(&deleted));
+        let (_, before, _) = commit(&mut vocabulary, Some(TRANSITIVE), &asserted, &[], &[]);
+        let (maintained, expected, _) = commit(
+            &mut vocabulary,
+            Some(TRANSITIVE),
+            &asserted,
+            &added,
+            &removed,
+        );
+        let lost = |t: &Triple| expected.binary_search(t).is_err() && !added.contains(t);
+        let gained = added.iter().any(|t| before.binary_search(t).is_err());
+        let p = load(&mut vocabulary, "ex:x rdfs:p ex:x")[0][1];
+        both += usize::from(gained && before.iter().any(|t| t[1] == p && lost(t)));
+        assert_eq!(
+            maintained, expected,
+            "case {case}: {edges:?} without {deleted:?}, with {inserted:?}"
+        );
+    }
+    assert!(both > 50, "cases that lose pairs and gain an edge: {both}");
+}
+
+/// The same under OWL 2 RL where the commit changes the property's declaration too: `ex:p` is
+/// declared transitive itself, through a class below `owl:TransitiveProperty`, both ways or
+/// not at all, before the commit and after it, each drawn. So a commit takes the declaration
+/// away, gives it, takes it away while the class gives it back, or leaves it, always beside a
+/// deleted and an inserted edge; many deleted edges are inserted again as the other property's.
+///
+/// A quarter of the cases are led to the third: the declaration comes back in the first round,
+/// and the edge that closes a new pair, from a node that lost none, only in the second.
+#[test]
+fn a_declaration_lost_or_given_beside_changed_edges_keeps_a_transitive_property_closed() {
+    const WAYS: [&str; 2] = ["ex:p rdf:type owl:TransitiveProperty", "ex:p rdf:type ex:S"];
+    let mut next = rng(0x7a5_1e55);
+    let (mut lost, mut given, mut regained) = (0, 0, 0);
+    for case in 0..test_cases(200, 1500) {
+        let edge = |next: &mut dyn FnMut(usize) -> usize| {
+            let property = ["p", "q"][next(2)];
+            format!("ex:n{} ex:{property} ex:n{}", next(6), next(6))
+        };
+        let mut edges: Vec<String> = (0..4 + next(6)).map(|_| edge(&mut next)).collect();
+        edges.sort();
+        edges.dedup();
+        let mut deleted: Vec<String> = (0..1 + next(2))
+            .map(|_| edges[next(edges.len())].clone())
+            .collect();
+        deleted.sort();
+        deleted.dedup();
+        let regains = next(4) == 0;
+        let mut inserted = vec![edge(&mut next)];
+        while edges.contains(&inserted[0]) {
+            inserted[0] = edge(&mut next);
+        }
+        if regains {
+            // From a node with no other edge to the start of a deleted one.
+            let start = deleted[0].split(' ').next().unwrap();
+            inserted[0] = format!("ex:n6 ex:p {start}");
+        }
+        for gone in &deleted {
+            let other = match gone.contains(" ex:p ") {
+                true => gone.replace(" ex:p ", " ex:q "),
+                false => gone.replace(" ex:q ", " ex:p "),
+            };
+            let again = regains || next(2) == 0;
+            if again && !edges.contains(&other) && !inserted.contains(&other) {
+                inserted.push(other);
+            }
+        }
+        // Which ways declare it, by bit.
+        let (before, after) = match regains {
+            true => (3, 2),
+            false => (next(4), next(4)),
+        };
+        for (bit, way) in WAYS.into_iter().enumerate() {
+            let [was, is] = [before, after].map(|ways| ways & (1 << bit) != 0);
+            if was {
+                edges.push(way.to_owned());
+            }
+            match (was, is) {
+                (true, false) => deleted.push(way.to_owned()),
+                (false, true) => inserted.push(way.to_owned()),
+                _ => {}
+            }
+        }
+        lost += usize::from(before != 0 && after == 0);
+        given += usize::from(before == 0 && after != 0);
+        regained += usize::from(before & 1 != 0 && after == 2);
+        edges.push("ex:S rdfs:subClassOf owl:TransitiveProperty".to_owned());
+        edges.push("ex:q rdfs:subPropertyOf ex:p".to_owned());
+        let mut vocabulary = LocalVocabulary::default();
+        let mut facts = |lines: &[String]| {
+            let mut facts = load(&mut vocabulary, &lines.join("\n"));
+            facts.sort_unstable();
+            facts
+        };
+        let (asserted, added, removed) = (facts(&edges), facts(&inserted), facts(&deleted));
+        let (maintained, expected, _) = commit(&mut vocabulary, None, &asserted, &added, &removed);
+        assert_eq!(
+            maintained, expected,
+            "case {case}: {edges:?} without {deleted:?}, with {inserted:?}"
+        );
+    }
+    assert!(
+        lost > 15 && given > 15 && regained > 15,
+        "declarations lost {lost}, given {given}, regained {regained}"
+    );
+}
+
+/// Two changes a random draw may miss, under OWL 2 RL. An edge inserted beside a deleted one,
+/// behind a node that lost nothing. And a deleted declaration that a class below
+/// `owl:TransitiveProperty` still gives, where the edge that closes the new pair is derived
+/// only once the property is transitive again.
+#[test]
+fn an_edge_beside_a_deleted_one_closes_a_transitive_property() {
+    for (asserted, deleted, inserted, expected) in [
+        (
+            "ex:p rdf:type owl:TransitiveProperty\nex:u ex:p ex:a\nex:c ex:p ex:d\nex:d ex:p ex:e",
+            "ex:c ex:p ex:d",
+            "ex:a ex:p ex:b",
+            "ex:u ex:p ex:b",
+        ),
+        (
+            "ex:p rdf:type owl:TransitiveProperty\nex:p rdf:type ex:S
+             ex:S rdfs:subClassOf owl:TransitiveProperty\nex:q rdfs:subPropertyOf ex:p
+             ex:a ex:p ex:b",
+            "ex:p rdf:type owl:TransitiveProperty\nex:a ex:p ex:b",
+            "ex:x ex:p ex:a\nex:a ex:q ex:b",
+            "ex:x ex:p ex:b",
+        ),
+    ] {
+        let mut vocabulary = LocalVocabulary::default();
+        let mut asserted = load(&mut vocabulary, asserted);
+        asserted.sort_unstable();
+        let deleted = load(&mut vocabulary, deleted);
+        let inserted = load(&mut vocabulary, inserted);
+        let pair = load(&mut vocabulary, expected)[0];
+        let (maintained, rebuilt, _) =
+            commit(&mut vocabulary, None, &asserted, &inserted, &deleted);
+        assert!(rebuilt.binary_search(&pair).is_ok(), "rebuilt: {expected}");
+        assert_eq!(maintained, rebuilt, "{expected}");
+    }
 }

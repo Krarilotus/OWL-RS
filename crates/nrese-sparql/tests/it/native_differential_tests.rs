@@ -1578,10 +1578,19 @@ fn is_part(part: &[String], whole: &[String]) -> bool {
 /// joining once it has enough (morsels of the first pattern; the left side of an OPTIONAL):
 /// it must return exactly min(limit, all) rows, each a row of the full result, with
 /// filters applied inside the joins, after them, OPTIONALs and expressions, at limits around
-/// the morsel size.
+/// the morsel size. Over one run, whose parts are read by column, and over two with deletions among
+/// the first pattern's rows, read row by row.
 #[test]
 fn limits_stop_early_with_rows_of_the_full_result() {
-    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let engine = Engine::new(EngineConfig {
+        background_maintenance: false,
+        compaction: nrese_engine::CompactionPolicy {
+            fanout: 0,
+            ..nrese_engine::CompactionPolicy::default()
+        },
+        ..EngineConfig::default()
+    })
+    .unwrap();
     let mut tx = engine.transaction();
     for i in 0..30_000u32 {
         let s = ex(&format!("s{i}"));
@@ -1608,18 +1617,55 @@ fn limits_stop_early_with_rows_of_the_full_result() {
         for quad in &quads {
             tx.insert(quad.as_ref());
         }
+        // Of the first 9,000 only the last 1,000 have a partner in the larger pattern, and in
+        // another only three: one among the first rows, two at the end.
+        let few = i == 3 || i >= 8_998;
+        for (p, held) in [("early", i < 9_000), ("late", i >= 8_000), ("few", few)] {
+            if held {
+                let quad = Quad::new(s.clone(), ex(p), ex("x"), GraphName::DefaultGraph);
+                tx.insert(quad.as_ref());
+            }
+        }
         if i % 4 == 0 {
             let quad = Quad::new(s, ex("extra"), ex("x"), GraphName::DefaultGraph);
             tx.insert(quad.as_ref());
         }
     }
     tx.commit().unwrap();
-    let snapshot = engine.snapshot();
+    let one_run = engine.snapshot();
+    let mut tx = engine.transaction();
+    for i in (0..30_000u32).step_by(700) {
+        let (s, new) = (ex(&format!("s{i}")), ex(&format!("s{}", 30_000 + i)));
+        for (p, held) in [("value", true), ("early", i < 9_000)] {
+            if held {
+                let value = match p {
+                    "value" => {
+                        Literal::new_typed_literal(format!("{}", i % 1000), xsd::INTEGER).into()
+                    }
+                    _ => Term::from(ex("x")),
+                };
+                let gone = Quad::new(s.clone(), ex(p), value.clone(), GraphName::DefaultGraph);
+                assert!(tx.remove(gone.as_ref()));
+                tx.insert(Quad::new(new.clone(), ex(p), value, GraphName::DefaultGraph).as_ref());
+            }
+        }
+        tx.insert(Quad::new(new, ex("link"), s, GraphName::DefaultGraph).as_ref());
+    }
+    tx.commit().unwrap();
+    let two_runs = engine.snapshot();
     let options = QueryOptions::default();
+    // As over larger patterns, where a LIMIT reads the first rows of the first alone.
+    let probing = QueryOptions {
+        index_joins: Some(true),
+        ..QueryOptions::default()
+    };
     for body in [
         format!("?s <{EX}type> <{EX}C1> ; <{EX}value> ?v ; <{EX}link> ?t"),
         format!("?s <{EX}type> ?c ; <{EX}link> ?t . ?t <{EX}value> ?v FILTER(?v > 500)"),
         format!("?s <{EX}value> ?v ; <{EX}link> ?t FILTER(?v < 3)"),
+        format!("?s <{EX}early> ?a . ?s <{EX}late> ?b"),
+        format!("?s <{EX}early> ?a . ?s <{EX}few> ?b"),
+        format!("?s <{EX}early> ?a . ?s <{EX}late> ?b FILTER(STR(?s) > \"{EX}s85\")"),
         format!("?s <{EX}type> ?c ; <{EX}value> ?v OPTIONAL {{ ?s <{EX}extra> ?t }}"),
         format!(
             "?s <{EX}type> ?c ; <{EX}value> ?v OPTIONAL {{ ?s <{EX}extra> ?t }} FILTER(BOUND(?t))"
@@ -1636,18 +1682,244 @@ fn limits_stop_early_with_rows_of_the_full_result() {
     ] {
         let full_text = format!("SELECT * WHERE {{ {body} }}");
         let full_query = SparqlParser::new().parse_query(&full_text).unwrap();
-        let full = rows(
-            evaluate_query(&snapshot, &full_query, &options).unwrap(),
-            false,
+        for snapshot in [&one_run, &two_runs] {
+            let full = rows(
+                evaluate_query(snapshot, &full_query, &options).unwrap(),
+                false,
+            );
+            for limit in [1, 10, 1023, 1024, 1025, 4097, 9000, 20_000, 100_000] {
+                let text = format!("SELECT * WHERE {{ {body} }} LIMIT {limit}");
+                let query = SparqlParser::new().parse_query(&text).unwrap();
+                for options in [&options, &probing] {
+                    let limited = rows(evaluate_query(snapshot, &query, options).unwrap(), false);
+                    assert_eq!(limited.len(), limit.min(full.len()), "{text}");
+                    assert!(
+                        is_part(&limited, &full),
+                        "{text}: not rows of the full result"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Spec: the pages of a join, read one by one with OFFSET and LIMIT from one snapshot, hold each row
+/// once, though no ORDER BY says which rows a page has: clients page so. Always where the joins keep
+/// the first pattern's order (two patterns, and a star), and else in the first 1,024 rows: a chain,
+/// and a merge of graphs, whose first pattern isn't read by the variable it is joined on.
+///
+/// - Input: 9,000 statements a predicate; in the chain the third pattern's terms fall as the first
+///   one's rise, so that joining on them turns the rows round.
+/// - Expected: pages of 10 to row 200, and of 100 to row 3,000 or 1,000, are together the rows of one
+///   LIMIT so long, each once.
+#[test]
+fn pages_of_a_join_hold_each_row_once() {
+    const ROWS: usize = 9_000;
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let mut tx = engine.transaction();
+    // Terms rise with their number.
+    for name in ["a", "b", "c", "d"] {
+        for i in 0..ROWS {
+            tx.intern(ex(&format!("{name}{i}")).as_ref().into());
+        }
+    }
+    for i in 0..ROWS {
+        let falling = ROWS - 1 - i;
+        for (s, p, o) in [
+            (format!("a{i}"), "p", format!("b{i}")),
+            (format!("b{i}"), "q", format!("c{falling}")),
+            (format!("c{i}"), "r", format!("d{i}")),
+            (format!("a{i}"), "x", format!("c{falling}")),
+            (format!("a{i}"), "y", format!("d{i}")),
+            (format!("a{}", i / 3), "three", format!("b{falling}")),
+        ] {
+            for graph in [GraphName::DefaultGraph, ex("g").into()] {
+                tx.insert(Quad::new(ex(&s), ex(p), ex(&o), graph).as_ref());
+            }
+        }
+    }
+    tx.commit().unwrap();
+    let snapshot = engine.snapshot();
+    for (body, union_default_graph, end) in [
+        ("?a e:p ?b . ?b e:q ?c", false, 3_000),
+        ("?a e:p ?b . ?a e:x ?c . ?a e:y ?d", false, 3_000),
+        ("?a e:three ?b . ?a e:x ?c . ?a e:y ?d", false, 3_000),
+        ("?a e:p ?b . ?b e:q ?c . ?c e:r ?d", false, 1_000),
+        ("?a e:y ?d . ?a e:x ?c . ?c e:r ?e", false, 1_000),
+        ("?a e:p ?b . ?a e:x ?c", true, 1_000),
+    ] {
+        // Probing, as over larger patterns.
+        let options = QueryOptions {
+            index_joins: Some(true),
+            union_default_graph,
+            ..QueryOptions::default()
+        };
+        for (limit, end) in [(10, 200), (100, end)] {
+            assert_pages(&snapshot, &options, body, limit, end);
+        }
+    }
+}
+
+/// Asserts that the pages of `limit` rows of `body` up to row `end`, put together, are the rows of
+/// one LIMIT `end`, each once.
+fn assert_pages(
+    snapshot: &nrese_engine::Snapshot,
+    options: &QueryOptions,
+    body: &str,
+    limit: usize,
+    end: usize,
+) {
+    let read = |limit: usize, offset: usize| {
+        let text =
+            format!("PREFIX e: <{EX}> SELECT * WHERE {{ {body} }} LIMIT {limit} OFFSET {offset}");
+        let query = SparqlParser::new().parse_query(&text).unwrap();
+        rows(evaluate_query(snapshot, &query, options).unwrap(), true)
+    };
+    let whole = read(end, 0);
+    assert_eq!(whole.len(), end, "{body}");
+    let once: std::collections::HashSet<_> = whole.iter().collect();
+    assert_eq!(once.len(), end, "{body}: a row twice");
+    for offset in (0..end).step_by(limit) {
+        let page = read(limit, offset);
+        assert_eq!(
+            page,
+            whole[offset..offset + limit],
+            "{body}: {offset}, by {limit}"
         );
-        for limit in [1, 10, 1023, 1024, 1025, 4097, 9000, 20_000, 100_000] {
-            let text = format!("SELECT * WHERE {{ {body} }} LIMIT {limit}");
-            let query = SparqlParser::new().parse_query(&text).unwrap();
-            let limited = rows(evaluate_query(&snapshot, &query, &options).unwrap(), false);
-            assert_eq!(limited.len(), limit.min(full.len()), "{text}");
+    }
+}
+
+/// Spec: as [`pages_of_a_join_hold_each_row_once`], where nothing makes the joins probe: whether they
+/// do must not depend on the page. A star's third pattern meets the rows of the second join, whose
+/// number grows with the page.
+///
+/// - Input: 99,000 statements a predicate, 500 fewer in the first pattern; for each of the first 80
+///   subjects 42 partners in the second pattern and 45 in the third, whose terms fall as the
+///   subjects rise, and there an inferred one too, of a smaller id than the asserted ones.
+/// - Expected: pages of 10 to row 200 are together the rows of `LIMIT 200`, over one graph, where a
+///   scan has a subject's asserted and inferred statements in one order and a probe one kind first;
+///   and over a merge of graphs, where a scan comes by its object.
+#[test]
+fn pages_of_a_star_hold_each_row_once_however_many_rows_its_joins_make() {
+    const ROWS: usize = 99_000;
+    let engine = Engine::new(EngineConfig {
+        background_maintenance: false,
+        ..EngineConfig::default()
+    })
+    .unwrap();
+    let mut tx = engine.transaction();
+    let mut terms = |name: &str| -> Vec<nrese_engine::TermId> {
+        (0..ROWS)
+            .map(|i| tx.intern(ex(&format!("{name}{i}")).as_ref().into()))
+            .collect()
+    };
+    let [a, s, b, c, d] = ["a", "s", "b", "c", "d"].map(&mut terms);
+    let [p, q, r] = ["p", "q", "r"].map(|name| tx.intern(ex(name).as_ref().into()));
+    let triple = nrese_engine::EncodedTriple::new;
+    for i in 0..ROWS {
+        // Behind the 80 subjects, others than those of the first pattern.
+        let subject = |partners: usize| match i < 80 * partners {
+            true => s[i / partners],
+            false => a[i],
+        };
+        if i < ROWS - 500 {
+            assert!(tx.insert_encoded(triple(a[i], p, s[i]).in_default_graph()));
+        }
+        for one in [
+            triple(subject(42), q, b[i]),
+            triple(subject(45), r, d[ROWS - 1 - i]),
+        ] {
+            assert!(tx.insert_encoded(one.in_default_graph()));
+        }
+        if i < 80 {
+            assert!(tx.insert_inferred(triple(s[i], r, c[i])));
+        }
+    }
+    tx.commit().unwrap();
+    engine.compact();
+    for union_default_graph in [false, true] {
+        let options = QueryOptions {
+            union_default_graph,
+            ..QueryOptions::default()
+        };
+        let body = "?a e:p ?s . ?s e:q ?b . ?s e:r ?c";
+        assert_pages(&engine.snapshot(), &options, body, 10, 200);
+    }
+}
+
+/// Spec: a page of a star needs no more memory than where its third pattern was scanned, however many
+/// partners the second one gives a subject: a probe holds no room for rows it doesn't make.
+///
+/// - Input: 2,048 subjects, the first of them with 102,000 partners in the second pattern, 150 or
+///   1,000 each; 40,000 statements in the third, of which the last ten of those subjects have one
+///   each. Over one graph and over a merge of graphs, where the second pattern is joined first.
+/// - Expected: the page is answered under each limit from the least that sufficed for the scan, by
+///   measurement, to half as much again, in steps of a fortieth.
+#[test]
+fn a_page_of_a_star_needs_no_more_memory_than_a_scan() {
+    const ROWS: usize = 40_000;
+    for (partners, one, merged) in [
+        (150, 152usize << 10, 5_473usize << 10),
+        (1_000, 683 << 10, 6_005 << 10),
+    ] {
+        let engine = Engine::new(EngineConfig {
+            background_maintenance: false,
+            ..EngineConfig::default()
+        })
+        .unwrap();
+        let mut tx = engine.transaction();
+        let terms = |name: &str, count: usize| -> Vec<nrese_engine::TermId> {
+            (0..count)
+                .map(|i| tx.intern(ex(&format!("{name}{i}")).as_ref().into()))
+                .collect()
+        };
+        let [a, s, o] = ["a", "s", "o"].map(|name| terms(name, ROWS));
+        let b = terms("b", 102_000);
+        let [p, q, r] = ["p", "q", "r"].map(|name| tx.intern(ex(name).as_ref().into()));
+        let triple = nrese_engine::EncodedTriple::new;
+        let subjects = b.len() / partners;
+        for i in 0..ROWS {
+            let last = i < subjects && i + 10 >= subjects;
+            tx.insert_encoded(triple(if last { s[i] } else { o[i] }, r, a[i]).in_default_graph());
+            if i < 2_048 {
+                tx.insert_encoded(triple(a[i], p, s[i]).in_default_graph());
+            }
+        }
+        for (i, &b) in b.iter().enumerate() {
+            tx.insert_encoded(triple(s[i / partners], q, b).in_default_graph());
+        }
+        tx.commit().unwrap();
+        engine.compact();
+        let snapshot = engine.snapshot();
+        let text = format!(
+            "PREFIX e: <{EX}> SELECT * WHERE {{ ?a e:p ?s . ?s e:q ?b . ?s e:r ?c }} LIMIT 10"
+        );
+        let query = SparqlParser::new().parse_query(&text).unwrap();
+        for (union_default_graph, least) in [(false, one), (true, merged)] {
+            let refused: Vec<usize> = (0..=20)
+                .map(|step| least + least * step / 40)
+                .filter(|&limit| {
+                    let options = QueryOptions {
+                        union_default_graph,
+                        resources: nrese_sparql::Resources {
+                            memory: nrese_exec::Envelope::new(Some(limit), None),
+                            ..Default::default()
+                        },
+                        ..QueryOptions::default()
+                    };
+                    match evaluate_query(&snapshot, &query, &options) {
+                        Ok(found) => {
+                            assert_eq!(rows(found, true).len(), 10);
+                            false
+                        }
+                        Err(nrese_sparql::QueryEvaluationError::MemoryLimit(_)) => true,
+                        Err(other) => panic!("{other}"),
+                    }
+                })
+                .collect();
             assert!(
-                is_part(&limited, &full),
-                "{text}: not rows of the full result"
+                refused.is_empty(),
+                "{partners} partners, merged {union_default_graph}: refused at {refused:?}"
             );
         }
     }

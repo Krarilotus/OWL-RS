@@ -119,7 +119,7 @@ fn request(file: &Path, replace: bool, invalid: InvalidStatements) -> BulkLoadRe
 /// Spec: an export with such literals loads back whole, strict or not, by a replacing load in
 /// every format and by any load in RDF/XML, JSON-LD and Binary RDF; the report counts the two
 /// repaired statements and none quarantined. By a plain load of the other formats the two are
-/// quarantined, and strict refuses the file.
+/// quarantined, in Turtle and TriG with their subjects' others, and strict refuses the file.
 #[test]
 fn an_older_export_loads_back_whole() {
     let dir = tempfile::tempdir().expect("dir");
@@ -155,7 +155,7 @@ fn an_older_export_loads_back_whole() {
                     (Ok(got), true) => *got == (6, 2, 0, 6, whole.clone()),
                     // Turtle and TriG write a subject's statements as one.
                     (Ok((parsed, repaired, quarantined, count, held)), false) => {
-                        (*repaired, *quarantined) == (0, 2)
+                        (*repaired, *quarantined) == (0, 6 - *count)
                             && (parsed == count && held.len() as u64 == *count)
                             && (*count == 4 || !lines)
                             && invalid == InvalidStatements::Quarantine
