@@ -2357,11 +2357,12 @@ mod tests {
                 }
             };
             // Count the cancellation checkpoints, including the final one after
-            // grounding; no timing or race.
+            // grounding; no timing or race. Each run has a program that knows nothing yet of
+            // its state, so all have the same checkpoints.
             let polls = AtomicUsize::new(0);
             let mut tx = engine.transaction();
             change(&mut tx);
-            maintain(&program, Some(&ground), &mut tx, &|| {
+            maintain(&program, Some(&ground.clone()), &mut tx, &|| {
                 polls.fetch_add(1, Ordering::Relaxed);
                 false
             })
@@ -2373,7 +2374,7 @@ mod tests {
                 polls.store(0, Ordering::Relaxed);
                 let mut tx = engine.transaction();
                 change(&mut tx);
-                let result = maintain(&program, Some(&ground), &mut tx, &|| {
+                let result = maintain(&program, Some(&ground.clone()), &mut tx, &|| {
                     polls.fetch_add(1, Ordering::Relaxed) >= at
                 });
                 assert!(result.is_err(), "revive={revive}, checkpoint={at}");
