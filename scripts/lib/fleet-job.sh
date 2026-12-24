@@ -18,7 +18,10 @@
 #                                 answer with no E it can read (none, not in the fleet's local
 #                                 YYYY-MM-DDTHH:MM:SS form, or no answer at all) moves nothing.
 #   fleet_results                 the directory its results were fetched to (nothing: none came)
-#   fleet_cancel                  cancels it, once (also on an interrupt)
+#   fleet_cancel                  cancels it, once (also on an interrupt); never one taken up (fleet_taken)
+#   fleet_job_now ID              how job ID stands: its state; `done` and `failed` only with results to read,
+#                                 else `never` (it ended at its start deadline, never started) or `lost`;
+#                                 `unknown` to the fleet; fails when the fleet doesn't answer
 #   q TEXT                        TEXT as a TOML string
 #
 # Silence is a call with no answer: no reply, a call that failed (whatever it printed), a timeout or
@@ -38,6 +41,8 @@ fleet_host=""
 fleet_end_by=0
 fleet_max_s=0
 fleet_cancelled=""
+# Set while fleet_id is a job another call submitted: followed, never cancelled.
+fleet_taken=""
 fleet_label=${fleet_label:-fleet job}
 
 python() {
@@ -45,7 +50,7 @@ python() {
 }
 fleet_say() { echo "$fleet_label${fleet_id:+ $fleet_id}: $*" >&2; }
 fleet_cancel() {
-  [ -z "$fleet_id" ] || [ "$fleet_id" = "$fleet_cancelled" ] || {
+  [ -z "$fleet_id" ] || [ -n "$fleet_taken" ] || [ "$fleet_id" = "$fleet_cancelled" ] || {
     timeout --kill-after=10 60 "$fleet_bin" cancel "$fleet_id" > /dev/null 2>&1
     fleet_cancelled=$fleet_id
   }
@@ -78,6 +83,32 @@ fleet_submit() {
   rm -f "$err"
   [ -n "$fleet_id" ]
 }
+
+# fleet_field NAME: the JSON answer on stdin's field NAME, `a.b` inside a (nothing: it has none).
+fleet_field() {
+  python -c 'import functools, json, sys
+said = sys.stdin.read()
+answer, _ = json.JSONDecoder().raw_decode(said, said.index("{"))
+print(functools.reduce(lambda j, k: j[k], sys.argv[1].split("."), answer) or "")' "$1" 2> /dev/null | tr -d '\r'
+}
+
+fleet_job_now() {
+  local said state
+  said=$(timeout --kill-after=10 30 "$fleet_bin" status "$1" --json 2>&1) \
+    || { [ "${said%$'\r'}" = "no job $1" ] && echo unknown; return; }
+  state=$(printf '%s\n' "$said" | fleet_field state)
+  if [ "$state" = done ] || [ "$state" = failed ]; then
+    said=$(timeout --kill-after=10 300 "$fleet_bin" results "$1" --json 2>&1)
+    if [ -z "$(printf '%s\n' "$said" | fleet_field path)" ]; then
+      case $(printf '%s\n' "$said" | fleet_field result.cause) in
+        "") return 1 ;;
+        start-deadline) state=never ;;
+        *) state=lost ;;
+      esac
+    fi
+  fi
+  [ -n "$state" ] && echo "$state"
+} < /dev/null
 
 fleet_follow() {
   local start_s=$1 max_s=$2 est_s=${3:-0} poll_s=${NRESE_FLEET_POLL_S:-10}
@@ -139,8 +170,12 @@ if j.get("state"):
           fi
           [ $SECONDS -lt $start_by ] || [ $SECONDS -lt $held_by ] \
             || { fleet_say "no host started it within $start_s s$late"; fleet_cancel; return 75; } ;;
-        done | failed) return 0 ;;
-        cancelled | blocked) fleet_say "it was $fleet_state"; fleet_id=""; return 75 ;;
+        done) return 0 ;;
+        failed) [ "$(fleet_job_now "$fleet_id")" != never ]; return $(($? * 75)) ;;
+        cancelled | blocked)
+          late=$(timeout --kill-after=10 30 "$fleet_bin" results "$fleet_id" --json 2> /dev/null | fleet_field result.by)
+          fleet_say "it was $fleet_state${late:+ by $late (its limit, or by hand)}; the next call submits it afresh"
+          fleet_id=""; return 75 ;;
       esac
     fi
     # And before the sleep: taking the answer in can itself outlast MAX_S on a slow host.

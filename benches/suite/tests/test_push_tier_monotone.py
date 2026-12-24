@@ -50,9 +50,7 @@ RECORD = '#!/bin/sh\necho "{name} $*" >> "$CALLS"\nexit 0\n'
 # ALONE_FAILS ("crate:exit ..."): `check` of each crate it names, with its test targets, exits so: one
 # whose tests don't compile alone (101), or the guard refusing the build (75).
 STUBS = {
-    # A test run reports one test run, as libtest's result line does (the seeds step counts them).
     "scripts/cargo-guarded.sh": '#!/bin/sh\necho "guarded ${NRESE_FUZZ_SEED:+seed=$NRESE_FUZZ_SEED }$*" >> "$CALLS"\n'
-                                '[ "$1" != test ] || echo "test result: ok. 1 passed; 0 failed; 0 ignored"\n'
                                 '[ "$1" = check ] || exit 0\ncase " $* " in *" --tests "*) ;; *) exit 0 ;; esac\n'
                                 'for fail in ${ALONE_FAILS:-}; do [ "${fail%%:*}" != "$4" ] || exit "${fail#*:}"; done\n'
                                 'exit 0\n',

@@ -257,13 +257,7 @@ fn canned(answer: impl Fn(&str) -> ServiceResults + Send + Sync + 'static) -> Qu
 }
 
 fn count(n: u64) -> Vec<String> {
-    vec![
-        Literal::new_typed_literal(
-            n.to_string(),
-            NamedNode::new_unchecked("http://www.w3.org/2001/XMLSchema#integer"),
-        )
-        .to_string(),
-    ]
+    vec![Literal::new_typed_literal(n.to_string(), nrese_rdf::vocab::xsd::INTEGER).to_string()]
 }
 
 /// A blank node label in an endpoint's answer names a node of that answer only (SPARQL 1.1
@@ -338,6 +332,29 @@ fn remote_blank_nodes_are_local_to_their_answer() {
             "{body}"
         );
     }
+}
+
+/// A nested triple term of an answer stays as it is but for its blank nodes' names: each
+/// level's subject and predicate with its own object.
+#[test]
+fn a_remote_triple_term_keeps_its_levels() {
+    let deep = (0..4).fold(
+        Term::from(BlankNode::new_unchecked("b")),
+        |object, level| {
+            let part = |name| ex(&format!("{name}{level}"));
+            Triple::new(part("s"), part("p"), object).into()
+        },
+    );
+    let answer = deep.clone();
+    let options = canned(move |_| ServiceResults {
+        variables: vec![Variable::new_unchecked("t")],
+        rows: vec![vec![Some(answer.clone())]],
+    });
+    let query = format!("SELECT ?t WHERE {{ SERVICE <{REMOTE}> {{ ?t <{EX}p> <{EX}o> }} }}");
+    let row = rows(&engine(&[]), &query, &options).unwrap().remove(0);
+    let label = row.split(' ').find(|word| word.starts_with("_:")).unwrap();
+    assert_ne!(label, "_:b");
+    assert_eq!(row.replace(label, "_:b"), deep.to_string());
 }
 
 /// `SERVICE SILENT ?e`: a row whose ?e is no IRI (a literal, or unbound) can't be sent
@@ -976,6 +993,38 @@ fn an_endpoint_answers_for_the_rows_that_name_it_alone() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A run of BINDs that labels a blank node is evaluated whole before a value from outside is compared
+/// with the BIND it is put in for: a call in an EXISTS behind that BIND is made for the row the
+/// comparison drops too, and where it fails the query does.
+#[test]
+fn a_call_behind_a_value_put_in_is_made_for_each_row_of_a_run_with_a_label() {
+    let (local, endpoints) = items_and_endpoints();
+    let query = |name: &str| {
+        format!(
+            "SELECT ?x {{ VALUES ?x {{ :item1 :item2 }} FILTER EXISTS {{ \
+             BIND(BNODE('k') AS ?a) BIND(:item1 AS ?x) BIND(BNODE('k') AS ?b) \
+             BIND(EXISTS {{ SERVICE <http://{name}.example/> {{ :item3 :type ?c }} }} AS ?d) \
+             FILTER(sameTerm(?a, ?b)) }} }}"
+        )
+    };
+    let (answer, calls) = asked(&local, &endpoints, &query("up"));
+    assert_eq!(answer, Ok(vec!["<item1>".to_owned()]));
+    assert_eq!(calls, [1, 1], "a call for each row");
+    let (answer, _) = asked(&local, &endpoints, &query("down"));
+    assert!(answer.is_err_and(|e| e.contains("down")));
+}
+
+/// Such a run in a SERVICE is sent as text: the endpoint gets the comparison with the value from
+/// outside as a FILTER, so it answers for the row it fits alone.
+#[test]
+fn a_run_with_a_label_in_a_service_is_sent_with_its_comparison() {
+    let (local, endpoints) = items_and_endpoints();
+    let query = "SELECT ?x { VALUES ?x { :item1 :item2 } FILTER EXISTS { SERVICE <http://up.example/> \
+                 { BIND(BNODE('k') AS ?a) BIND(:item1 AS ?x) BIND(isBlank(?a) AS ?b) } } }";
+    let (answer, _) = asked(&local, &endpoints, query);
+    assert_eq!(answer, Ok(vec!["<item1>".to_owned()]));
 }
 
 /// Spec: SPARQL 1.1 Federated Query §3.2: a SERVICE with a written IRI is evaluated by itself,

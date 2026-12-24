@@ -23,6 +23,7 @@ pub(crate) fn gathered(
     pattern: &GraphPattern,
     returned: Option<&[Variable]>,
 ) -> Option<GraphPattern> {
+    holds(pattern).2.then_some(())?;
     let open = &opened(pattern);
     let labels: HashSet<Variable> = (shared_blanks(pattern, open).0.iter())
         .map(internal::blank_variable)
@@ -341,9 +342,31 @@ pub(super) fn is_written(pattern: &GraphPattern) -> bool {
 }
 
 /// Whether `t` is no statement in a search's vocabulary.
-fn plain(t: &TriplePattern) -> bool {
+pub(super) fn plain(t: &TriplePattern) -> bool {
     !matches!(&t.predicate, NamedNodePattern::NamedNode(p)
         if super::search::names_search(p.as_str()))
+}
+
+/// Whether `pattern` holds a search, a predicate a value could make one, and a blank node: all this
+/// module is for. Most queries hold none, and are spared its work.
+pub(super) fn holds(pattern: &GraphPattern) -> (bool, bool, bool) {
+    let (mut search, mut variable, mut blank) = (false, false, false);
+    let named = |t: &TermPattern| !matches!(t, TermPattern::BlankNode(_) | TermPattern::Triple(_));
+    pattern.find(&mut |n| {
+        match n {
+            Node::Pattern(GraphPattern::Bgp { patterns }) => patterns.iter().for_each(|t| {
+                search |= !plain(t);
+                variable |= matches!(t.predicate, NamedNodePattern::Variable(_));
+                blank |= !named(&t.subject) || !named(&t.object);
+            }),
+            Node::Pattern(GraphPattern::Path {
+                subject, object, ..
+            }) => blank |= !named(subject) || !named(object),
+            _ => {}
+        }
+        false
+    });
+    (search, variable, blank)
 }
 
 /// The triples of `pattern` that may be a search's or not by what a `LATERAL` or an `EXISTS` puts in

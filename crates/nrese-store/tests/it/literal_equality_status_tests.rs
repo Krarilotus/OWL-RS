@@ -221,14 +221,14 @@ fn an_equality_met_on_a_store_holding_data_is_withheld() {
 /// only through `:F`.
 const ALIASED: &str = ":F owl:sameAs owl:FunctionalProperty . :p a :F .";
 
-/// A library store reopened from disk without a rebuild: its marker doesn't record whether the
-/// rules equated two literals, so its reads of literals are withheld, whatever its data hold,
-/// until a rebuild (a rematerialisation) finds no such equality. The pair on a functional
+/// A store reopened from disk without a rebuild says of its reads of literals what it said before:
+/// they are withheld where the rules equated two literals, and told `complete` where its marker
+/// says that they equated none. The pair on a functional
 /// property; that property made functional through an equality ([`ALIASED`], `owl2-rl`); the
 /// pair written under compact equality and reopened with it off (rebuilt at the first write);
-/// and two spellings with nothing to equate them. Rebuilt, only the last is told `complete`.
+/// and two spellings with nothing to equate them, the one that is told `complete`.
 #[test]
-fn a_store_reopened_without_a_rebuild_withholds_the_word_until_one_finds_no_literal_equality() {
+fn a_store_reopened_without_a_rebuild_keeps_its_word_on_literals() {
     let words = |store: &StoreService| READS.map(|query| read(store, query).1);
     let pair = format!(":s :p {INTEGER} , {DECIMAL} .");
     // Name, axiom, the mode it is reopened in (else its own), whether the rules equate the pair.
@@ -267,7 +267,11 @@ fn a_store_reopened_without_a_rebuild_withholds_the_word_until_one_finds_no_lite
                     reopened.is_some() || store.last_materialisation().is_none(),
                     "{case}: the reopened store was rematerialised"
                 );
-                told_otherwise(store, &format!("{case} reopened"), &mut unmet);
+                if equated {
+                    told_otherwise(store, &format!("{case} reopened"), &mut unmet);
+                } else if words(store) != ["complete", "complete"] {
+                    unmet.push(format!("{case} reopened: {:?}", words(store)));
+                }
                 let rules = after.reasoner().config().materialised_program();
                 store.rematerialise(rules.expect("rules")).expect("rebuild");
                 if equated {
@@ -352,10 +356,9 @@ fn literal_read_over_reopened_subproperty(
     (rebuilt, reopened)
 }
 
-/// On reopen with matching rules, unrestricted OWL 2 QL reads stay complete with
-/// this data and restricted reads by support keep the grant cap; neither is given the
-/// reopen as a reason, since OWL 2 QL equates no literals. OWL 2 RL withholds both reads
-/// for possible literal equality until a rebuild.
+/// On reopen with matching rules, unrestricted reads stay complete with this data and restricted
+/// reads by support keep the grant cap, under OWL 2 QL and OWL 2 RL; neither is given the
+/// reopen as a reason.
 #[test]
 fn reopened_literal_reads_follow_the_matching_program() {
     use nrese_reasoner::rulesets::Ruleset;
@@ -376,7 +379,7 @@ fn reopened_literal_reads_follow_the_matching_program() {
             ql_rewriting: ql,
             ..StoreConfig::on_disk(dir.path()).with_ql_consistency(nrese_store::QlConsistency::On)
         };
-        let reads = |store: &StoreService, phase: &str, reopened, unmet: &mut Vec<String>| {
+        let reads = |store: &StoreService, phase: &str, unmet: &mut Vec<String>| {
             [
                 ("unrestricted", ReadScope::All, false),
                 (
@@ -386,15 +389,10 @@ fn reopened_literal_reads_follow_the_matching_program() {
                 ),
             ]
             .map(|(reader, scope, capped)| {
-                let unknown = reopened && ruleset == Ruleset::Owl2Rl;
-                let expected = if capped || unknown {
-                    "sound-only"
-                } else {
-                    "complete"
-                };
+                let expected = if capped { "sound-only" } else { "complete" };
                 let (answer, word, reasons) = read_as(store, query, scope);
                 if word != expected
-                    || reasons.iter().any(|r| r.contains(REOPENED)) != unknown
+                    || reasons.iter().any(|r| r.contains(REOPENED))
                     || reasons.iter().any(|r| r.contains("can't read every graph")) != capped
                 {
                     unmet.push(format!("{regime} {reader} {phase}: {word} {reasons:?}"));
@@ -407,7 +405,7 @@ fn reopened_literal_reads_follow_the_matching_program() {
             (store.execute_update(&SparqlUpdateRequest::new(data.clone()))).expect("data");
             store.rematerialise(ruleset).expect("rebuild");
             store.use_reasoning_rules(Some(ruleset.into()));
-            reads(&store, "before reopen", false, &mut unmet)
+            reads(&store, "before reopen", &mut unmet)
         };
         let store = StoreService::new(config()).expect("reopen");
         store.use_reasoning_rules(Some(ruleset.into()));
@@ -415,14 +413,14 @@ fn reopened_literal_reads_follow_the_matching_program() {
             store.last_materialisation().is_none(),
             "{regime}: the reopened store was rematerialised"
         );
-        let reopened_answers = reads(&store, "reopened", true, &mut unmet);
+        let reopened_answers = reads(&store, "reopened", &mut unmet);
         if reopened_answers != rebuilt_answers {
             unmet.push(format!(
                 "{regime} reopened answers: {reopened_answers:?} != {rebuilt_answers:?}"
             ));
         }
         store.rematerialise(ruleset).expect("rebuild");
-        reads(&store, "rebuilt", false, &mut unmet);
+        reads(&store, "rebuilt", &mut unmet);
     }
     assert!(
         unmet.is_empty(),
@@ -471,7 +469,8 @@ fn only_a_rebuild_that_finds_no_literal_equality_gives_the_word_back() {
 /// nothing about graphs they can't read). With the two spellings equated in such a graph,
 /// and the same values there with nothing to equate them, its reads of the same data it
 /// reads are told alike, word and reasons: whether it sees every inference or those its
-/// graphs support, under `owl2-rl` with the rewriting and without, and under `owl2-dl`. With
+/// graphs support, under `owl2-rl` with the rewriting and without, and under `owl2-dl`; and
+/// whether the store has just been written, was opened again or was rebuilt after that. With
 /// the pair equated in a graph it reads, a reader by support is told it.
 #[test]
 fn a_reader_of_some_graphs_is_told_alike_with_a_hidden_literal_equality_and_without() {
@@ -488,41 +487,53 @@ fn a_reader_of_some_graphs_is_told_alike_with_a_hidden_literal_equality_and_with
         ("owl2-rl", Some(QlRewritingMode::Off)),
         ("owl2-dl", None),
     ] {
-        let store = |graph: &str, axiom: &str| {
-            let pipeline = open(ruleset, config("replication", None));
-            if let Some(mode) = rewriting {
-                pipeline.store().set_ql_rewriting(mode);
+        let dirs = [(); 3].map(|()| tempfile::tempdir().expect("dir"));
+        for phase in ["written", "reopened", "rebuilt"] {
+            let store = |at: usize, graph: &str, axiom: &str| {
+                let pipeline = open(ruleset, config("replication", Some(dirs[at].path())));
+                if let Some(mode) = rewriting {
+                    pipeline.store().set_ql_rewriting(mode);
+                }
+                if phase == "written" {
+                    let pair = format!("GRAPH {graph} {{ {axiom} :s :p {INTEGER} , {DECIMAL} . }}");
+                    insert(&pipeline, &format!("{visible} {pair}"));
+                } else {
+                    let current = pipeline.store().last_materialisation().is_none();
+                    assert!(current, "{ruleset} {phase}: rebuilt at the open");
+                }
+                if phase == "rebuilt" {
+                    let rules = pipeline.reasoner().config().materialised_program();
+                    (pipeline.store().rematerialise(rules.expect("rules"))).expect("rebuild");
+                }
+                pipeline
+            };
+            let case = format!("{ruleset} {rewriting:?} {phase}");
+            let (equated, plain) = (store(0, ":hidden", SOURCES[0]), store(1, ":hidden", ""));
+            let every = read_as(equated.store(), reads[0], ReadScope::All).2;
+            if !every.iter().any(|r| r.contains(REASON)) {
+                unmet.push(format!(
+                    "setup: {case}: a reader of every graph isn't told: {every:?}"
+                ));
             }
-            let pair = format!("GRAPH {graph} {{ {axiom} :s :p {INTEGER} , {DECIMAL} . }}");
-            insert(&pipeline, &format!("{visible} {pair}"));
-            pipeline
-        };
-        let case = format!("{ruleset} {rewriting:?}");
-        let (equated, plain) = (store(":hidden", SOURCES[0]), store(":hidden", ""));
-        let every = read_as(equated.store(), reads[0], ReadScope::All).2;
-        if !every.iter().any(|r| r.contains(REASON)) {
-            unmet.push(format!(
-                "setup: {case}: a reader of every graph isn't told: {every:?}"
-            ));
-        }
-        // The control: the pair equated in a graph it reads, a reader by support is told,
-        // under the rules (`owl2-dl` tells every reader of some graphs `not-certified`).
-        if ruleset == "owl2-rl" {
-            let own = store(":open", SOURCES[0]);
-            let (_, word, reasons) = read_as(own.store(), reads[0], reader(true));
-            if word == "complete" || !reasons.iter().any(|r| r.contains(REASON)) {
-                unmet.push(format!("{case}: in a graph it reads: {word} {reasons:?}"));
+            // The control: the pair equated in a graph it reads, a reader by support is told,
+            // under the rules (`owl2-dl` tells every reader of some graphs `not-certified`).
+            if ruleset == "owl2-rl" {
+                let own = store(2, ":open", SOURCES[0]);
+                let (_, word, reasons) = read_as(own.store(), reads[0], reader(true));
+                if word == "complete" || !reasons.iter().any(|r| r.contains(REASON)) {
+                    unmet.push(format!("{case}: in a graph it reads: {word} {reasons:?}"));
+                }
             }
-        }
-        for by_support in [false, true] {
-            for query in reads {
-                let told = read_as(equated.store(), query, reader(by_support));
-                let alone = read_as(plain.store(), query, reader(by_support));
-                if (&told.1, &told.2) != (&alone.1, &alone.2) {
-                    unmet.push(format!(
-                        "{case} by support {by_support}: {query}: {} {:?}, not {} {:?}",
-                        told.1, told.2, alone.1, alone.2
-                    ));
+            for by_support in [false, true] {
+                for query in reads {
+                    let told = read_as(equated.store(), query, reader(by_support));
+                    let alone = read_as(plain.store(), query, reader(by_support));
+                    if (&told.1, &told.2) != (&alone.1, &alone.2) {
+                        unmet.push(format!(
+                            "{case} by support {by_support}: {query}: {} {:?}, not {} {:?}",
+                            told.1, told.2, alone.1, alone.2
+                        ));
+                    }
                 }
             }
         }
@@ -538,8 +549,11 @@ fn a_reader_of_some_graphs_is_told_alike_with_a_hidden_literal_equality_and_with
 /// (`inferred = "visible"`) or, `by_support`, those its graphs support.
 fn reader_of_open(by_support: bool) -> nrese_store::ReadScope {
     nrese_store::ReadScope::Graphs(Arc::new(nrese_sparql::GraphAccess {
-        graphs: vec!["http://example.com/open".to_owned()],
-        default_graph: true,
+        patterns: nrese_sparql::GraphPatterns {
+            graphs: vec!["http://example.com/open".to_owned()],
+            default_graph: true,
+            ..nrese_sparql::GraphPatterns::default()
+        },
         inferred: true,
         inferred_by_support: by_support,
         ..nrese_sparql::GraphAccess::default()
@@ -585,15 +599,18 @@ fn a_reader_by_support_is_told_of_an_equality_its_graphs_derive() {
 /// Certification suspended by rules of another ruleset (`use_reasoning_rules`, as an embedding
 /// caller may) while the store keeps its `owl2-rl` record: the `owl2-rl` pipeline still
 /// maintains the closure, and a commit that equates two literals then has no certificate to
-/// mark. Certified again under `owl2-rl`, a read of a later value is still withheld.
+/// mark. Certified again under `owl2-rl`, a read of a later value is still withheld, also after
+/// a reopen.
 #[test]
 fn an_equality_committed_while_certification_is_suspended_stays_withheld() {
     use nrese_reasoner::rulesets::Ruleset;
     let mut unmet = Vec::new();
     for mode in MODES {
-        let pipeline = open("owl2-rl", config(mode, None));
+        let dir = tempfile::tempdir().expect("dir");
+        let pipeline = open("owl2-rl", config(mode, Some(dir.path())));
         let store = pipeline.store();
         insert(&pipeline, ":u :r :w .");
+        assert!(marker(dir.path()).contains(CLEAR), "{mode}: the setup");
         store.use_reasoning_rules(Some(Ruleset::Rdfs.into()));
         insert(
             &pipeline,
@@ -602,10 +619,169 @@ fn an_equality_committed_while_certification_is_suspended_stays_withheld() {
         store.use_reasoning_rules(Some(Ruleset::Owl2Rl.into()));
         insert(&pipeline, &format!(":t :q {INTEGER} ."));
         told_otherwise(store, mode, &mut unmet);
+        drop(pipeline);
+        let reopened = open("owl2-rl", config(mode, Some(dir.path())));
+        told_otherwise(reopened.store(), &format!("{mode} reopened"), &mut unmet);
     }
     assert!(
         unmet.is_empty(),
         "an equality committed while certification was suspended is told complete after:\n{}",
         unmet.join("\n")
     );
+}
+
+const CLEAR: &str = " literals-clear\n";
+
+fn marker(dir: &Path) -> String {
+    std::fs::read_to_string(dir.join("reasoning.state")).expect("a marker")
+}
+
+/// Spec (docs/spec/reasoning-semantics.md, freshness): the marker says `literals-clear` where a rebuild
+/// equated no literals, whatever format the store is in.
+#[test]
+fn only_a_rebuild_without_a_literal_equality_says_so() {
+    use nrese_store::StoreFormat;
+    for (ruleset, format) in [
+        ("owl2-dl", StoreFormat::Raised),
+        ("owl2-rl", StoreFormat::Raised),
+        ("owl2-rl", StoreFormat::AsFound),
+    ] {
+        for mode in MODES {
+            for (axiom, equated) in [("", false), (SOURCES[0], true)] {
+                let dir = tempfile::tempdir().expect("dir");
+                let mut config = config(mode, Some(dir.path()));
+                config.format = format;
+                let pipeline = open(ruleset, config);
+                insert(&pipeline, &format!("{axiom} :s :p {INTEGER} , {DECIMAL} ."));
+                let rules = pipeline.reasoner().config().materialised_program();
+                let store = pipeline.store();
+                store.rematerialise(rules.expect("rules")).expect("rebuild");
+                let text = marker(dir.path());
+                let case = format!("{ruleset} {mode} {format:?} equated {equated}: {text}");
+                assert_eq!(text.contains(CLEAR), !equated, "{case}");
+            }
+        }
+    }
+}
+
+/// Spec: a commit that equates two literals takes the marker's word back before it is logged. Where
+/// that can't be written, the commit is refused, nothing is changed, and the same commit goes
+/// through later. A stop between the two leaves a store that says less than it could, never
+/// more; a commit that equates none leaves the marker alone.
+#[test]
+fn a_commit_that_equates_literals_takes_the_markers_word_back_first() {
+    for ruleset in RULESETS {
+        let dirs = [(); 2].map(|()| tempfile::tempdir().expect("dir"));
+        let [dir, stopped] = &dirs;
+        let on_disk = |dir: &Path| config("representatives", Some(dir));
+        let equate = format!("INSERT DATA {{ :s :p {DECIMAL} }}");
+        {
+            let pipeline = open(ruleset, on_disk(dir.path()));
+            insert(&pipeline, &format!("{} :s :p {INTEGER} .", SOURCES[0]));
+            insert(&pipeline, &format!(":t :q {INTEGER} ."));
+            assert!(marker(dir.path()).contains(CLEAR), "{ruleset}: the setup");
+        }
+        crate::support::copy_dir(dir.path(), stopped.path());
+        let pipeline = open(ruleset, on_disk(dir.path()));
+        let revision = pipeline.store().current_revision();
+        // A directory where the marker is written first: its file can't be made.
+        let aside = dir.path().join("reasoning.state.tmp");
+        std::fs::create_dir(&aside).expect("a directory");
+        let command =
+            || MutationCommand::Update(SparqlUpdateRequest::new(format!("{PREFIXES}{equate}")));
+        let refused = pipeline.apply(command(), &Requester::all(), &MutationTicket::new());
+        assert!(refused.is_err(), "{ruleset}: committed without the marker");
+        assert_eq!(pipeline.store().current_revision(), revision, "{ruleset}");
+        assert!(marker(dir.path()).contains(CLEAR), "{ruleset}: as it was");
+        assert_eq!(read(pipeline.store(), READS[0]).1, "complete", "{ruleset}");
+        std::fs::remove_dir(&aside).expect("removed");
+        update(&pipeline, &equate);
+        assert_eq!(
+            pipeline.store().current_revision(),
+            revision + 1,
+            "{ruleset}"
+        );
+        assert!(!marker(dir.path()).contains(CLEAR), "{ruleset}: taken back");
+        drop(pipeline);
+
+        // What a stop after the marker's write and before the log's leaves.
+        std::fs::copy(
+            dir.path().join("reasoning.state"),
+            stopped.path().join("reasoning.state"),
+        )
+        .expect("copied");
+        for (what, dir, spellings) in [("after it", dir, 2), ("stopped before it", stopped, 1)] {
+            let pipeline = open(ruleset, on_disk(dir.path()));
+            let store = pipeline.store();
+            assert!(store.last_materialisation().is_none(), "{ruleset}, {what}");
+            let mut unmet = Vec::new();
+            told_otherwise(store, &format!("{ruleset}, {what}"), &mut unmet);
+            assert!(unmet.is_empty(), "{unmet:#?}");
+            let (answer, _, _) = read(store, "SELECT (COUNT(*) AS ?n) WHERE { :s :p ?v }");
+            assert!(
+                answer.contains(&format!("\"{spellings}\"")),
+                "{ruleset}, {what}: {answer}"
+            );
+        }
+    }
+}
+
+/// Spec: a marker that was removed isn't made again by a commit that would only take back what it says.
+/// A clear of the inferences removes it and then fails once its checkpoint has its name, by a
+/// sync of the directory: the store takes no more writes, and the next open finds the cleared
+/// inferences. No marker calls them current, so they are made again.
+#[test]
+fn a_refused_commit_does_not_bring_a_removed_marker_back() {
+    let mut shown = 0;
+    for passes in 0..8 {
+        let dir = tempfile::tempdir().expect("dir");
+        let pipeline = open("owl2-rl", config("representatives", Some(dir.path())));
+        insert(&pipeline, &format!("{} :s :p {INTEGER} .", SOURCES[0]));
+        insert(&pipeline, ":C rdfs:subClassOf :D . :a a :C .");
+        let before = checkpoints(dir.path());
+        nrese_engine::fault_points::fail_dir_sync_after(Some((dir.path(), passes)));
+        let cleared = pipeline.store().clear_inferred();
+        nrese_engine::fault_points::fail_dir_sync_after(None);
+        let marked = || dir.path().join("reasoning.state").exists();
+        if cleared.is_ok() || marked() || checkpoints(dir.path()) == before {
+            continue;
+        }
+        shown += 1;
+        let equate = format!("{PREFIXES}INSERT DATA {{ :s :p {DECIMAL} }}");
+        let refused = pipeline.apply(
+            MutationCommand::Update(SparqlUpdateRequest::new(equate)),
+            &Requester::all(),
+            &MutationTicket::new(),
+        );
+        assert!(refused.is_err(), "{passes}: the log takes no more writes");
+        let brought_back = marked();
+        drop(pipeline);
+        let pipeline = open("owl2-rl", config("representatives", Some(dir.path())));
+        let store = pipeline.store();
+        let rules = pipeline.reasoner().config().materialised_program();
+        let rules = rules.expect("rules");
+        // As a server's start does.
+        if !store.reasoning_is_current(&rules) {
+            store.rematerialise(&rules).expect("rebuild");
+        }
+        let (answer, _, _) = read(store, "SELECT ?t WHERE { :a a ?t FILTER(?t = :D) }");
+        assert!(
+            answer.contains("http://example.com/D"),
+            "{passes}: {answer}"
+        );
+        assert!(!brought_back, "{passes}: the marker is back");
+    }
+    assert!(
+        shown > 0,
+        "no clear failed after its checkpoint had its name"
+    );
+}
+
+fn checkpoints(dir: &Path) -> Vec<std::ffi::OsString> {
+    let mut names: Vec<_> = (std::fs::read_dir(dir).expect("a listing"))
+        .map(|entry| entry.expect("an entry").file_name())
+        .filter(|name| name.to_string_lossy().ends_with(".nck"))
+        .collect();
+    names.sort_unstable();
+    names
 }

@@ -59,7 +59,7 @@ fn e1_followup_alias_retention_is_charged_once() {
         .parse_query("SELECT * WHERE {}")
         .unwrap();
     assert!(
-        native_pattern(&query, &options, &limited).is_err(),
+        native_pattern(&query, &options, &limited, false).is_err(),
         "preparation must propagate the alias refusal too"
     );
 }
@@ -948,6 +948,220 @@ fn a_limit_over_several_patterns_leaves_nothing_charged() {
          hold 0 (the first pattern's {ROWS} rows of two columns are {} bytes)",
         ROWS * 2 * 8
     );
+}
+
+/// Spec: a query that has room for its evaluation answers, whatever room the key of its part in
+/// the result cache would take beside it: the request doesn't hold that key. Its pattern holds a
+/// literal of 200,000 bytes, and the scan takes 65,536 bytes for a chunk of its rows. So also as
+/// the first read of a transaction's pending state, which has a cache of its own.
+#[test]
+fn the_key_of_a_part_takes_no_room_from_its_evaluation() {
+    const LONG: usize = 200_000;
+    let engine = default_store((0..10).map(|i| (format!("s{i}"), "p".to_owned(), format!("o{i}"))));
+    let snapshot = engine.snapshot();
+    let filter = format!("?s <urn:p> ?o FILTER(?o != \"{}\")", "x".repeat(LONG));
+    let mut refused = Vec::new();
+    for form in [
+        format!("ASK {{ {filter} }}"),
+        format!("SELECT * {{ {filter} }} LIMIT 1"),
+    ] {
+        let query = SparqlParser::new().parse_query(&form).unwrap();
+        for (at, spare) in (0..64).step_by(8).chain((0..64).step_by(8)).enumerate() {
+            // Each second time over, a version nobody has read yet.
+            let pending = (at >= 8).then(|| {
+                let mut tx = engine.transaction();
+                let (s, p, o) = (node(&format!("t{at}")), node("p"), node("o"));
+                tx.insert(Quad::new(s, p, o, GraphName::DefaultGraph).as_ref());
+                tx.pending_snapshot()
+            });
+            let snapshot = pending.as_ref().unwrap_or(&snapshot);
+            let limit = own_bytes(snapshot) + 2 * LONG + (spare << 10);
+            let mut options = QueryOptions {
+                result_cache: Some(Arc::new(crate::ResultCache::new(1 << 26))),
+                ..QueryOptions::default()
+            };
+            options.resources.memory = Envelope::new(Some(limit), None);
+            if let Err(error) = crate::evaluate_query(snapshot, &query, &options) {
+                let state = if at < 8 { "published" } else { "pending" };
+                refused.push(format!(
+                    "{}, {state}, {spare} KiB spare: {error}",
+                    &form[..6]
+                ));
+            }
+            assert!(!options.resources.memory.refused(), "{spare} KiB spare");
+        }
+    }
+    assert!(refused.is_empty(), "{refused:#?}");
+}
+
+/// Spec: a cross product below a GROUP BY is grouped in chunks, within memory that has no room for
+/// the product. Two runs of BINDs that each compare a pre-bound variable's value share no variable
+/// by that, whether they label a blank node or not: 300 groups of 300, by chunks of 1,000 rows.
+#[test]
+fn runs_that_compare_a_value_share_nothing_below_a_group_by() {
+    const NODES: usize = 300;
+    let loops = |i: usize| (format!("s{i}"), "p".to_owned(), format!("s{i}"));
+    let engine = default_store((0..NODES).map(loops));
+    engine.compact();
+    let snapshot = engine.snapshot();
+    for bind in ["IF(isBlank(BNODE('k')), 1, 0)", "1"] {
+        let side = |v: &str| format!("{{ ?{v} <urn:p> ?{v} BIND({bind} AS ?x) }}");
+        let text = format!(
+            "SELECT ?i (COUNT(DISTINCT *) AS ?n) WHERE {{ {} {} }} GROUP BY ?i",
+            side("i"),
+            side("j")
+        );
+        let query = SparqlParser::new().parse_query(&text).unwrap();
+        let one = (
+            Variable::new_unchecked("x"),
+            Term::from(nrese_rdf::Literal::from(1)),
+        );
+        let mut options = QueryOptions {
+            pre_bound: Some(Arc::new(HashMap::from([one]))),
+            cross_chunk_rows: Some(1_000),
+            ..QueryOptions::default()
+        };
+        options.resources.memory = Envelope::new(Some(own_bytes(&snapshot) + (1 << 20)), None);
+        let crate::QueryResults::Solutions(solutions) =
+            crate::evaluate_query(&snapshot, &query, &options).expect("room for the chunks")
+        else {
+            panic!("a SELECT")
+        };
+        let counts: Vec<String> = solutions
+            .map(|s| s.unwrap().get("n").unwrap().to_string())
+            .collect();
+        let all = Term::from(nrese_rdf::Literal::from(NODES as i64)).to_string();
+        assert_eq!(counts, vec![all; NODES], "{text}");
+    }
+}
+
+/// Spec (SEP-0006): LATERAL evaluates its right side for each solution of its left, so for none not
+/// at all. In an EXISTS inside a run that compares a value put in, a run of its own compares one that
+/// never fits, for the same variable or another: the product behind it, which the memory has no room
+/// for, is not made.
+#[test]
+fn a_run_inside_a_run_compares_its_own_value() {
+    const NODES: usize = 300;
+    let loops = |i: usize| (format!("s{i}"), "p".to_owned(), format!("s{i}"));
+    let engine = default_store((0..NODES).map(loops));
+    engine.compact();
+    let snapshot = engine.snapshot();
+    for inner in ["x", "z"] {
+        let text = format!(
+            "SELECT ?v ?ok WHERE {{ VALUES ?v {{ 0 1 }} BIND(?v AS ?x) BIND(BNODE('k') AS ?a) \
+             BIND(EXISTS {{ BIND(0 AS ?{inner}) BIND(BNODE('k') AS ?b) \
+             LATERAL {{ ?i <urn:p> ?i . ?j <urn:p> ?j }} }} AS ?ok) }}"
+        );
+        let query = SparqlParser::new().parse_query(&text).unwrap();
+        let one = |name: &str| {
+            let one = Term::from(nrese_rdf::Literal::from(1));
+            (Variable::new_unchecked(name), one)
+        };
+        let mut options = QueryOptions {
+            pre_bound: Some(Arc::new(HashMap::from([one("x"), one("z")]))),
+            ..QueryOptions::default()
+        };
+        options.resources.memory = Envelope::new(Some(own_bytes(&snapshot) + (1 << 20)), None);
+        let crate::QueryResults::Solutions(solutions) =
+            crate::evaluate_query(&snapshot, &query, &options).expect("no product is made")
+        else {
+            panic!("a SELECT")
+        };
+        let rows: Vec<[String; 2]> = solutions
+            .map(|s| s.unwrap())
+            .map(|s| ["v", "ok"].map(|name| s.get(name).unwrap().to_string()))
+            .collect();
+        let expected = [nrese_rdf::Literal::from(1), nrese_rdf::Literal::from(false)];
+        assert_eq!(rows, [expected.map(|value| value.to_string())], "{text}");
+    }
+}
+
+/// Spec: an ASK's pattern is copied where values are put in, and the copy, held while it is
+/// evaluated, is charged; without values nothing is copied, nor charged. Here the pattern holds a
+/// literal of 64 KiB.
+#[test]
+fn an_ask_with_values_put_in_is_charged_for_its_copy() {
+    const LONG: usize = 1 << 16;
+    let engine = default_store([("s".to_owned(), "p".to_owned(), "o".to_owned())]);
+    let snapshot = engine.snapshot();
+    let text = format!(
+        "ASK {{ ?this <urn:p> ?v FILTER(?v != \"{}\") }}",
+        "x".repeat(LONG)
+    );
+    let query = SparqlParser::new().parse_query(&text).unwrap();
+    let charged = |pre_bound| {
+        let options = QueryOptions {
+            pre_bound,
+            ..QueryOptions::default()
+        };
+        let ctx = Context::new(&snapshot, &options, None, None);
+        let before = ctx.budget.used();
+        let prepared = native_pattern(&query, &options, &ctx, false).unwrap();
+        let after = ctx.budget.used();
+        drop(prepared);
+        after - before
+    };
+    assert_eq!(charged(None), 0, "the query's own pattern");
+    let this = (Variable::new_unchecked("this"), Term::from(node("s")));
+    let with_value = charged(Some(Arc::new(HashMap::from([this]))));
+    assert!(with_value >= LONG, "{with_value} bytes for the copy");
+}
+
+/// Spec: one solution answers an ASK, and the evaluation stops at it: within memory that has no
+/// room for all solutions it answers, evaluated or written, without a result cache and with one,
+/// which then holds no more than that solution: the same pattern's SELECT still gives them all.
+#[test]
+fn an_ask_answers_without_room_for_all_solutions() {
+    const SUBJECTS: usize = 5_000;
+    let first = (0..SUBJECTS).map(|i| (format!("s{i}"), "p".to_owned(), format!("a{i}")));
+    let partners = (0..SUBJECTS)
+        .flat_map(|i| (0..20).map(move |j| (format!("s{i}"), "q".to_owned(), format!("b{j}"))));
+    let engine = default_store(first.chain(partners));
+    engine.compact();
+    let snapshot = engine.snapshot();
+    let limit = own_bytes(&snapshot) + (3 << 19);
+    for body in [
+        "?s <urn:p> ?a . ?s <urn:q> ?b",
+        "?s <urn:p> ?a OPTIONAL { ?s <urn:q> ?b }",
+        "?s <urn:q> ?b BIND(CONCAT(STR(?s), STR(?b)) AS ?t)",
+        "{ ?s <urn:q> ?b BIND(STR(?s) AS ?t) } UNION { ?s <urn:q> ?b BIND(STR(?b) AS ?t) }",
+    ] {
+        let query = |form: &str| {
+            let text = format!("{form} {{ {body} }}");
+            SparqlParser::new().parse_query(&text).unwrap()
+        };
+        let (ask, select) = (query("ASK"), query("SELECT *"));
+        let cache = crate::ResultCache::new(1 << 26).admitting_all();
+        for cache in [None, Some(Arc::new(cache))] {
+            let mut options = QueryOptions {
+                result_cache: cache,
+                ..QueryOptions::default()
+            };
+            options.resources.memory = Envelope::new(Some(limit), None);
+            assert!(
+                crate::evaluate_query(&snapshot, &select, &options).is_err(),
+                "no room for all: {body}"
+            );
+            let answer = crate::evaluate_query(&snapshot, &ask, &options);
+            assert!(
+                matches!(answer, Ok(crate::QueryResults::Boolean(true))),
+                "evaluated: {body}: {:?}",
+                answer.err()
+            );
+            let mut out = Vec::new();
+            let json = crate::ResultsFormat::Json;
+            let written = crate::write_results(&snapshot, &ask, &options, json, None, &mut out);
+            assert!(matches!(written, Some(Ok(()))), "written: {body}");
+            assert!(String::from_utf8_lossy(&out).contains("true"), "{body}");
+            options.resources.memory = Envelope::new(None, None);
+            let crate::QueryResults::Solutions(all) =
+                crate::evaluate_query(&snapshot, &select, &options).expect("room")
+            else {
+                panic!("a SELECT")
+            };
+            assert!(all.count() >= 20 * SUBJECTS, "all solutions: {body}");
+        }
+    }
 }
 
 /// Spec (D16-579): the same LIMIT's morsels hold no more than they are charged at any moment

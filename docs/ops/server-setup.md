@@ -25,6 +25,25 @@ with your data loaded, and how to stop and upgrade it. Every setting is in the
 - Opening a store creates the data directory and any missing directory above it, and syncs
   each one's name. If a holding directory can't be synced (one this process can't read, for
   example), the open is refused, so create the data directory beforehand.
+- <a id="store-role"></a>A directory opens only as what it is: a repository, or the server's own store
+  (`system/` in the server's data directory: users, rights, their history, saved queries). Its file
+  `store.role` says which, in one line, `role repository` or `role system`. The first open writes
+  it. A directory without it, from an earlier version, is judged by what it holds:
+  - One with a `repository.json` never opens as the server's own store.
+  - One that never had a commit, and has no `repository.json`, is what it is opened as.
+  - One with any statement outside the server's own three graphs (`urn:nrese:system:access`,
+    `:history` and `:queries`) is a repository. So is one without statements that has a
+    `repository.json`, or that never knew one of these three names.
+  - One with statements in these graphs alone isn't opened as a repository, since it may be the
+    server's own store. Nor is one without statements and `repository.json` that ever knew one of
+    the names. Any use of a name counts then, also as a term in another graph.
+
+  A refusal changes nothing in the directory but its lock file, and its message names the line to
+  write into `store.role` if the directory is the other after all. A server judges its own store
+  before it changes the default repository or, as a replica, asks for an image: if one of the two is
+  refused, it doesn't start, and what was refused is as it was. (Its own store may have its
+  `store.role` by then.) Another repository that is refused is listed as unavailable with the
+  message, or left out where its file says `role system`, and the server runs on.
 - The same process serves the SPARQL endpoints, the console at `/console` (`/` redirects there)
   and the operator page at `/ops` (also at `/ui`).
 - For more queries, [read replicas](replication.md) follow a primary's log. Nothing partitions
@@ -202,7 +221,8 @@ docker start nrese
   `.xml`, `.jsonld`, `.json`, `.n3` or `.brf`. A compressed file (`.gz`) isn't read, so unpack
   it first. Triple formats load into the default graph, or into `--graph`, and quad formats keep
   their graphs. Blank nodes are fresh for each load.
-- `--replace` replaces the dataset instead of adding to it.
+- `--replace` replaces the dataset instead of adding to it. An export of an earlier version loads
+  whole this way ([older exports](backups.md#older-exports)).
 - A statement that can't be read goes to the repository's [quarantine](../design/quarantine.md),
   and the load goes on (`store.invalid_statements = "quarantine"`, the default), where the loader
   can read past it: a line in N-Triples and N-Quads, a statement up to its `.` in Turtle and
@@ -266,22 +286,34 @@ setting) they lock its data directory, so they fail while another process has it
 default in-memory mode they open an empty store and read nothing of the directory, so set the
 mode for them as for the server.
 
+<a id="what-an-open-writes"></a>Each of them can write to the directory as it opens it, also one that only reads:
+
+- The file [`store.role`](#store-role), where there is none.
+- The statements of the file in `store.ontology_path`, if one is set, that the store doesn't hold
+  yet. The next start or `query` then derives the inferences again.
+- `load` and `query`, like the server, bring a store of an earlier version to the new format. **So the
+  first `query` on such a store upgrades it, and earlier versions can't open it after that**
+  ([upgrading](#upgrading)). `backup` and `print-query` leave a store in the format it has.
+
+A read replica's store gets neither the ontology nor the new format.
+
 | Command | Arguments and options (defaults) | What it does | Fails when |
 |---|---|---|---|
 | (none) | | *store*. Opens the store, brings the inferred statements up to date, then serves HTTP on `server.bind_address` until SIGTERM or SIGINT ([stopping](#stopping)) | the configuration is invalid; the directory is locked; the address can't be bound ([`failed to bind`](#err-failed-to-bind)); reasoning at start fails |
 | `load` | `FILE...` (format by extension); `--replace` (default: add); `--graph IRI` (triple formats; default: the default graph); `--strict` or `--quarantine` (older `--skip-errors`; default: `store.invalid_statements`) | *store*. Commits the files' statements, then, with reasoning on, derives the inferences again, and prepares the planner's statistics ([loading data](#loading-data)) | no file; a file can't be read or parsed (with `--strict`: any bad statement); the data is inconsistent under the ruleset (exit `1`, the data stays loaded, and the server starts in quarantine) |
-| `query` | `QUERY` or `--file FILE`; `--format` `json`, `xml`, `csv`, `tsv`, or for CONSTRUCT and DESCRIBE `nt`, `ttl`, `nq`, `trig`, `rdf`, `jsonld` (default JSON, N-Triples) | *store*. Answers one query over every graph, to standard output | both or neither of `QUERY` and `--file`; an unknown format; the query doesn't parse or fails |
-| `print-query` | `QUERY` or `--file FILE`; `--form paths\|values` (default `paths`); `--schema FILE` (repeatable; default: the configured store) | *store* without `--schema`. Prints the query as plain SPARQL 1.1. Changes nothing | exit `2`: it can't be written exactly, with the reasons on standard error. Exit `1`: both or neither of `QUERY` and `--file`; another `--form`; the query doesn't parse; without `--schema`, the directory is locked |
+| `query` | `QUERY` or `--file FILE`; `--format` `json`, `xml`, `csv`, `tsv`, or for CONSTRUCT and DESCRIBE `nt`, `ttl`, `nq`, `trig`, `rdf`, `jsonld` (default JSON, N-Triples) | *store*. Answers one query over every graph, to standard output. The first one on a store of an earlier version [upgrades](#upgrading) it, with no way back | both or neither of `QUERY` and `--file`; an unknown format; the query doesn't parse or fails |
+| `print-query` | `QUERY` or `--file FILE`; `--form paths\|values` (default `paths`); `--schema FILE` (repeatable; default: the configured store) | *store* without `--schema`. Prints the query as plain SPARQL 1.1. Upgrades no store, but [opening it can write](#what-an-open-writes) | exit `2`: it can't be written exactly, with the reasons on standard error. Exit `1`: both or neither of `QUERY` and `--file`; another `--form`; the query doesn't parse; without `--schema`, the directory is locked |
 | `convert` | `INPUT OUTPUT` (formats by extension) | Writes `OUTPUT` from `INPUT`, without a store | not two files; an unknown extension; a named graph in a format without graphs |
 | `check-config` | | Validates the configuration and prints the main settings in effect, a `cpu:` line and `configuration is valid` ([what it prints](config-reference.md#validation)) | the configuration is invalid: it names the setting and the reason |
 | `config-schema` | | Prints the JSON Schema of the configuration file | |
 | `--version` | (alone, first) | Prints `nrese-server VERSION`, and the source revision the build was given (`NRESE_BUILD_REVISION`) after it, then exits | |
 | `backup` | `DIR` | *store*. Writes an [image](backups.md#image-backups) of the default repository's store into `DIR` | the directory is locked; `DIR` already holds a backup; writing fails |
-| `restore` | `DIR`; `--wal LOGDIR` (repeatable; default: no replay); `--until-revision N`, `--until-time T`, or both | Places the image in `DIR` in the configured data directory, then replays the log ([point-in-time restore](backups.md#point-in-time-restore)) | the data directory holds a store, or a removed store's `reasoning.state`; the image fails its manifest check; the image is newer than `N`, or the log ends before `N`; `T` comes before the image's last commit, or the image has no commit times |
+| `restore` | `DIR`; `--wal LOGDIR` (repeatable; default: no replay); `--until-revision N`, `--until-time T`, or both | Places the image in `DIR` in the configured data directory, then replays the log ([point-in-time restore](backups.md#point-in-time-restore)) | the data directory holds a store, or something of a removed one (`reasoning.state`, `store.hold`, `quarantine/converted-*`); its `store.role` says that it is the server's own store; the image fails its manifest check; the image is newer than `N`, or the log ends before `N`; `T` comes before the image's last commit, or the image has no commit times |
 | `prune-archive` | `REVISION` | Removes the segments in `wal-archive/` whose records all come before `REVISION`. Safe while the server runs | no revision, or not a number |
 
 `query` first brings the inferred statements up to date, as a start does, and derives them again
-if the rules changed since. It writes them, so it may change the store's files, not its data.
+if the rules changed since. It writes them, so it may change the store's files. The stored
+statements change only by [what the open writes](#what-an-open-writes).
 `print-query` reads the asserted statements alone and brings nothing up to date.
 
 `print-query` writes a query that a store without reasoning, holding the same statements,
@@ -374,7 +406,7 @@ design. Each part has a gauge in `/metrics`:
 | The data and its indexes | the statements | the data | `nrese_index_bytes`, `nrese_store_quads` |
 | The dictionary | every distinct term ever written (a deleted term keeps its entry) | the distinct terms, so a store that keeps receiving new terms keeps growing | `nrese_dictionary_terms`, `nrese_dictionary_bytes` |
 | The full-text index | the dictionary's literals, from the first text search on | as the dictionary | `nrese_text_index_terms` |
-| The result cache | repeated queries on an unchanged store (after a commit, the first result stored drops the older revisions' entries) | `budgets.result_cache` | `nrese_query_cache_bytes` |
+| The result cache | repeated queries on an unchanged store (after a commit, the first result stored drops the older revisions' entries) | `budgets.result_cache`, and the room for the keys of running queries beside it, an eighth more, at least 1 MiB and at most 64 MiB ([the result cache](config-reference.md#the-result-cache)) | `nrese_query_cache_bytes`, without that room |
 | The write-ahead log (on disk) | writes | `store.checkpoint_after_wal`, then a checkpoint | `nrese_wal_bytes_since_checkpoint` |
 | A checkpoint's working memory, outside every memory limit ([limits](../limits.md#memory-and-stopping)) | the dictionary's terms | the checkpoint's end | |
 | The log archive (`store.wal_archive` on) | every checkpoint | `nrese-server prune-archive` | |
@@ -396,8 +428,33 @@ one's slope.
 ## Upgrading
 
 A data directory written by an earlier NRESE, [the earlier `main`](../releases/v1.5.md) included, opens as it is, with no
-migration step. Checkpoints of formats 4 to 11 are read, and the log is replayed (also after a
-crash or a kill). The repositories, their settings and rules, the namespaces, the access state
+step of yours. Checkpoints of formats 4 to 12 are read, and the log is replayed (also after a
+crash or a kill). **The first start of v1.5.2 brings the store to a new format, once, and earlier
+versions can't open it after that:** take the copy in step 1 before it.
+
+- Text values stored as `rdf:langString` or `rdf:dirLangString` without a language, which RDF
+  doesn't have, become plain strings. The log says how many, how many
+  statements became the same as another one, so that the count of statements can fall, and
+  what the shapes say against it. The originals are kept in
+  `quarantine/converted-<revision>-<time>.jsonl` of the store's directory; image backups and
+  replicas don't carry these files ([limits](../limits.md#language-datatypes)).
+- Each directory gets its file `store.role` ([data directories](#store-role)). One that holds only the
+  server's own records, or their remains, no longer opens as a repository until that file says so.
+- With reasoning on, a store of v1.5.0 derives its inferences again once. One of v1.5.1 does so only
+  where the upgrade changes what they rest on, as when it converts text values.
+- Each repository is brought over when it opens, `load` and `query` do it too, and `backup` and
+  `print-query` leave a store in the format it has.
+- If the memory doesn't hold the change, or the disk its originals, the store opens as it was and
+  the log says why; the next start tries again. A conversion too large for one commit is made in
+  several. Once one of them is made, the store opens only when the rest is too: until then the
+  server doesn't start, or, for a repository other than the default one, runs on without it. The log
+  names the cause, and the next start goes on from there.
+- A store with a checkpoint of a format before 9, which only development builds wrote, opens as it
+  is and is brought over by the first start after its next checkpoint.
+
+With read replicas, upgrade the replicas first ([replication](replication.md#upgrading)).
+
+The repositories, their settings and rules, the namespaces, the access state
 (users, local logins, roles, workspaces, saved queries) and the image backups carry over. Sessions
 and the result cache start empty, as at every start.
 
@@ -441,13 +498,14 @@ What changes on purpose:
 Both versions lock a data directory the same way, so an old and a new process never have it
 open at once.
 
-To roll back: the earlier binary opens the directory again until the new one writes its first
-checkpoint (a bulk load, a background or an explicit checkpoint). From then on checkpoints are
-format 12, which earlier binaries refuse: the earlier binary stops with "… uses an unsupported storage format; reload the data into a new directory".
-Its advice to reload isn't the way back: open the copy of the data directory taken before the
-upgrade with the earlier binary, or restore the image backup taken then. Before that point the earlier binary opens the
-directory, deriving again where the rules differ. It doesn't open a repository switched to a mode
-it lacks (`owl2-dl`), so switch that back first. It ignores settings it doesn't know
+To roll back: earlier versions don't open a store in the new format. They stop with "… uses an
+unsupported storage format; reload the data into a new directory" and change no data. The way
+back is the copy of the data directory, or the image backup, taken before the first start of the
+new version; one taken later is in the new format too. An N-Quads export can be loaded into any
+version at any time, but it holds only the stated statements of one repository: not its settings,
+rules, namespaces and quarantine, nor the users, rights and other repositories. An older version
+doesn't open a repository switched to a mode it lacks (`owl2-dl`), so switch that back first.
+It ignores settings it doesn't know
 (`ql_rewriting`, `query_timeout_ms`), and reads `inferred = "supported"` as `hidden`.
 
 The upgrade is tested: `crates/nrese-server/tests/it/upgrade_tests.rs` opens a data directory

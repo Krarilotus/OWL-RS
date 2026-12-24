@@ -295,7 +295,7 @@ fn run(
     let (solutions, form) = match index_answer(&ctx, query, options) {
         Some(solutions) => (solutions?, Form::Select),
         None => {
-            let (pattern, form, _, _) = native_pattern(query, options, &ctx)?;
+            let (pattern, form, _, _) = native_pattern(query, options, &ctx, false)?;
             (ctx.eval_root(&pattern, options.pin.as_ref())?, form)
         }
     };
@@ -385,7 +385,7 @@ pub(crate) fn explain(
         let decoded = ctx.decodes.load(AtomicOrdering::Relaxed);
         return Ok((Vec::new(), steps, rows as u64, decoded, None));
     }
-    let (pattern, form, rewrites, ql) = native_pattern(query, options, &ctx)?;
+    let (pattern, form, rewrites, ql) = native_pattern(query, options, &ctx, true)?;
     ctx.trace = Some(RefCell::default());
     let solutions = ctx.eval_root(&pattern, options.pin.as_ref())?;
     ctx.check()?;
@@ -420,7 +420,7 @@ pub(crate) fn plan(
     options: &QueryOptions,
 ) -> Result<PlanParts, QueryEvaluationError> {
     let mut ctx = Context::for_query(snapshot, query, options);
-    let (pattern, _, rewrites, ql) = native_pattern(query, options, &ctx)?;
+    let (pattern, _, rewrites, ql) = native_pattern(query, options, &ctx, true)?;
     // Traced for the BGPs planned without the characteristic sets ([`Context::with_sets`]):
     // their notes follow the plan's nodes, in the order planned.
     ctx.trace = Some(RefCell::default());
@@ -494,7 +494,7 @@ pub(crate) fn write_results(
     let ctx = Context::for_query(snapshot, query, options);
     let evaluated = match index_answer(&ctx, query, options) {
         Some(solutions) => solutions.map(|solutions| (solutions, Form::Select)),
-        None => match native_pattern(query, options, &ctx) {
+        None => match native_pattern(query, options, &ctx, false) {
             Ok((pattern, form, _, _)) => ctx
                 .eval_root(&pattern, options.pin.as_ref())
                 .map(|solutions| (solutions, form)),
@@ -590,7 +590,7 @@ impl<'w> QuadChanges<'w> {
     /// charged first.
     fn keep(&mut self, quad: nrese_rdf::Quad, delete: bool) -> Result<(), BudgetExceeded> {
         if let Some(writable) = self.writable {
-            if !writable.allows_graph(&quad.graph_name) {
+            if !writable.patterns.allows_graph(&quad.graph_name) {
                 self.refused[usize::from(delete)].get_or_insert(quad.graph_name);
                 return Ok(());
             }
@@ -714,9 +714,13 @@ pub(crate) fn delete_insert<'w>(
             let Some(s) = term(&quad.subject)?.and_then(subject) else {
                 continue;
             };
-            let Some(o) = term(&quad.object)? else {
+            let Some(mut o) = term(&quad.object)? else {
                 continue;
             };
+            // A stored language string without its tag is no literal to write anew.
+            if let Some(plain) = o.as_ref().untagged_as_plain() {
+                o = plain;
+            }
             changes
                 .keep(nrese_rdf::Quad::new(s, p, o, g), false)
                 .map_err(memory)?;
@@ -825,11 +829,14 @@ fn index_answer(
 /// query form, and the rewrites that changed it: the one preparation every delivery of the
 /// answer reads (results, typed results, the direct writer, EXPLAIN and its plan), so a
 /// request option holds in all of them. Pre-bound variables are put in last
-/// ([`substitute::Values::top`]), their blank nodes registered on `ctx`.
+/// ([`substitute::Values::top`]), their blank nodes registered on `ctx`. An ASK's stands alone,
+/// marked on `ctx` ([`Context::first`]); EXPLAIN's (`shown`) under the limit
+/// it shows.
 fn native_pattern<'q>(
     query: &'q Query,
     options: &QueryOptions,
     ctx: &Context<'_>,
+    shown: bool,
 ) -> Result<NativePattern<'q>, QueryEvaluationError> {
     let (_, form) = pattern_and_form(query);
     let mut rewrites = Vec::new();
@@ -859,6 +866,15 @@ fn native_pattern<'q>(
     };
     // ASK needs one solution: LIMIT 1 lets the evaluation stop at it.
     let pattern = match form {
+        Form::Ask if !ctx.as_written && !shown => {
+            // Its copy with the values put in, below: charged before it is made.
+            if let (Some(_), Cow::Borrowed(pattern)) = (&options.pre_bound, &pattern) {
+                let bytes = nrese_sparql_syntax::visit::Node::Pattern(pattern).held_bytes();
+                ctx.budget.charge(bytes)?;
+            }
+            ctx.first.set(true);
+            pattern
+        }
         Form::Ask if !ctx.as_written => {
             rewrites.push("ask-limit");
             // The query's own pattern, copied under the limit: charged before it is copied.
@@ -1545,9 +1561,10 @@ fn as_path(pattern: &GraphPattern) -> Option<PathPattern<'_>> {
     }
 }
 
+/// The variables in scope of `pattern`: not what a run of BINDs makes for itself alone.
 fn bound_variables(pattern: &GraphPattern, out: &mut Vec<Variable>) {
     pattern.on_in_scope_variable(|v| {
-        if !out.contains(v) {
+        if !out.contains(v) && !substitute::compares(v) {
             out.push(v.clone());
         }
     });
@@ -1673,6 +1690,10 @@ struct Context<'a> {
     /// A LIMIT for the next basic graph pattern, BIND or UNION: any this many of its rows will do
     /// ([`Context::eval_limited`]). Taken by the pattern, so nothing nested sees it.
     limit: Cell<Option<usize>>,
+    /// Whether the first solution of the next pattern evaluated is enough, as of a `Slice` of it:
+    /// an ASK's root ([`native_pattern`]). Taken where it is evaluated or found in the cache
+    /// ([`Context::eval_cached`]), so nothing nested sees it.
+    first: Cell<bool>,
     /// The graph that triple patterns match in (`GRAPH`).
     graph: RefCell<GraphScope>,
     /// [`QueryOptions::as_written`].
@@ -1869,7 +1890,7 @@ impl<'a> Context<'a> {
             dataset,
         );
         let resolved = match &options.access {
-            Some(access) => resolved.restricted(snapshot, access),
+            Some(access) => resolved.restricted(snapshot, &access.patterns),
             None => resolved,
         };
         let store_default = resolved.store_default;
@@ -1960,6 +1981,7 @@ impl<'a> Context<'a> {
             depth: Cell::new(0),
             probed: Cell::default(),
             limit: Cell::new(None),
+            first: Cell::default(),
             graph: RefCell::new(scope),
             synthetic: Cell::new(0),
             services: options.services.clone(),
@@ -2539,6 +2561,56 @@ impl<'a> Context<'a> {
         result
     }
 
+    /// The rows of `inner` from `start` on, at most `length`.
+    fn slice(
+        &self,
+        inner: &GraphPattern,
+        start: usize,
+        length: Option<usize>,
+    ) -> NativeResult<Solutions> {
+        // The rows up to the slice's end; all, where the sum is past 64 bits.
+        let wanted = length.map(|length| start.saturating_add(length));
+        // LIMIT over one (filtered, projected) pattern: stream the scan, stop early.
+        if let Some(wanted) = wanted
+            && let Some(mut solutions) = self.limited_scan(inner, wanted)?
+        {
+            solutions.table.slice(start, length);
+            return Ok(solutions);
+        }
+        // ORDER BY + LIMIT: only the first `wanted` rows need a full order.
+        if let GraphPattern::OrderBy {
+            inner: sorted,
+            expression,
+        } = inner
+        {
+            let solutions = self.eval(sorted)?;
+            let mut solutions = self.order_by(solutions, expression, wanted)?;
+            solutions.table.slice(start, length);
+            return Ok(solutions);
+        }
+        if let GraphPattern::Project {
+            inner: projected,
+            variables,
+        } = inner
+            && let GraphPattern::OrderBy {
+                inner: sorted,
+                expression,
+            } = &**projected
+        {
+            let solutions = self.eval(sorted)?;
+            let solutions = self.order_by(solutions, expression, wanted)?;
+            let mut solutions = self.project(solutions, variables)?;
+            solutions.table.slice(start, length);
+            return Ok(solutions);
+        }
+        let mut solutions = match wanted {
+            Some(wanted) => self.eval_limited(inner, wanted)?,
+            None => self.eval(inner)?,
+        };
+        solutions.table.slice(start, length);
+        Ok(solutions)
+    }
+
     /// `pattern`'s solutions where any `limit` of them will do (a LIMIT without ORDER BY):
     /// at least `limit` rows if there are as many, else all. The limit goes down to where
     /// rows are made: a basic graph pattern stops joining once it has enough
@@ -2585,10 +2657,12 @@ impl<'a> Context<'a> {
             {
                 Ok(solutions)
             }
+            // A run that compares ([`substitute::compares`]) drops rows itself: its input isn't cut.
             GraphPattern::Extend { bindings, .. }
                 if self.as_written
                     || !self.few_of(limit, pattern)
-                    || bindings.iter().any(|(_, e)| contains_any_exists(e)) =>
+                    || (bindings.iter())
+                        .any(|(v, e)| substitute::compares(v) || contains_any_exists(e)) =>
             {
                 self.eval(pattern)
             }
@@ -2617,6 +2691,26 @@ impl<'a> Context<'a> {
         }
     }
 
+    /// [`Self::extend`] by each of `bindings`: a row is one solution in all of them.
+    fn extend_all(
+        &self,
+        mut solutions: Solutions,
+        bindings: &[(Variable, Expression)],
+    ) -> NativeResult<Solutions> {
+        let first = self.evaluator.number(solutions.table.len());
+        for (variable, expression) in bindings {
+            solutions = self.extend(solutions, variable, expression, first)?;
+        }
+        // Rows go only now: until here a row's place is its solution's number.
+        for (fits, _) in bindings.iter().filter(|(v, _)| substitute::compares(v)) {
+            solutions = self.filter(solutions, &Expression::Variable(fits.clone()))?;
+            let mut own = solutions.vars.clone();
+            own.retain(|v| v != fits);
+            solutions = self.project(solutions, &own)?;
+        }
+        Ok(solutions)
+    }
+
     /// Whether `limit` rows, its OFFSET's included, are few of those of `pattern`, one triple
     /// pattern, expressions over one, or a UNION such an arm starts: no more than the root of the
     /// statements the pattern may match (counted before a variable that repeats, or the arms
@@ -2640,12 +2734,14 @@ impl<'a> Context<'a> {
     }
 
     /// `BIND(expression AS variable)`: a column with the expression's value per row, unbound
-    /// where it is an error.
+    /// where it is an error. The rows are solutions `first` and on ([`Evaluator::number`]); 0 only
+    /// for an expression that draws nothing.
     fn extend(
         &self,
         solutions: Solutions,
         variable: &Variable,
         expression: &Expression,
+        first: u64,
     ) -> NativeResult<Solutions> {
         // BIND(?x AS ?y) copies the column: the same terms, nothing to evaluate (the
         // aggregates of a SELECT come out this way).
@@ -2683,7 +2779,7 @@ impl<'a> Context<'a> {
                     fast::Id::Absent | fast::Id::Unknown => {}
                 }
             }
-            let term = self.evaluator.in_solution(row as u64, || {
+            let term = self.evaluator.in_solution(first + row as u64, || {
                 self.evaluator.eval(&plain, &self.binding(&solutions, row))
             });
             term.map_or(Ok(UNDEF), |term| self.id(&term))
@@ -2858,7 +2954,7 @@ impl<'a> Context<'a> {
                 united.map_or_else(|| self.unit(), Ok)
             }
             GraphPattern::Extend { inner, bindings } => {
-                let mut solutions = match self.limit.take() {
+                let solutions = match self.limit.take() {
                     Some(limit) => {
                         let mut kept = self.eval_limited(inner, limit)?;
                         kept.table.slice(0, Some(limit));
@@ -2866,10 +2962,7 @@ impl<'a> Context<'a> {
                     }
                     None => self.eval(inner)?,
                 };
-                for (variable, expression) in bindings {
-                    solutions = self.extend(solutions, variable, expression)?;
-                }
-                Ok(solutions)
+                self.extend_all(solutions, bindings)
             }
             GraphPattern::Minus { left, right } => {
                 let left = self.eval(left)?;
@@ -2983,49 +3076,7 @@ impl<'a> Context<'a> {
                 inner,
                 start,
                 length,
-            } => {
-                // The rows up to the slice's end; all, where the sum is past 64 bits.
-                let wanted = length.map(|length| start.saturating_add(length));
-                // LIMIT over one (filtered, projected) pattern: stream the scan, stop early.
-                if let Some(wanted) = wanted
-                    && let Some(mut solutions) = self.limited_scan(inner, wanted)?
-                {
-                    solutions.table.slice(*start, *length);
-                    return Ok(solutions);
-                }
-                // ORDER BY + LIMIT: only the first `wanted` rows need a full order.
-                if let GraphPattern::OrderBy {
-                    inner: sorted,
-                    expression,
-                } = &**inner
-                {
-                    let solutions = self.eval(sorted)?;
-                    let mut solutions = self.order_by(solutions, expression, wanted)?;
-                    solutions.table.slice(*start, *length);
-                    return Ok(solutions);
-                }
-                if let GraphPattern::Project {
-                    inner: projected,
-                    variables,
-                } = &**inner
-                    && let GraphPattern::OrderBy {
-                        inner: sorted,
-                        expression,
-                    } = &**projected
-                {
-                    let solutions = self.eval(sorted)?;
-                    let solutions = self.order_by(solutions, expression, wanted)?;
-                    let mut solutions = self.project(solutions, variables)?;
-                    solutions.table.slice(*start, *length);
-                    return Ok(solutions);
-                }
-                let mut solutions = match wanted {
-                    Some(wanted) => self.eval_limited(inner, wanted)?,
-                    None => self.eval(inner)?,
-                };
-                solutions.table.slice(*start, *length);
-                Ok(solutions)
-            }
+            } => self.slice(inner, *start, *length),
             GraphPattern::Group {
                 inner,
                 variables,
@@ -3719,6 +3770,22 @@ impl<'a> Context<'a> {
         // A ranged step reads its ranges, never the whole pattern: its list serves no step.
         for (k, ranged) in ranged.iter().enumerate() {
             if ranged.is_some() {
+                reads.release(k);
+            }
+        }
+        // A list is held until its step, and a step before could miss its room. So without
+        // plenty of room only the lists of the first steps are kept, up to the first step
+        // without a list on the first's variable: they work on listed values alone, and none
+        // makes more rows than it is given. Near the request's memory limit those of the first
+        // two: a second step that scans would hold as much.
+        let times_left = self.memory.remaining() / reads.bytes().max(1);
+        if times_left < reads::TIMES_PLENTY {
+            let first = scans[order[0]].vars();
+            let listed = |&&k: &&usize| reads.list(k).is_some() && scans[k].vars() == first;
+            let near = times_left < reads::TIMES_LEFT;
+            let most = if near { 2 } else { order.len() };
+            let kept = order.iter().take_while(listed).take(most).count();
+            for &k in &order[kept..] {
                 reads.release(k);
             }
         }
@@ -5401,32 +5468,28 @@ impl<'a> Context<'a> {
                 solutions
             });
         }
-        // Each range a block and a column at a time where the index can, else quad by quad; what
-        // each range decodes and the table it goes into charged before they grow. The table
-        // is held for `rows` first, where they are given; unless `by_column`, all quad by quad.
+        // Each range into the table a block and a column at a time where the index can, else quad
+        // by quad; the table charged before it grows, and held for `rows` first, where they are
+        // given.
         let memory = QueryEvaluationError::MemoryLimit;
-        let read = |budget, rows: Option<u64>, by_column: bool| {
+        let read = |budget, rows: Option<u64>| {
             let mut out = scan_columns::Columns::new(budget, vars.len());
             out.reserve(rows.unwrap_or(0) as usize).map_err(memory)?;
             let mut row = vec![0u64; vars.len()];
             for &(low, high) in ranges {
                 self.check()?;
-                if by_column
-                    && let Some(decoded) = self
-                        .snapshot
-                        .scan_range_columns_in(
-                            self.model,
-                            &pattern,
-                            permutation,
-                            low,
-                            high,
-                            &columns,
-                            budget,
-                            &self.read_stop(),
-                        )
-                        .map_err(part_stopped)?
-                {
-                    out.extend(decoded.columns()).map_err(memory)?;
+                let table = &mut out;
+                let by_column = self.snapshot.scan_range_columns_into(
+                    self.model,
+                    &pattern,
+                    permutation,
+                    low,
+                    high,
+                    &columns,
+                    move |rows| table.rooms(rows),
+                    &self.read_stop(),
+                );
+                if by_column.map_err(part_stopped)? {
                     continue;
                 }
                 let Some(quads) =
@@ -5448,11 +5511,11 @@ impl<'a> Context<'a> {
             }
             Ok(Some(out.into_table().map_err(memory)?))
         };
-        // First on an optional part, where a refusal marks nothing. Refused, once more with the
-        // table held for exactly the rows to come (fewer than [`MANY_RANGES`] are counted
-        // exactly) and nothing beside it: only a read near its limit pays for the count.
+        // First on an optional part, where a refusal marks nothing. Refused as the table grew,
+        // once more with it held for exactly the rows to come (fewer than [`MANY_RANGES`] are
+        // counted exactly): only a read near its limit pays for the count.
         let beside = self.memory.optional_part();
-        let first = match read(&beside, counted, true) {
+        let first = match read(&beside, counted) {
             Ok(None) => return self.scan(scan, None),
             Err(NativeError::Evaluation(QueryEvaluationError::MemoryLimit(_))) => None,
             first => first?.map(|(table, part)| (table, part.moved_to(&*self.budget))),
@@ -5464,7 +5527,7 @@ impl<'a> Context<'a> {
                 let count = || self.count_ranges(scan, permutation, ranges);
                 let rows = counted.unwrap_or_else(count);
                 self.check()?;
-                read(&self.budget, Some(rows), false)?.expect("ranges, as at first")
+                read(&self.budget, Some(rows))?.expect("ranges, as at first")
             }
         };
         let object = vars
@@ -6158,6 +6221,7 @@ impl<'a> Context<'a> {
         solutions: &Solutions,
         members: &[Vec<usize>],
         aggregates: &[(Variable, AggregateExpression)],
+        first: u64,
     ) -> NativeResult<(Vec<Vec<Agg>>, Vec<Reservation>)> {
         let shared: &Arc<Budget> = &self.budget;
         // The aggregates of `groups`, with their results' charge; the refusal that ended
@@ -6189,6 +6253,7 @@ impl<'a> Context<'a> {
                 memo: RefCell::default(),
                 numbers: RefCell::default(),
                 kept: Some(&kept),
+                first,
             };
             let out = aggregate(&aggregator, &kept, members)
                 .map_err(QueryEvaluationError::MemoryLimit)?;
@@ -6229,6 +6294,7 @@ impl<'a> Context<'a> {
                 memo: RefCell::default(),
                 numbers: RefCell::default(),
                 kept: Some(&kept),
+                first,
             };
             let out = aggregate(&aggregator, &kept, &members[start..end]);
             drop(aggregator);
@@ -7253,6 +7319,7 @@ impl<'a> Context<'a> {
                         memo: RefCell::default(),
                         numbers: RefCell::default(),
                         kept: None,
+                        first: 0,
                     };
                     missing
                         .iter()
@@ -7285,6 +7352,7 @@ impl<'a> Context<'a> {
                             memo: RefCell::default(),
                             numbers: RefCell::default(),
                             kept: None,
+                            first: 0,
                         };
                         part.iter()
                             .map(|&(id, row)| (id, number(&aggregator, row)))
@@ -7644,6 +7712,11 @@ impl FilterMask<'_> {
     fn rows(&self, rows: Range<usize>, term: &dyn Fn(u64) -> Option<Term>) -> Vec<bool> {
         let table = &self.solutions.table;
         self.snapshot.with_views_and_components(|view, components| {
+            let with = fast::Lookups {
+                components,
+                snapshot: self.snapshot,
+                evaluator: self.evaluator,
+            };
             rows.map(|row| {
                 let decided = self.compiled.map(|fast| {
                     let value = |v: &Variable| {
@@ -7651,7 +7724,7 @@ impl FilterMask<'_> {
                             .column(v)
                             .map_or(UNDEF, |c| table.get(row, c))
                     };
-                    fast.eval(&value, view, components, self.snapshot, self.evaluator)
+                    fast.eval(&value, view, &with)
                 });
                 match decided {
                     Some(fast::Tri::True) => true,

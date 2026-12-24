@@ -305,6 +305,7 @@ fn a_refused_placement_of_a_lock_file_leaves_the_store_locked() {
         &data.path().join("LOCK"),
         manifest,
         &target.path().join("restored"),
+        None,
     );
     assert!(
         matches!(refused, Err(nrese_store::StoreError::Configuration(_))),

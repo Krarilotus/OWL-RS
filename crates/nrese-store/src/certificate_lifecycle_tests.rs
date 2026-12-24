@@ -484,11 +484,14 @@ fn a_restricted_ql_reason_does_not_report_hidden_equality() {
         }
         let mut req = SparqlQueryRequest::all(format!("{PREFIXES} ASK {{ :x a :B }}"));
         req.scope = crate::ReadScope::of(Some(Arc::new(nrese_sparql::GraphAccess {
-            graphs: vec!["http://example.com/visible".into()],
-            default_graph: true,
+            patterns: nrese_sparql::GraphPatterns {
+                graphs: vec!["http://example.com/visible".into()],
+                default_graph: true,
+                ..nrese_sparql::GraphPatterns::default()
+            },
             inferred: true,
             inferred_by_support: true,
-            ..Default::default()
+            ..nrese_sparql::GraphAccess::default()
         })));
         let result = store.execute_query(&req).unwrap();
         let body: serde_json::Value = serde_json::from_slice(&result.payload).unwrap();
@@ -686,9 +689,12 @@ fn a_restricted_read_keeps_the_quarantine_reason_when_not_certified() {
     let request = SparqlQueryRequest::new(
         "ASK { <http://example.org/x> a <http://example.org/A> }",
         crate::ReadScope::Graphs(Arc::new(nrese_sparql::GraphAccess {
-            default_graph: true,
+            patterns: nrese_sparql::GraphPatterns {
+                default_graph: true,
+                ..nrese_sparql::GraphPatterns::default()
+            },
             inferred: true,
-            ..Default::default()
+            ..nrese_sparql::GraphAccess::default()
         })),
     );
     let claim = store.execute_query(&request).unwrap().completeness.unwrap();
@@ -1204,7 +1210,10 @@ fn a_version_no_one_published_read_without_its_operations_is_not_certified() {
     // The same version read through a restriction of it (a reader of the default graph and
     // the inferences it supports): a restriction keeps the snapshot unpublished.
     let restricted = crate::ReadScope::of(Some(Arc::new(nrese_sparql::GraphAccess {
-        default_graph: true,
+        patterns: nrese_sparql::GraphPatterns {
+            default_graph: true,
+            ..nrese_sparql::GraphPatterns::default()
+        },
         inferred: true,
         inferred_by_support: true,
         ..nrese_sparql::GraphAccess::default()
@@ -1426,6 +1435,15 @@ fn a_repair_commit_in_quarantine_establishes_no_consistency_it_did_not_check() {
         false => "ready",
     };
     let seen = seen.lock().unwrap().take();
+    // The commit stands, and its caller is told that the revalidation after it stopped.
+    let repaired = match repaired {
+        Err(crate::MutationError::Store {
+            source: crate::StoreError::Installed { .. },
+            ..
+        }) => Ok(()),
+        Err(error) => Err(error.to_string()),
+        Ok(_) => Err("nothing told of the stopped revalidation".to_owned()),
+    };
     match (repaired, seen) {
         (Ok(_), Some((consistency, entailed, copied, committed, quarantined))) => {
             cells.check(
@@ -1718,7 +1736,10 @@ fn a_readers_pending_view_scans_a_key_through_an_alias_of_has_key() {
     store.rematerialise(Ruleset::Owl2Rl).expect("the closure");
     let _rules = pipeline(&store, ReasoningMode::Owl2Rl);
     let reader = crate::ReadScope::of(Some(Arc::new(nrese_sparql::GraphAccess {
-        default_graph: true,
+        patterns: nrese_sparql::GraphPatterns {
+            default_graph: true,
+            ..nrese_sparql::GraphPatterns::default()
+        },
         inferred: true,
         inferred_by_support: true,
         ..nrese_sparql::GraphAccess::default()

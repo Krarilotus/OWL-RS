@@ -180,6 +180,14 @@ pub(crate) fn parse_integer(lexical: &str, min: Option<i128>, max: Option<i128>)
     Some(Value::BigInteger(BigInteger { negative, digits }))
 }
 
+/// The value of a literal whose `datatype` is derived from `xsd:integer`; `None` of any other.
+/// Apart from [`Value::of_literal`], as the bounds would lie in its frame for every literal.
+#[inline(never)]
+fn derived_integer(lexical: &str, datatype: &str) -> Option<Value> {
+    let (min, max) = Datatype::from_iri(datatype).and_then(Datatype::integer_bounds)?;
+    parse_integer(lexical, min, max)
+}
+
 impl Value {
     pub fn of(term: &Term) -> Self {
         match term {
@@ -239,13 +247,12 @@ impl Value {
         } else if datatype == xsd::G_DAY {
             GDay::from_str(value).ok().map(Self::GDay)
         } else if datatype == xsd::INTEGER {
-            parse_integer(value, None, None)
-        } else if let Some((min, max)) =
-            Datatype::from_iri(datatype.as_str()).and_then(Datatype::integer_bounds)
-        {
-            parse_integer(value, min, max)
+            match Integer::from_str(value) {
+                Ok(integer) => Some(Self::Integer(integer)),
+                Err(_) => parse_integer(value, None, None),
+            }
         } else {
-            None
+            derived_integer(value, datatype.as_str())
         };
         parsed.unwrap_or_else(|| Self::Other(literal.clone()))
     }
@@ -610,9 +617,12 @@ pub(crate) fn inline_integer_datatypes(ids: &[u64]) -> Option<(bool, bool)> {
         let code = (raw & ((1 << CODE_BITS) - 1)).min(DERIVED_RANK.len() as u64);
         (tag << CODE_BITS) | (code * u64::from(tag == DERIVED))
     };
-    let Some(first) = ids.iter().find(|&&raw| raw != UNDEF) else {
+    // Mostly every id is an `xsd:integer`.
+    let integer = |raw: u64| raw >> PAYLOAD_BITS == TermKind::Integer as u64;
+    let Some(first) = ids.iter().find(|&&raw| raw != UNDEF && !integer(raw)) else {
         return Some((false, false));
     };
+    let first = ids.iter().find(|&&raw| raw != UNDEF).unwrap_or(first);
     let first = datatype(*first);
     let (mut several, mut keyless) = (false, false);
     for chunk in ids.chunks(64) {
@@ -705,6 +715,7 @@ fn within_kind(a: &Value, b: &Value) -> Ordering {
         (Value::GMonth(x), Value::GMonth(y)) => utc(*x, *y, GMonth::or_timezone),
         (Value::GMonthDay(x), Value::GMonthDay(y)) => utc(*x, *y, GMonthDay::or_timezone),
         (Value::GDay(x), Value::GDay(y)) => utc(*x, *y, GDay::or_timezone),
+        (Value::Integer(x), Value::Integer(y)) => x.cmp(y),
         _ if a.is_numeric() && b.is_numeric() => numeric_key(a).cmp(&numeric_key(b)),
         _ => match (a.duration(), b.duration()) {
             (Some(x), Some(y)) => duration_key(x).cmp(&duration_key(y)),
@@ -783,9 +794,7 @@ pub fn canonical(term: Term) -> Term {
     let Term::Literal(literal) = &term else {
         return term;
     };
-    let datatype = literal.datatype();
-    let canonical =
-        |lexical: String| Literal::new_typed_literal(lexical, datatype.into_owned()).into();
+    let canonical = |lexical: String| literal.with_value(lexical).into();
     match Value::of_literal(literal) {
         // Every integer type becomes xsd:integer.
         Value::Integer(i) => Literal::new_typed_literal(i.to_string(), xsd::INTEGER).into(),
@@ -826,11 +835,8 @@ mod tests {
     use super::*;
 
     fn typed(lexical: &str, datatype: &str) -> Term {
-        Literal::new_typed_literal(
-            lexical,
-            NamedNode::new_unchecked(format!("http://www.w3.org/2001/XMLSchema#{datatype}")),
-        )
-        .into()
+        let iri = NamedNode::new_unchecked(format!("{}{datatype}", xsd::NAMESPACE));
+        Literal::new_typed_literal(lexical, nrese_rdf::Datatype::new(iri).unwrap()).into()
     }
 
     /// An integer-derived literal outside its datatype's range is ill-typed: not a number
@@ -848,10 +854,29 @@ mod tests {
             ("-1", "unsignedInt", false),
             ("0", "positiveInteger", false),
             ("0", "nonNegativeInteger", true),
+            ("-0", "nonNegativeInteger", true),
+            ("-1", "nonNegativeInteger", false),
             ("1", "negativeInteger", false),
             ("2147483648", "int", false),
             ("2147483647", "int", true),
             ("123456789012", "integer", true),
+            ("+7", "integer", true),
+            ("007", "integer", true),
+            (" 7", "integer", false),
+            ("7 ", "byte", false),
+            ("7.0", "integer", false),
+            ("32767", "short", true),
+            ("32768", "short", false),
+            ("-32768", "short", true),
+            ("-32769", "short", false),
+            ("65535", "unsignedShort", true),
+            ("65536", "unsignedShort", false),
+            ("-2147483648", "int", true),
+            ("-2147483649", "int", false),
+            ("0", "nonPositiveInteger", true),
+            ("1", "nonPositiveInteger", false),
+            ("7", "token", false),
+            ("7", "unknownType", false),
         ] {
             let value = Value::of(&typed(lexical, datatype));
             assert_eq!(
@@ -982,8 +1007,14 @@ mod tests {
             typed("0", "integer"),
             typed("INF", "float"),
             typed("1e300", "double"),
+            // Integers of one double value.
             typed("9007199254740993", "integer"),
+            typed("9007199254740992", "integer"),
+            typed("-9007199254740993", "integer"),
+            typed("-9007199254740992", "integer"),
+            typed("9007199254740992.5", "decimal"),
             typed("9007199254740992", "double"),
+            typed("9223372036854775806", "integer"),
             typed("9223372036854775807", "integer"),
             typed("9223372036854775808", "integer"),
             typed("9223372036854775808", "unsignedLong"),
@@ -1005,6 +1036,7 @@ mod tests {
             typed("340282356779733661637539395458142568447", "integer"),
             typed("340282356779733661637539395458142568448", "integer"),
             typed("-340282356779733661637539395458142568448", "integer"),
+            typed("-9223372036854775807", "integer"),
             typed("-9223372036854775808", "integer"),
             typed("-9223372036854775809", "integer"),
             typed("-9223372036854775809", "negativeInteger"),
@@ -1076,6 +1108,42 @@ mod tests {
             shuffled.swap(round % n, (round * 13) % n);
             let mut sorted = shuffled.clone();
             sorted.sort_by(|a, b| order(*a, *b));
+        }
+    }
+
+    /// What [`inline_integer_datatypes`] tells of a column doesn't depend on where in it one
+    /// other id stands: whether it holds several datatypes, one that no datatype has, or an id
+    /// that is no inline integer. An unbound value is none of these.
+    #[test]
+    fn a_column_tells_its_datatypes_wherever_one_stands() {
+        use nrese_engine::{Engine, EngineConfig};
+        let snapshot = Engine::new(EngineConfig::default()).unwrap().snapshot();
+        let id = |lexical: &str, datatype: &str| {
+            let term = typed(lexical, datatype);
+            snapshot.lookup(term.as_ref()).unwrap().raw()
+        };
+        let (integer, byte) = (id("5", "integer"), id("5", "byte"));
+        let reserved = (byte & !15) | 12;
+        for (filled, other, expected) in [
+            (integer, integer, Some((false, false))),
+            (integer, UNDEF, Some((false, false))),
+            (integer, byte, Some((true, false))),
+            (integer, id("5", "unsignedShort"), Some((true, false))),
+            (integer, reserved, Some((true, true))),
+            (integer, id("true", "boolean"), None),
+            (byte, byte, Some((false, false))),
+            (byte, UNDEF, Some((false, false))),
+            (byte, integer, Some((true, false))),
+            (UNDEF, integer, Some((false, false))),
+            (UNDEF, byte, Some((false, false))),
+            (reserved, reserved, Some((false, true))),
+        ] {
+            for place in [0, 1, 63, 64, 65, 128, 129] {
+                let mut ids = [filled; 130];
+                ids[place] = other;
+                let told = inline_integer_datatypes(&ids);
+                assert_eq!(told, expected, "{filled:x} with {other:x} at {place}");
+            }
         }
     }
 

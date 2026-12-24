@@ -33,7 +33,7 @@ fn fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/main-store")
 }
 
-fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+pub fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(to)?;
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
@@ -764,12 +764,13 @@ fn contains(main: &serde_json::Value, v2: &serde_json::Value, at: &str) -> Vec<S
     }
 }
 
-/// `ruleset` and `fingerprint` of a store's reasoning marker.
+/// `ruleset` and `fingerprint` of a store's reasoning marker, the fingerprint without what its
+/// line says of literals.
 fn marker(store: &Path) -> BTreeMap<String, String> {
     std::fs::read_to_string(store.join("reasoning.state"))
         .expect("a reasoning marker")
         .lines()
-        .filter_map(|line| line.split_once(' '))
+        .filter_map(|line| line.trim_end_matches(" literals-clear").split_once(' '))
         .map(|(key, value)| (key.to_owned(), value.to_owned()))
         .collect()
 }
@@ -1181,9 +1182,12 @@ async fn a_skip_closure_a_rule_named_scm_cls_made_is_rebuilt_where_it_opens()
             let scope = match how {
                 "restricted" => {
                     nrese_store::ReadScope::Graphs(Arc::new(nrese_sparql::GraphAccess {
-                        default_graph: true,
+                        patterns: nrese_sparql::GraphPatterns {
+                            default_graph: true,
+                            ..nrese_sparql::GraphPatterns::default()
+                        },
                         inferred: true,
-                        ..Default::default()
+                        ..nrese_sparql::GraphAccess::default()
                     }))
                 }
                 _ => nrese_store::ReadScope::All,

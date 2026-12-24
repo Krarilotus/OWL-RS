@@ -4,7 +4,9 @@
 
 use nrese_engine::{Engine, EngineConfig};
 use nrese_rdf::{GraphName, Literal, NamedNode, Quad, Term};
-use nrese_sparql::{GraphAccess, QueryOptions, QueryResults, evaluate_query, explain_query};
+use nrese_sparql::{
+    GraphAccess, GraphPatterns, QueryOptions, QueryResults, evaluate_query, explain_query,
+};
 use nrese_sparql_syntax::SparqlParser;
 
 use crate::native_differential_tests::Rng;
@@ -438,8 +440,11 @@ fn a_graph_search_matches_only_the_datasets_named_graphs() {
     let engine = engine();
     let reader = |graphs: &[&str]| QueryOptions {
         access: Some(std::sync::Arc::new(GraphAccess {
-            default_graph: true,
-            graphs: graphs.iter().map(|g| format!("{EX}{g}")).collect(),
+            patterns: GraphPatterns {
+                default_graph: true,
+                graphs: graphs.iter().map(|g| format!("{EX}{g}")).collect(),
+                ..GraphPatterns::default()
+            },
             ..GraphAccess::default()
         })),
         ..QueryOptions::default()
@@ -498,8 +503,11 @@ fn default_graph_aliases_respect_reader_scope() {
     let engine = engine();
     let reader = |default_graph: bool| QueryOptions {
         access: Some(std::sync::Arc::new(GraphAccess {
-            graphs: vec![format!("{EX}g")],
-            default_graph,
+            patterns: GraphPatterns {
+                graphs: vec![format!("{EX}g")],
+                default_graph,
+                ..GraphPatterns::default()
+            },
             ..GraphAccess::default()
         })),
         ..QueryOptions::default()
@@ -566,7 +574,7 @@ fn default_graph_aliases_respect_reader_scope() {
     let mut tx = vectors.transaction();
     let vector = Literal::new_typed_literal(
         "[1, 0]",
-        NamedNode::new_unchecked(nrese_engine::vector::DATATYPE),
+        nrese_rdf::Datatype::new(NamedNode::new_unchecked(nrese_engine::vector::DATATYPE)).unwrap(),
     );
     tx.insert(Quad::new(ex("s"), ex("p"), vector, GraphName::DefaultGraph).as_ref());
     tx.commit().unwrap();

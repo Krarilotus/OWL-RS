@@ -16,7 +16,7 @@ use std::io::Write;
 
 use nrese_engine::{Snapshot, TermId, TermView};
 use nrese_exec::{IdMap, IdTable, UNDEF, computed_index};
-use nrese_rdf::{BlankNodeRef, LiteralRef, NamedNodeRef, Term, TermRef, Variable};
+use nrese_rdf::{BlankNodeRef, DatatypeRef, LiteralRef, NamedNodeRef, Term, TermRef, Variable};
 use nrese_sparql_results::QueryResultsFormat;
 
 /// Serialised terms kept per query.
@@ -31,6 +31,13 @@ const BLOCKS_PER_THREAD: usize = 4;
 const SMALL_BUFFER_ROWS: usize = 64;
 /// Cell count up to which rows are written directly without allocating a per-block `IdMap`.
 const SMALL_UNCACHED_CELLS: usize = 32;
+
+/// Whether `rows` rows of `width` cells are written with an `IdMap` and a list of their keys:
+/// one row alone asks for each key once, and hardly for a value again.
+fn cached(rows: usize, width: usize) -> bool {
+    rows > 1 && rows.saturating_mul(width) > SMALL_UNCACHED_CELLS
+}
+
 /// Maximum number of variables whose JSON object keys fit inline on the stack.
 const INLINE_KEY_VARS: usize = 16;
 /// Stack byte budget for packed JSON object keys (`"var":`).
@@ -190,7 +197,9 @@ fn view_term(view: TermView<'_>) -> Option<TermRef<'_>> {
         )
         .into(),
         TermView::Typed { value, datatype } => {
-            LiteralRef::new_typed_literal(value, NamedNodeRef::new_unchecked(datatype)).into()
+            #[allow(clippy::disallowed_methods)] // a stored literal is written as it was stored
+            let datatype = DatatypeRef::stored(NamedNodeRef::new_unchecked(datatype));
+            LiteralRef::new_typed_literal(value, datatype).into()
         }
         TermView::Triple => return None,
     })
@@ -238,13 +247,14 @@ impl DirectResults<'_> {
     }
 
     /// Appends the rows `rows` of `table` (`keys`: each column's JSON object key when
-    /// `self.format == ResultsFormat::Json`).
+    /// `self.format == ResultsFormat::Json`; `found`: the same as a list, where [`cached`]).
     fn rows(
         &self,
         table: &IdTable,
         rows: std::ops::Range<usize>,
         width: usize,
         keys: &JsonKeys,
+        found: &[&[u8]],
         buffer: &mut Vec<u8>,
     ) {
         if rows.is_empty() {
@@ -268,10 +278,10 @@ impl DirectResults<'_> {
             }
             return;
         }
-        if rows.len().saturating_mul(width) > SMALL_UNCACHED_CELLS {
-            self.write_rows::<true>(table, rows, width, keys, buffer);
+        if cached(rows.len(), width) {
+            self.write_rows::<true>(table, rows, width, keys, found, buffer);
         } else {
-            self.write_rows::<false>(table, rows, width, keys, buffer);
+            self.write_rows::<false>(table, rows, width, keys, found, buffer);
         }
     }
 
@@ -282,6 +292,7 @@ impl DirectResults<'_> {
         rows: std::ops::Range<usize>,
         width: usize,
         keys: &JsonKeys,
+        found: &[&[u8]],
         buffer: &mut Vec<u8>,
     ) {
         let json = self.format == ResultsFormat::Json;
@@ -293,6 +304,7 @@ impl DirectResults<'_> {
         // Each distinct id's bytes, written once when `CACHED`: where they lie in `buffer`,
         // which only grows while this cache lives.
         let mut cache: IdMap<(u32, u32)> = IdMap::default();
+        let columns = &table.columns()[..width];
         self.snapshot.with_views(|view| {
             for row in rows {
                 if json {
@@ -302,8 +314,8 @@ impl DirectResults<'_> {
                     buffer.push(b'{');
                 }
                 let mut first = true;
-                for column in 0..width {
-                    let id = table.get(row, column);
+                for (column, ids) in columns.iter().enumerate() {
+                    let id = ids[row];
                     if json {
                         // Unbound variables are left out of the binding object.
                         if id == UNDEF {
@@ -321,7 +333,10 @@ impl DirectResults<'_> {
                         continue;
                     }
                     if json {
-                        buffer.extend_from_slice(keys.key(column));
+                        buffer.extend_from_slice(match CACHED {
+                            true => found[column],
+                            false => keys.key(column),
+                        });
                     }
                     if CACHED {
                         if let Some(&(start, end)) = cache.get(&id) {
@@ -409,8 +424,12 @@ impl DirectResults<'_> {
             } else {
                 JsonKeys::Empty
             };
+            let found: Vec<&[u8]> = match json && cached(rows, vars.len()) {
+                true => (0..vars.len()).map(|column| keys.key(column)).collect(),
+                false => Vec::new(),
+            };
             if blocks <= 1 {
-                self.rows(table, 0..rows, vars.len(), &keys, &mut buffer);
+                self.rows(table, 0..rows, vars.len(), &keys, &found, &mut buffer);
             } else {
                 // A window of blocks serialised in parallel, then written in order. A
                 // cancelled query stops within one chunk of output (and one window of work).
@@ -419,7 +438,7 @@ impl DirectResults<'_> {
                     alive()?;
                     let parts = workers.map_range(start..(start + window).min(blocks), |b| {
                         let mut part = Vec::with_capacity(CHUNK);
-                        self.rows(table, block(b), vars.len(), &keys, &mut part);
+                        self.rows(table, block(b), vars.len(), &keys, &found, &mut part);
                         part
                     });
                     for part in parts {
@@ -602,7 +621,11 @@ mod tests {
                     },
                 )
                 .into(),
-                5 => Literal::new_typed_literal(format!("c{n}"), iri("dt".into())).into(),
+                5 => Literal::new_typed_literal(
+                    format!("c{n}"),
+                    nrese_rdf::Datatype::new(iri("dt".into())).unwrap(),
+                )
+                .into(),
                 6 => Triple::new(
                     iri(format!("s{n}")),
                     iri("p".into()),
@@ -729,7 +752,8 @@ mod tests {
                 BaseDirection::Ltr,
             )
             .into(),
-            Literal::new_typed_literal("custom", iri("dt")).into(),
+            Literal::new_typed_literal("custom", nrese_rdf::Datatype::new(iri("dt")).unwrap())
+                .into(),
             Triple::new(
                 iri("s"),
                 iri("p"),

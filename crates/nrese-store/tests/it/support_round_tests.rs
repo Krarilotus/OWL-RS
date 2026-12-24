@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use nrese_reasoner::rulesets::Ruleset;
-use nrese_sparql::GraphAccess;
+use nrese_sparql::{GraphAccess, GraphPatterns};
 use nrese_store::{BulkLoadRequest, GraphTarget, ReadScope, SparqlQueryRequest, StoreService};
 
 use crate::support::{in_memory_store_config, nightly};
@@ -166,8 +166,11 @@ fn a_restricted_read_of_a_complete_relation_fits_its_memory_limit() {
     store.rematerialise(Ruleset::Owl2Rl).unwrap();
     store.use_reasoning_rules(Some(Ruleset::Owl2Rl.into()));
     let scope = ReadScope::Graphs(Arc::new(GraphAccess {
-        graphs: vec![format!("{EX}g0"), format!("{EX}g1")],
-        default_graph: true,
+        patterns: GraphPatterns {
+            graphs: vec![format!("{EX}g0"), format!("{EX}g1")],
+            default_graph: true,
+            ..GraphPatterns::default()
+        },
         inferred: true,
         inferred_by_support: true,
         ..GraphAccess::default()

@@ -104,7 +104,7 @@ pub(crate) struct DraftCheckReply {
     outcome: DraftOutcome,
 }
 
-#[utoipa::path(get, path = "/api/v1/draft-check/capabilities", tag = "draft-check",
+#[utoipa::path(get, path = "/api/v1/draft-check/capabilities", operation_id = "draft_check_capabilities", tag = "draft-check",
     responses((status = 200, description = "What the server's draft checks offer", body = DraftCapabilities)))]
 /// The operations, profiles and semantics of draft checks, and this build.
 pub async fn capabilities(

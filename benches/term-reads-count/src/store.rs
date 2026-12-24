@@ -15,7 +15,7 @@ use nrese_engine::{
     SyncPolicy, TermId,
 };
 use nrese_rdf::vocab::xsd;
-use nrese_rdf::{GraphName, Literal, NamedNode, NamedOrBlankNode, Quad, Term, Triple};
+use nrese_rdf::{Datatype, GraphName, Literal, NamedNode, NamedOrBlankNode, Quad, Term, Triple};
 
 use crate::Shape;
 
@@ -92,7 +92,7 @@ pub(crate) fn term(i: usize, absent: bool, rng: &mut Rng) -> Term {
         }
         _ => Literal::new_typed_literal(
             format!("code{sign}{i}-{pad}"),
-            NamedNode::new_unchecked(format!("{base}datatype")),
+            Datatype::new(NamedNode::new_unchecked(format!("{base}datatype"))).unwrap(),
         )
         .into(),
     }

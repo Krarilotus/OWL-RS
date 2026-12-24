@@ -671,8 +671,9 @@ const ONLY: &str = "OWL 2 DL may not entail what the OWL 2 RL rules found here, 
 /// Why L may hold what OWL 2 DL doesn't entail, where it may: theorem PR1 of OWL 2
 /// Profiles, by which L's statements are entailed, needs no annotation-property axioms (OWL
 /// 2 DL gives them no meaning for the terms annotated; the rules use them) and no punning,
-/// of which only an equality reaching a class or property name, or a blank node that
-/// describes one, reads otherwise (OWL 2 DL equates the individuals only). Off the RL route
+/// of which only an equality reaching the name of a class, a datatype or a property (OWL's
+/// own too), or a blank node that describes one, reads otherwise (OWL 2 DL equates the
+/// individuals only). Off the RL route
 /// only, which both leave (`routed_to_rules` needs neither): what the store's indexes
 /// decide ([`by_index`]), else one read of the ontology `at` ([`ontology_at`], a pending
 /// one's of its own), whose refusal leaves it unknown. First [`left_out`], as recorded
@@ -884,6 +885,7 @@ fn by_ontology_within(
     equal: bool,
     stop: &dyn Fn() -> bool,
 ) -> Option<Option<String>> {
+    use nrese_owl::{BUILTIN_ANNOTATIONS, Vocabulary, vocab::DATA_IRIS};
     if let Some(why) = left_out(ontology, &consistency::nameless) {
         return Some(Some(why));
     }
@@ -913,21 +915,29 @@ fn by_ontology_within(
             }
         }
     }
-    // Every name, declared or built in: the rules alone may call one an individual.
+    // Every name, the datatypes' and OWL 2's own too: the rules alone may call
+    // one an individual, and copy what the data or the rules themselves say with it.
     let names = nrese_owl::profile::signature_within(ontology, &mut poll).ok()?;
-    let id = |iri: &&str| snapshot.lookup(NamedNodeRef::new_unchecked(iri).into());
-    let builtin = nrese_owl::BUILTIN_ANNOTATIONS.iter().filter_map(id);
-    let names = names.names.into_iter().chain(builtin.map(TermId::raw));
+    let own = (Vocabulary::IRIS.iter().map(|&(_, iri)| iri))
+        .chain(DATA_IRIS.iter().copied())
+        .chain(BUILTIN_ANNOTATIONS)
+        .chain(["http://www.w3.org/2002/07/owl#versionIRI"]);
+    let own = own.filter_map(|iri| snapshot.lookup(NamedNodeRef::new_unchecked(iri).into()));
+    let names = (names.names.into_iter().chain(names.datatypes))
+        .chain(ontology.data.iris.keys().copied())
+        .chain(own.map(TermId::raw));
     let mut names: Vec<u64> = poll.collect(names).ok()?;
     poll.sort(&mut names).ok()?;
+    names.dedup();
     for name in names {
         poll.tick(1).ok()?;
         if equated(TermId::from_raw(name)) {
             let term = snapshot.decode(TermId::from_raw(name));
             let name = term.map_or_else(|| format!("term {name}"), |term| term.to_string());
             return Some(Some(format!(
-                "{name} is a class or property name and an individual equal to another, which \
-                 OWL 2 DL equates as individuals only: {ONLY}, or give the individual its own IRI"
+                "{name} is a class, datatype or property name and an individual equal to another, \
+                 which OWL 2 DL equates as individuals only: {ONLY}, or give the individual its \
+                 own IRI"
             )));
         }
     }
@@ -1126,7 +1136,7 @@ fn lowerings(
     // inferred statements live in the default graph.
     let access = reads.access.as_deref();
     if snapshot.is_none_or(|s| {
-        let read = |g| access.is_none_or(|a| a.allows_id(s, g));
+        let read = |g| access.is_none_or(|a| a.patterns.allows_id(s, g));
         s.holds_triple_terms(ReadModel::Asserted, read)
             || (access.is_none_or(|a| a.inferred)
                 && s.holds_triple_terms(ReadModel::Inferred, read))
@@ -1300,8 +1310,7 @@ const LITERAL_EQUALITY_UNTOLD: &str = "the rules may equate two literals as one 
                                        so a statement of one may lack its copy with the other: \
                                        a reader of some graphs isn't told whether they do";
 
-/// [`LITERAL_EQUALITY`] where it is unknown ([`crate::service::Literal::Unknown`]),
-/// told every reader alike.
+/// [`LITERAL_EQUALITY`] where it is unknown ([`crate::service::Literal::Unknown`]).
 const LITERAL_EQUALITY_UNKNOWN: &str = "the store was opened without a rebuild of its \
                                         inferences, so its rules may have equated two literals \
                                         as one value (an owl:sameAs between literals, which no \
@@ -1332,7 +1341,7 @@ fn may_equate_literals(
     // A statement of its view: asserted in a graph it reads, or inferred where it sees them.
     let held = |pattern: QuadPattern| {
         (snapshot.quads_for_pattern_in(ReadModel::Asserted, &pattern))
-            .any(|q| access.allows_id(snapshot, q.graph))
+            .any(|q| access.patterns.allows_id(snapshot, q.graph))
             || (access.inferred && snapshot.exists_in(ReadModel::Inferred, &pattern))
     };
     let stated =
@@ -1370,9 +1379,9 @@ fn may_equate_literals(
 ///   every inference, never `complete` here (a rewriting's
 ///   assessment is withheld from it, the closure alone is `sound-only`, and `owl2-dl` is
 ///   `not-certified` to every reader of some graphs: `status_for_its_reader`), is told nothing
-///   of it. Where it is unknown since an open without a rebuild, every reader is told
-///   [`LITERAL_EQUALITY_UNKNOWN`], with no view consulted: every such open sets it, so it
-///   tells nothing of the data.
+///   of it. Where it is unknown since an open without a rebuild, a reader of every graph is told
+///   [`LITERAL_EQUALITY_UNKNOWN`]; one of some graphs is told what it is told otherwise, since
+///   a graph it can't read may be why it is unknown.
 /// - An import no loaded ontology answers ([`unread_import`]; for a reader of some graphs, in
 ///   the graphs it reads): every read.
 /// - A reader by support under `owl2-ql`: its view holds only the inferences its own graphs
@@ -1419,8 +1428,11 @@ fn conditions(
     // The cheap test first: a reader by support's own view is read for an equality of two
     // literals only for a read of a property that holds literals.
     let told = certificate.and_then(|c| match access {
-        _ if c.literal == Literal::Unknown => Some((LITERAL_EQUALITY_UNKNOWN, None)),
-        None => (c.literal == Literal::Set).then_some((LITERAL_EQUALITY, None)),
+        None => match c.literal {
+            Literal::Clear => None,
+            Literal::Set => Some((LITERAL_EQUALITY, None)),
+            Literal::Unknown => Some((LITERAL_EQUALITY_UNKNOWN, None)),
+        },
         Some(access) if access.inferred_by_support => {
             Some((LITERAL_EQUALITY_UNTOLD, Some((access, &c.state))))
         }
@@ -1463,7 +1475,7 @@ fn conditions(
             let mut pattern = QuadPattern::all();
             pattern.object = Some(witness);
             let seen = (snapshot.quads_for_pattern_in(ReadModel::Asserted, &pattern))
-                .any(|q| access.is_none_or(|a| a.allows_id(snapshot, q.graph)));
+                .any(|q| access.is_none_or(|a| a.patterns.allows_id(snapshot, q.graph)));
             let what = (seen.then(|| snapshot.decode(witness)).flatten())
                 .map_or_else(|| "a literal".into(), |t| format!("the literal {t}"));
             completeness.incomplete(source, format!("the store holds {what}: {ILL_TYPED}"));
@@ -1657,7 +1669,7 @@ pub(crate) fn unread_imports<'a>(
 ) -> impl Iterator<Item = TermId> + 'a {
     let id = |iri: &str| snapshot.lookup(NamedNodeRef::new_unchecked(iri).into());
     let imports = id("http://www.w3.org/2002/07/owl#imports");
-    let readable = move |g: TermId| access.is_none_or(|a| a.allows_id(snapshot, g));
+    let readable = move |g: TermId| access.is_none_or(|a| a.patterns.allows_id(snapshot, g));
     let held = move |pattern: QuadPattern| {
         (snapshot.quads_for_pattern_in(ReadModel::Asserted, &pattern)).any(|q| readable(q.graph))
     };
@@ -1716,8 +1728,9 @@ fn holds_literals(
     match access {
         None => held(ReadModel::Materialised, &|_| true),
         Some(access) => {
-            held(ReadModel::Asserted, &|g| access.allows_id(snapshot, g))
-                || (access.inferred && held(ReadModel::Inferred, &|_| true))
+            held(ReadModel::Asserted, &|g| {
+                access.patterns.allows_id(snapshot, g)
+            }) || (access.inferred && held(ReadModel::Inferred, &|_| true))
         }
     }
 }
@@ -1740,7 +1753,7 @@ fn copied<'a>(
 ) -> Option<&'a Option<String>> {
     use ReadModel::{Inferred, Materialised};
     use nrese_owl::{BUILTIN_ANNOTATIONS as BUILTIN, DECLARATION_KINDS, EntityKind};
-    let readable = |g: TermId| access.is_none_or(|a| a.allows_id(snapshot, g));
+    let readable = |g: TermId| access.is_none_or(|a| a.patterns.allows_id(snapshot, g));
     let by_support = access.is_some_and(|a| a.inferred_by_support);
     let id = |iri: &str| snapshot.lookup(NamedNodeRef::new_unchecked(iri).into());
     let asserted = |pattern| snapshot.quads_for_pattern_in(ReadModel::Asserted, &pattern);

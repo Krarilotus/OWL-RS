@@ -16,7 +16,7 @@ use std::time::Instant;
 use nrese_engine::ReadModel;
 use nrese_reasoner::rulesets::Ruleset;
 use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
-use nrese_sparql::GraphAccess;
+use nrese_sparql::{GraphAccess, GraphPatterns};
 use nrese_store::{
     BulkLoadRequest, GraphTarget, MutationCommand, MutationPipeline, MutationTicket, Requester,
     SparqlUpdateRequest, StoreConfig, StoreService,
@@ -75,8 +75,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::new(ReasonerService::new(ReasonerConfig::for_mode(mode))),
     );
     let access = Arc::new(GraphAccess {
-        graphs: (0..graphs / 2).map(|g| format!("{GRAPH}{g}")).collect(),
-        default_graph: true,
+        patterns: GraphPatterns {
+            graphs: (0..graphs / 2).map(|g| format!("{GRAPH}{g}")).collect(),
+            default_graph: true,
+            ..GraphPatterns::default()
+        },
         inferred: true,
         inferred_by_support: true,
         ..GraphAccess::default()

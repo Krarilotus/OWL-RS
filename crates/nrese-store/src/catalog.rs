@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 use crate::removal::{self, Decision, Mark, TRASH};
 
-use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode, UserRules};
+use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode, RuleFormat, UserRules};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
@@ -53,6 +53,9 @@ pub enum CatalogError {
     /// The store or its files failed.
     #[error("{0}")]
     Store(String),
+    /// Whether the change is stored is unknown until the store is opened again.
+    #[error("{0}")]
+    Unsettled(String),
     /// The repository can't serve (a failed change left it in no known state, or it
     /// didn't open at start).
     #[error("{0}")]
@@ -90,7 +93,17 @@ impl CatalogError {
                 cause: Unread,
                 limit,
             },
+            _ if error.is_unsettled() => Self::Unsettled(error.to_string()),
             _ => Self::Store(error.to_string()),
+        }
+    }
+
+    /// Settings that couldn't be written to `file`.
+    fn unwritten(file: &std::path::Path, error: &crate::metadata::WriteError) -> Self {
+        let text = format!("{}: {error}", file.display());
+        match error.renamed {
+            true => Self::Unsettled(text),
+            false => Self::Store(text),
         }
     }
 
@@ -117,14 +130,17 @@ pub struct RepositoryRules {
 }
 
 impl RepositoryRules {
-    /// The rules, compiled to check them.
-    fn compile(&self) -> Result<UserRules, String> {
-        let rules = match self.format.as_str() {
-            "pie" => UserRules::pie(self.name.clone(), self.text.clone()),
-            "n3" => UserRules::n3(self.name.clone(), self.text.clone()),
+    /// The rules, compiled to check them, as a repository that has them opens them; with why
+    /// they would be refused as new ones, where they would be ([`UserRules::stored`]).
+    fn compile(&self) -> Result<(UserRules, Option<String>), String> {
+        let format = match self.format.as_str() {
+            "pie" => RuleFormat::Pie,
+            "n3" => RuleFormat::N3,
             other => return Err(format!("rules format must be 'n3' or 'pie', not '{other}'")),
         };
-        rules.map_err(|error| error.to_string())
+        UserRules::stored(&self.name, &self.text, format)
+            .map(|(rules, refusal)| (rules, refusal.map(|why| why.to_string())))
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -148,6 +164,7 @@ pub struct RepositorySettings {
     /// e.g. a small one answering an application in seconds beside a large public one.
     /// Applies to repositories other than the default, which keeps the server's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(minimum = 1, maximum = 3600000))]
     pub query_timeout_ms: Option<u64>,
     /// When queries get OWL 2 QL answers through existentials (`auto`, `on`, `off`;
     /// docs/design/ql-rewriting.md §4); the server's `reasoner.ql_rewriting` when absent.
@@ -213,27 +230,43 @@ impl RepositorySettings {
     /// the server's as it is. Notation3 rules without a mode join the server's, in place of
     /// the server's own rules: a configuration has one set. They run alone where there is no
     /// reasoning to join, and a GraphDB ruleset, a whole program, always does. A name that is
-    /// no mode is refused, never read as none.
+    /// no mode is refused, never read as none. Its rules are read as new ones.
     pub fn reasoner_config(
         &self,
         server: &ReasonerConfig,
     ) -> Result<Option<ReasonerConfig>, String> {
+        match self.stored_reasoner_config(server)? {
+            (_, Some(refusal)) => Err(refusal),
+            (config, None) => Ok(config),
+        }
+    }
+
+    /// [`Self::reasoner_config`] of a repository that has these settings: rules an earlier
+    /// version accepted are taken, with why they would be refused as new ones.
+    fn stored_reasoner_config(
+        &self,
+        server: &ReasonerConfig,
+    ) -> Result<(Option<ReasonerConfig>, Option<String>), String> {
         let mode = match (&self.reasoning, &self.rules, server.mode()) {
             (Some(name), ..) => ReasoningMode::from_name(name)
                 .ok_or_else(|| format!("no reasoning mode '{name}'"))?,
-            (None, None, _) => return Ok(None),
+            (None, None, _) => return Ok((None, None)),
             (None, Some(_), ReasoningMode::Disabled) => ReasoningMode::Custom,
             (None, Some(rules), _) if rules.format == "pie" => ReasoningMode::Custom,
             (None, Some(_), mode) => mode,
         };
-        let rules = self
+        let compiled = self
             .rules
             .as_ref()
-            .map(|rules| rules.compile().map(Arc::new))
+            .map(RepositoryRules::compile)
             .transpose()?;
+        let (rules, refusal) = match compiled {
+            Some((rules, refusal)) => (Some(Arc::new(rules)), refusal),
+            None => (None, None),
+        };
         ReasonerConfig::for_mode(mode)
             .with_rules(rules)
-            .map(Some)
+            .map(|config| (Some(config), refusal))
             .map_err(|error| error.to_string())
     }
 }
@@ -253,16 +286,18 @@ pub struct Effective {
 }
 
 impl Effective {
-    /// `settings` resolved against `template`'s modes and the server's reasoning, `server`.
-    pub fn of(
+    /// `settings`, checked ([`check`], or [`check_stored`] for a repository that has them),
+    /// resolved against `template`'s modes and the server's reasoning, `server`.
+    fn of(
         settings: &RepositorySettings,
         template: &StoreConfig,
         server: &ReasonerConfig,
     ) -> Result<Self, CatalogError> {
+        let (reasoning, _) = settings
+            .stored_reasoner_config(server)
+            .map_err(CatalogError::Invalid)?;
         Ok(Self {
-            reasoning: settings
-                .reasoner_config(server)
-                .map_err(CatalogError::Invalid)?,
+            reasoning,
             ql_rewriting: settings
                 .ql_rewriting_mode()
                 .unwrap_or(template.ql_rewriting),
@@ -442,6 +477,10 @@ fn settle(
 /// while the id may stay taken.
 fn after_cleanup(error: CatalogError, removed: Result<(), String>) -> CatalogError {
     match removed {
+        // Whatever may have been stored is gone.
+        Ok(()) if matches!(error, CatalogError::Unsettled(_)) => {
+            CatalogError::Store(error.to_string())
+        }
         Ok(()) => error,
         Err(why) => CatalogError::Store(format!(
             "{error}; what it made couldn't be removed durably ({why})"
@@ -455,7 +494,7 @@ pub enum Removal {
     /// Its files are deleted.
     Reclaimed,
     /// Its files are still held (or couldn't be deleted): its tombstone (or its directory's
-    /// trash name) keeps it removed, and they are deleted at the next start.
+    /// trash name) keeps it removed, and their deletion is retried at each start.
     Pending,
 }
 
@@ -544,7 +583,7 @@ impl Catalog {
         let default_settings = stored_default_settings(&template)
             .map_err(CatalogError::Store)?
             .unwrap_or_default();
-        let effective = check(&default_settings, reasoner.config())
+        let effective = check_opened(DEFAULT_REPOSITORY, &default_settings, reasoner.config())
             .and_then(|()| Effective::of(&default_settings, &template, reasoner.config()))
             .map_err(|error| {
                 let file = default_settings_file(&template).unwrap_or_default();
@@ -576,7 +615,7 @@ impl Catalog {
         {
             // Once, before anything is cleared or swept: what earlier runs did here is durable.
             let synced = crate::metadata::sync(root)
-                .inspect_err(|error| tracing::warn!(dir = %root.display(), %error, "folder not synced: no removal mark cleared and no trash deleted at this start"))
+                .inspect_err(|error| tracing::warn!(dir = %root.display(), %error, "folder not synced: no old trash deleted and no removal mark beside no directory cleared at this start"))
                 .is_ok();
             let entries: Vec<_> = entries.flatten().collect();
             let name = |entry: &std::fs::DirEntry| entry.file_name().to_str().map(str::to_owned);
@@ -619,9 +658,9 @@ impl Catalog {
                         continue;
                     }
                 }
-                // A store opens only in its own role; one of another is left as it is.
+                // A server's own store is left as it is.
                 if let Err(error @ crate::StoreError::OtherRole { .. }) =
-                    crate::store_role::check(&entry.path(), crate::StoreRole::Repository)
+                    crate::store_role::says(&entry.path(), crate::StoreRole::Repository)
                 {
                     tracing::warn!(%error, "left as it is");
                     continue;
@@ -635,7 +674,7 @@ impl Catalog {
                     Ok(bytes) => serde_json::from_slice(&bytes)
                         .map_err(|error| error.to_string())
                         .and_then(|settings| {
-                            check(&settings, repositories.reasoner.config())
+                            check_opened(&id, &settings, repositories.reasoner.config())
                                 .map(|()| settings)
                                 .map_err(|error| error.to_string())
                         })
@@ -649,16 +688,19 @@ impl Catalog {
                 // Known where its settings were read, though its store may not open.
                 let title = settings.as_ref().ok().and_then(|s| s.title.clone());
                 let started = |settings| {
-                    repositories
-                        .start(&id, settings)
-                        .map_err(|error| repair_files(&entry.path(), &error.to_string()))
+                    let started = repositories.start(&id, settings);
+                    started.map_err(|error| match error {
+                        // It says itself what to do.
+                        CatalogError::Unavailable(why) => why,
+                        error => repair_files(&entry.path(), &error.to_string()),
+                    })
                 };
                 match settings.and_then(started) {
                     Ok(repository) => {
                         repositories.others.write().insert(id, repository);
                     }
                     Err(error) => {
-                        tracing::error!(repository = %id, %error, "repository unavailable");
+                        tracing::error!(repository = %id, %error, "repository not opened");
                         repositories.unavailable.write().insert(id, (error, title));
                     }
                 }
@@ -705,8 +747,13 @@ impl Catalog {
             },
             ..self.template.clone()
         };
-        let store = StoreService::with_runtime(config, Arc::clone(&self.runtime))
-            .map_err(|error| CatalogError::Store(error.to_string()))?;
+        let store =
+            StoreService::with_runtime(config, Arc::clone(&self.runtime)).map_err(|error| {
+                match error {
+                    StoreError::UnknownRole(_) => CatalogError::Unavailable(error.to_string()),
+                    error => CatalogError::Store(error.to_string()),
+                }
+            })?;
         // Its SERVICE calls go where the default repository's may: the server's client.
         let services = self.default.pipeline.read().store().services();
         if let Some(services) = services {
@@ -921,7 +968,11 @@ impl Catalog {
         }
         let before = repository.settings.read().clone();
         let settings = edit(&before)?;
-        check(&settings, self.reasoner.config())?;
+        let server = self.reasoner.config();
+        match settings.rules == before.rules {
+            true => drop(check_stored(&settings, server)?),
+            false => check(&settings, server)?,
+        }
         if settings.title != before.title {
             check_title(&settings)?;
         }
@@ -932,7 +983,7 @@ impl Catalog {
         let persist = || {
             match self.settings_file(id) {
             Some(file) => written(&file, &settings).map_err(|error| {
-                let failed = CatalogError::Store(format!("{}: {error}", file.display()));
+                let failed = CatalogError::unwritten(&file, &error);
                 if error.renamed {
                     let store = Arc::clone(repository.pipeline.read().store());
                     store.make_unavailable(format!(
@@ -975,27 +1026,35 @@ impl Catalog {
                 local = RecordPublication::default();
                 &local
             };
-            let roll_back = |error: CatalogError| {
-                recording.rolled_back();
-                match settle(&store, previous.reasoner(), None) {
-                    Ok(()) => restore(),
-                    Err(back) => {
-                        self.make_unavailable(id, &store, &back.to_string());
-                        return CatalogError::Store(format!(
-                            "{error}; the old inferences couldn't be restored ({}): the repository is unavailable until the server restarts",
-                            back
-                        ));
+            let roll_back = |error: String| match settle(&store, previous.reasoner(), None) {
+                Ok(()) => {
+                    recording.rolled_back();
+                    restore();
+                    CatalogError::Store(format!(
+                        "{error}; the previous reasoning is in place again"
+                    ))
+                }
+                Err(back) => {
+                    self.make_unavailable(id, &store, &back.to_string());
+                    let told = format!(
+                        "{error}; the old inferences couldn't be restored ({back}): the repository is unavailable until the server restarts"
+                    );
+                    match back.is_unsettled() {
+                        true => CatalogError::Unsettled(told),
+                        false => CatalogError::Store(told),
                     }
                 }
-                error
             };
             match settle(&store, &reasoner, Some(recording)) {
                 Ok(()) => {}
+                Err(StoreError::Installed { cause, .. }) => {
+                    return Err(roll_back(cause.to_string()));
+                }
                 // One commit that didn't happen: the inferences are the old ones. A stop for
                 // the process's memory is told as one: nothing was published. If the store
                 // holds a quarantine hold, revalidate under the previous reasoner before
                 // restoring its write path so a revalidation cancelled by retirement is redone.
-                Err(error) if !recording.installed() => {
+                Err(error) => {
                     if crate::service::Certificate::assessment(
                         &store.engine().snapshot(),
                         store.config().replica,
@@ -1012,13 +1071,11 @@ impl Catalog {
                     restore();
                     return Err(CatalogError::of_store(&error));
                 }
-                // After publication: told as it is, with what was published.
-                Err(error) => return Err(roll_back(CatalogError::Store(error.to_string()))),
             };
             match persist() {
                 Ok(()) => {}
                 Err((error, true)) => return Err(error),
-                Err((error, false)) => return Err(roll_back(error)),
+                Err((error, false)) => return Err(roll_back(error.to_string())),
             }
             effective.apply_recording(
                 &store,
@@ -1234,6 +1291,30 @@ impl Drop for RebuildHold {
 /// Refuses settings that name an unknown reasoning mode, or a mode and rules that don't go
 /// together (on a server that reasons as `server`), or rules that don't compile.
 pub fn check(settings: &RepositorySettings, server: &ReasonerConfig) -> Result<(), CatalogError> {
+    match check_stored(settings, server)? {
+        Some(refusal) => Err(CatalogError::Invalid(refusal)),
+        None => Ok(()),
+    }
+}
+
+/// [`check_stored`] as repository `id` opens, with a warning of rules that stay.
+fn check_opened(
+    id: &str,
+    settings: &RepositorySettings,
+    server: &ReasonerConfig,
+) -> Result<(), CatalogError> {
+    if let Some(refusal) = check_stored(settings, server)? {
+        tracing::warn!(repository = %id, "stored rules keep their meaning, but would be refused as new ones: {refusal}");
+    }
+    Ok(())
+}
+
+/// [`check`] of a repository that has the rules: those an earlier version accepted stay, and
+/// why they would be refused as new ones is returned.
+fn check_stored(
+    settings: &RepositorySettings,
+    server: &ReasonerConfig,
+) -> Result<Option<String>, CatalogError> {
     if let Some(name) = &settings.ql_rewriting
         && settings.ql_rewriting_mode().is_none()
     {
@@ -1262,10 +1343,10 @@ pub fn check(settings: &RepositorySettings, server: &ReasonerConfig) -> Result<(
             "query_timeout_ms must be between 1 and {MAX_QUERY_TIMEOUT_MS}, not {ms}"
         )));
     }
-    settings
-        .reasoner_config(server)
+    let (_, refusal) = settings
+        .stored_reasoner_config(server)
         .map_err(CatalogError::Invalid)?;
-    Ok(())
+    Ok(refusal)
 }
 
 /// Refuses a title being set that XML 1.0 can't carry. Not part of [`check`], which stored
@@ -1281,8 +1362,7 @@ pub fn write_settings(
     file: &std::path::Path,
     settings: &RepositorySettings,
 ) -> Result<(), CatalogError> {
-    written(file, settings)
-        .map_err(|error| CatalogError::Store(format!("{}: {error}", file.display())))
+    written(file, settings).map_err(|error| CatalogError::unwritten(file, &error))
 }
 
 fn written(
@@ -1387,20 +1467,26 @@ impl Catalog {
                     root.display()
                 )));
             }
-            // A removal whose files weren't deleted: done now, or the id stays taken. A mark
-            // without the word beside no directory is cleared; one that can't be read refuses.
+            // A removal whose files weren't deleted: done now, or the id stays taken. An earlier
+            // version's mark beside no directory is cleared; what can't be read refuses.
             let conflict =
                 |why: &str| Err(CatalogError::Conflict(format!("repository '{id}' {why}")));
             match removal::mark(root, id) {
                 Ok(Mark::None) => {}
-                Ok(Mark::Word) if removal::reclaim(root, id) == Removal::Pending => {
+                Ok(Mark::Decided) if removal::reclaim(root, id) == Removal::Pending => {
                     return conflict(
                         "is still being removed (its files are held); try again later",
                     );
                 }
-                Ok(Mark::Word) => {}
-                Ok(Mark::Other) => {
-                    let mark = removal::mark_path(root, id);
+                Ok(Mark::Decided) => {}
+                Ok(Mark::Foreign) => {
+                    return conflict(&format!(
+                        "can't be created: {} is there and is no removal mark this version makes; stop the server, move it out of the folder, and start the server",
+                        removal::mark_path(root, id).display()
+                    ));
+                }
+                Ok(Mark::Held) => {
+                    let mark = removal::held_path(root, id);
                     let held = match removal::present(&dir) {
                         Ok(false) => crate::metadata::remove(&mark).err(),
                         Ok(true) => Some(std::io::Error::other("its directory is beside it")),
@@ -1408,7 +1494,7 @@ impl Catalog {
                     };
                     if let Some(error) = held {
                         return conflict(&format!(
-                            "is held by {} without the word a removal writes ({error}); stop the server, move it out of the folder, and start the server",
+                            "is held by {}, an earlier version's removal mark ({error}); stop the server, move it out of the folder, and start the server",
                             mark.display()
                         ));
                     }
@@ -1463,11 +1549,11 @@ impl Catalog {
     }
 
     /// Removes repository `id` and its data (one that didn't open too); the default
-    /// repository stays. Its mark is written first (a failure before it is in place leaves the
-    /// repository serving; one after it, not durable, takes it out of service and is no
-    /// success); then it leaves the catalogue, its write path is retired, its own handle on the
-    /// store is dropped, and its files are deleted, at once or, while requests in flight hold
-    /// them, at the next start ([`Removal::Pending`]). On a read replica refused
+    /// repository stays. Its mark is made first (a failure before it is in place leaves the
+    /// repository serving; one after it, or where that can't be read, takes it out of service
+    /// and is no success); then it leaves the catalogue, its write path is retired, its own
+    /// handle on the store is dropped, and its files are deleted, at once or, while requests in
+    /// flight hold them, at a later start ([`Removal::Pending`]). On a read replica refused
     /// ([`CatalogError::Conflict`]) before anything is written or removed.
     pub fn delete(&self, id: &str) -> Result<Removal, CatalogError> {
         self.refuse_on_replica()?;
@@ -1484,7 +1570,7 @@ impl Catalog {
         // Through its own handle: the repository's is dropped before the move.
         let lifecycle = repository.as_ref().map(|r| Arc::clone(&r.lifecycle));
         let _lifecycle = lifecycle.as_ref().map(|lifecycle| lifecycle.lock());
-        // The mark is in place but may not survive a crash: no success, and out of service.
+        // The mark is or may be in place, not known to survive a crash: no success, out of service.
         let written = self.root.as_ref().map(|root| removal::write_mark(root, id));
         if let Some(Err(error)) = &written
             && !error.renamed
@@ -1497,9 +1583,9 @@ impl Catalog {
         if let Some(repository) = repository {
             repository.pipeline.read().retire();
         }
-        if let Some(Err(error)) = written {
+        if let Some(Err(crate::metadata::WriteError { error, .. })) = written {
             let why = format!(
-                "being removed, but its removal mark isn't durable yet ({error}): a crash can lose the removal; DELETE it again once the folder can be synced"
+                "being removed, but its removal mark isn't known to be there and durable ({error}): a crash can lose the removal; DELETE it again once the folder can be read and synced"
             );
             self.unavailable
                 .write()
@@ -1526,15 +1612,16 @@ impl Catalog {
     /// removal is synced, tombstone or not; else why not.
     fn remove_files(&self, root: &std::path::Path, id: &str) -> Result<(), String> {
         let written = removal::write_mark(root, id).map_err(|error| {
-            tracing::warn!(repository = %id, %error, "removal mark not written");
+            tracing::warn!(repository = %id, %error, "removal mark not written, or not durable");
             format!("{}: {error}", removal::mark_path(root, id).display())
         });
         let dir = root.join(id);
         match (removal::reclaim(root, id), written) {
             (Removal::Reclaimed, _) => Ok(()),
-            (Removal::Pending, Ok(())) => {
-                Err(format!("{} is removed at the next start", dir.display()))
-            }
+            (Removal::Pending, Ok(())) => Err(format!(
+                "removing {} is retried at each start",
+                dir.display()
+            )),
             (Removal::Pending, Err(why)) => Err(format!("{why}; its files weren't all removed")),
         }
     }
@@ -1750,17 +1837,18 @@ mod tests {
         let told = created.as_ref().map_err(ToString::to_string).unwrap_err();
         assert!(told.contains("memory limit"), "{told}");
         let root = dir.path().join("repositories");
-        assert!(root.join("~removed-made").exists(), "the tombstone went");
+        assert!(root.join("~deleted-made").exists(), "the tombstone went");
         assert!(
             matches!(&created, Err(CatalogError::Store(why)) if why.contains("removed")),
             "a stopped creation whose files stay told as a stop to send again: {created:?}"
         );
     }
 
-    /// A stopped creation whose tombstone couldn't be written, but whose files were reclaimed,
-    /// left nothing a start could open (the directory's removal is synced): its id is free,
-    /// and the stop is told as it is, to send again. Here a directory holds the tombstone's
-    /// staging name, so its write fails alone.
+    /// A stopped creation whose tombstone couldn't be made, but whose files were reclaimed, left
+    /// nothing a start could open (the directory's removal is synced), and the stop is told as
+    /// it is. Where the make failed and left nothing, the id is free: it is made again. Where an
+    /// entry that is no tombstone was there (a file with content), it stays as it was, and a
+    /// creation of the id is refused with how to move it aside.
     #[test]
     fn a_stopped_creation_reclaimed_without_its_tombstone_is_told_as_the_stop() {
         use super::CatalogError;
@@ -1770,22 +1858,42 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (catalog, settings) = stopping(dir.path());
         let root = dir.path().join("repositories");
-        let tombstone = root.join("~removed-made");
-        std::fs::create_dir_all(root.join("~staging-removed-made")).unwrap();
-        // The premise: the tombstone can't be written.
+        for (id, foreign) in [("failed", false), ("blocked", true)] {
+            let tombstone = root.join(format!("~deleted-{id}"));
+            let at = tombstone.clone();
+            crate::removal::tests::AT_MARK.set(Some(Box::new(move |made| {
+                drop(made?);
+                match foreign {
+                    true => std::fs::write(&at, b"x")?,
+                    false => std::fs::remove_file(&at)?,
+                }
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            })));
+            let created = catalog.create(id, settings.clone());
+            crate::removal::tests::AT_MARK.set(None);
+            // The premise: stopped at the limit, and its directory gone.
+            let told = created.as_ref().map_err(ToString::to_string).unwrap_err();
+            assert!(told.contains("memory limit"), "{told}");
+            assert!(!root.join(id).exists(), "{id}: its directory stayed");
+            assert!(
+                matches!(&created, Err(CatalogError::MemoryStopped { .. })),
+                "{id}: a stopped creation whose files were reclaimed told as a fault: {created:?}"
+            );
+            let entry = std::fs::read(&tombstone).ok();
+            assert_eq!(
+                entry,
+                foreign.then(|| b"x".to_vec()),
+                "{id}: at its tombstone's name"
+            );
+            assert!(catalog.unavailable(id).is_none(), "{id} listed");
+        }
+        // Free: made again, with settings whose start doesn't recompute the inferences.
+        let made = catalog.create("failed", super::RepositorySettings::default());
+        assert!(made.is_ok(), "failed not made again: {made:?}");
+        let again = catalog.create("blocked", settings);
         assert!(
-            crate::removal::write_mark(&root, "made").is_err(),
-            "the tombstone can be written"
-        );
-        let created = catalog.create("made", settings);
-        // The premise: stopped at the limit, its directory gone, and no tombstone.
-        let told = created.as_ref().map_err(ToString::to_string).unwrap_err();
-        assert!(told.contains("memory limit"), "{told}");
-        assert!(!root.join("made").exists(), "its directory stayed");
-        assert!(!tombstone.exists(), "a tombstone was written");
-        assert!(
-            matches!(&created, Err(CatalogError::MemoryStopped { .. })),
-            "a stopped creation whose files were reclaimed told as a fault: {created:?}"
+            matches!(&again, Err(CatalogError::Conflict(why)) if why.contains("move it out of the folder")),
+            "{again:?}"
         );
     }
 
@@ -1841,12 +1949,12 @@ mod tests {
         let recreated = catalog.create("probe", RepositorySettings::default());
         crate::metadata::tests::FAIL_DIR_SYNC.set(false);
         assert!(
-            matches!(&removal, Err(CatalogError::Store(why)) if why.contains("isn't durable yet")),
+            matches!(&removal, Err(CatalogError::Store(why)) if why.contains("isn't known to be there and durable")),
             "{removal:?}"
         );
         let root = dir.path().join("repositories");
         assert!(
-            root.join("~removed-probe").exists(),
+            root.join("~deleted-probe").exists(),
             "a mark cleared unsynced"
         );
         // Refused by the barrier itself (not by a later write the fault also fails), before
@@ -1903,7 +2011,7 @@ mod tests {
         crate::metadata::tests::FAIL_SYNC_AFTER_REMOVE.set(false);
         let root = dir.path().join("repositories");
         assert!(
-            !root.join("~removed-probe").exists() && !root.join("probe").exists(),
+            !root.join("~deleted-probe").exists() && !root.join("probe").exists(),
             "the premise: moved, and the mark unlinked"
         );
         assert_eq!(removal.unwrap(), super::Removal::Pending);

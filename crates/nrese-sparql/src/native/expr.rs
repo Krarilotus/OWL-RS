@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use md5::{Digest, Md5};
 use nrese_rdf::Iri;
 use nrese_rdf::vocab::xsd;
-use nrese_rdf::{BlankNode, Literal, NamedNode, Term, Variable};
+use nrese_rdf::{BlankNode, Datatype, DatatypeRef, Literal, NamedNode, Term, Variable};
 use nrese_sparql_syntax::algebra::{Expression, Function};
 use regex::Regex;
 use sha1::Sha1;
@@ -142,6 +142,8 @@ pub struct Evaluator {
     aliases: std::sync::RwLock<HashMap<String, Term>>,
     /// This query run, in the blank nodes `BNODE(label)` makes.
     run: u64,
+    /// The solution numbers given out ([`Self::number`]).
+    numbered: std::sync::atomic::AtomicU64,
     /// Under canonical answers, the classes the canonical-name function names terms by
     /// ([`super::canonical`]).
     canonical: Option<super::canonical::Names>,
@@ -218,6 +220,15 @@ impl Evaluator {
             run: rand::random(),
             ..Self::default()
         }
+    }
+
+    /// Numbers for the solutions of a table of `rows` rows, the first of them: each is given once
+    /// in a query, whichever worker asks. Never 0, which a FILTER and a sort key evaluate for.
+    /// It assumes that a query makes fewer than 2^64 rows.
+    pub fn number(&self, rows: usize) -> u64 {
+        1 + self
+            .numbered
+            .fetch_add(rows as u64, std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Runs `evaluate` for solution number `solution`: what `BNODE(label)` keeps apart.
@@ -762,6 +773,7 @@ impl Evaluator {
                 let Term::NamedNode(datatype) = arg(1)? else {
                     return None;
                 };
+                let datatype = Datatype::new(datatype).ok()?;
                 (value.language().is_none() && value.datatype() == xsd::STRING)
                     .then(|| Literal::new_typed_literal(value.value(), datatype).into())
             }
@@ -979,7 +991,7 @@ fn arithmetic(operator: Operator, (x, y): (Value, Value)) -> Option<Term> {
 /// canonical form.
 fn cast(name: &str, term: Term) -> Option<Term> {
     use nrese_xsd::{Boolean, Date, DateTime};
-    let typed = |value: String, datatype: nrese_rdf::NamedNodeRef<'_>| -> Option<Term> {
+    let typed = |value: String, datatype: DatatypeRef<'_>| -> Option<Term> {
         Some(Literal::new_typed_literal(value, datatype).into())
     };
     if name == xsd::STRING.as_str() {

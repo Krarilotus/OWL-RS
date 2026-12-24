@@ -32,6 +32,7 @@ mod graph_store_executor;
 mod huge_pages_tests;
 pub mod image_backup;
 pub mod jobs;
+mod language_strings;
 mod loader;
 mod metadata;
 pub mod mutation;
@@ -55,9 +56,11 @@ pub mod reasoning_state;
 mod removal;
 #[cfg(test)]
 mod removal_tests;
+mod repairs;
 pub mod running;
 mod runtime;
 pub mod scope;
+mod scopes;
 pub mod service;
 #[allow(
     dead_code,
@@ -75,6 +78,8 @@ pub mod update;
 mod view;
 #[cfg(test)]
 mod witness;
+#[cfg(test)]
+mod write_effect_tests;
 
 pub use backup::{
     DIGEST_PREFIX, DatasetBackupArtifact, DatasetBackupFormat, DatasetExport, DatasetRestoreReport,
@@ -118,7 +123,7 @@ pub use nrese_engine::memory::set_release as set_memory_release;
 pub use nrese_engine::place;
 pub use nrese_engine::{
     Applied, CorpusTuning, DEFAULT_READER_CORPUS_BYTES, EngineError, EngineStats, IndexEncoding,
-    LogCounts, LogExpectation, ReadModel, VocabularyEncoding, WalDamage,
+    LogCounts, LogExpectation, ReadModel, StoreFormat, VocabularyEncoding, WalDamage,
 };
 pub use nrese_engine::{RestoreReport, RestoreStop};
 pub use nrese_shacl::{ValidationReport, ValidationResult};
@@ -141,6 +146,7 @@ pub type PlannedQuery = nrese_sparql::PlannedQuery<Claim>;
 pub use rdf_io::{ChargedQuads, convert_file, parse_payload};
 pub use reasoning::{InferenceStep, MaterialisationReport, OntologyDiagnostic};
 pub use reasoning_state::{ConsistencyStatus, ReasoningState, WhyUndecided};
+pub use repairs::Repaired;
 pub use running::{RunningQueries, RunningQuery};
 pub use runtime::Runtime;
 pub use scope::{EntryPoint, ReadContext, ReadScope, Requester, WriteScope};

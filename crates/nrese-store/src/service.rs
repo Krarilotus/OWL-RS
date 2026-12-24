@@ -351,11 +351,12 @@ pub(crate) type IllTyped = Option<Option<nrese_engine::TermId>>;
 /// typed values aren't `complete` unless it is `Clear` (`dl::query::withhold`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Literal {
-    /// A rebuild or the matching registered rules establish that none were equated.
+    /// A rebuild, the matching registered rules or, under those, the marker establish that none
+    /// were equated.
     Clear,
     /// A rebuild or a commit derived one.
     Set,
-    /// Opened from a marker, under rules that may equate literals.
+    /// Opened from a marker that doesn't say, under rules that may equate literals.
     Unknown,
 }
 
@@ -737,25 +738,30 @@ impl StoreService {
         config: StoreConfig,
         runtime: std::sync::Arc<crate::Runtime>,
     ) -> StoreResult<Self> {
-        Self::open_as(config, runtime, crate::StoreRole::Repository)
+        Self::open_as(config, runtime, crate::StoreRole::Repository, false)
     }
 
-    /// [`Self::with_runtime`], a store on disk in the directory of a store of `role`.
+    /// [`Self::with_runtime`], a store on disk in the directory of a store of `role`; `again`
+    /// after a conversion, which one open makes once.
     fn open_as(
         config: StoreConfig,
         runtime: std::sync::Arc<crate::Runtime>,
         role: crate::StoreRole,
+        again: bool,
     ) -> StoreResult<Self> {
         config.validate()?;
         let process_memory = config.process_memory_bytes;
         process_memory.supported(nrese_exec::memory::READS_MEMORY)?;
-        // First: a directory refused leaves the process's settings to the first store accepted.
-        let lock = match config.mode {
+        let claimed = match config.mode {
             StoreMode::InMemory => None,
             StoreMode::OnDisk => Some(crate::store_role::claim(&config.data_dir, role)?),
         };
-        // The process's settings, set once (D16-489): a later store's differ and are left.
-        crate::process_settings::apply_process_settings(&config);
+        // The process's settings, set once (D16-489): a later store's differ and are left. A
+        // directory refused leaves them to the first store accepted, so one that is still to be
+        // judged sets them then.
+        if claimed.as_ref().is_none_or(|(_, says)| *says) {
+            crate::process_settings::apply_process_settings(&config);
+        }
         // Read once; both constructors take the same limit.
         let defaults = EngineConfig {
             max_triple_term_depth: config.max_triple_term_depth,
@@ -764,11 +770,12 @@ impl StoreService {
             compaction_memory: config.compaction_memory(),
             ..EngineConfig::default()
         };
-        let engine = match lock {
+        let engine = match claimed {
             None => Engine::new(defaults)?,
-            Some(lock) => {
+            Some((lock, says)) => {
                 let engine_config = EngineConfig {
                     durability: nrese_engine::DurabilityConfig {
+                        format: config.format,
                         verify_on_open: config.verify_on_open,
                         map_checkpoints: config.map_checkpoints,
                         checkpoint_after_wal_bytes: config.checkpoint_after_wal_bytes,
@@ -781,7 +788,23 @@ impl StoreService {
                     },
                     ..defaults
                 };
-                Engine::open_locked(&config.data_dir, lock, engine_config)?
+                let dir = &config.data_dir;
+                let mut judged = Ok(());
+                let mut judge = |held: &Snapshot| {
+                    judged = crate::store_role::judge(dir, role, held)
+                        .and_then(|()| crate::store_role::record(dir, role));
+                    if judged.is_ok() {
+                        crate::process_settings::apply_process_settings(&config);
+                    }
+                    judged.is_ok()
+                };
+                let judge: Option<nrese_engine::Judge<'_>> = match says {
+                    true => None,
+                    false => Some(&mut judge),
+                };
+                let opened = Engine::open_locked(dir, lock, engine_config, judge);
+                judged?;
+                opened?
             }
         };
         engine.watch_graph(nrese_rdf::NamedNode::new_unchecked(
@@ -807,7 +830,12 @@ impl StoreService {
         let quarantine = crate::quarantine::Quarantine::open(
             (config.mode == StoreMode::OnDisk).then_some(config.data_dir.as_path()),
             before,
+            &config,
         )?;
+        let raises = config.format == nrese_engine::StoreFormat::Raised && !config.replica;
+        if raises && config.mode == StoreMode::OnDisk {
+            crate::language_strings::settle_originals(&config.data_dir, before)?;
+        }
         let preloaded_ontology = preload_ontology(&engine, &config)?;
         let ql_mode = config.ql_rewriting;
         let outside_profile = config.dl.outside_profile;
@@ -892,15 +920,37 @@ impl StoreService {
         }
         // So are the owl2-dl bounds' U1 and read views (SYN-61), the same way.
         service.dl.bounds.set_kept(dl_kept);
+        if service.engine.needs_conversion() && again {
+            // That program may have begun a conversion of its own: half of one isn't served.
+            return Err(StoreError::Configuration(format!(
+                "the store in {} holds language strings without a language again, after they were made plain strings: another program wrote it meanwhile, and the next start converts it",
+                service.config.data_dir.display()
+            )));
+        } else if service.engine.needs_conversion() {
+            // Its shapes parse as deep as the kept ones, below.
+            let width = rayon::current_num_threads();
+            let done = on_stack(width, || service.make_plain())??;
+            tracing::warn!("{done}");
+            if done.converted > 0 {
+                // Closed and opened again, which raises it. The new open asks for itself: between
+                // the two the directory is anyone's.
+                let config = service.config.clone();
+                let runtime = std::sync::Arc::clone(service.runtime());
+                drop(service);
+                #[cfg(test)]
+                hooks::run(&hooks::BETWEEN_OPENS);
+                return Self::open_as(config, runtime, role, true);
+            }
+        }
         // Under the writer slot, as every change of the certificate (Q06 remainder, invariant C).
-        let tx = service.engine.transaction();
-        let writer = tx.writer().expect("a transaction holds the writer slot");
+        let tx = service.engine.transaction_for_marker()?;
+        let writer = tx.writer();
         if service.engine.snapshot().revision() != before {
             service.forget_marker(writer)?;
         }
         // The marker, read once, here: the open's record. The reading isn't on disk: the
-        // certified stack's is installed before the store is anyone's, with its record. The
-        // marker doesn't record whether the rules equated two literals.
+        // certified stack's is installed before the store is anyone's, with its record. What
+        // the marker says of literals counts once the rules that made the stack are registered.
         let generation = service.supports.generation();
         let receipt = Self::OPEN_RECEIPT;
         match service.marker_state() {
@@ -956,31 +1006,33 @@ impl StoreService {
     }
 
     /// Installs the state and reading under the writer slot. Recertification carries the
-    /// hold and assessment. Marker-only literal certainty requires
-    /// matching registered rules that cannot equate literals.
+    /// hold and assessment. Without a rebuild in this process literal certainty requires
+    /// matching registered rules, and that these cannot equate literals or the marker says that
+    /// they didn't.
     fn certify(
         &self,
-        tx: &nrese_engine::Transaction<'_>,
+        tx: &nrese_engine::RecordWriter<'_>,
         (state, literal): (crate::ReasoningState, Literal),
         generation: crate::support::Generation,
         ql: Option<std::sync::Arc<crate::ql_consistency::QlAssessment>>,
         receipt_for: impl FnOnce(Option<TermId>) -> Receipt,
         publication: Option<&RecordPublication>,
     ) {
-        let writer = tx.writer().expect("a transaction holds the writer slot");
+        let writer = tx.writer();
         let base = Certificate::record(tx.base()).filter(|c| c.exact);
         let hide = self.config.hide_unnamed_classes;
         let registered = generation.rules.as_ref();
         let rebuilt_here = base.is_some_and(|c| c.rebuilt_here);
         let checked = registered.map_or(rebuilt_here, |p| state.made_by(p, hide));
-        let cannot_equate = checked
+        let none_equated = checked
             && registered.is_some_and(|program| {
-                !program.may_equate_literals() && state.ruleset == program.name()
+                state.literals_clear
+                    || !program.may_equate_literals() && state.ruleset == program.name()
             });
         let facts = Facts {
             literal: match literal {
-                Literal::Unknown if cannot_equate => Literal::Clear,
-                Literal::Clear if !rebuilt_here && !cannot_equate => Literal::Unknown,
+                Literal::Unknown if none_equated => Literal::Clear,
+                Literal::Clear if !rebuilt_here && !none_equated => Literal::Unknown,
                 literal => literal,
             },
             held: base.map_or(state.violations > 0, |c| c.held),
@@ -1014,7 +1066,7 @@ impl StoreService {
     /// the mode), `edit` applied to its state: nothing where no record describes the stack.
     fn recertify(
         &self,
-        tx: &nrese_engine::Transaction<'_>,
+        tx: &nrese_engine::RecordWriter<'_>,
         generation: crate::support::Generation,
         edit: impl FnOnce(&mut crate::ReasoningState),
         publication: Option<&RecordPublication>,
@@ -1202,8 +1254,10 @@ impl StoreService {
             });
             std::sync::Mutex::new(next)
         });
+        let mut state = base.state.clone();
+        state.literals_clear &= !literal_equality;
         let certificate = Certificate {
-            state: base.state.clone(),
+            state,
             ql: base.ql.clone(),
             equality_closed: base.equality_closed,
             dl: base.dl,
@@ -1559,11 +1613,15 @@ impl StoreService {
         mode: crate::QlRewritingMode,
         publication: Option<&RecordPublication>,
     ) {
-        let tx = self.engine.transaction();
+        #[allow(clippy::disallowed_methods)] // the record alone
+        let tx = self.engine.transaction_for_record();
         *self.ql_mode.write().unwrap_or_else(|p| p.into_inner()) = mode;
         #[cfg(test)]
         hooks::run(&hooks::AFTER_QL_READ);
         self.recertify(&tx, self.supports.generation(), |_| {}, publication);
+        if let Some(record) = publication {
+            let _ = record.told(Ok(()));
+        }
     }
 
     /// The store's namespace prefixes ([`crate::namespaces`]).
@@ -1881,8 +1939,8 @@ impl StoreService {
     /// rematerialisation certifies it meanwhile. Never call it under the slot (it isn't
     /// reentrant): a holder calls `Self::invalidate_held`.
     pub fn invalidate_reasoning(&self) -> StoreResult<()> {
-        let tx = self.engine.transaction();
-        let writer = tx.writer().expect("a transaction holds the writer slot");
+        let tx = self.engine.transaction_for_marker()?;
+        let writer = tx.writer();
         // The stack stays, read as it was; the version vouches for nothing, its hold kept.
         let reading = Certificate::record(tx.base())
             .filter(|c| c.exact)
@@ -1931,6 +1989,24 @@ impl StoreService {
         Ok(())
     }
 
+    /// Takes back what the marker says of literals, before a commit over `base` that equates two is
+    /// logged: a failure fails the commit. A marker removed because the inferences are to change
+    /// isn't made again; one that couldn't be written after a rebuild can be, and is true then.
+    pub(crate) fn literals_equated(
+        &self,
+        writer: nrese_engine::WriterHeld<'_>,
+        base: &Snapshot,
+    ) -> StoreResult<()> {
+        let marked = self.marker.load(std::sync::atomic::Ordering::Acquire);
+        let record = Certificate::record(base).filter(|c| c.exact && c.state.literals_clear);
+        let Some(record) = record.filter(|_| marked) else {
+            return Ok(());
+        };
+        let mut state = record.state.clone();
+        state.literals_clear = false;
+        self.record_reasoning(writer, &state)
+    }
+
     /// Writes the marker for the inferred stack just published with `state`'s record, still
     /// under the writer slot of its publication ([`nrese_engine::Finished`]): no other write
     /// comes between them.
@@ -1966,10 +2042,12 @@ impl StoreService {
         publication: Option<&RecordPublication>,
     ) -> StoreResult<u64> {
         self.refuse_on_replica()?;
-        let mut rematerialisation = self.engine.rematerialisation();
+        let mut rematerialisation = self.engine.try_rematerialisation()?;
         self.forget_marker(rematerialisation.writer())?;
         #[cfg(test)]
         hooks::run(&hooks::BEFORE_CLEAR_PUBLICATION);
+        let own = RecordPublication::default();
+        let record = publication.unwrap_or(&own);
         let base = rematerialisation.base();
         let bare = Certificate::bare(base, false) && !self.dl.active();
         let basis: Option<nrese_engine::Certificate> =
@@ -1977,15 +2055,14 @@ impl StoreService {
                 base.certificate().cloned()
             } else {
                 let receipt = self.rebuild_receipt();
-                if let Some(record) = publication {
-                    rematerialisation.note_publication(record.note(receipt));
-                }
+                rematerialisation.note_publication(record.note(receipt));
                 let generation = self.supports.generation();
                 let basis = self.read_basis(None, generation, None, None, receipt);
                 Some(basis.under((false, false)))
             };
-        let prepared = rematerialisation.prepare(Vec::new(), None, basis.clone())?;
-        let finished = prepared.adopt(basis)?;
+        let finished = (rematerialisation.prepare(Vec::new(), None, basis.clone()))
+            .and_then(|prepared| prepared.adopt(basis));
+        let finished = record.told(finished.map_err(StoreError::from))?;
         self.dl.set_active(false, false);
         Ok(finished.summary().inferred_deleted)
     }
@@ -2130,18 +2207,19 @@ impl StoreService {
         self.view_of(
             &self.engine.snapshot(),
             access,
-            &self.settings.envelope(None),
+            || self.settings.envelope(None),
             None,
         )
     }
 
     /// [`Self::read_snapshot`] for a request, its view's working memory charged to the
-    /// request's envelope `memory`; cancelling the request (its time running out) stops
-    /// the view's computation with the request's cancellation error.
+    /// request's envelope, which `memory` gives where a view is made; cancelling the request
+    /// (its time running out) stops the view's computation with the request's cancellation
+    /// error.
     pub(crate) fn read_snapshot_within(
         &self,
         access: Option<&std::sync::Arc<nrese_sparql::GraphAccess>>,
-        memory: &nrese_exec::Envelope,
+        memory: impl FnOnce() -> nrese_exec::Envelope,
         cancellation: &CancellationToken,
     ) -> StoreResult<nrese_engine::Snapshot> {
         let read = self.view_of(&self.engine.snapshot(), access, memory, Some(cancellation));
@@ -2159,7 +2237,7 @@ impl StoreService {
     ) -> StoreResult<nrese_engine::Snapshot> {
         self.read_snapshot_within(
             read.scope.access(),
-            &self.settings.envelope(None),
+            || self.settings.envelope(None),
             &read.cancel,
         )
     }
@@ -2175,39 +2253,39 @@ impl StoreService {
     }
 
     /// [`Self::read_snapshot_within`] of `snapshot`, a committed revision
-    /// ([`crate::support::Reading::committed`]). The unrestricted path (every graph, or no
+    /// ([`crate::scopes::Layer::committed`]). The unrestricted path (every graph, or no
     /// inferences, or every inference over every named graph) is the snapshot itself: no
     /// support state is read.
     fn view_of(
         &self,
         snapshot: &nrese_engine::Snapshot,
         access: Option<&std::sync::Arc<nrese_sparql::GraphAccess>>,
-        memory: &nrese_exec::Envelope,
+        memory: impl FnOnce() -> nrese_exec::Envelope,
         cancellation: Option<&CancellationToken>,
     ) -> StoreResult<nrese_engine::Snapshot> {
         #[cfg(feature = "fault-points")]
         self.record_explanation_work(ExplanationStage::ViewAdmission);
-        match self.reading(access, memory, cancellation) {
-            Some(reading) => Ok(reading.committed(snapshot)?),
+        let rights = crate::ReadScope::of(access.cloned());
+        let own = std::cell::OnceCell::new();
+        let means = || self.means(own.get_or_init(memory), cancellation);
+        match crate::scopes::resolve(means, &rights, None).layer {
+            Some(layer) => Ok(layer.committed(snapshot)?),
             None => Ok(snapshot.clone()),
         }
     }
 
-    /// What a read by a reader with `access` sees ([`crate::support::Reading::of`]).
-    fn reading(
-        &self,
-        access: Option<&std::sync::Arc<nrese_sparql::GraphAccess>>,
-        memory: &nrese_exec::Envelope,
-        cancellation: Option<&CancellationToken>,
-    ) -> Option<crate::support::Reading> {
-        crate::support::Reading::of(
-            &self.supports,
-            self.support_compilation(),
-            &crate::ReadScope::of(access.cloned()),
+    /// What this store makes a read's layer with ([`crate::scopes::resolve`]).
+    fn means<'a>(
+        &'a self,
+        memory: &'a nrese_exec::Envelope,
+        cancellation: Option<&'a CancellationToken>,
+    ) -> crate::scopes::Means<'a> {
+        crate::scopes::Means {
+            supports: &self.supports,
+            compilation: self.support_compilation(),
             memory,
             cancellation,
-        )
-        .1
+        }
     }
 
     fn query_view(
@@ -2221,13 +2299,11 @@ impl StoreService {
         if let Some(view) = hooks::QUERY_VIEW.with_borrow_mut(Option::take) {
             return Ok(view(base));
         }
-        let Some(scope) = &prepared.inference_scope else {
-            return self.view_of(base, prepared.access(), memory, Some(cancel));
+        let means = || self.means(memory, Some(cancel));
+        let Some(layer) = crate::scopes::of_dataset_query(means, prepared) else {
+            return self.view_of(base, prepared.access(), || memory.clone(), Some(cancel));
         };
-        let view = self
-            .reading(Some(scope), memory, Some(cancel))
-            .expect("the dataset's selector requests inferred statements")
-            .scoped(base, prepared.read_model(), prepared.access().is_some())?;
+        let view = layer.scoped(base, prepared.read_model())?;
         self.refuse_exact(prepared, base, || {
             let at = Revision::View {
                 base,
@@ -2280,7 +2356,8 @@ impl StoreService {
     /// slot, as every change of the certificate: it waits for a write, a bulk load or a
     /// rematerialisation running meanwhile, and must not be called by a holder of the slot.
     pub fn use_reasoning_rules(&self, rules: Option<nrese_reasoner::RuleProgram>) {
-        let tx = self.engine.transaction();
+        #[allow(clippy::disallowed_methods)] // the record alone
+        let tx = self.engine.transaction_for_record();
         // The record made under the new rules is installed before the slot goes back; a
         // reader judges each version by its own record.
         let generation = self
@@ -2310,7 +2387,8 @@ impl StoreService {
     /// [`Self::use_dl`] where the inferences `fit` it, else nothing; which it was.
     fn use_dl_where(&self, active: bool, user_rules: bool, fit: impl FnOnce() -> bool) -> bool {
         // The writer slot covers the question, the mode change and installation of its record.
-        let tx = self.engine.transaction();
+        #[allow(clippy::disallowed_methods)] // the record alone
+        let tx = self.engine.transaction_for_record();
         if !fit() {
             return false;
         }
@@ -2715,7 +2793,7 @@ impl StoreService {
         at: Revision<'_>,
         cache: Option<&mut Vec<u8>>,
     ) -> Claim {
-        let route = match ql {
+        let route = || match ql {
             Some(ql) => Some(ql.completeness.clone()),
             None => self.status_without_dl_at(prepared, at),
         };
@@ -2723,7 +2801,7 @@ impl StoreService {
             at,
             Evidence::Query {
                 prepared,
-                route,
+                route: &route,
                 rewritten: ql.is_some(),
                 cache,
             },
@@ -2731,9 +2809,10 @@ impl StoreService {
     }
 
     /// The one composition of a read's status (T3), on the snapshot `at` it read, after the
-    /// status of its `route` (the closure's, the QL report's or the bounds'), each step only
-    /// taking away. A read of a version no one vouched for, or of an unpublished one passed
-    /// as committed, is `not-certified`: `None` only where the version carries no
+    /// status of its `route` (the closure's, the QL report's or the bounds'; asked for only
+    /// where the read's rests on it), each step only taking away. A read of a version no one
+    /// vouched for, or of an unpublished one passed as committed, is `not-certified`: `None`
+    /// only where the version carries no
     /// certificate, no reasoner was ever registered on the store (clearing the rules
     /// doesn't count) and the inferred stack is empty. Pending
     /// operations aren't reasoned over before the commit, and may delete what their
@@ -2744,7 +2823,7 @@ impl StoreService {
         &self,
         prepared: &PreparedQuery,
         at: Revision<'_>,
-        route: Option<nrese_sparql::Completeness>,
+        route: impl FnOnce() -> Option<nrese_sparql::Completeness>,
     ) -> Option<nrese_sparql::Completeness> {
         let snapshot = at.snapshot();
         if prepared.inference_scope.is_some() {
@@ -2761,7 +2840,7 @@ impl StoreService {
             let bare = Certificate::bare(snapshot, ever);
             return (!bare).then(nrese_sparql::Completeness::not_certified);
         };
-        let mut status = route?;
+        let mut status = route()?;
         let source = if certificate.dl { "dl" } else { "transaction" };
         if let Revision::Pending { deletes, .. } = at {
             // Under `owl2-dl` a pending read has no DL bounds whatever its dataset; it reads the
@@ -3195,7 +3274,7 @@ impl StoreService {
         };
         read.scope.told(
             crate::EntryPoint::GraphRead,
-            &self.read_memory(read),
+            || self.read_memory(read),
             whole(),
         )
     }
@@ -3215,7 +3294,7 @@ impl StoreService {
         };
         read.scope.told(
             crate::EntryPoint::GraphExists,
-            &self.read_memory(read),
+            || self.read_memory(read),
             whole(),
         )
     }
@@ -3223,7 +3302,7 @@ impl StoreService {
     /// Whether the read's scope reads `target`: a graph it doesn't read doesn't exist for it.
     fn readable(&self, read: &crate::ReadContext<'_>, target: &GraphTarget) -> StoreResult<bool> {
         Ok(match read.scope.access() {
-            Some(access) => access.allows_graph(&target.graph_name()?),
+            Some(access) => access.patterns.allows_graph(&target.graph_name()?),
             None => true,
         })
     }
@@ -3301,8 +3380,9 @@ impl StoreService {
         // A stop inside the check answers "don't keep" for this request alone: it ends
         // cancelled, as its other stops end it, and its session keeps nothing of it.
         cancellation.check()?;
-        let view = match self.reading(scope.access(), memory, Some(cancellation)) {
-            Some(reading) => reading.pending(&tx, &budget)?,
+        let means = || self.means(memory, Some(cancellation));
+        let view = match crate::scopes::resolve(means, scope, None).layer {
+            Some(layer) => layer.pending(&tx, &budget)?,
             // Operations that touch no input of the list scan (a list fact; under compact
             // equality, any) leave out the lists their base does (a reader's own view, above,
             // may drop equality's copies of list cells: it scans).
@@ -3394,7 +3474,8 @@ impl StoreService {
         // Announced on the committed view, as outside a transaction: what the transaction
         // asserts itself isn't (a refused view is told as the run's refusal is).
         let latest = self.engine.snapshot();
-        let committed = self.view_of(&latest, prepared.access(), &memory, Some(cancellation));
+        let own = || memory.clone();
+        let committed = self.view_of(&latest, prepared.access(), own, Some(cancellation));
         if let Err(error) = committed.map(|view| prepared.announce_on(&view)) {
             let run = Err(error);
             return for_its_reader(
@@ -3498,14 +3579,14 @@ impl StoreService {
                 continue;
             }
             if graph == TermId::DEFAULT_GRAPH {
-                if access.is_none_or(|access| access.default_graph) {
+                if access.is_none_or(|access| access.patterns.default_graph) {
                     sizes.insert(0, (None, count));
                 }
                 continue;
             }
             let name = match snapshot.decode(graph) {
                 Some(nrese_rdf::Term::NamedNode(node)) => {
-                    if access.is_some_and(|access| !access.allows(node.as_str())) {
+                    if access.is_some_and(|access| !access.patterns.allows(node.as_str())) {
                         continue;
                     }
                     nrese_rdf::NamedOrBlankNode::NamedNode(node)
@@ -3589,7 +3670,7 @@ impl StoreService {
                 read,
             ),
         };
-        context.scope.told(entry, &self.read_memory(context), whole)
+        (context.scope).told(entry, || self.read_memory(context), whole)
     }
 
     /// Writes an image backup of the latest snapshot into `dir` ([`crate::image_backup`]).
@@ -3642,7 +3723,8 @@ impl StoreService {
     ///
     /// The answer says what it carries (`expected`): one that doesn't hold exactly that is
     /// refused with nothing applied. `stop` ends it between records; what was published
-    /// before stays ([`nrese_engine::Applied`]). On a store that isn't a read replica
+    /// before stays ([`nrese_engine::Applied`]). Records before an error may be applied too:
+    /// [`Self::current_revision`] says how far. On a store that isn't a read replica
     /// ([`crate::StoreConfig::replica`]) it is refused before anything changes, its marker
     /// included ([`crate::StoreError::NotAReplica`]).
     pub fn apply_replication_log(
@@ -3709,7 +3791,7 @@ impl StoreService {
         let mut graphs = crate::statements::contexts(&self.engine.snapshot());
         if let Some(access) = scope.access() {
             graphs.retain(|graph| match graph {
-                nrese_rdf::Term::NamedNode(node) => access.allows(node.as_str()),
+                nrese_rdf::Term::NamedNode(node) => access.patterns.allows(node.as_str()),
                 _ => false,
             });
         }
@@ -3735,8 +3817,18 @@ impl StoreService {
         command: &MutationCommand,
         requester: &crate::Requester,
     ) -> StoreResult<MutationCommitReport> {
+        let publication = RecordPublication::default();
+        publication.told(self.apply_ungated_noted(command, requester, &publication))
+    }
+
+    fn apply_ungated_noted(
+        &self,
+        command: &MutationCommand,
+        requester: &crate::Requester,
+        publication: &RecordPublication,
+    ) -> StoreResult<MutationCommitReport> {
         self.refuse_on_replica()?;
-        let mut tx = self.engine.transaction();
+        let mut tx = self.engine.try_transaction()?;
         let receipt = self.ungated_receipt();
         let withheld = self.invalidate_held(
             tx.writer().expect("a transaction holds the writer slot"),
@@ -3748,6 +3840,7 @@ impl StoreService {
         if let Some(withheld) = withheld {
             tx.vouch(withheld);
         }
+        tx.note_publication(publication.note(receipt));
         let summary = tx.commit()?;
         #[cfg(test)]
         hooks::run(&hooks::AFTER_WRITE_PUBLICATION);
@@ -3837,7 +3930,7 @@ impl StoreService {
         let receipt = self.import_receipt();
         let invalidate =
             |writer: nrese_engine::WriterHeld<'_>, receipt| self.invalidate_held(writer, receipt);
-        let loaded = bulk_load(
+        let loaded = run.told(bulk_load(
             &self.engine,
             request,
             &run,
@@ -3845,7 +3938,7 @@ impl StoreService {
             &self.quarantine,
             receipt,
             &invalidate,
-        );
+        ));
         #[cfg(test)]
         hooks::run(&hooks::AFTER_WRITE_PUBLICATION);
         // A quarantine error can follow a publication. Count the shapes that are served.
@@ -3950,7 +4043,7 @@ impl StoreService {
     ) -> StoreResult<Option<Vec<crate::reasoning::InferenceStep>>> {
         let snapshot = self.explanation_snapshot();
         let envelope = self.explanation_envelope();
-        self.view_of(&snapshot, None, &envelope, None)?;
+        self.view_of(&snapshot, None, || envelope.clone(), None)?;
         let regime = nrese_sparql::Regime::of_ruleset(&program.name());
         let program = self.bound_program(&snapshot, self.program(program))?;
         let Some(fact) = Self::fact_of(&snapshot, statement) else {
@@ -4000,7 +4093,7 @@ impl StoreService {
     ) -> StoreResult<Option<StatementJustification>> {
         let snapshot = self.explanation_snapshot();
         let envelope = self.explanation_envelope();
-        self.view_of(&snapshot, None, &envelope, None)?;
+        self.view_of(&snapshot, None, || envelope.clone(), None)?;
         let regime = nrese_sparql::Regime::of_ruleset(&program.name());
         let program = self.bound_program(&snapshot, self.program(program))?;
         let Some(fact) = Self::fact_of(&snapshot, statement) else {
@@ -4218,7 +4311,10 @@ impl StoreService {
         let memory = self.memory_stop();
         let (stop, room) = (|| memory.exceeded(), || memory.room());
         let operation = nrese_reasoner::eval::OperationStop::new(&stop).within(&room);
-        let tx = self.engine.transaction();
+        let tx = match self.engine.try_transaction() {
+            Ok(tx) => tx,
+            Err(error) => return format!("equality: {error}"),
+        };
         let program = crate::reasoning::Program::compile(&self.program(program.into()), &|term| {
             tx.intern(term)
         });
@@ -4242,7 +4338,7 @@ impl StoreService {
     ///
     /// An error before the new inferences are published changes nothing: the old ones, their
     /// mode, their record and the store's hold stay, and the next call tries again.
-    /// [`InferencesNotRecorded`](crate::StoreError::InferencesNotRecorded) says that they are
+    /// [`Installed`](crate::StoreError::Installed) says that they are
     /// published, and right; the next open makes them again.
     pub fn settle_inferences(
         &self,
@@ -4313,7 +4409,7 @@ impl StoreService {
         self.refuse_on_replica()?;
         let rules = &self.program(program.into());
         let started = std::time::Instant::now();
-        let mut rematerialisation = self.engine.rematerialisation();
+        let mut rematerialisation = self.engine.try_rematerialisation()?;
         let asserted = rematerialisation
             .base()
             .len_in(nrese_engine::ReadModel::Asserted);
@@ -4434,6 +4530,7 @@ impl StoreService {
         // publication that fails installs nothing, so there is nothing to put back.
         let state = crate::ReasoningState {
             undecided,
+            literals_clear: !closure.literal_equality,
             ..crate::ReasoningState::of_with(
                 rules,
                 self.config.hide_unnamed_classes,
@@ -4467,12 +4564,12 @@ impl StoreService {
         let receipt = self.rebuild_receipt();
         let record = self.read_basis(Some(certificate), generation, ql, None, receipt);
         let record = record.under(mode);
-        if let Some(record) = publication {
-            rematerialisation.note_publication(record.note(receipt));
-        }
-        let prepared =
-            rematerialisation.prepare(closure.inferred, reading, Some(record.clone()))?;
-        let finished = prepared.adopt(Some(record))?;
+        let own = RecordPublication::default();
+        let publication = publication.unwrap_or(&own);
+        rematerialisation.note_publication(publication.note(receipt));
+        let finished = (rematerialisation.prepare(closure.inferred, reading, Some(record.clone())))
+            .and_then(|prepared| prepared.adopt(Some(record)));
+        let finished = publication.told(finished.map_err(StoreError::from))?;
         self.dl.set_active(mode.0, mode.1);
         let summary = finished.summary();
         let published = self.engine.snapshot();
@@ -4485,7 +4582,10 @@ impl StoreService {
         hooks::run(&hooks::AFTER_PUBLICATION);
         // From here the new inferences are published: a failure says so.
         self.record_reasoning(finished.writer(), &state)
-            .map_err(|source| crate::StoreError::InferencesNotRecorded(Box::new(source)))?;
+            .map_err(|error| {
+                let why = format!("the inferences couldn't be recorded: {error}");
+                StoreError::installed(summary.revision, std::io::Error::other(why).into())
+            })?;
         self.engine.notify_publication();
         drop(finished);
         #[cfg(test)]
@@ -4734,7 +4834,7 @@ fn for_its_reader<T>(
     redact: impl FnOnce(&mut T),
 ) -> StoreResult<T> {
     let scope = crate::ReadScope::of(prepared.access().cloned());
-    let mut whole = scope.told(entry, memory, whole)?;
+    let mut whole = scope.told(entry, || memory.clone(), whole)?;
     if !scope.reads_everything() || prepared.inference_scope.is_some() {
         redact(&mut whole);
     }
@@ -4837,6 +4937,8 @@ pub(crate) mod hooks {
         pub(crate) static OPEN_POOL_WIDTH: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
         /// Supply a withheld view for a test after the committed base has been pinned.
         pub(crate) static QUERY_VIEW: RefCell<Option<QueryView>> = const { RefCell::new(None) };
+        /// An open has converted the store and closed it, and is about to open it again.
+        pub(crate) static BETWEEN_OPENS: Hook = const { RefCell::new(None) };
         /// A bulk load holds the writer slot and is about to read its files.
         pub(crate) static BEFORE_LOAD_READS: Hook = const { RefCell::new(None) };
         /// A bulk load has cleared the reasoning certificate and is about to publish.
@@ -5511,7 +5613,7 @@ mod marker_tests {
         store.use_reasoning_rules(Some(program));
         crate::shacl::gate_state_tests::assert_receipt(&store, "NotAWrite");
         let before = store.current_revision();
-        let tx = store.engine().transaction();
+        let tx = store.engine().transaction_for_marker().unwrap();
         assert!(tx.base().equality_classes().is_none());
         store.recertify(
             &tx,
@@ -5560,7 +5662,7 @@ mod marker_tests {
     /// A reasoning marker whose publication failed after its rename is still cleared by the
     /// next clear of the inferences. A rematerialisation under RDFS
     /// of `a a C . C subClassOf D` publishes its inferences, renames its marker into place, and
-    /// the marker's directory sync then fails: `InferencesNotRecorded`. The inferences are
+    /// the marker's directory sync then fails: `Installed`. The inferences are
     /// cleared; the store must no longer claim them current, then or after a reopen, and a later
     /// RDFS rematerialisation derives `a a D`. Before the fix the marker stayed while the store
     /// took it for gone, so the clear left it: after it, the store claimed RDFS current with no
@@ -5594,7 +5696,7 @@ mod marker_tests {
         let refused = store.rematerialise(&program);
         FAIL_MARKER_SYNC.set(false);
         assert!(
-            matches!(refused, Err(crate::StoreError::InferencesNotRecorded(_))),
+            matches!(refused, Err(crate::StoreError::Installed { .. })),
             "{refused:?}"
         );
         store.clear_inferred().unwrap();
@@ -5617,11 +5719,13 @@ mod marker_tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
-    /// A reopened OWL 2 RL store knows its closure but cannot certify that its rules
-    /// derived no literal equality. A literal read is complete after a rebuild and
-    /// sound-only after a reopen, including after the rules register.
+    /// Spec (docs/spec/reasoning-semantics.md, freshness): a reopened OWL 2 RL store knows from its
+    /// marker that its rules derived no literal equality, once the rules that made the closure
+    /// are registered, and under those alone. A literal read is complete after a rebuild and
+    /// after a reopen. A marker that doesn't say so, as an earlier version wrote it, leaves it
+    /// unknown: the read is sound-only.
     #[test]
-    fn a_marker_read_from_disk_counts_a_literal_equality_as_unknown() {
+    fn a_marker_says_that_no_literals_were_equated_under_its_own_rules() {
         use nrese_reasoner::rulesets::Ruleset;
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data.nt");
@@ -5657,12 +5761,29 @@ mod marker_tests {
         let (rebuilt, reasons) = word(&store);
         assert_eq!(rebuilt, "complete", "the setup, rebuilt: {reasons:?}");
         drop(store);
-        let store = StoreService::new(config).unwrap();
+        let literal = |store: &StoreService| {
+            super::Certificate::of(&store.engine().snapshot()).map(|c| c.literal)
+        };
+        let rules = nrese_reasoner::RuleProgram::builtin(Ruleset::Owl2Rl);
+        let store = StoreService::new(config.clone()).unwrap();
         assert_eq!(
-            super::Certificate::of(&store.engine().snapshot()).map(|c| c.literal),
-            Some(super::Literal::Unknown)
+            literal(&store),
+            Some(super::Literal::Unknown),
+            "no rules yet"
         );
-        store.use_reasoning_rules(Some(Ruleset::Owl2Rl.into()));
+        store.use_reasoning_rules(Some(rules.clone().with_named_keys(true)));
+        assert_eq!(literal(&store), None, "other rules");
+        store.use_reasoning_rules(Some(rules.clone()));
+        let (kept, reasons) = word(&store);
+        assert_eq!(kept, "complete", "after the reopen: {reasons:?}");
+        assert_eq!(literal(&store), Some(super::Literal::Clear));
+        drop(store);
+        let marker = config.data_dir.join(super::REASONING_MARKER);
+        let text = std::fs::read_to_string(&marker).unwrap();
+        assert_eq!(text.matches(" literals-clear\n").count(), 1, "{text}");
+        std::fs::write(&marker, text.replace(" literals-clear", "")).unwrap();
+        let store = StoreService::new(config).unwrap();
+        store.use_reasoning_rules(Some(rules));
         // Certified, so `sound-only` (the closure alone), not `not-certified` or none.
         let (certified, reasons) = word(&store);
         assert_eq!(
@@ -5865,7 +5986,7 @@ mod context_tests {
         };
         use nrese_engine::{EncodedTriple, InferredMask};
         use nrese_reasoner::rulesets::Ruleset;
-        use nrese_sparql::{GraphAccess, QueryEvaluationError};
+        use nrese_sparql::{GraphAccess, GraphPatterns, QueryEvaluationError};
         use std::sync::Arc;
 
         let prefixes = "PREFIX : <http://example.org/> \
@@ -5963,39 +6084,45 @@ mod context_tests {
             (
                 "g1-no-inf",
                 Some(GraphAccess {
-                    graphs: vec!["urn:g1".to_owned()],
-                    prefixes: Vec::new(),
-                    default_graph: false,
+                    patterns: GraphPatterns {
+                        graphs: vec!["urn:g1".to_owned()],
+                        prefixes: Vec::new(),
+                        default_graph: false,
+                        excluded: Vec::new(),
+                        excluded_prefixes: Vec::new(),
+                    },
                     inferred: false,
                     inferred_by_support: false,
-                    excluded: Vec::new(),
-                    excluded_prefixes: Vec::new(),
                     service: false,
                 }),
             ),
             (
                 "g1-with-inf",
                 Some(GraphAccess {
-                    graphs: vec!["urn:g1".to_owned()],
-                    prefixes: Vec::new(),
-                    default_graph: true,
+                    patterns: GraphPatterns {
+                        graphs: vec!["urn:g1".to_owned()],
+                        prefixes: Vec::new(),
+                        default_graph: true,
+                        excluded: Vec::new(),
+                        excluded_prefixes: Vec::new(),
+                    },
                     inferred: true,
                     inferred_by_support: false,
-                    excluded: Vec::new(),
-                    excluded_prefixes: Vec::new(),
                     service: false,
                 }),
             ),
             (
                 "g1-by-support",
                 Some(GraphAccess {
-                    graphs: vec!["urn:g1".to_owned()],
-                    prefixes: Vec::new(),
-                    default_graph: false,
+                    patterns: GraphPatterns {
+                        graphs: vec!["urn:g1".to_owned()],
+                        prefixes: Vec::new(),
+                        default_graph: false,
+                        excluded: Vec::new(),
+                        excluded_prefixes: Vec::new(),
+                    },
                     inferred: true,
                     inferred_by_support: true,
-                    excluded: Vec::new(),
-                    excluded_prefixes: Vec::new(),
                     service: false,
                 }),
             ),
@@ -6358,6 +6485,10 @@ mod certificate_lifecycle_tests;
 #[cfg(test)]
 #[path = "retired_rules_tests.rs"]
 mod retired_rules_tests;
+
+#[cfg(test)]
+#[path = "stored_rules_tests.rs"]
+mod stored_rules_tests;
 
 #[cfg(test)]
 #[path = "open_stack_tests.rs"]
