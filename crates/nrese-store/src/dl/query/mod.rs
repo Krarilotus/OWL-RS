@@ -1158,7 +1158,9 @@ fn lowerings(
 }
 
 /// A comparison is checked against its read's equality before seeking stored literals.
-/// A restricted comparison gets its reason from the query alone.
+/// A reader of some graphs is told from the query alone where a comparison has a property to
+/// ask. Where none has, no literal can stand, unless an equality that reader sees names one:
+/// asked of their graphs, never of the others.
 fn spelling_reason(
     query: &Query,
     reads: &Reads,
@@ -1166,15 +1168,23 @@ fn spelling_reason(
     canonical: bool,
 ) -> Option<String> {
     let compared = reads.spelling_comparisons(query);
-    let (what, _) = compared.first()?;
-    let unchecked = |what: &str| {
+    let first = compared.first()?;
+    let unchecked = |(what, _): &(String, _)| {
         format!(
             "the query compares {what}: literal evidence could not be checked over the data read"
         )
     };
-    let Some(snapshot) = snapshot.filter(|_| reads.access.is_none()) else {
-        return Some(unchecked(what));
+    let Some(snapshot) = snapshot else {
+        return Some(unchecked(first));
     };
+    if let Some(access) = reads.access.as_deref() {
+        let asked = compared.iter().find(|(_, by)| !by.is_empty());
+        let named = || {
+            let same_as = snapshot.lookup(NamedNodeRef::new_unchecked(OWL_SAME_AS).into())?;
+            holds_literals(&snapshot.stored(), Some(same_as), Some(access)).then_some(first)
+        };
+        return asked.or_else(named).map(unchecked);
+    }
     // A literal alias can reach any compared end. Use the read's own class cache.
     let classes = (reads.model != ReadModel::Asserted)
         .then(|| snapshot.equality_classes())
@@ -1183,17 +1193,17 @@ fn spelling_reason(
         .as_ref()
         .is_some_and(|classes| classes.relate_literals())
     {
-        return Some(unchecked(what));
+        return Some(unchecked(first));
     }
     let canonical = canonical && classes.as_ref().is_some_and(|classes| !classes.is_empty());
     let stored = classes.as_ref().map(|_| snapshot.stored());
     let stored = stored.as_ref().unwrap_or(snapshot);
-    for (what, by) in compared {
+    for comparison @ (what, by) in compared {
         for p in by {
             // Canonical reads can rename assertions in named graphs. Their evidence
             // cannot be read from an unexpanded seek over the stored predicate alone.
             if canonical {
-                return Some(unchecked(what));
+                return Some(unchecked(comparison));
             }
             let predicate = match p {
                 Some(p) => match stored.lookup(NamedNodeRef::new_unchecked(p).into()) {
@@ -1207,7 +1217,7 @@ fn spelling_reason(
             match stored_spelling_evidence(stored, reads.model, predicate, representative) {
                 Some(false) => {}
                 Some(true) => return Some(format!("the query compares {what}: {COMPARED}")),
-                None => return Some(unchecked(what)),
+                None => return Some(unchecked(comparison)),
             }
         }
     }

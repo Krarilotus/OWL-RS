@@ -84,7 +84,7 @@ fn a_stopped_column_read_ends_within_a_piece() {
             })
         } else {
             snapshot
-                .scan_columns_in(model, &all, order, &whole, &budget, stop)
+                .scan_columns_in(model, &all, order, &whole, 0..usize::MAX, &budget, stop)
                 .map(|columns| columns.expect("one run a stack").columns()[0].len() as u64)
         };
         (answer, done(), budget.used())

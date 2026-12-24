@@ -92,7 +92,7 @@ impl<'e> Transaction<'e> {
         self._slot.as_ref().map(|_| super::WriterHeld::new())
     }
 
-    /// The stack this commit publishes is read with `same_as` ([`VersionData::reading`]): its
+    /// The stack this commit publishes is read with `same_as` (`VersionData::reading`): its
     /// inferred stack holds the closure over representatives of `same_as` classes, or with
     /// `None` is read as stored. Installed with the commit's changes, in one install; a commit
     /// without changes installs nothing.

@@ -56,6 +56,7 @@ class NightlyOnTheFleet(fixture.Repo):
         job = (self.fake / "job-0.toml").read_text()
         self.assertIn('kind = "owlrs.gate"', job, "SPEC nightly-job")
         self.assertNotIn("priority_class", job, "SPEC nightly-job: a merge gate")
+        self.assertRegex(job, r'(?m)^NRESE_GATE_DAY = "\d{4}-\d\d-\d\d"$', "SPEC nightly-day: its seeds are its submitter's day's")
         self.assertNotRegex(job, r"(?m)^hosts *=", "SPEC nightly-host: a host pinned")
         deadline = int(re.search(r"^step_deadline_min = (\d+)$", job, re.M).group(1))
         start, limit = map(int, re.search(r"a start within (\d+) s, a verdict within (\d+) s", done.stderr).groups())
@@ -247,7 +248,7 @@ case "$1" in
 esac
 """
 GUARDED = """#!/bin/sh
-echo "guarded${NRESE_CHECK_TIER:+ tier=$NRESE_CHECK_TIER}${NEXTEST_PROFILE:+ profile=$NEXTEST_PROFILE}\
+echo "guarded${NRESE_FUZZ_SEED:+ seed=$NRESE_FUZZ_SEED}${NRESE_CHECK_TIER:+ tier=$NRESE_CHECK_TIER}${NEXTEST_PROFILE:+ profile=$NEXTEST_PROFILE}\
 ${NRESE_W3C_REQUIRED:+ w3c-required} $*" >> "$CALLS"
 case "$*" in *--no-tests=fail*) case "$*" in *"${EMPTY:-no empty selection}"*) exit 4 ;; esac ;; esac
 case "$*" in
@@ -262,6 +263,8 @@ case "$*" in
       mkdir -p "target/nextest/$NEXTEST_PROFILE" && cp "$FAKE/$report.xml" "target/nextest/$NEXTEST_PROFILE/junit.xml"
     fi ;;
 esac
+case "$*" in "nextest run"*"${SIGNAL:-no signal planted}"*) echo "thread t1 has overflowed: stack overflow"
+    echo "     SIGABRT [   0.100s] (1/1) alpha t1"; exit 100 ;; esac
 case "$*" in *"${FAIL:-no failure planted}"*) exit 1 ;; esac
 case "$*" in *"${FAILED_TESTS:-no failure planted}"*) exit 100 ;; esac
 exit 0
@@ -335,12 +338,13 @@ class NightlyTier(unittest.TestCase):
         (root / "bin/cargo").chmod(0o755)
         self.calls, self.fake, self.out, self.repo = root / "calls", root / "fake", root / "out", root / "repo"
         self.fake.mkdir()
-        for rel, text in {**quick.STUBS, "scripts/cargo-guarded.sh": GUARDED}.items():
+        for rel, text in {**quick.STUBS, "scripts/cargo-guarded.sh": GUARDED,
+                          "scripts/lib/fuzz-targets.txt": "alpha:lib:t1\n"}.items():
             (self.repo / rel).parent.mkdir(parents=True, exist_ok=True)
             (self.repo / rel).write_text(text, newline="\n")
         (self.repo / "scripts/cargo-guarded.sh").chmod(0o755)
         for rel in ("scripts/check.sh", "scripts/lib/nightly-receipt.py", "scripts/lib/gate-key.sh",
-                    "scripts/lib/outside-counts.py"):
+                    "scripts/lib/outside-counts.py", "scripts/lib/target_list.py"):
             shutil.copy(ROOT / rel, self.repo / rel)
         # The suite's runner, standing in: it records what it is asked to run.
         (self.repo / "benches/suite/tests").mkdir(parents=True, exist_ok=True)
@@ -394,18 +398,26 @@ class NightlyTier(unittest.TestCase):
         # receipt holds one outcome per inventoried test, the ignored one no step runs skipped with its
         # reason, and the gate's receipt fields. Nothing else built, linted or tested.
         code, steps, calls, out = self.tier()
+        # Then every listed random test with push's three fixed seeds and ten new ones, one run a seed.
         crates = "-p alpha -p beta -p gamma -p nrese-server"
+        seeds = [int(s) for s in re.findall(r"seed=(\d+)", "\n".join(calls))]
+        self.assertEqual(seeds, [1000, 1001, 1002, *range(seeds[3], seeds[3] + 10000, 1000)], f"SPEC fresh-seeds\n{out}")
         guard = "nextest run --locked --cargo-profile release"
         self.assertEqual((code, calls), (0, [
             f"guarded w3c-required nextest list --locked --ignore-default-filter --run-ignored all --message-format json {crates}",
             f"guarded tier=nightly profile=nightly w3c-required nextest run --locked --no-fail-fast {crates}",
             "guarded tier=nightly profile=nightly w3c-required nextest run --locked --no-fail-fast --no-tests=fail"
             f" --run-ignored only -p nrese-sparql -E binary_id(nrese-sparql::it) & test(={COUNT})",
+            *(line for block in (seeds[:3], seeds[3:]) for line in (
+                "guarded w3c-required nextest list --locked --message-format json -p alpha",
+                *(f"guarded seed={s} w3c-required nextest run --locked --no-fail-fast -p alpha -E (binary_id(alpha) & test(t1))"
+                  for s in block))),
             f"guarded w3c-required {guard} --no-run -p nrese-server --test it",
             *(f"guarded tier=nightly profile=nightly w3c-required {guard} --no-fail-fast --no-tests=fail -p nrese-server"
               f" --test it -E binary_id(nrese-server::it) & test(={test})" for test in STACK)]),
             f"SPEC nightly-full-forms\n{out}")
-        self.assertEqual(steps, dict.fromkeys(["W3C data", "inventory", "test (full forms)", "count past 64 bits",
+        self.assertEqual(steps, dict.fromkeys(["W3C data", "inventory", "test (full forms)", "count past 64 bits", "fixed seeds",
+                                               "fresh seeds",
                                                "stack guard: build",
                                                *(f"stack guard: {t.split('::')[1]}" for t in STACK),
                                                "crate scan", "suite contracts", "cargo-deny version",
@@ -484,6 +496,41 @@ class NightlyTier(unittest.TestCase):
         self.assertEqual(got, want, "SPEC nightly-advisories-whole")
         self.assertTrue(said, "SPEC nightly-advisories-day: a finding reported before the day is printed by name")
 
+    def test_the_new_seeds_are_the_commits_and_the_days_and_a_finding_is_red(self):
+        # Spec (24 Dec 2026): the new seeds are drawn from the commit and the day its submitter names, so a confirming
+        # run draws the same; they stay clear of the fixed ones whatever the draw; a finding fails the run, the seed
+        # named and the run's whole output kept, also for a test that ends by a signal.
+        def drawn(**env):
+            code, steps, calls, out = self.tier(**env)
+            return code, steps, re.findall(r"seed=(\d+)", "\n".join(calls))[3:], out
+        code, steps, first, out = drawn(NRESE_GATE_DAY="2026-12-24", SIGNAL="test(t1)")
+        self.assertEqual((code, steps["fixed seeds"], steps["fresh seeds"]), (1, 1, 1), f"SPEC fresh-seeds-red\n{out}")
+        self.assertRegex(out, rf"NRESE_FUZZ_SEED={first[0]}:\n +SIGABRT .* alpha t1", "SPEC fresh-seeds-red: seed and test")
+        self.assertIn("stack overflow", (self.out / f"seeds/random-tests-{first[0]}.log").read_text(), "SPEC fresh-seeds-kept")
+        again, later = drawn(NRESE_GATE_DAY="2026-12-24")[2], drawn(NRESE_GATE_DAY="2026-12-25")[2]
+        subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q",
+                        "--allow-empty", "-m", "next"], check=True, capture_output=True, env=self.env)
+        commit = drawn(NRESE_GATE_DAY="2026-12-24")[2]
+        self.assertEqual((first == again, first == later, first == commit), (True, False, False), "SPEC fresh-seeds-drawn")
+        lowest = drawn(PATH=self.tool("sha256sum", "cat > /dev/null; echo 000000ab") + self.env["PATH"])[2]
+        self.assertEqual(lowest[0], "1000000", "SPEC fresh-seeds: clear of the fixed ones")
+
+    def test_a_tool_that_fails_is_never_a_run_without_its_seeds(self):
+        # Spec (24 Dec 2026): with no draw, or no list of seeds, the step fails, every later step still runs, and the
+        # tier is red.
+        for tool, step in (("sha256sum", "fresh seeds"), ("seq", "fixed seeds")):
+            with self.subTest(tool):
+                code, steps, _, out = self.tier(PATH=self.tool(tool, "cat > /dev/null; exit 1") + self.env["PATH"])
+                self.assertEqual((code, steps.get(step), "receipt" in steps), (1, 2, True), f"SPEC seeds-fail-closed\n{out}")
+
+    def tool(self, name, body):
+        """A stand-in NAME for one run: the PATH entry that puts it first."""
+        where = self.fake / f"tool-{name}"
+        where.mkdir(exist_ok=True)
+        (where / name).write_text(f"#!/bin/sh\n{body}\n", newline="\n")
+        (where / name).chmod(0o755)
+        return where.as_posix() + os.pathsep
+
     def test_a_receipt_short_of_its_inventory_is_not_green(self):
         # Spec: not green when a test a step selected has no outcome (one
         # withheld from the run), a test has two, an outcome names a test the inventory doesn't list, or the
@@ -533,7 +580,9 @@ class NightlyTier(unittest.TestCase):
         self.assertEqual((code, steps.get("test (full forms)", 0) != 0, steps.get("receipt")), (1, True, 1),
                          f"SPEC nightly-report-removed\n{out}")
         self.assertIn("full-forms: the earlier report", out, "SPEC nightly-report-removed: its reason")
-        self.assertFalse(any("nextest run" in c for c in calls), f"SPEC nightly-report-removed: a run went ahead\n{out}")
+        # The seeds steps make no report, so nothing holds them up.
+        self.assertFalse(any("nextest run" in c and "seed=" not in c for c in calls),
+                         f"SPEC nightly-report-removed: a run went ahead\n{out}")
 
     def test_a_count_step_that_selects_no_test_fails(self):
         # Spec (a filter that matches nothing never passes): the count step selecting

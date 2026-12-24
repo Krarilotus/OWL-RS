@@ -87,8 +87,15 @@ pub fn sync_dir(dir: &Path) -> std::io::Result<()> {
 ///   and refusing would close every store beneath it. A process with other rights may have
 ///   made it a moment ago, before its own sync: not covered.
 pub fn create_dir_all(dir: &Path) -> std::io::Result<()> {
+    create_last_levels(dir, usize::MAX)
+}
+
+/// [`create_dir_all`], but only the last `most` levels of `dir` may be missing, else `NotFound`: an
+/// open store's file never makes the store's own directory, which is gone where its repository was
+/// removed. Only a store's open and a repository's creation make that.
+pub fn create_last_levels(dir: &Path, most: usize) -> std::io::Result<()> {
     let mut made = Vec::new();
-    let named = name_levels(dir, &mut made);
+    let named = name_levels(dir, most, &mut made);
     if named.is_err() {
         // Deepest first; one that isn't empty any more stays.
         for level in made.iter().rev() {
@@ -98,16 +105,13 @@ pub fn create_dir_all(dir: &Path) -> std::io::Result<()> {
     named
 }
 
-/// Creates the new directory `dir`, claiming it: an `AlreadyExists` error if it exists. Its name
-/// is made durable as [`create_dir_all`] does for each level (the directories above it made or
-/// found through it, its holder's sync checked before `dir` is made and done after); a failed
-/// sync after removes `dir` again (a backup's directory).
+/// Creates the new directory `dir` in one that is there, claiming it: an `AlreadyExists` error if it
+/// exists. Its name is made durable as [`create_dir_all`] does for each level (its holder's sync
+/// checked before `dir` is made and done after); a failed sync after removes `dir` again (a
+/// backup's directory).
 pub fn create_dir(dir: &Path) -> std::io::Result<()> {
     let holder = match dir.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => {
-            create_dir_all(parent)?;
-            parent
-        }
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
         Some(_) => Path::new("."),
         None => return Err(std::io::ErrorKind::AlreadyExists.into()),
     };
@@ -600,14 +604,21 @@ pub(crate) fn create_store_dir(dir: &Path) -> std::io::Result<bool> {
 /// [`create_dir_all`]'s levels, outermost first; those it makes are pushed to `made`. The
 /// levels found are those [`resolve`] reads (through links, the link's own entry and its
 /// target's chain), their holders synced; the missing ones are made in the physical directory
-/// the resolution reached, never through a dangling link.
-fn name_levels(dir: &Path, made: &mut Vec<PathBuf>) -> std::io::Result<()> {
+/// the resolution reached, never through a dangling link. More than `most` missing: `NotFound`, and
+/// none is made; one that goes away after that is `NotFound` too as the next is made in it.
+fn name_levels(dir: &Path, most: usize, made: &mut Vec<PathBuf>) -> std::io::Result<()> {
     let Resolution {
         holders,
         reached,
         missing,
         ..
     } = resolve(dir)?;
+    if missing.len() > most {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("{}: the store's directory isn't there", dir.display()),
+        ));
+    }
     // Found levels aren't made again (an ancestor may be one this process can't write); a
     // holder of one this process may not open for the sync was provisioned (the exception).
     for holder in &holders {
@@ -754,6 +765,27 @@ mod windows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Spec: of a directory below a store's own only the levels below that one are made, found ones
+    /// taken as they are; the store's own never is, however few levels lie below it.
+    #[test]
+    fn no_more_than_the_last_levels_are_made() {
+        let base = tempfile::tempdir().unwrap();
+        let store = base.path().join("repositories/films");
+        let below = [("quarantine", 1), ("backups/films-1", 2)];
+        for (name, levels) in below {
+            let refused = create_last_levels(&store.join(name), levels).unwrap_err();
+            assert_eq!(refused.kind(), std::io::ErrorKind::NotFound, "{refused}");
+        }
+        let claimed = create_dir(&store.join("backups")).unwrap_err();
+        assert_eq!(claimed.kind(), std::io::ErrorKind::NotFound, "{claimed}");
+        assert_eq!(fs::read_dir(base.path()).unwrap().count(), 0);
+        create_dir_all(&store).unwrap();
+        for (name, levels) in below.into_iter().chain(below) {
+            create_last_levels(&store.join(name), levels).unwrap();
+            assert!(store.join(name).is_dir(), "{name}");
+        }
+    }
 
     /// A placement replaces what was there, and the result is readable under the name; a
     /// copy whose sync fails leaves the old file under the name and no temporary.
