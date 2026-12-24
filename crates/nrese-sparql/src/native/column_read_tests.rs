@@ -513,16 +513,17 @@ fn rows_and_lists(
     (rows, LIST_READS.get() - lists)
 }
 
-/// Spec: near its memory limit a query plans without lists, whose room its steps may need, and is
-/// answered where release 1.5.0 answers it.
+/// Spec: near its memory limit a query keeps no list its planning read, whose room its steps may
+/// need, and is answered where release 1.5.0 answers it.
 ///
 /// - Input: `a r ?x` to `d r ?x` over 2,500, 2,500, 700 and 700 values, the first 700 shared, half
 ///   of each inferred: lists of 51,200 bytes together. Within 59,328 bytes, the smallest limit at
 ///   which release 1.5.0 answers; within a byte less than the lists and eight times their
-///   bytes; and within twice that.
-/// - Expected: 700 rows each time; lists only where they and eight times their bytes fit.
+///   bytes; and within 8 KiB more, for the shared values and the lists' directory.
+/// - Expected: 700 rows each time, and lists read for the counts; a step scans its pattern anew
+///   where they and eight times their bytes don't fit, and none does where they do.
 #[test]
-fn a_query_near_its_limit_plans_without_lists() {
+fn a_query_near_its_limit_keeps_no_list() {
     let engine = loaded(false);
     for (name, size) in [("a", 2_500), ("b", 2_500), ("c", 700), ("d", 700)] {
         for (inferred, from) in [(false, 0), (true, 1)] {
@@ -537,15 +538,17 @@ fn a_query_near_its_limit_plans_without_lists() {
         .parse_query(text)
         .unwrap();
     let nine_times = 9 * 51_200;
-    for (limit, listed) in [
+    for (limit, kept) in [
         (59_328, false),
         (nine_times - 1, false),
-        (2 * nine_times, true),
+        (nine_times + (8 << 10), true),
     ] {
         let memory = nrese_exec::Envelope::new(Some(limit), None);
+        let scans = SCAN_READS.get();
         let (rows, lists) = rows_and_lists(&engine, &query, memory);
         assert!(matches!(rows, Ok(700)), "{limit}: {rows:?}");
-        assert_eq!(lists > 0, listed, "{limit}: {lists} lists");
+        assert!(lists > 0, "{limit}: planning read no list");
+        assert_eq!(SCAN_READS.get() == scans, kept, "{limit}");
     }
 }
 

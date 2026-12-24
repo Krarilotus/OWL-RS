@@ -3696,6 +3696,20 @@ impl<'a> Context<'a> {
                 reads.release(k);
             }
         }
+        // A list is held until its step, and a step before could miss its room. So only the
+        // lists of the first steps are kept, those on the first's one variable alone, none of
+        // which makes more rows than it is given; and near the request's memory limit none.
+        if reads.bytes() > 0 {
+            let first = scans[order[0]].vars();
+            let same = |&&k: &&usize| ranged[k].is_none() && scans[k].vars() == first;
+            let kept = order.iter().take_while(same).count();
+            for &k in &order[if first.len() == 1 { kept } else { 0 }..] {
+                reads.release(k);
+            }
+            if self.memory.remaining() < reads.bytes().saturating_mul(reads::TIMES_LEFT) {
+                reads = Reads::default();
+            }
+        }
         reads.keep_buffer_for(order[0], order.get(1).copied());
         let reads = RefCell::new(reads);
         // Each prefix of the order is a part of the result cache ([`cached::Joins`]): the
@@ -4478,8 +4492,7 @@ impl<'a> Context<'a> {
     /// decoded for the whole BGP (the cost of its plain plan, planned on its counts alone: the
     /// rows its steps read, a probe counting as `PROBE_COST`, and the rows they make; reading
     /// the lists may at most double the work the plan expects), and at most
-    /// [`plan::OVERLAP_VALUES`], in at most [`reads::MAX_LISTS`] lists; and none near the
-    /// request's memory limit ([`reads::TIMES_LEFT`]). The plain plan is made
+    /// [`plan::OVERLAP_VALUES`], in at most [`reads::MAX_LISTS`] lists. The plain plan is made
     /// only for a BGP with a candidate pair, and the candidates are stored only within the
     /// optional part's room. The pairs are read in order of their patterns' own counts,
     /// smallest first, a list read for an earlier pair counting once. Each list is read
@@ -4605,10 +4618,6 @@ impl<'a> Context<'a> {
         // Planning can do without the lists: their charges go to an optional part, whose
         // refusals mark only itself, never the request.
         let optional = optional.expect("made with the first pair");
-        let bytes = decoded.saturating_mul(size_of::<u64>() as u64);
-        if (optional.remaining() as u64) < bytes.saturating_mul(1 + reads::TIMES_LEFT) {
-            return (out, Reads::default());
-        }
         let Some(mut reads) = Reads::with_room(&optional, lists.len()) else {
             return (out, Reads::default());
         };
