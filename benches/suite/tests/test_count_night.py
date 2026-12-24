@@ -6,7 +6,10 @@ Spec: benches/count/README.md, "The night plan".
 """
 from __future__ import annotations
 
+import io
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import tomllib
@@ -14,12 +17,14 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-READS = ("benches/count/", "benches/cases/", "benches/fast/queries/", "benches/fast/updates/after-load/", "crates/**/Cargo.toml")
+READS = ("benches/count/", "benches/cases/", "benches/fast/queries/", "benches/fast/updates/after-load/", "crates/**/Cargo.toml",
+         "benches/suite/tests/test_job_namespace.py", "scripts/lib/fleet-job.sh")
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "benches/count"))
 import night  # noqa: E402
 import report  # noqa: E402
+from test_job_namespace import BASH  # noqa: E402
 
 DONE = {"state": "done"}
 
@@ -53,6 +58,8 @@ class List(unittest.TestCase):
         self.assertIn("classify-horn", rows)
         with self.assertRaisesRegex(ValueError, "nrese-none"):
             night.listed("nrese-dl,nrese-none")
+        with self.assertRaisesRegex(ValueError, "the name is nrese-dl"):
+            night.listed("dl")
 
     def test_every_row_s_texts_and_the_catalogue_s_size_are_read_from_a_commit(self):
         files = night.texts("HEAD")
@@ -200,12 +207,25 @@ class Report(unittest.TestCase):
         self.report()
         kept, self.crates = self.kept("whole"), "nrese-store"
         self.report()
-        self.report(best=[kept, self.kept("part"), str(self.out / "none.json")])
-        self.assertTrue(self.said["best"].startswith("3 of 5 rows have a best to compare with, from 2 earlier tables; part has only the rows for nrese-store; none.json isn't"), self.said["best"])
+        self.report(best=[kept, self.kept("part")])
+        self.assertTrue(self.said["best"].startswith("3 of 5 rows have a best to compare with, from 2 earlier tables; part has only the rows for nrese-store"), self.said["best"])
         for self.history, self.pair, why in ((False, self.pair, "whole counted bbbbbbbbb, which isn't in this head's history"), (True, "c" * 40 + " " + "b" * 40, "whole is against another release")):
             self.assertFalse(any("above" in row for row in self.report(best=[kept]).values()))
             self.assertIn(why, night.table(self.said))
             self.assertIn("no row has a best to compare with", night.table(self.said))
+
+    def test_json_is_an_option_anywhere_and_a_best_that_is_no_table_stops_the_report(self):
+        self.report()
+        kept, other = self.kept("kept"), str(self.out / "none.json")
+        for options, says in ((["--json", "--best", kept], 0), (["--best", kept, "--json"], 0), (["--best", kept, other], 2)):
+            given = io.StringIO(json.dumps({"result": DONE, "run_path": str(self.out)}))
+            with self.subTest(options), mock.patch("sys.stdin", given), mock.patch("sys.stdout", io.TextIOWrapper(io.BytesIO())) as out, mock.patch("sys.stderr", io.StringIO()) as err:
+                self.assertEqual(night.main(["report", "j", *options]), says)
+                out.flush()
+                if says:
+                    self.assertEqual((out.buffer.getvalue(), other in err.getvalue()), (b"", True))
+                else:
+                    self.assertTrue(json.loads(out.buffer.getvalue())["best"].startswith("3 of 5 rows have a best"))
 
     def test_the_first_line_says_what_was_asked_for_and_what_is_not_known(self):
         self.crates = "nrese-store"
@@ -332,6 +352,20 @@ class Report(unittest.TestCase):
             (self.out / name).unlink()
         (self.out / "refused.txt").write_text("before: the perf lab doesn't build\n", encoding="utf-8")
         self.assert_none("the perf lab doesn't build", write=False)
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class Command(unittest.TestCase):
+    def test_a_job_that_has_not_ended_or_is_not_known_has_one_line_and_no_table(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            fleet = Path(scratch) / "fleet"
+            # As the fleet answers: below its sentence on a job it doesn't know stand suggestions.
+            fleet.write_text('#!/bin/sh\n[ "$2" != gone ] || { echo "no job gone"; echo "  next: fleet status x"; exit 1; }\necho "{\\"state\\": \\"$2\\"}"\n', encoding="utf-8", newline="\n")
+            fleet.chmod(0o755)
+            for job, code, says in (("running", 3, "count: running hasn't ended: it is running\n"), ("gone", 4, "count: no job gone\n")):
+                done = subprocess.run([BASH, (ROOT / "benches/count/night.sh").as_posix(), "report", job], capture_output=True, encoding="utf-8", timeout=120,
+                                      stdin=subprocess.DEVNULL, env={**os.environ, "FLEET_OWNER": "t", "NRESE_FLEET_BIN": fleet.as_posix()})
+                self.assertEqual((done.returncode, done.stdout, done.stderr), (code, "", says))
 
 
 if __name__ == "__main__":
