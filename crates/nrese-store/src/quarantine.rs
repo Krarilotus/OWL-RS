@@ -1019,6 +1019,9 @@ fn rdf_end_tag(context: &str) -> String {
     }
 }
 
+/// What [`move_to`] reads of a file at a time.
+const WALK: usize = 8 << 10;
+
 /// Moves `at`, a position in `file`, to the byte `offset`, counting the lines and characters
 /// between. A file's errors come in its order, so all of a load's read it once.
 fn move_to(file: &mut File, at: &mut TextPosition, offset: u64) -> io::Result<()> {
@@ -1026,13 +1029,17 @@ fn move_to(file: &mut File, at: &mut TextPosition, offset: u64) -> io::Result<()
         *at = TextPosition::default();
     }
     file.seek(SeekFrom::Start(at.offset))?;
-    for byte in BufReader::new(file.take(offset - at.offset)).bytes() {
-        match byte? {
-            b'\n' => (at.line, at.column) = (at.line + 1, 0),
-            // A character's first byte.
-            byte if byte & 0xC0 != 0x80 => at.column += 1,
-            _ => {}
+    let mut text = file.take(offset - at.offset);
+    let mut bytes = Vec::with_capacity(WALK);
+    while text.by_ref().take(WALK as u64).read_to_end(&mut bytes)? > 0 {
+        if let Some(last) = bytes.iter().rposition(|&byte| byte == b'\n') {
+            at.line += bytes.iter().filter(|&&byte| byte == b'\n').count() as u64;
+            at.column = 0;
+            bytes.drain(..=last);
         }
+        // A character's first byte.
+        at.column += bytes.iter().filter(|&&byte| byte & 0xC0 != 0x80).count() as u64;
+        bytes.clear();
     }
     at.offset = offset;
     Ok(())
@@ -2190,6 +2197,74 @@ mod tests {
                 ("e:ss e:pp .", prefix, false),
             ]
         );
+    }
+
+    // Spec: docs/design/quarantine.md section 2: an RDF/XML or JSON-LD statement's line and
+    // column are counted in the file. Wherever a buffer of it ends and the count starts, they are
+    // those of a plain count of its bytes; an offset past the file's end is taken as it is.
+    #[test]
+    fn a_place_is_the_same_wherever_a_buffer_ends() {
+        let plain = |bytes: &[u8]| {
+            bytes
+                .iter()
+                .fold((0, 0), |(line, column), byte| match byte {
+                    b'\n' => (line + 1, 0),
+                    0x80..=0xBF => (line, column),
+                    _ => (line, column + 1),
+                })
+        };
+        let after = |length: usize, end: &[u8]| [&b"x".repeat(length)[..], end].concat();
+        let texts = [
+            // A line feed as a buffer's last byte, and as its first; one alone in a buffer.
+            after(WALK - 1, b"\nab\nc"),
+            after(WALK, b"\nab"),
+            after(WALK, &after(WALK, b"\n")),
+            // A character across two buffers, after each of its bytes; after a line feed, too.
+            after(WALK - 1, "éa\nb".as_bytes()),
+            after(WALK - 1, "😀a".as_bytes()),
+            after(WALK - 2, "😀a".as_bytes()),
+            after(WALK - 3, "😀a".as_bytes()),
+            after(WALK - 2, "\né".as_bytes()),
+            // A line longer than two buffers, of characters of two bytes.
+            [&b"a\n"[..], "é".repeat(WALK + 3).as_bytes(), b"\nb"].concat(),
+            // Bytes that aren't UTF-8.
+            after(WALK - 1, b"\xC3(\xFF\x80\n\x80\xE2\x82"),
+            b"\n".repeat(2 * WALK + 1),
+            Vec::new(),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.rdf");
+        let mut wrong = Vec::new();
+        for (n, text) in texts.iter().enumerate() {
+            fs::write(&path, text).unwrap();
+            let mut file = File::open(&path).unwrap();
+            let edges = [
+                0,
+                1,
+                WALK - 1,
+                WALK,
+                WALK + 1,
+                2 * WALK,
+                text.len(),
+                text.len() + 9,
+            ];
+            // From the start, then on from there, or back to an earlier byte.
+            for first in edges {
+                for then in edges {
+                    let mut at = TextPosition::default();
+                    for offset in [first, then] {
+                        move_to(&mut file, &mut at, offset as u64).unwrap();
+                        let right = plain(&text[..offset.min(text.len())]);
+                        if ((at.line, at.column), at.offset) != (right, offset as u64) {
+                            wrong.push(format!(
+                                "text {n}, {first} then {then}: {at:?} for {right:?}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     // Spec: docs/design/quarantine.md section 2: a text is cut before a character that would
