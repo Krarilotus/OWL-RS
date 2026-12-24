@@ -69,6 +69,7 @@ pub(super) fn build(
         flags: vec![(false, true)],
         ranges: 0,
         folded: 0,
+        early: 0,
         open: vec![Open::default()],
         seen: HashMap::new(),
         written: HashSet::new(),
@@ -163,6 +164,8 @@ struct Classes<'a> {
     flags: Vec<(bool, bool)>,
     ranges: usize,
     folded: usize,
+    /// Of what [`Self::finish`] counts, the part that the count itself has the library do.
+    early: usize,
     /// Each open `[…]`, within one that stands for none.
     open: Vec<Open>,
     seen: HashMap<&'a str, (usize, usize)>,
@@ -189,6 +192,14 @@ fn is_caseless(ast: &Ast) -> bool {
         Ast::Literal(literal) => caseless(literal.c),
         Ast::Concat(all) => all.asts.iter().all(is_caseless),
         _ => false,
+    }
+}
+
+/// Of how many classes the library joins one with a name: `\p{age=16.0}` of those of 27 versions.
+fn versions(class: &ast::ClassUnicode) -> usize {
+    match class.kind {
+        ast::ClassUnicodeKind::NamedValue { .. } => 27,
+        _ => 1,
     }
 }
 
@@ -228,6 +239,10 @@ impl Classes<'_> {
             Some(&seen) => Ok(seen),
             None if (self.stopped)() => Err(PatternError::Stopped),
             None => {
+                let joined = match &class {
+                    Ast::ClassUnicode(class) => versions(class),
+                    _ => 1,
+                };
                 let builder = TranslatorBuilder::new();
                 let class = builder.build().translate(self.text, &class);
                 let taken = match class.as_ref().map(Hir::kind) {
@@ -239,6 +254,9 @@ impl Classes<'_> {
                     Err(_) => return Err(PatternError::Invalid),
                 };
                 self.seen.insert(written, taken);
+                // One of versions is joined here already, for each way to write its name.
+                self.early += 2 * (joined - 1) * taken.0;
+                self.within()?;
                 Ok(taken)
             }
         }
@@ -249,9 +267,7 @@ impl Classes<'_> {
         // The cases are looked up before a class is negated.
         let looked_up = characters.abs_diff(ALL * usize::from(class.is_negated()));
         self.fold(looked_up, 3 * looked_up)?;
-        // `\p{age=16.0}` is joined of the classes of 27 versions.
-        let valued = matches!(class.kind, ast::ClassUnicodeKind::NamedValue { .. });
-        self.joined += if valued { 27 } else { 1 };
+        self.joined += versions(class);
         self.class(ranges, characters, 3 * characters)
     }
 
@@ -287,7 +303,8 @@ impl Classes<'_> {
     }
 
     fn within(&self) -> Result<(), PatternError> {
-        match self.ranges <= RANGES + SPARE * self.text.len() && self.folded <= FOLDED {
+        match self.ranges <= RANGES + SPARE * self.text.len() && self.folded + self.early <= FOLDED
+        {
             true => Ok(()),
             false => Err(PatternError::Limit(PatternLimit::Classes)),
         }
@@ -318,6 +335,7 @@ impl ast::Visitor for Classes<'_> {
         let cases = cases.sum::<usize>().min(CASES);
         let named: usize = self.seen.values().map(|(ranges, _)| ranges).sum();
         self.folded += 2 * self.joined * (self.written.len() + cases + named + ASCII);
+        self.early = 0;
         self.within()?;
         Ok(self.ranges)
     }

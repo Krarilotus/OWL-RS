@@ -771,3 +771,37 @@ fn a_fixed_text_is_found_behind_a_run_that_could_be_it() {
         assert_eq!(found, expected, "{written}");
     }
 }
+
+/// Spec: classes are counted before the library joins them, also in the count: many ways to write the name
+/// of one that is made of many are refused after a part of them.
+#[test]
+fn many_names_of_a_joined_class_are_refused_early() {
+    // The library drops `_` and `-` from a name.
+    let bit = |i: usize, at: usize| if i >> at & 1 == 0 { '_' } else { '-' };
+    let name = |i: usize| (0..13).map(|at| bit(i, at)).collect::<String>();
+    let class = |i: usize| format!(r"\p{{age{}=16.0}}", name(i));
+    let text: String = (0..7_000).map(class).collect();
+    let joined = std::cell::Cell::new(0);
+    let asked = || {
+        joined.set(joined.get() + 1);
+        false
+    };
+    let built = build::build(&text, false, build::PROGRAM, &mut |_| Ok(()), &asked);
+    let refused = built.err();
+    assert!(
+        matches!(refused, Some(PatternError::Limit(PatternLimit::Classes))),
+        "{refused:?}"
+    );
+    assert!(
+        (100..4_000).contains(&joined.get()),
+        "{} joined",
+        joined.get()
+    );
+    // What the count joined is no part of the limit: the last number of them accepted is as before.
+    let (_, patterns) = patterns(1 << 30);
+    for (times, accepted) in [(2_866, true), (2_867, false)] {
+        let text = format!("[{}]", class(0).repeat(times));
+        let built = patterns.get(&text, "", false);
+        assert_eq!(built.is_ok(), accepted, "{times}");
+    }
+}

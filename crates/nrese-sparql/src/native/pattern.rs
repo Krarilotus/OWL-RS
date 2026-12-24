@@ -491,7 +491,11 @@ fn before_fixed<'a>(two: &[&'a HirKind]) -> Option<(u32, &'a ClassUnicode, &'a h
     let [HirKind::Class(Class::Unicode(class))] = repeated[..] else {
         return None;
     };
-    let holds = |c: char| class.iter().any(|r| r.start() <= c && c <= r.end());
+    let ranges = class.ranges();
+    let holds = |c: char| {
+        let at = ranges.partition_point(|r| r.end() < c);
+        ranges.get(at).is_some_and(|r| r.start() <= c)
+    };
     let covered = std::str::from_utf8(&fixed.0).is_ok_and(|text| text.chars().all(holds));
     covered.then_some((run.min, class, fixed))
 }
