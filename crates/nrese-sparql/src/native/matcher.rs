@@ -4,10 +4,9 @@ use std::sync::{Arc, OnceLock};
 
 use memchr::memmem::Finder;
 use regex::Regex;
-use regex_syntax::ParserBuilder;
+use regex_automata::nfa::thompson::WhichCaptures;
+use regex_automata::{Anchored, Input, meta};
 use regex_syntax::hir::{Class, ClassUnicode, Hir, HirKind, Literal, Look, Repetition};
-
-use super::expr::compile_regex;
 
 /// A pattern, and a fixed text in it where the characters before it could also be it (`\w+ing`,
 /// `\w+ing\s`): there the library, which looks for the first start, reads all of a text.
@@ -29,23 +28,18 @@ struct Fixed {
 struct Start {
     /// What a character directly before the fixed text must be of, if the run takes one at least.
     class: Option<ClassUnicode>,
-    /// None where the fixed text ends the pattern.
-    rest: Option<Rest>,
-}
-
-/// The pattern from its fixed text on, no longer than a match must be.
-#[derive(Debug)]
-struct Rest {
-    pattern: String,
-    /// It is built once so many searches have asked for it: that takes as long as they save.
+    /// Whether the fixed text ends the pattern.
+    ends: bool,
+    /// The pattern without its run, built once so many searches have asked for it: about as many as
+    /// save the time that takes.
+    rest: OnceLock<Option<meta::Regex>>,
     asked: AtomicU32,
-    built: OnceLock<Option<Regex>>,
 }
-const WORTH_IT: u32 = 1 << 10;
+const WORTH_IT: u32 = 1 << 12;
 
 impl Matcher {
-    /// The flags of `regex` must stand in its text, where [`compile_regex`] writes them: the fixed text
-    /// is read from there.
+    /// The flags of `regex` must stand in its text, where [`super::expr::compile_regex`] writes
+    /// them: the fixed text is read from there.
     pub fn new(regex: Regex) -> Self {
         let fixed = Fixed::of(regex.as_str()).map(Arc::new);
         Self { regex, fixed }
@@ -53,7 +47,8 @@ impl Matcher {
 
     #[inline]
     pub fn is_match(&self, text: &str) -> bool {
-        let clear = self.fixed.as_ref().and_then(|fixed| fixed.is_match(text));
+        let fixed = self.fixed.as_ref();
+        let clear = fixed.and_then(|fixed| fixed.is_match(text, &self.regex));
         clear.unwrap_or_else(|| self.regex.is_match(text))
     }
 }
@@ -64,12 +59,9 @@ impl Fixed {
         if pattern.len() > 256 || !pattern.contains(['+', '*', '?', '{']) {
             return None;
         }
-        // How far a match goes makes no yes a no, and one that isn't greedy is found sooner.
-        let mut parser = ParserBuilder::new().swap_greed(true).build();
-        let hir = parser.parse(pattern).ok()?;
+        let hir = regex_syntax::parse(pattern).ok()?;
         let looks = hir.properties();
-        let mut all = Vec::new();
-        parts_of(&hir, &mut all);
+        let all = parts_of(&hir);
         let parts = all.iter().filter(|p| !matches!(p.kind(), HirKind::Look(_)));
         let parts = Vec::from_iter(parts.copied());
         // Anchored, the library starts at one end of a text, and mostly stops there.
@@ -81,19 +73,24 @@ impl Fixed {
         // Each part is in every match: the longest is the rarest, the first of several.
         let runs = parts.windows(2).rev().filter_map(before_fixed);
         let (_, _, text) = runs.max_by_key(|(_, _, text)| text.0.len())?;
+        // For a longer one elsewhere the library may look first.
+        let rarest = |part: &&Hir| !matches!(part.kind(), HirKind::Literal(other) if other.0.len() > text.0.len());
         let start = all.get(..2).and_then(before_fixed);
-        let start = start.filter(|(run, _, first)| run.min <= 1 && *first == text);
+        let start = start
+            .filter(|(run, _, first)| run.min <= 1 && *first == text && parts.iter().all(rarest));
         Some(Self {
             text: Finder::new(&text.0).into_owned(),
             start: start.map(|(run, class, _)| Start {
                 class: (run.min == 1).then(|| class.clone()),
-                rest: Rest::of(&all[1..]),
+                ends: all.len() == 2,
+                rest: OnceLock::new(),
+                asked: AtomicU32::new(0),
             }),
         })
     }
 
-    /// None where only the whole pattern can tell.
-    fn is_match(&self, text: &str) -> Option<bool> {
+    /// None where only the `whole` pattern can tell.
+    fn is_match(&self, text: &str, whole: &Regex) -> Option<bool> {
         let Some(mut at) = self.text.find(text.as_bytes()) else {
             return Some(false);
         };
@@ -105,14 +102,20 @@ impl Fixed {
             };
             at += 1 + next;
         }
-        let Some(rest) = &start.rest else {
+        if start.ends {
             return Some(true);
-        };
-        if rest.built.get().is_none() && rest.asked.fetch_add(1, Relaxed) < WORTH_IT {
+        }
+        if start.rest.get().is_none() && start.asked.fetch_add(1, Relaxed) < WORTH_IT {
             return None;
         }
-        let built = rest.built.get_or_init(|| compile_regex(&rest.pattern, ""));
-        match built.as_ref()?.find_at(text, at) {
+        let rest = start.rest.get_or_init(|| without_run(whole.as_str()));
+        let rest = rest.as_ref()?;
+        let from = Input::new(text).range(at..).earliest(true);
+        // Mostly the first place tells, and then nothing need be read back for a start.
+        if rest.is_match(from.clone().anchored(Anchored::Yes)) {
+            return Some(true);
+        }
+        match rest.search(&from) {
             None => Some(false),
             Some(found) => start.fits(&text[..found.start()]).then_some(true),
         }
@@ -127,33 +130,26 @@ impl Start {
     }
 }
 
-impl Rest {
-    /// Of what stands from the fixed text on.
-    fn of(parts: &[&Hir]) -> Option<Self> {
-        let mut parts = Vec::from_iter(parts.iter().map(|&part| part.clone()));
-        // A repetition at the end need take no more than its least.
-        while let Some(HirKind::Repetition(last)) = parts.last().map(Hir::kind) {
-            let (max, least) = (Some(last.min), last.clone());
-            parts.pop();
-            if max > Some(0) {
-                parts.push(Hir::repetition(Repetition { max, ..least }));
-                break;
-            }
-        }
-        (parts.len() > 1).then(|| Self {
-            pattern: Hir::concat(parts).to_string(),
-            asked: AtomicU32::new(0),
-            built: OnceLock::new(),
-        })
-    }
+/// All of a pattern but its first part, within the size limit of every pattern.
+fn without_run(pattern: &str) -> Option<meta::Regex> {
+    let hir = regex_syntax::parse(pattern).ok()?;
+    let rest = parts_of(&hir).into_iter().skip(1).cloned();
+    let config = meta::Config::new()
+        .nfa_size_limit(Some(1 << 20))
+        .which_captures(WhichCaptures::Implicit);
+    let mut builder = meta::Builder::new();
+    let built = builder
+        .configure(config)
+        .build_from_hir(&Hir::concat(rest.collect()));
+    built.ok()
 }
 
 /// What stands in every match, one after the other: the parts of `hir` and of its groups.
-fn parts_of<'a>(hir: &'a Hir, parts: &mut Vec<&'a Hir>) {
+fn parts_of(hir: &Hir) -> Vec<&Hir> {
     match hir.kind() {
-        HirKind::Capture(group) => parts_of(&group.sub, parts),
-        HirKind::Concat(all) => all.iter().for_each(|hir| parts_of(hir, parts)),
-        _ => parts.push(hir),
+        HirKind::Capture(group) => parts_of(&group.sub),
+        HirKind::Concat(all) => all.iter().flat_map(parts_of).collect(),
+        _ => vec![hir],
     }
 }
 
@@ -162,9 +158,7 @@ fn before_fixed<'a>(two: &[&'a Hir]) -> Option<(&'a Repetition, &'a ClassUnicode
     let [HirKind::Repetition(run), HirKind::Literal(text)] = [two[0].kind(), two[1].kind()] else {
         return None;
     };
-    let mut repeated = Vec::new();
-    parts_of(&run.sub, &mut repeated);
-    let [repeated] = repeated[..] else {
+    let [repeated] = parts_of(&run.sub)[..] else {
         return None;
     };
     let HirKind::Class(Class::Unicode(class)) = repeated.kind() else {
@@ -184,16 +178,16 @@ fn holds(class: &ClassUnicode, c: char) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::expr::compile_regex;
     use super::*;
 
-    /// One whose shortened pattern is worth it from the first search on.
-    fn matcher(regex: Regex) -> (Matcher, bool) {
+    /// One that asks its pattern without the run from the first search on.
+    fn matcher(regex: Regex) -> Matcher {
         let matcher = Matcher::new(regex);
-        let start = matcher.fixed.as_ref().and_then(|f| f.start.as_ref());
-        let rest = start.and_then(|start| start.rest.as_ref());
-        let asked = rest.map(|rest| rest.asked.store(WORTH_IT, Relaxed));
-        let shortened = asked.is_some();
-        (matcher, shortened)
+        if let Some(start) = matcher.fixed.as_ref().and_then(|f| f.start.as_ref()) {
+            start.asked.store(WORTH_IT, Relaxed);
+        }
+        matcher
     }
 
     /// Spec: a pattern matches a text where the library says so, for drawn patterns whose fixed text
@@ -238,13 +232,20 @@ mod tests {
             "$",
             r"(\w+ab)",
             r"(?:[a-c]+ab\s)",
+            ".*?",
+            r"(?:\s+?)??",
+            "(?:b{2})?",
+            "(?:(?:ab)+)*?",
+            r"(?-u:\w)+",
         ];
         let letters = ["a", "b", "c", "ab", "ca", "bc", "é", " ", "x", "abc"];
-        let (mut with, mut missing, mut matched, mut short) = (0, 0, 0, 0);
+        let (mut with, mut missing, mut matched) = (0, 0, 0);
+        // Told by the pattern without its run: yes, no, and left open.
+        let mut told = [0; 3];
         for _ in 0..4_000 {
             let (pattern, flags) = (draw(&parts, 5), draw(&["", "", "i", "s", "m", "x"], 2));
             let library = compile_regex(&pattern, &flags).unwrap();
-            let (ours, shortened) = matcher(library.clone());
+            let ours = matcher(library.clone());
             for _ in 0..12 {
                 let text = draw(&letters, 9);
                 let expected = library.is_match(&text);
@@ -253,18 +254,23 @@ mod tests {
                     expected,
                     "{pattern:?} with {flags:?} on {text:?}"
                 );
-                short += usize::from(shortened && expected);
                 if let Some(fixed) = ours.fixed.as_deref() {
                     with += 1;
                     missing += usize::from(fixed.text.find(text.as_bytes()).is_none());
                     matched += usize::from(expected);
+                    if fixed.start.as_ref().is_some_and(|s| s.rest.get().is_some()) {
+                        let clear = fixed.is_match(&text, &library);
+                        assert!(clear.is_none_or(|clear| clear == expected));
+                        told[clear.map_or(2, |clear| usize::from(!clear))] += 1;
+                    }
                 }
             }
         }
-        let enough = with > 4_000 && missing > 1_000 && matched > 1_000 && short > 200;
+        let enough =
+            with > 4_000 && missing > 1_000 && matched > 1_000 && told[0].min(told[1]) > 200;
         assert!(
             enough,
-            "{with} with a fixed text, {missing} without it, {matched} match, {short} of them shortened"
+            "{with} with a fixed text, {missing} without it, {matched} match, told {told:?}"
         );
     }
 
@@ -296,26 +302,40 @@ mod tests {
             (r"\w+ing\s*\d*", "", "xing", true),
             (r"\w+ing.*river", "", "xing a\nriver", false),
             (r"\w+ing.*river", "s", "xing a\nriver", true),
+            (r"\w+ing.*?river", "", "xing a river river", true),
+            (r"\w+ing\s[a-z]+", "", "xinga ing b", false),
+            (r"\w+ing(?:\s+?)??x", "", "singx", true),
+            (r"\w+ing(?:\d{2})??x", "", "singx", true),
+            (r"\w+ing(?:\s+?){0,1}?x", "", "singx", true),
+            (r"(?-U)\w+ing(?:\s+)?x", "", "singx", true),
+            (r"(?U)\w+ing\s+x", "", "sing  x", true),
+            (r"(?-u:\w)+ing\s", "", "éing ", false),
         ] {
             let library = compile_regex(pattern, flags).unwrap();
             assert_eq!(library.is_match(text), expected, "{pattern} on {text:?}");
-            let (ours, _) = matcher(library);
+            let ours = matcher(library);
             assert_eq!(ours.is_match(text), expected, "{pattern} on {text:?}");
         }
     }
 
-    /// Spec: a pattern is shortened once its searches have paid for it, and answers alike before.
+    /// Spec: the pattern without its run is built once its searches have paid for it; then it tells by
+    /// itself, and answers are alike before and after.
     #[test]
     fn a_pattern_is_shortened_once_it_is_worth_it() {
         let ours = Matcher::new(compile_regex(r"\w+ing\s[a-z]+", "").unwrap());
         let start = ours.fixed.as_ref().and_then(|f| f.start.as_ref());
-        let rest = start.and_then(|start| start.rest.as_ref()).unwrap();
+        let rest = &start.unwrap().rest;
         for i in 0..=WORTH_IT {
-            assert!(rest.built.get().is_none(), "after {i}");
+            assert!(rest.get().is_none(), "after {i}");
             assert!(ours.is_match("a painting of"));
         }
-        assert!(matches!(rest.built.get(), Some(Some(_))));
-        assert!(ours.is_match("a painting of") && !ours.is_match("a painting 7"));
+        assert!(matches!(rest.get(), Some(Some(_))));
+        let tells = |text: &str| ours.fixed.as_ref().unwrap().is_match(text, &ours.regex);
+        assert_eq!(tells("a painting of"), Some(true));
+        assert_eq!(tells("a painting 7, a painting of"), Some(true));
+        assert_eq!(tells("a painting 7"), Some(false));
+        assert_eq!(tells("a painting 7, ing a"), None);
+        assert!(!ours.is_match("a painting 7, ing a"));
     }
 
     #[derive(Debug, PartialEq)]
@@ -336,7 +356,7 @@ mod tests {
         for (pattern, expected) in [
             (r"\w+ing", Some(("ing", Before))),
             (r"(\w*)(ing)", Some(("ing", Before))),
-            (r"\w+ing\s*", Some(("ing", Before))),
+            (r"\w+ing\s*", Some(("ing", Short))),
             (r"\w+ing\s[a-z]+", Some(("ing", Short))),
             (r"(\w+)ing\s", Some(("ing", Short))),
             (r"\w+(ing)\s\d", Some(("ing", Short))),
@@ -345,6 +365,7 @@ mod tests {
             (r"(?m)\w+ing$", Some(("ing", Short))),
             (r"\w+ing\s\w+rth", Some(("ing", Short))),
             (r"\w+in\s\w+river", Some(("river", No))),
+            (r"\w+ed\s+States", Some(("ed", No))),
             (r"\w{2,}ing", Some(("ing", No))),
             (r"\w+\bing\s", Some(("ing", No))),
             (r"(?m)^\w+ing\s", Some(("ing", No))),
@@ -364,7 +385,7 @@ mod tests {
             let found = found.as_ref().map(|found| {
                 let kind = match &found.start {
                     None => No,
-                    Some(start) if start.rest.is_none() => Before,
+                    Some(start) if start.ends => Before,
                     Some(_) => Short,
                 };
                 (found.text.needle(), kind)
