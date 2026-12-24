@@ -1,0 +1,1 @@
+large-file-lines	+7	native/value.rs is where a literal becomes a value, and its derived integers are read there in a function of their own
