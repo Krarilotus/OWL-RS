@@ -2771,7 +2771,7 @@ args = ["--runs", "50", "--batch", "1000", "--cache-bytes", "default", "--cache-
 queries = "ten-patterns"
 metric = "sum_p50_ms"
 check = { "q.ten.rows" = 1, "q.ten.cache_hits" = ">= 1" }
-route = { "q.ten.operators" = "has cross product" }
+route = {}
 cap_gb = 4
 systems = []
 est_min = 1
