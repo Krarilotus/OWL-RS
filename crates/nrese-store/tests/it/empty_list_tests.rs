@@ -341,15 +341,14 @@ fn other_empty_list_rules_keep_their_answers() {
     });
 }
 
-/// The reasons in a read of `:x :p ?o` that name a key without a property, and whether the
-/// read is told `complete`.
-fn told_of_a_key(store: &StoreService, scope: ReadScope) -> (Vec<String>, bool) {
+/// The reasons in a read of `:x :p ?o` that name a key without a property, and the read's word.
+fn told_of_a_key(store: &StoreService, scope: ReadScope) -> (Vec<String>, String) {
     let query = format!("{PREFIXES}SELECT ?o {{ :x :p ?o }}");
     let result = store.execute_query(&SparqlQueryRequest::new(query, scope));
     let status = result.expect("read").completeness.expect("a status");
     let texts = status.reasons.iter().map(|r| r.text.clone());
     let named = texts.filter(|t| t.contains("a key without a property"));
-    (named.collect(), status.complete)
+    (named.collect(), status.as_str().to_owned())
 }
 
 /// Spec: a key has at least one property (OWL 2 Structural Specification §9.5). An answer over
@@ -357,7 +356,7 @@ fn told_of_a_key(store: &StoreService, scope: ReadScope) -> (Vec<String>, bool) 
 /// a commit and after a rebuild, the list written as `rdf:nil` or equal to it. With the OWL 2
 /// QL rewriting on, whose report names what OWL 2 leaves out, no answer is `complete`, and the
 /// key written as `rdf:nil` is named once too. A key with a property isn't named; neither is
-/// any under `owl2-ql` or `rdfs`, which have no keys.
+/// any under `rdfs`, or under `owl2-ql` with the rewriting off, whose rules read no keys.
 #[test]
 fn an_answer_over_the_owl2_rl_closure_names_a_key_without_a_property() {
     use QlRewritingMode::{Off, On};
@@ -391,15 +390,15 @@ fn an_answer_over_the_owl2_rl_closure_names_a_key_without_a_property() {
             } else {
                 insert(&writer, &data).expect("committed");
             }
-            let (named, complete) = told_of_a_key(writer.store(), ReadScope::All);
+            let (named, word) = told_of_a_key(writer.store(), ReadScope::All);
             let class = "a key without a property: <http://example.com/C>";
             if named.len() != times
                 || named.iter().any(|t| !t.contains(class))
-                || (mode == rl && !key.contains(":k") && complete)
+                || (mode == rl && !key.contains(":k") && word == "complete")
             {
                 wrong.push(format!(
                     "{equality}, {mode:?}, {ql_rewriting:?}, {key} rebuilt {rebuilt}: {named:?}, \
-                     complete {complete}"
+                     {word}"
                 ));
             }
         }
@@ -412,14 +411,15 @@ fn an_answer_over_the_owl2_rl_closure_names_a_key_without_a_property() {
 /// graphs support. They are told of a key a graph they read states with `rdf:nil`; of several,
 /// the class whose name sorts first, whatever the store met first. A list equal to `rdf:nil`
 /// is told to a reader of every graph alone: the equality may stand in a graph they can't
-/// read. (By support such a list is one the rules can't build, told `not-certified`.)
+/// read. By support such a list is one the rules can't build ("List limits" there), and the
+/// read is told `not-certified`, without reasons.
 #[test]
 fn a_reader_of_some_graphs_is_told_of_the_keys_their_graphs_state() {
     let two = "GRAPH :open { :A owl:hasKey rdf:nil . :B owl:hasKey rdf:nil }";
     let (a, c) = ("<http://example.com/A>", "<http://example.com/C>");
     let unnamed = "an unnamed class";
     // The commits, the class named to a reader of every graph, and to one of some graphs.
-    let cases: [(&[&str], &str, Option<&str>); 7] = [
+    let cases: [(&[&str], &str, Option<&str>); 8] = [
         (&["GRAPH :open { :C owl:hasKey rdf:nil }"], c, Some(c)),
         (&["GRAPH :hidden { :C owl:hasKey rdf:nil }"], c, None),
         (
@@ -434,6 +434,11 @@ fn a_reader_of_some_graphs_is_told_of_the_keys_their_graphs_state() {
         ),
         (&[two], a, Some(a)),
         (&["GRAPH :hidden { :B :seen :g }", two], a, Some(a)),
+        (
+            &["GRAPH :hidden { :A owl:hasKey rdf:nil } GRAPH :open { :B owl:hasKey rdf:nil }"],
+            a,
+            Some("<http://example.com/B>"),
+        ),
         (
             &["GRAPH :open { [] owl:hasKey rdf:nil }"],
             unnamed,
@@ -459,17 +464,21 @@ fn a_reader_of_some_graphs_is_told_of_the_keys_their_graphs_state() {
                 ..GraphAccess::default()
             }))
         };
-        let mut readers = vec![(ReadScope::All, Some(every)), (reader(false), some)];
-        if !commits.iter().any(|data| data.contains(":l")) {
-            readers.push((reader(true), some));
-        }
-        for (scope, class) in readers {
+        let by_support = match commits.iter().any(|data| data.contains(":l")) {
+            true => "not-certified",
+            false => "sound-only",
+        };
+        for (scope, class, told) in [
+            (ReadScope::All, Some(every), "sound-only"),
+            (reader(false), some, "sound-only"),
+            (reader(true), some, by_support),
+        ] {
             let text = |class| {
                 format!("the data holds a key without a property: {class}; OWL 2 has no such key")
             };
-            let (named, _) = told_of_a_key(writer.store(), scope.clone());
-            if named != Vec::from_iter(class.map(text)) {
-                wrong.push(format!("{commits:?}, {scope:?}: {named:?}"));
+            let (named, word) = told_of_a_key(writer.store(), scope.clone());
+            if named != Vec::from_iter(class.map(text)) || word != told {
+                wrong.push(format!("{commits:?}, {scope:?}: {word} {named:?}"));
             }
         }
     }
