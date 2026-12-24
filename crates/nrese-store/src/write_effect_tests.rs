@@ -537,6 +537,57 @@ fn after_an_unknown_outcome_no_write_touches_the_reasoning_record() {
     }
 }
 
+/// Another thread holds the writer slot: an invalidation asked for on a Rayon pool thread is
+/// refused (`EngineError::SlotBusy`), and the record of the reasoning on disk stays; so is a
+/// read replica's apply of its primary's log, which invalidates first where such a record is
+/// left. Waiting could hang, and an answer isn't a panic. With the slot free the invalidation
+/// succeeds there, and the record goes.
+#[test]
+fn an_invalidation_on_a_pool_thread_is_refused_while_the_slot_is_held() {
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build();
+    let pool = pool.expect("a pool");
+    let busy = |answer: &Result<(), StoreError>| {
+        matches!(answer, Err(StoreError::Engine(EngineError::SlotBusy(_))))
+    };
+    for replica in [false, true] {
+        let dir = TempDir::new().expect("dir");
+        let primary = open(&dir);
+        load(&primary, &dir, &inferring());
+        primary.rematerialise(Ruleset::Rdfs).expect("rebuilt");
+        drop(primary);
+        let config = StoreConfig {
+            replica,
+            ..StoreConfig::on_disk(root(&dir))
+        };
+        let store = StoreService::new(config).expect("a store");
+        let marker = root(&dir).join("reasoning.state");
+        assert!(marker.exists(), "the setup");
+        let held = store.engine().transaction_for_marker().expect("the slot");
+        let mut answers = vec![pool.install(|| store.invalidate_reasoning())];
+        if replica {
+            let after = store.current_revision();
+            let nothing = nrese_engine::LogExpectation {
+                after,
+                records: 0,
+                last: after,
+                terms: None,
+            };
+            let stop = nrese_exec::stop::StopSource::none();
+            let apply = || store.apply_replication_log(&[], &nothing, &stop).map(drop);
+            answers.push(pool.install(apply));
+        }
+        assert!(answers.iter().all(busy), "replica: {replica}: {answers:?}");
+        assert!(marker.exists(), "replica: {replica}: the record went");
+        drop(held);
+        let answer = pool.install(|| store.invalidate_reasoning());
+        assert!(
+            answer.is_ok(),
+            "replica: {replica}, the slot free: {answer:?}"
+        );
+        assert!(!marker.exists(), "replica: {replica}: the record stays");
+    }
+}
+
 /// A repository whose log takes no more writes refuses a change of its rules, and goes on
 /// serving its data and its inferences.
 #[test]

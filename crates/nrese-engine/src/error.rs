@@ -69,7 +69,7 @@ pub enum EngineError {
     #[error("a literal of rdf:langString or rdf:dirLangString needs a language tag: {0}")]
     UntaggedLanguageString(String),
     /// A local change of a read replica's content ([`crate::EngineConfig::replica`]),
-    /// refused: a commit, a bulk load, a rematerialisation or new system vocabulary.
+    /// refused: a writer, a commit, a bulk load, a rematerialisation or new system vocabulary.
     #[error("a read replica takes no local write: its content comes only from its primary's log")]
     ReplicaWrite,
     /// A replicated batch, well formed and what its answer says, whose dictionary entries
