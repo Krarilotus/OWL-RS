@@ -42,6 +42,7 @@ impl Before<'_> {
         match self {
             Before::Lines(n) => Ok(*n),
             Before::Bytes(bytes) => Ok(memchr2_iter(b'\n', b'\r', bytes).count() as u64),
+            Before::File(_, 0) => Ok(0),
             Before::File(path, length) => {
                 let mut file = File::open(path)?.take(*length);
                 let mut buffer = vec![0_u8; 1 << 20];

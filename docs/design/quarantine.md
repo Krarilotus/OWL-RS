@@ -85,11 +85,23 @@ error path only.
 itself opened: its length and the time it was written are the same before and after the reading,
 and, except on Windows, its number and the time of its last change, which renaming it moves too. If
 they aren't, or the file can't be read again, the load goes on, and the record has no text; nor a
-line, but in Turtle and TriG, whose parser counts the lines itself. What this can't see is a file
-overwritten during its load with as many bytes and no later time, because the file system's clock
-is coarse or, on Windows, somebody set the time back: the record can then hold a text the load
-never read, as the data can. On Windows another file put in its place isn't always seen either: one
-of that length and time can give the text, and any the line in N-Triples or N-Quads.
+line, but in Turtle and TriG, whose parser counts the lines itself. The lines before a part of a
+file of N-Triples or N-Quads are counted through its path: where that leads to another file by
+then, as when a directory's link is switched, the record has its text and no line. On Windows a
+file that is removed while the load has it open stays readable, and its texts are kept.
+
+What this can't see:
+
+- **A file overwritten** during its load with as many bytes and no later time: the file system's
+  clock is coarse or, on Windows, somebody set the time back, or the program that writes the file
+  hasn't closed it yet. The record can then hold a text the load never read, as the data can.
+- **On Windows, another file put in its place** with the same length and time: it can give the
+  text, and in N-Triples and N-Quads the line.
+- **A path that leads to another file for a moment only,** just as the lines before a part of
+  N-Triples or N-Quads are counted: the lines of that part's records can be wrong.
+- **In Turtle and TriG, a file changed or replaced** after the reading that finds its parts and
+  before a part is begun: the part is read as the file is by then, with the prefixes and the first
+  line of before. Its data, and its records' lines, are then of both.
 
 A record (`QuarantinedStatement`, one JSON line):
 

@@ -29,10 +29,14 @@ impl FileVersion {
         })
     }
 
+    /// Whether `path` leads to this one.
+    pub(super) fn at(self, path: &Path) -> bool {
+        Self::of(fs::metadata(path)) == Some(self)
+    }
+
     /// The file at `path`, if it is this one. Asked before it is opened too: a pipe would wait.
     pub(super) fn open(self, path: &Path) -> Option<File> {
-        let same = Self::of(fs::metadata(path)) == Some(self);
-        same.then(|| File::open(path).ok()).flatten()
+        self.at(path).then(|| File::open(path).ok()).flatten()
     }
 
     /// Whether `file` is still this one: asked after a reading, so that a change during it counts.

@@ -1338,6 +1338,9 @@ impl Collector<'_> {
         }
         let mut lost = lost::count(source, version, error);
         let line = matches!(source.format, RdfFormat::NTriples | RdfFormat::NQuads);
+        // The lines before a part of such a file were counted in what its path led to.
+        let counted_there = || version.is_some_and(|version| version.at(&source.path));
+        let line_known = error.knows_lines() && (!line || counted_there());
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let length = skipped.map_or(0, |s| s.span.end.offset.saturating_sub(start.offset));
         // Taken out, and put back only where the file is still the one read.
@@ -1366,9 +1369,7 @@ impl Collector<'_> {
             inner.sources.insert(file, (reader, counted));
             Some(bytes)
         });
-        // The lines before a part of a file of lines are counted in the file too.
-        let counted = !error.knows_lines() || line && skipped.is_some();
-        let placed = bytes.is_some() || !counted;
+        let placed = line_known || !error.knows_lines() && bytes.is_some();
         let (mut truncated, mut not_utf8) = (false, false);
         let text = bytes.map(|mut bytes| {
             if line {

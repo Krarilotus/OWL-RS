@@ -482,7 +482,7 @@ impl<'a> Source<'a> {
                     let mut terms = TripleTerms::default();
                     let (mut parsed, mut number, mut bytes) = (0, 0, 0);
                     for quad in quads {
-                        let quad = match (quad, skipping) {
+                        let quad = match (quad, &skipping) {
                             (Ok(quad), _) => quad,
                             // An earlier statement's refusal stops the load before this one
                             // counts.
@@ -555,7 +555,7 @@ fn feed(
     let mut terms = TripleTerms::default();
     let (mut parsed, mut number, mut bytes) = (0, 0, 0);
     for quad in quads {
-        let quad = match (quad, skipping) {
+        let quad = match (quad, &skipping) {
             (Ok(quad), _) => quad,
             // An earlier statement's refusal stops the load before this one counts.
             (Err(error), Some(skipping)) => {
