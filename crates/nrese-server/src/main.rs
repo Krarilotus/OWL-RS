@@ -849,25 +849,27 @@ fn a_load_of_unknown_outcome_is_told_as_unknown() -> Result<()> {
     let data = dir.path().join("data");
     let file = dir.path().join("one.nt");
     std::fs::write(&file, "_:a <urn:p> <urn:b> .\n")?;
-    let store = StoreService::new(nrese_store::StoreConfig::on_disk(&data))?;
-    fail_dir_sync_of(Some((&data, std::io::ErrorKind::Other)));
     let load = LoadCommand {
         files: vec![file],
         ..LoadCommand::default()
     };
+    let store = StoreService::new(nrese_store::StoreConfig::on_disk(&data))?;
+    // The first write after an open syncs the directory before it places anything: not this one.
+    load_and_settle(&store, load.clone(), None)?;
+    fail_dir_sync_of(Some((&data, std::io::ErrorKind::Other)));
     let told = load_and_settle(&store, load, None);
     fail_dir_sync_of(None);
     let told = format!("{:?}", told.expect_err("the load's sync failed"));
+    assert!(told.contains("revision 2 may be committed"), "{told}");
     assert_eq!(
         told.lines().next(),
         Some("whether the load was applied is unknown: read the data before loading it again"),
         "{told}"
     );
-    assert!(told.contains("revision 1 may be committed"), "{told}");
     drop(store);
     let store = StoreService::new(nrese_store::StoreConfig::on_disk(&data))?;
-    assert_eq!(store.current_revision(), 1);
-    assert_eq!(store.stats()?.quad_count, 1);
+    assert_eq!(store.current_revision(), 2);
+    assert_eq!(store.stats()?.quad_count, 2);
     Ok(())
 }
 
