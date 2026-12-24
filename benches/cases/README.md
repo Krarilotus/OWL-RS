@@ -124,7 +124,7 @@ Paths in a perf-lab result: `reason.inferred`, `reason.rounds`, `reason.p50_ms`,
   opened, hold its revision and statements. In memory: none made an `fdatasync`. Else it names the
   points that failed. That the data outlives a power cut isn't shown.
 - `disk.probe_p50_ms`: as many bytes as a commit logs, appended to a file and synced, after every 20th
-  commit: the disk's own share. `disk.marker_write_ms`, `disk.marker_write_many_ms`: a small file
+  commit: the disk's own share. `commits.whole_s` holds these probes too. `disk.marker_write_ms`, `disk.marker_write_many_ms`: a small file
   replaced durably by the product's own steps, beside the store and in a directory of 10,000 files.
 - `log.answers`: a digest of a replayed log (`@cache-log`): every entry's rows and, of a one-row
   answer, its value. Both are reported anyway, so the check runs nothing more; the content of the

@@ -8,6 +8,8 @@
 //! 3. the store's files, copied as the last commit left them and opened: the same revision and as many
 //!    statements.
 //!
+//! The commits are expected to stay within one file of the log: a new one, shorter, fails point 1.
+//!
 //! Not proven: that the data outlives a power cut. That is the disk's word, and a virtual one's host's.
 //!
 //! Beside it, medians, all outside the commits' times:
@@ -16,7 +18,7 @@
 //! - `marker_write_ms`, [`TIMES`] times after the commits: a small file beside the store replaced durably by
 //!   the product's own steps (`nrese_engine::place`): the directories above synced, the file written aside,
 //!   synced and renamed, its directory synced. `marker_write_many_ms` is the same in a directory of
-//!   [`MANY`] files. The disk's part of what such a write would add to a commit.
+//!   [`MANY`] files. What the product's own write of such a file, as it stands, costs the disk.
 
 use std::fs::{self, File};
 use std::io::{self, Write};
