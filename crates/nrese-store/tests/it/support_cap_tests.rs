@@ -14,7 +14,7 @@
 use std::sync::Arc;
 
 use nrese_reasoner::rulesets::Ruleset;
-use nrese_sparql::GraphAccess;
+use nrese_sparql::{GraphAccess, GraphPatterns};
 use nrese_store::{
     BulkLoadRequest, GraphTarget, ReadScope, SparqlQueryRequest, StoreConfig, StoreService,
 };
@@ -86,8 +86,11 @@ fn capped(cap: usize) -> StoreConfig {
 /// A reader of the default graph and `graphs`, shown the inferred statements they support.
 fn reader(graphs: &[String]) -> ReadScope {
     ReadScope::Graphs(Arc::new(GraphAccess {
-        graphs: graphs.to_vec(),
-        default_graph: true,
+        patterns: GraphPatterns {
+            graphs: graphs.to_vec(),
+            default_graph: true,
+            ..GraphPatterns::default()
+        },
         inferred: true,
         inferred_by_support: true,
         ..GraphAccess::default()

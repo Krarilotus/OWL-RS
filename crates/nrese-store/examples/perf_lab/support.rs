@@ -24,7 +24,7 @@ use std::time::Instant;
 
 use nrese_engine::ReadModel;
 use nrese_reasoner::{ReasonerConfig, ReasonerService};
-use nrese_sparql::GraphAccess;
+use nrese_sparql::{GraphAccess, GraphPatterns};
 use nrese_store::support::SupportStatistics;
 use nrese_store::{
     CancellationToken, MutationCommand, MutationPipeline, MutationTicket, PreparedQuery, ReadScope,
@@ -38,12 +38,15 @@ use crate::Phase;
 pub fn reader(file: &Path) -> Result<Arc<GraphAccess>, String> {
     let text = std::fs::read_to_string(file).map_err(|e| format!("--support-reader: {e}"))?;
     Ok(Arc::new(GraphAccess {
-        graphs: text
-            .lines()
-            .filter(|l| !l.is_empty())
-            .map(str::to_owned)
-            .collect(),
-        default_graph: true,
+        patterns: GraphPatterns {
+            graphs: text
+                .lines()
+                .filter(|l| !l.is_empty())
+                .map(str::to_owned)
+                .collect(),
+            default_graph: true,
+            ..GraphPatterns::default()
+        },
         inferred: true,
         inferred_by_support: true,
         ..GraphAccess::default()
@@ -241,7 +244,10 @@ pub fn measure(
     let writer = Requester::new(
         scope.clone(),
         WriteScope::Graphs(Arc::new(GraphAccess {
-            graphs: access.graphs.clone(),
+            patterns: GraphPatterns {
+                graphs: access.patterns.graphs.clone(),
+                ..GraphPatterns::default()
+            },
             ..GraphAccess::default()
         })),
     );
@@ -293,7 +299,7 @@ pub fn measure(
     let support = format!(
         "{{\"cap\": {cap}, \"reader_graphs\": {}, \"inferred\": {inferred}, \"first\": {{{}}}, \
          \"commits\": [{}], \"updates\": {{{}}}}}",
-        access.graphs.len(),
+        access.patterns.graphs.len(),
         first.json(),
         done.join(", "),
         applied.join(", ")

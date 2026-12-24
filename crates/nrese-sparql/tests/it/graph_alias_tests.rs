@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use nrese_engine::{Engine, EngineConfig, QuadPattern, ReadModel};
 use nrese_rdf::{GraphName, Literal, NamedNode, NamedOrBlankNode, Quad};
-use nrese_sparql::{GraphAccess, UpdateError, UpdateOptions, apply_update};
+use nrese_sparql::{GraphAccess, GraphPatterns, UpdateError, UpdateOptions, apply_update};
 use nrese_sparql_syntax::SparqlParser;
 
 const EX: &str = "http://example.com/";
@@ -33,8 +33,11 @@ fn run(reads: &str, update: &str) -> String {
     tx.commit().unwrap();
     let access = |graphs: &[&str], default_graph| {
         Some(Arc::new(GraphAccess {
-            graphs: graphs.iter().map(|g| (*g).to_owned()).collect(),
-            default_graph,
+            patterns: GraphPatterns {
+                graphs: graphs.iter().map(|g| (*g).to_owned()).collect(),
+                default_graph,
+                ..GraphPatterns::default()
+            },
             ..GraphAccess::default()
         }))
     };

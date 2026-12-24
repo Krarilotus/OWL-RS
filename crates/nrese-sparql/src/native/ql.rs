@@ -963,10 +963,13 @@ impl Rewriter<'_> {
         // A seek per graph the reader lists, the default graph first. A listed graph is
         // checked against the exclusions alone: `allows` would scan the list again.
         let listed = |a: &GraphAccess| {
-            (a.default_graph && in_graph(GraphSelector::Exact(TermId::DEFAULT_GRAPH)))
-                || a.graphs.iter().any(|g| {
-                    let out = a.excluded.contains(g)
-                        || a.excluded_prefixes.iter().any(|p| g.starts_with(p));
+            (a.patterns.default_graph && in_graph(GraphSelector::Exact(TermId::DEFAULT_GRAPH)))
+                || a.patterns.graphs.iter().any(|g| {
+                    let out = a.patterns.excluded.contains(g)
+                        || a.patterns
+                            .excluded_prefixes
+                            .iter()
+                            .any(|p| g.starts_with(p));
                     !out && (self.snapshot)
                         .lookup(nrese_rdf::NamedNodeRef::new_unchecked(g).into())
                         .is_some_and(|g| in_graph(GraphSelector::Exact(g)))
@@ -975,7 +978,7 @@ impl Rewriter<'_> {
         match self.access {
             None => in_graph(GraphSelector::Any),
             Some(a) if listed(a) => true,
-            Some(a) if a.prefixes.is_empty() => false,
+            Some(a) if a.patterns.prefixes.is_empty() => false,
             // Graphs by prefix: each place scanned up to its first statement in one. A stopped
             // request stops the scan as "occurs", and the query then ends with its error.
             Some(a) => places.iter().any(|&p| {
@@ -984,7 +987,7 @@ impl Rewriter<'_> {
                     .quads_for_pattern_in(model, &pattern(p, GraphSelector::Any)))
                 .any(|q| {
                     self.stop.is_some_and(|s| s.check().is_err())
-                        || a.allows_id(self.snapshot, q.graph)
+                        || a.patterns.allows_id(self.snapshot, q.graph)
                 })
             }),
         }

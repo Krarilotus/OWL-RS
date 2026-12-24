@@ -140,7 +140,7 @@ impl UpdateOptions {
     /// Fails unless the update may change `graph`.
     fn check_writable(&self, graph: &OxGraphName) -> Result<(), UpdateError> {
         match &self.writable {
-            Some(writable) if !writable.allows_graph(graph) => {
+            Some(writable) if !writable.patterns.allows_graph(graph) => {
                 Err(UpdateError::Forbidden(graph.clone()))
             }
             _ => Ok(()),
@@ -151,7 +151,7 @@ impl UpdateOptions {
     fn sees(&self, view: &impl ReadView, id: TermId) -> bool {
         self.access
             .as_ref()
-            .is_none_or(|access| access.allows_id(view, id))
+            .is_none_or(|access| access.patterns.allows_id(view, id))
     }
 }
 

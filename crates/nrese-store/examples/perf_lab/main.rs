@@ -1367,8 +1367,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if !args.read_graphs.is_empty() {
         let access = nrese_sparql::GraphAccess {
-            graphs: args.read_graphs.clone(),
-            ..Default::default()
+            patterns: nrese_sparql::GraphPatterns {
+                graphs: args.read_graphs.clone(),
+                ..nrese_sparql::GraphPatterns::default()
+            },
+            ..nrese_sparql::GraphAccess::default()
         };
         let _ = SCOPE.set(nrese_store::ReadScope::of(Some(Arc::new(access))));
     }

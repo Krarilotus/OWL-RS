@@ -4,7 +4,7 @@ use crate::{DeltaPlanner, ReadScope, SparqlQueryRequest, UpdateContext};
 use nrese_engine::{QuadPattern, ReadModel, TermId, Transaction};
 use nrese_rdf::{GraphName, Quad};
 use nrese_rdf_io::{RdfFormat, RdfParser};
-use nrese_sparql::GraphAccess;
+use nrese_sparql::{GraphAccess, GraphPatterns};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "prepare_fixed_edits.rs"]
@@ -769,11 +769,14 @@ fn keeping_one_support_preserves_the_correct_graph_view() {
         for (graphs, expected) in [(None, true), (Some("g1"), false), (Some("g2"), true)] {
             let scope = ReadScope::of(graphs.map(|g| {
                 Arc::new(GraphAccess {
-                    graphs: vec![
-                        format!("http://example.org/{g}"),
-                        "http://example.org/gs".into(),
-                    ],
-                    default_graph: true,
+                    patterns: GraphPatterns {
+                        graphs: vec![
+                            format!("http://example.org/{g}"),
+                            "http://example.org/gs".into(),
+                        ],
+                        default_graph: true,
+                        ..GraphPatterns::default()
+                    },
                     inferred: true,
                     inferred_by_support: true,
                     ..GraphAccess::default()

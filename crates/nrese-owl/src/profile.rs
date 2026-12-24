@@ -1157,7 +1157,7 @@ pub fn concludes_equality(
 /// changes nothing it reads.
 #[derive(Debug, Clone, Default)]
 pub struct Signature {
-    /// Every class and property name.
+    /// Every class and property name, an annotation's property among them.
     pub names: TermSet,
     pub classes: TermSet,
     /// The properties declared, or asserted, as object, as data, as annotation properties.
@@ -1166,6 +1166,8 @@ pub struct Signature {
     pub annotations: TermSet,
     /// The data properties declared so: the others' kind is [`crate::mapping::use_kind`]'s.
     pub declared_data: TermSet,
+    /// The datatypes declared: none of [`Self::names`], which a pun is asked of.
+    pub datatypes: TermSet,
 }
 
 /// A set of term ids, hashed fast (ids aren't chosen by an adversary).
@@ -1180,7 +1182,9 @@ pub fn signature(o: &ReadView) -> Signature {
 /// [`signature`], the task's stop polled by the units of its walk: one walk of every
 /// axiom's expressions, each visited once.
 pub fn signature_within(o: &ReadView, poll: &mut Poll<'_>) -> Result<Signature, Stop> {
-    use crate::model::EntityKind::{AnnotationProperty, Class, DataProperty, ObjectProperty};
+    use crate::model::EntityKind::{
+        AnnotationProperty, Class, DataProperty, Datatype, ObjectProperty,
+    };
     let mut w = Walk::new(o, poll);
     let mut s = Signature::default();
     if let Some(folded) = o.folded_assertions() {
@@ -1222,6 +1226,7 @@ pub fn signature_within(o: &ReadView, poll: &mut Poll<'_>) -> Result<Signature, 
             }
             Axiom::DataPropertyAssertion(t, ..) => s.data.insert(*t),
             Axiom::Declaration(AnnotationProperty, t) => s.annotations.insert(*t),
+            Axiom::Declaration(Datatype, t) => s.datatypes.insert(*t),
             Axiom::ClassAssertion(c, _) if matches!(o.class(*c), ClassExpr::Class(_)) => false,
             _ => {
                 let mut name = |t: Term| {
@@ -1236,10 +1241,11 @@ pub fn signature_within(o: &ReadView, poll: &mut Poll<'_>) -> Result<Signature, 
     if let Some(stop) = w.stopped {
         return Err(stop);
     }
-    // A property declared and never used is a name too, and so is a SHACL term read as SHACL
-    // content: its use as an individual puns.
+    // A property declared and never used is a name too, and so are an annotation's property,
+    // declared or not, and a SHACL term read as SHACL content: its use as an individual puns.
     let declared = [&s.classes, &s.annotations, &s.objects, &s.data];
-    for &name in declared.into_iter().flatten().chain(&o.shacl) {
+    let read_past = o.shacl.iter().chain(&o.annotation_uses);
+    for &name in declared.into_iter().flatten().chain(read_past) {
         poll.tick(1)?;
         s.names.insert(name);
     }

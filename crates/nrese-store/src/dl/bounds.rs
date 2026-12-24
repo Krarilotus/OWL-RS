@@ -412,7 +412,7 @@ fn stopped_before_upper(base: u64, memory_hit: &std::sync::atomic::AtomicBool) -
 }
 
 /// What the RL route was decided on: the TBox signature as the reader typed it, the
-/// built-in annotation properties among its annotation properties, the SHACL properties
+/// built-in annotation properties among its names and annotation properties, the SHACL properties
 /// whose statements were read as SHACL content (`Ontology::shacl`), and the ids of
 /// `rdf:type`, `owl:sameAs` and `rdf:first` (`None`: not in the dictionary then).
 pub(crate) struct Kinds {
@@ -432,11 +432,14 @@ impl Kinds {
     ) -> Result<Arc<Self>, nrese_exec::Stop> {
         let id = |iri: &str| lookup(iri).map(TermId::raw);
         let mut signature = nrese_owl::profile::signature_within(ontology, poll)?;
-        signature.annotations.extend(
-            nrese_owl::BUILTIN_ANNOTATIONS
-                .iter()
-                .filter_map(|iri| id(iri)),
-        );
+        // Used or not, so that a first use changes no kind.
+        for builtin in nrese_owl::BUILTIN_ANNOTATIONS
+            .iter()
+            .filter_map(|iri| id(iri))
+        {
+            signature.annotations.insert(builtin);
+            signature.names.insert(builtin);
+        }
         Ok(Arc::new(Self {
             signature,
             shacl: ontology.shacl.clone(),
