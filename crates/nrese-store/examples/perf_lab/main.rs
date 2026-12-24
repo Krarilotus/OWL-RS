@@ -75,7 +75,8 @@
 //!   `--then-commits FILE` (repeatable) measures the query set again on a store that took
 //!   commits: after the measurement above, FILE's updates are applied, one commit per line, and
 //!   every query measured as `NAME@STEM` (FILE's stem); a second file goes on from there. The
-//!   report's `states` tell what each measurement ran on (`modes::State`).
+//!   report's `states` tell what each measurement ran on (`modes::State`). `--after-only` leaves
+//!   out the first measurement, on the loaded store.
 //!   `--cache-bytes N` gives the store a result cache (0, the lab's default: none; `default`: the
 //!   one a store has that sets none). `--cache-hits` reports what it answered in each query's
 //!   measured runs (`cache_hits`). The reading walks the whole cache just before them, outside
@@ -89,7 +90,8 @@
 //!   writes the store's statements, inferred ones included, as N-Triples (the closure the
 //!   stores without reasoning load). `--canonicalize` canonicalises blank nodes.
 //!   `--parse-turtle FILE` parses a Turtle file `--runs` times on one thread, nothing stored
-//!   (the Turtle parser alone); `--split-turtle FILE:PARTS` cuts it into up to PARTS chunks
+//!   (the Turtle parser alone); `--read FILE` reads a file of any format as a bulk load reads
+//!   Binary RDF or RDF/XML; `--split-turtle FILE:PARTS` cuts a Turtle file into up to PARTS chunks
 //!   as bulk load does, nothing parsed (the skim alone). The file comes first: the native
 //!   bench runtime maps a container path only at the start of a word.
 //!   `--prepare-vector-graph 64:cosine` synchronously prepares that vector space before
@@ -482,6 +484,7 @@ struct Args {
     commits: Option<PathBuf>,
     first_read: bool,
     then_commits: Vec<PathBuf>,
+    after_only: bool,
     readers: usize,
     clients: Vec<usize>,
     cache_bytes: usize,
@@ -497,6 +500,7 @@ struct Args {
     parse_only: bool,
     kernel: Option<String>,
     parse_turtle: Option<PathBuf>,
+    read: Option<PathBuf>,
     split_turtle: Option<(usize, PathBuf)>,
     replication: Option<String>,
     replication_probe: bool,
@@ -547,6 +551,7 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
         commits: None,
         first_read: false,
         then_commits: Vec::new(),
+        after_only: false,
         readers: 0,
         clients: Vec::new(),
         cache_bytes: 0,
@@ -561,6 +566,7 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
         parse_only: false,
         kernel: None,
         parse_turtle: None,
+        read: None,
         split_turtle: None,
         replication: None,
         replication_probe: false,
@@ -632,6 +638,7 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
             "--commits" => args.commits = Some(value()?.into()),
             "--first-read" => args.first_read = true,
             "--then-commits" => args.then_commits.push(value()?.into()),
+            "--after-only" => args.after_only = true,
             "--readers" => {
                 args.readers = value()?.parse().map_err(|e| format!("--readers: {e}"))?
             }
@@ -671,6 +678,7 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
             "--parse-only" => args.parse_only = true,
             "--kernel" => args.kernel = Some(value()?),
             "--parse-turtle" => args.parse_turtle = Some(value()?.into()),
+            "--read" => args.read = Some(value()?.into()),
             "--split-turtle" => {
                 let spec = value()?;
                 let (file, parts) = spec
@@ -758,6 +766,9 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
     }
     if args.runs == 0 || args.reason_runs == 0 || args.batch == 0 {
         return Err("--runs, --reason-runs and --batch must be > 0".into());
+    }
+    if args.after_only && args.then_commits.is_empty() {
+        return Err("--after-only needs --then-commits".into());
     }
     Ok(args)
 }
@@ -1366,13 +1377,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = QUERY_MEMORY.set(bytes);
     }
     if !args.read_graphs.is_empty() {
-        let access = nrese_sparql::GraphAccess {
-            patterns: nrese_sparql::GraphPatterns {
-                graphs: args.read_graphs.clone(),
-                ..nrese_sparql::GraphPatterns::default()
-            },
-            ..nrese_sparql::GraphAccess::default()
-        };
+        let access = support::access(args.read_graphs.clone(), false);
         let _ = SCOPE.set(nrese_store::ReadScope::of(Some(Arc::new(access))));
     }
     if let Some(access) = &args.support_reader {
@@ -1398,8 +1403,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// An error if `loaded` quarantined statements it couldn't read: a measurement over input
 /// that wasn't read is none. The lab loads as the store does by default (quarantine), and
 /// stops after such a load (D16-546: N-Quads named `.nt` "loaded 0 quads", no error).
+/// The lab is also built over older releases: only fields that v1.5.0 has.
 fn all_read(loaded: &nrese_store::BulkLoadReport) -> Result<(), Box<dyn std::error::Error>> {
-    if loaded.quarantined_records == 0 {
+    if loaded.quarantined == 0 {
         return Ok(());
     }
     let first: String = loaded
@@ -1407,7 +1413,12 @@ fn all_read(loaded: &nrese_store::BulkLoadReport) -> Result<(), Box<dyn std::err
         .iter()
         .map(|example| format!("\n  {}:{}: {}", example.file, example.line, example.reason))
         .collect();
-    Err(format!("{}, the first:{first}", loaded.lost()).into())
+    Err(format!(
+        "the load could not read {} statements or more (load {}), the first:{first}",
+        loaded.quarantined,
+        loaded.load.as_deref().unwrap_or_default()
+    )
+    .into())
 }
 
 fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error>> {
@@ -1501,6 +1512,12 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
         report
             .sections
             .push(("parse_turtle", modes::parse_turtle(file, args.runs)?));
+        return Ok(());
+    }
+    if let Some(file) = &args.read {
+        report
+            .sections
+            .push(("read", modes::read(file, args.runs)?));
         return Ok(());
     }
     if let Some((parts, file)) = &args.split_turtle {
@@ -1983,6 +2000,9 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
                 &args.then_commits[round - 1],
             )?);
         }
+        if round == 0 && args.after_only {
+            continue;
+        }
         let query = file.file_stem().unwrap().to_string_lossy().into_owned();
         let name = match round {
             0 => query.clone(),
@@ -2233,6 +2253,27 @@ mod results_tests {
             let state = (state, &states[state]["runs"], &states[state]["removed"]);
             assert_eq!(state, (state.0, &runs.into(), &removed.into()));
         }
+    }
+
+    /// Spec: with `--after-only` the queries never run on the loaded store, whose answer may need
+    /// more than the one after the commits; what came before each measurement is told all the same.
+    #[test]
+    fn after_only_leaves_the_loaded_store_unmeasured() {
+        let one = [("one", "INSERT DATA { <e:n0> <e:p> <e:o> }\n")];
+        let (ended, queries, states) = lab("after-only", &[LOADED], &["--after-only"], &one);
+        assert_eq!(ended, Ok(()));
+        let rows: Vec<_> = queries.iter().map(|q| (&q["name"], &q["rows"])).collect();
+        assert_eq!(rows, [(&"q@one".into(), &101.into())]);
+        let runs = [&states["loaded"]["runs"], &states["one"]["runs"]];
+        assert_eq!(runs, [&serde_json::json!(1), &serde_json::json!(2)]);
+    }
+
+    /// Spec: `--after-only` without commits to measure after would measure nothing, so it is refused.
+    #[test]
+    fn after_only_without_commits_is_refused() {
+        let (ended, queries, _) = lab("after-nothing", &[LOADED], &["--after-only"], &[]);
+        assert_eq!(ended, Err("--after-only needs --then-commits".into()));
+        assert!(queries.is_empty());
     }
 
     /// Spec: a state is what its commits made it, so a refused one ends the run.

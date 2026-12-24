@@ -161,12 +161,21 @@ fn a_pass_that_does_not_fit_leaves_the_answer_to_the_per_column_route() {
 fn aggregates_of_one_pass_keep_to_their_own_columns() {
     let snapshot = snapshot();
     let options = options(None);
-    // Per group: the rows, SUM and COUNT of ?v, SUM and COUNT of ?w.
-    let (n, v, vs, w, ws) = (0, 1, 2, 3, 4);
+    // Per group: the rows, SUM and COUNT of ?v, SUM and COUNT of ?w, MIN and COUNT of ?z, which
+    // holds two datatypes.
+    let (n, v, vs, w, ws, z, zs) = (0, 1, 2, 3, 4, 5, 6);
     let expected = [
-        [Some(3), Some(6), Some(3), Some(600), Some(3)],
-        [Some(2), None, Some(1), Some(900), Some(2)],
-        [Some(4), Some(26), Some(4), None, Some(3)],
+        [
+            Some(3),
+            Some(6),
+            Some(3),
+            Some(600),
+            Some(3),
+            Some(7),
+            Some(3),
+        ],
+        [Some(2), None, Some(1), Some(900), Some(2), Some(5), Some(2)],
+        [Some(4), Some(26), Some(4), None, Some(3), Some(4), Some(4)],
     ];
     for (aggregates, asked) in [
         (
@@ -175,13 +184,19 @@ fn aggregates_of_one_pass_keep_to_their_own_columns() {
         ),
         ("(COUNT(*) AS ?a) (SUM(?v) AS ?b)", vec![n, v]),
         (
+            "(MIN(?z) AS ?a) (SUM(?w) AS ?b) (COUNT(?z) AS ?c)",
+            vec![z, w, zs],
+        ),
+        (
             "(COUNT(?w) AS ?a) (COUNT(*) AS ?b) (COUNT(?v) AS ?c) (SUM(?w) AS ?d) (SUM(?v) AS ?e)",
             vec![ws, n, vs, w, v],
         ),
     ] {
         let text = format!(
-            "SELECT ?g {aggregates} WHERE {{ VALUES (?g ?v ?w) {{ (1 1 100) (1 2 200) (1 3 300) \
-             (2 4 400) (2 UNDEF 500) (3 5 600) (3 6 UNDEF) (3 7 800) (3 8 900) }} }} GROUP BY ?g"
+            "PREFIX x: <http://www.w3.org/2001/XMLSchema#> SELECT ?g {aggregates} WHERE {{ \
+             VALUES (?g ?v ?w ?z) {{ (1 1 100 9) (1 2 200 '7'^^x:byte) (1 3 300 8) \
+             (2 4 400 '5'^^x:byte) (2 UNDEF 500 6) (3 5 600 5) (3 6 UNDEF 4) \
+             (3 7 800 '4'^^x:byte) (3 8 900 6) }} }} GROUP BY ?g"
         );
         let query = SparqlParser::new().parse_query(&text).unwrap();
         let Query::Select { pattern, .. } = &query else {

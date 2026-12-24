@@ -4,6 +4,7 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
@@ -69,9 +70,10 @@ async fn a_restore_says_what_it_repaired() -> Result<(), Box<dyn std::error::Err
         let path = "/api/v1/repositories/{id}/restore";
         assert!(body_is_as_described("post", path, &answer), "{text}");
     }
-    let output = server.output();
-    let warned = |line: &&str| line.contains("WARN") && line.contains("count=1");
-    assert_eq!(output.lines().filter(warned).count(), 1, "{output}");
+    let warned = |line: &str| line.contains("WARN") && line.contains("count=1");
+    let output = server.output_with(Duration::from_secs(10), warned).await?;
+    let count = output.lines().filter(|line| warned(line)).count();
+    assert_eq!(count, 1, "{output}");
     assert!(!output.contains("urn:s"), "{output}");
     let rows = server.query("nrese", "SELECT ?o { ?s <urn:q> ?o }").await?;
     assert_eq!(rows, ["?o", "\"x\""]);

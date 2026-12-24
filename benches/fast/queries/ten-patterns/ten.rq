@@ -1,0 +1,2 @@
+PREFIX e: <http://example.org/fast/>
+SELECT * WHERE { e:x8 e:own ?a0 . e:x8 e:pair ?b0 . e:x8 e:own ?a1 . e:x8 e:pair ?b1 . e:x8 e:own ?a2 . e:x8 e:pair ?b2 . e:x8 e:own ?a3 . e:x8 e:pair ?b3 . e:x8 e:own ?a4 . e:x8 e:pair ?b4 . }

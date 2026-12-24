@@ -54,10 +54,71 @@ A train's step belongs to the whole train: count its packages one by one to find
 
 ## Changing it
 
-`report.py` holds the plan (cases, calls, runs), `src/` the cases, `job.sh` the recipe. Both sides are
-counted with AFTER's runner and plan.
+`report.py` holds the plan (cases, calls, runs), `src/` the cases, `job.sh` the recipe, with its
+build in `job-parts.sh`. Both sides are counted with AFTER's runner and plan.
 
 The crate isn't listed in the root workspace: the product's Dockerfile copies `crates/` and the root
-manifests only, and a member elsewhere would break its build. `job.sh` adds it on both sides alike. The
+manifests only, and a member elsewhere would break its build. `job-parts.sh` adds it on both sides alike. The
 price: no gate builds or lints the runner. A store call that changed shows as "not comparable" or "no
 count" in the next count and is repaired then. Each job runs the runner's tests and clippy first.
+
+## The night plan
+
+A second plan, with its own list and report: the catalogue's cases on the last release and on one head.
+
+    export FLEET_OWNER=t3:<your own thread>
+    bash benches/count/night.sh [HEAD] [--crates A,B]   # prints the job's name; --crates: only their rows
+    bash benches/count/night.sh report JOB [--json] [--best TABLE.json ...]   # the table, what counted more first
+
+`night.toml` is the list and says what a row can be. **A row's figure** is what one call costs: the median of
+five processes with twice the calls less the median of five with the calls, over the calls. A load is a file
+against one of twice its size, so it is the second half's cost.
+
+**It says what it saw of the instructions, never "level" or "faster".** A pool, a table or a lock that threads
+share can cost far more time than instructions, so only a time beside a row clears it.
+
+**Above its best:** keep each night's `--json`, and give the earlier ones with `--best`. Each row then says how far its
+ratio to the release stands above its lowest in them, and at which commit that was. A row that is above it by more
+than its bound, or above any other of them, both spreads taken off, stands first every night, whatever it says against
+the release, until it is back or somebody accepts it: from then on, the tables before that day are no longer given. That
+accepts everything they hold, the other rows' rises too.
+
+- Only the same row counts: its definition, its query's and update's text, for a landing row the runner's source, and
+  the head's own answer. If the perf lab has changed, the row says so: the change may then be the lab's.
+- Only a head in this head's history counts, so a package isn't held against a line it doesn't hold.
+- "Not known" is not "unchanged". Under the table stands how many rows have a best, and which tables were left out.
+
+**A table clears only what its rows run.** A change in code that no row runs shows as no more.
+
+| It says | When |
+|---|---|
+| **more** | by more than the bound (0.5 %; 1 % for the classifications), the spread taken off |
+| fewer | by more than the spread and more than the bound |
+| more, within its bound | by more than the spread |
+| no more | the rest that was compared |
+| **gain shrank** | the row's bound is below 0, a gain that has to stay, and it no longer does |
+| **unsteady** | the spread leaves open whether the change is beyond the bound |
+| fits, **no longer fits** | the query was answered within the row's memory limit, or no more on the head; it is not counted |
+| not comparable, not compared | the sides answer differently, or one of them doesn't build; both are one program |
+| no count | a run failed or answered wrongly; every row, if the job didn't end well or a file is missing |
+
+- **The planted loss:** one row's query runs 2 % more often on the head than the row says. If the report
+  doesn't find that, beyond what the same query's own row shows, no row counts.
+- **The route:** where a side's plan lacks an operator the row names, the row says so beside its figure, which
+  may then show nothing of what the row is there for.
+- **What both sides share:** the perf lab, the runner and `.cargo/config.toml` come from the commit you
+  submit from. So a head without this tool can be counted, if it is in your history.
+- **One commit against itself** (`COUNT_BEFORE=X night.sh X`) checks the tool and shows the spread.
+- **Hosts:** valgrind exactly as `job-parts.sh` pins it has to be in the host's package sources. Shown on Ubuntu
+  24.04, with 6 and with 16 cores; a job takes an hour to an hour and a half.
+- **The perf labs' features:** the lab is an example, so it is built with its side's dev-dependencies. What they
+  turn on and a server doesn't have is counted too; the report names where the sides differ.
+- **The result cache** keeps a part of a query only if it took 20 microseconds or more. Under the counter all
+  takes longer, so the cached rows also count keeping what a server would let go. The row with another subject
+  at each call holds the lab's own work for each query file too, about two fifths of it, so a change shows
+  smaller there. An ASK and a LIMIT with changing subjects aren't counted: equal runs lay too far apart.
+
+**What reads as no more here and may be slower,** besides time, memory, disk, waiting and HTTP: what a process
+does once (its start, the first execution, the first half of a load); parsing, in the rows of a repeated query;
+work on more threads than one: equal runs lie too far apart there; a change of `.cargo/config.toml` or of a setting only
+the server has; a wrong answer with the right number of rows where a row compares only that.

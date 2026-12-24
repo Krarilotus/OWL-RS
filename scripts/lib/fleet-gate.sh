@@ -109,7 +109,8 @@ case $mode in
     # all. At a terminal someone waits: the limits above.
     [ -t 2 ] || { start_s=${NRESE_GATE_START_S:-14400} max_s=${NRESE_GATE_MAX_S:-18000}; } ;;
   quick)
-    cores=${NRESE_GATE_CORES:-8} ram=${NRESE_GATE_RAM_GB:-12} est=${NRESE_GATE_EST_MIN:-25}
+    # Measured (24 Dec 2026, fifteen runs, one of every crate's tests): at most 5.8 GB resident.
+    cores=${NRESE_GATE_CORES:-8} ram=${NRESE_GATE_RAM_GB:-8} est=${NRESE_GATE_EST_MIN:-25}
     [ -t 2 ] || { start_s=${NRESE_GATE_START_S:-14400} max_s=${NRESE_GATE_MAX_S:-18000}; }  # as push's
     reason="the quick check of a package before it is filed (scripts/check.sh quick); it lands nothing" ;;
   nightly)
