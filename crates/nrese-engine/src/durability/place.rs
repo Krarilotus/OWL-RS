@@ -614,8 +614,10 @@ fn name_levels(dir: &Path, most: usize, made: &mut Vec<PathBuf>) -> std::io::Res
         ..
     } = resolve(dir)?;
     if missing.len() > most {
-        let gone = "the store's directory isn't there any more";
-        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, gone));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("{}: the store's directory isn't there", dir.display()),
+        ));
     }
     // Found levels aren't made again (an ancestor may be one this process can't write); a
     // holder of one this process may not open for the sync was provisioned (the exception).

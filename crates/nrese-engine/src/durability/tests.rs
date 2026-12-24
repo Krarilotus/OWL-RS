@@ -1903,6 +1903,27 @@ fn store_directories_are_made_through_the_placement_owner() {
     );
 }
 
+/// Only what begins a store (an open, a creation, a restore, a replica's start) makes its directory,
+/// with `create_dir_all`; what an open store writes uses `place::create_last_levels`. Of the image
+/// backup's file the restores do: three calls.
+#[test]
+fn only_what_begins_a_store_makes_its_directory() {
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    for (file, begins) in [
+        ("nrese-engine/src/engine/spill.rs", 0),
+        ("nrese-engine/src/term/derived.rs", 0),
+        ("nrese-store/src/quarantine.rs", 0),
+        ("nrese-store/src/service.rs", 0),
+        ("nrese-server/src/http/admin_dataset.rs", 0),
+        ("nrese-store/src/image_backup.rs", 3),
+    ] {
+        let text = std::fs::read_to_string(crates.join(file)).unwrap();
+        let mut lines = product_lines(&text).unwrap();
+        lines.retain(|(_, line)| line.contains("create_dir_all("));
+        assert_eq!(lines.len(), begins, "{file}: {lines:#?}");
+    }
+}
+
 /// The product code of a Rust source file, with each line's index: every line but those of its
 /// inline test modules. A test module is `#[cfg(test)]` at column 0 followed by a `mod … {`
 /// line at column 0 (any name; an out-of-line `mod tests;` is none), and

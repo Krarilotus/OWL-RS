@@ -167,7 +167,13 @@ pub async fn image_backup(state: AppState, repository: &str) -> Result<Response,
     .await
     .map_err(|error| ApiError::internal(error.to_string()))
     .and_then(|result| result)
-    .map_err(|error| state.for_repository(repository).err().unwrap_or(error));
+    .map_err(|error| match state.for_repository(repository) {
+        Ok(_) => error,
+        Err(gone) => {
+            tracing::warn!(%repository, %error, "an image backup failed, and its repository is gone or unavailable");
+            gone
+        }
+    });
     let (dir, manifest) = match written {
         Ok((dir, manifest)) => (Some(dir), Ok(manifest)),
         Err(error) => (None, Err(error)),
@@ -313,15 +319,20 @@ mod tests {
                 let settings = RepositorySettings::default;
                 (state.repositories().create("films", settings())).expect("created");
                 let removing = state.clone();
+                let (made, again) = std::sync::mpsc::channel();
                 let mut stops = Stops::default();
                 stops.0[at] = Box::new(move || {
                     let catalog = removing.repositories();
                     catalog.delete("films").expect("removed");
                     let again = catalog.create("films", settings());
-                    assert!(matches!(again, Err(CatalogError::Conflict(_))), "{again:?}");
+                    made.send(again).expect("the test waits");
                 });
                 STOPS.set(stops);
                 let (status, body) = image_of_films(&state).await;
+                let again = again.try_recv();
+                if !matches!(again, Ok(Err(CatalogError::Conflict(_)))) {
+                    wrong.push(format!("{stop}: made again meanwhile: {again:?}"));
+                }
                 let gone = status == 404 && body.contains("no repository 'films'");
                 if !gone && !cfg!(windows) {
                     wrong.push(format!("{stop}: answered {status}: {body}"));
