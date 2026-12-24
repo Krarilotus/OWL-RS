@@ -485,6 +485,46 @@ fn a_reader_of_some_graphs_is_told_of_the_keys_their_graphs_state() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Spec: an answer tells of the key the data holds when it is asked: after a commit that adds
+/// one, one whose class sorts first, or takes them away, and after a rebuild under `owl2-rl` of
+/// data the rules hadn't read. Each status is read twice, as the second may be kept.
+#[test]
+fn the_next_answer_names_the_key_the_data_holds_then() {
+    let mode = ReasoningMode::Owl2Rl;
+    let store = StoreService::new(in_memory_store_config()).expect("store");
+    let writer = pipeline(store, mode);
+    insert(&writer, ":x a :C ; :p :v .").expect("committed");
+    let mut wrong = Vec::new();
+    let mut check = |after: &str, class: Option<&str>| {
+        for read in ["first", "second"] {
+            let (named, _) = told_of_a_key(writer.store(), ReadScope::All);
+            let class = class.map(|c| format!("property: <http://example.com/{c}>;"));
+            if named.len() != class.iter().len()
+                || !named.iter().zip(&class).all(|(n, c)| n.contains(c))
+            {
+                wrong.push(format!("{after}, {read} read: {named:?}"));
+            }
+        }
+    };
+    check("no key", None);
+    for (change, class) in [
+        ("INSERT DATA { :C owl:hasKey rdf:nil }", Some("C")),
+        ("INSERT DATA { :A owl:hasKey rdf:nil }", Some("A")),
+        ("DELETE DATA { :A owl:hasKey rdf:nil }", Some("C")),
+        ("DELETE DATA { :C owl:hasKey rdf:nil }", None),
+    ] {
+        update(&writer, change).expect("committed");
+        check(change, class);
+    }
+    load_past_the_pipeline(
+        writer.store(),
+        &format!("{PREFIXES} :B owl:hasKey rdf:nil ."),
+    );
+    rebuild(writer.store(), mode).expect("rebuilt");
+    check("a load and a rebuild", Some("B"));
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// What a short list's question is, under `owl2-dl` by the OWL 2 Mapping to RDF, under
 /// `owl2-rl` by its partial rules.
 #[derive(Clone, Copy, Debug, PartialEq)]
