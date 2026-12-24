@@ -5,11 +5,14 @@
 //! candidate gets the same answer as a rematerialisation.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::load;
+use super::ontology_generator::rng;
+use super::{load, test_cases};
 use crate::batch::{self, Schema};
 use crate::delta::policy::{Plan, Policy};
-use crate::delta::{MemoryBase, Rules, update_with};
+use crate::delta::{MemoryBase, Rules, VisitsBase, update_with};
+use crate::eval::{Probe, Stopped, Visit};
 use crate::ir::Triple;
 use crate::lists::ListVocabulary;
 use crate::rulesets::Ruleset;
@@ -217,4 +220,127 @@ viaC0: (?x rdf:type rdfs:C0) -> (?x rdf:type rdfs:E)";
         .collect();
     assert_eq!(kept, [false, false], "ex:a's types E and D kept");
     assert_eq!(maintained, expected, "rematerialised");
+}
+
+/// A base that counts the facts its scans deliver.
+struct Delivered {
+    base: MemoryBase,
+    facts: AtomicUsize,
+}
+
+impl VisitsBase for Delivered {
+    fn visit(&self, pattern: [Option<u64>; 3], visit: &mut Visit<'_, '_>) {
+        let count = |_| {
+            self.facts.fetch_add(1, Ordering::Relaxed);
+            Ok(true)
+        };
+        visit.filtered(&count, |inner| self.base.visit(pattern, inner));
+    }
+
+    fn size(&self, pattern: [Option<u64>; 3], probe: Probe<'_, '_>) -> Result<usize, Stopped> {
+        self.base.size(pattern, probe)
+    }
+
+    fn holds(&self, fact: Triple, probe: Probe<'_, '_>) -> Result<bool, Stopped> {
+        self.base.holds(fact, probe)
+    }
+
+    fn asserts(&self, fact: Triple, probe: Probe<'_, '_>) -> Result<bool, Stopped> {
+        self.base.asserts(fact, probe)
+    }
+}
+
+/// `rdfs:p` transitive, `rdfs:q` below it, and `rdfs:s` below it and symmetric.
+const TRANSITIVE: &str = "trans: (?x rdfs:p ?y), (?y rdfs:p ?z) -> (?x rdfs:p ?z)
+below: (?x rdfs:q ?y) -> (?x rdfs:p ?y)
+symmetric: (?x rdfs:s ?y) -> (?y rdfs:s ?x)
+under: (?x rdfs:s ?y) -> (?x rdfs:p ?y)";
+
+/// Deleting an edge of a transitive property reads as much beside a thousand separate chains
+/// of that property as beside ten: the pairs that can change are those of its own chain.
+#[test]
+fn a_delete_reads_only_its_own_part_of_a_transitive_property() {
+    let mut read = Vec::new();
+    for chains in [10, 1000] {
+        let mut vocabulary = LocalVocabulary::default();
+        let rules = crate::ir::parse_rules(TRANSITIVE, &mut vocabulary).unwrap();
+        let schema = Schema::owl(&mut vocabulary);
+        let compiled = Rules {
+            rules: &rules,
+            lists: None,
+            schema: &schema,
+            equality: None,
+        };
+        let text: Vec<String> = (0..chains)
+            .flat_map(|c| (0..4).map(move |i| format!("ex:c{c}n{i} rdfs:q ex:c{c}n{}", i + 1)))
+            .collect();
+        let mut asserted = load(&mut vocabulary, &text.join("\n"));
+        let deleted = load(&mut vocabulary, "ex:c3n1 rdfs:q ex:c3n2");
+        let closure = |facts: &[Triple]| batch::materialise(facts, &rules, None, &schema).derived;
+        asserted.sort_unstable();
+        let before = closure(&asserted);
+        asserted.retain(|t| !deleted.contains(t));
+        let stack: Vec<Triple> = (before.iter().copied())
+            .filter(|t| asserted.binary_search(t).is_err() && !deleted.contains(t))
+            .collect();
+        let base = Delivered {
+            base: MemoryBase::new(&asserted, &stack),
+            facts: AtomicUsize::new(0),
+        };
+        let policy = Policy {
+            force: Some(Plan::Dred),
+            ..Policy::default()
+        };
+        let never = crate::eval::NEVER;
+        let result = update_with(&base, &[], &deleted, compiled, None, never, policy)
+            .expect("never stopped");
+        // The pairs from the two nodes before the edge to the three after it.
+        assert_eq!((result.insert.len(), result.remove.len()), (0, 6));
+        read.push(base.facts.into_inner());
+    }
+    assert_eq!(read[0], read[1], "facts read beside 10 and 1000 chains");
+}
+
+/// Commits that delete and insert edges of a transitive property at once, asserted for itself
+/// or through a property below it, on cyclic graphs of eight nodes: the maintained pairs are
+/// a rematerialisation's.
+#[test]
+fn edges_deleted_and_inserted_at_once_keep_a_transitive_property_closed() {
+    let mut next = rng(0x5ec1_05ed);
+    let mut lost = 0;
+    for case in 0..test_cases(300, 5000) {
+        let mut vocabulary = LocalVocabulary::default();
+        let edge = |next: &mut dyn FnMut(usize) -> usize| {
+            let property = ["p", "q", "q", "s"][next(4)];
+            format!("ex:n{} rdfs:{property} ex:n{}", next(8), next(8))
+        };
+        let mut edges: Vec<String> = (0..6 + next(8)).map(|_| edge(&mut next)).collect();
+        edges.sort();
+        edges.dedup();
+        let deleted: Vec<String> = (0..1 + next(3))
+            .map(|_| edges[next(edges.len())].clone())
+            .collect();
+        let mut inserted: Vec<String> = (0..next(3)).map(|_| edge(&mut next)).collect();
+        inserted.retain(|e| !edges.contains(e));
+        let mut facts = |lines: &[String]| {
+            let mut facts = load(&mut vocabulary, &lines.join("\n"));
+            facts.sort_unstable();
+            facts.dedup();
+            facts
+        };
+        let (asserted, added, removed) = (facts(&edges), facts(&inserted), facts(&deleted));
+        let (maintained, expected, _) = commit(
+            &mut vocabulary,
+            Some(TRANSITIVE),
+            &asserted,
+            &added,
+            &removed,
+        );
+        lost += usize::from(!expected.is_empty());
+        assert_eq!(
+            maintained, expected,
+            "case {case}: {edges:?} without {deleted:?}, with {inserted:?}"
+        );
+    }
+    assert!(lost > 100, "cases with inferred pairs left: {lost}");
 }
