@@ -338,6 +338,8 @@ pub(crate) enum Problem {
     /// The validation's resources stopped the query: the cancellation fired, or the envelope
     /// refused a charge; or the query would build a triple term nested past the limit, a
     /// refusal as a memory limit is. No verdict on the data: the whole validation stops with it.
+    /// Also a pattern past the size limit, for a validation that answers with a report
+    /// ([`Validator::taken`](crate::validate::Validator::taken)).
     Stopped(QueryEvaluationError),
     /// The check couldn't be evaluated: a failure of this constraint.
     Failed(String),
@@ -354,7 +356,8 @@ impl From<QueryEvaluationError> for Problem {
         match error {
             QueryEvaluationError::Cancelled
             | QueryEvaluationError::MemoryLimit(_)
-            | QueryEvaluationError::TermTooDeep(_) => Self::Stopped(error),
+            | QueryEvaluationError::TermTooDeep(_)
+            | QueryEvaluationError::Pattern(_) => Self::Stopped(error),
             other => Self::Failed(other.to_string()),
         }
     }

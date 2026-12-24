@@ -376,6 +376,21 @@
           "type": "string",
           "x-env": "NRESE_HUGE_PAGES"
         },
+        "pattern_text": {
+          "default": "256KiB",
+          "description": "The text of a regular expression in a query, an update or a shape (0 or unlimited: none).",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "string"
+          ],
+          "x-env": "NRESE_PATTERN_TEXT",
+          "x-unit": "bytes",
+          "x-unlimited": [
+            "0",
+            "unlimited"
+          ]
+        },
         "process_memory": {
           "default": "75%",
           "description": "The memory the server may hold before a materialisation or a commit's reasoning stops with an error instead of taking the machine; 0 is unlimited. Keep it at the default or lower: an operation it stops can go past it before it stops.",

@@ -142,7 +142,8 @@ pub async fn check(
     let not_a_request = |error: serde_json::Error| {
         ApiError::bad_request(format!("not a draft-check request: {error}"))
     };
-    let request: DraftCheckRequest = serde_json::from_slice(&body).map_err(not_a_request)?;
+    let mut request: DraftCheckRequest = serde_json::from_slice(&body).map_err(not_a_request)?;
+    request.limits.pattern_text = Some(state.store().config().pattern_text_bytes);
     serde_json::Deserializer::from_slice(&body)
         .deserialize_any(ScopeIn)
         .map_err(not_a_request)?;

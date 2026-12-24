@@ -127,7 +127,7 @@ impl super::Context<'_> {
             alias_mark: Cell::new(self.alias_mark.get()),
             aliases_refused: Cell::new(self.aliases_refused.get()),
             room_unread: Cell::new(false),
-            evaluator: super::Evaluator::default(),
+            evaluator: super::Evaluator::default().with_patterns(self.evaluator.patterns()),
             computed: RefCell::default(),
             computed_ids: RefCell::default(),
             decoded: RefCell::new(super::decode_cache::DecodeCache::new(

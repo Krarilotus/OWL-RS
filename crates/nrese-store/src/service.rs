@@ -863,6 +863,7 @@ impl StoreService {
         let settings = crate::query_executor::StoreSettings {
             union_default_graph: config.union_default_graph,
             geosparql_stated_only: config.geosparql_stated_only,
+            pattern_text: config.pattern_text_bytes,
             runtime,
             services: std::sync::Arc::default(),
             equality_canonical: config.equality_canonical_answers,
@@ -2195,6 +2196,7 @@ impl StoreService {
             cancellation,
             union_default_graph: self.config.union_default_graph,
             geosparql_stated_only: self.config.geosparql_stated_only,
+            pattern_text: self.config.pattern_text_bytes,
             search_scope: self.search_scope(),
             services: self.services(),
             namespaces: self.namespaces.all(),
