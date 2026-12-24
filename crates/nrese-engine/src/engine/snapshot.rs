@@ -528,6 +528,12 @@ impl Snapshot {
         })
     }
 
+    /// Whether this snapshot's reads charge a budget ([`Self::reading_within`]), which may cut
+    /// one off.
+    pub fn has_read_budget(&self) -> bool {
+        self.reads.is_some()
+    }
+
     /// The first charge a read refused since [`Self::reading_within`]: what was read since
     /// may be incomplete.
     pub fn read_refused(&self) -> Option<nrese_exec::BudgetExceeded> {

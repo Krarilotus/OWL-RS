@@ -303,15 +303,17 @@ impl PublicationBasis {
     /// `decide(snapshot)`, a function of what `identity` names of it, decided once per
     /// publication: kept in `slot` from the first snapshot that shares the publication's state,
     /// and taken by a snapshot only where its identity is the one it was decided on (a pending or
-    /// private one has its own). Decided outside the slot: no read waits for another's decision,
-    /// only for a concurrent `set` to store its value.
+    /// private one has its own). A snapshot with a read budget decides for itself alone: its
+    /// reads may be cut off. Decided outside the slot: no read waits for another's decision, only
+    /// for a concurrent `set` to store its value.
     pub(crate) fn kept<T: Clone, I: PartialEq>(
         snapshot: &Snapshot,
         slot: fn(&Self) -> &Kept<T, I>,
         identity: I,
         decide: impl FnOnce(&Snapshot) -> T,
     ) -> T {
-        let slot = Self::of(snapshot).map(slot);
+        let basis = Self::of(snapshot).filter(|_| !snapshot.has_read_budget());
+        let slot = basis.map(slot);
         if let Some((at, kept)) = slot.and_then(|slot| slot.get())
             && *at == identity
         {
