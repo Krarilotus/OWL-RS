@@ -318,6 +318,26 @@ fn distinct_subjects_account_for_literal_aliases() {
     );
 }
 
+/// Canonical answers over a class of IRIs, no literal in the data. Spec: a chain, whose joined
+/// variable is a subject and so no literal, keeps its row and `complete`.
+#[test]
+fn a_chain_of_canonical_answers_over_iris_is_complete() {
+    let store = Arc::new(
+        StoreService::new(StoreConfig {
+            equality_compact: true,
+            equality_canonical_answers: true,
+            ql_rewriting: crate::QlRewritingMode::On,
+            ..StoreConfig::in_memory()
+        })
+        .unwrap(),
+    );
+    let writes = pipeline(&store, ReasoningMode::Owl2Rl);
+    commit(&writes, ":a :link :b . :b :next :c . :b owl:sameAs :d .");
+    let (values, claim) = spelling_answer(&store, "SELECT ?x { ?x :link ?y . ?y :next ?z }", "x");
+    assert_eq!(values, ["http://example.com/a"]);
+    assert_eq!(claim.as_str(), "complete", "{}", claim.header());
+}
+
 /// A join compares a shared subject across the rows of both literal-bearing classes.
 #[test]
 fn subject_joins_account_for_literal_aliases() {
