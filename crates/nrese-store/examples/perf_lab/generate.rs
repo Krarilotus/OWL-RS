@@ -1025,9 +1025,11 @@ fn kinds(p: &Params, nt: &mut Nt) -> std::io::Result<Expect> {
     Ok(e)
 }
 
-/// For an EXISTS under OWL 2 QL: `rows` outer rows, every second one with one of `values` values;
-/// inside, `matches` rows of `p`, over all those values, and as many of `k`, with the same subjects
-/// or, with `apart=1`, other ones, so that nothing joins. An axiom generates `p`, as QL rewrites it.
+/// For an EXISTS under OWL 2 QL: `rows` outer rows, every fourth with one of `values` values, every
+/// fourth with one that no other statement has, half without; inside, `matches` rows of `p`, over
+/// all those values, and as many of `k`, with the same subjects or, with `apart=1`, other ones but
+/// for three. An axiom generates `p`, as QL rewrites it. The answers: the outer rows that have a
+/// match in `p`, and those that have none in `p` and `k` together; without a value any match is one.
 fn outer(p: &Params, nt: &mut Nt) -> std::io::Result<Expect> {
     let (rows, values) = (p.get("rows", 20), p.get("values", 100).max(1));
     let (matches, apart) = (p.get("matches", 20), p.get("apart", 0) == 1);
@@ -1036,27 +1038,49 @@ fn outer(p: &Params, nt: &mut Nt) -> std::io::Result<Expect> {
     nt.t("_:r", &owl("someValuesFrom"), &owl("Thing"))?;
     nt.t(&ex("C"), &rdfs("subClassOf"), "_:r")?;
     nt.t(&ex("a"), &rdf("type"), &ex("C"))?;
+    let mut asked = Vec::new();
     for i in 0..rows {
         nt.t(&ex(format!("s{i}")), &ex("in"), &ex("all"))?;
-        if i % 2 == 0 {
-            let value = ex(format!("g{}", i / 2 % values));
-            nt.t(&ex(format!("s{i}")), &ex("v"), &value)?;
+        let value = match i % 4 {
+            0 => Some(ex(format!("g{}", i / 4 % values))),
+            2 => Some(ex(format!("none{i}"))),
+            _ => None,
+        };
+        if let Some(value) = &value {
+            nt.t(&ex(format!("s{i}")), &ex("v"), value)?;
         }
+        asked.push(value);
     }
+    let (mut in_p, mut in_both) = (BTreeSet::new(), BTreeSet::new());
     for i in 0..matches {
         let value = ex(format!("g{}", i % values));
         nt.t(&ex(format!("m{i}")), &ex("p"), &value)?;
-        let other = if apart { i + matches } else { i };
+        let joins = !apart || i < 3;
+        let other = if joins { i } else { i + matches };
         let end = ex(format!("z{}", i % 7));
         nt.t(&ex(format!("m{other}")), &ex("k"), &end)?;
+        if joins {
+            in_both.insert(value.clone());
+        }
+        in_p.insert(value);
     }
+    let matched = |inside: &BTreeSet<String>| {
+        let has = |value: &&Option<String>| match value {
+            Some(value) => inside.contains(value),
+            None => !inside.is_empty(),
+        };
+        asked.iter().filter(has).count() as u64
+    };
     let mut e = Expect::new();
-    e.insert("rows".into(), json!(rows));
+    e.insert("in_p".into(), json!(matched(&in_p)));
+    e.insert("not_in_both".into(), json!(rows - matched(&in_both)));
     Ok(e)
 }
 
-/// `rows` short texts, a name, a mail address and four words each, under one predicate; and
-/// their length once every word is cut at its last `ing` ([`length_cut`]).
+/// `rows` short texts, a name, a mail address and four words each, under one predicate; the first
+/// `bare` of them have in the address's place a word that ends in `q0z` to `q9z`, so no `@`. And
+/// their length once every word is cut at its last `ing` ([`length_cut`]), and how many hold a word
+/// in `ing` with a word in small letters after it ([`ing_then_small`]).
 fn labels(p: &Params, nt: &mut Nt) -> std::io::Result<Expect> {
     const NAMES: [&str; 8] = [
         "Anna", "Boris", "Carla", "Dmitri", "Elena", "Farid", "Greta", "Hugo",
@@ -1066,22 +1090,41 @@ fn labels(p: &Params, nt: &mut Nt) -> std::io::Result<Expect> {
         "north", "painting", "in", "river", "Berlin", "survey", "minutes",
     ];
     let rows = p.get("rows", 5_000);
-    let mut length = 0;
+    let bare = p.get("bare", 0).min(rows);
+    let (mut length, mut followed) = (0, 0u64);
     for i in 0..rows {
         let second = NAMES[(i / 8 % 8) as usize].to_lowercase();
         let first = NAMES[(i % 8) as usize];
-        let mut text = format!("{first} {second}{i}@mail{}.example.org", i % 7);
+        let mut text = match i < bare {
+            true => format!("{first} {second}q{}z", i % 10),
+            false => format!("{first} {second}{i}@mail{}.example.org", i % 7),
+        };
         let mut rng = Rng(i);
         for _ in 0..4 {
             text.push(' ');
             text.push_str(WORDS[rng.below(16) as usize]);
         }
         length += length_cut(&text);
+        followed += u64::from(ing_then_small(&text));
         nt.t(&ex(format!("l{i}")), &rdfs("label"), &format!("\"{text}\""))?;
     }
     let mut e = Expect::new();
     e.insert("length_cut".into(), json!(length));
+    e.insert("ing_then_small".into(), json!(followed));
+    e.insert("bare".into(), json!(bare));
+    e.insert("with_address".into(), json!(rows - bare));
     Ok(e)
+}
+
+/// Whether `\w+ing\s[a-z]+` is somewhere in `text`, whose words one blank parts.
+fn ing_then_small(text: &str) -> bool {
+    let words: Vec<&str> = text.split(' ').collect();
+    words.windows(2).any(|pair| {
+        let ends = pair[0].strip_suffix("ing");
+        let before = ends.and_then(|word| word.chars().last());
+        before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+            && pair[1].starts_with(|c: char| c.is_ascii_lowercase())
+    })
 }
 
 /// The characters of `text` once `\w+ing` is one character wherever it matches: in each run of
@@ -2132,8 +2175,12 @@ fn support_stress(p: &Params, nt: &mut Nt, out: &str, commits: &str) -> std::io:
 #[cfg(test)]
 mod page_text_and_document_tests {
     use std::collections::{BTreeMap, BTreeSet};
+    use std::fs::File;
+    use std::io::BufWriter;
 
     use nrese_rdf_io::{RdfFormat, RdfParser};
+
+    use super::{Expect, Nt, Params};
 
     /// What `generate KIND` with `params` leaves at its path and beside it, under each of `ends`.
     fn written(kind: &str, params: &[&str], ends: &[&str]) -> Vec<Vec<u8>> {
@@ -2196,31 +2243,103 @@ mod page_text_and_document_tests {
         assert!(!rows("both").iter().any(|s| rows("other").contains(s)));
     }
 
-    /// Spec: one object in `keep` is an IRI. Of the outer rows half have a value, and the pattern
-    /// inside has every one of them; its two parts share their subjects, or none.
-    #[test]
-    fn filters_and_exists_find_what_they_are_asked_to() {
-        let lines = |kind: &str, params: &[&str]| {
-            let file = written(kind, params, &[""]).remove(0);
-            let text = String::from_utf8(file).expect("text");
-            text.lines().map(str::to_owned).collect::<Vec<_>>()
+    type Generator = fn(&Params, &mut Nt) -> std::io::Result<Expect>;
+
+    /// What `generator` says of its data, and the statements: subject, predicate and the rest.
+    fn answered(generator: Generator, params: &[(&str, u64)]) -> (Expect, Vec<[String; 3]>) {
+        let dir = tempfile::tempdir().expect("a directory");
+        let path = dir.path().join("data");
+        let owned = |&(key, value): &(&str, u64)| (key.to_owned(), value.to_string());
+        let mut nt = Nt {
+            out: BufWriter::new(File::create(&path).expect("a file")),
+            count: 0,
+            spread: false,
         };
-        let kinds = lines("kinds", &["rows=300", "keep=100"]);
-        assert_eq!(kinds.len(), 300);
-        assert_eq!(kinds.iter().filter(|line| !line.contains('"')).count(), 3);
-        for (apart, shared) in [("apart=0", 60), ("apart=1", 0)] {
-            let lines = lines("outer", &["rows=40", "values=10", "matches=60", apart]);
-            let column = |p: &str, at: usize| -> BTreeSet<String> {
+        let expect = generator(&Params(params.iter().map(owned).collect()), &mut nt);
+        drop(nt);
+        let text = std::fs::read_to_string(&path).expect("text");
+        let terms = |line: &str| {
+            let mut terms = line
+                .trim_end_matches(" .")
+                .splitn(3, ' ')
+                .map(str::to_owned);
+            [(); 3].map(|()| terms.next().expect("a term"))
+        };
+        (
+            expect.expect("generated"),
+            text.lines().map(terms).collect(),
+        )
+    }
+
+    /// Spec: one object in `keep` is an IRI.
+    #[test]
+    fn kinds_keep_one_in_so_many() {
+        let (expect, lines) = answered(super::kinds, &[("rows", 300), ("keep", 100)]);
+        let kept = lines.iter().filter(|[_, _, o]| !o.contains('"')).count();
+        assert_eq!((lines.len(), kept, &expect["kept"]), (300, 3, &3.into()));
+    }
+
+    /// Spec: the answers are those of the patterns read by their definition, row by row: a row
+    /// without a value takes any match. Some rows pass and some fail, so that a filter that is left
+    /// out, always true or always false shows.
+    #[test]
+    fn outer_rows_know_which_of_them_have_a_match() {
+        for (apart, answers) in [(0, (30, 10)), (1, (30, 17))] {
+            let params = [
+                ("rows", 40),
+                ("values", 10),
+                ("matches", 60),
+                ("apart", apart),
+            ];
+            let (expect, lines) = answered(super::outer, &params);
+            let of = |p: &str| {
                 let p = super::ex(p);
-                let rows = lines
-                    .iter()
-                    .filter(|line| line.split(' ').nth(1) == Some(p.as_str()));
-                rows.map(|line| line.split(' ').nth(at).expect("a term").to_owned())
-                    .collect()
+                let rows = lines.iter().filter(move |line| line[1] == p);
+                rows.map(|[s, _, o]| (s, o)).collect::<Vec<_>>()
             };
-            assert_eq!((column("in", 0).len(), column("v", 0).len()), (40, 20));
-            assert_eq!(column("v", 2), column("p", 2));
-            assert_eq!(column("p", 0).intersection(&column("k", 0)).count(), shared);
+            let (asked, values, inner, others) = (of("in"), of("v"), of("p"), of("k"));
+            let found = |both: bool| {
+                let has = |row: &&(&String, &String)| {
+                    let value = values.iter().find(|(s, _)| *s == row.0).map(|(_, o)| *o);
+                    inner.iter().any(|(m, o)| {
+                        value.is_none_or(|value| value == *o)
+                            && (!both || others.iter().any(|(other, _)| other == m))
+                    })
+                };
+                asked.iter().filter(has).count()
+            };
+            assert_eq!((found(false), asked.len() - found(true)), answers);
+            assert_eq!(expect["in_p"], answers.0);
+            assert_eq!(expect["not_in_both"], answers.1);
+        }
+    }
+
+    /// Spec: `bare` texts have no `@` but a word that ends in `q`, a digit and `z`, every digit in
+    /// turn, and no other text has a `q`; without `bare` all have an address.
+    #[test]
+    fn labels_have_as_many_texts_without_an_address_as_they_are_asked_for() {
+        for (bare, digits) in [(0, 0), (12, 10)] {
+            let (expect, lines) = answered(super::labels, &[("rows", 40), ("bare", bare)]);
+            let (without, with): (Vec<_>, Vec<_>) = lines
+                .iter()
+                .map(|[_, _, o]| o)
+                .partition(|o| !o.contains('@'));
+            assert_eq!(without.len() as u64, bare);
+            assert_eq!(
+                (&expect["bare"], &expect["with_address"]),
+                (&bare.into(), &(40 - bare).into())
+            );
+            let ends = |o: &&String| {
+                let word = o.split(' ').nth(1).expect("a second word").to_owned();
+                word[word.len() - 3..].to_owned()
+            };
+            let ends: BTreeSet<_> = without.iter().map(ends).collect();
+            assert_eq!(ends.len(), digits);
+            assert!(
+                ends.iter()
+                    .all(|end| end.starts_with('q') && end.ends_with('z'))
+            );
+            assert!(!with.iter().any(|o| o.contains('q')));
         }
     }
 
@@ -2229,6 +2348,17 @@ mod page_text_and_document_tests {
     fn labels_know_their_length_without_the_words_in_ing() {
         assert_eq!(super::length_cut("the painting of a building"), 12);
         assert_eq!(super::length_cut("ing kingship outings"), 12);
+    }
+
+    /// Spec: a word that ends in `ing`, with something before it, and a small letter after the blank.
+    #[test]
+    fn labels_know_where_a_word_in_ing_is_followed_by_a_small_one() {
+        for text in ["a building of stone", "Anna meeting in Berlin"] {
+            assert!(super::ing_then_small(text), "{text}");
+        }
+        for text in ["the building Berlin", "ing of", "outings of", "a building"] {
+            assert!(!super::ing_then_small(text), "{text}");
+        }
     }
 }
 

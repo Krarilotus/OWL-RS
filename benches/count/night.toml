@@ -71,16 +71,16 @@ commit-delete = { case = "commits-plain", crates = "commit", commits = ".commits
 commit-rules = { case = "commits-readers", crates = "reason", commits = ".commits.ru", data = "churn people=5000 changes=3000", calls = 200, args = ["--reason", "owl2-rl"] }
 update-where = { case = "update-where-1k", crates = "commit", commits = ".move1000.ru", data = "social people=5000 moves=1", calls = 25 }
 load-nt = { case = "load-entities", crates = "load", load = true, data = "entities entities=25000", twice = "entities entities=50000", calls = 1, rows = 100000 }
-load-ttl = { case = "upload-graph-ttl", crates = "load", load = true, data = "entities-turtle entities=25000", twice = "entities-turtle entities=50000", calls = 1, rows = 100000 }
+load-ttl = { case = "load-turtle", crates = "load", load = true, data = "entities-turtle entities=25000", twice = "entities-turtle entities=50000", calls = 1, rows = 100000 }
 read-ttl = { case = "parse-turtle-flat", crates = "read", read = "--parse-turtle", data = "turtle entities=10000 nested=0", calls = 3, rows = 40000 }
 read-brf = { case = "read-brf", crates = "read", read = "--read", data = "documents literals=20000 nodes=5000", beside = ".brf", calls = 5, rows = 20000 }
 read-rdfxml = { case = "read-rdfxml", crates = "read", read = "--read", data = "documents literals=20000 nodes=5000", beside = ".rdf", calls = 5, rows = 50000 }
 load-brf = { case = "load-brf", crates = "load", load = true, data = "documents literals=75000 nodes=0", twice = "documents literals=150000 nodes=0", beside = ".brf", calls = 1, rows = 75000 }
 limit-join-deep = { case = "limit-join-deep", crates = "query", query = "limit-join-deep/page", data = "pages rows=100000 partners=3 inferred=2000", calls = 80, compare = "rows", rows = 10, route = ["index join"] }
-inferred-page = { case = "inferred-page", crates = "query", query = "inferred-page/page", data = "pages rows=100000 partners=3 inferred=2000", args = ["--reason", "rdfs"], calls = 30, compare = "rows", rows = 10, route = ["index join"] }
+inferred-whole = { case = "inferred-whole", crates = "query", query = "inferred-whole/whole", data = "pages rows=100000 partners=3 inferred=2000", args = ["--reason", "rdfs"], calls = 30, compare = "bag", rows = 1, value = "102000", route = ["scan"] }
 lookup-limit-again = { case = "lookup-limit", crates = "query", query = "lookup-limit/limit", calls = 60000, compare = "bag", cache = "all hits", rows = 1 }
 lookup-ask-again = { case = "lookup-ask", crates = "query", query = "lookup-ask/ask", calls = 60000, compare = "bag", cache = "all hits", rows = 1 }
-filter-regex = { case = "filter-regex", crates = "query", query = "filter-regex/ten", data = "labels rows=5000", calls = 12, compare = "bag", rows = 1, value = "0", route = ["key count"] }
+filter-regex = { case = "filter-regex", crates = "query", query = "filter-regex/ten", data = "labels rows=5000 bare=50", calls = 12, compare = "bag", rows = 1, value = "4950", route = ["key count"] }
 replace-short = { case = "replace-short", crates = "query", query = "replace-short/replace", data = "labels rows=5000", calls = 1, compare = "bag", rows = 1, value = "272626", route = ["group"], bound = -0.95 }
 fits = { case = "fits", crates = "query", query = "fits/both", data = "pages rows=0 both=131072", args = ["--reason", "rdfs"], after = "one", fits = 2760000, compare = "bag", rows = 131072, route = ["scan"] }
 rules-commit = { crates = "reason", landing = "commit" }

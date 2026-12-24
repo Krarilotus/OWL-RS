@@ -767,6 +767,9 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
     if args.runs == 0 || args.reason_runs == 0 || args.batch == 0 {
         return Err("--runs, --reason-runs and --batch must be > 0".into());
     }
+    if args.after_only && args.then_commits.is_empty() {
+        return Err("--after-only needs --then-commits".into());
+    }
     Ok(args)
 }
 
@@ -2262,6 +2265,14 @@ mod results_tests {
         assert_eq!(rows, [(&"q@one".into(), &101.into())]);
         let runs = [&states["loaded"]["runs"], &states["one"]["runs"]];
         assert_eq!(runs, [&serde_json::json!(1), &serde_json::json!(2)]);
+    }
+
+    /// Spec: `--after-only` without commits to measure after would measure nothing, so it is refused.
+    #[test]
+    fn after_only_without_commits_is_refused() {
+        let (ended, queries, _) = lab("after-nothing", &[LOADED], &["--after-only"], &[]);
+        assert_eq!(ended, Err("--after-only needs --then-commits".into()));
+        assert!(queries.is_empty());
     }
 
     /// Spec: a state is what its commits made it, so a refused one ends the run.
