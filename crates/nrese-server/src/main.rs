@@ -698,7 +698,7 @@ fn load_and_settle(
         let report = rebuilding(store, || store.rematerialise(program)).with_context(|| {
             match load_effect.revision() {
                 Some(revision) => format!(
-                    "the load completed at published revision {revision}. Don't load it again.{} Rebuilding the inferences failed",
+                    "the load completed at published revision {revision}. Don't load it again.{} The rebuild of the inferences didn't complete",
                     progress.repaired_note()
                 ),
                 None => "reasoning after the bulk load failed".to_owned(),
@@ -794,6 +794,9 @@ fn bulk_load(store: &StoreService, load: LoadCommand, progress: &LoadProgress) -
                     "the load was published at revision {revision}. Don't load it again.{}",
                     progress.repaired_note()
                 ),
+            ),
+            (None, None) if error.is_unsettled() => anyhow::Error::new(error).context(
+                "whether the load was applied is unknown: read the data before loading it again",
             ),
             (None, None) => anyhow::Error::new(error).context("bulk load failed"),
         },
