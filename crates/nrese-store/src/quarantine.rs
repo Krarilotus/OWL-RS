@@ -2664,6 +2664,107 @@ mod tests {
         assert!(listed.iter().any(|s| s.line == 0));
     }
 
+    /// What the log says of each bad statement this thread quarantines.
+    #[derive(Clone, Default)]
+    struct Logged(std::sync::Arc<Mutex<Vec<String>>>);
+
+    impl tracing::field::Visit for Logged {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "error" {
+                self.0.lock().unwrap().push(format!("{value:?}"));
+            }
+        }
+    }
+
+    impl tracing::Subscriber for Logged {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() == tracing::Level::WARN
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            event.record(&mut self.clone());
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// Spec: docs/design/quarantine.md section 2: a line of N-Triples or N-Quads is told only of
+    /// the file that was read. Where that is changed or gone, the log, the record's reason and the
+    /// error that ends the load all give the byte in its place.
+    #[test]
+    fn a_line_of_a_file_changed_during_the_load_is_told_nowhere() {
+        let bad = "<urn:s> <urn:p> \"old\" .\n<urn:a b> <urn:p> \"old\" .\n";
+        // The error is at the space in the second line; the last one ends inside a statement.
+        let (at, cut) = (
+            bad.find("a b").unwrap() + 1,
+            format!("{bad}<urn:s> <urn:p> \"old"),
+        );
+        type Change = fn(&Path);
+        let changes: [(&str, bool, Change); 3] = [
+            ("left as it is", true, |_| ()),
+            ("overwritten", false, |path| {
+                overwrite(path, &fs::read_to_string(path).unwrap());
+                set_written(path, SystemTime::now() + std::time::Duration::from_secs(10));
+            }),
+            ("removed", false, |path| fs::remove_file(path).unwrap()),
+        ];
+        let mut wrong = Vec::new();
+        for name in ["a.nt", "a.nq"] {
+            for (what, known, change) in changes {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join(name);
+                let mut told = Vec::new();
+                for document in [bad, &cut] {
+                    fs::write(&path, document).unwrap();
+                    let read = path.clone();
+                    let before: BeforeReading = Box::new(move |_| change(&read));
+                    let logged = Logged::default();
+                    let load = || load_here(&path, InvalidStatements::Quarantine, before);
+                    // One thread reads the file and writes the log. The outer call keeps other
+                    // tests' threads from settling that nobody listens to this message.
+                    let heard = || tracing::subscriber::with_default(logged.clone(), load);
+                    let heard = || nrese_engine::fault_points::warnings_from("", heard).0;
+                    let pool = rayon::ThreadPoolBuilder::new().num_threads(1);
+                    let (loaded, listed) = pool.build().unwrap().install(heard);
+                    told.extend(logged.0.lock().unwrap().drain(..));
+                    told.extend(loaded.err().map(|error| error.to_string()));
+                    told.extend(
+                        listed
+                            .into_iter()
+                            .map(|s| format!("{}: {}", s.line, s.reason)),
+                    );
+                }
+                // The log and the record of the first load, the log and the error of the second.
+                let places = match known {
+                    true => ["line 2, ", "2: ", "line 2, ", "line 3, "].map(str::to_owned),
+                    false => {
+                        let byte = format!("byte {at}: ");
+                        let last = format!("byte {}: ", bad.len());
+                        [byte.clone(), format!("0: {byte}"), byte, last]
+                    }
+                };
+                let right = told.len() == places.len()
+                    && (told.iter().zip(&places)).all(|(told, place)| {
+                        told.contains(place) && (known || !told.contains("line "))
+                    });
+                if !right {
+                    wrong.push((name, what, told, places));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     /// Spec: docs/design/quarantine.md section 2: where the path of a file of N-Triples leads to
     /// another one by the time the lines before a part are counted, the part's records have their
     /// text, which is of the file read, and no line. A directory's link moves no time of the file.

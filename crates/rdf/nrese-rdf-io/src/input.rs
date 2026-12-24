@@ -372,6 +372,25 @@ mod tests {
         assert_eq!(lines.position(), (1, 104));
     }
 
+    /// The lines before a chunk are counted in a plain file only: opening a pipe that came to
+    /// its place would wait for somebody to write into it.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_in_the_files_place_isnt_waited_for() {
+        let path = std::env::temp_dir().join(format!("nrese-rdf-io-pipe-{}", std::process::id()));
+        let made = std::process::Command::new("mkfifo").arg(&path).status();
+        assert!(made.unwrap().success(), "setup: a pipe");
+        let (tell, told) = std::sync::mpsc::channel();
+        let pipe = path.clone();
+        std::thread::spawn(move || {
+            let lines = Lines::from_reader(io::empty(), 6).after(Before::File(pipe, 6));
+            tell.send(lines.lines_before().is_err())
+        });
+        let refused = told.recv_timeout(std::time::Duration::from_secs(10));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(refused, Ok(true), "it waited, or counted lines in a pipe");
+    }
+
     /// A chunk counts the document's lines before it once, at its first error, not again at
     /// each error after it (D16-546). The file changes under the chunk after the first error:
     /// a second count would see other lines.
