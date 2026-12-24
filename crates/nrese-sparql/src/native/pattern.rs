@@ -273,7 +273,7 @@ impl Patterns {
         token.is_some_and(CancellationToken::is_cancelled)
     }
 
-    /// [`Self::get`], for many searches.
+    /// The pattern of `text` with `flags`, for many searches.
     pub fn matcher(&self, text: &str, flags: &str) -> Result<Matcher, PatternError> {
         let pattern = self.get(text, flags, false)?;
         let starts = match pattern.literal.as_deref() {
