@@ -324,6 +324,10 @@ fn has_inverse_expression(base: &Snapshot, poll: &Poller<'_>) -> Result<bool, St
 /// given that it was before the transaction's changes: runs the delta executor and applies
 /// its result.
 ///
+/// `ground`, where given, is `program`'s ground program of the state before the transaction's
+/// changes, from [`Program::ground_program`] or the commit before ([`Maintenance::program`]):
+/// what an earlier commit found in that state isn't asked for again.
+///
 /// `stop` is polled throughout the reasoning; when it fires, [`delta::Interrupted`] is
 /// returned and `tx`'s inferred stack may be partly updated: the caller drops `tx`.
 pub fn maintain(
@@ -2232,6 +2236,105 @@ mod tests {
                 ground = done.program.unwrap_or(ground);
                 let [stored, fresh] = stored_and_fresh(&engine, &program);
                 assert_eq!(stored, fresh, "{axiom:?}, named {named}, inserted {insert}");
+            }
+        }
+    }
+
+    /// The same over a stack that keeps equality by representatives, where a merge or a split
+    /// of `owl:Thing`'s class rewrites the rows its statements are read from: after each
+    /// history of commits, each tried and dropped once before, reads show what a
+    /// rematerialisation shows. The other name is interned before the vocabulary or after it,
+    /// so either represents the class.
+    #[test]
+    fn an_equated_term_of_a_premise_free_statement_keeps_it_over_representatives() {
+        const NAMED: bool = true;
+        for first in [true, false] {
+            for steps in 1..=15 {
+                let engine = Engine::new(EngineConfig {
+                    background_maintenance: false,
+                    ..EngineConfig::default()
+                })
+                .unwrap();
+                let mut tx = engine.transaction();
+                let iri = |tx: &Transaction<'_>, s: &str| {
+                    tx.intern(NamedNodeRef::new_unchecked(s).into()).raw()
+                };
+                if first {
+                    iri(&tx, "http://example.com/T");
+                }
+                let program =
+                    Program::compile(&crate::rulesets::Ruleset::Owl2Rl.into(), &|t| tx.intern(t))
+                        .storing_representatives(true);
+                tx.read_equality_as(program.same_as.map(TermId::from_raw));
+                let [t, c, d, i, j, graph] = ["T", "C", "D", "i", "j", "g"]
+                    .map(|s| iri(&tx, &format!("http://example.com/{s}")));
+                let rdf_type = iri(&tx, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
+                let below = iri(&tx, "http://www.w3.org/2000/01/rdf-schema#subClassOf");
+                let [thing, class] = ["Thing", "Class"]
+                    .map(|s| iri(&tx, &format!("http://www.w3.org/2002/07/owl#{s}")));
+                let same = [thing, program.same_as.unwrap(), t];
+                let (axiom, copy) = ([thing, rdf_type, class], [t, rdf_type, class]);
+                assert!(program.axioms().contains(&axiom), "setup");
+                let around = |fact| {
+                    [
+                        (true, fact, !NAMED),
+                        (false, fact, !NAMED),
+                        (true, fact, NAMED),
+                        (false, fact, NAMED),
+                    ]
+                };
+                let mut history = vec![(true, same, !NAMED)];
+                history.extend(around(axiom));
+                history.extend(around(copy));
+                history.push((true, [c, below, d], !NAMED));
+                history.extend(around(axiom));
+                history.push((false, same, !NAMED));
+                assert_eq!(history.len(), 15);
+                // Loaded, then one commit that finds the statements.
+                tx.insert_encoded(encode([i, rdf_type, c]).in_default_graph());
+                let loaded = maintain(&program, None, &mut tx, crate::eval::NEVER).unwrap();
+                tx.commit().unwrap();
+                let mut ground = loaded.program.expect("the ground program after the load");
+                let mut tx = engine.transaction();
+                tx.insert_encoded(encode([j, rdf_type, c]).in_default_graph());
+                let done = maintain(&program, Some(&ground), &mut tx, crate::eval::NEVER).unwrap();
+                tx.commit().unwrap();
+                ground = done.program.unwrap_or(ground);
+                assert!(ground.holds_axioms(), "setup: found");
+                for &(insert, fact, named) in &history[..steps] {
+                    for commits in [false, true] {
+                        let mut tx = engine.transaction();
+                        let mut quad = encode(fact).in_default_graph();
+                        if named {
+                            quad.graph = TermId::from_raw(graph);
+                        }
+                        match insert {
+                            true => tx.insert_encoded(quad),
+                            false => tx.remove_encoded(quad),
+                        };
+                        let done =
+                            maintain(&program, Some(&ground), &mut tx, crate::eval::NEVER).unwrap();
+                        if commits {
+                            tx.commit().unwrap();
+                            ground = done.program.unwrap_or(ground);
+                        }
+                    }
+                }
+                let shown = || -> std::collections::BTreeSet<Triple> {
+                    (engine.snapshot())
+                        .quads_for_pattern_in(ReadModel::Materialised, &QuadPattern::all())
+                        .map(triple)
+                        .collect()
+                };
+                let maintained = shown();
+                let remat = engine.rematerialisation();
+                let closure = super::super::materialise(&program, remat.base());
+                remat.finish(closure.inferred).unwrap();
+                assert_eq!(
+                    maintained,
+                    shown(),
+                    "the other name first: {first}, after {steps} of the commits"
+                );
             }
         }
     }
