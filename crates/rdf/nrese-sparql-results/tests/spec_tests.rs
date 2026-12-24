@@ -363,7 +363,8 @@ fn a_triple_term_is_read_whole_or_refused() {
 }
 
 /// A term holds its text and no more, however its document wrote that text: whoever keeps the
-/// terms counts them by their length.
+/// terms counts them by their length. This sees what a string asked for, not the block an
+/// allocator gave it: one may keep a shrunk string in its old block, so the readers copy.
 #[test]
 fn a_term_holds_no_room_beside_its_text() {
     /// The strings `term` holds.
