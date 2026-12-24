@@ -104,33 +104,34 @@ class FleetFollow(push.Repo):
         self.assertEqual((code, where, self.cancels()), (0, "fleet:gate-1@host-a cpu=znver3", []),
                          f"SPEC silence-waited: a short silence ended the wait or cancelled the job\n{err}")
 
-    def test_a_silence_that_reaches_the_cap_or_the_gates_limit_ends_with_one_cancel(self):
+    def test_a_silence_that_reaches_the_cap_leaves_the_job_and_the_gates_limit_cancels_it(self):
         """A silence ends the wait once it has lasted NRESE_FLEET_SILENT_S seconds, or the gate's
-        MAX_S has passed, whichever comes first: no verdict, and the job, named, cancelled once. It
+        MAX_S has passed, whichever comes first: no verdict, the job named. At MAX_S it is cancelled once; a
+        silent fleet says nothing of the job, which keeps its place for the next call (24 Dec 2026). It
         is counted in seconds, not calls: two slow silent calls outlast a cap of three seconds."""
         silent = "the fleet didn't answer for \\d+ s"
-        for silent_s, max_s, status, said in (("1", "10800", [state("running"), ""], silent),
-                                              ("600", "3", ["~4"], "past 3 s"),
-                                              ("3", "10800", [state("running"), "~2", "~2", state("done")], silent)):
+        for silent_s, max_s, status, said, cancels in (
+                ("1", "10800", [state("running"), ""], silent, []), ("600", "3", ["~4"], "past 3 s", ["gate-1"]),
+                ("3", "10800", [state("running"), "~2", "~2", state("done")], silent, [])):
             with self.subTest(silent_s=silent_s, max_s=max_s, status=status):
                 self.reset()
                 self.env.update(NRESE_FLEET_SILENT_S=silent_s, NRESE_GATE_MAX_S=max_s)
                 self.play("status", *status)
                 self.play("results", self.results())
                 code, where, _, err = self.gate()
-                self.assertEqual((code, where, self.cancels(), self.calls("results")), (75, "", ["gate-1"], 0),
-                                 f"SPEC silence-cap: not one cancel at the cap\n{err}")
+                self.assertEqual((code, where, self.cancels(), self.calls("results")), (75, "", cancels, 0),
+                                 f"SPEC silence-cap\n{err}")
                 self.assertRegex(err, f"gate-1: {said}", "SPEC silence-cap: the job isn't named with the end of its wait")
 
     def test_no_fleet_call_starts_after_the_cap_or_the_gates_limit(self):
         """A poll longer than what is left of the wait: the next status or results call would start
-        after the silence's cap or after MAX_S, so the wait ends there instead, with one cancel,
+        after the silence's cap or after MAX_S, so the wait ends there instead, with one cancel after MAX_S,
         whatever that call would have answered. Neither call reaches the fleet. (Whole seconds: the cap
         of 3 s is well past the silent call itself and well short of the 4 s poll. MAX_S is 4 s: the
         status and the first results call fit in it on a slow host; the 8 s poll runs past it.)"""
-        for silent_s, max_s, poll_s, status, results, calls in (
-                ("3", "10800", "4", [state("running"), "", state("done")], [], (2, 0)),
-                ("30", "4", "8", [state("done")], [""], (1, 1))):
+        for silent_s, max_s, poll_s, status, results, calls, cancels in (
+                ("3", "10800", "4", [state("running"), "", state("done")], [], (2, 0), []),
+                ("30", "4", "8", [state("done")], [""], (1, 1), ["gate-1"])):
             with self.subTest(silent_s=silent_s, max_s=max_s):
                 self.reset()
                 self.env.update(NRESE_FLEET_SILENT_S=silent_s, NRESE_GATE_MAX_S=max_s, NRESE_GATE_POLL_S=poll_s)
@@ -138,14 +139,14 @@ class FleetFollow(push.Repo):
                 self.play("results", *results, self.results())
                 code, where, _, err = self.gate()
                 self.assertEqual((code, where, self.cancels(), (self.calls("status"), self.calls("results"))),
-                                 (75, "", ["gate-1"], calls),
+                                 (75, "", cancels, calls),
                                  f"SPEC no-call-after-deadline: a call started after the deadline\n{err}")
 
     def test_an_answer_that_came_after_a_deadline_is_not_taken(self):
         """A call that started inside the deadlines but answered after one of them: its answer isn't
         taken, however good. A status `done` that took longer than what was left of a silence's cap, and
-        results that came after MAX_S or after the cap of a silence while fetching them: no verdict, one
-        cancel, and (for the status) no results asked for."""
+        results that came after MAX_S or after the cap of a silence while fetching them: no verdict, and for
+        the status no results asked for, nor the job cancelled, which may still wait."""
         for name, silent_s, max_s, status, results in (
                 ("status after the cap", "2", "10800", ["", f"+3 {state('done')}"], []),
                 ("results after MAX_S", "30", "1", [state("done")], ["+2"]),
@@ -157,19 +158,19 @@ class FleetFollow(push.Repo):
                 record = self.results()
                 self.play("results", *[f"{r} {record}" if r.startswith("+") else r for r in results] or [record])
                 code, where, _, err = self.gate()
-                self.assertEqual((code, where, self.cancels()), (75, "", ["gate-1"]),
+                self.assertEqual((code, where, self.cancels()), (75, "", ["gate-1"] if results else []),
                                  f"SPEC late-answer: an answer after the deadline gave the verdict\n{err}")
                 if not results:
                     self.assertEqual(self.calls("results"), 0, "SPEC late-answer: results asked for after a late `done`")
 
     def test_a_status_call_that_failed_is_silence_whatever_it_printed(self):
         """The fleet's CLI prints a valid state and exits with an error: that is a CLI error, silence,
-        not the job's state. Silence to the cap: no verdict, one cancel, no results asked for."""
+        not the job's state. Silence to the cap: no verdict, no cancel, no results asked for."""
         self.env["NRESE_FLEET_SILENT_S"] = "1"
         self.play("status", f"!{state('done')}")
         self.play("results", self.results())
         code, where, _, err = self.gate()
-        self.assertEqual((code, where, self.cancels(), self.calls("results")), (75, "", ["gate-1"], 0),
+        self.assertEqual((code, where, self.cancels(), self.calls("results")), (75, "", [], 0),
                          f"SPEC failed-call-silence: a failed call's output was taken as the job's state\n{err}")
 
     def test_no_results_call_starts_after_the_gates_limit(self):
@@ -258,35 +259,37 @@ class FleetFollow(push.Repo):
         self.assertEqual((code, where, self.cancels()), (0, "fleet:gate-1@host-a cpu=znver3", []),
                          f"SPEC silence-start-window: the silence ran the start window out\n{err}")
 
-    def half_hour_polls(self):
-        """No limit set, and a poll of half an hour on the gate's own clock: its `sleep` moves SECONDS and
+    def long_polls(self, seconds):
+        """No limit set, and a poll of SECONDS on the gate's own clock: its `sleep` moves SECONDS and
         takes no time."""
         clock = self.root / "clock.sh"
         clock.write_text("sleep() { SECONDS=$((SECONDS + $1)); }\n", newline="\n")
         self.env.pop("NRESE_GATE_START_S")
-        self.env.update(BASH_ENV=clock.as_posix(), NRESE_GATE_POLL_S="1800")
+        self.env.update(BASH_ENV=clock.as_posix(), NRESE_GATE_POLL_S=str(seconds))
 
-    def test_a_push_gate_waits_four_hours_for_its_start_and_five_in_all_with_nothing_set(self):
+    def test_a_push_gate_waits_a_day_for_its_start_and_two_hours_more_in_all_with_nothing_set(self):
         """Spec (23 Dec 2026, a gate that waits in the fleet's queue isn't withdrawn after 180 s): with
-        neither limit set, a push gate that starts after three hours passes; one that never starts is
-        withdrawn at four hours, and one still running at five, each cancelled once."""
-        self.half_hour_polls()
-        for name, status, want in (
-                ("starts after three hours", [state("pending")] * 6 + [state("running"), state("done")], (0, 8, [])),
-                ("never starts", [state("pending")], (75, 9, ["gate-1"])),
-                ("never ends", [state("running")], (75, 10, ["gate-1"]))):
+        neither limit set, a push gate that starts after 22 hours passes; one that never starts is withdrawn
+        at 24 (four until 24 Dec 2026: withdrawn, it starts again at the queue's end), and one still running at
+        26, each cancelled once."""
+        self.long_polls(7200)
+        for name, status, want, says in (
+                ("starts after 22 hours", [state("pending")] * 11 + [state("running"), state("done")], (0, 13, []), "passed on"),
+                ("never starts", [state("pending")], (75, 13, ["gate-1"]), "no host started it within 86400 s"),
+                ("never ends", [state("running")], (75, 13, ["gate-1"]), "past 93600 s")):
             with self.subTest(name):
                 self.reset()
                 self.play("status", *status)
                 self.play("results", self.results())
                 code, _, _, err = self.gate()
                 self.assertEqual((code, self.calls("status"), self.cancels()), want, f"SPEC push-waits\n{err}")
+                self.assertIn(says, err, "SPEC push-waits")
 
     @unittest.skipUnless(hasattr(os, "openpty"), "a terminal of its own needs POSIX")
     def test_a_push_gate_at_a_terminal_gives_up_after_three_minutes_and_three_hours(self):
         """Spec (as above): where the push writes to a terminal someone waits for it: one that never starts
         is withdrawn at the first poll after 180 s, one that never ends at three hours."""
-        self.half_hour_polls()
+        self.long_polls(1800)
         for name, calls in (("pending", 2), ("running", 6)):
             with self.subTest(name):
                 self.reset()

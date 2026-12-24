@@ -10,7 +10,8 @@
 # Linux host with the test role.
 # MODE quick: the same, for scripts/check.sh quick: gate-job.sh mode quick, which keeps a worktree,
 # target and lock of its own on the host, so it never waits behind a push gate. Sized for clippy over the
-# workspace and all tests of the changed crates (every crate's: 26 minutes at 8 cores): est_min 25, and no
+# workspace and all tests of the changed crates (at 4 cores 6 to 35 minutes, every crate's 48 to
+# 57): est_min 25, and no
 # step deadline, as push has none: the wait for its lane's lock would count. Never a merge gate: it lands
 # nothing.
 # MODE nightly (LIST empty): first a job of its own for the outside check (below), then the same, for
@@ -62,8 +63,8 @@
 # 75 no verdict: no FLEET_OWNER, the fleet refused or didn't answer, no host started it within
 # NRESE_GATE_START_S (default 180 s; again after a host stopped it; longer while the fleet expects it
 # to start in time for the tier's estimate to end within the limit), it ran past NRESE_GATE_MAX_S
-# (default 10800 s), or its result is missing or for something else. For push without a terminal the
-# defaults are 14400 and 18000 s. The job is cancelled then,
+# (default 10800 s), or its result is missing or for something else. For push and quick without a terminal
+# the defaults are 86400 and 93600 s. The job is cancelled then (theirs is left on a silent fleet or an interrupt),
 # and nothing runs here instead: no verdict, no push. For windows the start window is 1800 s and
 # the ask 4 cores, measured: a 4-core run took 899 s and started within 11 min, where a 6-core
 # one hadn't started in 25 (PR #66's, 31 Oct 2026: the host's console cap gives the fleet 8 of its
@@ -105,13 +106,17 @@ deadline=""
 case $mode in
   push)
     cores=${NRESE_GATE_CORES:-8} ram=${NRESE_GATE_RAM_GB:-12} est=${NRESE_GATE_EST_MIN:-40}
-    # A gate withdrawn from the fleet's queue loses its place there: four hours for its start, five in
-    # all. At a terminal someone waits: the limits above.
-    [ -t 2 ] || { start_s=${NRESE_GATE_START_S:-14400} max_s=${NRESE_GATE_MAX_S:-18000}; } ;;
+    # A gate withdrawn from the fleet's queue loses its place there: a day for its start and two hours more in
+    # all (four hours were too few on 24 Dec 2026). A follower that ends sooner leaves the job, and the next call
+    # takes it up. At a terminal someone waits: the limits above.
+    [ -t 2 ] || { start_s=${NRESE_GATE_START_S:-86400} max_s=${NRESE_GATE_MAX_S:-93600} fleet_leave=1; } ;;
   quick)
-    # Measured (24 Dec 2026, fifteen runs, one of every crate's tests): at most 5.8 GB resident.
-    cores=${NRESE_GATE_CORES:-8} ram=${NRESE_GATE_RAM_GB:-8} est=${NRESE_GATE_EST_MIN:-25}
-    [ -t 2 ] || { start_s=${NRESE_GATE_START_S:-14400} max_s=${NRESE_GATE_MAX_S:-18000}; }  # as push's
+    # One ask for every package, set here alone, as the fleet's queue goes by what jobs ask. Measured (24 Dec 2026,
+    # 28 runs, one of every crate's tests): at most 6.1 GB resident, 0.7 to 5.4 cores on average.
+    cores=4 ram=8 est=${NRESE_GATE_EST_MIN:-25}
+    [ -z "${NRESE_GATE_CORES:-}${NRESE_GATE_RAM_GB:-}" ] \
+      || fleet_say "quick asks $cores cores and $ram GB, as measured: NRESE_GATE_CORES and NRESE_GATE_RAM_GB don't change it"
+    [ -t 2 ] || { start_s=${NRESE_GATE_START_S:-86400} max_s=${NRESE_GATE_MAX_S:-93600} fleet_leave=1; }  # as push's
     reason="the quick check of a package before it is filed (scripts/check.sh quick); it lands nothing" ;;
   nightly)
     # Measured (24 Dec 2026, 8 cores, a warm target): 2,979 s whole, the tests 752 s, the seeds steps 960 s, the
@@ -178,6 +183,7 @@ own=$(printf -- '-%06d' $$)
 start_deadline=$(awk -v s="$start_s" -v m="$max_s" -v e="$est" \
   'BEGIN { l = m - e * 60; if (l < s) l = s; l /= 60; if (l < 1) l = 1; print int(l) + (l > int(l)) }')
 [ "$mode" != nightly ] || fresh=1
+[ -z "$fresh" ] || fleet_leave=""  # the next forced call takes no job up: an ended follower's goes with it
 
 # take_up: the newest job noted for this gate as this call's (sets fleet_id, mine, ran_on, rechecks), if
 # it is one to follow (above).

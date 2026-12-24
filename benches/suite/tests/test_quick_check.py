@@ -72,12 +72,16 @@ class QuickOnTheFleet(fixture.Repo):
 
     def test_it_is_a_quick_job_of_the_gate_kind_and_never_a_merge_gate(self):
         # Spec (design §3, §7; sizes of 24 Dec 2026): kind owlrs.gate, est_min 25, no step deadline (the wait for
-        # its lane's lock would count) and, off a terminal, push's window and limit; it lands
-        # nothing, so no merge-gate class whatever ref the caller names.
+        # its lane's lock would count) and, off a terminal, push's window and limit: a day, as a check withdrawn from the
+        # queue starts again at its end (24 Dec 2026: two lost four hours each); it lands
+        # nothing, so no merge-gate class whatever ref the caller names. Its ask is the measured one, whatever
+        # size the caller names: the queue goes by what jobs ask.
         tip = self.commit("a.txt", "a changed\n")
         self.fleet("done", self.tree(tip), ["a.txt"], tier="quick")
-        done = self.quick(NRESE_PUSH_REF="refs/heads/refactor/engine-v2", NRESE_GATE_START_S="")
-        self.assertIn("a start within 14400 s, a verdict within 18000 s", done.stderr, "SPEC quick-job")
+        done = self.quick(NRESE_PUSH_REF="refs/heads/refactor/engine-v2", NRESE_GATE_START_S="",
+                          NRESE_GATE_CORES="8", NRESE_GATE_RAM_GB="12")
+        self.assertIn("a start within 86400 s, a verdict within 93600 s", done.stderr, "SPEC quick-job")
+        self.assertIn("NRESE_GATE_CORES and NRESE_GATE_RAM_GB don't change it", done.stderr, "SPEC quick-job: the caller isn't told")
         # A head without the line as it stands is told that this isn't the check to file it with.
         self.git(self.repo, "update-ref", "refs/remotes/origin/refactor/engine-v2",
                  self.git(self.repo, "commit-tree", f"{self.base}^{{tree}}", "-p", self.base, "-m", "the line"))
@@ -85,8 +89,9 @@ class QuickOnTheFleet(fixture.Repo):
                          "SPEC quick-line-merged")
         job = (self.fake / "job-0.toml").read_text()
         got = {line for line in job.splitlines() if line.startswith(("kind", "est_min", "step_deadline_min",
-                                                                      "priority_class"))}
-        self.assertEqual(got, {'kind = "owlrs.gate"', "est_min = 25"}, "SPEC quick-job")
+                                                                      "start_deadline_min", "priority_class", "cores", "ram_gb"))}
+        self.assertEqual(got, {'kind = "owlrs.gate"', "est_min = 25", "start_deadline_min = 1535", "cores = 4", "ram_gb = 8"},
+                         "SPEC quick-job")
 
     def test_a_pass_is_its_tiers_by_tree_and_never_opens_a_push(self):
         # Spec (design §3, §6): a verified quick pass is recorded under tier quick, keyed as push's
