@@ -2701,7 +2701,7 @@ const NODE_JOINS: [&str; 2] = [CHAIN, "SELECT ?b { ?b :next ?c . ?b :next ?d }"]
 /// No literal is a subject, so a join there compares no data value, whoever reads. Spec: under
 /// `owl2-rl` with the rewriting on, a reader of some graphs is told `complete` of each of
 /// [`NODE_JOINS`]. Under `owl2-ql` such a reader is told `sound-only` at best, and under compact
-/// equality, whose view shows them no inferences (config-reference, `reasoner.equality`),
+/// equality, which shows them no inferences (config-reference, "Graph-level access control"),
 /// `not-certified`. None is told that literal evidence could not be checked.
 #[test]
 fn a_reader_of_some_graphs_is_told_complete_of_a_join_of_nodes() {
