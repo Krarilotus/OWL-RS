@@ -410,6 +410,46 @@ cap_gb = 4
 systems = ["rdf4j:plain", "oxigraph:plain", "jena:plain"]
 home_turf = "rdf4j"
 
+# A commit on a store on disk, and the same commits in memory. Every process makes the store it commits to, so no
+# build ever opens another's. `disk.proof` (perf_lab disk.rs): on disk each single commit synced its log, on a file
+# system that a disk keeps, and the files hold the store; in memory no commit synced anything. The disk's row is the
+# last: a sweep's headline is its last row's.
+[[case]]
+name = "commits-disk"
+area = "maintenance"
+what = "4,000 commits of three statements, first added, then removed, by one writer: in memory, and on a store on disk, which syncs its log at each commit. A commit on disk can't be faster than the disk's own sync (disk.probe_p50_ms: as many bytes appended and synced), so the figure to read is what stands above it. The probe runs right after the commits, so the disk must be quiet, and only runs on the same one compare"
+semantics = "none"
+data = "churn people=200000 changes=2000"
+fresh_scratch = true
+args = ["--commits", "{data}.commits.ru", "--disk-proof"]
+sweep = [[], ["--store", "{scratch}/store"]]
+queries = ""
+metric = "commits.p50_ms"
+check = { "commits.commits" = "expect.commits", "commits.checkpoints" = 0, "disk.proof" = "held" }
+pinned = "commits.checkpoints: the commits log far less than the 256 MiB that ask for one"
+route = {}
+cap_gb = 6
+systems = []
+est_min = 2
+
+[[case]]
+name = "commits-disk-rdfs"
+area = "maintenance"
+what = "commits-disk with an RDFS closure that each commit maintains. Beside it, what a small file replaced durably at each commit would add (disk.marker_write_ms, and disk.marker_write_many_ms in a directory of 10,000 files): the lower bound of that price, the disk's part and not a real change's"
+semantics = "rdfs"
+data = "churn people=200000 changes=2000"
+fresh_scratch = true
+args = ["--reason", "rdfs", "--commits", "{data}.commits.ru", "--disk-proof"]
+sweep = [[], ["--store", "{scratch}/store"]]
+queries = ""
+metric = "commits.p50_ms"
+check = { "commits.commits" = "expect.commits", "commits.checkpoints" = 0, "closure_after_commits.equal" = "true", "disk.proof" = "held" }
+pinned = "commits.checkpoints: as commits-disk"
+route = { "commits.incremental" = "== true" }
+cap_gb = 6
+systems = []
+est_min = 2
+
 [[case]]
 name = "commits-large-schema"
 area = "maintenance"
