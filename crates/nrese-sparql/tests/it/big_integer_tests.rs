@@ -710,6 +710,125 @@ fn inline_subtype_ties_per_group_and_beside_other_aggregates() {
     );
 }
 
+/// SPARQL 1.1 §18.5.1.5-6: MIN and MAX are the first and the last term of ORDER BY, wherever in
+/// the rows one literal of another datatype stands among integers, equal to the least of them in
+/// value or past 64 bits: in one group and in three; and in the middle of more rows than one
+/// parallel part has, there without the reference, which takes seconds a query.
+#[test]
+fn one_other_literal_among_integers_is_an_extreme_wherever_it_stands() {
+    let others = [
+        ("byte", "5", "byte"),
+        ("short", "5", "unsignedShort"),
+        ("decimal", "5.0", "decimal"),
+        ("above", "99999999999999999999", "integer"),
+        ("below", "-99999999999999999999", "integer"),
+    ];
+    let few = [("first", 0), ("middle", 15), ("last", 29)];
+    for (rows, others, places) in [
+        (30, &others[..], &few[..]),
+        (20_001, &others[..3], &[("middle", 10_000)][..]),
+    ] {
+        let mut triples = Vec::new();
+        for i in 0..rows {
+            let s = node(&format!("s{i:05}"));
+            triples.push((s.clone(), node("g"), node(&format!("g{}", i % 3)).into()));
+            for &(name, lexical, datatype) in others {
+                for &(at, place) in places {
+                    let value = match i == place {
+                        true => typed(lexical, datatype),
+                        false => typed(&(5 + i % 4).to_string(), "integer"),
+                    };
+                    triples.push((s.clone(), node(&format!("{name}-{at}")), value.into()));
+                }
+            }
+            if i % 10 == 0 {
+                triples.push((s, node("some"), typed("5", "integer").into()));
+            }
+        }
+        let engine = load(triples);
+        let snapshot = engine.snapshot();
+        let run = |query: &str| {
+            if rows == 30 {
+                return run_both(&snapshot, query, &QueryOptions::default(), true);
+            }
+            let query = SparqlParser::new().parse_query(&format!("{PREFIX}{query}"));
+            let options = QueryOptions::default();
+            collect_rows(evaluate_query(&snapshot, &query.unwrap(), &options).unwrap())
+        };
+        for (name, ..) in others {
+            for (at, _) in places {
+                let body = format!("?s :g ?g ; :{name}-{at} ?v");
+                let one = |select: &str, end: &str| {
+                    single_term(run(&format!("SELECT {select} {{ {body} }} {end}")))
+                };
+                for (of, order) in [("MIN", "?v"), ("MAX", "DESC(?v)")] {
+                    assert_eq!(
+                        one(&format!("({of}(?v) AS ?m)"), ""),
+                        one("?v", &format!("ORDER BY {order} LIMIT 1")),
+                        "{of} of {name}, {at}, {rows} rows"
+                    );
+                    run(&format!(
+                        "SELECT ?g ({of}(?v) AS ?m) {{ {body} }} GROUP BY ?g ORDER BY ?g"
+                    ));
+                }
+            }
+        }
+        // Unbound values in every group.
+        run(
+            "SELECT ?g (MIN(?v) AS ?m) { ?s :g ?g OPTIONAL { ?s :some ?v } } GROUP BY ?g ORDER BY ?g",
+        );
+    }
+}
+
+/// SPARQL 1.1 §15.1 with `<` over integers: ORDER BY takes them exactly, where their doubles are
+/// equal and at both ends of 64 bits, among numbers of other types and values of other kinds; the
+/// same whether a value is stored or computed, for a whole order and for its first rows.
+#[test]
+fn integers_are_ordered_exactly_among_values_of_every_kind() {
+    let ascending = [
+        ("NaN", "double"),
+        ("-INF", "double"),
+        ("-9223372036854775809", "integer"),
+        ("-9223372036854775808", "integer"),
+        ("-9223372036854775807", "integer"),
+        ("-9007199254740993", "integer"),
+        ("-9007199254740992", "integer"),
+        ("-1", "integer"),
+        ("2", "integer"),
+        ("2.5", "decimal"),
+        ("3", "integer"),
+        ("9007199254740992", "integer"),
+        ("9007199254740992.5", "decimal"),
+        ("9007199254740993", "integer"),
+        ("9223372036854775806", "integer"),
+        ("9223372036854775807", "integer"),
+        ("9223372036854775808", "integer"),
+        ("1e300", "double"),
+        ("true", "boolean"),
+        ("text", "string"),
+        ("2000-01-01", "date"),
+    ]
+    .map(|(lexical, datatype)| Term::from(typed(lexical, datatype)));
+    // Stored in another order than theirs.
+    let engine = load((0..ascending.len()).map(|i| {
+        let i = i * 8 % ascending.len();
+        (node(&format!("s{i}")), node("v"), ascending[i].clone())
+    }));
+    let snapshot = engine.snapshot();
+    let descending: Vec<Term> = ascending.iter().rev().cloned().collect();
+    for key in ["?v", "IF(BOUND(?s), ?v, 0)"] {
+        for (order, expected) in [("ASC", &ascending[..]), ("DESC", &descending)] {
+            for limit in [ascending.len(), 5, 12] {
+                let query =
+                    format!("SELECT ?v {{ ?s :v ?v }} ORDER BY {order}({key}) LIMIT {limit}");
+                let rows = run_both(&snapshot, &query, &QueryOptions::default(), true);
+                let terms: Vec<Term> = rows.into_iter().filter_map(|mut r| r.remove(0)).collect();
+                assert_eq!(terms, expected[..limit], "{query}");
+            }
+        }
+    }
+}
+
 /// A replayed log record carries its object id as it was written, and an id of an inline
 /// derived integer may hold a datatype code no datatype has. MIN and MAX over a column with
 /// such an id and plain integers answer, by value, without a panic.
