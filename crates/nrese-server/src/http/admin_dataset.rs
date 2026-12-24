@@ -256,7 +256,8 @@ mod tests {
     use nrese_store::DatasetBackupFormat;
 
     use super::parse_restore_format;
-    use crate::repositories::{CatalogError, RepositorySettings};
+    use crate::repositories::CatalogError;
+    use crate::repository_config::RepositorySettings;
     use crate::state::AppState;
 
     pub(super) type Stop = Box<dyn FnOnce() + Send>;
@@ -275,15 +276,17 @@ mod tests {
         }
     }
 
-    /// The server's state over `config`, without reasoning.
+    /// The state of a started server over `config`, without reasoning.
     fn serving(config: nrese_store::StoreConfig) -> AppState {
-        AppState::new(
+        let state = AppState::new(
             nrese_store::StoreService::new(config).expect("the store opens"),
             nrese_reasoner::ReasonerService::new(nrese_reasoner::ReasonerConfig::default()),
             crate::policy::PolicyConfig::default(),
             crate::ai::AiSuggestionService::disabled(),
             crate::runtime_posture::DeploymentPosture::OpenWorkbench,
-        )
+        );
+        state.mark_ready();
+        state
     }
 
     /// The status and body of an image request for `films`, which has found the repository.
