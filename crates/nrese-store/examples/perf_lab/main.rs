@@ -1403,8 +1403,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// An error if `loaded` quarantined statements it couldn't read: a measurement over input
 /// that wasn't read is none. The lab loads as the store does by default (quarantine), and
 /// stops after such a load (D16-546: N-Quads named `.nt` "loaded 0 quads", no error).
+/// The lab is also built over older releases: only fields that v1.5.0 has.
 fn all_read(loaded: &nrese_store::BulkLoadReport) -> Result<(), Box<dyn std::error::Error>> {
-    if loaded.quarantined_records == 0 {
+    if loaded.quarantined == 0 {
         return Ok(());
     }
     let first: String = loaded
@@ -1412,7 +1413,12 @@ fn all_read(loaded: &nrese_store::BulkLoadReport) -> Result<(), Box<dyn std::err
         .iter()
         .map(|example| format!("\n  {}:{}: {}", example.file, example.line, example.reason))
         .collect();
-    Err(format!("{}, the first:{first}", loaded.lost()).into())
+    Err(format!(
+        "the load could not read {} statements or more (load {}), the first:{first}",
+        loaded.quarantined,
+        loaded.load.as_deref().unwrap_or_default()
+    )
+    .into())
 }
 
 fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error>> {
