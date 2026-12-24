@@ -33,7 +33,9 @@ use rayon::prelude::*;
 
 use crate::error::{StoreError, StoreResult};
 use crate::graph_store::GraphTarget;
-use crate::quarantine::{Collector, InvalidStatements, LoadFile, Quarantine, QuarantinedStatement};
+use crate::quarantine::{
+    Collector, FileVersion, InvalidStatements, LoadFile, Quarantine, QuarantinedStatement,
+};
 use crate::rdf_io::file_base_iri;
 use crate::repairs::{Repaired, Repairs};
 use crate::{Publication, RecordPublication, WriteEffect};
@@ -81,8 +83,12 @@ pub struct BulkLoadReport {
     /// store, what it held.
     pub quad_count: u64,
     pub repaired: Repaired,
-    /// Statements quarantined for syntax errors ([`crate::quarantine`]).
+    /// Statements lost to syntax errors, all that an element or statement skipped for one held
+    /// ([`crate::quarantine`]); `quarantined_at_least`: there may be more.
     pub quarantined: u64,
+    pub quarantined_at_least: bool,
+    /// The quarantine's records that hold them.
+    pub quarantined_records: u64,
     /// The load's id in the quarantine, if it quarantined any.
     pub load: Option<String>,
     /// The first of them in the files' order (at most [`crate::quarantine::EXAMPLES`]).
@@ -96,9 +102,17 @@ struct Skipping<'c, 'q> {
     collector: &'c Collector<'q>,
     /// The file's place in the load.
     file: usize,
+    /// The file as its parser opened it.
+    version: Option<FileVersion>,
 }
 
 impl Skipping<'_, '_> {
+    /// This for a parser that reads `file` and hasn't begun.
+    fn reading(self, file: Option<&File>) -> Self {
+        let version = file.and_then(|file| FileVersion::of(file.metadata()));
+        Self { version, ..self }
+    }
+
     /// `Ok` (quarantined) for a syntax error the parser reads on after, the error otherwise:
     /// skipping one that ends its document would load its first part as the whole. A triple
     /// term nested past the reader's limit is the bound's refusal, not a statement to skip.
@@ -108,7 +122,7 @@ impl Skipping<'_, '_> {
             RdfParseError::Syntax(syntax) if syntax.term_too_deep().is_some() => {
                 Err(RdfParseError::Syntax(syntax).into())
             }
-            RdfParseError::Syntax(syntax) => self.collector.add(self.file, &syntax),
+            RdfParseError::Syntax(syntax) => self.collector.add(self.file, self.version, &syntax),
             error => Err(error.into()),
         }
     }
@@ -286,9 +300,11 @@ pub(crate) fn bulk_load(
         if progress.is_cancelled() {
             return Err(StoreError::LoadCancelled);
         }
-        let skipping = collector
-            .as_ref()
-            .map(|collector| Skipping { collector, file });
+        let skipping = collector.as_ref().map(|collector| Skipping {
+            collector,
+            file,
+            version: None,
+        });
         let set = |parser| {
             let name = source.path.display().to_string();
             let parser = repairs.of(parser, request.replace, &name);
@@ -341,7 +357,9 @@ pub(crate) fn bulk_load(
         .unwrap_or_default();
     if quarantined.count > 0 {
         tracing::warn!(
-            count = quarantined.count,
+            records = quarantined.count,
+            statements = quarantined.lost.0,
+            at_least = quarantined.lost.1,
             load = quarantined.load.as_deref().unwrap_or_default(),
             "the load quarantined statements it couldn't read"
         );
@@ -358,11 +376,30 @@ pub(crate) fn bulk_load(
         },
         quad_count,
         repaired,
-        quarantined: quarantined.count,
+        quarantined: quarantined.lost.0,
+        quarantined_at_least: quarantined.lost.1,
+        quarantined_records: quarantined.count,
         load: quarantined.load,
         examples: quarantined.examples,
         elapsed: started.elapsed(),
     })
+}
+
+impl BulkLoadReport {
+    /// What the load lost, in words.
+    pub fn lost(&self) -> String {
+        let at_least = if self.quarantined_at_least {
+            "at least "
+        } else {
+            ""
+        };
+        format!(
+            "{at_least}{} statements could not be read, in {} quarantined records (load {})",
+            self.quarantined,
+            self.quarantined_records,
+            self.load.as_deref().unwrap_or_default()
+        )
+    }
 }
 
 struct Source<'a> {
@@ -419,6 +456,8 @@ impl<'a> Source<'a> {
                     .enumerate()
                     .map(|(i, chunk)| {
                         let chunk_number = first + i as u32;
+                        let file = chunk.reader().map(|part| part.get_ref().get_ref());
+                        let skipping = skipping.map(|skipping| skipping.reading(file));
                         feed(load, chunk_number, chunk, blank_nodes, skipping)
                     })
                     .sum()
@@ -431,7 +470,9 @@ impl<'a> Source<'a> {
                     true => parser,
                     false => parser.with_default_graph(graph.clone()),
                 };
-                let quads = set(parser).for_reader(BufReader::new(File::open(self.path)?));
+                let file = File::open(self.path)?;
+                let skipping = skipping.map(|skipping| skipping.reading(Some(&file)));
+                let quads = set(parser).for_reader(BufReader::new(file));
                 // Parse here, intern on the pool; one chunk, its batches in order.
                 let chunk = *next_chunk;
                 *next_chunk += 1;
@@ -441,7 +482,7 @@ impl<'a> Source<'a> {
                     let mut terms = TripleTerms::default();
                     let (mut parsed, mut number, mut bytes) = (0, 0, 0);
                     for quad in quads {
-                        let quad = match (quad, skipping) {
+                        let quad = match (quad, &skipping) {
                             (Ok(quad), _) => quad,
                             // An earlier statement's refusal stops the load before this one
                             // counts.
@@ -514,7 +555,7 @@ fn feed(
     let mut terms = TripleTerms::default();
     let (mut parsed, mut number, mut bytes) = (0, 0, 0);
     for quad in quads {
-        let quad = match (quad, skipping) {
+        let quad = match (quad, &skipping) {
             (Ok(quad), _) => quad,
             // An earlier statement's refusal stops the load before this one counts.
             (Err(error), Some(skipping)) => {

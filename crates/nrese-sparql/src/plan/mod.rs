@@ -377,12 +377,16 @@ fn parts(scans: Vec<Plan>, others: &[Plan], split: bool) -> Vec<Plan> {
     if scans.is_empty() {
         return Vec::new();
     }
-    let key = |term: &TermPattern| {
-        matches!(term, TermPattern::Variable(_) | TermPattern::BlankNode(_))
-            .then(|| term.to_string())
-    };
+    /// A variable or a blank node, by its name.
+    fn key(term: &TermPattern) -> Option<(bool, &str)> {
+        match term {
+            TermPattern::Variable(v) => Some((true, v.as_str())),
+            TermPattern::BlankNode(b) => Some((false, b.as_str())),
+            _ => None,
+        }
+    }
     // Only a path between two variables or blank nodes can link two sets.
-    let paths: Vec<(String, String)> = (others.iter())
+    let paths: Vec<_> = (others.iter())
         .filter_map(|other| match other {
             Plan::Path {
                 subject, object, ..
@@ -390,17 +394,17 @@ fn parts(scans: Vec<Plan>, others: &[Plan], split: bool) -> Vec<Plan> {
             _ => None,
         })
         .collect();
-    if !split || paths.is_empty() {
+    if !split || paths.is_empty() || scans.len() < 2 {
         return vec![Plan::Join(scans)];
     }
     let mut triple_term = false;
-    let keys: Vec<Vec<String>> = (scans.iter())
+    let keys: Vec<Vec<(bool, &str)>> = (scans.iter())
         .map(|scan| match scan {
             Plan::Scan(t) => {
                 let terms = [&t.subject, &t.object];
                 triple_term |= terms.iter().any(|t| matches!(t, TermPattern::Triple(_)));
                 let predicate = match &t.predicate {
-                    NamedNodePattern::Variable(v) => key(&TermPattern::Variable(v.clone())),
+                    NamedNodePattern::Variable(v) => Some((true, v.as_str())),
                     NamedNodePattern::NamedNode(_) => None,
                 };
                 terms.into_iter().filter_map(key).chain(predicate).collect()
@@ -410,7 +414,10 @@ fn parts(scans: Vec<Plan>, others: &[Plan], split: bool) -> Vec<Plan> {
         .collect();
     // Each scan's part: the first scan it reaches through shared keys.
     let part = components(keys.iter().map(Vec::as_slice));
-    let part_of: HashMap<&String, usize> = (keys.iter().zip(&part))
+    if part.iter().all(|&p| p == 0) {
+        return vec![Plan::Join(scans)];
+    }
+    let part_of: HashMap<_, usize> = (keys.iter().zip(&part))
         .flat_map(|(keys, &p)| keys.iter().map(move |k| (k, p)))
         .collect();
     let linked = paths

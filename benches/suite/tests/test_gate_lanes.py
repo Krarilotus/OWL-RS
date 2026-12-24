@@ -111,7 +111,11 @@ class Lanes(quick.GateHost):
 
     def setUp(self):
         super().setUp()
-        self.lanes = {"push": self.cache, "quick": self.cache / "quick"}
+        self.lanes = {"quick-2": self.cache / "quick-2", "quick": self.cache / "quick", "push": self.cache}
+        (self.stubs / "df").write_text('#!/bin/sh\nprintf "head\\n/dev/x 1 1 %s 1%% /\\n" $((${FREE_GB:-500} * 1048576))\n')
+        (self.stubs / "du").write_text('#!/bin/sh\ncase "$2" in */quick-2/target-quick-1.98.1) echo "$((${HELD_GB:-0} * 1048576)) $2" ;; esac\n')
+        for name in ("df", "du"):
+            (self.stubs / name).chmod(0o755)
         (self.stubs / "rustup").write_text(  # HOLD_SETUP: a gate held while it readies its tools, until killed
             '#!/bin/sh\n[ -n "${HOLD_SETUP:-}" ] || exit 0\n: > "$HOLD_SETUP"\nexec sleep 30\n')
         cargo = (self.stubs / "cargo").read_text()
@@ -157,18 +161,20 @@ class Lanes(quick.GateHost):
     def ran(self, name, mode):
         """The lane every entry of the gate NAME lay in, and all it saw."""
         saw = dict(line.split("=", 1) for line in (self.root / f"{name}-{mode}").read_text().splitlines())
-        lanes = {"quick" if Path(saw[k]).resolve().is_relative_to(self.lanes["quick"].resolve()) else "push"
+        lanes = {next(lane for lane, home in self.lanes.items() if Path(saw[k]).resolve().is_relative_to(home.resolve()))
                  for k in ("target", "wt", "files", "python")}
         return " and ".join(sorted(lanes)), saw
 
     def test_a_gate_whose_lane_is_taken_borrows_the_other_only_when_told_and_free(self):
         # Spec (23 Dec 2026, "The lane"): told so (NRESE_GATE_BORROW), a push gate and a quick check run in
         # the other's lane, all they write in it, and their record says so. Not told, or with both lanes
-        # taken, they wait for their own, as today, and so does the nightly run, told or not.
+        # taken, they wait for their own, as today, and so does the nightly run, told or not. A quick check
+        # has a second lane of its own, which it takes first, told or not, and no other gate ever does.
         for mode, borrow, taken, lane in (
-                ("push", "", ["push"], "push"), ("quick", "", ["quick"], "quick"), ("nightly", "1", ["push"], "push"),
+                ("push", "", ["push"], "push"), ("quick", "", ["quick"], "quick-2"), ("nightly", "1", ["push"], "push"),
+                ("quick", "", ["quick", "quick-2"], "quick"), ("quick", "1", ["quick"], "quick-2"),
                 ("push", "1", ["push", "quick"], "push"), ("push", "1", ["push"], "quick"),
-                ("quick", "1", ["quick"], "push")):
+                ("quick", "1", ["quick", "quick-2"], "push")):
             with self.subTest(mode=mode, borrow=borrow, taken=taken):
                 releases = [self.locked(self.lanes[name] / "lock")[0] for name in taken]
                 job = self.gate("one", mode, NRESE_GATE_BORROW=borrow)
@@ -180,9 +186,37 @@ class Lanes(quick.GateHost):
                     releases[0]()
                 self.assertEqual(self.ended(job), 0, f"SPEC lane-borrowed\n{self.log()}")
                 self.assertEqual((self.ran("one", mode)[0], self.record()["lane"]),
-                                 (lane, None if lane == taken[0] else "borrowed"), "SPEC lane-borrowed")
+                                 (lane, None if lane.startswith(mode) or lane == taken[0] else "borrowed"), "SPEC lane-borrowed")
                 for release in releases:
                     release()
+
+    def test_a_check_in_the_second_quick_lane_keeps_it_to_its_end(self):
+        # Spec (24 Dec 2026, a reader: its lock went when the tools' was taken, and a third check changed the tree under
+        # it): while a check works there no other gets that lane's lock; once it has ended, one does.
+        self.locked(self.lanes["quick"] / "lock")
+        second = self.gate("second", "quick", hold=True)
+        probe = ["flock", "-n", str(self.lanes["quick-2"] / "lock"), "true"]
+        during = subprocess.run(probe).returncode
+        (self.root / "second-hold.go").touch()
+        self.assertEqual((self.ended(second), self.ran("second", "quick")[0]), (0, "quick-2"), self.log())
+        self.assertEqual((during, subprocess.run(probe).returncode), (1, 0), "SPEC second-lane-held")
+
+    def test_the_second_quick_lane_is_used_only_where_the_disk_has_room(self):
+        # Spec (24 Dec 2026): its build grows to 40 GB and a build refuses to run with less than 20 GB free. With less
+        # than 60 a check waits for the first lane; with 60 it makes a second where none is. What this toolchain's build
+        # there holds already counts as room, or the build itself would shut the lane; never the 20.
+        release, _ = self.locked(self.lanes["quick"] / "lock")
+        waits = self.gate("low", "quick", FREE_GB="59")
+        self.assertIsNone(self.ended(waits, 2), f"SPEC lane-room\n{self.log()}")
+        self.assertEqual(self.ended(self.gate("built", "quick", FREE_GB="25", HELD_GB="35")), 0, self.log())
+        self.assertEqual(self.ran("built", "quick")[0], "quick-2", "SPEC lane-room")
+        self.assertIsNone(self.ended(self.gate("full", "quick", FREE_GB="19", HELD_GB="45"), 2), f"SPEC lane-room\n{self.log()}")
+        shutil.rmtree(self.lanes["quick-2"])
+        self.gate("room", "quick", FREE_GB="60")
+        self.assertTrue(self.appeared(self.lanes["quick-2"] / "lock"), f"SPEC lane-room\n{self.log()}")
+        release()
+        self.assertEqual(self.ended(waits), 0)
+        self.assertEqual(self.ran("low", "quick")[0], "quick", "SPEC lane-room")
 
     def test_no_gate_changes_what_another_runs_with(self):
         # Spec (hole 1): a push that changes the console runs in the borrowed lane; meanwhile the push lane's

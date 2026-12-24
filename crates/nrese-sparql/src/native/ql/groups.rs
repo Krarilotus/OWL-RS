@@ -23,8 +23,10 @@ pub(crate) fn gathered(
     pattern: &GraphPattern,
     returned: Option<&[Variable]>,
 ) -> Option<GraphPattern> {
-    holds(pattern).2.then_some(())?;
-    let open = &opened(pattern);
+    let (_, outside, blanks) = holds(pattern);
+    (blanks > 1).then_some(())?;
+    let open = outside.then(|| opened(pattern));
+    let open = &open.unwrap_or_default();
     let labels: HashSet<Variable> = (shared_blanks(pattern, open).0.iter())
         .map(internal::blank_variable)
         .collect();
@@ -347,26 +349,34 @@ pub(super) fn plain(t: &TriplePattern) -> bool {
         if super::search::names_search(p.as_str()))
 }
 
-/// Whether `pattern` holds a search, a predicate a value could make one, and a blank node: all this
-/// module is for. Most queries hold none, and are spared its work.
-pub(super) fn holds(pattern: &GraphPattern) -> (bool, bool, bool) {
-    let (mut search, mut variable, mut blank) = (false, false, false);
+/// Whether `pattern` holds a search, whether a value from outside could make or unmake one
+/// ([`opened`]), and how many of its nodes hold a blank node: all this module is for. Most queries
+/// hold none, and are spared its work.
+pub(super) fn holds(pattern: &GraphPattern) -> (bool, bool, usize) {
+    let (mut search, mut variable, mut outside, mut blanks) = (false, false, false, 0);
     let named = |t: &TermPattern| !matches!(t, TermPattern::BlankNode(_) | TermPattern::Triple(_));
     pattern.find(&mut |n| {
         match n {
-            Node::Pattern(GraphPattern::Bgp { patterns }) => patterns.iter().for_each(|t| {
-                search |= !plain(t);
-                variable |= matches!(t.predicate, NamedNodePattern::Variable(_));
-                blank |= !named(&t.subject) || !named(&t.object);
-            }),
+            Node::Pattern(GraphPattern::Bgp { patterns }) => {
+                patterns.iter().for_each(|t| {
+                    search |= !plain(t);
+                    variable |= matches!(t.predicate, NamedNodePattern::Variable(_));
+                });
+                let blank = |t: &TriplePattern| !named(&t.subject) || !named(&t.object);
+                blanks += usize::from(patterns.iter().any(blank));
+            }
             Node::Pattern(GraphPattern::Path {
                 subject, object, ..
-            }) => blank |= !named(subject) || !named(object),
+            }) => blanks += usize::from(!named(subject) || !named(object)),
+            Node::Pattern(GraphPattern::Lateral { .. })
+            | Node::Expression(Expression::Exists(_)) => {
+                outside = true;
+            }
             _ => {}
         }
         false
     });
-    (search, variable, blank)
+    (search, outside && (search || variable), blanks)
 }
 
 /// The triples of `pattern` that may be a search's or not by what a `LATERAL` or an `EXISTS` puts in
@@ -420,19 +430,25 @@ pub(super) fn opened(pattern: &GraphPattern) -> HashSet<TriplePattern> {
     open
 }
 
-/// Which of `patterns`' triples are free: no search takes them ([`super::search::taken`]), nor
+/// What the searches of a pattern take of it ([`super::search::taken`]).
+type Taken = (Vec<bool>, Vec<Variable>);
+
+/// Which of `patterns`' triples are free: no search takes them (`taken`, by place), nor
 /// could one, as `open` says ([`opened`]). A call without its word or list isn't either, which it
 /// could meet in another pattern, nor an option beside a search. Only a free triple may stand in
 /// another pattern of its group, and may have its blank nodes written as variables.
-pub(super) fn free(patterns: &[TriplePattern], open: &HashSet<TriplePattern>) -> Vec<bool> {
-    let own = super::search::taken(patterns).0;
+pub(super) fn free(
+    patterns: &[TriplePattern],
+    (own, _): &Taken,
+    open: &HashSet<TriplePattern>,
+) -> Vec<bool> {
     let none = !own.contains(&true);
     let call = |t: &TriplePattern| {
         matches!(&t.predicate, NamedNodePattern::NamedNode(p)
             if super::search::names_call(p.as_str()))
     };
     let free = (patterns.iter().zip(own))
-        .map(|(t, own)| !own && (plain(t) || none && !call(t)) && !open.contains(t));
+        .map(|(t, &own)| !own && (plain(t) || none && !call(t)) && !open.contains(t));
     free.collect()
 }
 
@@ -441,15 +457,16 @@ pub(super) fn free(patterns: &[TriplePattern], open: &HashSet<TriplePattern>) ->
 /// leaves unbound.
 pub(super) fn ends<'a>(
     patterns: &'a [TriplePattern],
+    taken: &Taken,
     open: &HashSet<TriplePattern>,
 ) -> Vec<(bool, &'a TermPattern)> {
-    let (own, bound) = super::search::taken(patterns);
+    let (own, bound) = taken;
     let binds = |end: &TermPattern| match end {
         TermPattern::BlankNode(b) => bound.contains(&internal::blank_variable(b)),
         _ => true,
     };
-    (patterns.iter().zip(own).zip(free(patterns, open)))
-        .map(|((t, own), free)| (t, own && !open.contains(t), free))
+    (patterns.iter().zip(own).zip(free(patterns, taken, open)))
+        .map(|((t, &own), free)| (t, own && !open.contains(t), free))
         .flat_map(|(t, own, free)| [&t.subject, &t.object].map(|end| (own, free, end)))
         .filter(|(own, _, end)| !own || binds(end))
         .map(|(_, free, end)| (free, end))
@@ -461,7 +478,8 @@ fn parted(
     patterns: Vec<TriplePattern>,
     open: &HashSet<TriplePattern>,
 ) -> (Vec<TriplePattern>, Vec<TriplePattern>) {
-    let mut free = free(&patterns, open).into_iter();
+    let taken = super::search::taken(&patterns);
+    let mut free = free(&patterns, &taken, open).into_iter();
     patterns
         .into_iter()
         .partition(|_| free.next() != Some(true))
@@ -485,15 +503,30 @@ pub(super) fn shared_blanks(
     pattern: &GraphPattern,
     open: &HashSet<TriplePattern>,
 ) -> (HashSet<BlankNode>, HashSet<BlankNode>) {
+    // With every end first, those a search keeps to itself too: where none is shared so, none is.
+    let all = shared_among(pattern, None);
+    match all.0.is_empty() && all.1.is_empty() {
+        true => all,
+        false => shared_among(pattern, Some(open)),
+    }
+}
+
+/// [`shared_blanks`] by the [`ends`] of the triples, or by all of theirs (`open`: `None`).
+fn shared_among(
+    pattern: &GraphPattern,
+    open: Option<&HashSet<TriplePattern>>,
+) -> (HashSet<BlankNode>, HashSet<BlankNode>) {
     let mut first: HashMap<BlankNode, usize> = HashMap::new();
     let mut shared = HashSet::new();
     let mut node = 0;
     pattern.find_local(|n| {
         let terms: Vec<&TermPattern> = match n {
-            Node::Pattern(GraphPattern::Bgp { patterns }) => ends(patterns, open)
-                .into_iter()
-                .map(|(_, end)| end)
-                .collect(),
+            Node::Pattern(GraphPattern::Bgp { patterns }) => match open {
+                Some(open) => (ends(patterns, &super::search::taken(patterns), open).into_iter())
+                    .map(|(_, end)| end)
+                    .collect(),
+                None => (patterns.iter().flat_map(|t| [&t.subject, &t.object])).collect(),
+            },
             Node::Pattern(GraphPattern::Path {
                 subject, object, ..
             }) => vec![subject, object],
@@ -514,7 +547,7 @@ pub(super) fn shared_blanks(
     }
     let mut variables = HashSet::new();
     pattern.on_used_variable(&mut |v| {
-        variables.insert(v.clone());
+        variables.extend(internal::is_variable(v).then(|| v.clone()));
     });
     let lowered = (first.into_keys())
         .filter(|b| variables.contains(&internal::blank_variable(b)))
@@ -559,7 +592,7 @@ pub(super) fn as_variables(
                 match p {
                     GraphPattern::Bgp { patterns } => {
                         // A search tells a blank node from a variable: its triples stay.
-                        let free = free(patterns, open);
+                        let free = free(patterns, &super::search::taken(patterns), open);
                         for (t, _) in patterns.iter_mut().zip(free).filter(|(_, free)| *free) {
                             term(&mut t.subject, shared);
                             term(&mut t.object, shared);
