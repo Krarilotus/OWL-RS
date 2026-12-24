@@ -221,20 +221,20 @@ pub struct OntologyData<A: ?Sized> {
     pub anonymous: BTreeSet<Term>,
     /// DL-safe rules (`crate::rules`; not OWL 2), each with a [`Diagnostic::Rule`].
     pub rules: Vec<crate::rules::Rule>,
-    /// The least ([`keep_least`]; from triples, else the first) of the restrictions
+    /// The least (`keep_least`; from triples, else the first) of the restrictions
     /// whose max cardinality (qualified or not; the only ones the RL
     /// rules read) isn't written as the RDF mapping writes it,
     /// `"n"^^xsd:nonNegativeInteger` with `n` canonical (`1`, not `01`; Turtle's `1` is an
     /// xsd:integer): read here by its value, but OWL 2 RL's rules (cls-maxc1/2,
     /// cls-maxqc1-4) name the mapping's literal, so they don't read it.
     pub noncanonical_cardinality: Option<Term>,
-    /// The least ([`keep_least`]) of the empty `owl:intersectionOf` or
+    /// The least (`keep_least`) of the empty `owl:intersectionOf` or
     /// `owl:unionOf` lists, `owl:Thing` or
     /// `owl:Nothing` (OWL 2 Mapping to RDF, Tables 15 and 18), which OWL 2 RL's rules don't
     /// read: they build no rule from it, so no clash from an instance of the empty union, and
     /// where a rule names `owl:Thing` they see a blank node.
     pub empty_list: Option<Term>,
-    /// The least ([`keep_least`]; from triples, else the first) of the data
+    /// The least (`keep_least`; from triples, else the first) of the data
     /// properties with a maximum written with a data range (`owl:onDataRange`,
     /// `rdfs:Literal` too), which OWL 2 RL's rules don't read: its range can't tell it from
     /// an unqualified maximum.
@@ -1410,7 +1410,7 @@ const SHACL_PROPERTIES: [&str; 78] = [
     "parameter", "optional", "labelTemplate", "validator", "nodeValidator", "propertyValidator",
 ];
 
-/// [`SHACL_PROPERTIES`]' IRIs.
+/// `SHACL_PROPERTIES`' IRIs.
 pub fn shacl_properties() -> impl Iterator<Item = String> {
     SHACL_PROPERTIES.iter().map(|name| format!("{SHACL}{name}"))
 }

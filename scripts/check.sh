@@ -38,8 +38,9 @@
 #                                  else HEAD) on its branch's files, from where it left origin's
 #                                  refactor/engine-v2 (else NRESE_PUSH_BASE), the crates by
 #                                  changed_crates as push. The push tier's own steps, fewer: fmt;
-#                                  where a crate changed, clippy on every target of the workspace
-#                                  and all their tests; the generated-views drift tests, always; one
+#                                  where a crate changed, clippy on every target of the workspace,
+#                                  the workspace's docs without a warning (a link to a private or
+#                                  missing item) and all their tests; the generated-views drift tests, always; one
 #                                  seed of their random tests (push's first); the state explorer's
 #                                  targets (scripts/lib/explorer-targets.txt); push's source scans,
 #                                  always; the guards that need
@@ -1140,6 +1141,8 @@ case "$mode" in
     # Changed crates that hold no test pass that step; a build or test failure fails it.
     if [ ${#changed[@]} -gt 0 ]; then
       step clippy "$guarded" clippy --locked --workspace --all-targets
+      # The whole workspace, as clippy: a link breaks in the crate that points at the changed one.
+      step docs "$guarded" doc --locked --workspace --no-deps
       w3c_data
       step test run_tests --empty none-there "${changed[@]}"
     fi
