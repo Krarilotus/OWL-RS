@@ -12,7 +12,7 @@ what it was to do (manifest `plans`: queries, timed executions, views, how answe
 4. both sides seen by the client that acknowledges at once (prompt.csv);
 5. answers captured, and that view's own prompt-answers.json has a verdict for every planned query on both sides;
 6. the side that leads has a usable time for each planned execution and a right answer to every planned query; the other may
-   have answered a query wrong, or have failed on it in every run, on record in its rows;
+   have failed or timed out on a query in every run, on record in its rows, but not have answered it wrong;
 7. no answer of either side that deviates, is unqualified, unchecked or missing.
 
 A pair without any plan whose attempts all ran whole (a record from before them, a rule engine's own times, a benchmark's
@@ -248,11 +248,13 @@ def missed(runs: list[Path], cells: dict[str, dict | None], rows: dict[str, list
     if plan["answers"] != "captured":
         return "answers checked by counts only"
     for who, own in rows.items():
-        # The leader is right on every query; the other may be wrong, or have failed where its rows say so.
+        # Both are right on every query, but that the other may have failed on one where its rows say so.
         whole, lost, strange = performed(own, plan, runs_asked)
-        right, failed = {*TIMED} | (set() if who == leader else {"wrong"}), {"incomplete", "unsupported"}
+        if differ := sorted(q for q in plan["queries"] if "wrong" in answered[who][q]):
+            return f"answers differ: {', '.join(differ[:6])} ({who})"
+        failed = {"incomplete", "unsupported"}
         short = sorted(strange | {q for q in plan["queries"] if not (found := answered[who][q]) or not (
-            q in whole and found <= right or who != leader and q in lost and found <= failed)})
+            q in whole and found <= {*TIMED} or who != leader and q in lost and found <= failed)})
         if short:
             return f"no lead without a checked answer and every time: {', '.join(short[:6])} ({who})"
     return ""
