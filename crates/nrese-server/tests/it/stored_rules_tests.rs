@@ -1,6 +1,7 @@
 //! A server that upgrades with rules an earlier version accepted: a GraphDB ruleset that names
 //! `"x"^^rdf:langString`, which no program set anew may (RDF 1.2 Concepts §3.3).
 
+use super::language_string_commands_tests::{assert_by_id, iri, log_format, untagged};
 use super::upgrade_tests::{Server, configure};
 
 const LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString";
@@ -103,5 +104,91 @@ async fn a_server_starts_with_the_rules_it_has_and_takes_no_new_ones()
         );
     }
     assert_eq!(warnings.len(), rules.len(), "{output}");
+    Ok(())
+}
+
+/// Spec: a server whose configured rules name such a literal converts neither the default repository
+/// nor one that names no reasoning of its own, whose rules are the server's. Both keep their values,
+/// their rules match them, and the log says at each start that they stay and why. A repository with
+/// reasoning of its own is converted. `query` leaves the store as the server does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_is_converted_unless_the_rules_in_effect_name_an_old_literal()
+-> Result<(), Box<dyn std::error::Error>> {
+    use nrese_engine::{Engine, EngineConfig};
+    use nrese_rdf::{GraphName, Literal, Quad, vocab::rdf};
+    let dir = tempfile::tempdir()?;
+    let data = dir.path().join("data");
+    let of = |id: &str| data.join("repositories").join(id);
+    let stores = [data.clone(), of("follows"), of("own")];
+    for store in &stores {
+        std::fs::create_dir_all(store)?;
+        let engine = Engine::open(store, EngineConfig::default())?;
+        let mut tx = engine.transaction();
+        for (subject, value) in [
+            ("a", untagged("x", rdf::LANG_STRING)),
+            ("b", Literal::new_simple_literal("x")),
+        ] {
+            let quad = Quad::new(iri(subject), iri("p"), value, GraphName::DefaultGraph);
+            assert!(assert_by_id(&mut tx, &quad));
+        }
+        tx.commit()?;
+    }
+    std::fs::write(
+        of("own").join("repository.json"),
+        r#"{"reasoning": "rdfs"}"#,
+    )?;
+    let rules = dir.path().join("server.pie");
+    let text = format!(
+        "Rules\n{{\nId: premise\n  s <urn:p> \"x\"^^<{LANG_STRING}>\n  ---\n  s <urn:is> s\n\n\
+         Id: constraint\n  s <urn:p> o [Constraint o != \"x\"^^<{LANG_STRING}>]\n  ---\n  \
+         s <urn:not> s\n}}\n"
+    );
+    std::fs::write(&rules, text)?;
+    let config = configure(dir.path(), &data)?;
+    let text = std::fs::read_to_string(&config)?;
+    let ours = "[reasoner]\nmode = \"owl2-rl\"\n";
+    assert!(text.contains(ours), "{text}");
+    let theirs = format!(
+        "[reasoner]\nmode = \"custom\"\nrules = \"{}\"\n",
+        rules.display().to_string().replace('\\', "/")
+    );
+    std::fs::write(&config, text.replace(ours, &theirs))?;
+    let expected = ["NRESEWL6", "NRESEWL6", "NRESEWL7"];
+    let formats = || stores.iter().map(|store| log_format(store));
+
+    let who = "SELECT ?s WHERE { ?s <urn:is> ?s FILTER NOT EXISTS { ?s <urn:not> ?s } }";
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_nrese-server"))
+        .current_dir(dir.path())
+        .env("NO_COLOR", "1")
+        .env("NRESE_STORE_MODE", "on-disk")
+        .env("NRESE_DATA_DIR", &data)
+        .env("NRESE_REASONING_MODE", "custom")
+        .env("NRESE_REASONING_RULES", &rules)
+        .args(["query", "--format", "tsv", who])
+        .output()?;
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(String::from_utf8(output.stdout)?, "?s\n<urn:a>\n");
+    assert_eq!(log_format(&data)?, "NRESEWL6");
+
+    for start in 0..2 {
+        let server = Server::start(&config).await?;
+        for id in ["nrese", "follows"] {
+            let answer = server.query(id, who).await?.concat();
+            assert!(
+                answer.contains("urn:a") && !answer.contains("urn:b"),
+                "{id}, start {start}: {answer}"
+            );
+        }
+        let output = server.output();
+        let stay: Vec<&str> = (output.lines())
+            .filter(|line| line.contains("1 values of the store in") && line.contains("stay"))
+            .collect();
+        assert_eq!(stay.len(), 2, "start {start}: {output}");
+        assert!(stay.iter().any(|line| line.contains("follows")), "{stay:?}");
+        drop(server);
+        let formats = formats().collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(formats, expected, "start {start}");
+    }
     Ok(())
 }

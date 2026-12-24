@@ -11,19 +11,19 @@ use nrese_engine::{Engine, EngineConfig, QuadPattern, ReadModel};
 use nrese_rdf::vocab::rdf;
 use nrese_rdf::{Datatype, GraphName, Literal, NamedNode, NamedNodeRef, Quad};
 
-fn iri(name: &str) -> NamedNode {
+pub(super) fn iri(name: &str) -> NamedNode {
     NamedNode::new_unchecked(format!("urn:{name}"))
 }
 
 /// `value` of a language datatype without its tag, as an earlier version stored it.
 #[allow(clippy::disallowed_methods)]
-fn untagged(value: &str, datatype: NamedNodeRef<'_>) -> Literal {
+pub(super) fn untagged(value: &str, datatype: NamedNodeRef<'_>) -> Literal {
     Literal::new_typed_literal(value, Datatype::stored(datatype.into_owned()))
 }
 
 /// Asserts `quad` by its terms' ids, unchecked: how a store comes to hold what no way of writing
 /// takes any more.
-fn assert_by_id(tx: &mut nrese_engine::Transaction<'_>, quad: &Quad) -> bool {
+pub(super) fn assert_by_id(tx: &mut nrese_engine::Transaction<'_>, quad: &Quad) -> bool {
     let encoded = nrese_engine::EncodedQuad {
         subject: tx.intern(quad.subject.as_ref().into()),
         predicate: tx.intern(quad.predicate.as_ref().into()),
@@ -49,7 +49,7 @@ fn held(data: &Path) -> Result<(u64, Vec<String>), Box<dyn std::error::Error>> {
 }
 
 /// The first bytes of the newest log file in `data`: the store's format.
-fn log_format(data: &Path) -> Result<String, Box<dyn std::error::Error>> {
+pub(super) fn log_format(data: &Path) -> Result<String, Box<dyn std::error::Error>> {
     let mut files = Vec::new();
     for file in std::fs::read_dir(data.join("wal"))? {
         files.push(file?.path());
