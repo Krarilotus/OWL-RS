@@ -1,6 +1,6 @@
 """The quick check (scripts/check.sh quick; scripts/lib/fleet-gate.sh and gate-job.sh, mode quick): a
-commit's mechanical faults found in minutes before its review, on the fleet only. It runs the push
-tier's own steps, fewer, on the crates push selects for the same branch; its pass is recorded under
+package's one job before it is filed, on the fleet only. It runs the push
+tier's own steps, fewer, and clippy over the workspace, on the crates push selects for the same branch; its pass is recorded under
 its own tier, by tree, and never opens a push.
 
 Run: python benches/suite/tests/isolation.py discover -s benches/suite/tests -p test_quick_check.py
@@ -71,15 +71,22 @@ class QuickOnTheFleet(fixture.Repo):
                          "SPEC quick-branch: quick wasn't told the branch's files against the line")
 
     def test_it_is_a_quick_job_of_the_gate_kind_and_never_a_merge_gate(self):
-        # Spec (design §3, §7): kind owlrs.gate, est_min 10, a 30-minute step deadline; it lands
+        # Spec (design §3, §7; sizes of 24 Dec 2026): kind owlrs.gate, est_min 25, no step deadline (the wait for
+        # its lane's lock would count) and, off a terminal, push's window and limit; it lands
         # nothing, so no merge-gate class whatever ref the caller names.
-        self.commit("a.txt", "a changed\n")
-        self.fleet("pending")
-        self.quick(NRESE_PUSH_REF="refs/heads/refactor/engine-v2")
+        tip = self.commit("a.txt", "a changed\n")
+        self.fleet("done", self.tree(tip), ["a.txt"], tier="quick")
+        done = self.quick(NRESE_PUSH_REF="refs/heads/refactor/engine-v2", NRESE_GATE_START_S="")
+        self.assertIn("a start within 14400 s, a verdict within 18000 s", done.stderr, "SPEC quick-job")
+        # A head without the line as it stands is told that this isn't the check to file it with.
+        self.git(self.repo, "update-ref", "refs/remotes/origin/refactor/engine-v2",
+                 self.git(self.repo, "commit-tree", f"{self.base}^{{tree}}", "-p", self.base, "-m", "the line"))
+        self.assertEqual(["isn't merged into" in said for said in (done.stdout, self.quick().stdout)], [False, True],
+                         "SPEC quick-line-merged")
         job = (self.fake / "job-0.toml").read_text()
         got = {line for line in job.splitlines() if line.startswith(("kind", "est_min", "step_deadline_min",
                                                                       "priority_class"))}
-        self.assertEqual(got, {'kind = "owlrs.gate"', "est_min = 10", "step_deadline_min = 30"}, "SPEC quick-job")
+        self.assertEqual(got, {'kind = "owlrs.gate"', "est_min = 25"}, "SPEC quick-job")
 
     def test_a_pass_is_its_tiers_by_tree_and_never_opens_a_push(self):
         # Spec (design §3, §6): a verified quick pass is recorded under tier quick, keyed as push's
@@ -143,7 +150,7 @@ class QuickOnTheFleet(fixture.Repo):
 
 # The build host's side: check.sh's tiers over a file list, with stand-ins, each call one line in $CALLS.
 # A workspace of alpha, beta depending on alpha, gamma nested under crates/rdf/, and nrese-server (the
-# generated views' crate); alpha and gamma have probes. HAS_NEXTEST says whether cargo-nextest is there;
+# generated views' crate). HAS_NEXTEST says whether cargo-nextest is there;
 # TREE_FAILS makes cargo tree fail (1: for every crate, else for the one it names); a build admission call
 # holding FAIL fails, one holding EMPTY selects no test (nextest then fails, 4, unless told
 # --no-tests=pass; cargo test passes, 0 passed), as does one ending in EMPTY_AT_END. nextest's list: alpha's random_walk, ignored under
@@ -151,7 +158,8 @@ class QuickOnTheFleet(fixture.Repo):
 CARGO = """#!/bin/sh
 echo "cargo $*" >> "$CALLS"
 case "$1" in
-  metadata) echo '{"packages":[{"name":"alpha"},{"name":"beta"},{"name":"gamma"},{"name":"nrese-server"}]}' ;;
+  metadata) [ -z "${METADATA_FAILS:-}" ] || exit 101
+    echo '{"packages":[{"name":"alpha"},{"name":"beta"},{"name":"gamma"},{"name":"nrese-server"}]}' ;;
   nextest) [ -n "${HAS_NEXTEST:-}" ] || exit 1
     # NEXTEST_SWITCH_AFTER_LIST: 1, the version is another once a list's inventory was taken; 0, never.
     if [ -n "${NEXTEST_SWITCH_AFTER_LIST:-}" ] && [ "$2" = --version ]; then
@@ -218,10 +226,8 @@ STUBS = {
     "benches/suite/tests/test_push_gate.py": 'READS = (".githooks/pre-push",)\n',
     "benches/suite/tests/crate_scan.py": 'READS = ("crates/**/src/**/*.rs",)\n',
     "crates/alpha/Cargo.toml": '[package]\nname = "alpha"\n',
-    "crates/alpha/tests/it/probes/mod.rs": "mod topic;\n",
     "crates/beta/Cargo.toml": '[package]\nname = "beta"\n',
     "crates/rdf/gamma/Cargo.toml": '[package]\nname = "gamma"\n',
-    "crates/rdf/gamma/tests/it/probes.rs": "\n",
     "crates/nrese-server/Cargo.toml": '[package]\nname = "nrese-server"\n',
 }
 ALPHA = ["crates/alpha/src/lib.rs"]
@@ -282,31 +288,29 @@ class QuickTier(unittest.TestCase):
 
     def test_a_changed_crate_gets_the_quick_steps_and_no_more(self):
         # Spec (design §1), worked by hand for a change to alpha (beta depends on it, has the listed
-        # explorer target; alpha has probes): fmt, message strings; clippy on alpha, every target;
-        # alpha's unit tests; its it binary's probes:: module; nrese-server's generated views; one
+        # explorer target): fmt, message strings; clippy on every target of the workspace, so a crate that no
+        # longer compiles with this change is found (24 Dec 2026: two packages, each compiling alone, didn't
+        # together); all of alpha's tests, the W3C data there for them; nrese-server's generated views; one
         # seed of alpha's random tests; beta's explorer target; the lock files and the test-only features,
         # though no Cargo file changed, and alpha compiled on its own, as push has them (the checklist's one
         # command, 22 Nov 2026: push's steps that run no test); the source scans (none listed here); the
         # crate scan, which alpha's source reaches (push's selection, contracts.py). Not beta's tests or beta
-        # alone, the W3C data, Miri, the other suite contracts (none reads it).
+        # alone, Miri, the other suite contracts (none reads it).
         alone = "guarded check --locked -p alpha --lib --bins --tests"
-        fallback = ["guarded clippy --locked -p alpha --all-targets",
-                    "guarded test --locked --no-fail-fast -p alpha --lib",
-                    "guarded test --locked --no-fail-fast -p alpha --test it -- probes::",
+        fallback = ["guarded clippy --locked --workspace --all-targets",
+                    "guarded test --locked --no-fail-fast -p alpha --lib --bins --tests",
                     "guarded test --locked --no-fail-fast -p nrese-server --test it -- generated_views",
                     "guarded seed=SEED test --locked -q -p alpha --lib -- random",
                     "guarded test --locked -q -p beta --lib -- explore::", alone]
-        nextest = ["guarded clippy --locked -p alpha --all-targets",
-                   "guarded nextest run --locked --no-fail-fast --no-tests=pass -p alpha --lib",
-                   "guarded nextest run --locked --no-fail-fast --no-tests=pass -p alpha -E (binary_id(alpha::it)) "
-                   "& test(probes::)",
+        nextest = ["guarded clippy --locked --workspace --all-targets",
+                   "guarded nextest run --locked --no-fail-fast --no-tests=pass -p alpha",
                    "guarded nextest run --locked --no-fail-fast --no-tests=fail -p nrese-server "
                    "-E (binary_id(nrese-server::it)) & test(generated_views)",
                    "guarded nextest list --locked --message-format json -p alpha",
                    "guarded seed=SEED nextest run --locked --no-fail-fast -p alpha -E (binary_id(alpha) & test(random))",
                    "guarded nextest list --locked --message-format json -p beta",
                    "guarded nextest run --locked --no-fail-fast -p beta -E (binary_id(beta) & test(explore::))", alone]
-        steps = {"fmt", "message strings", "clippy", "unit tests", "probes", "generated views", "seeds", "explorer",
+        steps = {"fmt", "message strings", "clippy", "W3C data", "test", "generated views", "seeds", "explorer",
                  "locks", "features", "crates alone", "source scans", "crate scan"}
         for has, want in (("", fallback), ("1", nextest)):
             with self.subTest(nextest=bool(has)):
@@ -315,6 +319,21 @@ class QuickTier(unittest.TestCase):
                 self.assertEqual([re.sub(r"seed=\d+", "seed=SEED", c) for c in calls], want,
                                  f"SPEC quick-steps: the build admission's calls\n{out}")
                 self.assertEqual(set(got), steps, f"SPEC quick-steps: the summary\n{out}")
+                self.assertLess(list(got).index("W3C data"), list(got).index("test"), "SPEC the data before its suites")
+
+    def test_what_a_package_changes_beside_the_crates_is_checked_too(self):
+        # Spec (24 Dec 2026: a package has no push tier of its own): the bench harness, the console and nrese-exec's
+        # doc tests run where their files changed, as in push; a workspace-wide file with no crate found is no pass.
+        for file, step in (("benches/nrese-bench-harness/src/main.rs", "clippy (bench harness)"),
+                           ("apps/nrese-console/src/a.ts", "console dependencies"),
+                           ("crates/nrese-exec/src/region.rs", "doc tests (nrese-exec)")):
+            for mode in ("quick", "push"):
+                with self.subTest(file=file, mode=mode):
+                    _, steps, _, out = self.tier(mode, [file])
+                    self.assertIn(step, steps, f"SPEC quick-beside\n{out}")
+        for mode in ("quick", "push"):
+            code, steps, _, out = self.tier(mode, ["Cargo.lock"], METADATA_FAILS="1")
+            self.assertEqual((code, steps), (2, {}), f"SPEC crates-told: {mode}\n{out}")
 
     def test_a_change_to_the_gates_own_files_gets_the_suite_contracts_as_in_push(self):
         # Spec (check.sh reached_contracts, one rule for both tiers): a change to the gate's own files
@@ -415,22 +434,13 @@ class QuickTier(unittest.TestCase):
                 code, steps, _, out = self.tier("push", [], NRESE_FILES_FROM=unreadable.as_posix())
                 self.assertEqual((code, steps), (2, {}), f"SPEC miri-by-range: an unreadable list ran the tier\n{out}")
 
-    def test_probes_run_where_a_crate_has_them_at_any_depth_and_nowhere_else(self):
-        # Spec (design §5; review r1, 4): probes run where the changed crate has a probes module, a crate
-        # nested under crates/ (crates/rdf/) included; elsewhere no step at all.
-        for files, crate in ((["crates/rdf/gamma/src/lib.rs"], "gamma"), (["crates/beta/src/lib.rs"], None)):
-            with self.subTest(crate=crate):
-                code, steps, calls, out = self.tier("quick", files)
-                ran = [c for c in calls if "probes::" in c]
-                want = [f"guarded test --locked --no-fail-fast -p {crate} --test it -- probes::"] if crate else []
-                self.assertEqual((code, steps.get("probes"), ran), (0, 0 if crate else None, want),
-                                 f"SPEC quick-probes\n{out}")
-
-    def test_a_failing_clippy_or_drift_step_fails_the_tier(self):
-        # Spec (design §8): a planted clippy finding and a planted drift each fail the tier at that step;
+    def test_a_failing_clippy_test_or_drift_step_fails_the_tier(self):
+        # Spec (design §8): a planted clippy finding, a planted failure of the changed crate's tests (its
+        # integration tests too: the call names every target) and a planted drift each fail the tier at that step;
         # the drift tests run whatever changed, a document alone included. Controls: nothing planted, it
         # passes.
         cases = ((ALPHA, None, 0, "clippy"), (ALPHA, "clippy", 1, "clippy"),
+                 (ALPHA, None, 0, "test"), (ALPHA, "test --locked --no-fail-fast -p alpha --lib --bins --tests", 1, "test"),
                  (ALPHA, None, 0, "generated views"), (ALPHA, "generated_views", 1, "generated views"),
                  (["docs/a.md"], None, 0, "generated views"), (["docs/a.md"], "generated_views", 1, "generated views"))
         for files, plant, want, step in cases:
@@ -439,15 +449,12 @@ class QuickTier(unittest.TestCase):
                 self.assertIn(step, steps, f"SPEC quick-fails: no {step} step\n{out}")
                 self.assertEqual((code, steps[step] != 0), (want, want != 0), f"SPEC quick-fails\n{out}")
 
-    def test_no_unit_tests_or_probes_pass_and_no_drift_test_fails_under_both_runners(self):
-        # Spec (review r1, 3): a changed crate with no unit tests, or a probes module with none, passes
-        # those steps; the generated views' test gone fails its step; the same under nextest and cargo test.
-        # The unit tests' run ends in `-p alpha --lib`; the seeds step's fallback run of alpha's lib goes on
-        # (`-- random`), and its own empty run fails that step (test_a_line_selecting_no_test_that_runs...).
-        cases = (({"EMPTY_AT_END": "-p alpha --lib"}, 0, "unit tests"), ({"EMPTY": "probes::"}, 0, "probes"),
-                 ({"EMPTY": "generated_views"}, 1, "generated views"))
-        for has in ("", "1"):
-            for empty, want, step in cases:
+    def test_no_tests_pass_and_no_drift_test_fails_under_both_runners(self):
+        # Spec (review r1, 3): a changed crate with no tests passes that step; the generated views' test gone
+        # fails its step; the same under nextest and cargo test, whose runs of alpha's tests end differently.
+        for has, end in (("", "no-fail-fast -p alpha --lib --bins --tests"), ("1", "--no-tests=pass -p alpha")):
+            for empty, want, step in (({"EMPTY_AT_END": end}, 0, "test"),
+                                      ({"EMPTY": "generated_views"}, 1, "generated views")):
                 with self.subTest(nextest=bool(has), empty=empty):
                     code, steps, _, out = self.tier("quick", ALPHA, HAS_NEXTEST=has, **empty)
                     self.assertEqual((code, step in steps, steps.get(step) == 0), (want, True, want == 0),

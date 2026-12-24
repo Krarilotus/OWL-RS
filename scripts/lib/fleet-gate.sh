@@ -9,9 +9,10 @@
 # started beside it, stopped when a timed job of higher priority wants its host. It runs on a
 # Linux host with the test role.
 # MODE quick: the same, for scripts/check.sh quick: gate-job.sh mode quick, which keeps a worktree,
-# target and lock of its own on the host, so it never waits behind a push gate. Sized by measurement
-# (1 to 5 minutes a changed crate on a warm target): est_min 10, a step deadline of 30 minutes. Never
-# a merge gate: it lands nothing.
+# target and lock of its own on the host, so it never waits behind a push gate. Sized for clippy over the
+# workspace and all tests of the changed crates (every crate's: 26 minutes at 8 cores): est_min 25, and no
+# step deadline, as push has none: the wait for its lane's lock would count. Never a merge gate: it lands
+# nothing.
 # MODE nightly (LIST empty): first a job of its own for the outside check (below), then the same, for
 # scripts/check.sh nightly: gate-job.sh mode nightly, every
 # test in its full form, in push's worktree, target and lock on the host (one build for both; a push
@@ -108,9 +109,9 @@ case $mode in
     # all. At a terminal someone waits: the limits above.
     [ -t 2 ] || { start_s=${NRESE_GATE_START_S:-14400} max_s=${NRESE_GATE_MAX_S:-18000}; } ;;
   quick)
-    cores=${NRESE_GATE_CORES:-8} ram=${NRESE_GATE_RAM_GB:-12} est=${NRESE_GATE_EST_MIN:-10} deadline=30
-    max_s=${NRESE_GATE_MAX_S:-2400}
-    reason="the quick check of a commit before its review (scripts/check.sh quick); it lands nothing" ;;
+    cores=${NRESE_GATE_CORES:-8} ram=${NRESE_GATE_RAM_GB:-12} est=${NRESE_GATE_EST_MIN:-25}
+    [ -t 2 ] || { start_s=${NRESE_GATE_START_S:-14400} max_s=${NRESE_GATE_MAX_S:-18000}; }  # as push's
+    reason="the quick check of a package before it is filed (scripts/check.sh quick); it lands nothing" ;;
   nightly)
     # Measured (21 Nov 2026, 8 cores, a warm target): 651 s whole, the tests 511 s, and the memory at
     # 13.2 GB, the cap of a 12 GB ask: 16 GB. est twice the measured run for a cold build, the step

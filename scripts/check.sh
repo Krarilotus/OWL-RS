@@ -33,21 +33,24 @@
 #                                  release branch refs/heads/release/<name>, which makes its
 #                                  job a merge gate on the fleet). A value the
 #                                  caller's environment already holds is that caller's word.
-#        scripts/check.sh quick    before a review, in minutes, on the fleet only
+#        scripts/check.sh quick    what a package passes before it is filed, on the fleet only
 #                                  (scripts/lib/fleet-gate.sh quick): one commit (NRESE_PUSH_COMMIT,
 #                                  else HEAD) on its branch's files, from where it left origin's
 #                                  refactor/engine-v2 (else NRESE_PUSH_BASE), the crates by
 #                                  changed_crates as push. The push tier's own steps, fewer: fmt;
-#                                  clippy on them; their unit tests and probes (their `it` binary's
-#                                  probes:: module); the generated-views drift tests, always; one
+#                                  where a crate changed, clippy on every target of the workspace
+#                                  and all their tests; the generated-views drift tests, always; one
 #                                  seed of their random tests (push's first); the state explorer's
 #                                  targets (scripts/lib/explorer-targets.txt); push's source scans,
 #                                  always; the guards that need
-#                                  no build; the suite contracts by push's rule; cargo-deny's
+#                                  no build; the suite contracts, the bench harness and the console by
+#                                  push's rule; nrese-exec's doc tests when it changed; cargo-deny's
 #                                  licences, bans and sources where a lockfile, a manifest or
 #                                  deny.toml changed, as push has them. Its pass is its own tier's (scripts/lib/gate-key.sh):
 #                                  it never stands for a push pass, lands nothing, and says nothing
-#                                  of the crates depending on them.
+#                                  of the tests of the crates depending on them, nor of each of
+#                                  those compiled alone. It says so where the line has moved past
+#                                  the head: that pass is no longer the one to file with.
 #                                  Before push and quick, here: a guarded count that grew needs its
 #                                  reason in the change (scripts/ratchet.py).
 #        scripts/check.sh windows [COMMIT]
@@ -175,6 +178,14 @@ changed_crates() {
   fi
 }
 
+# Whether `changed` (changed_crates of `files`) can be right: a workspace-wide file with no crate found is a lookup
+# that failed (cargo metadata), never "none".
+crates_told() {
+  [ ${#changed[@]} -gt 0 ] || ! printf '%s\n' "${files[@]}" | grep -qE "$EVERY_CRATE" && return
+  echo "a workspace-wide file changed and no crate was found: cargo metadata failed" >&2
+  return 2
+}
+
 # Whether none of the files can reach a workspace crate in changed_crates (nothing under crates/,
 # no workspace-wide file): added to a push tier's files, they leave its workspace builds, lints and
 # tests as they were (one cargo run over the same crates; cargo resolves features across the crates
@@ -240,7 +251,7 @@ dependents_of() {
 
 package_args() { local name; for name in "$@"; do printf -- '-p %s ' "$name"; done; }
 
-# Clippy on every target of the given crates: the push and quick tiers' one line. A dependent's code
+# Clippy on every target of the given crates: the push tier's one line. A dependent's code
 # didn't change, so its lints can't either.
 lint() {
   # shellcheck disable=SC2046
@@ -249,15 +260,14 @@ lint() {
 
 # Tests of `all` crates, with the slow binaries of `fast_only` left out. Python's output is
 # read without carriage returns: Windows writes them, and cargo rejects names with them.
-# The quick tier's narrower runs, named first: `--lib`, the crates' unit tests alone; `--in TARGET
+# The quick tier's options, named first: `--in TARGET
 # FILTER`, the tests of their test binary TARGET whose names hold FILTER; `--empty pass|fail`, what
 # a run that selects no test is, the same under nextest (--no-tests) and cargo test.
 run_tests() {
-  local -a all=() fast_only=() only=()
+  local -a all=() fast_only=()
   local into=all arg target="" name="" empty=""
   while :; do
     case ${1:-} in
-      --lib) only=(--lib); shift ;;
       --in) target=$2 name=$3; shift 3 ;;
       --empty) empty=$2; shift 2 ;;
       *) break ;;
@@ -278,7 +288,7 @@ run_tests() {
     fi
     # shellcheck disable=SC2046
     "$guarded" nextest run --locked --no-fail-fast ${empty:+--no-tests=$empty} $(package_args "${all[@]}") \
-      "${only[@]}" ${filter:+-E "$filter"}
+      ${filter:+-E "$filter"}
   else
     local code=0 line
     declare -A fast=()
@@ -286,8 +296,6 @@ run_tests() {
     for arg in "${all[@]}"; do
       if [ -n "$target" ]; then
         cargo_test "$empty" --locked --no-fail-fast -p "$arg" --test "$target" -- "$name" || code=$?
-      elif [ ${#only[@]} -gt 0 ]; then
-        cargo_test "$empty" --locked --no-fail-fast -p "$arg" "${only[@]}" || code=$?
       elif [ -n "${fast[$arg]:-}" ]; then
         line=$(python scripts/lib/test-targets.py fast "$arg") || return 2
         line=$(printf '%s' "$line" | tr -d '\r')
@@ -603,20 +611,6 @@ source_scans() {
   else
     step "source scans" false
   fi
-}
-
-# The given crates with probes: a `probes` module in their `it` test binary (tests/it/probes/ or
-# tests/it/probes.rs), where a reviewer's probe that found a fault is filed as the crate's test. A
-# crate at any depth under crates/, as crates_of finds them.
-probe_crates() {
-  local manifest dir name
-  while IFS= read -r manifest; do
-    dir=${manifest%/Cargo.toml}
-    [ -d "$dir/tests/it/probes" ] || [ -f "$dir/tests/it/probes.rs" ] || continue
-    name=$(sed -n 's/^name = "\(.*\)"/\1/p' "$manifest" | head -1)
-    printf '%s\n' "$@" | grep -qFx -- "$name" && echo "$name"
-  done < <(find crates -name Cargo.toml)
-  return 0
 }
 
 # The W3C suites' data, required unless NRESE_W3C_OPTIONAL (the release gate's first W3C part,
@@ -935,6 +929,8 @@ if [ "$mode" = quick ] && [ -z "${NRESE_ON_BUILD_HOST:-}" ]; then
     || { echo "no commit ${NRESE_PUSH_COMMIT:-HEAD} to check" >&2; exit 2; }
   push_base=${NRESE_PUSH_BASE:-$(git merge-base "$push_commit" refs/remotes/origin/refactor/engine-v2 2> /dev/null)}
   [ -n "$push_base" ] || { echo "no base for the branch: no origin/refactor/engine-v2 (fetch it)" >&2; exit 2; }
+  git merge-base --is-ancestor refs/remotes/origin/refactor/engine-v2 "$push_commit" 2> /dev/null \
+    || echo "=== quick: origin's refactor/engine-v2 isn't merged into $(git rev-parse --short "$push_commit"): not the check to file it with"
   ratchet || exit $?
   # Its job runs the commit's own gate-job.sh: one from before its quick mode (its entries under the
   # cache's quick/, out of every older sweep) would run push's in its place, or have them swept.
@@ -1115,6 +1111,7 @@ case "$mode" in
       { echo "check.sh push: the gate's file list ($NRESE_FILES_FROM) can't be read: not run" >&2; exit 2; }
     mapfile -t files < <(printf '%s' "$list_text")
     mapfile -t changed < <(changed_crates "${files[@]}")
+    crates_told || exit 2
     mapfile -t dependents < <([ ${#changed[@]} -gt 0 ] && dependents_of "${changed[@]}")
     echo "=== changed: ${changed[*]:-none}; depending on them: ${dependents[*]:-none}"
     step fmt cargo fmt --all --check
@@ -1141,27 +1138,24 @@ case "$mode" in
     side_steps "${files[@]}"
     ;;
   quick)
-    # The push tier's own steps on the gate's file list, fewer (the header): what finds a mechanical
-    # fault of the changed crates in minutes. Not the dependents' tests, the changed crates' other
-    # integration tests, Miri, the W3C suites, the bench harness or the console. The suite contracts
-    # the files reach, by push's rule (reached_contracts): a change to the gate's own scripts is checked
-    # before review.
+    # The push tier's own steps on the gate's file list, fewer (the header), but clippy over the whole
+    # workspace: a package's one job before it is filed; its landing's push tier runs the rest: the
+    # dependents' tests, each dependent compiled alone, Miri.
     if [ -z "${NRESE_FILES_FROM:-}" ]; then
       echo "check.sh quick on a build host needs the gate's file list (NRESE_FILES_FROM): not run" >&2
       exit 2
     fi
     mapfile -t files < "$NRESE_FILES_FROM"
     mapfile -t changed < <(changed_crates "${files[@]}")
+    crates_told || exit 2
     echo "=== changed: ${changed[*]:-none}"
     step fmt cargo fmt --all --check
     step "message strings" message_strings
-    # A crate without unit tests or probes passes those steps (nothing selected); a build or test
-    # failure fails them.
+    # A crate without tests passes that step (nothing selected); a build or test failure fails it.
     if [ ${#changed[@]} -gt 0 ]; then
-      step clippy lint "${changed[@]}"
-      step "unit tests" run_tests --empty pass --lib "${changed[@]}"
-      mapfile -t probed < <(probe_crates "${changed[@]}")
-      [ ${#probed[@]} -eq 0 ] || step probes run_tests --empty pass --in it probes:: "${probed[@]}"
+      step clippy "$guarded" clippy --locked --workspace --all-targets
+      w3c_data
+      step test run_tests --empty pass "${changed[@]}"
     fi
     # The committed generated views against the code that generates them (nrese-server's
     # generated_views_tests.rs): always, as a changed document can drift as well as the code; and
@@ -1183,11 +1177,13 @@ case "$mode" in
       step features bash scripts/check-features.sh
       step "crates alone" crates_alone "${changed[@]}"
     fi
+    # Its compile-fail rows, which no other step here runs.
+    if exec_changed "${files[@]}"; then
+      step "doc tests (nrese-exec)" "$guarded" test --locked --doc -p nrese-exec
+    fi
     if deny_reached "${files[@]}"; then deny_steps; fi
     source_scans
-    guards "${files[@]}"
-    mapfile -t reached < <(printf '%s\n' "${files[@]}" | reached_contracts)
-    suite_contracts "${reached[@]}"
+    side_steps "${files[@]}"
     ;;
   windows)
     # Inside its fleet job only, which readies the Windows host (scripts/lib/windows-job.sh).

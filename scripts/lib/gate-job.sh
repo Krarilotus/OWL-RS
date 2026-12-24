@@ -188,7 +188,7 @@ pybin=$(suite_python "$home" "$tool/benches/suite/requirements.txt" python3) || 
 export PATH="$pybin:$PATH"
 # The console's Node (scripts/lib/gate-node.sh), first on PATH, where the push changes the console:
 # its step runs with the pinned build, never the host's.
-if [ "$mode" = push ] && grep -q '^apps/nrese-console/' "$files"; then
+if [ "$mode" != nightly ] && grep -q '^apps/nrese-console/' "$files"; then
   # shellcheck source=gate-node.sh
   . "$tool/scripts/lib/gate-node.sh"
   nodebin=$(gate_node "$home" "$tool/scripts/lib/gate-tools.txt") || infra "no Node for the console"
