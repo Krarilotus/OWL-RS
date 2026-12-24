@@ -15,8 +15,9 @@
 //! of the text, as the parser's fallback was: the decode has no error to give (`decode` answers
 //! a term or none, and the key is one), and the literal keeps it total and bounded, the text.
 
-use nrese_rdf::vocab::rdf;
-use nrese_rdf::{BaseDirection, BlankNode, Literal, NamedNode, NamedOrBlankNode, Term, Triple};
+use nrese_rdf::{
+    BaseDirection, BlankNode, Datatype, Literal, NamedNode, NamedOrBlankNode, Term, Triple,
+};
 
 /// The text a triple term has read of its own when [`decode`] boxes it, at least: `<<(` and the
 /// two bytes at least (`<>`, or `_:` and a byte) of its subject and of its predicate. Its
@@ -182,11 +183,7 @@ fn literal(text: &str, at: &mut usize) -> Option<Literal> {
     }
     if rest.starts_with("^^<") {
         *at += 2;
-        let datatype = iri(text, at)?;
-        // These a literal gets from a language tag only.
-        if datatype == rdf::LANG_STRING || datatype == rdf::DIR_LANG_STRING {
-            return None;
-        }
+        let datatype = Datatype::new(iri(text, at)?).ok()?;
         return Some(Literal::new_typed_literal(value, datatype));
     }
     Some(Literal::new_simple_literal(value))
@@ -393,7 +390,10 @@ mod tests {
             Triple::new(
                 s,
                 p,
-                Literal::new_typed_literal("1", NamedNode::new_unchecked("int")),
+                Literal::new_typed_literal(
+                    "1",
+                    Datatype::new(NamedNode::new_unchecked("int")).unwrap(),
+                ),
             )
             .into(),
         ];
@@ -471,8 +471,8 @@ mod tests {
                 }
                 4 => {
                     let datatype = match self.below(2) {
-                        0 => xsd::STRING.into_owned(),
-                        _ => self.iri(),
+                        0 => xsd::STRING.into(),
+                        _ => Datatype::new(self.iri()).unwrap(),
                     };
                     Literal::new_typed_literal(self.text(10, &LITERAL), datatype).into()
                 }

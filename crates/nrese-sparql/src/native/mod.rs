@@ -714,9 +714,13 @@ pub(crate) fn delete_insert<'w>(
             let Some(s) = term(&quad.subject)?.and_then(subject) else {
                 continue;
             };
-            let Some(o) = term(&quad.object)? else {
+            let Some(mut o) = term(&quad.object)? else {
                 continue;
             };
+            // A stored language string without its tag is no literal to write anew.
+            if let Some(plain) = o.as_ref().untagged_as_plain() {
+                o = plain;
+            }
             changes
                 .keep(nrese_rdf::Quad::new(s, p, o, g), false)
                 .map_err(memory)?;

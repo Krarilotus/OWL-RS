@@ -55,6 +55,7 @@ pub mod reasoning_state;
 mod removal;
 #[cfg(test)]
 mod removal_tests;
+mod repairs;
 pub mod running;
 mod runtime;
 pub mod scope;
@@ -142,6 +143,7 @@ pub type PlannedQuery = nrese_sparql::PlannedQuery<Claim>;
 pub use rdf_io::{ChargedQuads, convert_file, parse_payload};
 pub use reasoning::{InferenceStep, MaterialisationReport, OntologyDiagnostic};
 pub use reasoning_state::{ConsistencyStatus, ReasoningState, WhyUndecided};
+pub use repairs::Repaired;
 pub use running::{RunningQueries, RunningQuery};
 pub use runtime::Runtime;
 pub use scope::{EntryPoint, ReadContext, ReadScope, Requester, WriteScope};

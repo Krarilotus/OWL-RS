@@ -20,7 +20,7 @@ use parking_lot::Mutex;
 
 use super::transaction::{Pending, SnapshotChanges};
 use super::{Inner, ReadModel, Snapshot, Version, VersionData, Watch};
-use crate::error::{EngineError, EngineResult};
+use crate::error::{EngineError, EngineResult, check_tagged};
 use crate::quad::{EncodedQuad, EncodedTriple, QuadPattern};
 use crate::term::TermId;
 use crate::term::overlay::Overlay;
@@ -143,11 +143,13 @@ impl<'e> PrivateTransaction<'e> {
     }
 
     /// Asserts `quad`, its terms interned as [`Self::try_intern`] does; `false` if it was
-    /// already asserted. The pending changes' growth is charged as
+    /// already asserted. An untagged language string is refused first
+    /// ([`EngineError::UntaggedLanguageString`]). The pending changes' growth is charged as
     /// [`Self::try_insert_encoded`]'s; refused there, the terms interned for it stay, its own and
     /// charged, as a refused triple term's components do.
     pub fn try_insert(&mut self, quad: QuadRef<'_>) -> EngineResult<bool> {
         self.overlay.check_term(quad.object)?;
+        check_tagged(quad.object)?;
         let encoded = self.overlay.intern_quad(quad)?;
         self.try_insert_encoded(encoded)
     }
