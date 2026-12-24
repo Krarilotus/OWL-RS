@@ -16,10 +16,11 @@ An image restores without parsing, and with the archived log it restores to
 derives the inferences again. An export outlives versions and stores. For a whole server, with
 its users and every repository, copy the data directory.
 
-<a id="put-back"></a>**Before you put one repository back** into its folder in `repositories/`, from an image
-or from a copy: if this repository was deleted before, start the server once, or, with the server
-stopped, take its `~deleted-<id>` file out of `repositories/`. An earlier version's file,
-`~removed-<id>`, is always the one to take out by hand.
+<a id="put-back"></a>**Before you put one repository back** into its folder in `repositories/`, from an image,
+an export (`nrese-server load`) or a copied folder: if this repository was deleted before, start the
+server once and stop it again. That finishes the removal and clears the folder. Only where a file
+`~deleted-<id>`, or an earlier version's `~removed-<id>`, is still in `repositories/` after that, do it by
+hand: with the server stopped, see that no folder of that name is left there, and take the file out.
 
 ## Image backups
 

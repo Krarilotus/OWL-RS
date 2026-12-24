@@ -275,6 +275,7 @@ async fn run() -> Result<()> {
     let config = ServerConfig::load_with(cli.config_path.as_deref(), &cli.overrides)?;
     if matches!(&cli.command, CliCommand::Load(_)) {
         config.store.check_bulk_load()?;
+        nrese_store::image_backup::check_marks(&config.store.data_dir)?;
     }
     config.install_process_memory_policy()?;
     config.install_process_settings()?;
