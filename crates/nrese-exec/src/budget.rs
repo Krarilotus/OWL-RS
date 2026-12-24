@@ -3431,6 +3431,21 @@ mod tests {
         assert_eq!(server.used(), 0);
     }
 
+    /// Spec: a charge isn't refused by a figure that no longer holds. Where what is in use changed
+    /// before the refusal is recorded, the charge tries again with what is in use now, and nothing
+    /// is marked; by the figure that holds it is refused, and marked.
+    #[test]
+    fn a_charge_is_not_refused_by_a_use_that_no_longer_holds() {
+        let budget = Budget::new(100);
+        budget.charge(60).unwrap();
+        // 90 were in use when the charge of 40 looked, and 30 have been let go since.
+        assert_eq!(budget.refuse_own(40, 90, true).ok(), Some(60));
+        assert!(!budget.refused());
+        let refused = budget.refuse_own(50, 60, true).unwrap_err();
+        assert_eq!((refused.requested, refused.used), (50, 60));
+        assert!(budget.refused());
+    }
+
     /// Spec: a grant's refill is never refused and
     /// never recorded as a refusal; an item that fits is never refused for the spare; where
     /// an item's rest doesn't fit, nothing is charged and the refusal is the real one; a
