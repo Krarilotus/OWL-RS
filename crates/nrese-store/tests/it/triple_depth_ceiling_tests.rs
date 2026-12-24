@@ -20,8 +20,9 @@ use nrese_sparql_results::{
     SliceQueryResultsParserOutput, write_term,
 };
 
-/// The stacks each walk runs on: 2 MiB and 1 MiB.
-const STACKS: [usize; 2] = [2 << 20, 1 << 20];
+/// The stacks each walk runs on: 1 MiB and 2 MiB, the smaller first: on Linux a thread may get
+/// the larger stack of one that has ended.
+const STACKS: [usize; 2] = [1 << 20, 2 << 20];
 
 /// A term `depth` levels deep, built without recursion: each level wraps the one below as its
 /// object; the innermost subject is a blank node, so canonical forms reach every level.
@@ -225,6 +226,31 @@ fn results_are_read_up_to_the_ceiling(format: QueryResultsFormat) {
             );
         }
     });
+}
+
+/// A results reader takes the same stack at any depth: a term at the ceiling is read on
+/// 256 KiB, too little for one that takes some of it for each level.
+#[test]
+fn a_term_in_results_is_read_on_a_quarter_mebibyte_of_stack() {
+    for format in [
+        QueryResultsFormat::Json,
+        QueryResultsFormat::Xml,
+        QueryResultsFormat::Tsv,
+    ] {
+        let document = results_with_a_deep_value(format, MAX_TRIPLE_TERM_DEPTH);
+        let read = std::thread::Builder::new()
+            .stack_size(256 << 10)
+            .spawn(move || values_read(format, &document))
+            .expect("a thread")
+            .join()
+            .expect("the reading ends");
+        for values in read {
+            assert!(
+                values == Ok(vec![deep(MAX_TRIPLE_TERM_DEPTH)]),
+                "{format}: the term written"
+            );
+        }
+    }
 }
 
 #[test]

@@ -8,13 +8,16 @@
 //!   `boolean`, in the results namespace), Namespaces in XML 1.0 §5–6 (names are
 //!   namespace + local name), RDF 1.2's `its:dir` in the ITS namespace, and XML 1.0 §2.2
 //!   (the characters a document can hold) and §2.11 (a raw CR reads as LF).
+//! - Triple terms, in all three: RDF 1.2 Concepts §3.1 (a subject is an IRI or a blank
+//!   node, a predicate an IRI, an object any term), JSON's members in any order (RFC 8259
+//!   §4).
 //!
 //! Each table checks every row and reports all the rows that fail. A row marked `guard`
 //! held before the change too: it keeps what already worked.
 
 use std::fmt::Debug;
 
-use nrese_rdf::{BaseDirection, Literal, NamedNode, Term, TermRef, Variable};
+use nrese_rdf::{BaseDirection, Literal, NamedNode, Term, TermRef, Triple, Variable};
 use nrese_sparql_results::{
     QueryResultsFormat, QueryResultsParser, QueryResultsSerializer, ReaderQueryResultsParserOutput,
     SliceQueryResultsParserOutput, XmlUnrepresentable,
@@ -154,6 +157,139 @@ fn literal(attributes: &str) -> String {
     xml(&format!(
         r#"<results><result><binding name="x"><literal xml:lang="ar" {attributes}>x</literal></binding></result></results>"#
     ))
+}
+
+/// A triple term's object may be one again; what follows the inner one belongs to the outer.
+/// Its parts are found by name in JSON and XML, wherever they stand, and by place in TSV.
+#[test]
+fn a_triple_term_is_read_whole_or_refused() {
+    use QueryResultsFormat::{Json, Tsv, Xml};
+    let [s, p, o] = ["urn:s", "urn:p", "urn:o"].map(NamedNode::new_unchecked);
+    let inner = Triple::new(s.clone(), p.clone(), o);
+    let nested: Term = Triple::new(s, p, inner).into();
+    let json_value = |value: &str| {
+        format!(r#"{{"head":{{"vars":["x"]}},"results":{{"bindings":[{{"x":{value}}}]}}}}"#)
+    };
+    let iri = |iri: &str| format!(r#"{{"type":"uri","value":"{iri}"}}"#);
+    let (s, p, o) = (iri("urn:s"), iri("urn:p"), iri("urn:o"));
+    let json_triple = |members: &str| format!(r#"{{"type":"triple","value":{{{members}}}}}"#);
+    let parts = |s: &str, p: &str, o: &str| {
+        json_triple(&format!(r#""subject":{s},"predicate":{p},"object":{o}"#))
+    };
+    let xml_value = |value: &str| {
+        xml(&format!(
+            r#"<results><result><binding name="x">{value}</binding></result></results>"#
+        ))
+    };
+    let (xs, xp, xo) = (
+        "<subject><uri>urn:s</uri></subject>",
+        "<predicate><uri>urn:p</uri></predicate>",
+        "<object><uri>urn:o</uri></object>",
+    );
+    let xml_inner = format!("<triple>{xs}{xp}{xo}</triple>");
+    let mut table = Table::default();
+    for (format, document) in [
+        (Json, json_value(&parts(&s, &p, &parts(&s, &p, &o)))),
+        (
+            Json,
+            json_value(&format!(
+                r#"{{"value":{{"object":{},"predicate":{p},"subject":{s}}},"type":"triple"}}"#,
+                format_args!(
+                    r#"{{"value":{{"object":{o},"subject":{s},"predicate":{p}}},"type":"triple"}}"#
+                ),
+            )),
+        ),
+        (
+            Xml,
+            xml_value(&format!(
+                "<triple>{xs}{xp}<object>{xml_inner}</object></triple>"
+            )),
+        ),
+        (
+            Xml,
+            xml_value(&format!(
+                "<triple><object>{xml_inner}</object>{xp}{xs}</triple>"
+            )),
+        ),
+        (
+            Tsv,
+            "?x\n<<( <urn:s> <urn:p> <<( <urn:s> <urn:p> <urn:o> )>> )>>\n".to_owned(),
+        ),
+        (
+            Tsv,
+            "?x\n<<(<urn:s> <urn:p> <<(<urn:s> <urn:p> <urn:o>)>>)>>\n".to_owned(),
+        ),
+    ] {
+        let outcome = reads(format, &document, vec![vec![Some(nested.clone())]]);
+        table.row(true, document, outcome);
+    }
+    let literal = r#"{"type":"literal","value":"p"}"#;
+    let json_inner = parts(&s, &p, &o);
+    for (format, document) in [
+        // A triple term, or a literal, where only a node or an IRI may stand.
+        (Json, json_value(&parts(&json_inner, &p, &o))),
+        (Json, json_value(&parts(&s, literal, &o))),
+        (
+            Xml,
+            xml_value(&format!(
+                "<triple><subject>{xml_inner}</subject>{xp}{xo}</triple>"
+            )),
+        ),
+        (
+            Xml,
+            xml_value(&format!(
+                "<triple>{xs}<predicate><literal>p</literal></predicate>{xo}</triple>"
+            )),
+        ),
+        (
+            Tsv,
+            "?x\n<<( <<( <urn:s> <urn:p> <urn:o> )>> <urn:p> <urn:o> )>>\n".to_owned(),
+        ),
+        (Tsv, "?x\n<<( <urn:s> \"p\" <urn:o> )>>\n".to_owned()),
+        // A part missing, unknown or doubled.
+        (
+            Json,
+            json_value(&json_triple(&format!(r#""subject":{s},"predicate":{p}"#))),
+        ),
+        (
+            Json,
+            json_value(&json_triple(&format!(
+                r#""subject":{s},"predicate":{p},"object":{o},"graph":{o}"#
+            ))),
+        ),
+        (Xml, xml_value(&format!("<triple>{xs}{xp}</triple>"))),
+        (
+            Xml,
+            xml_value(&format!(
+                "<triple>{xs}{xp}{xo}<graph><uri>urn:g</uri></graph></triple>"
+            )),
+        ),
+        (
+            Xml,
+            xml_value(&format!(
+                "<triple>{xs}{xp}<object><uri>urn:o</uri><uri>urn:o</uri></object></triple>"
+            )),
+        ),
+        (Tsv, "?x\n<<( <urn:s> <urn:p> )>>\n".to_owned()),
+        (
+            Tsv,
+            "?x\n<<( <urn:s> <urn:p> <urn:o> <urn:g> )>>\n".to_owned(),
+        ),
+        (
+            Tsv,
+            "?x\n<<( <urn:s> <urn:p> <<( <urn:s> <urn:p> <urn:o> )>>\n".to_owned(),
+        ),
+        // A triple's value where the type says an IRI, and the reverse.
+        (
+            Json,
+            json_value(&json_inner.replacen(r#""type":"triple""#, r#""type":"uri""#, 1)),
+        ),
+        (Json, json_value(r#"{"type":"triple","value":"urn:s"}"#)),
+    ] {
+        let outcome = refused(format, &document);
+        table.row(true, document, outcome);
+    }
+    table.done();
 }
 
 #[test]
