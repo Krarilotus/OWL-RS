@@ -213,7 +213,8 @@ gated write path; proposed, not done).
 
 Store (done): `StoreService::quarantine()` with `open_count`, `list(QuarantineFilter)`
 (by load, open/resolved/all, offset and limit), `get(id)`, `export(filter, writer)` (JSON
-lines, streamed), `discard(ids, note)` (all or none); `quarantine::readmit`.
+lines, streamed), `discard(ids, note)` (all or none); `quarantine::readmit`. `list` and `get` hold
+what they return: they copy no other record.
 
 HTTP (proposed, administrators, per repository):
 

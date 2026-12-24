@@ -486,18 +486,28 @@ impl Quarantine {
         state.total - resolved as u64
     }
 
-    /// Calls `f` with every quarantined statement and its resolution in the order they
-    /// were quarantined, until it returns `false`.
-    fn each(&self, mut f: impl FnMut(QuarantineItem) -> bool) -> StoreResult<()> {
-        let resolution = |id: &str| self.state().resolutions.get(id).cloned();
+    /// Calls `f` with the quarantined statements that are `wanted`, by themselves and their
+    /// resolutions, in the order they were quarantined, until it returns `false`. No other is
+    /// copied.
+    fn each(
+        &self,
+        mut wanted: impl FnMut(&QuarantinedStatement, Option<&Resolution>) -> bool,
+        mut f: impl FnMut(QuarantineItem) -> bool,
+    ) -> StoreResult<()> {
         let Some(dir) = self.dir.as_ref().filter(|dir| dir.exists()) else {
-            let held = self.state().held.clone();
-            for statement in held {
-                let resolution = resolution(&statement.id);
-                if !f(QuarantineItem {
-                    statement,
-                    resolution,
-                }) {
+            // None is ever taken out of those held.
+            let held = self.state().held.len();
+            for n in 0..held {
+                let item = {
+                    let state = self.state();
+                    let statement = &state.held[n];
+                    let resolution = state.resolutions.get(&statement.id);
+                    wanted(statement, resolution).then(|| QuarantineItem {
+                        statement: statement.clone(),
+                        resolution: resolution.cloned(),
+                    })
+                };
+                if item.is_some_and(|item| !f(item)) {
                     break;
                 }
             }
@@ -521,7 +531,14 @@ impl Quarantine {
                             path.display()
                         ))
                     })?;
-                let resolution = resolution(&statement.id);
+                let resolution = {
+                    let state = self.state();
+                    let resolution = state.resolutions.get(&statement.id);
+                    if !wanted(&statement, resolution) {
+                        continue;
+                    }
+                    resolution.cloned()
+                };
                 if !f(QuarantineItem {
                     statement,
                     resolution,
@@ -544,23 +561,23 @@ impl Quarantine {
         if left == 0 {
             return Ok(());
         }
-        self.each(|item| {
-            let state = match item.resolution {
+        let wanted = |statement: &QuarantinedStatement, resolution: Option<&Resolution>| {
+            let state = match resolution {
                 None => EntryState::Open,
                 Some(_) => EntryState::Resolved,
             };
             let wanted = filter
                 .load
                 .as_ref()
-                .is_none_or(|load| *load == item.statement.load)
+                .is_none_or(|load| *load == statement.load)
                 && (filter.state == EntryState::All || filter.state == state);
-            if !wanted {
-                return true;
-            }
-            if skip > 0 {
+            if wanted && skip > 0 {
                 skip -= 1;
-                return true;
+                return false;
             }
+            wanted
+        };
+        self.each(wanted, |item| {
             left -= 1;
             f(item) && left > 0
         })
@@ -579,12 +596,10 @@ impl Quarantine {
     /// The statement `id`, resolved or not.
     pub fn get(&self, id: &str) -> StoreResult<Option<QuarantineItem>> {
         let mut found = None;
-        self.each(|item| {
-            if item.statement.id == id {
-                found = Some(item);
-                return false;
-            }
-            true
+        let wanted = |statement: &QuarantinedStatement, _: Option<&Resolution>| statement.id == id;
+        self.each(wanted, |item| {
+            found = Some(item);
+            false
         })?;
         Ok(found)
     }
