@@ -214,8 +214,8 @@ def verdict(change: float, spread: float, bound: float) -> tuple[str, list[str]]
     return "more" if change > 0 else "fewer", []
 
 
-def per_call(counts: dict, side: str, name: str, row: dict, runs: int) -> tuple[float, float] | str:
-    """A call's instructions at SIDE and how far equal runs lay apart, or why there is no count."""
+def per_call(counts: dict, side: str, name: str, row: dict, runs: int) -> tuple[float, float, list[str]] | str:
+    """A call's instructions at SIDE, how far equal runs lay apart and what both sizes answered, or why there is no count."""
     done = report.work(counts, side, name, {name: row["sizes"]}, runs)
     if isinstance(done, str):
         return done
@@ -223,7 +223,7 @@ def per_call(counts: dict, side: str, name: str, row: dict, runs: int) -> tuple[
     if other := unexpected(row, answers[0]):
         return f"{side} {other}"
     calls = row["sizes"][1] - row["sizes"][0]
-    return total / calls, total * spread / calls
+    return total / calls, total * spread / calls, answers
 
 
 def off_route(row: dict, asked: dict) -> list[str]:
@@ -244,16 +244,19 @@ def judge(counts: dict, name: str, plan: dict, asked: dict) -> tuple[bool, dict]
     answered = {side: once for side, once in found.items() if "error" not in once}
     wrong = [f"{side} {other}" for side, once in answered.items() if (other := unexpected(row, once["answer"]) or (
         f"answered {once['value']}, not {row['value']}" if row.get("value", once.get("value")) != once.get("value") else None))]
-    if "fits" in row and not wrong:
+    apart = ["as many rows on both sides, but not the same ones"] if row.get("compare") != "rows" and len({once.get("digest") for once in answered.values()}) > 1 else []
+    if "fits" in row and not wrong and not apart:
         says = {(): "fits", ("after",): "no longer fits"}.get(tuple(refused), "no count")
         return says != "no count", {"says": says, "why": [f"{side} at {row['fits']:,} bytes: {why}" for side, why in refused.items()] + off_route(row, answered)}
     wrong += [f"{side}: {why}" for side, why in refused.items()]
-    if not wrong and len({(once["answer"], None if row.get("compare") == "rows" else once.get("digest")) for once in found.values()}) > 1:
-        return False, {"says": "not comparable", "why": ["the sides answer differently"]}
-    sides = [] if wrong else [per_call(counts, side, name, row, plan["runs"]) for side in SIDES]
+    sides = [] if wrong or "fits" in row else [per_call(counts, side, name, row, plan["runs"]) for side in SIDES]
     if wrong := wrong + [why for why in sides if isinstance(why, str)]:
         return False, {"says": "no count", "why": wrong}
-    (old, old_apart), (new, new_apart) = sides
+    if sides:
+        (old, old_apart, before), (new, new_apart, after) = sides
+        apart += [f"before {one}, after {other}" for one, other in zip(before, after) if one != other]
+    if apart:
+        return False, {"says": "not comparable", "why": apart}
     change, spread = new / old - 1, old_apart / old + new_apart / new
     says, why = verdict(change, spread, row["bound"])
     return says != "unsteady", {"says": says, "change": change, "spread": spread, "before": old, "after": new,

@@ -163,7 +163,7 @@ class Report(unittest.TestCase):
         self.assertEqual((rows["star"]["says"], rows["planted"]["says"], self.said["planted"]), ("fewer", "planted", "found"))
 
     def test_a_wrong_answer_gives_no_count(self):
-        for change, says, why in (({"digest": "e"}, "not comparable", "answer differently"), ({"answer": "", "error": "refused"}, "no count", "refused")):
+        for change, says, why in (({"digest": "e"}, "not comparable", "not the same ones"), ({"answer": "", "error": "refused"}, "no count", "refused")):
             with self.subTest(why):
                 self.asked["other"]["after"] = {**self.asked["other"]["before"], **change}
                 row = self.report()["other"]
