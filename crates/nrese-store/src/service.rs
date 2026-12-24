@@ -944,6 +944,13 @@ impl StoreService {
                 return Self::open_as(config, runtime, role, true);
             }
         }
+        let held = kept.map_or(0, |_| service.untagged_language_strings());
+        if held > 0 && !service.config.replica {
+            let dir = service.config.data_dir.display();
+            tracing::warn!(
+                "{held} values of the store in {dir} are language strings without a language, which its rules or the server's name. They stay, and such rules match no plain string by that name. Change the rules: the next start then makes such values plain strings"
+            );
+        }
         // Under the writer slot, as every change of the certificate (Q06 remainder, invariant C).
         let tx = service.engine.transaction_for_marker()?;
         let writer = tx.writer();

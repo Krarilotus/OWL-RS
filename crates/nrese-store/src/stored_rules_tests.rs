@@ -464,3 +464,21 @@ fn a_replica_explains_the_inferences_of_a_store_that_is_not_converted() {
         answers([("a", true), ("c", false)]);
     }
 }
+
+/// Spec: the default repository's rules keep its own store from being converted, not another
+/// repository's, whose rules name no such value.
+#[test]
+fn the_default_repositorys_rules_keep_no_other_store() {
+    for (literal, value) in language_datatypes() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        stored_with(dir.path(), value, &saying(PLAIN));
+        let store = StoreService::new(StoreConfig {
+            rules_name_untagged: true,
+            ..StoreConfig::on_disk(dir.path())
+        });
+        let reasoner = ReasonerService::new(ReasonerConfig::default());
+        let catalog = Catalog::open(store.expect("store"), reasoner).expect("catalogue");
+        let converted = closure(PLAIN, &[("a", PLAIN), ("b", PLAIN)]);
+        assert_eq!(held(pipeline(&catalog).store()), converted, "{literal}");
+    }
+}

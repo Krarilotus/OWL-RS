@@ -21,7 +21,7 @@ fn ruleset(datatype: &str) -> String {
 /// serves all its repositories, and warns once of each, naming the rule and the literal on one
 /// line. The rules run alone where the repository names no mode (docs/ops/http-api.md, "A
 /// repository's own rules"). A change of another setting, the mode taken away included, gives
-/// no further warning.
+/// no further warning. None of these stores holds such a literal, which the log says once of each.
 #[tokio::test]
 async fn a_server_starts_with_the_rules_it_has_and_takes_no_new_ones()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -104,15 +104,18 @@ async fn a_server_starts_with_the_rules_it_has_and_takes_no_new_ones()
         );
     }
     assert_eq!(warnings.len(), rules.len(), "{output}");
+    let none = (output.lines()).filter(|line| line.contains("and the store holds none"));
+    assert_eq!(none.count(), rules.len(), "{output}");
     Ok(())
 }
 
-/// Spec: a server whose configured rules name such a literal converts neither the default repository
-/// nor one that names no reasoning of its own, whose rules are the server's. Both keep their values,
-/// their rules match them, and the log says at each start that they stay and why. A repository with
-/// reasoning of its own is converted. `query` leaves the store as the server does.
+/// Spec: a server whose configured rules name such a literal converts no repository, neither one that
+/// follows its rules, which match the values, nor one with reasoning of its own, which can come back
+/// to them. The log says at each start that the values stay and why. One whose reasoning is switched
+/// off, over a start, and on again has the inferences it had. `query` leaves the store as the
+/// server does. A start without these rules converts them all.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_store_is_converted_unless_the_rules_in_effect_name_an_old_literal()
+async fn a_store_is_converted_unless_rules_it_has_name_an_old_literal()
 -> Result<(), Box<dyn std::error::Error>> {
     use nrese_engine::{Engine, EngineConfig};
     use nrese_rdf::{GraphName, Literal, Quad, vocab::rdf};
@@ -153,8 +156,10 @@ async fn a_store_is_converted_unless_the_rules_in_effect_name_an_old_literal()
         rules.display().to_string().replace('\\', "/")
     );
     std::fs::write(&config, text.replace(ours, &theirs))?;
-    let expected = ["NRESEWL6", "NRESEWL6", "NRESEWL7"];
-    let formats = || stores.iter().map(|store| log_format(store));
+    let formats = || {
+        let formats = stores.iter().map(|store| log_format(store));
+        formats.collect::<Result<Vec<_>, _>>()
+    };
 
     let who = "SELECT ?s WHERE { ?s <urn:is> ?s FILTER NOT EXISTS { ?s <urn:not> ?s } }";
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_nrese-server"))
@@ -171,24 +176,45 @@ async fn a_store_is_converted_unless_the_rules_in_effect_name_an_old_literal()
     assert_eq!(String::from_utf8(output.stdout)?, "?s\n<urn:a>\n");
     assert_eq!(log_format(&data)?, "NRESEWL6");
 
-    for start in 0..2 {
+    // Whether `follows` reasons at a start, and what it is told before the next.
+    for (reasons, told) in [
+        (true, None),
+        (true, Some(r#"{"reasoning": "disabled"}"#)),
+        (false, Some(r#"{"reasoning": null}"#)),
+    ] {
         let server = Server::start(&config).await?;
-        for id in ["nrese", "follows"] {
+        for (id, reasons) in [("nrese", true), ("follows", reasons)] {
             let answer = server.query(id, who).await?.concat();
-            assert!(
-                answer.contains("urn:a") && !answer.contains("urn:b"),
-                "{id}, start {start}: {answer}"
+            assert_eq!(
+                answer.contains("urn:a"),
+                reasons,
+                "{id}, {told:?}: {answer}"
             );
+            assert!(!answer.contains("urn:b"), "{id}, {told:?}: {answer}");
         }
         let output = server.output();
         let stay: Vec<&str> = (output.lines())
-            .filter(|line| line.contains("1 values of the store in") && line.contains("stay"))
+            .filter(|line| line.contains("1 values of the store in") && line.contains("They stay"))
             .collect();
-        assert_eq!(stay.len(), 2, "start {start}: {output}");
+        assert_eq!(stay.len(), stores.len(), "{told:?}: {output}");
         assert!(stay.iter().any(|line| line.contains("follows")), "{stay:?}");
+        if let Some(change) = told {
+            let path = "/api/v1/repositories/follows";
+            server.send(reqwest::Method::PATCH, path, change).await?;
+        }
         drop(server);
-        let formats = formats().collect::<Result<Vec<_>, _>>()?;
-        assert_eq!(formats, expected, "start {start}");
+        assert_eq!(formats()?, ["NRESEWL6"; 3], "{told:?}");
     }
+    let server = Server::start(&config).await?;
+    let answer = server.query("follows", who).await?.concat();
+    assert!(
+        answer.contains("urn:a") && !answer.contains("urn:b"),
+        "switched off and on again: {answer}"
+    );
+    drop(server);
+
+    std::fs::write(&config, text)?;
+    drop(Server::start(&config).await?);
+    assert_eq!(formats()?, ["NRESEWL7"; 3]);
     Ok(())
 }
