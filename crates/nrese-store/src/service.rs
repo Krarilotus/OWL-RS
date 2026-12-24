@@ -214,6 +214,9 @@ pub(crate) struct Certificate {
     ill_typed: Option<std::sync::Mutex<IllTyped>>,
 }
 
+/// An answer kept with what it was worked out on ([`PublicationBasis::kept`]).
+pub(crate) type Kept<T, I = nrese_engine::SnapshotIdentity> = std::sync::OnceLock<(I, T)>;
+
 /// Evidence owned by the published version. The engine attaches it with the stacks, including
 /// when a settings change replaces the version at the same revision.
 pub(crate) struct PublicationBasis {
@@ -233,7 +236,12 @@ pub(crate) struct PublicationBasis {
     pub(crate) omission: std::sync::Mutex<Option<Option<String>>>,
     /// The read status's annotation-property decision ([`Self::annotations`]), with the
     /// asserted statements it was decided on.
-    annotations: std::sync::OnceLock<(nrese_engine::AssertedIdentity, Option<String>)>,
+    annotations: Kept<Option<String>, nrese_engine::AssertedIdentity>,
+    /// What a read's status asks of the whole version, for a reader of every graph: the first
+    /// `owl:imports` unread, whether two different terms are equal, whether a triple term is held.
+    pub(crate) unread_import: Kept<Option<String>>,
+    pub(crate) equal_terms: Kept<bool>,
+    pub(crate) triple_terms: Kept<bool>,
     shacl_receipt: receipt::PublicationReceipt,
 }
 
@@ -281,24 +289,35 @@ impl PublicationBasis {
             })
     }
 
-    /// `decide(snapshot)`, a function of its asserted statements alone, decided once per
-    /// publication: kept from the first snapshot that shares the publication's state, and
-    /// taken by a snapshot only where its asserted statements are those it was decided on
-    /// (a pending or private one has its own). Decided outside the slot: no read waits for
-    /// another's decision, only for a concurrent `set` to store its value.
+    /// `decide(snapshot)`, a function of its asserted statements alone, [`Self::kept`].
     pub(crate) fn annotations(
         snapshot: &Snapshot,
         decide: fn(&Snapshot) -> Option<String>,
     ) -> Option<String> {
-        let (basis, identity) = (Self::of(snapshot), snapshot.asserted_identity());
-        if let Some((at, kept)) = basis.and_then(|basis| basis.annotations.get())
+        let identity = snapshot.asserted_identity();
+        Self::kept(snapshot, |basis| &basis.annotations, identity, decide)
+    }
+
+    /// `decide(snapshot)`, a function of what `identity` names of it, decided once per
+    /// publication: kept in `slot` from the first snapshot that shares the publication's state,
+    /// and taken by a snapshot only where its identity is the one it was decided on (a pending or
+    /// private one has its own). Decided outside the slot: no read waits for another's decision,
+    /// only for a concurrent `set` to store its value.
+    pub(crate) fn kept<T: Clone, I: PartialEq>(
+        snapshot: &Snapshot,
+        slot: fn(&Self) -> &Kept<T, I>,
+        identity: I,
+        decide: impl FnOnce(&Snapshot) -> T,
+    ) -> T {
+        let slot = Self::of(snapshot).map(slot);
+        if let Some((at, kept)) = slot.and_then(|slot| slot.get())
             && *at == identity
         {
             return kept.clone();
         }
         let decided = decide(snapshot);
-        if let Some(basis) = basis.filter(|_| snapshot.shared_state().is_some()) {
-            let _ = basis.annotations.set((identity, decided.clone()));
+        if let Some(slot) = slot.filter(|_| snapshot.shared_state().is_some()) {
+            let _ = slot.set((identity, decided.clone()));
         }
         decided
     }
@@ -1372,6 +1391,9 @@ impl StoreService {
             left_out: Default::default(),
             omission: Default::default(),
             annotations: Default::default(),
+            unread_import: Default::default(),
+            equal_terms: Default::default(),
+            triple_terms: Default::default(),
             shacl_receipt: receipt::PublicationReceipt::new(receipt),
         })
     }
