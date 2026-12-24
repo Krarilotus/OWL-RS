@@ -31,9 +31,9 @@ pub(super) struct Walk<'a> {
     depth: usize,
     /// The callers' checks, for the test of a pair repeated on the active branch.
     callers: Suspended<'a, Check, ()>,
-    // A stopped walk drops its frames before returning their charges.
-    slots: Grant<&'a Budget>,
-    paths: Grant<&'a Budget>,
+    /// The frames' slots and the parked callers' path values: one grant, one spare. A
+    /// stopped walk drops its frames before returning their charges.
+    held: Grant<&'a Budget>,
 }
 
 impl<'a> Walk<'a> {
@@ -42,8 +42,7 @@ impl<'a> Walk<'a> {
             frames: Vec::new(),
             depth: 0,
             callers: Suspended::new(budget),
-            slots: Grant::new(budget),
-            paths: Grant::new(budget),
+            held: Grant::new(budget),
         }
     }
 
@@ -57,7 +56,7 @@ impl<'a> Walk<'a> {
         if self.depth == self.frames.len() {
             if self.frames.len() == self.frames.capacity() {
                 let more = self.frames.capacity().max(4);
-                self.slots.take(more * std::mem::size_of::<Frame>())?;
+                self.held.take(more * std::mem::size_of::<Frame>())?;
                 self.frames.reserve_exact(more);
             }
             self.frames.push(Frame {
@@ -86,7 +85,7 @@ impl<'a> Walk<'a> {
             && values.capacity() > 0
         {
             let bytes = values.capacity() * std::mem::size_of::<TermId>();
-            self.paths.take(bytes)?;
+            self.held.take(bytes)?;
             frame.retained_path = bytes;
         }
         self.callers.park(frame.check, ())
@@ -99,7 +98,7 @@ impl<'a> Walk<'a> {
         frame.path_values = None;
         let bytes = std::mem::take(&mut frame.retained_path);
         if bytes > 0 {
-            self.paths.give_back(bytes);
+            self.held.give_back(bytes);
         }
         let caller = self.frames[..self.depth].last_mut()?;
         self.callers.resume(&caller.check);
@@ -169,8 +168,9 @@ impl<V: ReadView> Validator<'_, V> {
                         continue;
                     }
                     // A property shape that nests none reports its results in place, as its
-                    // frame would have: the usual node shape's sh:property needs no frame.
-                    if !probe && self.leaves[child.0] {
+                    // frame would have: the usual node shape's sh:property needs no frame. A
+                    // caller with path values parks, so the walk charges them while they wait.
+                    if !probe && self.leaves[child.0] && frame.path_values.is_none() {
                         let values = self.path_values(child);
                         let values = values.as_deref().unwrap_or(std::slice::from_ref(&child.1));
                         for constraint in &self.shapes.shapes[child.0].constraints {
