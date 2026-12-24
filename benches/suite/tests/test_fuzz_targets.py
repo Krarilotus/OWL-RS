@@ -114,7 +114,7 @@ fn a_planted_test_with_fixed_cases() {
 
 
 class Planted(unittest.TestCase):
-    """The contract over a copy of nrese-reasoner (its fifteen lines) changed as a commit could change it."""
+    """The contract over a copy of nrese-reasoner (its lines) changed as a commit could change it."""
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="fuzz-targets-")
