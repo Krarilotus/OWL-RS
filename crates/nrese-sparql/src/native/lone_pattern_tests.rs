@@ -31,7 +31,7 @@ fn counted(snapshot: &Snapshot, text: &str) -> (usize, usize) {
         query_dataset(&query),
         query_base(&query),
     );
-    let (pattern, ..) = native_pattern(&query, &options, &ctx).unwrap();
+    let (pattern, ..) = native_pattern(&query, &options, &ctx, false).unwrap();
     BGP_ESTIMATES.set(0);
     let rows = ctx
         .eval_root(&pattern, None)
@@ -104,7 +104,7 @@ fn a_limited_scan_that_keeps_nothing_stops_when_its_query_does() {
             ..QueryOptions::default()
         };
         let ctx = Context::new(&snapshot, &options, query_dataset(&query), None);
-        let (pattern, ..) = native_pattern(&query, &options, &ctx).unwrap();
+        let (pattern, ..) = native_pattern(&query, &options, &ctx, false).unwrap();
         token.cancel();
         let before = witness::get(Site::ScanSteps);
         let stopped = matches!(
@@ -450,13 +450,13 @@ fn same(a: &GraphPattern, b: &GraphPattern) -> bool {
 }
 
 /// Spec: a query that nothing rewrites (no open triple term, QL rewriting, canonical
-/// answers, rewrite pass that changes it, ASK limit or pre-bound values) is prepared
+/// answers, rewrite pass that changes it or pre-bound values), an ASK too, is prepared
 /// without copying its pattern: the executor runs the query's own.
 #[test]
 fn a_query_nothing_rewrites_is_prepared_without_a_copy() {
     let engine = engine();
     let snapshot = engine.snapshot();
-    for text in [ONE, TWO] {
+    for text in [ONE, TWO, "ASK { ?s <http://e/p> ?m . ?m <http://e/q> ?o }"] {
         let query = Query::parse(text, None).unwrap();
         let options = QueryOptions::default();
         let ctx = Context::new(
@@ -465,7 +465,7 @@ fn a_query_nothing_rewrites_is_prepared_without_a_copy() {
             query_dataset(&query),
             query_base(&query),
         );
-        let (prepared, ..) = native_pattern(&query, &options, &ctx).unwrap();
+        let (prepared, ..) = native_pattern(&query, &options, &ctx, false).unwrap();
         assert!(
             same(&prepared, pattern_and_form(&query).0),
             "{text}: copied"

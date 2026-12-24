@@ -51,29 +51,29 @@ fn join_keys(input: &GraphPattern) -> Vec<Variable> {
 }
 
 /// Whether `input` shares a join key ([`join_keys`]) with `rows`; a path's end only where
-/// [`Context::path_from`] follows it, a column without UNDEF (`full`, by column).
-fn connects(rows: &Solutions, full: &[bool], input: &GraphPattern) -> bool {
+/// [`Context::path_from`] follows it, a column without UNDEF (`full`, by column, once asked).
+fn connects(rows: &Solutions, full: &mut [Option<bool>], input: &GraphPattern) -> bool {
     let path = as_path(input).is_some();
-    (join_keys(input).iter()).any(|v| rows.column(v).is_some_and(|c| !path || full[c]))
+    let mut full =
+        |c: usize| *full[c].get_or_insert_with(|| !rows.table.column(c).contains(&UNDEF));
+    (join_keys(input).iter()).any(|v| rows.column(v).is_some_and(|c| !path || full(c)))
 }
 
 /// Which of the `waiting` inputs (indices into `inputs`, in written order) a join takes next
 /// after `rows`: the first that shares a variable with them, the first waiting where the order
-/// is `fixed`; none when none does. Joined first, an unconnected input would multiply every row
-/// so far by its own.
+/// is `fixed` or only one waits; none when none does. Joined first, an unconnected input would
+/// multiply every row so far by its own.
 fn next_input(
     rows: &Solutions,
     inputs: &[GraphPattern],
     waiting: &[usize],
     fixed: bool,
 ) -> Option<usize> {
-    if fixed {
+    if fixed || waiting.len() == 1 {
         return Some(0);
     }
-    let full: Vec<bool> = (rows.table.columns().iter())
-        .map(|column| !column.contains(&UNDEF))
-        .collect();
-    (waiting.iter()).position(|i| connects(rows, &full, &inputs[*i]))
+    let mut full = vec![None; rows.vars.len()];
+    (waiting.iter()).position(|i| connects(rows, &mut full, &inputs[*i]))
 }
 
 impl Context<'_> {
@@ -499,11 +499,8 @@ impl Context<'_> {
                 });
                 // `inner` from `from`, then the bindings.
                 let extend = |from: Solutions| -> NativeResult<Solutions> {
-                    let mut solutions = self.eval_from(from, inner)?;
-                    for (variable, expression) in bindings {
-                        solutions = self.extend(solutions, variable, expression)?;
-                    }
-                    Ok(solutions)
+                    let solutions = self.eval_from(from, inner)?;
+                    self.extend_all(solutions, bindings)
                 };
                 if inside {
                     extend(seed)
