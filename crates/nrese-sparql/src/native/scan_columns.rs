@@ -25,6 +25,10 @@ impl<'b> Columns<'b> {
         }
     }
 
+    pub(super) fn rows(&self) -> usize {
+        self.columns[0].len()
+    }
+
     /// Room for exactly `rows` more rows.
     pub(super) fn reserve(&mut self, rows: usize) -> Result<(), BudgetExceeded> {
         self.columns
@@ -37,6 +41,18 @@ impl<'b> Columns<'b> {
         debug_assert_eq!(row.len(), self.columns.len());
         for (column, &value) in self.columns.iter_mut().zip(row) {
             column.push(value)?;
+        }
+        Ok(())
+    }
+
+    /// The rows of `columns` (one per column of this table, of equal lengths) appended.
+    pub(super) fn extend<'c>(
+        &mut self,
+        columns: impl ExactSizeIterator<Item = &'c [u64]>,
+    ) -> Result<(), BudgetExceeded> {
+        debug_assert_eq!(columns.len(), self.columns.len());
+        for (column, values) in self.columns.iter_mut().zip(columns) {
+            column.extend_from_slice(values)?;
         }
         Ok(())
     }

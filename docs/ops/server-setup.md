@@ -438,6 +438,12 @@ versions can't open it after that:** take the copy in step 1 before it.
   what the shapes say against it. The originals are kept in
   `quarantine/converted-<revision>-<time>.jsonl` of the store's directory; image backups and
   replicas don't carry these files ([limits](../limits.md#language-datatypes)).
+  A store whose GraphDB ruleset or the server's configured one names such a value keeps its values
+  and its format, so that the rules match as before, also while its own reasoning doesn't use them.
+  The log says so at each start. Once neither names one, the next start converts the store. So does
+  any open for writing without these rules: a start with the configured ones taken out, or a `load`
+  or `query` with another configuration. That can't be undone, and the rules match none of the
+  converted values.
 - Each directory gets its file `store.role` ([data directories](#store-role)). One that holds only the
   server's own records, or their remains, no longer opens as a repository until that file says so.
 - With reasoning on, a store of v1.5.0 derives its inferences again once. One of v1.5.1 does so only

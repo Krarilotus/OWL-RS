@@ -127,7 +127,7 @@ impl GraphSet {
 
 /// The dataset a request reads by: the protocol's if there is one, else the query's own
 /// (`FROM`, `FROM NAMED`; for an update `USING`, `WITH`); `None` where that leaves the
-/// store's dataset as it is. [`ResolvedDataset::resolve`], [`omits_store_default_graph`] and
+/// store's dataset as it is. `ResolvedDataset::resolve`, [`omits_store_default_graph`] and
 /// the store's preparation of scoped inference all take it from here.
 pub fn effective(
     protocol: Option<&QueryDatasetSpecification>,
@@ -141,7 +141,7 @@ pub fn effective(
 
 /// Whether the dataset a request reads by ([`effective`]) leaves the store's default graph,
 /// where the inferred statements are kept, out of its default graph: names it neither by
-/// its own name nor by another store's ([`crate::compat`]), as [`ResolvedDataset::resolve`]
+/// its own name nor by another store's ([`crate::compat`]), as `ResolvedDataset::resolve`
 /// reads them. A list of graphs with the scoped inferred layer has inferred statements of its
 /// own: never (`resolve` adds the layer to a list of graphs alone).
 pub fn omits_store_default_graph(
