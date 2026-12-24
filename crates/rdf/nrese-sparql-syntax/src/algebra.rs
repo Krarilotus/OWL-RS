@@ -32,8 +32,11 @@ impl From<NamedNode> for PropertyPathExpression {
 }
 
 impl PropertyPathExpression {
-    /// `steps` in sequence, nested sequences flattened; one step is itself.
-    pub fn sequence(steps: Vec<Self>) -> Self {
+    /// `steps` in sequence, nested sequences flattened; one step is itself, most often an IRI.
+    pub fn sequence(mut steps: Vec<Self>) -> Self {
+        if let [Self::NamedNode(_)] = steps[..] {
+            return steps.pop().expect("one");
+        }
         let mut steps = flatten(steps, |path| match path {
             Self::Sequence(steps) => Some(std::mem::take(steps)),
             _ => None,
@@ -45,7 +48,10 @@ impl PropertyPathExpression {
     }
 
     /// `paths` as alternatives, nested alternatives flattened; one path is itself.
-    pub fn alternative(paths: Vec<Self>) -> Self {
+    pub fn alternative(mut paths: Vec<Self>) -> Self {
+        if let [Self::NamedNode(_)] = paths[..] {
+            return paths.pop().expect("one");
+        }
         let mut paths = flatten(paths, |path| match path {
             Self::Alternative(paths) => Some(std::mem::take(paths)),
             _ => None,
