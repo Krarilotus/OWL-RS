@@ -87,8 +87,14 @@ fn line_ends(text: &[u8], before: u8) -> u64 {
         .count() as u64
 }
 
-/// Lines of a document (ending at `\n` or `\r`, as N-Triples' `EOL` allows). `\r\n` gives an
-/// empty line between the two, which isn't counted: only an empty line has to ask. A line is
+/// Whether the byte `at` is the `\n` of a `\r\n`, whose `\r` ended the line before. Only an
+/// empty line has to ask.
+#[cold]
+fn follows_return(text: &[u8], at: usize) -> bool {
+    at > 0 && text[at - 1..=at] == *b"\r\n"
+}
+
+/// Lines of a document (ending at `\n`, `\r` or `\r\n`, as N-Triples' `EOL` allows). A line is
 /// returned as a range, to borrow with [`Lines::slice`] until the next call: callers can
 /// skip lines without holding a borrow. The reader's buffer grows for a line longer than it.
 pub(crate) struct Lines<'a, R> {
@@ -97,7 +103,7 @@ pub(crate) struct Lines<'a, R> {
     before: Before<'a>,
     /// Their number, once counted: every error after the first takes it from here.
     counted: Cell<Option<u64>>,
-    /// The byte offset of the next line, and the number of lines counted so far.
+    /// The byte offset of the next line, and the number of lines returned so far.
     offset: u64,
     line: u64,
     /// The offset of the line returned last.
@@ -219,13 +225,19 @@ impl<R: Read> Lines<'_, R> {
     pub(crate) fn next(&mut self) -> io::Result<Option<Range<usize>>> {
         let (from, length, consumed) = match &mut self.source {
             Source::Slice(bytes) => {
-                let rest = &bytes[self.position..];
-                if rest.is_empty() {
-                    return Ok(None);
-                }
-                let (length, consumed) = match memchr2(b'\n', b'\r', rest) {
-                    Some(i) => (i, i + 1),
-                    None => (rest.len(), rest.len()),
+                let (length, consumed) = loop {
+                    let rest = &bytes[self.position..];
+                    if rest.is_empty() {
+                        return Ok(None);
+                    }
+                    match memchr2(b'\n', b'\r', rest) {
+                        Some(0) if follows_return(bytes, self.position) => {
+                            self.position += 1;
+                            self.offset += 1;
+                        }
+                        Some(i) => break (i, i + 1),
+                        None => break (rest.len(), rest.len()),
+                    }
                 };
                 let from = self.position;
                 self.position += consumed;
@@ -239,8 +251,14 @@ impl<R: Read> Lines<'_, R> {
                 eof,
             } => {
                 let found = loop {
-                    if let Some(i) = memchr2(b'\n', b'\r', &buffer[*start..*end]) {
-                        break (*start, i, i + 1);
+                    match memchr2(b'\n', b'\r', &buffer[*start..*end]) {
+                        Some(0) if follows_return(buffer, *start) => {
+                            *start += 1;
+                            self.offset += 1;
+                            continue;
+                        }
+                        Some(i) => break (*start, i, i + 1),
+                        None => {}
                     }
                     if *eof {
                         if start == end {
@@ -270,8 +288,7 @@ impl<R: Read> Lines<'_, R> {
         };
         self.line_start = self.offset;
         self.offset += consumed as u64;
-        let between = length == 0 && from > 0 && self.slice(from - 1..from + 1) == b"\r\n";
-        self.line += u64::from(!between);
+        self.line += 1;
         self.unterminated = consumed == length;
         Ok(Some(from..from + length))
     }
@@ -292,7 +309,7 @@ mod tests {
     #[test]
     fn lines_end_at_either_terminator() {
         let text = b"a\nbb\r\nccc\rd";
-        let expected = ["a", "bb", "", "ccc", "d"];
+        let expected = ["a", "bb", "ccc", "d"];
         assert_eq!(all(Lines::from_slice(text, 0)), expected);
         assert_eq!(all(Lines::from_reader(&text[..], 0)), expected);
     }
