@@ -12,6 +12,7 @@ import tempfile
 import tomllib
 import unittest
 from pathlib import Path
+from unittest import mock
 
 READS = ("benches/count/", "benches/cases/", "benches/fast/queries/", "benches/fast/updates/after-load/", "crates/**/Cargo.toml")
 
@@ -53,6 +54,11 @@ class List(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "nrese-none"):
             night.listed("nrese-dl,nrese-none")
 
+    def test_every_row_s_texts_and_the_catalogue_s_size_are_read_from_a_commit(self):
+        files = night.texts("HEAD")
+        self.assertEqual([], [name for name, row in night.listed().items() if night.made_of(row, files) is None])
+        self.assertRegex(night.stands_for(night.listed(), "HEAD"), r"^\d+ of \d{3} catalogued cases$")
+
 
 class Job(unittest.TestCase):
     def test_no_side_reads_a_file_that_is_written_for_the_other(self):
@@ -84,6 +90,19 @@ class Report(unittest.TestCase):
         self.pair, self.sums = "a" * 40 + " " + "b" * 40, "1" * 64 + "  before\n" + "2" * 64 + "  after"
         self.lab = "d" * 40
         self.lab_sums, self.features, self.crates = "3" * 64 + "  lab-before\n" + "4" * 64 + "  lab-after", ("one\ntwo", "two\nthree"), "all"
+        # What git knows: each text at the tool's commit, and whether an earlier head is in this one's history.
+        self.texts, self.history = {"fast/queries/s/q.rq": "1", "fast/queries/s/other.rq": "2", "fast/updates/after-load/hundred.ru": "3", "count/src/main.rs": "4"}, True
+        patch = mock.patch.object(night, "git", lambda asked, *_: {
+            "ls-tree": "".join(f"100644 blob {blob}\tbenches/{path}\n" for path, blob in self.texts.items()),
+            "grep": "c:one.toml:5\nc:two.toml:4\n", "merge-base": "" if self.history else None}[asked])
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def kept(self, name: str) -> str:
+        """The last report as the file that --json leaves."""
+        file = self.out / f"{name}-table.json"
+        file.write_text(json.dumps({**self.said, "job": name}), encoding="utf-8")
+        return str(file)
 
     def write(self):
         counts = ["\t".join(map(str, (side, name, calls, run, 1_000_000 + calls * each, 0, self.said_by.get((side, name, calls), "rows 7"))))
@@ -93,10 +112,10 @@ class Report(unittest.TestCase):
                            "lab-sha256.txt": self.lab_sums, "lab-features-before.txt": self.features[0], "lab-features-after.txt": self.features[1], "asked.json": json.dumps(self.asked), "counts.tsv": "\n".join(counts), "complete": ""}.items():
             (self.out / name).write_text(text + "\n", encoding="utf-8")
 
-    def report(self, result=DONE, write=True, last=None) -> dict[str, dict]:
+    def report(self, result=DONE, write=True, best=()) -> dict[str, dict]:
         if write:
             self.write()
-        self.said = night.night("j", {"result": result, "run_path": str(self.out)}, last)
+        self.said = night.night("j", {"result": result, "run_path": str(self.out)}, best)
         self.assertEqual({row["row"] for row in self.said["rows"]}, set(self.rows) if result == DONE and (self.out / "plan.json").exists() else set(night.listed()))
         return {row["row"]: row for row in self.said["rows"]}
 
@@ -117,53 +136,73 @@ class Report(unittest.TestCase):
         first = [line for line in night.table(self.said).splitlines() if line.startswith("| ")][1]
         self.assertTrue(first.startswith("| other | **more** | +1.00 % |"), first)
 
-    def test_a_row_that_rose_since_the_last_count_stands_first_though_it_counts_fewer_than_the_release(self):
-        # 20 % cheaper than the release at the last count, 10 % now: 0.9 over 0.8 is 12.5 % more.
-        self.calls["after", "other"], self.calls["after", "after"] = 800, 800
+    def test_a_row_above_its_best_stands_first_every_night_until_it_is_back_or_accepted(self):
+        # 20 % cheaper than the release at its best, then 10 %: 0.9 over 0.8 is 12.5 % more.
+        nights = []
+        for after, rose, said in ((800, False, "no earlier table to compare with"), (900, True, "1 rose above their best"), (900, True, "1 rose above their best"), (800, False, "0 rose above their best")):
+            self.calls["after", "other"] = after
+            row, lines = self.report(best=nights)["other"], [line for line in night.table(self.said).splitlines() if line.startswith(("| ", "**v0"))]
+            self.assertEqual((row["says"], row.get("rose", False)), ("fewer", rose))
+            self.assertEqual(lines[2].startswith("| other | fewer | -10.00 % | **+12.50 % (bbbbbbbbb)** |"), rose, lines[2])
+            self.assertIn(f"0 counted more than their bound against v0 (aaaaaaaaa), {said};", lines[0])
+            nights.append(self.kept(f"night-{len(nights)}"))
+        # Accepted: the first night is no longer given.
+        self.calls["after", "other"] = 900
+        self.assertFalse(self.report(best=nights[1:3])["other"]["rose"])
+
+    def test_only_the_same_row_with_the_same_answer_has_a_best(self):
+        self.rows["other"] = {**self.rows["other"], "query": "s/other"}
+        self.rows["landing"] = {"case": "c", "crates": ["nrese-store"], "landing": "rebuild", "bound": 0.005, "sizes": [100, 200]}
+        self.calls |= {(side, "landing"): 1000 for side in night.SIDES}
         self.report()
-        last, self.calls["after", "other"] = self.said, 900
-        rows = self.report(last=last)
-        self.assertEqual((rows["other"]["says"], rows["other"]["rose"], rows["after"]["rose"]), ("fewer", True, False))
-        self.assertAlmostEqual(rows["other"]["since"], 0.125)
-        first = [line for line in night.table(self.said).splitlines() if line.startswith("| ")][1]
-        self.assertTrue(first.startswith("| other | fewer | -10.00 % | **+12.50 %** |"), first)
-        self.assertIn("1 counted more than their bound", night.table(self.said).splitlines()[0])
-        self.assertNotIn("another perf lab", night.table(self.said))
-        # Another query, an expected answer of another one's, or another answer of the head's: not the same row any more.
-        # Another release: not one row. Another lab: the rows stand, and the table says so.
-        self.rows["other"], self.rows["fits"] = {**self.rows["other"], "query": "s/other"}, self.rows["star"]
-        self.rows["later"], self.asked["later"] = {**self.rows["star"], "value": "2"}, {side: {**self.asked["star"][side], "value": "2"} for side in night.SIDES}
-        self.calls |= {(side, name): 1000 for side in night.SIDES for name in ("later", "fits")}
-        self.said_by = {(side, "after", 200): "rows 8" for side in night.SIDES}
-        last["rows"].append({**next(row for row in last["rows"] if row["row"] == "star"), "row": "later"})
+        best, every = [self.kept("best")], {"star", "other", "after", "landing"}
+        digest = {side: {**self.asked["other"][side], "digest": "e"} for side in night.SIDES}
+        for what, changed, lost in ((self.texts, {}, set()), (self.texts, {"fast/queries/s/other.rq": "9"}, {"other"}), (self.texts, {"fast/updates/after-load/hundred.ru": "9"}, {"after"}),
+                                    (self.texts, {"count/src/main.rs": "9"}, {"landing"}), (self.asked, {"other": digest}, {"other"}),
+                                    (self.said_by, {(side, "after", 200): "rows 8" for side in night.SIDES}, {"after"}),
+                                    (self.rows, {"other": {**self.rows["other"], "args": ["--reason", "rdfs"]}}, {"other"})):
+            with self.subTest(changed), mock.patch.dict(what, changed):
+                rows = self.report(best=best)
+                self.assertEqual({name for name in every if "above" not in rows[name]}, lost)
         self.lab = "e" * 40
-        rows = self.report(last=last)
-        self.assertFalse(any("since" in rows[name] for name in ("other", "later", "after")))
-        self.assertIn("another perf lab", night.table(self.said))
-        self.assertIn("since", rows["star"])
-        self.assertFalse(any("since" in row for row in self.report(last={**last, "pair": "ccccccccc to bbbbbbbbb"}).values()))
+        self.assertEqual(self.report(best=best)["star"]["best"], "bbbbbbbbb, another perf lab")
+        self.texts.clear()
+        self.assertFalse(any("above" in row for row in self.report(best=best).values()), "nobody knows the texts")
+
+    def test_a_table_that_is_no_basis_is_left_out_and_named(self):
+        self.report()
+        kept, self.crates = self.kept("whole"), "nrese-store"
+        self.report()
+        self.report(best=[kept, self.kept("part"), str(self.out / "none.json")])
+        self.assertTrue(self.said["best"].startswith("3 of 5 rows have a best to compare with, from 2 earlier tables; part has only the rows for nrese-store; none.json isn't"), self.said["best"])
+        for self.history, self.pair, why in ((False, self.pair, "whole counted bbbbbbbbb, which isn't in this head's history"), (True, "c" * 40 + " " + "b" * 40, "whole is against another release")):
+            self.assertFalse(any("above" in row for row in self.report(best=[kept]).values()))
+            self.assertIn(why, night.table(self.said))
+            self.assertIn("no earlier table to compare with", night.table(self.said))
 
     def test_the_first_line_says_what_was_asked_for_and_what_is_not_known(self):
         self.crates = "nrese-store"
         self.calls["after", "other"] = 1010
         self.asked["after"]["after"] = {"answer": "", "error": "refused"}
         self.report()
-        self.assertIn("Only nrese-store: 5 of 9 rows. 1 counted more than their bound, 1 not known.", night.table(self.said).splitlines()[0])
+        self.assertIn("Only nrese-store: 5 of 9 rows for 1 of 9 catalogued cases. 1 counted more than their bound against v0 (aaaaaaaaa), "
+                      "no earlier table to compare with; 0 more, within their bound; 1 not known.", night.table(self.said).splitlines()[0])
         self.assertIn("| after | **no count** |", night.table(self.said))
         self.assertIn("before alone one; after alone three", night.table(self.said))
 
-    def test_a_row_whose_equal_runs_lie_further_apart_than_its_bound_has_no_verdict(self):
-        # 2 % and 10 % dearer, with runs that lie 3 % of the work apart.
-        for after in (1020, 1100):
-            self.calls["after", "other"] = after
-            self.write()
-            text = (self.out / "counts.tsv").read_text(encoding="utf-8")
-            for run in (1, 2):
-                text = text.replace(f"before\tother\t200\t{run}\t1200000", f"before\tother\t200\t{run}\t1203000")
-            (self.out / "counts.tsv").write_text(text, encoding="utf-8")
-            row = self.report(write=False)["other"]
-            self.assertEqual((row["says"], row["compared"]), ("unsteady", False))
-            self.assertIn("1 not known", night.table(self.said).splitlines()[0])
+    def test_a_row_is_unsteady_only_where_its_spread_leaves_the_bound_open(self):
+        # Its runs lie 3 % of the work apart: 2 % may be nothing, 10 % can't be, and neither can 10 % fewer be a loss.
+        for after, says in ((1020, "unsteady"), (1100, "more"), (900, "fewer")):
+            with self.subTest(after):
+                self.calls["after", "other"] = after
+                self.write()
+                text = (self.out / "counts.tsv").read_text(encoding="utf-8")
+                for run in (1, 2):
+                    text = text.replace(f"before\tother\t200\t{run}\t1200000", f"before\tother\t200\t{run}\t1203000")
+                (self.out / "counts.tsv").write_text(text, encoding="utf-8")
+                row = self.report(write=False)["other"]
+                self.assertEqual((row["says"], row["compared"]), (says, says != "unsteady"))
+                self.assertIn(f"{int(says == 'unsteady')} not known", night.table(self.said).splitlines()[0])
 
     def test_a_job_is_reported_with_the_plan_it_was_counted_with(self):
         # Not one of these rows, their three runs or their release is in today's list.
