@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use crate::support::in_memory_store_config;
 use nrese_rdf::GraphName;
-use nrese_sparql::GraphAccess;
+use nrese_sparql::{GraphAccess, GraphPatterns};
 use nrese_store::{
     DatasetBackupFormat, DatasetRestoreRequest, GraphReadRequest, GraphResultFormat, GraphTarget,
     GraphWriteRequest, MutationCommand, MutationPipeline, ReadContext, ReadScope, Refusal,
@@ -31,8 +31,11 @@ fn store() -> StoreService {
 
 fn public() -> ReadScope {
     ReadScope::Graphs(Arc::new(GraphAccess {
-        prefixes: vec!["urn:g:public".to_owned()],
-        default_graph: true,
+        patterns: GraphPatterns {
+            prefixes: vec!["urn:g:public".to_owned()],
+            default_graph: true,
+            ..GraphPatterns::default()
+        },
         ..GraphAccess::default()
     }))
 }
@@ -228,7 +231,10 @@ fn public_writer() -> Requester {
     Requester::new(
         public(),
         WriteScope::Graphs(Arc::new(GraphAccess {
-            prefixes: vec!["urn:g:public".to_owned()],
+            patterns: GraphPatterns {
+                prefixes: vec!["urn:g:public".to_owned()],
+                ..GraphPatterns::default()
+            },
             ..GraphAccess::default()
         })),
     )
@@ -387,7 +393,10 @@ fn service_is_a_privilege_of_its_own() {
     let store = store();
     let restricted = |service: bool| {
         ReadScope::Graphs(Arc::new(GraphAccess {
-            default_graph: true,
+            patterns: GraphPatterns {
+                default_graph: true,
+                ..GraphPatterns::default()
+            },
             service,
             ..GraphAccess::default()
         }))
@@ -681,8 +690,11 @@ fn memory_refusals_tell_a_restricted_requester_nothing_of_hidden_sizes() {
         pipeline
     });
     let supported = ReadScope::Graphs(Arc::new(GraphAccess {
-        prefixes: vec!["urn:g:public".to_owned()],
-        default_graph: true,
+        patterns: GraphPatterns {
+            prefixes: vec!["urn:g:public".to_owned()],
+            default_graph: true,
+            ..GraphPatterns::default()
+        },
         inferred: true,
         inferred_by_support: true,
         ..GraphAccess::default()
@@ -836,8 +848,11 @@ fn read_within(
 /// makes its view, built from the support sets of every graph.
 fn supported_reader() -> ReadScope {
     ReadScope::Graphs(Arc::new(GraphAccess {
-        prefixes: vec!["urn:g:public".to_owned()],
-        default_graph: true,
+        patterns: GraphPatterns {
+            prefixes: vec!["urn:g:public".to_owned()],
+            default_graph: true,
+            ..GraphPatterns::default()
+        },
         inferred: true,
         inferred_by_support: true,
         ..GraphAccess::default()
