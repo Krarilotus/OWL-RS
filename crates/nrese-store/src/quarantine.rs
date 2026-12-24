@@ -2514,7 +2514,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.nt");
         let lines = (1..=64).map(|n| format!("<urn:a b> <urn:p> \"{n}\" .\n"));
-        fs::write(&path, lines.collect::<String>()).unwrap();
+        let document = lines.collect::<String>();
+        fs::write(&path, &document).unwrap();
         let read = path.clone();
         let before = move |n| {
             if n == 0 {
@@ -2523,10 +2524,19 @@ mod tests {
         };
         let (loaded, listed) = load_on(4, &path, Box::new(before));
         assert_eq!(loaded.unwrap().quarantined_records, 64);
-        // The parts' errors come in any order: some may have been read before the removal.
+        // The parts' errors come in any order: some may have been read before the removal, and one
+        // may have its line and no text. An id ends in the statement's byte.
         let wrong: Vec<_> = (listed.iter())
-            .map(|s| (s.text.as_deref().unwrap_or_default(), s.line))
-            .filter(|(text, line)| *line != 0 && !text.contains(&format!("\"{line}\"")))
+            .map(|s| {
+                let (_, byte) = s.id.rsplit_once('.').unwrap();
+                let before = &document[..byte.parse::<usize>().unwrap()];
+                let line = before.matches('\n').count() as u64 + 1;
+                (line, s.line, s.text.as_deref())
+            })
+            .filter(|&(line, told, text)| {
+                let others = |text: &str| !text.contains(&format!("\"{line}\""));
+                told != 0 && told != line || text.is_some_and(others)
+            })
             .collect();
         assert!(wrong.is_empty(), "{wrong:#?}");
         assert!(listed.iter().any(|s| s.line == 0));
