@@ -1111,7 +1111,7 @@ pub(crate) fn certify(
 /// `ask(snapshot)`, a question about all a reader reads: for a reader of every graph (no
 /// `access`) worked out once a version, in its publication's `slot`; one of some graphs, whose
 /// answer is theirs alone, asks each time.
-fn of_the_version<T: Clone>(
+pub(crate) fn of_the_version<T: Clone>(
     snapshot: &Snapshot,
     access: Option<&nrese_sparql::GraphAccess>,
     slot: fn(&crate::service::PublicationBasis) -> &crate::service::Kept<T>,

@@ -238,10 +238,12 @@ pub(crate) struct PublicationBasis {
     /// asserted statements it was decided on.
     annotations: Kept<Option<String>, nrese_engine::AssertedIdentity>,
     /// What a read's status asks of the whole version, for a reader of every graph: the first
-    /// `owl:imports` unread, whether two different terms are equal, whether a triple term is held.
+    /// `owl:imports` unread, whether two different terms are equal, whether a triple term is held,
+    /// what is told of a key without a property.
     pub(crate) unread_import: Kept<Option<String>>,
     pub(crate) equal_terms: Kept<bool>,
     pub(crate) triple_terms: Kept<bool>,
+    pub(crate) key_without_property: Kept<Option<String>>,
     shacl_receipt: receipt::PublicationReceipt,
 }
 
@@ -1403,6 +1405,7 @@ impl StoreService {
             unread_import: Default::default(),
             equal_terms: Default::default(),
             triple_terms: Default::default(),
+            key_without_property: Default::default(),
             shacl_receipt: receipt::PublicationReceipt::new(receipt),
         })
     }
@@ -2991,13 +2994,18 @@ impl StoreService {
             ),
         };
         status.incomplete("rules", reason);
-        if status.regime == Some(nrese_sparql::Regime::Owl2Rl)
-            && let Some(key) = crate::dl::query::key_without_property(
+        if status.regime == Some(nrese_sparql::Regime::Owl2Rl) {
+            use crate::dl::query::{key_without_property, of_the_version};
+            let access = prepared.access().map(|a| &**a);
+            let ask = |snapshot: &Snapshot| key_without_property(snapshot, access);
+            if let Some(key) = of_the_version(
                 at.snapshot(),
-                prepared.access().map(|a| &**a),
-            )
-        {
-            status.incomplete("rules", key);
+                access,
+                |kept| &kept.key_without_property,
+                ask,
+            ) {
+                status.incomplete("rules", key);
+            }
         }
         certify_closure(
             &mut status,
