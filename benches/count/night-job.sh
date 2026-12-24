@@ -2,8 +2,9 @@
 # The fleet job of benches/count/night.sh: night-job.sh BEFORE HEAD CRATES (full ids), in a checkout of
 # the tool's own commit, which has both in its history. Only the fleet starts it.
 #
-# The tool's commit lends both sides its runner, its perf lab and its build settings: they differ by their
-# product alone. Results ($FLEET_OUT): job.sh's, lab-sha256.txt, tool.txt, and night.py's asked.json and plan.json.
+# The tool's commit lends both sides its runner, its perf lab and its build settings. The lab is an example, so
+# it also turns on what its side's dev-dependencies name: lab-features-SIDE.txt holds that for the report.
+# Results ($FLEET_OUT): job.sh's, lab-sha256.txt, tool.txt, and night.py's asked.json and plan.json.
 set -euo pipefail
 before=$1 head=$2 crates=$3 out=$FLEET_OUT here=$PWD
 # Where `build` takes the runner from.
@@ -25,6 +26,8 @@ overlay() {
 # lab SIDE: the perf lab over the source that `build SIDE` left, as bin/lab-SIDE.
 lab() {
   cd "$work/src"
+  cargo tree --locked -e normal,dev,features --prefix none -p nrese-store > "$work/tree"
+  grep -oE '^nrese-[a-z0-9-]+ feature "[^"]+"' "$work/tree" | sort -u > "$out/lab-features-$1.txt"
   if cargo build --release --locked -p nrese-store --example perf_lab > "$out/logs/build-lab-$1.log" 2>&1; then
     cp "$CARGO_TARGET_DIR/release/examples/perf_lab" "$work/bin/lab-$1"
   else

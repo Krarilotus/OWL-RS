@@ -68,24 +68,29 @@ A second plan, with its own list and report: the catalogue's cases on the last r
 
     export FLEET_OWNER=t3:<your own thread>
     bash benches/count/night.sh [HEAD] [--crates A,B]   # prints the job's name; --crates: only their rows
-    bash benches/count/night.sh report JOB [--json]     # the table, what got worse first
+    bash benches/count/night.sh report JOB [--since LAST] [--json]   # the table, what counted more first
 
 `night.toml` is the list and says what a row can be. **A row's figure** is what one call costs: the median of
 five processes with twice the calls less the median of five with the calls, over the calls. A load is a file
 against one of twice its size, so it is the second half's cost.
 
 **It says what it saw of the instructions, never "level" or "faster".** A pool, a table or a lock that threads
-share can cost far more time than instructions. So every row is marked "needs a time", whichever way its count
-went, and is level only with a timed run beside it, unless the list says why not (`alone`).
+share can cost far more time than instructions, so only a time beside a row clears it.
+
+**Since the last count:** with `--since LAST`, an earlier job, each row also says how its ratio to the release
+has changed since. A row that rose by more than its bound stands with those that counted more, whatever it says
+against the release: a loss of today is easily hidden under a gain of last month. For a package, LAST is the last
+night of the line, so that you see the package and not the whole line. "-" is a row that wasn't the same then.
 
 | It says | When |
 |---|---|
 | **more**, fewer | by more than the spread and more than the bound (0.5 %; 1 % for the classifications) |
+| more, within its bound | by more than the spread |
 | no more | the rest that was compared |
 | **gain shrank** | the row's bound is below 0, a gain that has to stay, and it no longer does |
 | unsteady | equal runs lie further apart than the bound: no verdict, however large the change |
 | fits, **no longer fits** | the query was answered within the row's memory limit, or no more on the head; it is not counted |
-| not comparable, not compared | the sides answer differently or one of them doesn't build; both are one program |
+| not comparable, not compared | the sides answer differently, or one of them doesn't build; both are one program |
 | no count | a run failed or answered wrongly; every row, if the job didn't end well or a file is missing |
 
 - **The planted loss:** one row's query runs 2 % more often on the head than the row says. If the report
@@ -95,7 +100,13 @@ went, and is level only with a timed run beside it, unless the list says why not
 - **What both sides share:** the perf lab, the runner and `.cargo/config.toml` come from the commit you
   submit from. So a head without this tool can be counted, if it is in your history.
 - **One commit against itself** (`COUNT_BEFORE=X night.sh X`) checks the tool and shows the spread.
-- **Hosts:** 16 cores or more, and valgrind exactly as `job-parts.sh` pins it in the host's package sources.
+- **Hosts:** valgrind exactly as `job-parts.sh` pins it has to be in the host's package sources. Shown on Ubuntu
+  24.04, with 6 and with 16 cores; a job takes about an hour and a quarter.
+- **The perf labs' features:** the lab is an example, so it is built with its side's dev-dependencies. What they
+  turn on and a server doesn't have is counted too; the report names where the sides differ.
+- **The result cache** keeps a part of a query only if it took 20 microseconds or more. Under the counter all
+  takes longer, so the cached rows also count keeping what a server would let go. The rows with another subject
+  at each call hold the lab's own work for each query file too, which waters a change down.
 
 **What reads as no more here and may be slower,** besides time, memory, disk, waiting and HTTP: what a process
 does once (its start, the first execution, the first half of a load); parsing, in the rows of a repeated query;

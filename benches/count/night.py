@@ -3,7 +3,7 @@
     night.py release                      the release's commit and tree (night-job.sh)
     night.py check CRATES                 the rows for CRATES (`all`, or a comma list); exit 2 where one has none
     night.py run CRATES WORK OUT          the data, each row asked once, then its counted runs (night-job.sh)
-    fleet results JOB --json | night.py report JOB [--json]
+    night.py report JOB LAST [--json]     its table; stdin: a list of the fleet's answers for JOB and, or null, for LAST
 
 A row is asked once on each side without the counter: its answer, its operators, its whole answer's digest. The
 counted runs carry none of that. What makes a job's files whole, and a row's work from its runs, is report.py's.
@@ -31,13 +31,15 @@ SLOTS = 4
 BOUND = 0.005
 # What the planted row runs too often, and between which figures the report has to find it.
 PLANTED, FOUND = 1.02, (0.015, 0.025)
-WORSE = ("more", "gain shrank", "no longer fits")
+# The rows that stand first, and those of which nothing is known.
+MORE, UNKNOWN = ("more", "gain shrank", "no longer fits"), ("no count", "not comparable", "not compared", "unsteady")
+# What of a row's definition changes nothing of its count.
+BESIDE = ("bound", "case", "compare", "crates", "route", "rows", "value")
 HEAD = """\
-Instruction counts of the catalogue's cases. They can't see time, memory, input and output, or
-waiting, so "no more" or "fewer" instructions is not level or faster: what threads share can cost far more
-time than instructions. A row marked "needs a time", here {marked}, is level only with a timed run beside it.
-A large copy counts byte by byte, though it takes next to no time: such a difference needs a time too. Both
-sides run the perf lab, the runner and the build settings (`.cargo/config.toml`) of {tool}."""
+**One thread, in memory, small data, after warm-up, no HTTP.** And instructions alone: what threads share, trips to memory
+and waiting can cost far more time, so "no more" and "fewer" are not level or faster, and only a time clears a row. A large
+copy counts byte by byte, though it takes next to no time. Both sides run the perf lab, the runner and the build settings
+(`.cargo/config.toml`) of {tool}."""
 
 
 def release() -> dict[str, str]:
@@ -63,14 +65,13 @@ def listed(crates: str = "all") -> dict[str, dict]:
 
 # The job.
 
-def generate(rows: dict, work: Path, out: Path) -> dict[str, Path]:
+def generate(rows: dict, work: Path) -> dict[str, Path]:
     """Every data set of the rows, written once: both sides read the same bytes."""
     files = {}
     for spec in dict.fromkeys(x for row in rows.values() if "landing" not in row for x in (row["data"], row.get("twice")) if x):
         kind, *settings = spec.split()
         files[spec] = work / f"data-{len(files)}.{'ttl' if 'turtle' in kind else 'nt'}"
-        with (out / "logs" / f"data-{len(files)}.json").open("w") as expected:  # what the generator knows of it
-            subprocess.run([work / "bin/lab-after", "generate", kind, files[spec], *settings], check=True, timeout=900, stdout=expected)
+        subprocess.run([work / "bin/lab-after", "generate", kind, files[spec], *settings], check=True, timeout=900, stdout=subprocess.DEVNULL)
     return files
 
 
@@ -126,7 +127,7 @@ def answer(said: dict) -> str:
 def unexpected(row: dict, said: str) -> str | None:
     """What the row expects in place of the answer SAID, or nothing."""
     rows, hits = row.get("rows", row["calls"] if "commits" in row else None), row.get("cache", "")
-    return None if (rows is None or said.split()[-1] == str(rows)) and said.startswith(hits) else f"answered {said}, not {hits} {rows} rows"
+    return None if (rows is None or said.split()[-1] == str(rows)) and said.startswith(hits) else f"answered {said}, not {f'{hits}, ' if hits else ''}{rows}"
 
 
 def run(argv: list, log: Path, env: dict) -> int:
@@ -183,10 +184,10 @@ def count(key: tuple, argv: list[str], threads: int, hashes: dict, work: Path, o
 def job(crates: str, work: Path, out: Path) -> None:
     rows = listed(crates)
     # What this job counts, for its report: the list may have changed by then.
-    (out / "plan.json").write_text(json.dumps({"runs": RUNS, "release": release(), "rows": rows}, indent=1) + "\n", encoding="utf-8")
+    (out / "plan.json").write_text(json.dumps({"runs": RUNS, "release": release(), "crates": crates, "of": len(listed()), "rows": rows}, indent=1) + "\n", encoding="utf-8")
     hashes = dict(reversed(line.split()) for file in ("sha256.txt", "lab-sha256.txt")
                   for line in (out / file).read_text(encoding="utf-8").splitlines())
-    files = generate(rows, work, out)
+    files = generate(rows, work)
     with ThreadPoolExecutor(SLOTS) as pool:
         asked = {(name, side): pool.submit(ask, name, row, side, command(name, row, side, 1 if "query" in row and "subject" not in row else row["calls"], files, work), work, out)
                  for name, row in rows.items() if "landing" not in row for side in SIDES}
@@ -201,17 +202,17 @@ def job(crates: str, work: Path, out: Path) -> None:
 
 # The report.
 
-def verdict(change: float, spread: float, bound: float) -> tuple[str, list[str]]:
+def verdict(change: float, spread: float, bound: float) -> tuple[str, str]:
     """What was seen of the instructions, never "level" or "faster", and by what measure."""
     if spread > abs(bound):
-        return "unsteady", ["equal runs lie further apart than its bound"]
+        return "unsteady", "equal runs lie further apart than its bound"
     if bound < 0:  # the row guards a gain
-        return ("gain shrank", [f"it has to stay at {100 * bound:g} %"]) if change > bound else ("fewer", [])
-    if abs(change) <= spread:
-        return "no more", ["within the spread"]
-    if abs(change) <= bound:
-        return "no more", [f"within its bound of {100 * bound:g} %"]
-    return "more" if change > 0 else "fewer", []
+        return ("gain shrank", f"it has to stay at {100 * bound:g} %") if change > bound else ("fewer", "")
+    if change > bound:
+        return "more", ""
+    if change > spread:
+        return "more, within its bound", f"of {100 * bound:g} %"
+    return ("fewer" if change < -max(spread, bound) else "no more"), ""
 
 
 def per_call(counts: dict, side: str, name: str, row: dict, runs: int) -> tuple[float, float, list[str]] | str:
@@ -238,7 +239,7 @@ def off_route(row: dict, asked: dict) -> list[str]:
 
 
 def judge(counts: dict, name: str, plan: dict, asked: dict) -> tuple[bool, dict]:
-    """Whether the row was compared, and what the table says of it."""
+    """Whether the row was compared, and what the table says of it. Its `ratio` stands wherever both sides were counted."""
     row, found = plan["rows"][name], asked.get(name, {})
     refused = {side: once["error"] for side, once in found.items() if "error" in once}
     answered = {side: once for side, once in found.items() if "error" not in once}
@@ -252,15 +253,16 @@ def judge(counts: dict, name: str, plan: dict, asked: dict) -> tuple[bool, dict]
     sides = [] if wrong or "fits" in row else [per_call(counts, side, name, row, plan["runs"]) for side in SIDES]
     if wrong := wrong + [why for why in sides if isinstance(why, str)]:
         return False, {"says": "no count", "why": wrong}
-    if sides:
-        (old, old_apart, before), (new, new_apart, after) = sides
-        apart += [f"before {one}, after {other}" for one, other in zip(before, after) if one != other]
-    if apart:
+    if not sides:
         return False, {"says": "not comparable", "why": apart}
+    (old, old_apart, before), (new, new_apart, after) = sides
+    apart += dict.fromkeys(f"before {one}, after {other}" for one, other in zip(before, after) if one != other)
     change, spread = new / old - 1, old_apart / old + new_apart / new
     says, why = verdict(change, spread, row["bound"])
-    return says != "unsteady", {"says": says, "change": change, "spread": spread, "before": old, "after": new,
-                  "why": why + (["also counts keeping what took a server under 20 microseconds, which it lets go"] if "subject" in row else []) + off_route(row, found)}
+    counted = {} if says == "unsteady" else {"ratio": new / old, "spread": spread, "answered": after}
+    if apart:
+        return False, {"says": "not comparable", "why": apart, **counted}
+    return says != "unsteady", {**counted, "says": says, "change": change, "spread": spread, "before": old, "after": new, "why": [why] * bool(why) + off_route(row, found)}
 
 
 def plant(rows: dict, found: dict) -> str | None:
@@ -275,10 +277,31 @@ def plant(rows: dict, found: dict) -> str | None:
     return None if says == "more" and FOUND[0] <= beyond <= FOUND[1] else f"the planted loss came out as {100 * beyond:+.2f} %, {says}"
 
 
-def night(job_id: str, given: object) -> dict:
-    """The report of JOB from the fleet's answer, as data: its pair, tools, and every row in the table's order."""
-    said = {"job": job_id, "pair": "", "itself": False, "where": "", "tool": "", "planted": "", "release": release(), "rows": []}
+def rise(row: dict, then: dict | None) -> tuple[float, bool] | None:
+    """The row's ratio to the release over the one it had THEN, less one, and whether that is a rise beyond its bound. Nothing
+    where one of them has none, or where the row or the head's own answer isn't the same."""
+    if not then or not ("ratio" in row and "ratio" in then) or any(row[x] != then[x] for x in ("definition", "answered")):
+        return None
+    since = row["ratio"] / then["ratio"] - 1
+    return since, since > max(row["bound"], BOUND if row["bound"] < 0 else 0, row["spread"] + then["spread"])
+
+
+def labs(out: Path) -> str:
+    """What one side's perf lab turns on of our crates' features and the other's doesn't: that code is counted too."""
+    files = [out / f"lab-features-{side}.txt" for side in SIDES]
+    if not all(file.exists() for file in files):
+        return "The perf labs' features weren't recorded."
+    before, after = (set(file.read_text(encoding="utf-8").splitlines()) for file in files)
+    alone = [f"{side} alone {', '.join(sorted(lines))}" for side, lines in zip(SIDES, (before - after, after - before)) if lines]
+    return f"The perf labs don't have the same features: {'; '.join(alone)}." if alone else "Both perf labs have the same features."
+
+
+def night(job_id: str, given: object, last: dict | None = None) -> dict:
+    """The report of JOB from the fleet's answer, as data: its pair, tools, and every row in the table's order; with LAST,
+    the same of an earlier job, what each row did since."""
+    said = {"job": job_id, "pair": "", "itself": False, "where": "", "tool": "", "labs": "", "planted": "", "crates": "all", "since": "", "release": release(), "rows": []}
     given, rows = given if isinstance(given, dict) else {}, listed()
+    said["of"] = len(rows)
     state = (given.get("result") or {}).get("state")
     if state != "done":
         found = report.alike(f"no count: the job is {state or 'not known'}", rows)
@@ -286,15 +309,19 @@ def night(job_id: str, given: object) -> dict:
         try:
             out = Path(given["run_path"])
             plan = json.loads((out / "plan.json").read_text(encoding="utf-8"))
-            rows, said["release"] = plan["rows"], plan["release"]
-            said["tool"] = (out / "tool.txt").read_text(encoding="utf-8")[:9]
+            rows, said["release"], said["crates"] = plan["rows"], plan["release"], plan.get("crates", "all")
+            said["of"] = plan.get("of", len(rows))
+            said["tool"], said["labs"] = (out / "tool.txt").read_text(encoding="utf-8")[:9], labs(out)
             before, after = (out / "pair.txt").read_text(encoding="utf-8").split()
             said["itself"] = before == after
-            # A refused job was asked nothing.
-            asked = {} if (out / "refused.txt").exists() or (out / "broken.txt").exists() else json.loads((out / "asked.json").read_text(encoding="utf-8"))
+            # A refused job was asked nothing, and has no programs.
+            ended = (out / "refused.txt").exists() or (out / "broken.txt").exists()
+            asked = {} if ended else json.loads((out / "asked.json").read_text(encoding="utf-8"))
+            # Both sides are one program where their runners are one and their labs too.
+            other_labs = not ended and len({line.split()[0] for line in (out / "lab-sha256.txt").read_text(encoding="utf-8").splitlines()}) > 1
             counted = {name: row["sizes"] for name, row in rows.items() if "fits" not in row}
             said["pair"], found, said["where"] = report.finished(
-                out, counted, plan["runs"], lambda counts, name: judge(counts, name, plan, asked), said["itself"])
+                out, counted, plan["runs"], lambda counts, name: judge(counts, name, plan, asked), said["itself"] or other_labs)
             whole = next(iter(found.values()))
             if isinstance(whole[1], str):  # said of the whole job, the rows that aren't counted too
                 found = dict.fromkeys(rows, whole)
@@ -305,31 +332,40 @@ def night(job_id: str, given: object) -> dict:
                     found = report.alike(f"no count: {said['planted']}", rows)
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             found = report.alike("no count: the job's result isn't complete or can't be read", rows)
-    order = {**dict.fromkeys(WORSE, 0), "no count": 1, "not comparable": 1, "not compared": 1, "unsteady": 1, "planted": 3}
+    if last:
+        usable = last["pair"].split(" to ")[0] == said["pair"].split(" to ")[0] and any("ratio" in row for row in last["rows"])
+        said["since"] = f"{last['job']}, {last['pair']}" if usable else f"{last['job']} has no counts against the same release"
+    then = {row["row"]: row for row in last["rows"]} if last and usable else {}
     for name, (compared, row) in found.items():
         if isinstance(row, str):
             says, _, why = row.partition(": ")
             row = {"says": says, "why": [why]}
-        said["rows"].append({"row": name, "case": rows[name].get("case", "landing"), "crates": rows[name]["crates"],
-                             "time": f"none: {rows[name]['alone']}" if "alone" in rows[name] else "needs a time", "compared": compared, **row})
-    said["rows"].sort(key=lambda row: (order.get(row["says"], 2), -row.get("change", 0)))
+        row = {"row": name, "case": rows[name].get("case", "landing"), "crates": rows[name]["crates"], "bound": rows[name]["bound"],
+               "definition": {x: y for x, y in rows[name].items() if x not in BESIDE}, "time": "never timed", "compared": compared, **row}
+        if row["says"] != "planted" and (since := rise(row, then.get(name))):
+            row |= {"since": since[0], "rose": since[1]}
+        said["rows"].append(row)
+    said["rows"].sort(key=lambda row: (0 if row["says"] in MORE or row.get("rose") else 1 if row["says"] in UNKNOWN else 3 if row["says"] == "planted" else 2,
+                                       -max(row.get("change", 0), row.get("since", 0))))
     return said
 
 
 def table(said: dict) -> str:
-    short = said["release"]["commit"][:9]
+    short, rows = said["release"]["commit"][:9], said["rows"]
     pair = said["pair"].replace(short, f"{said['release']['name']} ({short})")
-    compared, marked = (sum(row[x] == y for row in said["rows"]) for x, y in (("compared", True), ("time", "needs a time")))
-    text = [f"**{'A check of the tool, one commit against itself, no comparison: ' if said['itself'] else ''}{pair or 'No pair'}**, "
-            f"job {said['job']}: {compared} of {len(said['rows'])} rows compared, {sum(row['says'] == 'unsteady' for row in said['rows'])} unsteady, {sum(row['says'] in WORSE for row in said['rows'])} worse, {marked} need a time, "
-            f"{sum('took another route' in ' '.join(row.get('why', [])) for row in said['rows'])} off their route. "
-            f"Planted loss: {said['planted'] or 'not looked for'}.", "", HEAD.format(tool=said["tool"] or "one commit", marked="every row" if marked == len(said["rows"]) else f"{marked} of {len(said['rows'])} rows"), "",
-            "| row | instructions | change | spread | before, a call | after | time | |", "|---|---|---|---|---|---|---|---|"]
-    for row in said["rows"]:
-        figures = [f"{100 * row['change']:+.2f} %", f"{100 * row['spread']:.2f} %", f"{row['before']:,.0f}", f"{row['after']:,.0f}"] if "change" in row else ["-"] * 4
-        says = f"**{row['says']}**" if row["says"] in WORSE else row["says"]
+    more, unknown, astray = (sum(map(test, rows)) for test in (lambda row: row["says"] in MORE or row.get("rose", False), lambda row: row["says"] in UNKNOWN,
+                                                               lambda row: "took another route" in " ".join(row.get("why", []))))
+    text = [f"**{'A check of the tool, one commit against itself, no comparison: ' if said['itself'] else ''}{pair or 'No pair'}. "
+            f"{'All' if said['crates'] == 'all' else 'Only ' + said['crates'] + ':'} {len(rows)}{'' if said['crates'] == 'all' else f' of {said["of"]}'} rows. "
+            f"{more} counted more than their bound, {unknown} not known{f', {astray} off their route' if astray else ''}.** "
+            f"Planted loss: {said['planted'] or 'not looked for'}. Job {said['job']}.", "", HEAD.format(tool=said["tool"] or "one commit"), "",
+            "| row | instructions | change | since the last count | spread | before, a call | after | time | |", "|---|---|---|---|---|---|---|---|---|"]
+    for row in rows:
+        since = f"{100 * row['since']:+.2f} %" if "since" in row else "-"
+        figures = [f"{100 * row['change']:+.2f} %", f"**{since}**" if row.get("rose") else since, f"{100 * row['spread']:.2f} %", f"{row['before']:,.0f}", f"{row['after']:,.0f}"] if "change" in row else ["-", f"**{since}**" if row.get("rose") else since, "-", "-", "-"]
+        says = f"**{row['says']}**" if row["says"] in MORE + UNKNOWN else row["says"]
         text.append(f"| {row['row']} | {says} | {' | '.join(figures)} | {row['time']} | {'; '.join(row.get('why', []))} |")
-    return "\n".join([*text, "", said["where"]]).rstrip() + "\n"
+    return "\n".join([*text, "", f"The last count: {said['since'] or 'none given (--since JOB)'}. {said['labs']}", "", said["where"]]).rstrip() + "\n"
 
 
 def main(argv: list[str]) -> int:
@@ -344,12 +380,13 @@ def main(argv: list[str]) -> int:
                 return 2
         case ["run", crates, work, out]:
             job(crates, Path(work), Path(out))
-        case ["report", job_id, *form] if form in ([], ["--json"]):
+        case ["report", job_id, last_id, *form] if form in ([], ["--json"]):
             try:
-                given = json.load(sys.stdin)
-            except (OSError, ValueError):
-                given = None
-            said = night(job_id, given)
+                given, last = json.load(sys.stdin)
+            except (OSError, ValueError, TypeError):
+                given = last = None
+            sys.stdout.reconfigure(encoding="utf-8")  # an error's text may hold anything
+            said = night(job_id, given, night(last_id, last) if last_id != "-" else None)
             sys.stdout.write(json.dumps(said, indent=1) + "\n" if form else table(said))
         case _:
             print(__doc__, file=sys.stderr)

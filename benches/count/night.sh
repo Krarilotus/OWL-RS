@@ -2,7 +2,8 @@
 # The night plan: the catalogue's cases on the last release and on one head (benches/count/README.md).
 #
 #   night.sh [HEAD] [--crates A,B]   submits the job for HEAD (default: this checkout's); only A's and B's rows
-#   night.sh report JOB [--json]     its table, what got worse first, or the same as JSON
+#   night.sh report JOB [--since LAST] [--json]   its table, what counted more first, or the same as JSON; with
+#                                    what each row did since the job LAST: the line's last night, for a package too
 #
 # FLEET_OWNER is your own thread. COUNT_HOST names the hosts, comma-separated, else the private overlay's
 # [fleet] list `night`; COUNT_BEFORE another commit than the release, or HEAD itself, to check the tool.
@@ -14,15 +15,19 @@ fleet_label=count
 fleet_ready || exit 2
 
 if [ "${1:-}" = report ] && [ $# -ge 2 ]; then
-  # Exit 1 with its answer on stdout where the job failed: the report says so.
-  timeout --kill-after=10 300 "$fleet_bin" results "$2" --json 2> /dev/null | python benches/count/night.py report "${@:2}"
+  job=$2 last=-; shift 2
+  if [ "${1:-}" = --since ] && [ $# -ge 2 ]; then last=$2; shift 2; fi
+  # What the fleet knows of a job; it exits 1 with its answer on stdout where the job failed, and the report says so.
+  known() { [ "$1" = - ] || timeout --kill-after=10 300 "$fleet_bin" results "$1" --json 2> /dev/null; }
+  now=$(known "$job") then=$(known "$last")
+  printf '[%s, %s]' "${now:-null}" "${then:-null}" | python benches/count/night.py report "$job" "$last" "$@"
   exit "${PIPESTATUS[1]}"
 fi
 head=HEAD crates=all
 while [ $# -gt 0 ]; do
   case $1 in
-    --crates) [ $# -ge 2 ] || { sed -n '4,5p' benches/count/night.sh >&2; exit 2; }; crates=$2; shift 2 ;;
-    -*) sed -n '4,5p' benches/count/night.sh >&2; exit 2 ;;
+    --crates) [ $# -ge 2 ] || { sed -n '4,6p' benches/count/night.sh >&2; exit 2; }; crates=$2; shift 2 ;;
+    -*) sed -n '4,6p' benches/count/night.sh >&2; exit 2 ;;
     *) head=$1; shift ;;
   esac
 done
@@ -47,8 +52,8 @@ trap 'rm -f "$job"' EXIT
   if [ "$crates" = all ]; then echo 'purpose = "background"'; else echo 'purpose = "builder"'; fi
   echo 'priority = 500'
   echo 'priority_reason = "instruction counts of the catalogue against the release"'
-  echo 'est_min = 50'
-  echo 'step_deadline_min = 120'
+  echo 'est_min = 80'
+  echo 'step_deadline_min = 200'
   echo 'start_deadline_min = 1440'
   echo 'notify = false'
   echo 'pin_reason = "the hosts these counts may use"'

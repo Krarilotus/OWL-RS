@@ -82,18 +82,20 @@ class Report(unittest.TestCase):
         # What a counted run answers, where it isn't "rows 7".
         self.runs, self.said_by = 5, {}
         self.pair, self.sums = "a" * 40 + " " + "b" * 40, "1" * 64 + "  before\n" + "2" * 64 + "  after"
+        self.lab_sums, self.features, self.crates = "3" * 64 + "  lab-before\n" + "4" * 64 + "  lab-after", ("one\ntwo", "two\nthree"), "all"
 
     def write(self):
         counts = ["\t".join(map(str, (side, name, calls, run, 1_000_000 + calls * each, 0, self.said_by.get((side, name, calls), "rows 7"))))
                   for (side, name), each in self.calls.items() for calls in (100, 200) for run in range(1, self.runs + 1)]
         for name, text in {"pair.txt": self.pair, "sha256.txt": self.sums, "host.txt": "host h", "tools-after.txt": "release: 1", "tool.txt": "c" * 40,
-                           "plan.json": json.dumps({"runs": self.runs, "release": {"name": "v0", "commit": "a" * 40}, "rows": self.rows}), "asked.json": json.dumps(self.asked), "counts.tsv": "\n".join(counts), "complete": ""}.items():
+                           "plan.json": json.dumps({"runs": self.runs, "release": {"name": "v0", "commit": "a" * 40}, "crates": self.crates, "of": 9, "rows": self.rows}),
+                           "lab-sha256.txt": self.lab_sums, "lab-features-before.txt": self.features[0], "lab-features-after.txt": self.features[1], "asked.json": json.dumps(self.asked), "counts.tsv": "\n".join(counts), "complete": ""}.items():
             (self.out / name).write_text(text + "\n", encoding="utf-8")
 
-    def report(self, result=DONE, write=True) -> dict[str, dict]:
+    def report(self, result=DONE, write=True, last=None) -> dict[str, dict]:
         if write:
             self.write()
-        self.said = night.night("j", {"result": result, "run_path": str(self.out)})
+        self.said = night.night("j", {"result": result, "run_path": str(self.out)}, last)
         self.assertEqual({row["row"] for row in self.said["rows"]}, set(self.rows) if result == DONE and (self.out / "plan.json").exists() else set(night.listed()))
         return {row["row"]: row for row in self.said["rows"]}
 
@@ -104,7 +106,7 @@ class Report(unittest.TestCase):
 
     def test_a_row_is_judged_by_its_spread_and_its_bound_and_what_got_worse_stands_first(self):
         # Hand-worked: 1,000 instructions a call before.
-        for after, says in ((1010, "more"), (990, "fewer"), (1004, "no more"), (1000, "no more")):
+        for after, says in ((1010, "more"), (990, "fewer"), (1004, "more, within its bound"), (996, "no more"), (1000, "no more")):
             with self.subTest(after):
                 self.calls["after", "other"] = after
                 row = self.report()["other"]
@@ -114,14 +116,33 @@ class Report(unittest.TestCase):
         first = [line for line in night.table(self.said).splitlines() if line.startswith("| ")][1]
         self.assertTrue(first.startswith("| other | **more** | +1.00 % |"), first)
 
-    def test_a_row_needs_a_time_whichever_way_its_count_went_unless_the_list_frees_it(self):
-        self.rows["after"] = {**self.rows["after"], "alone": "one thread, nothing shared"}
-        for after in (1010, 1000, 990):
-            self.calls["after", "other"] = after
-            rows = self.report()
-            self.assertEqual((rows["other"]["time"], rows["after"]["time"]), ("needs a time", "none: one thread, nothing shared"))
-            lines = {line.split(" | ")[0]: line for line in night.table(self.said).splitlines()}
-            self.assertTrue("| needs a time |" in lines["| other"] and "needs a time" not in lines["| after"])
+    def test_a_row_that_rose_since_the_last_count_stands_first_though_it_counts_fewer_than_the_release(self):
+        # 20 % cheaper than the release at the last count, 10 % now: 0.9 over 0.8 is 12.5 % more.
+        self.calls["after", "other"], self.calls["after", "after"] = 800, 800
+        self.report()
+        last, self.calls["after", "other"] = self.said, 900
+        rows = self.report(last=last)
+        self.assertEqual((rows["other"]["says"], rows["other"]["rose"], rows["after"]["rose"]), ("fewer", True, False))
+        self.assertAlmostEqual(rows["other"]["since"], 0.125)
+        first = [line for line in night.table(self.said).splitlines() if line.startswith("| ")][1]
+        self.assertTrue(first.startswith("| other | fewer | -10.00 % | **+12.50 %** |"), first)
+        self.assertIn("1 counted more than their bound", night.table(self.said).splitlines()[0])
+        # Another query, or another answer of the head's: not the same row any more. Another release: not one row.
+        self.rows["other"] = {**self.rows["other"], "query": "s/other"}
+        self.said_by = {(side, "after", 200): "rows 8" for side in night.SIDES}
+        rows = self.report(last=last)
+        self.assertFalse("since" in rows["other"] or "since" in rows["after"])
+        self.assertIn("since", rows["star"])
+        self.assertFalse(any("since" in row for row in self.report(last={**last, "pair": "ccccccccc to bbbbbbbbb"}).values()))
+
+    def test_the_first_line_says_what_was_asked_for_and_what_is_not_known(self):
+        self.crates = "nrese-store"
+        self.calls["after", "other"] = 1010
+        self.asked["after"]["after"] = {"answer": "", "error": "refused"}
+        self.report()
+        self.assertIn("Only nrese-store: 5 of 9 rows. 1 counted more than their bound, 1 not known.", night.table(self.said).splitlines()[0])
+        self.assertIn("| after | **no count** |", night.table(self.said))
+        self.assertIn("before alone one; after alone three", night.table(self.said))
 
     def test_a_row_whose_equal_runs_lie_further_apart_than_its_bound_has_no_verdict(self):
         # 2 % and 10 % dearer, with runs that lie 3 % of the work apart.
@@ -134,7 +155,7 @@ class Report(unittest.TestCase):
             (self.out / "counts.tsv").write_text(text, encoding="utf-8")
             row = self.report(write=False)["other"]
             self.assertEqual((row["says"], row["compared"]), ("unsteady", False))
-            self.assertIn("4 of 5 rows compared, 1 unsteady", night.table(self.said).splitlines()[0])
+            self.assertIn("1 not known", night.table(self.said).splitlines()[0])
 
     def test_a_job_is_reported_with_the_plan_it_was_counted_with(self):
         # Not one of these rows, their three runs or their release is in today's list.
@@ -172,9 +193,9 @@ class Report(unittest.TestCase):
         self.asked["other"]["after"] = {**self.asked["other"]["before"], "digest": "e"}
         self.rows["other"] = {**self.rows["other"], "compare": "rows"}
         self.assertTrue(self.report()["other"]["compared"], "a choice the query leaves was taken for a wrong answer")
-        for change, why in (({"rows": 8}, "8 rows"), ({"cache": "all hits"}, "all hits")):
+        for change, why in (({"rows": 8}, "not 8"), ({"cache": "all hits"}, "not all hits, 7")):
             self.rows["other"] = {**self.rows["star"], **change}
-            self.assertIn(f"answered rows 7, not {why}" if "cache" in change else "not  8 rows", self.report()["other"]["why"][0])
+            self.assertIn(f"answered rows 7, {why}", self.report()["other"]["why"][0])
 
     def test_sides_whose_counted_runs_answer_differently_are_not_comparable(self):
         # A landing row expects no answer of its own, and no row knows the one of its larger size.
@@ -209,6 +230,8 @@ class Report(unittest.TestCase):
 
     def test_one_program_is_compared_only_where_one_commit_was_asked_for_twice(self):
         self.sums = "1" * 64 + "  before\n" + "1" * 64 + "  after"
+        self.assertEqual(self.report()["star"]["says"], "no more", "the labs aren't one program")
+        self.lab_sums = "3" * 64 + "  lab-before\n" + "3" * 64 + "  lab-after"
         self.assertEqual(self.report()["star"]["says"], "not compared")
         self.pair = "a" * 40 + " " + "a" * 40
         self.assertEqual(self.report()["star"]["says"], "no more")

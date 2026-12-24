@@ -3,7 +3,8 @@
 # A row: `case`, the catalogued case it stands for, and `crates`, the group below whose code it runs. Then one of
 #   query     SET/NAME of benches/fast/queries, run `calls` times; with `after`, a file of
 #             benches/fast/updates/after-load whose commits come first
-#   commits   the ending of the file of commits beside the data: its first `calls` lines
+#   commits   the ending of the file of commits beside the data: its first `calls` lines. The row's figure is the
+#             next `calls` lines: a churn file has its `changes` inserts first, then as many deletes
 #   load      a bulk load of `data`, against one of `twice`, twice its size
 #   read      the perf lab's option that reads `data` and stores nothing, `calls` times
 #   fits      a memory limit in bytes under which the `query` has to be answered, once: not counted
@@ -12,8 +13,7 @@
 # and `data` (a perf_lab generator; below, people=5000), `rows` of the answer and `value` of a one-row answer,
 # `route` (the operators the plan must have), `args` for the perf lab, `threads`, `beside` (the ending of the file to
 # take beside the data's own), `bound` (else 0.005: more than that is worse; below 0, a gain that has to stay).
-# `alone` says why a row needs no time beside its count: it runs on one thread at any size a user has, and shares no
-# table, pool or lock between threads. `compare` says what of a query's answer both sides must share:
+# `compare` says what of a query's answer both sides must share:
 #   answers   all of it, in its order: its ORDER BY leaves no tie
 #   bag       all of it, in any order
 #   rows      the number of rows: a LIMIT without an order, or a tie at its end, has more than one right answer
@@ -66,7 +66,8 @@ path-reach = { case = "q-paths", crates = "query", query = "q-paths/follows-reac
 path-short = { case = "q-paths", crates = "query", query = "q-paths/broader-closure", calls = 15000, compare = "bag", rows = 4, route = ["path"] }
 after-star = { case = "q-after-commits", crates = "query", query = "q-after-commits/untouched-star-count", calls = 50, after = "hundred", compare = "bag", rows = 1, value = "5000", route = ["join"] }
 after-tags = { case = "q-after-commits", crates = "query", query = "q-after-commits/touched-tags-used", calls = 100, after = "hundred", compare = "bag", rows = 1509, route = ["distinct", "scan"] }
-commit = { case = "commits-plain", crates = "commit", commits = ".commits.ru", data = "churn people=5000 changes=3000", calls = 3000 }
+commit-insert = { case = "commits-plain", crates = "commit", commits = ".commits.ru", data = "churn people=5000 changes=6000", calls = 3000 }
+commit-delete = { case = "commits-plain", crates = "commit", commits = ".commits.ru", data = "churn people=5000 changes=3000", calls = 3000 }
 commit-rules = { case = "commits-readers", crates = "reason", commits = ".commits.ru", data = "churn people=5000 changes=3000", calls = 200, args = ["--reason", "owl2-rl"] }
 update-where = { case = "update-where-1k", crates = "commit", commits = ".move1000.ru", data = "social people=5000 moves=1", calls = 25 }
 load-nt = { case = "load-entities", crates = "load", load = true, data = "entities entities=25000", twice = "entities entities=50000", calls = 1, rows = 100000 }
@@ -83,7 +84,7 @@ lookup-ask-again = { case = "lookup-ask", crates = "query", query = "lookup-ask/
 lookup-ask-each = { case = "lookup-ask", crates = "query", query = "lookup-ask/ask", calls = 2500, compare = "bag", cache = "no hits", subject = "u1234", rows = 2500 }
 filter-regex = { case = "filter-regex", crates = "query", query = "filter-regex/ten", data = "labels rows=5000", calls = 12, compare = "bag", rows = 1, value = "0", route = ["key count"] }
 replace-short = { case = "replace-short", crates = "query", query = "replace-short/replace", data = "labels rows=5000", calls = 1, compare = "bag", rows = 1, value = "272626", route = ["group"], bound = -0.95 }
-fits = { case = "fits", crates = "query", query = "fits/both", data = "pages rows=0 both=131072", args = ["--reason", "rdfs", "--after-only"], after = "one", fits = 2760000, compare = "bag", rows = 131072, route = ["scan"] }
+fits = { case = "fits", crates = "query", query = "fits/both", data = "pages rows=0 both=131072", args = ["--reason", "rdfs"], after = "one", fits = 2760000, compare = "bag", rows = 131072, route = ["scan"] }
 rules-commit = { crates = "reason", landing = "commit" }
 request = { crates = "request", landing = "request" }
 lookup = { crates = "request", landing = "lookup" }
