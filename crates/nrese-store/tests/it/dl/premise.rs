@@ -308,8 +308,8 @@ fn descriptions_only_the_rules_equate_are_never_told_sound() {
 
 /// The same for the names of two classes, of two properties, and of an undeclared name and a
 /// built-in annotation property, an ontology header's property, its `owl:versionIRI`,
-/// `rdf:type` or `owl:Thing`, which an enumeration no axiom uses lists: the reader calls neither an individual, the
-/// rules equate them. The data have a model without the pattern,
+/// `rdf:type` or `owl:Thing`, which an enumeration no axiom uses lists: the reader calls
+/// neither an individual, the rules equate them. The data have a model without the pattern,
 /// and without the enumeration the answer is `false` and complete.
 #[test]
 fn names_only_the_rules_equate_are_never_told_sound() {
@@ -351,27 +351,41 @@ fn names_only_the_rules_equate_are_never_told_sound() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// The same for the names of two datatypes, of the user's own or one built in: a range is
-/// copied along the equality.
+/// The same for what the schema says: of a datatype declared, built in, or used and never
+/// declared, and of a built-in annotation property no statement uses, whose typing the rules
+/// state themselves.
 #[test]
-fn datatypes_only_the_rules_equate_are_never_told_sound() {
+fn schema_statements_only_the_rules_copy_are_never_told_sound() {
     let all = ":f a owl:ObjectProperty , owl:InverseFunctionalProperty . owl:Thing \
                rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :f ; owl:hasValue :o ] .";
-    for used in [":D", "xsd:integer"] {
-        let data = format!(
-            "{all} :D a rdfs:Datatype . :E a rdfs:Datatype . \
-             :d a owl:DatatypeProperty ; rdfs:range {used} ."
-        );
-        let ask = "ASK { :d rdfs:range :E }";
-        let (answers, status) = query(&committed(&data).0, ask);
-        assert_eq!(
-            (answers, status.shared.sound),
-            (vec!["false".into()], true),
-            "{used}"
-        );
-        let listed = format!("{data} [] a owl:Class ; owl:oneOf ( {used} :E ) .");
-        true_never_sound(&committed(&listed).0, ":d rdfs:range :E");
+    let range = ":d a owl:DatatypeProperty ; rdfs:range";
+    let mut wrong = Vec::new();
+    for (data, names, pattern) in [
+        (":D a rdfs:Datatype .", ":D :E", ":E a rdfs:Datatype"),
+        (
+            &*format!("{range} xsd:integer ."),
+            "xsd:integer :E",
+            ":d rdfs:range :E",
+        ),
+        (
+            &*format!("{range} xsd:date ."),
+            "xsd:date :E",
+            ":d rdfs:range :E",
+        ),
+        (&*format!("{range} :D ."), ":D :E", ":d rdfs:range :E"),
+        ("", "rdfs:comment :p", ":p a owl:AnnotationProperty"),
+    ] {
+        let ask = format!("ASK {{ {pattern} }}");
+        let (answers, status) = query(&committed(&format!("{data} {all}")).0, &ask);
+        assert_eq!(answers, ["false"], "{names}");
+        assert!(status.shared.sound, "{names}: {:?}", status.reasons());
+        let listed = format!("{data} {all} [] a owl:Class ; owl:oneOf ( {names} ) .");
+        let (answers, status) = query(&committed(&listed).0, &ask);
+        if answers != ["true"] || status.shared.sound {
+            wrong.push(format!("{names}: {answers:?} {:?}", status.reasons()));
+        }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// The same for data ranges: the rules type `:d`'s value by the range of `:e` and clash
