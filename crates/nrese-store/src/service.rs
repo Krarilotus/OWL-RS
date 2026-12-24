@@ -942,8 +942,8 @@ impl StoreService {
             }
         }
         // Under the writer slot, as every change of the certificate (Q06 remainder, invariant C).
-        let tx = service.engine.try_transaction()?;
-        let writer = tx.writer().expect("a transaction holds the writer slot");
+        let tx = service.engine.transaction_for_marker()?;
+        let writer = tx.writer();
         if service.engine.snapshot().revision() != before {
             service.forget_marker(writer)?;
         }
@@ -1009,14 +1009,14 @@ impl StoreService {
     /// matching registered rules that cannot equate literals.
     fn certify(
         &self,
-        tx: &nrese_engine::Transaction<'_>,
+        tx: &nrese_engine::RecordWriter<'_>,
         (state, literal): (crate::ReasoningState, Literal),
         generation: crate::support::Generation,
         ql: Option<std::sync::Arc<crate::ql_consistency::QlAssessment>>,
         receipt_for: impl FnOnce(Option<TermId>) -> Receipt,
         publication: Option<&RecordPublication>,
     ) {
-        let writer = tx.writer().expect("a transaction holds the writer slot");
+        let writer = tx.writer();
         let base = Certificate::record(tx.base()).filter(|c| c.exact);
         let hide = self.config.hide_unnamed_classes;
         let registered = generation.rules.as_ref();
@@ -1063,7 +1063,7 @@ impl StoreService {
     /// the mode), `edit` applied to its state: nothing where no record describes the stack.
     fn recertify(
         &self,
-        tx: &nrese_engine::Transaction<'_>,
+        tx: &nrese_engine::RecordWriter<'_>,
         generation: crate::support::Generation,
         edit: impl FnOnce(&mut crate::ReasoningState),
         publication: Option<&RecordPublication>,
@@ -1934,8 +1934,8 @@ impl StoreService {
     /// rematerialisation certifies it meanwhile. Never call it under the slot (it isn't
     /// reentrant): a holder calls `Self::invalidate_held`.
     pub fn invalidate_reasoning(&self) -> StoreResult<()> {
-        let tx = self.engine.try_transaction()?;
-        let writer = tx.writer().expect("a transaction holds the writer slot");
+        let tx = self.engine.transaction_for_marker()?;
+        let writer = tx.writer();
         // The stack stays, read as it was; the version vouches for nothing, its hold kept.
         let reading = Certificate::record(tx.base())
             .filter(|c| c.exact)
@@ -5589,7 +5589,7 @@ mod marker_tests {
         store.use_reasoning_rules(Some(program));
         crate::shacl::gate_state_tests::assert_receipt(&store, "NotAWrite");
         let before = store.current_revision();
-        let tx = store.engine().transaction();
+        let tx = store.engine().transaction_for_marker().unwrap();
         assert!(tx.base().equality_classes().is_none());
         store.recertify(
             &tx,
