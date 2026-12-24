@@ -469,7 +469,7 @@ impl Durable {
         let mut stop = RestoreStop::EndOfLog;
         // What the checkpoint holds, and the segments records were replayed from.
         let covered_through = version.revision;
-        let mut replayed = Vec::new();
+        let (mut replayed, mut replayed_bytes) = (Vec::new(), 0);
         // The newest segment left in place, which `Wal::open` appends to (known here, not by listing the log again):
         // one covered by the checkpoint included,
         // one the replay removed (a point-in-time cut, a tail without even a header) not.
@@ -595,6 +595,10 @@ impl Durable {
                     (policy, compaction_memory),
                     record,
                 )?;
+                let start = index
+                    .checked_sub(1)
+                    .map_or(wal::HEADER, |i| contents.ends[i]);
+                replayed_bytes += contents.ends[index] - start;
                 if replayed.last() != Some(&path) {
                     replayed.push(path);
                 }
@@ -803,7 +807,7 @@ impl Durable {
         };
         let integers_in_dictionary = integers_in_dictionary.unwrap_or(false);
         dictionary.set_integers_in_dictionary(integers_in_dictionary);
-        let wal = Wal::open(
+        let mut wal = Wal::open(
             &wal_dir,
             version.revision + 1,
             config.wal_segment_bytes,
@@ -812,6 +816,7 @@ impl Durable {
             archive,
             pending,
         )?;
+        wal.bytes_since_checkpoint = replayed_bytes;
         if raise && raised == Some(false) {
             tracing::warn!(
                 "The store in {} is now in the format of v1.5.2. Earlier versions can't open it. The way back is a copy of its directory or a backup from before.",
