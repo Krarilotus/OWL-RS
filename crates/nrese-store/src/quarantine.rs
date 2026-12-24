@@ -39,6 +39,9 @@ use crate::query::GraphResultFormat;
 use crate::statements::{RdfPayload, StatementOp, StatementsRequest};
 
 mod lost;
+mod version;
+
+pub(crate) use version::FileVersion;
 
 pub(crate) const DIR: &str = "quarantine";
 const RESOLUTIONS: &str = "resolutions.jsonl";
@@ -92,8 +95,9 @@ pub struct QuarantinedStatement {
     pub reason: String,
     /// The file's format, as its extension (`nt`, `ttl`, …).
     pub format: String,
-    /// The statement verbatim (lossy where it isn't UTF-8, see `not_utf8`). Records of RDF/XML
-    /// and JSON-LD written before their text was kept have none.
+    /// The statement verbatim (lossy where it isn't UTF-8, see `not_utf8`). None where the file
+    /// was changed or gone before it was read again, and in records of RDF/XML and JSON-LD
+    /// written before their text was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     /// The text is the first [`crate::StoreConfig::quarantine_text_bytes`] of a longer
@@ -221,7 +225,7 @@ pub struct QuarantineItem {
 pub struct Readmission {
     /// The statement to admit in place of the quarantined text (a fix); its context, graph
     /// and base still apply. Needed where the statement wasn't kept whole. For a JSON-LD record
-    /// that is `truncated` without a context, a whole document.
+    /// without a context that is `truncated` or has no text, a whole document.
     pub text: Option<String>,
     /// Applied to the text, in order.
     pub repairs: Vec<Repair>,
@@ -1295,8 +1299,14 @@ pub struct Quarantined {
 }
 
 impl Collector<'_> {
-    /// Quarantines the statement of `error` in the load's file `file`.
-    pub(crate) fn add(&self, file: usize, error: &RdfSyntaxError) -> StoreResult<()> {
+    /// Quarantines the statement of `error` in the load's file `file`. The file is read again
+    /// for its text, and what isn't `version`, the one the parser read, gives none.
+    pub(crate) fn add(
+        &self,
+        file: usize,
+        version: Option<FileVersion>,
+        error: &RdfSyntaxError,
+    ) -> StoreResult<()> {
         let source = &self.files[file];
         let skipped = error.statement();
         let longest = self.quarantine.text_bound;
@@ -1311,44 +1321,54 @@ impl Collector<'_> {
         if let Some(run) = self.before_reading.lock().unwrap().as_mut() {
             run(n);
         }
-        let mut lost = lost::count(source, error);
+        let mut lost = lost::count(source, version, error);
         let line = matches!(source.format, RdfFormat::NTriples | RdfFormat::NQuads);
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        let (text, mut truncated, not_utf8) = match skipped {
-            None => (None, false, false),
-            Some(skipped) => {
-                let (reader, counted) = match inner.sources.entry(file) {
-                    std::collections::hash_map::Entry::Occupied(open) => open.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(slot) => {
-                        slot.insert((File::open(&source.path)?, TextPosition::default()))
-                    }
-                };
-                if !error.knows_lines() {
-                    move_to(reader, counted, start.offset)?;
-                    start = *counted;
-                }
-                let length = skipped.span.end.offset.saturating_sub(start.offset);
-                let mut bytes = Vec::new();
-                reader.seek(SeekFrom::Start(start.offset))?;
-                // A line is counted by its start, however little is kept of it.
-                let counted = if line { lost::MAX_TEXT } else { 0 };
-                // With what a character that starts before the cut can have after it.
-                let read = length.min(longest.max(counted).saturating_add(3));
-                reader.take(read).read_to_end(&mut bytes)?;
-                if line {
-                    lost = lost::of_line(source, &bytes);
-                }
-                if length > longest {
-                    bytes.truncate(cut(&bytes, longest));
-                    bytes.shrink_to_fit();
-                }
-                let (text, not_utf8) = match String::from_utf8(bytes) {
-                    Ok(text) => (text, false),
-                    Err(error) => (String::from_utf8_lossy(error.as_bytes()).into_owned(), true),
-                };
-                (Some(text), length > longest, not_utf8)
+        let length = skipped.map_or(0, |s| s.span.end.offset.saturating_sub(start.offset));
+        // Taken out, and put back only where the file is still the one read.
+        let bytes = version.and_then(|version| {
+            skipped?;
+            let (mut reader, mut counted) = match inner.sources.remove(&file) {
+                Some(open) => open,
+                None => (version.open(&source.path)?, TextPosition::default()),
+            };
+            if !error.knows_lines() {
+                move_to(&mut reader, &mut counted, start.offset).ok()?;
             }
-        };
+            // A line is counted by its start, however little is kept of it.
+            let most = if line { lost::MAX_TEXT } else { 0 };
+            // With what a character that starts before the cut can have after it.
+            let read = length.min(longest.max(most).saturating_add(3));
+            let mut bytes = Vec::new();
+            reader.seek(SeekFrom::Start(start.offset)).ok()?;
+            (&mut reader).take(read).read_to_end(&mut bytes).ok()?;
+            if bytes.len() as u64 != read || !version.is(&reader) {
+                return None;
+            }
+            if !error.knows_lines() {
+                start = counted;
+            }
+            inner.sources.insert(file, (reader, counted));
+            Some(bytes)
+        });
+        // The lines before a part of a file of lines are counted in the file too.
+        let counted = !error.knows_lines() || line && skipped.is_some();
+        let placed = bytes.is_some() || !counted;
+        let (mut truncated, mut not_utf8) = (false, false);
+        let text = bytes.map(|mut bytes| {
+            if line {
+                lost = lost::of_line(source, &bytes);
+            }
+            if length > longest {
+                truncated = true;
+                bytes.truncate(cut(&bytes, longest));
+                bytes.shrink_to_fit();
+            }
+            String::from_utf8(bytes).unwrap_or_else(|error| {
+                not_utf8 = true;
+                String::from_utf8_lossy(error.as_bytes()).into_owned()
+            })
+        });
         inner.lost = (inner.lost.0 + lost.0, inner.lost.1 || lost.1);
         let mut context = skipped.map_or("", |s| s.context.as_str());
         let length = context.len() as u64;
@@ -1359,7 +1379,6 @@ impl Collector<'_> {
             (context, truncated) = ("", true);
         }
         inner.contexts += context.len() as u64;
-        let placed = error.knows_lines() || skipped.is_some();
         let statement = QuarantinedStatement {
             id: format!("{}.{file}.{}", self.load, start.offset),
             load: self.load.clone(),
@@ -2188,6 +2207,7 @@ mod tests {
                 _ => None,
             })
             .collect();
+        let version = FileVersion::of(fs::metadata(&path));
         let quarantine = Quarantine::open(None, 0, &crate::StoreConfig::in_memory()).unwrap();
         let file = LoadFile {
             path: path.clone(),
@@ -2195,9 +2215,9 @@ mod tests {
             base: None,
         };
         let collector = quarantine.begin(vec![file], &GraphName::DefaultGraph, String::new());
-        collector.add(0, &errors[0]).unwrap();
+        collector.add(0, version, &errors[0]).unwrap();
         fs::remove_file(&path).unwrap();
-        collector.add(0, &errors[1]).unwrap();
+        collector.add(0, version, &errors[1]).unwrap();
         let quarantined = collector.commit(true).unwrap();
         // Two of the first statement, one of the second.
         assert_eq!((quarantined.count, quarantined.lost), (2, (3, true)));

@@ -126,14 +126,14 @@ impl<'a, R: Read> Lines<'a, R> {
         self
     }
 
-    /// `error`, a syntax error's line counted in the document (an I/O error as it is; if the
-    /// lines before can't be counted, the chunk's own line stays, rather than no error).
+    /// `error`, a syntax error's line counted in the document, or unknown if the lines before
+    /// can't be counted (an I/O error as it is).
     pub(crate) fn in_document(&self, error: RdfParseError) -> RdfParseError {
         match (error, &self.before) {
             (RdfParseError::Syntax(syntax), Before::Lines(0)) => RdfParseError::Syntax(syntax),
             (RdfParseError::Syntax(syntax), _) => match self.lines_before() {
                 Ok(lines) => RdfParseError::Syntax(syntax.after_lines(lines)),
-                Err(_) => RdfParseError::Syntax(syntax),
+                Err(_) => RdfParseError::Syntax(syntax.without_lines()),
             },
             (error, _) => error,
         }
@@ -164,6 +164,13 @@ impl<R: Read> Lines<'_, R> {
     /// The number of the line returned last (from 0 in this input), and its byte offset.
     pub(crate) fn position(&self) -> (u64, u64) {
         (self.line.saturating_sub(1), self.line_start)
+    }
+
+    pub(crate) fn reader(&self) -> Option<&R> {
+        match &self.source {
+            Source::Slice(_) => None,
+            Source::Reader { reader, .. } => Some(reader),
+        }
     }
 
     /// The byte offset the line returned last ends at, before its terminator.
