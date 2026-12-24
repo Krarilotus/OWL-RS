@@ -260,49 +260,72 @@ below: (?x rdfs:q ?y) -> (?x rdfs:p ?y)
 symmetric: (?x rdfs:s ?y) -> (?y rdfs:s ?x)
 under: (?x rdfs:s ?y) -> (?x rdfs:p ?y)";
 
+/// Deletes `deleted`, one `rdfs:q` edge, from the closure of `chains` separate chains of
+/// `edges` such edges: the facts the update reads, and the pairs it removes.
+fn delete_from_chains(chains: usize, edges: usize, deleted: &str) -> (usize, usize) {
+    let mut vocabulary = LocalVocabulary::default();
+    let rules = crate::ir::parse_rules(TRANSITIVE, &mut vocabulary).unwrap();
+    let schema = Schema::owl(&mut vocabulary);
+    let compiled = Rules {
+        rules: &rules,
+        lists: None,
+        schema: &schema,
+        equality: None,
+    };
+    let text: Vec<String> = (0..chains)
+        .flat_map(|c| (0..edges).map(move |i| format!("ex:c{c}n{i} rdfs:q ex:c{c}n{}", i + 1)))
+        .collect();
+    let mut asserted = load(&mut vocabulary, &text.join("\n"));
+    let deleted = load(&mut vocabulary, deleted);
+    asserted.sort_unstable();
+    let before = batch::materialise(&asserted, &rules, None, &schema).derived;
+    asserted.retain(|t| !deleted.contains(t));
+    let stack: Vec<Triple> = (before.iter().copied())
+        .filter(|t| asserted.binary_search(t).is_err() && !deleted.contains(t))
+        .collect();
+    let base = Delivered {
+        base: MemoryBase::new(&asserted, &stack),
+        facts: AtomicUsize::new(0),
+    };
+    let policy = Policy {
+        force: Some(Plan::Dred),
+        ..Policy::default()
+    };
+    let never = crate::eval::NEVER;
+    let result =
+        update_with(&base, &[], &deleted, compiled, None, never, policy).expect("never stopped");
+    assert_eq!(result.insert.len(), 0);
+    (base.facts.into_inner(), result.remove.len())
+}
+
 /// Deleting an edge of a transitive property reads as much beside a thousand separate chains
 /// of that property as beside ten: the pairs that can change are those of its own chain.
 #[test]
 fn a_delete_reads_only_its_own_part_of_a_transitive_property() {
-    let mut read = Vec::new();
-    for chains in [10, 1000] {
-        let mut vocabulary = LocalVocabulary::default();
-        let rules = crate::ir::parse_rules(TRANSITIVE, &mut vocabulary).unwrap();
-        let schema = Schema::owl(&mut vocabulary);
-        let compiled = Rules {
-            rules: &rules,
-            lists: None,
-            schema: &schema,
-            equality: None,
-        };
-        let text: Vec<String> = (0..chains)
-            .flat_map(|c| (0..4).map(move |i| format!("ex:c{c}n{i} rdfs:q ex:c{c}n{}", i + 1)))
-            .collect();
-        let mut asserted = load(&mut vocabulary, &text.join("\n"));
-        let deleted = load(&mut vocabulary, "ex:c3n1 rdfs:q ex:c3n2");
-        let closure = |facts: &[Triple]| batch::materialise(facts, &rules, None, &schema).derived;
-        asserted.sort_unstable();
-        let before = closure(&asserted);
-        asserted.retain(|t| !deleted.contains(t));
-        let stack: Vec<Triple> = (before.iter().copied())
-            .filter(|t| asserted.binary_search(t).is_err() && !deleted.contains(t))
-            .collect();
-        let base = Delivered {
-            base: MemoryBase::new(&asserted, &stack),
-            facts: AtomicUsize::new(0),
-        };
-        let policy = Policy {
-            force: Some(Plan::Dred),
-            ..Policy::default()
-        };
-        let never = crate::eval::NEVER;
-        let result = update_with(&base, &[], &deleted, compiled, None, never, policy)
-            .expect("never stopped");
-        // The pairs from the two nodes before the edge to the three after it.
-        assert_eq!((result.insert.len(), result.remove.len()), (0, 6));
-        read.push(base.facts.into_inner());
-    }
-    assert_eq!(read[0], read[1], "facts read beside 10 and 1000 chains");
+    // The pairs from the two nodes before the edge to the three after it.
+    let [few, many] = [10, 1000].map(|n| delete_from_chains(n, 4, "ex:c3n1 rdfs:q ex:c3n2"));
+    assert_eq!((few.1, many.1), (6, 6));
+    assert_eq!(few.0, many.0, "facts read beside 10 and 1000 chains");
+}
+
+/// Deleting the middle edge of one chain takes a quarter of the chain's squared length in
+/// pairs, and reads in proportion: each node is asked once for the pairs it has, not once for
+/// each pair it loses. Twice the chain is four times the pairs, and so of the facts read.
+#[test]
+fn a_delete_reads_in_proportion_to_the_pairs_it_takes() {
+    let [short, long] = [20, 40].map(|edges| {
+        let middle = edges / 2;
+        let deleted = format!("ex:c0n{} rdfs:q ex:c0n{middle}", middle - 1);
+        delete_from_chains(1, edges, &deleted)
+    });
+    // From the middle edge's 10 (20) nodes before it to the 11 (21) after it.
+    assert_eq!((short.1, long.1), (110, 420));
+    assert!(
+        long.0 < 5 * short.0,
+        "facts read: {} for 110 pairs, {} for 420",
+        short.0,
+        long.0
+    );
 }
 
 /// Commits that delete and insert edges of a transitive property at once, asserted for itself
