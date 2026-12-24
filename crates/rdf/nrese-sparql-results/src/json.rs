@@ -7,6 +7,7 @@
 //! collected as written until the variables are known, and each laid out over them only
 //! when it is handed out, so they never take every row at every variable.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io::Read;
 use std::sync::Arc;
@@ -448,6 +449,11 @@ struct Members {
     direction: Option<String>,
 }
 
+/// `text` to keep: a copy, as one with escapes was decoded into more room than it fills.
+fn kept(text: Cow<'_, str>) -> String {
+    text.as_ref().to_owned()
+}
+
 /// How far a term object was read.
 enum Object {
     /// To its `}`.
@@ -564,7 +570,7 @@ fn read_object<E: Events, T: From<Term>>(
         };
         if let Member::Value = member {
             value = Some(match events.next()? {
-                JsonEvent::String(text) => Value::Text(text.into_owned()),
+                JsonEvent::String(text) => Value::Text(kept(text)),
                 JsonEvent::StartObject => {
                     let members = Members {
                         kind,
@@ -592,8 +598,8 @@ fn read_object<E: Events, T: From<Term>>(
                     _ => TermType::Unknown(text.into_owned()),
                 });
             }
-            Member::Datatype => datatype = Some(text.into_owned()),
-            Member::Language => language = Some(text.into_owned()),
+            Member::Datatype => datatype = Some(kept(text)),
+            Member::Language => language = Some(kept(text)),
             Member::Direction => direction = Some(text.into_owned()),
             Member::Value | Member::Other => {}
         }

@@ -421,34 +421,37 @@ impl<'a> Cursor<'a> {
 /// `\uXXXX`, `\UXXXXXXXX`, and in strings also `\t \b \n \r \f \" \' \\`.
 fn unescape(text: &str, string: bool) -> Result<String, String> {
     let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        let escaped = chars.next().ok_or("an escape at the end")?;
-        match escaped {
+    let mut rest = text;
+    while let Some(at) = rest.find('\\') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let escaped = rest[1..].chars().next().ok_or("an escape at the end")?;
+        let character = match escaped {
             'u' | 'U' => {
-                let digits: String = chars
-                    .by_ref()
-                    .take(if escaped == 'u' { 4 } else { 8 })
-                    .collect();
-                let escape = format!("\\{escaped}{digits}");
-                let code = nrese_rdf::escape::unicode_escape(escape.as_bytes(), 0)
-                    .ok_or_else(|| format!("an invalid escape {escape}"))?;
+                let length = if escaped == 'u' { 6 } else { 10 };
+                let code = nrese_rdf::escape::unicode_escape(rest.as_bytes(), 0);
+                let code = code.ok_or_else(|| {
+                    let escape: String = rest.chars().take(length).collect();
+                    format!("an invalid escape {escape}")
+                })?;
                 out.push(code);
+                rest = &rest[length..];
+                continue;
             }
-            't' if string => out.push('\t'),
-            'b' if string => out.push('\u{8}'),
-            'n' if string => out.push('\n'),
-            'r' if string => out.push('\r'),
-            'f' if string => out.push('\u{c}'),
-            '"' | '\'' | '\\' if string => out.push(escaped),
+            't' if string => '\t',
+            'b' if string => '\u{8}',
+            'n' if string => '\n',
+            'r' if string => '\r',
+            'f' if string => '\u{c}',
+            '"' | '\'' | '\\' if string => escaped,
             other => return Err(format!("an invalid escape \\{other}")),
-        }
+        };
+        out.push(character);
+        rest = &rest[2..];
     }
-    Ok(out)
+    out.push_str(rest);
+    // A copy: an escape is longer than what it stands for, so there is more room than text.
+    Ok(out.as_str().to_owned())
 }
 
 // ---------------------------------------------------------------------------------------

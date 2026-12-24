@@ -645,7 +645,11 @@ impl<R: BufRead> XmlSolutions<R> {
                     }
                     Err(e) => return Err(syntax(format!("an invalid character reference: {e}"))),
                 },
-                Event::End(_) => return Ok(out),
+                Event::End(_) => {
+                    // The room it grew by, piece by piece, and didn't fill.
+                    out.shrink_to_fit();
+                    return Ok(out);
+                }
                 Event::Start(_) => return Err(syntax("an element inside a term's text")),
                 Event::Eof => return Err(syntax("the document ends in a term")),
                 _ => {}
