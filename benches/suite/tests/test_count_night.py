@@ -122,17 +122,18 @@ class Report(unittest.TestCase):
             lines = {line.split(" | ")[0]: line for line in night.table(self.said).splitlines()}
             self.assertTrue("| needs a time |" in lines["| other"] and "needs a time" not in lines["| after"])
 
-    def test_a_row_whose_equal_runs_lie_further_apart_than_its_bound_is_not_called_level(self):
-        # 2 % dearer, with runs that lie 3 % of the work apart.
-        self.calls["after", "other"] = 1020
-        self.write()
-        text = (self.out / "counts.tsv").read_text(encoding="utf-8")
-        for run in (1, 2):
-            text = text.replace(f"before\tother\t200\t{run}\t1200000", f"before\tother\t200\t{run}\t1203000")
-        (self.out / "counts.tsv").write_text(text, encoding="utf-8")
-        row = self.report(write=False)["other"]
-        self.assertEqual((row["says"], row["compared"]), ("unsteady", False))
-        self.assertIn("4 of 5 rows compared, 1 unsteady", night.table(self.said).splitlines()[0])
+    def test_a_row_whose_equal_runs_lie_further_apart_than_its_bound_has_no_verdict(self):
+        # 2 % and 10 % dearer, with runs that lie 3 % of the work apart.
+        for after in (1020, 1100):
+            self.calls["after", "other"] = after
+            self.write()
+            text = (self.out / "counts.tsv").read_text(encoding="utf-8")
+            for run in (1, 2):
+                text = text.replace(f"before\tother\t200\t{run}\t1200000", f"before\tother\t200\t{run}\t1203000")
+            (self.out / "counts.tsv").write_text(text, encoding="utf-8")
+            row = self.report(write=False)["other"]
+            self.assertEqual((row["says"], row["compared"]), ("unsteady", False))
+            self.assertIn("4 of 5 rows compared, 1 unsteady", night.table(self.said).splitlines()[0])
 
     def test_a_job_is_reported_with_the_plan_it_was_counted_with(self):
         # Not one of these rows, their three runs or their release is in today's list.
