@@ -31,7 +31,8 @@ store whose asserted data is inconsistent. This one holds statements that are no
    end recovery finds is quarantined however long it is, its text `truncated` as in §2.
 2. Quarantined statements are not data: queries, reasoning, exports and statistics don't
    see them. By construction: they never reach the engine.
-3. The load warns: its report carries the count, the load's id and the first examples
+3. The load warns: its report carries the number of statements it lost, the number of records
+   that hold them, the load's id and the first examples
    (file, line, reason; at most 5, in the files' order whatever the threads did); the CLI
    prints them, the import endpoints return them, the log names the first 20.
 4. Resolution later: list, export, fix, then re-admit through the commit pipeline, or
@@ -46,6 +47,29 @@ store whose asserted data is inconsistent. This one holds statements that are no
    and in any load of RDF/XML, JSON-LD and Binary RDF ([older
    exports](../ops/backups.md#older-exports)). An adding load of the other formats quarantines it.
 
+The statements lost are the ones that the corrected file would add: what is skipped is counted, not
+only what is wrong in it. The count is exact only where that is certain; elsewhere the report says
+"at least":
+
+- **N-Triples, N-Quads:** a line is one statement. That is exact where the line reads as a single
+  one once what its IRIs can't hold is percent-encoded. If it doesn't, is longer than 1 MiB, or has
+  `%3C` or, in an IRI, `<`, it is "at least" one: there may be a second one on it, as where files are
+  joined without a line end. A line that doesn't start with `<` or `_`, a byte order mark aside,
+  counts as none, "at least": `VERSION`, or the rest of a statement with a line break in a string.
+- **RDF/XML, Turtle, TriG:** the skipped text is read once more, as it stands but with its IRIs and
+  language tags unchecked. If it reads to its end, only such a term was wrong and the count is
+  exact. If not, it is what that reading gave, or one; for Turtle and TriG the text is read again
+  with its IRIs percent-encoded, which finds more. A text longer than 64 KiB is counted by its
+  first 64 KiB, "at least". A Turtle or TriG statement that starts with a directive counts as none, "at
+  least", since it may have taken a statement with it. RDF/XML's statements before the error were
+  loaded and don't count.
+- **JSON-LD:** never exact. A skipped element counts as one.
+
+What can't be read to its end counts as one at least, though it may hold none. So does what can't
+be read again because its file was changed or is gone (section 2). A load that quarantined anything
+reports one statement at least, also where its records count as none. How much of a text is kept
+changes nothing of the count.
+
 ## 2. What is kept
 
 The parser reports the statement an error is in (`RdfSyntaxError::statement`): its span in
@@ -57,6 +81,31 @@ offsets. The loader reads the span's bytes back from the file, and counts the li
 an RDF/XML or JSON-LD one there, once over the file for all of a load's errors: built on the
 error path only.
 
+**A file mustn't be changed while it is loaded.** What is read back is only of the file the parser
+itself opened: its length and the time it was written are the same before and after the reading,
+and, except on Windows, its number and the time of its last change, which renaming it moves too. If
+they aren't, or the file can't be read again, the load goes on, and the record has no text; nor a
+line, but in Turtle and TriG, whose parser counts the lines itself. The lines before a part of a
+file of N-Triples or N-Quads are counted through its path: where that leads to another file by
+then, as when a directory's link is switched, the record has no line. It has its text only where an
+earlier bad statement of the file was read again before, which keeps the file open for the next
+ones. So it is on Windows with a file that is removed: open, it stays readable.
+
+What this can't see:
+
+- **A file overwritten** during its load with as many bytes and no later time: the file system's
+  clock is coarse or, on Windows, somebody set the time back, or the program that writes the file
+  hasn't closed it yet. The record can then hold a text the load never read, as the data can, and
+  a line counted in it.
+- **On Windows, another file put in its place** with the same length and time: it can give the
+  text, and in N-Triples and N-Quads the line.
+- **A path that leads to another file and back again,** if the lines before a part of N-Triples or
+  N-Quads are counted in between: the lines of that part's records can be wrong.
+- **In Turtle and TriG, a file overwritten** after the reading that finds its parts and before a
+  part is begun, or replaced before the part is opened: the part is read as the file is by then,
+  with the prefixes and the first line of before. Its data, and its records' lines, are then of
+  both.
+
 A record (`QuarantinedStatement`, one JSON line):
 
 | field | |
@@ -65,7 +114,7 @@ A record (`QuarantinedStatement`, one JSON line):
 | `load`, `file`, `line`, `column` | the load, the file as given, where the statement starts (from 1) |
 | `reason` | the parser's message |
 | `format` | the file's format, as its extension |
-| `text` | the statement verbatim; `truncated` past `store.quarantine_text_bytes` (1 MiB), before a character that would pass it, `not_utf8` where its bytes aren't UTF-8 (then lossy) |
+| `text` | the statement verbatim; none where the file was changed or gone before it was read back; `truncated` past `store.quarantine_text_bytes` (1 MiB), before a character that would pass it, `not_utf8` where its bytes aren't UTF-8 (then lossy) |
 | `context` | what was in effect: `@base`/`@prefix` lines (Turtle, TriG); the document type, where it declares entities, and the `rdf:RDF` start tag (RDF/XML); the document's `@context` (JSON-LD). An RDF/XML or JSON-LD one past `store.quarantine_text_bytes` is left out, as is any once the contexts of the load's records together would pass `store.quarantine_context_bytes` (256 MiB), and the record `truncated` |
 | `graph` | its TriG block's graph |
 | `target` | the load's graph for a triple format (none: the default graph) |
@@ -74,10 +123,10 @@ A record (`QuarantinedStatement`, one JSON line):
 
 With `context`, `graph`, `target` and `base` the text reads on its own, into the place the
 load would have put it; a JSON-LD text without a context is read as an array's one element,
-which it was. A record with its context left out takes a fix that brings its own; so does an
-RDF/XML or JSON-LD record of an earlier version, which has no text, context or line. In
-JSON-LD the fix for these, and for any `truncated` record without a context, is a whole
-document.
+which it was. A record without its text takes a fix, and one with its context left out a fix that
+brings its own; so does an RDF/XML or JSON-LD record of an earlier version, which has no text,
+context or line. In JSON-LD the fix for a record without a context that is `truncated` or has no
+text is a whole document.
 
 ## 3. Where it is kept
 
@@ -179,7 +228,8 @@ gated write path; proposed, not done).
 
 Store (done): `StoreService::quarantine()` with `open_count`, `list(QuarantineFilter)`
 (by load, open/resolved/all, offset and limit), `get(id)`, `export(filter, writer)` (JSON
-lines, streamed), `discard(ids, note)` (all or none); `quarantine::readmit`.
+lines, streamed), `discard(ids, note)` (all or none); `quarantine::readmit`. `list` and `get` hold
+what they return: they copy no other record.
 
 HTTP (proposed, administrators, per repository):
 

@@ -380,15 +380,14 @@ class QuickTier(unittest.TestCase):
                 self.assertEqual((code, steps.get("deny (licences, bans, sources)")), (1, 1),
                                  f"SPEC deny-blocks: the harness's check red\n{out}")
 
-    def test_its_one_seed_is_the_push_tiers_first_whatever_the_environment_says(self):
-        # Spec (design §1; review r1, 6): one seed, the first of push's three, so a failure replays in
-        # push; each tier's count is its own, never the caller's NRESE_SEEDS.
+    def test_both_tiers_draw_the_same_seeds_whatever_the_commit_or_the_environment(self):
+        # Spec (24 Dec 2026: a new seed showed old faults of the line, which stopped sound packages): push's three
+        # seeds and quick's one, the first of them, are the same for every commit; never the caller's NRESE_SEEDS.
         seeds = {}
         for mode, inherited in (("push", "1"), ("quick", "3")):
             _, _, calls, out = self.tier(mode, ALPHA, NRESE_SEEDS=inherited)
             seeds[mode] = [re.search(r"seed=(\d+)", c).group(1) for c in calls if "seed=" in c and "-p alpha" in c]
-        self.assertEqual(len(seeds["push"]), 3, f"SPEC push-seeds: {seeds}")
-        self.assertEqual(seeds["quick"], seeds["push"][:1], "SPEC quick-seed")
+        self.assertEqual((seeds["push"], seeds["quick"]), (["1000", "1001", "1002"], ["1000"]), "SPEC fixed-seeds")
 
     def test_it_selects_the_crates_push_selects(self):
         # Spec (design §2): changed_crates on the same list, unchanged: a crate's file, one depending on
@@ -770,7 +769,7 @@ class GateHost(fixture.Repo):
             (self.repo / rel).parent.mkdir(parents=True, exist_ok=True)
             (self.repo / rel).write_text(body)
         self.empty = self.git(self.repo, "hash-object", "/dev/null")
-        for home in (self.cache, self.cache / "quick"):  # the suite's Python, made already in each mode's place
+        for home in (self.cache, self.cache / "quick", self.cache / "quick-2"):  # the suite's Python, made already in each place
             python = home / f"py-{self.empty[:12]}" / "bin"
             python.mkdir(parents=True)
             (python / "python").write_text('#!/bin/sh\nexec python3 "$@"\n')

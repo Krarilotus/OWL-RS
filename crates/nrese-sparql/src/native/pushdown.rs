@@ -248,17 +248,14 @@ fn sink(
     match pattern {
         // Into every input that binds all its variables; above the join if none does.
         GraphPattern::Join { inputs } => {
-            let into = inputs
-                .iter()
-                .filter(|input| covers(input, variables))
-                .count();
-            if into == 0 || !copies(into) {
+            let into: Vec<bool> = inputs.iter().map(|p| covers(p, variables)).collect();
+            let count = into.iter().filter(|&&into| into).count();
+            if count == 0 || !copies(count) {
                 return Err(Box::new((conjunct, GraphPattern::Join { inputs })));
             }
             Ok(GraphPattern::Join {
-                inputs: inputs
-                    .into_iter()
-                    .map(|input| match covers(&input, variables) {
+                inputs: (inputs.into_iter().zip(into))
+                    .map(|(input, into)| match into {
                         true => place(conjunct.clone(), variables, input, charge),
                         false => input,
                     })

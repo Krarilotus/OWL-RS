@@ -198,7 +198,7 @@ gate_list_keep() { [ "$(git hash-object -w "$1")" = "$2" ]; }
 # list holds every file of LIST, and whose files beyond LIST the command ACCEPTS takes, if one is
 # recorded. The caller's ACCEPTS answers whether those files leave the checks of LIST unchanged
 # and only add steps of their own (scripts/check.sh reaches_no_crate). The same commit: the same
-# checkout and the same random seeds. Two approved branches then land one after the other on one
+# checkout. Two approved branches then land one after the other on one
 # gate run when the first changed no crate: the second's pass, gated on top of the first, covers
 # the narrower range left once the first landed.
 gate_covering() {

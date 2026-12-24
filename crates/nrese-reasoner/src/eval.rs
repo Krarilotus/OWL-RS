@@ -2458,6 +2458,9 @@ pub struct GroundProgram {
     pub(crate) list_operands: Option<std::sync::Arc<ListOperands>>,
     pub(crate) table_rules: Vec<usize>,
     pub(crate) table: Option<std::sync::Arc<super::batch::Store>>,
+    /// Set once the program's state was found to hold every premise-free statement of the
+    /// ruleset. A copy that follows a commit keeps it, one grounded anew starts without.
+    holds_axioms: std::sync::OnceLock<()>,
 }
 
 impl std::fmt::Debug for GroundProgram {
@@ -2472,6 +2475,17 @@ impl std::fmt::Debug for GroundProgram {
 }
 
 impl GroundProgram {
+    /// Whether the state this program describes is known to hold the ruleset's premise-free
+    /// statements ([`Self::found_axioms`]).
+    pub(crate) fn holds_axioms(&self) -> bool {
+        self.holds_axioms.get().is_some()
+    }
+
+    /// Records that the state this program describes holds them all.
+    pub(crate) fn found_axioms(&self) {
+        self.holds_axioms.get_or_init(|| ());
+    }
+
     #[cfg(test)]
     pub(crate) fn operand_templates(&self) -> Option<&[(Rule, Vec<Triple>)]> {
         self.list_operands

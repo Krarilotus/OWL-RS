@@ -465,6 +465,13 @@ impl<'a, R: Read> TurtleParser<'a, R> {
         }
     }
 
+    pub(crate) fn reader(&self) -> Option<&R> {
+        match &self.input.source {
+            Source::Slice(_) => None,
+            Source::Reader { reader, .. } => Some(reader),
+        }
+    }
+
     /// The byte reached: past the current statement.
     pub(crate) fn offset(&self) -> u64 {
         self.input.here().offset

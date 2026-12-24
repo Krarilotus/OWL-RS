@@ -1,17 +1,18 @@
 //! A repository's stored rules open as the version that accepted them read them. A GraphDB
 //! ruleset could name `"x"^^rdf:langString` or `"x"@`, literals RDF doesn't have (the datatype
 //! needs a language tag, and a tag isn't empty: RDF 1.2 Concepts §3.3): no program set anew
-//! may, and one already stored keeps its meaning.
+//! may, and one already stored keeps its meaning. So a store whose rules name one keeps its
+//! values: an open for writing converts them only once the rules name none.
 #![allow(clippy::disallowed_methods)] // literals an earlier version stored
 
 use std::path::Path;
 
-use nrese_engine::{EncodedQuad, TermId};
-use nrese_rdf::{Datatype, GraphName, Literal, NamedNode, Quad};
+use nrese_engine::{EncodedQuad, QuadPattern, ReadModel, StoreFormat, TermId};
+use nrese_rdf::{Datatype, GraphName, Literal, NamedNode, Quad, Term};
 use nrese_reasoner::{ReasonerConfig, ReasonerService};
 
 use crate::catalog::{Catalog, CatalogError, RepositoryRules, RepositorySettings, write_settings};
-use crate::{StoreConfig, StoreService};
+use crate::{MutationPipeline, ReadScope, StoreConfig, StoreService};
 
 const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 const TOKEN: &str = "http://www.w3.org/2001/XMLSchema#token";
@@ -39,11 +40,27 @@ fn settings(literal: &str) -> RepositorySettings {
     }
 }
 
+/// [`settings`] whose rules also conclude `literal` of what has a value, and state it as an axiom.
+fn saying(literal: &str) -> RepositorySettings {
+    let mut settings = settings(literal);
+    let rules = settings.rules.as_mut().expect("rules");
+    let more = format!(
+        "Axioms\n{{\n  <e:axiom> <e:says> {literal}\n}}\nRules\n{{\n\
+         Id: conclusion\n  s <e:p> o\n  ---\n  s <e:says> {literal}\n\n"
+    );
+    rules.text = rules.text.replace("Rules\n{\n", &more);
+    settings
+}
+
 /// The catalogue in `dir`, its stores holding what they held: what a rule's constant matches is
 /// asked of the literal as it was stored, not of the plain string an open makes of it.
 fn open(dir: &Path) -> Result<Catalog, CatalogError> {
+    open_as(dir, StoreFormat::AsFound)
+}
+
+fn open_as(dir: &Path, format: StoreFormat) -> Result<Catalog, CatalogError> {
     let config = StoreConfig {
-        format: crate::StoreFormat::AsFound,
+        format,
         ..StoreConfig::on_disk(dir)
     };
     let store = StoreService::new(config).expect("store");
@@ -53,6 +70,11 @@ fn open(dir: &Path) -> Result<Catalog, CatalogError> {
 /// Repository `r` in `dir`, holding `value` as `e:a`'s `e:p` and `"x"` as `e:b`'s, its settings
 /// file as an earlier version wrote it for a ruleset that names `named`.
 fn stored(dir: &Path, value: Literal, named: &str) {
+    stored_with(dir, value, &settings(named));
+}
+
+/// [`stored`] with these settings.
+fn stored_with(dir: &Path, value: Literal, settings: &RepositorySettings) {
     let catalog = open(dir).expect("catalogue");
     let plain = RepositorySettings::default();
     catalog.create("r", plain).expect("created");
@@ -80,7 +102,7 @@ fn stored(dir: &Path, value: Literal, named: &str) {
     }
     tx.commit().expect("commit");
     let file = dir.join("repositories").join("r").join("repository.json");
-    write_settings(&file, &settings(named)).expect("settings");
+    write_settings(&file, settings).expect("settings");
 }
 
 /// Spec: a stored ruleset opens with its repository, and its constant matches the stored
@@ -232,5 +254,231 @@ fn the_rules_of_a_repository_marked_for_removal_are_not_read() {
             let left = ["r", "~trash-r-0"].map(|name| root.join(name).exists());
             assert_eq!(left, [false; 2], "{what}: files left");
         }
+    }
+}
+
+/// Both language datatypes, and `"x"` of each.
+fn language_datatypes() -> [(String, Literal); 2] {
+    ["langString", "dirLangString"].map(|name| {
+        let iri = format!("{RDF}{name}");
+        let datatype = Datatype::stored(NamedNode::new_unchecked(&iri));
+        (typed(&iri), Literal::new_typed_literal("x", datatype))
+    })
+}
+
+/// The write path of repository `r`.
+fn pipeline(catalog: &Catalog) -> std::sync::Arc<MutationPipeline> {
+    std::sync::Arc::clone(&*catalog.get("r").expect("r").pipeline.read())
+}
+
+/// Every statement of `store`, the inferred ones too, sorted.
+fn held(store: &StoreService) -> Vec<String> {
+    let snapshot = store.engine().snapshot();
+    let mut held: Vec<String> = snapshot
+        .quads_for_pattern_in(ReadModel::Materialised, &QuadPattern::all())
+        .map(|quad| snapshot.decode_quad(quad).expect("a statement").to_string())
+        .collect();
+    held.sort_unstable();
+    held
+}
+
+/// What a store holds whose rules are [`saying`]'s of a constant and whose `subjects` have the
+/// values given: `literal` is the constant's value, and `e:is` tells who has it.
+fn closure(literal: &str, subjects: &[(&str, &str)]) -> Vec<String> {
+    let mut held = vec![format!("<http://e/axiom> <http://e/says> {literal}")];
+    for (subject, value) in subjects {
+        let subject = format!("<http://e/{subject}>");
+        let which = if *value == literal { "is" } else { "not" };
+        held.push(format!("{subject} <http://e/p> {value}"));
+        held.push(format!("{subject} <http://e/{which}> {subject}"));
+        held.push(format!("{subject} <http://e/says> {literal}"));
+    }
+    held.sort_unstable();
+    held
+}
+
+/// The plain string, which `e:b` has beside `e:a`'s old value.
+const PLAIN: &str = "\"x\"";
+
+/// Spec: a store whose stored rules name `"x"` of a language datatype without its tag isn't
+/// converted by an open for writing. Its rules match that value and tell the plain string from it,
+/// in a premise and in a constraint, and conclude and state it: at each start, after a write and
+/// after a rebuild, and no start derives the inferences again.
+#[test]
+fn a_store_whose_rules_name_an_old_literal_is_not_converted() {
+    for (literal, value) in language_datatypes() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        stored_with(dir.path(), value, &saying(&literal));
+        let expected = closure(&literal, &[("a", &literal), ("b", PLAIN)]);
+        let before = pipeline(&open(dir.path()).expect("catalogue"));
+        assert_eq!(held(before.store()), expected);
+        let revision = before.store().current_revision();
+        drop(before);
+        for start in 0..2 {
+            let catalog = open_as(dir.path(), StoreFormat::Raised).expect("catalogue");
+            let store = std::sync::Arc::clone(pipeline(&catalog).store());
+            assert_eq!(held(&store), expected, "{literal}, start {start}");
+            assert_eq!(store.current_revision(), revision, "{literal}");
+            assert!(store.last_materialisation().is_none(), "{literal}");
+        }
+        let catalog = open_as(dir.path(), StoreFormat::Raised).expect("catalogue");
+        let pipeline = pipeline(&catalog);
+        pipeline
+            .execute_update_str("INSERT DATA { <http://e/c> <http://e/p> \"x\" }")
+            .expect("written");
+        let expected = closure(&literal, &[("a", &literal), ("b", PLAIN), ("c", PLAIN)]);
+        assert_eq!(held(pipeline.store()), expected, "{literal}, maintained");
+        let program = pipeline.reasoner().config().materialised_program();
+        (pipeline.store().rematerialise(program.expect("a program"))).expect("rebuilt");
+        assert_eq!(held(pipeline.store()), expected, "{literal}, rebuilt");
+    }
+}
+
+/// Spec: once its rules name no such value, the running store goes on with its values, and the next
+/// start converts them and derives the inferences of the new rules.
+#[test]
+fn a_store_is_converted_at_the_start_after_its_rules_change() {
+    for (literal, value) in language_datatypes() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        stored_with(dir.path(), value, &saying(&literal));
+        let catalog = open_as(dir.path(), StoreFormat::Raised).expect("catalogue");
+        assert_eq!(catalog.change("r", saying(PLAIN)), Ok(()), "{literal}");
+        let running = closure(PLAIN, &[("a", &literal), ("b", PLAIN)]);
+        assert_eq!(held(pipeline(&catalog).store()), running, "{literal}");
+        drop(catalog);
+        let catalog = open_as(dir.path(), StoreFormat::Raised).expect("catalogue");
+        let converted = closure(PLAIN, &[("a", PLAIN), ("b", PLAIN)]);
+        assert_eq!(held(pipeline(&catalog).store()), converted, "{literal}");
+    }
+}
+
+/// Spec: rules that name another datatype or an empty language tag keep no store from being
+/// converted.
+#[test]
+fn rules_that_name_another_literal_leave_the_conversion_as_it_is() {
+    for (_, value) in language_datatypes() {
+        for named in [typed(TOKEN), "\"x\"@".to_owned()] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            stored_with(dir.path(), value.clone(), &saying(&named));
+            let catalog = open_as(dir.path(), StoreFormat::Raised).expect("catalogue");
+            let store = std::sync::Arc::clone(pipeline(&catalog).store());
+            assert_eq!(store.untagged_language_strings(), 0, "{named}");
+            let held = held(&store);
+            let plain = format!("<http://e/a> <http://e/p> {PLAIN}");
+            assert!(held.contains(&plain), "{named}: {held:?}");
+        }
+    }
+}
+
+/// Spec: an image of such a store, restored beside its settings, is opened as the store itself is.
+#[test]
+fn a_restored_image_is_not_converted_where_the_rules_name_an_old_literal() {
+    for (literal, value) in language_datatypes() {
+        let [dir, backup, target] = [(); 3].map(|()| tempfile::tempdir().expect("temp dir"));
+        stored_with(dir.path(), value, &saying(&literal));
+        let catalog = open(dir.path()).expect("catalogue");
+        (pipeline(&catalog).store())
+            .backup_image(backup.path())
+            .expect("image");
+        let place = target.path().join("repositories").join("r");
+        crate::image_backup::restore_image(backup.path(), &place).expect("restored");
+        write_settings(&place.join("repository.json"), &saying(&literal)).expect("settings");
+        let restored = open_as(target.path(), StoreFormat::Raised).expect("catalogue");
+        let expected = closure(&literal, &[("a", &literal), ("b", PLAIN)]);
+        assert_eq!(held(pipeline(&restored).store()), expected, "{literal}");
+    }
+}
+
+/// Spec: a replica started from an image of such a store explains and justifies what it serves, also
+/// after a record of the log, and nothing it doesn't hold.
+#[test]
+fn a_replica_explains_the_inferences_of_a_store_that_is_not_converted() {
+    use crate::reasoning::JustificationMode;
+    for (literal, value) in language_datatypes() {
+        let [dir, image, target] = [(); 3].map(|()| tempfile::tempdir().expect("temp dir"));
+        stored_with(dir.path(), value.clone(), &saying(&literal));
+        let catalog = open_as(dir.path(), StoreFormat::Raised).expect("catalogue");
+        let primary = pipeline(&catalog);
+        let manifest = (primary.store())
+            .replication_image(image.path())
+            .expect("an image");
+        let file = image.path().join(&manifest.file);
+        crate::image_backup::place_image(&file, manifest, target.path(), None).expect("placed");
+        let store = StoreService::new(StoreConfig {
+            replica: true,
+            ..StoreConfig::on_disk(target.path())
+        });
+        let store = std::sync::Arc::new(store.expect("the replica opens"));
+        let reasoner = std::sync::Arc::clone(primary.reasoner());
+        let replica = MutationPipeline::open(store, reasoner).expect("a pipeline");
+        let program = replica.reasoner().config().materialised_program();
+        let program = program.expect("a program");
+        let named = |name: &str| NamedNode::new_unchecked(format!("http://e/{name}"));
+        let proved = |subject: &str, predicate: &str, object: Term| {
+            let (subject, predicate) = (named(subject), named(predicate));
+            let statement = [
+                subject.as_ref().into(),
+                predicate.as_ref().into(),
+                object.as_ref(),
+            ];
+            let [s, p, o] = statement;
+            let explained = replica
+                .store()
+                .explain_statement(&program, &ReadScope::All, s, p, o)
+                .expect("an answer");
+            let justified = replica
+                .store()
+                .justify_statement(&program, &ReadScope::All, statement, JustificationMode::All)
+                .expect("an answer")
+                .is_some_and(|found| !found.sets.is_empty());
+            assert_eq!(justified, explained.is_some(), "{literal}: {statement:?}");
+            justified
+        };
+        let answers = |subjects: [(&str, bool); 2]| {
+            for (subject, has) in subjects {
+                let itself = || Term::from(named(subject));
+                assert_eq!(proved(subject, "is", itself()), has, "{literal}: {subject}");
+                assert_eq!(
+                    proved(subject, "not", itself()),
+                    !has,
+                    "{literal}: {subject}"
+                );
+                assert!(
+                    proved(subject, "says", value.clone().into()),
+                    "{literal}: {subject}"
+                );
+            }
+        };
+        answers([("a", true), ("b", false)]);
+        primary
+            .execute_update_str("INSERT DATA { <http://e/c> <http://e/p> \"x\" }")
+            .expect("written");
+        let after = replica.store().current_revision();
+        let log = (primary.store())
+            .replication_log(after, 1 << 20)
+            .expect("a log");
+        let stop = nrese_exec::stop::StopSource::none();
+        (replica.store())
+            .apply_replication_log(&log.frames, &log.expectation(after), &stop)
+            .expect("applied");
+        answers([("a", true), ("c", false)]);
+    }
+}
+
+/// Spec: the default repository's rules keep its own store from being converted, not another
+/// repository's, whose rules name no such value.
+#[test]
+fn the_default_repositorys_rules_keep_no_other_store() {
+    for (literal, value) in language_datatypes() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        stored_with(dir.path(), value, &saying(PLAIN));
+        let store = StoreService::new(StoreConfig {
+            rules_name_untagged: true,
+            ..StoreConfig::on_disk(dir.path())
+        });
+        let reasoner = ReasonerService::new(ReasonerConfig::default());
+        let catalog = Catalog::open(store.expect("store"), reasoner).expect("catalogue");
+        let converted = closure(PLAIN, &[("a", PLAIN), ("b", PLAIN)]);
+        assert_eq!(held(pipeline(&catalog).store()), converted, "{literal}");
     }
 }
