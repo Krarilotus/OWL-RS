@@ -407,7 +407,8 @@ fn a_filtered_limit_scans_a_pattern_without_a_shared_variable_once() {
 }
 
 /// Where the first rows bring too few, the pattern is read on in stages, as far as its rows are
-/// joined, and EXPLAIN shows each as a scan of its own, before the filter over it.
+/// joined, and EXPLAIN shows each as a scan of its own. With a filter on it, it is read whole: a
+/// filter over many rows runs on several threads.
 #[test]
 fn a_pattern_read_on_after_its_first_rows_is_explained() {
     let engine = engine();
@@ -421,34 +422,31 @@ fn a_pattern_read_on_after_its_first_rows_is_explained() {
         tx.insert(Quad::new(node, ex("late"), ex("x"), GraphName::DefaultGraph).as_ref());
     }
     tx.commit().unwrap();
-    let text = format!(
-        "PREFIX e: <{EX}> SELECT * WHERE {{ ?s e:label ?l . ?s e:late ?x FILTER(?s != e:n0) }} LIMIT 10"
-    );
-    let query = SparqlParser::new().parse_query(&text).unwrap();
-    let options = QueryOptions {
-        index_joins: Some(true),
-        ..QueryOptions::default()
-    };
-    let steps = explain_query(&engine.snapshot(), &query, &options)
-        .unwrap()
-        .steps;
-    // From the first scan on: the operators around the joins stand before it.
-    let read: Vec<(&str, u64)> = steps
-        .iter()
-        .skip_while(|s| s.operator != "scan")
-        .filter(|s| ["scan", "filter"].contains(&s.operator.as_str()))
-        .map(|s| (s.operator.as_str(), s.rows))
-        .collect();
-    let expected = [
-        ("scan", 64),
-        ("filter", 63),
+    for (filter, expected) in [
         // To the end of the first 1,024 rows, then the rest.
-        ("scan", 961),
-        ("filter", 961),
-        ("scan", 1975),
-        ("filter", 1975),
-    ];
-    assert_eq!(read, expected, "{steps:#?}");
+        ("", vec![("scan", 64), ("scan", 960), ("scan", 1976)]),
+        ("FILTER(?s != e:n0)", vec![("scan", 3000), ("filter", 2999)]),
+    ] {
+        let text = format!(
+            "PREFIX e: <{EX}> SELECT * WHERE {{ ?s e:label ?l . ?s e:late ?x {filter} }} LIMIT 10"
+        );
+        let query = SparqlParser::new().parse_query(&text).unwrap();
+        let options = QueryOptions {
+            index_joins: Some(true),
+            ..QueryOptions::default()
+        };
+        let steps = explain_query(&engine.snapshot(), &query, &options)
+            .unwrap()
+            .steps;
+        // From the first scan on: the operators around the joins stand before it.
+        let read: Vec<(&str, u64)> = steps
+            .iter()
+            .skip_while(|s| s.operator != "scan")
+            .filter(|s| ["scan", "filter"].contains(&s.operator.as_str()))
+            .map(|s| (s.operator.as_str(), s.rows))
+            .collect();
+        assert_eq!(read, expected, "{filter}: {steps:#?}");
+    }
 }
 
 /// A LIMIT without ORDER BY computes an expression, and reads a pattern under an OPTIONAL, for
