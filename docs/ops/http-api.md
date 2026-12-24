@@ -248,7 +248,7 @@ The [SPARQL 1.1 Graph Store HTTP Protocol](https://www.w3.org/TR/sparql11-http-r
 - `GET` streams the graph as it is read (HTTP/1.1 and HTTP/2), its output buffered within a fixed bound; for a reader of only some graphs who sees inferred statements, a view of them may be built first. `HEAD` answers whether it exists, without sending its statements. The read's timeout (`budgets.graph_read_timeout`) bounds the wait for the first chunk and then each stall: a client that keeps reading gets all of a large graph unless the read itself stalls that long, and one that stops reading for that long (or disconnects) ends the read. A failure after the first chunk aborts the transfer (no final chunk, or a reset HTTP/2 stream), so a truncated body never looks complete. RDF4J's `GET /statements` streams the same way. HTTP/1.0 can't mark a cut body, so there a reader of every graph gets the answer held whole and sent with its `Content-Length`: it is assembled within the first wait, then each part must be taken within the stall limit, and a stop before it is sent gets its own status. What is held is charged to `budgets.query_memory` (`413` past it) within the memory all queries share (`503` when that has no room). A reader of only some graphs is refused a `GET` there with `426`.
 - Writers' named bounds, so a stream's memory doesn't grow with the data: JSON-LD writes a subject with more than 64 KiB of statements as several node objects with the same `@id` (`jsonld-node-flush`; JSON-LD merges them), and Binary RDF refers by id to at most 65,536 values holding at most 4 MiB, writing others in full (`binary-rdf-idtable-bytes`).
 - Payloads: any of the seven graph formats, named by `Content-Type`. A payload that names graphs of its own (possible in N-Quads, TriG and JSON-LD) is rejected.
-- `Content-Location` gives the base IRI for relative IRIs in the payload.
+- `Content-Location` gives the base IRI, an absolute one, for relative IRIs in the payload.
 - Writing the same content twice leaves the same graph: blank nodes are scoped to the payload, and a `PUT` replaces.
 
 ## RDF4J protocol
@@ -467,7 +467,7 @@ Nothing of a request refused with a `4xx` status is applied, except that a refus
 Errors use `application/problem+json` ([RFC 9457](https://www.rfc-editor.org/rfc/rfc9457)),
 including framework errors such as a missing route or an unsupported method. The body has
 `type`, `title`, `status`, `detail` and `request_id`. The response's `x-request-id`
-header and the server's log carry the same id. In an answer with a problem document, a
+header carries the same id. In an answer with a problem document, a
 client's own `x-request-id` holding a byte from 0x80 up, which the document can't carry, is
 replaced in the header and in `request_id` alike by an id the server makes; an answer
 without one (a `HEAD` request's, or one the route answers as plain text) keeps the client's.
@@ -538,7 +538,7 @@ x-request-id: <id>
 (The body is shown formatted; the server sends it on one line, its fields possibly in another order.)
 
 - It means the server couldn't parse the query. Nothing ran and nothing changed. `detail` gives the place (line 1, column 24 is the `}`) and what the parser expected there: the pattern `?x a` has no object.
-- To fix it, complete the triple pattern, for example `SELECT ?x WHERE { ?x a ?type }`. Other 400s name their cause in `detail` the same way; `request_id` finds the request in the server's log.
+- To fix it, complete the triple pattern, for example `SELECT ?x WHERE { ?x a ?type }`. Other 400s name their cause in `detail` the same way.
 - To check the fix, send the corrected query; it answers `200` (on an empty store `{"head":{"vars":["x"]},"results":{"bindings":[]}}`):
 
   ```bash
