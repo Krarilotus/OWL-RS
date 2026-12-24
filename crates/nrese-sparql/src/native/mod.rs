@@ -3773,7 +3773,7 @@ impl<'a> Context<'a> {
         // plenty of room only the lists of the first steps are kept, up to the first step
         // without a list on the first's variable: they work on listed values alone, and none
         // makes more rows than it is given. Near the request's memory limit those of the first
-        // two, which would hold as much scanned.
+        // two: a second step that scans would hold as much.
         let times_left = self.memory.remaining() / reads.bytes().max(1);
         if times_left < reads::TIMES_PLENTY {
             let first = scans[order[0]].vars();
