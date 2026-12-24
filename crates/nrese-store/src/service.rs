@@ -762,8 +762,8 @@ impl StoreService {
         if claimed.as_ref().is_none_or(|(_, says)| *says) {
             crate::process_settings::apply_process_settings(&config);
         }
-        let kept = (config.rules_name_untagged).then_some(nrese_engine::StoreFormat::AsFound);
-        let format = kept.unwrap_or(config.format);
+        let as_found = (config.rules_name_untagged).then_some(nrese_engine::StoreFormat::AsFound);
+        let format = as_found.unwrap_or(config.format);
         // Read once; both constructors take the same limit.
         let defaults = EngineConfig {
             max_triple_term_depth: config.max_triple_term_depth,
@@ -944,7 +944,7 @@ impl StoreService {
                 return Self::open_as(config, runtime, role, true);
             }
         }
-        let held = kept.map_or(0, |_| service.untagged_language_strings());
+        let held = as_found.map_or(0, |_| service.untagged_language_strings());
         if held > 0 && !service.config.replica {
             let dir = service.config.data_dir.display();
             tracing::warn!(
