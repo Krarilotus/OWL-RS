@@ -12,7 +12,7 @@
 //!     [--export FILE]
 //!     [--canonicalize FILE]... [--prepare-vector-graph DIM:METRIC] [--read-graphs IRI,...]
 //!     [--replication COMMITS:QUADS [--store DIR] [--replication-probe swap-one]]
-//!     [--held-views N,...] [--staggered-views VIEWS:ROWS]
+//!     [--transaction FILE] [--disk-proof] [--killed | --reopened] [--held-views N,...] [--staggered-views VIEWS:ROWS]
 //!     [--recovery-prepare COMMITS:QUADS] [--recovery COMMITS:QUADS --store DIR --load FILE]
 //!     [--support-sets K|off] [--support-reader FILE [--support-commits FILE] [--support-updates FILE]]
 //! cargo run --release -p nrese-store --example perf_lab -- generate KIND OUT [key=value]...
@@ -77,6 +77,13 @@
 //!   every query measured as `NAME@STEM` (FILE's stem); a second file goes on from there. The
 //!   report's `states` tell what each measurement ran on (`modes::State`). `--after-only` leaves
 //!   out the first measurement, on the loaded store.
+//!   `--disk-proof`, with `--commits`, proves what they did with the disk, on a store on disk or in
+//!   memory, and times the disk's own part between and after them (the report's `disk`, `disk.rs`).
+//!   `--killed`, with `--store`, `--load` and `--commits`, does that in a child of this program and kills
+//!   it; `--reopened`, with `--store`, opens what it left, times the open and the queries after it, and
+//!   proves that the log was replayed (the report's `reopen`, `crash.rs`).
+//!   `--transaction FILE` asks the queries again inside a transaction that holds FILE's updates
+//!   and is never committed (the report's `transaction`, `pending.rs`).
 //!   `--cache-bytes N` gives the store a result cache (0, the lab's default: none; `default`: the
 //!   one a store has that sets none). `--cache-hits` reports what it answered in each query's
 //!   measured runs (`cache_hits`). The reading walks the whole cache just before them, outside
@@ -124,8 +131,11 @@
 
 use std::collections::BTreeMap;
 use std::io::Write;
+mod crash;
+mod disk;
 mod generate;
 mod modes;
+mod pending;
 mod recovery;
 mod support;
 #[allow(dead_code)]
@@ -485,6 +495,11 @@ struct Args {
     first_read: bool,
     then_commits: Vec<PathBuf>,
     after_only: bool,
+    disk_proof: bool,
+    killed: bool,
+    to_be_killed: bool,
+    reopened: bool,
+    transaction: Option<PathBuf>,
     readers: usize,
     clients: Vec<usize>,
     cache_bytes: usize,
@@ -552,6 +567,11 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
         first_read: false,
         then_commits: Vec::new(),
         after_only: false,
+        disk_proof: false,
+        killed: false,
+        to_be_killed: false,
+        reopened: false,
+        transaction: None,
         readers: 0,
         clients: Vec::new(),
         cache_bytes: 0,
@@ -639,6 +659,11 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
             "--first-read" => args.first_read = true,
             "--then-commits" => args.then_commits.push(value()?.into()),
             "--after-only" => args.after_only = true,
+            "--disk-proof" => args.disk_proof = true,
+            crash::KILLED => args.killed = true,
+            crash::TO_BE_KILLED => args.to_be_killed = true,
+            "--reopened" => args.reopened = true,
+            "--transaction" => args.transaction = Some(value()?.into()),
             "--readers" => {
                 args.readers = value()?.parse().map_err(|e| format!("--readers: {e}"))?
             }
@@ -769,6 +794,15 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
     }
     if args.after_only && args.then_commits.is_empty() {
         return Err("--after-only needs --then-commits".into());
+    }
+    if args.disk_proof && args.commits.is_none() {
+        return Err("--disk-proof needs --commits".into());
+    }
+    if (args.killed || args.to_be_killed) && (args.store.is_none() || args.commits.is_none()) {
+        return Err("--killed needs --store and --commits".into());
+    }
+    if args.reopened && (args.store.is_none() || !args.load.is_empty() || args.commits.is_some()) {
+        return Err("--reopened needs --store, and neither loads nor commits".into());
     }
     Ok(args)
 }
@@ -1427,6 +1461,9 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
             .num_threads(threads)
             .build_global()?;
     }
+    if let (true, Some(dir)) = (args.killed, &args.store) {
+        return crash::prepare(dir);
+    }
     let config = match &args.store {
         Some(dir) => StoreConfig::on_disk(dir),
         None => StoreConfig::in_memory(),
@@ -1549,6 +1586,7 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
         return Ok(());
     }
     let mut phases: Vec<(&'static str, String)> = Vec::new();
+    let proved = (args.disk_proof || args.reopened).then(|| config.clone());
     let started = Instant::now();
     let store = Arc::new(StoreService::new(config)?);
     report.open_s = started.elapsed().as_secs_f64();
@@ -1596,7 +1634,12 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
     };
     let reasoner = ReasonerConfig::for_mode(args.reason.unwrap_or(ReasoningMode::Disabled))
         .with_rules(rules)?;
-    let program = reasoner.materialised_program();
+    let mut program = reasoner.materialised_program();
+    // A reopened store's inferences are looked at, as at the server's start, and not made again.
+    let settled = match args.reopened {
+        true => Some(crash::settle(&store, program.take().as_ref())?),
+        false => None,
+    };
     // Under `owl2-dl` the store enters the mode with its pipeline (the bounds, the
     // consistency gate, a status on every answer); the commits below use the same one.
     let mut dl_pipeline = reasoner.mode().is_dl().then(|| {
@@ -1780,6 +1823,10 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
             )
         });
         let mut receipts = args.shacl_gate.map(|_| modes::Receipts::default());
+        let mut watch = match (args.disk_proof, &proved) {
+            (true, Some(config)) => Some(disk::Watch::new(config)?),
+            _ => None,
+        };
         report.sections.extend(modes::commits(
             &pipeline,
             file,
@@ -1787,7 +1834,15 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
             args.readers,
             args.first_read,
             receipts.as_mut(),
+            watch.as_mut(),
         )?);
+        if let (true, Some(dir)) = (args.to_be_killed, &args.store) {
+            return crash::wait(&store, dir, file);
+        }
+        if let (Some(config), Some(watch)) = (&proved, watch) {
+            let proof = disk::proof(&store, config, watch)?;
+            report.sections.push(("disk", proof));
+        }
         if let Some(program) = &program {
             // The maintained closure against one computed afresh, both as stored: the
             // report's count is the closure handed to the engine, which in compact mode
@@ -2107,6 +2162,20 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
     if !files.is_empty() {
         println!("sum of p50: {:.1} ms", report.sum_p50);
     }
+    if let Some(file) = &args.transaction {
+        let stem = |file: &PathBuf| {
+            file.file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+        };
+        let named = files.iter().filter_map(stem).zip(texts.iter().cloned());
+        let queries: Vec<_> = named.collect();
+        let section = pending::measure(&store, file, &queries, args.runs, || Ok(()))?;
+        report.sections.push(("transaction", section));
+    }
+    if let (Some(settled), Some(config)) = (&settled, &proved) {
+        let proof = crash::proof(&store, config, settled)?;
+        report.sections.push(("reopen", proof));
+    }
     if !args.then_commits.is_empty() {
         states.last_mut().expect("the loaded one").measured(&store);
         let states: Vec<String> = states.iter().map(modes::State::json).collect();
@@ -2274,6 +2343,27 @@ mod results_tests {
         let (ended, queries, _) = lab("after-nothing", &[LOADED], &["--after-only"], &[]);
         assert_eq!(ended, Err("--after-only needs --then-commits".into()));
         assert!(queries.is_empty());
+    }
+
+    /// Spec: `--disk-proof` proves something of commits, so without any it is refused.
+    #[test]
+    fn a_disk_proof_without_commits_is_refused() {
+        let args = parse_args(vec!["--disk-proof".to_owned()]).map(|_| ());
+        assert_eq!(args, Err("--disk-proof needs --commits".into()));
+    }
+
+    /// Spec: what is killed has a store on disk with commits in its log; what is reopened is that
+    /// store as it was left.
+    #[test]
+    fn a_kill_needs_a_log_and_a_reopen_adds_nothing_to_it() {
+        let parsed = |raw: &[&str]| parse_args(raw.iter().map(|&a| a.to_owned()).collect()).is_ok();
+        assert!(parsed(&["--killed", "--store", "s", "--commits", "c"]));
+        assert!(!parsed(&["--killed", "--store", "s"]));
+        assert!(!parsed(&["--killed", "--commits", "c"]));
+        assert!(parsed(&["--reopened", "--store", "s"]));
+        assert!(!parsed(&["--reopened"]));
+        assert!(!parsed(&["--reopened", "--store", "s", "--load", "d"]));
+        assert!(!parsed(&["--reopened", "--store", "s", "--commits", "c"]));
     }
 
     /// Spec: a state is what its commits made it, so a refused one ends the run.
