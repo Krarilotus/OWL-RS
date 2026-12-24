@@ -79,8 +79,9 @@ share can cost far more time than instructions, so only a time beside a row clea
 
 **Above its best:** keep each night's `--json`, and give the earlier ones with `--best`. Each row then says how far its
 ratio to the release stands above its lowest in them, and at which commit that was. A row that is above it by more
-than its bound, both spreads taken off, stands first every night, whatever it says against the release, until it is
-back or somebody accepts it: from then on, the tables before that day are no longer given.
+than its bound, or above any other of them, both spreads taken off, stands first every night, whatever it says against
+the release, until it is back or somebody accepts it: from then on, the tables before that day are no longer given. That
+accepts everything they hold, the other rows' rises too.
 
 - Only the same row counts: its definition, its query's and update's text, for a landing row the runner's source, and
   the head's own answer. If the perf lab has changed, the row says so: the change may then be the lab's.

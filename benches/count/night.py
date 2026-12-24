@@ -259,7 +259,7 @@ def judge(counts: dict, name: str, plan: dict, asked: dict) -> tuple[bool, dict]
     change, spread = new / old - 1, old_apart / old + new_apart / new
     says, why = verdict(change, spread, row["bound"])
     whole = [] if row.get("compare", "rows") == "rows" else [found["after"]["digest"]]
-    counted = {} if says == "unsteady" else {"ratio": new / old, "spread": spread, "answered": after + whole}
+    counted = {"ratio": new / old, "spread": spread, "answered": after + whole}
     if apart:
         return False, {"says": "not comparable", "why": apart, **counted}
     return says != "unsteady", {**counted, "says": says, "change": change, "spread": spread, "before": old, "after": new, "why": [why] * bool(why) + off_route(row, found)}
@@ -268,8 +268,8 @@ def judge(counts: dict, name: str, plan: dict, asked: dict) -> tuple[bool, dict]
 def plant(rows: dict, found: dict) -> str | None:
     """Takes the planted row's twin off it and judges the rest as any row: None where it is the loss that was planted."""
     name = next(name for name, row in rows.items() if "planted" in row)
-    (here, mine), (there, twin) = found[name], found[rows[name]["planted"]]
-    if not (here and there):
+    (_, mine), (_, twin) = found[name], found[rows[name]["planted"]]
+    if not ("change" in mine and "change" in twin):
         return "the planted loss has no count, " + "; ".join(f"{x}: {y}" for x, y in ((name, mine), (rows[name]["planted"], twin)) for y in y["why"])
     beyond, spread = (1 + mine["change"]) / (1 + twin["change"]) - 1, mine["spread"] + twin["spread"]
     says, _ = verdict(beyond, spread, rows[name]["bound"])
@@ -323,15 +323,16 @@ def earlier(files: list[str], pair: str) -> tuple[list[dict], list[str]]:
 
 
 def above_best(row: dict, tables: list[dict], lab: str) -> dict:
-    """How far the row's ratio to the release stands above its lowest in TABLES, whether by more than the bound with both
-    spreads taken off, and whose that was. Nothing where no table has the same row with the same answer of the head."""
+    """How far the row's ratio to the release stands above its lowest in TABLES, and whose that was; and whether it rose against
+    any of them by more than the bound, both spreads taken off: a noisy lowest one hides nothing. Nothing where no table has
+    the same row, steady and with the same answer of the head."""
     same = [(then["ratio"], then["spread"], table) for table in tables for then in table["rows"]
-            if "ratio" in row and "ratio" in then and row["definition"]["texts"] is not None and all(row[x] == then.get(x) for x in ("row", "definition", "answered"))]
+            if "ratio" in row and "ratio" in then and then["says"] != "unsteady" and row["definition"]["texts"] is not None and all(row[x] == then.get(x) for x in ("row", "definition", "answered"))]
     if not same or row["says"] == "planted":
         return {}
-    ratio, spread, table = min(same, key=lambda one: one[0])
-    above = row["ratio"] / ratio - 1
-    return {"above": above, "rose": above - row["spread"] - spread > (row["bound"] if row["bound"] > 0 else BOUND),
+    lowest, _, table = min(same, key=lambda one: one[0])
+    bound = row["bound"] if row["bound"] > 0 else BOUND
+    return {"above": row["ratio"] / lowest - 1, "rose": any(row["ratio"] / ratio - 1 - row["spread"] - spread > bound for ratio, spread, _ in same),
             "best": table["pair"].partition(" to ")[2] + ("" if table["lab"] == lab else ", another perf lab")}
 
 
@@ -391,7 +392,6 @@ def night(job_id: str, given: object, best: list[str] = ()) -> dict:
         row = {"row": name, "case": rows[name].get("case", "landing"), "crates": rows[name]["crates"], "bound": rows[name]["bound"],
                "definition": {x: y for x, y in rows[name].items() if x not in BESIDE} | {"texts": made_of(rows[name], files)}, "time": "no time here", "compared": compared, **row}
         said["rows"].append(row | above_best(row, tables, said["lab"]))
-    said["tables"] = len(tables)
     said["best"] = "; ".join([f"{sum('best' in row for row in said['rows'])} of {len(rows)} rows have a best to compare with, from {len(tables)} earlier tables",
                               *(f"{table['job']} has only the rows for {table['crates']}" for table in tables if table["crates"] != "all"), *left])
     said["rows"].sort(key=lambda row: (0 if row["says"] in MORE or row.get("rose") else 1 if row["says"] in UNKNOWN else 3 if row["says"] == "planted" else 2,
@@ -406,7 +406,8 @@ def table(said: dict) -> str:
     astray = sum("took another route" in " ".join(row.get("why", [])) for row in rows)
     part = "" if said["crates"] == "all" else f"Only {said['crates']}: "
     of = f" of {said['of']}" if part else ""
-    best = f"{sum(row.get('rose', False) for row in rows)} rose above their best" if said["tables"] else "no earlier table to compare with"
+    held = [row["rose"] for row in rows if "rose" in row]
+    best = f"{sum(held)} of the {len(held)} rows with a best rose above it" if held else "no row has a best to compare with"
     text = [f"**{'A check of the tool, one commit against itself, no comparison: ' if said['itself'] else ''}{pair or 'No pair'}. "
             f"{part}{len(rows)}{of} rows for {said['cases']}. {more} counted more than their bound against {pair.partition(' to ')[0] or 'the release'}, "
             f"{best}; {within} more, within their bound; {unknown} not known{f'; {astray} off their route' if astray else ''}.** "
