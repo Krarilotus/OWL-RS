@@ -45,7 +45,7 @@ fn fixed(pattern: &str) -> Option<(Finder<'static>, u128)> {
     let start = looks.look_set_prefix().contains(Look::Start);
     let mut parts = Vec::new();
     parts_of(&hir, &mut parts);
-    // Anchored, the library reads one end of a text only.
+    // Anchored, the library starts at one end of a text, and mostly stops there.
     let anchored = start || looks.look_set_suffix().contains(Look::End);
     if anchored || matches!(parts.first()?, HirKind::Literal(_)) {
         return None;
@@ -162,17 +162,24 @@ mod tests {
         );
     }
 
-    /// Spec: the fixed text is found wherever a run that could also be it stands before it.
+    /// Spec: the fixed text is found wherever a run that could also be it stands before it, and only
+    /// where the pattern is no more than the two does the character before it decide.
     #[test]
     fn a_fixed_text_is_found_behind_a_run_that_could_be_it() {
         for (pattern, expected) in [
-            (r"\w+ing", Some("ing")),
-            (r"\w+ing\s[a-z]+", Some("ing")),
-            (r"(\w+)ing\s", Some("ing")),
-            (r"\w+(ing)\s\d", Some("ing")),
-            (r"(\w+ing)\s", Some("ing")),
-            (r"(a|b)*(\w+ing\s[a-z]+)", Some("ing")),
-            (r"\s\w+er[a-z]+ing\s", Some("ing")),
+            (r"\w+ing", Some(("ing", true))),
+            (r"(\w*)(ing)", Some(("ing", true))),
+            (r"\w{2,}ing", Some(("ing", false))),
+            (r"\w+ing\b", Some(("ing", false))),
+            (r"(?m)^\w+ing\s", Some(("ing", false))),
+            (r"(?m)\w+ing$", Some(("ing", false))),
+            (r"a\w+ing", None),
+            (r"\w+ing\s[a-z]+", Some(("ing", false))),
+            (r"(\w+)ing\s", Some(("ing", false))),
+            (r"\w+(ing)\s\d", Some(("ing", false))),
+            (r"(\w+ing)\s", Some(("ing", false))),
+            (r"(a|b)*(\w+ing\s[a-z]+)", Some(("ing", false))),
+            (r"\s\w+er[a-z]+ing\s", Some(("ing", false))),
             (r"\w+\s+Holmes", None),
             (r"\w+ing|x", None),
             (r"(\w+ing)?\s", None),
@@ -182,8 +189,12 @@ mod tests {
             (r"(^\w+)ing\s", None),
             (r"\w+ing\s\z", None),
         ] {
-            let found = fixed(pattern).map(|(finder, _)| finder.needle().to_vec());
-            assert_eq!(found.as_deref(), expected.map(str::as_bytes), "{pattern}");
+            let found = fixed(pattern);
+            let found = found
+                .as_ref()
+                .map(|(text, before)| (text.needle(), *before != 0));
+            let expected = expected.map(|(text, decides)| (text.as_bytes(), decides));
+            assert_eq!(found, expected, "{pattern}");
         }
     }
 }
