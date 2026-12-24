@@ -65,7 +65,7 @@ build() {
   features nrese-server
   apart | sort > "$work/apart"
   [ ! -s "$work/apart" ] || refuse "$side: the runner's features aren't its server's: $(paste -sd ',' "$work/apart")"
-  # No gate builds the runner: its tests and lints run here, in a target of their own.
+  # No gate runs the runner's tests or lints: they run here, in a target of their own.
   if [ "$side" = after ]; then
     CARGO_TARGET_DIR=$work/check cargo clippy --locked -p nrese-count --all-targets -- -D warnings \
       > "$out/logs/clippy.log" 2>&1 || echo "the runner's clippy" >> "$out/broken.txt"

@@ -25,7 +25,9 @@
 #                                  contracts the files reach, by what each declares it
 #                                  reads (benches/suite/tests/contracts.py), the crate scan its
 #                                  own step; cargo-deny's licences, bans and sources where a
-#                                  lockfile, a manifest or deny.toml changed (deny_steps). By
+#                                  lockfile, a manifest or deny.toml changed (deny_steps); the
+#                                  programs that count instructions, checked over the release they
+#                                  count against, where one of them changed (scripts/lib/over-release.sh). By
 #                                  hand: HEAD, from its upstream (else from where it left
 #                                  origin's refactor/engine-v2), so a push then finds the pass;
 #                                  NRESE_PUSH_REF names the ref it will go to, as the hook's
@@ -47,7 +49,8 @@
 #                                  no build; the suite contracts, the bench harness and the console by
 #                                  push's rule; nrese-exec's doc tests when it changed; cargo-deny's
 #                                  licences, bans and sources where a lockfile, a manifest or
-#                                  deny.toml changed, as push has them. Its pass is its own tier's (scripts/lib/gate-key.sh):
+#                                  deny.toml changed, and the counting programs over the release,
+#                                  as push has them. Its pass is its own tier's (scripts/lib/gate-key.sh):
 #                                  it never stands for a push pass, lands nothing, and says nothing
 #                                  of the tests of the crates depending on them, nor of each of
 #                                  those compiled alone. It says so where the line has moved past
@@ -652,7 +655,13 @@ side_steps() {
   if printf '%s\n' "${files[@]}" | grep -qE '^apps/nrese-console/'; then
     console
   fi
+  if printf '%s\n' "${files[@]}" | grep -qE "$OVER_RELEASE"; then
+    step "counting programs over the release" bash scripts/lib/over-release.sh
+  fi
 }
+# What can break the counting programs' build over the release: their own files, the release they name and this
+# tree's build settings, which the count lays over it. Never a crate's or the toolchain's: the release has its own.
+OVER_RELEASE='^(crates/nrese-store/examples/perf_lab/|benches/count/(src/|Cargo\.toml$|night\.toml$)|\.cargo/|scripts/lib/over-release\.sh$)'
 # The suite contracts of the given module names, the crate scan (crate_scan) its own step: every
 # contract when none is given, none for `none` (benches/suite/tests/contracts.py select's answers).
 suite_contracts() {

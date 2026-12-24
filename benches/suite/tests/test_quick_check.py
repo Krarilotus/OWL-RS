@@ -220,6 +220,7 @@ STUBS = {
     "scripts/miri.sh": RECORD.format(name="miri"),
     "scripts/check-python-names.py": 'import os, sys\nopen(os.environ["CALLS"], "a")'
                                      '.write("python-names " + " ".join(sys.argv[1:]) + "\\n")\n',
+    "scripts/lib/over-release.sh": RECORD.format(name="over-release"),
     "scripts/lib/test-targets.py": 'import sys\nprint("-p " + sys.argv[2] + " --lib")\n',
     "scripts/lib/fuzz-targets.txt": "alpha:lib:random\nbeta:lib:random\n",
     "scripts/lib/gate-tools.txt": "cargo-deny 0.20.2\n",
@@ -239,6 +240,7 @@ STUBS = {
     "crates/nrese-server/Cargo.toml": '[package]\nname = "nrese-server"\n',
 }
 ALPHA = ["crates/alpha/src/lib.rs"]
+OVER_RELEASE = "counting programs over the release"
 
 
 @unittest.skipUnless(BASH, "the gate is a bash script")
@@ -338,7 +340,11 @@ class QuickTier(unittest.TestCase):
         # doc tests run where their files changed, as in push; a workspace-wide file with no crate found is no pass.
         for file, step in (("benches/nrese-bench-harness/src/main.rs", "clippy (bench harness)"),
                            ("apps/nrese-console/src/a.ts", "console dependencies"),
-                           ("crates/nrese-exec/src/region.rs", "doc tests (nrese-exec)")):
+                           ("crates/nrese-exec/src/region.rs", "doc tests (nrese-exec)"),
+                           ("crates/nrese-store/examples/perf_lab/views.rs", OVER_RELEASE),
+                           ("benches/count/src/main.rs", OVER_RELEASE), ("benches/count/Cargo.toml", OVER_RELEASE),
+                           ("benches/count/night.toml", OVER_RELEASE), (".cargo/config.toml", OVER_RELEASE),
+                           ("scripts/lib/over-release.sh", OVER_RELEASE)):
             for mode in ("quick", "push"):
                 with self.subTest(file=file, mode=mode):
                     _, steps, _, out = self.tier(mode, [file])
@@ -346,6 +352,24 @@ class QuickTier(unittest.TestCase):
         for mode in ("quick", "push"):
             code, steps, _, out = self.tier(mode, ["Cargo.lock"], METADATA_FAILS="1")
             self.assertEqual((code, steps), (2, {}), f"SPEC crates-told: {mode}\n{out}")
+
+    def test_only_the_counting_programs_own_files_have_them_checked_over_the_release(self):
+        # Spec (24 Dec 2026: the perf lab no longer built over v1.5.0, and only a count found it): the release's
+        # crates and toolchain never change, so only the programs' own files can break that build: no
+        # crate's sources, no other example, no page or report of the count. Where it fails, so does the tier.
+        for file in (*ALPHA, "crates/nrese-store/src/lib.rs", "crates/nrese-store/examples/restart.rs",
+                     "benches/count/README.md", "benches/count/report.py", "rust-toolchain.toml"):
+            for mode in ("quick", "push"):
+                with self.subTest(file=file, mode=mode):
+                    self.assertNotIn(OVER_RELEASE, self.tier(mode, [file])[1], "SPEC over-release-when")
+        path = self.repo / "scripts/lib/over-release.sh"
+        original = path.read_text()
+        path.write_text("exit 1\n", newline="\n")
+        try:
+            code, steps, _, out = self.tier("quick", ["benches/count/src/main.rs"])
+        finally:
+            path.write_text(original, newline="\n")
+        self.assertEqual((code, steps.get(OVER_RELEASE)), (1, 1), f"SPEC over-release-red\n{out}")
 
     def test_a_change_to_the_gates_own_files_gets_the_suite_contracts_as_in_push(self):
         # Spec (check.sh reached_contracts, one rule for both tiers): a change to the gate's own files
