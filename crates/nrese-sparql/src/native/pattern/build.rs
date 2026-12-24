@@ -235,7 +235,8 @@ impl Classes<'_> {
                         class.ranges().len(),
                         class.iter().map(hir::ClassUnicodeRange::len).sum(),
                     ),
-                    _ => (1, 1),
+                    Ok(_) => (1, 1),
+                    Err(_) => return Err(PatternError::Invalid),
                 };
                 self.seen.insert(written, taken);
                 Ok(taken)
@@ -248,7 +249,9 @@ impl Classes<'_> {
         // The cases are looked up before a class is negated.
         let looked_up = characters.abs_diff(ALL * usize::from(class.is_negated()));
         self.fold(looked_up, 3 * looked_up)?;
-        self.joined += 1;
+        // `\p{age=16.0}` is joined of the classes of 27 versions.
+        let valued = matches!(class.kind, ast::ClassUnicodeKind::NamedValue { .. });
+        self.joined += if valued { 27 } else { 1 };
         self.class(ranges, characters, 3 * characters)
     }
 
@@ -401,7 +404,7 @@ impl ast::Visitor for Classes<'_> {
         &mut self,
         _: &ast::ClassSetBinaryOp,
     ) -> Result<(), PatternError> {
-        self.joined += 1;
+        self.joined += 2;
         // Both sides are folded again, and dropped.
         let sides = self.open.last().expect("opened").characters.min(2 * ALL);
         self.folded += sides * usize::from(self.flags().0);

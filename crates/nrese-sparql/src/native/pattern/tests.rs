@@ -507,6 +507,11 @@ fn each_limit_refuses_by_its_name() {
         (scattered(16_000, r"\s", 4_500), "", PatternLimit::Classes),
         (scattered(16_000, "[a]", 4_500), "", PatternLimit::Classes),
         (
+            scattered(16_000, r"\p{age=16.0}", 300),
+            "",
+            PatternLimit::Classes,
+        ),
+        (
             scattered(16_000, "", 0) + &r"|\s".repeat(4_500),
             "",
             PatternLimit::Classes,

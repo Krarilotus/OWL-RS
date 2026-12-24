@@ -726,16 +726,16 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   a second at the default of `budgets.pattern_text`, by measurement; longer for a longer text), and the graph
   kernel's sorts and set-up arrays.
 - A regular expression (`REGEX`, `REPLACE`, `sh:pattern`) is refused by name where its text is longer than
-  [`budgets.pattern_text`](ops/config-reference.md#budgets.pattern_text) (by default 256 KiB, a list of about
-  29,000 words), its parts nest more than 250 deep, or it compiles to more than 1 MiB. In a text of more than 128
-  bytes its classes (`\W`, `\p{L}`, `[…]`) are estimated before they are expanded, rather too high, and refused past
-  about a million ranges of characters, every other case under the flag `i` counted as one, or past 134 million
-  characters looked up for another case: some 1,400 times `\W`, 280 times `\p{L}` under `i`, or 40 times
-  `[\S&&[^,]]` under `i`. Classes in nested brackets are counted again at each bracket: 6,000 times `\d` in 180 of
-  them are refused under `i`. The second limit also counts the work of joining classes: for each class in brackets,
-  and for each alternative at each level of alternatives it stands in, twice the number of different characters and
-  ranges in the whole pattern, with their other cases and the ranges of `\w` and its like. 16,000 characters, no two
-  adjacent, beside 4,500 times `\s` are refused, with `i` or without. No setting changes these two.
+  [`budgets.pattern_text`](ops/config-reference.md#budgets.pattern_text) (by default 256 KiB, a list of about 29,000
+  words), its parts nest more than 250 deep, or it compiles to more than 1 MiB. In a text of more than 128 bytes its
+  classes (`\W`, `\p{L}`, `[…]`) are estimated before they are expanded, rather too high, and refused past about a
+  million ranges of characters, every other case under the flag `i` counted as one, or past 134 million characters
+  looked up for another case: some 1,400 times `\W`, 280 times `\p{L}` under `i`, or 40 times `[\S&&[^,]]` under `i`.
+  Classes in nested brackets are counted again at each bracket: 6,000 times `\d` in 180 of them are refused under `i`.
+  The second limit also counts the work of joining classes: for each class with a name or in brackets, each `&&`, `--`
+  or `~~`, and each alternative at each level of alternatives it stands in, at least twice the number of different
+  characters and ranges in the whole pattern, with their other cases and the ranges of `\w` and its like. 16,000
+  characters, no two adjacent, beside 4,500 times `\s` are refused, with `i` or without. No setting changes these two.
 - Compiled patterns count toward the memory of their request. While it compiles one, a request needs about 5 MiB
   free, 10 MiB for a text of more than 128 bytes or one that compiles to more than 128 KiB, and about 1 KiB for each
   byte of its text; many large classes take up to 30 MiB more. With plenty of memory free it can take the 10 MiB for
