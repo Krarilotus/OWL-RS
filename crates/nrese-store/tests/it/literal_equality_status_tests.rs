@@ -596,6 +596,89 @@ fn a_reader_by_support_is_told_of_an_equality_its_graphs_derive() {
     );
 }
 
+/// The status a claim gives: its word and its reasons' texts.
+fn told(claim: Option<nrese_store::Claim>) -> (String, Vec<String>) {
+    let claim = claim.expect("a reasoned read has a status");
+    let reasons = claim.reasons.iter().map(|r| r.text.clone()).collect();
+    (claim.as_str().to_owned(), reasons)
+}
+
+/// A read of a literal while the rules equate two, with the QL rewriting on (its report is what
+/// the status starts from) and off (there is none). Spec: a reader of every graph and one by
+/// support, whose graphs hold the pair, are told of the equality, once and not `complete`, by the
+/// run, by the rewriting's report, by the plan and inside a transaction with a statement pending;
+/// the run, its report and the plan tell the same.
+#[test]
+fn a_literal_equality_is_told_alike_however_the_read_is_answered() {
+    use nrese_store::{CancellationToken, ReadScope, StatementOp, StatementsRequest};
+
+    let mut unmet = Vec::new();
+    for rewriting in [QlRewritingMode::On, QlRewritingMode::Off] {
+        let pipeline = open("owl2-rl", config("replication", None));
+        let store = pipeline.store();
+        store.set_ql_rewriting(rewriting);
+        insert(
+            &pipeline,
+            &format!("{} :s :p {INTEGER} , {DECIMAL} .", SOURCES[0]),
+        );
+        insert(&pipeline, &format!(":t :q {INTEGER} ."));
+        for (reader, scope) in [
+            ("every graph", ReadScope::All),
+            ("by support", reader_of_open(true)),
+        ] {
+            for query in READS {
+                let case = format!("{rewriting:?}, {reader}: {query}");
+                let request = SparqlQueryRequest::new(format!("{PREFIXES}{query}"), scope.clone());
+                let result = store.execute_query(&request).expect("read");
+                let run = told(result.completeness);
+                let mut places = vec![("run", run.clone())];
+                let report = result.ql.map(|ql| told(Some(ql.completeness)));
+                if report.is_some() != (rewriting == QlRewritingMode::On) {
+                    unmet.push(format!("setup: {case}: a report: {}", report.is_some()));
+                }
+                places.extend(report.map(|report| ("report", report)));
+                let prepared = store.prepare_query(&request).expect("prepared");
+                let token = CancellationToken::new();
+                let plan = store.plan_query(&prepared, &token).expect("planned");
+                places.push(("plan", told(plan.completeness)));
+                for (place, status) in &places {
+                    if *status != run {
+                        unmet.push(format!("{case}: the {place} {status:?}, the run {run:?}"));
+                    }
+                }
+                let add = StatementOp::Update(SparqlUpdateRequest::new(format!(
+                    "{PREFIXES}INSERT DATA {{ :u :r :w }}"
+                )));
+                let mut pending = None;
+                store
+                    .run_query_pending_reporting(
+                        &StatementsRequest::new(vec![add]),
+                        &prepared,
+                        &token,
+                        Vec::new(),
+                        |status, _| {
+                            pending = status;
+                            None
+                        },
+                    )
+                    .expect("read in a transaction");
+                places.push(("transaction", told(pending)));
+                for (place, (word, reasons)) in &places {
+                    let times = reasons.iter().filter(|r| r.contains(REASON)).count();
+                    if word == "complete" || times != 1 {
+                        unmet.push(format!("{case}: {place}: {word} {reasons:?}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        unmet.is_empty(),
+        "a literal equality isn't told alike:\n{}",
+        unmet.join("\n")
+    );
+}
+
 /// Certification suspended by rules of another ruleset (`use_reasoning_rules`, as an embedding
 /// caller may) while the store keeps its `owl2-rl` record: the `owl2-rl` pipeline still
 /// maintains the closure, and a commit that equates two literals then has no certificate to
