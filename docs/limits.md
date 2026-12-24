@@ -732,14 +732,17 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   about a million ranges of characters, every other case under the flag `i` counted as one, or past 134 million
   characters looked up for another case: some 1,400 times `\W`, 280 times `\p{L}` under `i`, or 40 times
   `[\S&&[^,]]` under `i`. Classes in nested brackets are counted again at each bracket: 6,000 times `\d` in 180 of
-  them are refused under `i`. No setting changes these two.
+  them are refused under `i`. The second limit also counts the work of joining classes within brackets: 16,000
+  characters, no two adjacent, beside 4,500 times `\s` are refused, with `i` or without. No setting changes these two.
 - Compiled patterns count toward the memory of their request. While it compiles one, a request needs about 5 MiB
   free, 10 MiB for a text of more than 128 bytes or one that compiles to more than 128 KiB, and about 1 KiB for each
-  byte of its text; many large classes take up to 30 MiB more.
+  byte of its text; many large classes take up to 30 MiB more. With plenty of memory free it can take the 10 MiB for
+  a short text too, until the pattern is compiled.
 - The tables that the searches of a regular expression fill don't count against the memory of their request: some 20
-  to 100 KiB for an ordinary pattern and at most about 9 MiB, for each pattern and each thread that has searched with
-  it. A query can hold those of up to 16 patterns until it ends. A replacement that refers to groups (`$1`) can be
-  charged for the places of its pattern's groups; such a pattern then serves one thread at a time.
+  to 100 KiB for an ordinary pattern and at most about 9 MiB, for each place where a pattern stands in a query or in
+  shapes, and each thread that has searched there. A query can hold those of up to 16 patterns until it ends. A
+  replacement that refers to groups (`$1`) can be charged for the places of its pattern's groups; such a pattern then
+  serves one thread at a time.
 
 ## Storage and transactions
 

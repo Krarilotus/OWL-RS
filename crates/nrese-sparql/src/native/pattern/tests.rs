@@ -173,6 +173,31 @@ fn patterns_from_rows_keep_no_tables() {
     assert!(uncharged.max(filters) < 9 << 20, "{uncharged}, {filters}");
 }
 
+/// Spec: a constant pattern keeps its tables for the rows that its filter leaves to the general
+/// evaluator, though the filter asked for the pattern first.
+#[test]
+fn a_filters_pattern_keeps_tables_for_the_rows_it_leaves_over() {
+    let (_, patterns) = patterns(1 << 30);
+    let text = r"\w+[0-9]\w";
+    let filter = patterns.matcher(text, "").expect("compiles");
+    let pattern = patterns.find(text, "", false, 16).expect("compiles");
+    assert!(filter.is_match("ab7c") && pattern.is_match("ab7c"));
+    let tables = |pattern: &Pattern| pattern.lend(|cache| cache.memory_usage());
+    assert!(tables(&pattern) > tables(&patterns.get(r"\w+[1-9]\w", "", false).unwrap()));
+}
+
+/// Spec: patterns that rows supplied and nobody uses any more leave the memory to what comes after
+/// them: they take a quarter of it at most, and a little.
+#[test]
+fn unused_patterns_leave_most_of_the_memory_free() {
+    let limit = 64 << 20;
+    let (envelope, patterns) = patterns(limit);
+    for i in 0..5000 {
+        assert!(patterns.get(&format!("^{i}$"), "", false).is_ok(), "{i}");
+    }
+    assert!(envelope.used() < limit / 3, "{}", envelope.used());
+}
+
 /// Spec: only a replacement that names a group pays for the places of the groups: an escaped `$` is a
 /// character.
 #[test]
@@ -323,6 +348,18 @@ fn a_small_query_has_room_for_an_ordinary_pattern() {
     }
 }
 
+/// Spec: where memory is short, a short pattern takes little of it while it is built, so that as many
+/// can be built at once as have room for that.
+#[test]
+fn a_short_pattern_leaves_room_for_others_where_memory_is_short() {
+    let limit = 32 << 20;
+    let (envelope, patterns) = patterns(limit);
+    for text in ["^a", r"^\d{4}-\d{2}$", r"(\w+)@x"] {
+        assert!(patterns.get(text, "", false).is_ok(), "{text}");
+    }
+    assert!(envelope.peak() < limit / 6, "{}", envelope.peak());
+}
+
 /// Spec: a text past the limit is refused for its length, whatever memory there is: it asks for
 /// none, and costs the request none of its patterns.
 #[test]
@@ -439,6 +476,13 @@ fn an_error_after_a_stop_is_the_stop() {
     assert_eq!(ends(limit, another()), another().to_string());
 }
 
+/// A class of so many characters, no two adjacent, and beside them `item` so many times.
+fn scattered(characters: usize, item: &str, times: usize) -> String {
+    let spread = (0x800..).step_by(2).filter_map(char::from_u32);
+    let listed: String = spread.take(characters).collect();
+    format!("[{listed}{}]", item.repeat(times))
+}
+
 /// Spec: a pattern past a limit of the engine is refused by that limit's name, and only one
 /// that isn't a regular expression is called invalid.
 #[test]
@@ -459,6 +503,8 @@ fn each_limit_refuses_by_its_name() {
         (r"\W".repeat(2000), "", PatternLimit::Classes),
         (r"\p{Any}".repeat(200), "i", PatternLimit::Classes),
         ("[[:^digit:]0&&0]".repeat(256), "i", PatternLimit::Classes),
+        (scattered(16_000, r"\s", 4_500), "", PatternLimit::Classes),
+        (scattered(16_000, "[a]", 4_500), "", PatternLimit::Classes),
         (r"\w{1,30}".to_owned(), "", PatternLimit::Program),
     ] {
         let error = refused(&text, flags);

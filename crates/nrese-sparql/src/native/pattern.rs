@@ -11,7 +11,8 @@ mod tests;
 
 use std::hash::{Hash, RandomState};
 use std::panic::{RefUnwindSafe, UnwindSafe};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use hashbrown::{Equivalent, HashMap};
 use memchr::memmem::Finder;
@@ -110,8 +111,8 @@ pub(super) struct Pattern {
     regex: meta::Regex,
     literal: Option<Arc<Literal>>,
     groups: usize,
-    /// Those of its searches outside a [`Matcher`]; `None`: each makes them and lets them go.
-    tables: Option<Tables>,
+    /// Those of its searches outside a [`Matcher`]; without, each makes them and lets them go.
+    tables: OnceLock<Tables>,
     /// Its own tables, one for all threads in turn, where its groups make them large.
     own: Option<Box<Mutex<meta::Cache>>>,
     /// Dropped last.
@@ -128,7 +129,7 @@ impl Pattern {
     }
 
     fn lend<T>(&self, search: impl FnOnce(&mut meta::Cache) -> T) -> T {
-        match (&self.own, &self.tables) {
+        match (&self.own, self.tables.get()) {
             (Some(own), _) => search(&mut own.lock().unwrap_or_else(PoisonError::into_inner)),
             (None, Some(tables)) => search(&mut tables.get()),
             (None, None) => search(&mut self.regex.create_cache()),
@@ -204,6 +205,10 @@ pub struct Patterns {
     /// The longest text, in bytes.
     text: usize,
     known: Mutex<KnownPatterns>,
+    /// How many have tables of their own.
+    shared: AtomicUsize,
+    /// What all may take before the unused ones go.
+    full: AtomicUsize,
 }
 
 impl Default for Patterns {
@@ -239,6 +244,8 @@ impl Patterns {
                 text => text.unwrap_or(Self::TEXT),
             },
             known: Mutex::default(),
+            shared: AtomicUsize::new(0),
+            full: AtomicUsize::new(0),
         }
     }
 
@@ -279,7 +286,7 @@ impl Patterns {
         self.find(text, flags, capture, 0)
     }
 
-    /// [`Self::get`], of a pattern that keeps its tables where the request has fewer than `sharing`.
+    /// [`Self::get`], of a pattern that keeps its tables where fewer than `sharing` of the request do.
     pub(super) fn find(
         &self,
         text: &str,
@@ -294,9 +301,9 @@ impl Patterns {
         }
         let asked = Asked(text, flags, capture);
         if let Some(known) = known.get(&asked) {
-            return known
-                .as_ref()
-                .map_or(Err(PatternError::Invalid), |p| Ok(Arc::clone(p)));
+            let pattern = known.as_ref().map_err(|_| PatternError::Invalid)?;
+            self.keep_tables(pattern, sharing);
+            return Ok(Arc::clone(pattern));
         }
         if flags.contains(|flag: char| !"ismxq".contains(flag)) {
             return Err(PatternError::Invalid);
@@ -308,20 +315,31 @@ impl Patterns {
         if built > self.text {
             return Err(PatternError::Limit(PatternLimit::Text(self.text)));
         }
+        // Those nobody uses take a quarter of the memory at most, for a sort that comes after them. Where
+        // more is in use they are looked through again once it has doubled.
+        let used = self.budget.used();
+        let quarter = used.saturating_add(self.budget.remaining()) / 4;
+        if used > quarter.max(self.full.load(Relaxed)) {
+            forget_unused(&mut known);
+            self.full.store(2 * self.budget.used(), Relaxed);
+        }
         // Its key, its fixed text and its place in the map, which grows to twice its size.
         let kept = 2 * (text.len() + flags.len()) + 4 * size_of::<(Written, Known)>();
         let ceiling = |program| build::ceiling(built, program) + 2 * built + kept;
-        // Without room for the largest program a short text is built small first: few need more, and
-        // one that does is then built twice.
-        let small = built <= build::SHORT && self.budget.remaining() < ceiling(build::PROGRAM);
-        let mut program = if small { build::SMALL } else { build::PROGRAM };
-        let shared = known.len() < sharing;
+        // A short text is built small first, so that others find room beside it, unless there is plenty:
+        // few need more, and one that does is then built twice.
+        let mut reserved = Reservation::new(Arc::clone(&self.budget));
+        let most = ceiling(build::PROGRAM);
+        let plenty = || self.budget.remaining() / 16 >= most;
+        let large = built > build::SHORT || plenty() && reserved.charge_unrecorded(most).is_ok();
+        let mut program = if large { build::PROGRAM } else { build::SMALL };
         let mut forget = || forget_unused(&mut known);
         let compiled = loop {
             if self.stopped() {
                 return Err(PatternError::Stopped);
             }
-            let mut held = Reservation::new(Arc::clone(&self.budget));
+            let none = Reservation::new(Arc::clone(&self.budget));
+            let mut held = std::mem::replace(&mut reserved, none);
             let mut room = |held: &mut Reservation, bytes| {
                 if held.bytes() + self.budget.remaining() < bytes {
                     forget();
@@ -340,10 +358,8 @@ impl Patterns {
         };
         let written = || (text.to_owned(), flags.to_owned(), capture);
         match compiled {
-            Ok(mut pattern) => {
-                if shared && pattern.own.is_none() {
-                    pattern.tables = Some(pattern.tables());
-                }
+            Ok(pattern) => {
+                self.keep_tables(&pattern, sharing);
                 let pattern = Arc::new(pattern);
                 known.insert(written(), Ok(Arc::clone(&pattern)));
                 Ok(pattern)
@@ -354,6 +370,16 @@ impl Patterns {
                 Err(PatternError::Invalid)
             }
             Err((error, _)) => Err(error),
+        }
+    }
+
+    /// Gives `pattern` tables of its own, where fewer than `sharing` patterns have them.
+    fn keep_tables(&self, pattern: &Pattern, sharing: usize) {
+        if sharing > 0 && pattern.own.is_none() && pattern.tables.get().is_none() {
+            let shared = self.shared.load(Relaxed);
+            if shared < sharing && pattern.tables.set(pattern.tables()).is_ok() {
+                self.shared.store(shared + 1, Relaxed);
+            }
         }
     }
 
@@ -407,7 +433,7 @@ impl Patterns {
         }
         Ok(Pattern {
             own: own.then(|| Box::new(Mutex::new(regex.create_cache()))),
-            tables: None,
+            tables: OnceLock::new(),
             literal: literal.map(Arc::new),
             groups,
             regex,
