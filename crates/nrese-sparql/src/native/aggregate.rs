@@ -40,6 +40,8 @@ pub(super) struct Aggregator<'a> {
     pub(super) numbers: RefCell<HashMap<(usize, u64), Number>>,
     /// Where the terms it keeps are charged; `None` where it only evaluates.
     pub(super) kept: Option<&'a Kept>,
+    /// The number of the first row's solution ([`Evaluator::number`]).
+    pub(super) first: u64,
 }
 
 /// The terms an aggregation keeps, charged to the query as they are made, whatever size
@@ -286,6 +288,7 @@ impl Aggregator<'_> {
     }
 
     /// Charges `term` as `kind` of [`Self::kept`]; false once the budget refused anything.
+    #[inline]
     fn hold(&self, kind: Held, term: &Option<Term>) -> bool {
         match (self.kept, term) {
             (Some(kept), Some(term)) => kept.hold(kind, kept_bytes(term)),
@@ -331,7 +334,8 @@ impl Aggregator<'_> {
         // A value drawn per row (RAND, BNODE, ...) is drawn for every row.
         if pushdown::per_solution(expr) {
             for &row in rows {
-                if !push(eval(row)) {
+                let number = self.first + row as u64;
+                if !push(self.evaluator.in_solution(number, || eval(row))) {
                     break;
                 }
             }
@@ -812,8 +816,9 @@ impl Context<'_> {
         for (row, &group) in group_of.iter().enumerate() {
             members[group as usize].push(row);
         }
+        let first = self.evaluator.number(solutions.table.len());
         for aggregate in aggregates {
-            columns.push(self.aggregate_column(solutions, &members, aggregate)?);
+            columns.push(self.aggregate_column(solutions, &members, aggregate, first)?);
         }
         Ok(columns)
     }
@@ -863,15 +868,17 @@ impl Context<'_> {
     /// `aggregate`'s column over the groups `members` lists, its values interned
     /// ([`Context::id`]). An aggregate at a time: its values and what it remembers of them
     /// ([`Aggregator`]) are held alone, freed before the next, however many aggregates the
-    /// query names.
+    /// query names. The rows are solutions `first` and on ([`Evaluator::number`]); 0 only for an
+    /// aggregate that draws nothing.
     pub(super) fn aggregate_column(
         &self,
         solutions: &Solutions,
         members: &[Vec<usize>],
         aggregate: &(Variable, AggregateExpression),
+        first: u64,
     ) -> NativeResult<Vec<u64>> {
         let (values, charge) =
-            self.aggregate_groups(solutions, members, std::slice::from_ref(aggregate))?;
+            self.aggregate_groups(solutions, members, std::slice::from_ref(aggregate), first)?;
         let ids = self.interned(values.iter().map(|group| &group[0]), members.len());
         // Interned (or refused), the results are let go, then their charge.
         drop(values);

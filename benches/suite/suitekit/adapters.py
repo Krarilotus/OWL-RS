@@ -633,12 +633,13 @@ class Qlever(Adapter):
         simultaneous = ctx.setting("QLEVER_SIMULTANEOUS_QUERIES", "8")
         # The memory of queries and cache together (`-m`, MEMORY_FOR_QUERIES of a Qleverfile) and, with the cache on,
         # the cache's part of it (`-c`, CACHE_MAX_SIZE; both as `qlever-server --help` has them): QLEVER_MEMORY and
-        # QLEVER_CACHE_MAX_SIZE, else three quarters (at most 16 GB) and one quarter (at most 30 GB) of the container's.
+        # QLEVER_CACHE_MAX_SIZE, else three quarters (at most 16 GB) and one quarter (at most all of `-m`) of the container's.
+        memory = ctx.setting("QLEVER_MEMORY", ctx.within(3 / 4, 16))
         if ctx.cache != "off":
-            cache = ["-c", ctx.setting("QLEVER_CACHE_MAX_SIZE", ctx.within(2 / 8, 30))]
+            cache = ["-c", ctx.setting("QLEVER_CACHE_MAX_SIZE") or min(ctx.within(2 / 8, 30), memory, key=ns._bytes)]
         spec = Spec(ctx.name("serve"), self.images(ctx)[0],
                     ["/qlever/qlever-server", "-i", "/index/idx", "-p", str(port), "-n", "-j", simultaneous,
-                     "-m", ctx.setting("QLEVER_MEMORY", ctx.within(3 / 4, 16)), *cache, "-s", f"{query_limit(ctx)}s"],
+                     "-m", memory, *cache, "-s", f"{query_limit(ctx)}s"],
                     mounts=ctx.mounts(Mount(store, "/index", readonly=False)), port=port,
                     workdir="/index", user="root", memory=ctx.memory)
         base = ctx.runtime.url(spec) + "/"

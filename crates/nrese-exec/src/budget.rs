@@ -820,31 +820,8 @@ impl Budget {
         let mut used = self.taken.used.load(Ordering::Relaxed);
         loop {
             let Some(next) = used.checked_add(bytes).filter(|&next| next <= self.limit) else {
-                let mut for_held = false;
-                if record {
-                    // Decided again under the lock of what is held beside the request's work,
-                    // which `used` then holds exactly: the refusal is judged by what it held
-                    // then. Holding was its cause only where these bytes had room without it.
-                    let held = self.beside.lock().unwrap_or_else(PoisonError::into_inner);
-                    let now = self.taken.used.load(Ordering::Relaxed);
-                    if now != used {
-                        used = now;
-                        continue;
-                    }
-                    for_held = *held > 0
-                        && used
-                            .saturating_sub(*held)
-                            .checked_add(bytes)
-                            .is_some_and(|next| next <= self.limit);
-                    drop(held);
-                    // Before the credit is returned: see `add_credit`.
-                    self.refused.store(true, Ordering::SeqCst);
-                    self.return_credit();
-                }
-                return Err(BudgetExceeded {
-                    for_held,
-                    ..self.exceeded(bytes, used)
-                });
+                used = self.refuse_own(bytes, used, record)?;
+                continue;
             };
             match self.taken.used.compare_exchange_weak(
                 used,
@@ -886,6 +863,38 @@ impl Budget {
         let bytes = bytes.min(*held);
         *held -= bytes;
         self.release(bytes);
+    }
+
+    /// The refusal of `bytes` at this level with `used` in use, recorded if `record`. `Ok` is
+    /// what is in use now where that changed before the refusal was recorded: the charge tries
+    /// again with it. Apart from [`Self::take_own`], so that a charge with room does none of it.
+    #[cold]
+    #[inline(never)]
+    fn refuse_own(&self, bytes: usize, used: usize, record: bool) -> Result<usize, BudgetExceeded> {
+        let mut for_held = false;
+        if record {
+            // Decided again under the lock of what is held beside the request's work,
+            // which `used` then holds exactly: the refusal is judged by what it held
+            // then. Holding was its cause only where these bytes had room without it.
+            let held = self.beside.lock().unwrap_or_else(PoisonError::into_inner);
+            let now = self.taken.used.load(Ordering::Relaxed);
+            if now != used {
+                return Ok(now);
+            }
+            for_held = *held > 0
+                && used
+                    .saturating_sub(*held)
+                    .checked_add(bytes)
+                    .is_some_and(|next| next <= self.limit);
+            drop(held);
+            // Before the credit is returned: see `add_credit`.
+            self.refused.store(true, Ordering::SeqCst);
+            self.return_credit();
+        }
+        Err(BudgetExceeded {
+            for_held,
+            ..self.exceeded(bytes, used)
+        })
     }
 
     /// `bytes` charged at the levels above exactly: refused where one hasn't room, which
@@ -1323,9 +1332,10 @@ impl<B: Deref<Target = Budget>> Reservation<B> {
     }
 
     /// [`Self::charge`] with no refusal recorded, on the budget or above: for a charge of work
-    /// that runs again where it is refused ([`crate::Finish::charge`]). Its own method, so the
-    /// ordinary charge carries no choice of whether to record.
-    pub(crate) fn charge_unrecorded(&mut self, bytes: usize) -> Result<(), BudgetExceeded> {
+    /// that runs again where it is refused ([`crate::Finish::charge`]), or that its caller then
+    /// does another way in less room. Its own method, so the ordinary charge carries no choice
+    /// of whether to record.
+    pub fn charge_unrecorded(&mut self, bytes: usize) -> Result<(), BudgetExceeded> {
         if bytes == 0 {
             return Ok(());
         }
@@ -1407,6 +1417,38 @@ impl<B: Deref<Target = Budget>> Reservation<B> {
             }
         }
         self.bytes += bytes;
+    }
+
+    /// The bytes, held on `part` from now on: another part of the same envelope, without a limit
+    /// of its own. The envelope and the levels above it hold them throughout, so no use or peak
+    /// there changes and nothing can refuse the move.
+    ///
+    /// # Panics
+    /// If the two aren't parts of one envelope, or `part` has a limit.
+    pub fn moved_to<C: Deref<Target = Budget>>(mut self, part: C) -> Reservation<C> {
+        let siblings = match (&self.budget.parent, &part.parent) {
+            (Some(Parent::Envelope(from)), Some(Parent::Envelope(to))) => {
+                Arc::ptr_eq(&from.0, &to.0)
+            }
+            _ => false,
+        };
+        assert!(
+            siblings && part.limit == usize::MAX,
+            "moved_to: not a sibling part"
+        );
+        let mut moved = Reservation::new(part);
+        moved.bytes = std::mem::take(&mut self.bytes);
+        let taken = moved.budget.take_own(moved.bytes, false);
+        taken.expect("a part without a limit");
+        self.budget.give_own(moved.bytes);
+        // Covered throughout, as in [`Self::absorb`].
+        #[cfg(any(test, feature = "measure"))]
+        {
+            moved.tag = self.tag;
+            crate::measure::reserved(&moved.budget, moved.tag, moved.bytes);
+            crate::measure::unreserved(&self.budget, self.tag, moved.bytes);
+        }
+        moved
     }
 
     /// Hands the bytes to a holder that releases them itself (with [`Budget::release`]);
@@ -3258,6 +3300,31 @@ mod tests {
         assert_eq!(request.peak(), 55);
     }
 
+    /// Spec: bytes moved from one part of a request to another are held by the request
+    /// throughout: neither its use nor its peak changes, nor the server's, also where neither has
+    /// room for them twice; and nothing is recorded as refused.
+    ///
+    /// - Input: 60 bytes on an optional part, all that the request and the server allow, moved to
+    ///   an ordinary part, then dropped.
+    /// - Expected: 60 used on the new part and none on the old, 60 above before and after, the peak
+    ///   60; nothing used once dropped.
+    #[test]
+    fn bytes_moved_between_parts_are_held_above_once() {
+        let server = SharedBudget::new(60);
+        let request = Envelope::new(Some(60), Some(Arc::clone(&server)));
+        let (optional, part) = (request.optional_part(), request.part());
+        let mut held = Reservation::new(&optional);
+        held.charge(60).unwrap();
+        let above = || (request.used(), request.peak(), server.used(), server.peak());
+        assert_eq!(above(), (60, 60, 60, 60));
+        let moved = held.moved_to(&part);
+        assert_eq!((moved.bytes(), part.used(), optional.used()), (60, 60, 0));
+        assert_eq!(above(), (60, 60, 60, 60));
+        assert!(!request.refused() && !part.refused() && !optional.refused());
+        drop(moved);
+        assert_eq!((part.used(), request.used(), server.used()), (0, 0, 0));
+    }
+
     /// An optional part's bytes are the request's and the server's like any part's. A
     /// charge past the request's or the server's limit fails as any charge does, and is
     /// recorded on the optional part alone, while an ordinary part refused at the same
@@ -3362,6 +3429,21 @@ mod tests {
         drop(part);
         drop(request);
         assert_eq!(server.used(), 0);
+    }
+
+    /// Spec: a charge isn't refused by a figure that no longer holds. Where what is in use changed
+    /// before the refusal is recorded, the charge tries again with what is in use now, and nothing
+    /// is marked; by the figure that holds it is refused, and marked.
+    #[test]
+    fn a_charge_is_not_refused_by_a_use_that_no_longer_holds() {
+        let budget = Budget::new(100);
+        budget.charge(60).unwrap();
+        // 90 were in use when the charge of 40 looked, and 30 have been let go since.
+        assert_eq!(budget.refuse_own(40, 90, true).ok(), Some(60));
+        assert!(!budget.refused());
+        let refused = budget.refuse_own(50, 60, true).unwrap_err();
+        assert_eq!((refused.requested, refused.used), (50, 60));
+        assert!(budget.refused());
     }
 
     /// Spec: a grant's refill is never refused and

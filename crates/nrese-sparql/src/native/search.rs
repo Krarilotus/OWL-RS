@@ -561,6 +561,9 @@ pub(super) enum SearchIn {
     Reader(Option<(Option<Reservation>, TextScope)>),
 }
 
+/// An output's number, and its column or the value put in ([`Context::places`]).
+type Place = (usize, Result<usize, Option<u64>>);
+
 impl Context<'_> {
     /// The rows of a basic graph pattern as [`split`] took it apart, joined to those
     /// of `seed`; the variables made for the searches are dropped at the end. The searches run
@@ -723,38 +726,54 @@ impl Context<'_> {
         Ok(true)
     }
 
-    /// A match's row over `vars` ([`Search::vars`]); `None` where a variable would have two
-    /// values, or a value put in is another one, as a join drops it.
-    fn hit(
-        &self,
-        search: &Search,
-        vars: &[Variable],
-        found: &nrese_engine::TextMatch,
-        rank: usize,
-    ) -> NativeResult<Option<Vec<u64>>> {
-        let mut row = vec![UNDEF; vars.len()];
+    /// Where each output of `search` goes in a row over `vars` ([`Search::vars`]), once for all
+    /// its matches: its number, and its column or else the value put in (`None`: no literal,
+    /// so no match's). None unless something is `found`: a value put in is held for matches.
+    fn places(&self, search: &Search, vars: &[Variable], found: bool) -> NativeResult<Vec<Place>> {
+        let mut places = Vec::with_capacity(3);
         for (at, output) in search.outputs().into_iter().enumerate() {
-            let Some(output) = output else {
+            let Some(output) = output.filter(|_| found) else {
                 continue;
             };
+            let place = match output {
+                TermPattern::Variable(v) => {
+                    let column = vars.iter().position(|named| named == v);
+                    Ok(column.expect("an output's column"))
+                }
+                TermPattern::Literal(given) => Err(Some(self.id(&Term::from(given.clone()))?)),
+                _ => Err(None),
+            };
+            places.push((at, place));
+        }
+        Ok(places)
+    }
+
+    /// Writes a match's row by `places` ([`Self::places`]); false where a variable would have
+    /// two values, or a value put in is another one, as a join drops it.
+    fn hit(
+        &self,
+        places: &[Place],
+        found: &nrese_engine::TextMatch,
+        rank: usize,
+        row: &mut [u64],
+    ) -> NativeResult<bool> {
+        row.fill(UNDEF);
+        for &(at, place) in places {
             let value = match at {
                 0 => found.id,
                 1 => self.id(&Term::from(Literal::from(found.relevance)))?,
                 _ => self.id(&Term::from(Literal::from(rank as i64)))?,
             };
-            let before = match output {
-                TermPattern::Variable(v) => {
-                    let column = vars.iter().position(|named| named == v);
-                    std::mem::replace(&mut row[column.expect("an output's column")], value)
-                }
-                TermPattern::Literal(given) => self.id(&Term::from(given.clone()))?,
-                _ => return Ok(None),
+            let before = match place {
+                Ok(column) => std::mem::replace(&mut row[column], value),
+                Err(Some(given)) => given,
+                Err(None) => return Ok(false),
             };
             if before != UNDEF && before != value {
-                return Ok(None);
+                return Ok(false);
             }
         }
-        Ok(Some(row))
+        Ok(true)
     }
 
     /// The literals `search`'s query matches, best first, ranked over what the query's
@@ -906,6 +925,8 @@ impl Context<'_> {
         let mut table = IdTable::new(vars.len());
         let mut rank = 0usize;
         let found = self.found(search, property != Some(None))?;
+        let places = self.places(search, &vars, !found.is_empty())?;
+        let mut row = vec![UNDEF; vars.len()];
         for found in found {
             if search
                 .min_relevance
@@ -927,7 +948,7 @@ impl Context<'_> {
             if search.min_rank.is_some_and(|min| rank < min) {
                 continue;
             }
-            if let Some(row) = self.hit(search, &vars, &found, rank)? {
+            if self.hit(&places, &found, rank, &mut row)? {
                 table.push_row(&row);
             }
         }
@@ -972,6 +993,8 @@ impl Context<'_> {
         let mut ranks: HashMap<TermId, usize> = HashMap::new();
         let mut graphs = nrese_exec::ChargedVec::new(std::sync::Arc::clone(&self.budget));
         let found = self.found(search, property != Some(None))?;
+        let places = self.places(search, &vars, !found.is_empty())?;
+        let mut row = vec![UNDEF; vars.len()];
         for found in found {
             self.check()?;
             if search
@@ -1003,9 +1026,9 @@ impl Context<'_> {
                 {
                     continue;
                 }
-                let Some(row) = self.hit(search, &vars, &found, rank)? else {
+                if !self.hit(&places, &found, rank, &mut row)? {
                     continue;
-                };
+                }
                 super::reserve_rows(&mut table, &mut held, 1, usize::MAX).map_err(memory)?;
                 table.push_row(&row);
                 graph_of_row.push(in_graph.raw()).map_err(memory)?;

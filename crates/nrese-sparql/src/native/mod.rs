@@ -52,6 +52,8 @@ pub(crate) use pushdown::{certain, per_solution};
 #[cfg(test)]
 mod budget_tests;
 #[cfg(test)]
+mod column_read_tests;
+#[cfg(test)]
 mod graph_scope_tests;
 #[cfg(test)]
 mod graph_tests;
@@ -200,6 +202,15 @@ impl From<NativeError> for QueryEvaluationError {
             NativeError::Unsupported(what) => QueryEvaluationError::Unsupported(what),
             NativeError::Evaluation(error) => error,
         }
+    }
+}
+
+/// The error of a read or an operator's parts ended without their output.
+fn part_stopped(stop: PartStop) -> QueryEvaluationError {
+    match stop {
+        PartStop::Refused(refused) => QueryEvaluationError::MemoryLimit(refused),
+        PartStop::Cancelled => QueryEvaluationError::Cancelled,
+        PartStop::Other(never) => match never {},
     }
 }
 
@@ -543,26 +554,50 @@ pub(crate) fn write_results(
 /// envelope while they live (D16-039): their room ([`ChargedVec`]) before it grows, and their
 /// terms' text ([`Grant`], [`nrese_rdf::Term::heap_bytes`]) before each quad is kept, as
 /// CONSTRUCT and DESCRIBE charge theirs. Dropped, the quads are freed and then their charge.
-pub(crate) struct QuadChanges {
+///
+/// A graph outside `writable` refuses the update: the first a delete names, else the first an
+/// insert does. From then on nothing more is kept.
+pub(crate) struct QuadChanges<'w> {
     pub(crate) deletes: ChargedVec<nrese_rdf::Quad>,
     pub(crate) inserts: ChargedVec<nrese_rdf::Quad>,
+    writable: Option<&'w crate::GraphAccess>,
+    /// The first graph refused to an insert, and to a delete.
+    refused: [Option<nrese_rdf::GraphName>; 2],
     /// After the quads: fields drop in order, the terms freed before their charge goes.
     terms: Grant,
 }
 
-impl QuadChanges {
+impl<'w> QuadChanges<'w> {
     /// No changes yet, charged to `budget`. One thread fills them, with no sibling grant: the
     /// whole spare.
-    fn new(budget: &Arc<Budget>) -> Self {
+    fn new(budget: &Arc<Budget>, writable: Option<&'w crate::GraphAccess>) -> Self {
         Self {
             deletes: ChargedVec::new(Arc::clone(budget)),
             inserts: ChargedVec::new(Arc::clone(budget)),
+            writable,
+            refused: [None, None],
             terms: Grant::with_workers(Arc::clone(budget), 1),
         }
     }
 
-    /// Keeps `quad` among the deletes, or the inserts, its terms charged first.
+    /// The graph that refuses the update, if one does.
+    pub(crate) fn refused(&mut self) -> Option<nrese_rdf::GraphName> {
+        let [insert, delete] = &mut self.refused;
+        delete.take().or_else(|| insert.take())
+    }
+
+    /// Keeps `quad` among the deletes, or the inserts, its graph's right asked and its terms
+    /// charged first.
     fn keep(&mut self, quad: nrese_rdf::Quad, delete: bool) -> Result<(), BudgetExceeded> {
+        if let Some(writable) = self.writable {
+            if !writable.allows_graph(&quad.graph_name) {
+                self.refused[usize::from(delete)].get_or_insert(quad.graph_name);
+                return Ok(());
+            }
+            if self.refused.iter().any(Option::is_some) {
+                return Ok(());
+            }
+        }
         self.terms.take(
             quad.subject.heap_bytes()
                 + quad.predicate.heap_bytes()
@@ -583,9 +618,10 @@ impl QuadChanges {
 /// replaces it. Templates
 /// are filled as SPARQL 1.1 Update §3.1.3 says: a quad with an unbound or ill-placed term (a literal
 /// subject or graph, a non-IRI predicate) is skipped, and inserted blank nodes are fresh per
-/// solution. The changes are charged to `writes`, the `WHERE` to `options`' memory.
+/// solution. The changes are charged to `writes`, the `WHERE` to `options`' memory; `writable`
+/// says which graphs they may name ([`QuadChanges::refused`]).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn delete_insert(
+pub(crate) fn delete_insert<'w>(
     snapshot: &Snapshot,
     pattern: &GraphPattern,
     delete: &[nrese_sparql_syntax::term::GroundQuadPattern],
@@ -594,7 +630,8 @@ pub(crate) fn delete_insert(
     base: Option<&nrese_rdf::Iri<String>>,
     options: &QueryOptions,
     writes: &nrese_exec::Envelope,
-) -> Result<QuadChanges, QueryEvaluationError> {
+    writable: Option<&'w crate::GraphAccess>,
+) -> Result<QuadChanges<'w>, QueryEvaluationError> {
     use nrese_sparql_syntax::term::{GraphNamePattern, GroundTermPattern};
     // The WHERE is read where it stands, as a query's pattern is: copied only where a pass
     // changes it ([`optimised`]), a rewrite handed on as its own, so the tree it supersedes
@@ -615,7 +652,7 @@ pub(crate) fn delete_insert(
     };
     ctx.check_scoped_operators(&pattern)?;
     let solutions = ctx.eval(&pattern)?;
-    let mut changes = QuadChanges::new(&Arc::new(writes.part()));
+    let mut changes = QuadChanges::new(&Arc::new(writes.part()), writable);
     let memory = QueryEvaluationError::MemoryLimit;
     let computed = std::mem::take(&mut *ctx.computed.borrow_mut());
     let table = &solutions.table;
@@ -1520,9 +1557,10 @@ fn as_path(pattern: &GraphPattern) -> Option<PathPattern<'_>> {
     }
 }
 
+/// The variables in scope of `pattern`: not what a run of BINDs makes for itself alone.
 fn bound_variables(pattern: &GraphPattern, out: &mut Vec<Variable>) {
     pattern.on_in_scope_variable(|v| {
-        if !out.contains(v) {
+        if !out.contains(v) && !substitute::compares(v) {
             out.push(v.clone());
         }
     });
@@ -2071,6 +2109,12 @@ impl<'a> Context<'a> {
             .map_or(Ok(()), CancellationToken::check)?)
     }
 
+    /// The query's cancellation, as a column read asks it.
+    fn read_stop(&self) -> impl Fn() -> bool + Sync + '_ {
+        let token = self.cancellation.as_ref();
+        move || token.is_some_and(CancellationToken::is_cancelled)
+    }
+
     /// Fails a request that would build a triple term past the ceiling
     /// ([`Evaluator::triple`]): refused whole, before any part of its evaluation is kept or
     /// written.
@@ -2609,10 +2653,12 @@ impl<'a> Context<'a> {
             {
                 Ok(solutions)
             }
+            // A run that compares ([`substitute::compares`]) drops rows itself: its input isn't cut.
             GraphPattern::Extend { bindings, .. }
                 if self.as_written
                     || !self.few_of(limit, pattern)
-                    || bindings.iter().any(|(_, e)| contains_any_exists(e)) =>
+                    || (bindings.iter())
+                        .any(|(v, e)| substitute::compares(v) || contains_any_exists(e)) =>
             {
                 self.eval(pattern)
             }
@@ -2641,6 +2687,26 @@ impl<'a> Context<'a> {
         }
     }
 
+    /// [`Self::extend`] by each of `bindings`: a row is one solution in all of them.
+    fn extend_all(
+        &self,
+        mut solutions: Solutions,
+        bindings: &[(Variable, Expression)],
+    ) -> NativeResult<Solutions> {
+        let first = self.evaluator.number(solutions.table.len());
+        for (variable, expression) in bindings {
+            solutions = self.extend(solutions, variable, expression, first)?;
+        }
+        // Rows go only now: until here a row's place is its solution's number.
+        for (fits, _) in bindings.iter().filter(|(v, _)| substitute::compares(v)) {
+            solutions = self.filter(solutions, &Expression::Variable(fits.clone()))?;
+            let mut own = solutions.vars.clone();
+            own.retain(|v| v != fits);
+            solutions = self.project(solutions, &own)?;
+        }
+        Ok(solutions)
+    }
+
     /// Whether `limit` rows, its OFFSET's included, are few of those of `pattern`, one triple
     /// pattern, expressions over one, or a UNION such an arm starts: no more than the root of the
     /// statements the pattern may match (counted before a variable that repeats, or the arms
@@ -2664,12 +2730,14 @@ impl<'a> Context<'a> {
     }
 
     /// `BIND(expression AS variable)`: a column with the expression's value per row, unbound
-    /// where it is an error.
+    /// where it is an error. The rows are solutions `first` and on ([`Evaluator::number`]); 0 only
+    /// for an expression that draws nothing.
     fn extend(
         &self,
         solutions: Solutions,
         variable: &Variable,
         expression: &Expression,
+        first: u64,
     ) -> NativeResult<Solutions> {
         // BIND(?x AS ?y) copies the column: the same terms, nothing to evaluate (the
         // aggregates of a SELECT come out this way).
@@ -2707,7 +2775,7 @@ impl<'a> Context<'a> {
                     fast::Id::Absent | fast::Id::Unknown => {}
                 }
             }
-            let term = self.evaluator.in_solution(row as u64, || {
+            let term = self.evaluator.in_solution(first + row as u64, || {
                 self.evaluator.eval(&plain, &self.binding(&solutions, row))
             });
             term.map_or(Ok(UNDEF), |term| self.id(&term))
@@ -2882,7 +2950,7 @@ impl<'a> Context<'a> {
                 united.map_or_else(|| self.unit(), Ok)
             }
             GraphPattern::Extend { inner, bindings } => {
-                let mut solutions = match self.limit.take() {
+                let solutions = match self.limit.take() {
                     Some(limit) => {
                         let mut kept = self.eval_limited(inner, limit)?;
                         kept.table.slice(0, Some(limit));
@@ -2890,10 +2958,7 @@ impl<'a> Context<'a> {
                     }
                     None => self.eval(inner)?,
                 };
-                for (variable, expression) in bindings {
-                    solutions = self.extend(solutions, variable, expression)?;
-                }
-                Ok(solutions)
+                self.extend_all(solutions, bindings)
             }
             GraphPattern::Minus { left, right } => {
                 let left = self.eval(left)?;
@@ -3758,7 +3823,9 @@ impl<'a> Context<'a> {
                 let read = list.is_some();
                 let result = match (ranged[first], list) {
                     (Some((permutation, ranges)), _) => {
-                        self.scan_ranges(&scans[first], permutation, ranges)?
+                        // One pattern has no count of its ranges.
+                        let counted = (scans.len() > 1).then(|| counts[first]);
+                        self.scan_ranges(&scans[first], permutation, ranges, counted)?
                     }
                     (None, Some(List { values, held, .. })) => {
                         self.read_solutions(&scans[first], values, held)?
@@ -3831,7 +3898,8 @@ impl<'a> Context<'a> {
                 } else {
                     let scanned = match (ranged[next], list) {
                         (Some((permutation, ranges)), _) => {
-                            self.scan_ranges(&scans[next], permutation, ranges)?
+                            let counted = Some(counts[next]);
+                            self.scan_ranges(&scans[next], permutation, ranges, counted)?
                         }
                         (None, Some(List { values, held, .. })) => {
                             self.read_solutions(&scans[next], values, held)?
@@ -4676,9 +4744,12 @@ impl<'a> Context<'a> {
             scan.permutation_for(Some(v)),
             &[position],
             optional,
+            &self.read_stop(),
         );
         let (mut columns, held) = match decoded {
             Ok(Some(columns)) => columns.into_parts(),
+            // Cancelled too: the orderer asks before it plans, and ends the query
+            // ([`Self::with_sets`]).
             Ok(None) | Err(_) => return None,
         };
         Some(List {
@@ -5175,7 +5246,7 @@ impl<'a> Context<'a> {
         let permutation = scan.permutation_for(sort_var);
         let vars = scan.vars();
         let merged = scan.merged();
-        // One run, no deletions, nothing to merge: whole columns, decoded a block at a time.
+        // Matches in one run, none deleted: whole columns, decoded a block at a time.
         if !merged && !scan.repeats_variable() {
             let mut components = [0usize; 4];
             let mut n_components = 0usize;
@@ -5195,8 +5266,9 @@ impl<'a> Context<'a> {
                     permutation,
                     &components[..n_components],
                     &self.budget,
+                    &self.read_stop(),
                 )
-                .map_err(QueryEvaluationError::MemoryLimit)?
+                .map_err(part_stopped)?
             {
                 #[cfg(test)]
                 SCAN_READS.set(SCAN_READS.get() + 1);
@@ -5340,12 +5412,14 @@ impl<'a> Context<'a> {
     }
 
     /// Scans `scan` over `ranges` of its object (the first free component of
-    /// `permutation`), in increasing order, so the output is sorted like a full scan.
+    /// `permutation`), in increasing order, so the output is sorted like a full scan. `counted`
+    /// are its rows, where planning counted them ([`Self::count_ranges`]).
     fn scan_ranges(
         &self,
         scan: &ScanPattern,
         permutation: Permutation,
         ranges: &[(TermId, TermId)],
+        counted: Option<u64>,
     ) -> NativeResult<Solutions> {
         let pattern = scan.quad_pattern();
         let vars = scan.vars();
@@ -5374,51 +5448,76 @@ impl<'a> Context<'a> {
                 solutions
             });
         }
-        // Each range a block and a column at a time where the index can, else quad by quad;
-        // what each range decodes and the table it goes into charged before they grow.
+        // Each range a block and a column at a time where the index can, else quad by quad; what
+        // each range decodes and the table it goes into charged before they grow. The table
+        // is held for `rows` first, where they are given; unless `by_column`, all quad by quad.
         let memory = QueryEvaluationError::MemoryLimit;
-        let mut out = scan_columns::Columns::new(&self.budget, vars.len());
-        let mut row = vec![0u64; vars.len()];
-        for &(low, high) in ranges {
-            self.check()?;
-            if let Some(decoded) = self
-                .snapshot
-                .scan_range_columns_in(
-                    self.model,
-                    &pattern,
-                    permutation,
-                    low,
-                    high,
-                    &columns,
-                    &self.budget,
-                )
-                .map_err(memory)?
-            {
-                out.extend(decoded.columns()).map_err(memory)?;
-                continue;
-            }
-            let Some(quads) =
-                self.snapshot
-                    .scan_range_in(self.model, &pattern, permutation, low, high)
-            else {
-                return self.scan(scan, None);
-            };
-            for (n, quad) in quads.enumerate() {
-                if n % (1 << 16) == 0 {
-                    self.check()?;
+        let read = |budget, rows: Option<u64>, by_column: bool| {
+            let mut out = scan_columns::Columns::new(budget, vars.len());
+            out.reserve(rows.unwrap_or(0) as usize).map_err(memory)?;
+            let mut row = vec![0u64; vars.len()];
+            for &(low, high) in ranges {
+                self.check()?;
+                if by_column
+                    && let Some(decoded) = self
+                        .snapshot
+                        .scan_range_columns_in(
+                            self.model,
+                            &pattern,
+                            permutation,
+                            low,
+                            high,
+                            &columns,
+                            budget,
+                            &self.read_stop(),
+                        )
+                        .map_err(part_stopped)?
+                {
+                    out.extend(decoded.columns()).map_err(memory)?;
+                    continue;
                 }
-                let components = quad.components();
-                for (slot, &c) in row.iter_mut().zip(&columns) {
-                    *slot = components[c];
+                let Some(quads) =
+                    self.snapshot
+                        .scan_range_in(self.model, &pattern, permutation, low, high)
+                else {
+                    return Ok(None);
+                };
+                for (n, quad) in quads.enumerate() {
+                    if n % (1 << 16) == 0 {
+                        self.check()?;
+                    }
+                    let components = quad.components();
+                    for (slot, &c) in row.iter_mut().zip(&columns) {
+                        *slot = components[c];
+                    }
+                    out.push_row(&row).map_err(memory)?;
                 }
-                out.push_row(&row).map_err(memory)?;
             }
-        }
+            Ok(Some(out.into_table().map_err(memory)?))
+        };
+        // First on an optional part, where a refusal marks nothing. Refused, once more with the
+        // table held for exactly the rows to come (fewer than [`MANY_RANGES`] are counted
+        // exactly) and nothing beside it: only a read near its limit pays for the count.
+        let beside = self.memory.optional_part();
+        let first = match read(&beside, counted, true) {
+            Ok(None) => return self.scan(scan, None),
+            Err(NativeError::Evaluation(QueryEvaluationError::MemoryLimit(_))) => None,
+            first => first?.map(|(table, part)| (table, part.moved_to(&*self.budget))),
+        };
+        let (table, held) = match first {
+            Some(read) => read,
+            None => {
+                self.check()?;
+                let count = || self.count_ranges(scan, permutation, ranges);
+                let rows = counted.unwrap_or_else(count);
+                self.check()?;
+                read(&self.budget, Some(rows), false)?.expect("ranges, as at first")
+            }
+        };
         let object = vars
             .iter()
             .position(|v| scan.slots[2].is_var(v))
             .expect("ranged object");
-        let (table, held) = out.into_table().map_err(memory)?;
         self.holding(
             held,
             Solutions {
@@ -5433,19 +5532,14 @@ impl<'a> Context<'a> {
     /// variable's sorted column (the table the scan on that variable makes), with their
     /// charge `held` on the optional part. The table's rows are released on the request's
     /// own part ([`Self::consumed`]): a charge is released on the part it was taken on, so
-    /// the bytes move there as the step's own scan would charge them. Charged on this part
-    /// first, then released on the optional one, so they are never allocated and charged
-    /// nowhere; refused, the step fails as its scan would, and `held` releases them.
+    /// the bytes move there, held by the request throughout ([`Reservation::moved_to`]).
     fn read_solutions(
         &self,
         scan: &ScanPattern,
         values: Vec<u64>,
         optional: Reservation<Arc<Budget>>,
     ) -> NativeResult<Solutions> {
-        let mut held = Reservation::new(&*self.budget);
-        held.charge(optional.bytes())
-            .map_err(QueryEvaluationError::MemoryLimit)?;
-        drop(optional);
+        let held = optional.moved_to(&*self.budget);
         let vars = scan.vars();
         let sorted = sorted_columns(scan, scan.permutation_for(vars.first()), &vars);
         self.holding(
@@ -6111,6 +6205,7 @@ impl<'a> Context<'a> {
         solutions: &Solutions,
         members: &[Vec<usize>],
         aggregates: &[(Variable, AggregateExpression)],
+        first: u64,
     ) -> NativeResult<(Vec<Vec<Agg>>, Vec<Reservation>)> {
         let shared: &Arc<Budget> = &self.budget;
         // The aggregates of `groups`, with their results' charge; the refusal that ended
@@ -6142,6 +6237,7 @@ impl<'a> Context<'a> {
                 memo: RefCell::default(),
                 numbers: RefCell::default(),
                 kept: Some(&kept),
+                first,
             };
             let out = aggregate(&aggregator, &kept, members)
                 .map_err(QueryEvaluationError::MemoryLimit)?;
@@ -6182,17 +6278,14 @@ impl<'a> Context<'a> {
                 memo: RefCell::default(),
                 numbers: RefCell::default(),
                 kept: Some(&kept),
+                first,
             };
             let out = aggregate(&aggregator, &kept, &members[start..end]);
             drop(aggregator);
             // Refused, the part's charge goes with `kept`.
             Ok((out?, kept.results()))
         });
-        let parts = parts.map_err(|stop: PartStop| match stop {
-            PartStop::Refused(refused) => QueryEvaluationError::MemoryLimit(refused),
-            PartStop::Cancelled => QueryEvaluationError::Cancelled,
-            PartStop::Other(never) => match never {},
-        })?;
+        let parts = parts.map_err(part_stopped)?;
         let (mut out, mut charges) = (
             Vec::with_capacity(members.len()),
             Vec::with_capacity(parts.len()),
@@ -7210,6 +7303,7 @@ impl<'a> Context<'a> {
                         memo: RefCell::default(),
                         numbers: RefCell::default(),
                         kept: None,
+                        first: 0,
                     };
                     missing
                         .iter()
@@ -7242,6 +7336,7 @@ impl<'a> Context<'a> {
                             memo: RefCell::default(),
                             numbers: RefCell::default(),
                             kept: None,
+                            first: 0,
                         };
                         part.iter()
                             .map(|&(id, row)| (id, number(&aggregator, row)))
@@ -7601,6 +7696,11 @@ impl FilterMask<'_> {
     fn rows(&self, rows: Range<usize>, term: &dyn Fn(u64) -> Option<Term>) -> Vec<bool> {
         let table = &self.solutions.table;
         self.snapshot.with_views_and_components(|view, components| {
+            let with = fast::Lookups {
+                components,
+                snapshot: self.snapshot,
+                evaluator: self.evaluator,
+            };
             rows.map(|row| {
                 let decided = self.compiled.map(|fast| {
                     let value = |v: &Variable| {
@@ -7608,7 +7708,7 @@ impl FilterMask<'_> {
                             .column(v)
                             .map_or(UNDEF, |c| table.get(row, c))
                     };
-                    fast.eval(&value, view, components, self.snapshot, self.evaluator)
+                    fast.eval(&value, view, &with)
                 });
                 match decided {
                     Some(fast::Tri::True) => true,
