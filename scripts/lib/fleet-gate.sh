@@ -62,8 +62,8 @@
 # 75 no verdict: no FLEET_OWNER, the fleet refused or didn't answer, no host started it within
 # NRESE_GATE_START_S (default 180 s; again after a host stopped it; longer while the fleet expects it
 # to start in time for the tier's estimate to end within the limit), it ran past NRESE_GATE_MAX_S
-# (default 10800 s), or its result is missing or for something else. For push without a terminal the
-# defaults are 14400 and 18000 s. The job is cancelled then,
+# (default 10800 s), or its result is missing or for something else. For push and quick without a terminal
+# the defaults are 86400 and 90000 s. The job is cancelled then,
 # and nothing runs here instead: no verdict, no push. For windows the start window is 1800 s and
 # the ask 4 cores, measured: a 4-core run took 899 s and started within 11 min, where a 6-core
 # one hadn't started in 25 (PR #66's, 31 Oct 2026: the host's console cap gives the fleet 8 of its
@@ -105,13 +105,17 @@ deadline=""
 case $mode in
   push)
     cores=${NRESE_GATE_CORES:-8} ram=${NRESE_GATE_RAM_GB:-12} est=${NRESE_GATE_EST_MIN:-40}
-    # A gate withdrawn from the fleet's queue loses its place there: four hours for its start, five in
-    # all. At a terminal someone waits: the limits above.
-    [ -t 2 ] || { start_s=${NRESE_GATE_START_S:-14400} max_s=${NRESE_GATE_MAX_S:-18000}; } ;;
+    # A gate withdrawn from the fleet's queue loses its place there: a day for its start and an hour more in
+    # all (four hours were too few on 24 Dec 2026). A follower that ends sooner leaves the job, and the next call
+    # takes it up. At a terminal someone waits: the limits above.
+    [ -t 2 ] || { start_s=${NRESE_GATE_START_S:-86400} max_s=${NRESE_GATE_MAX_S:-90000}; } ;;
   quick)
-    # Measured (24 Dec 2026, fifteen runs, one of every crate's tests): at most 5.8 GB resident.
-    cores=${NRESE_GATE_CORES:-8} ram=${NRESE_GATE_RAM_GB:-8} est=${NRESE_GATE_EST_MIN:-25}
-    [ -t 2 ] || { start_s=${NRESE_GATE_START_S:-14400} max_s=${NRESE_GATE_MAX_S:-18000}; }  # as push's
+    # One ask for every package, set here alone, as the fleet's queue goes by what jobs ask. Measured (24 Dec 2026,
+    # 28 runs, one of every crate's tests): at most 6.1 GB resident, 0.7 to 5.4 cores on average.
+    cores=4 ram=8 est=${NRESE_GATE_EST_MIN:-25}
+    [ -z "${NRESE_GATE_CORES:-}${NRESE_GATE_RAM_GB:-}" ] \
+      || fleet_say "quick asks $cores cores and $ram GB, as measured: NRESE_GATE_CORES and NRESE_GATE_RAM_GB don't change it"
+    [ -t 2 ] || { start_s=${NRESE_GATE_START_S:-86400} max_s=${NRESE_GATE_MAX_S:-90000}; }  # as push's
     reason="the quick check of a package before it is filed (scripts/check.sh quick); it lands nothing" ;;
   nightly)
     # Measured (24 Dec 2026, 8 cores, a warm target): 2,979 s whole, the tests 752 s, the seeds steps 960 s, the
