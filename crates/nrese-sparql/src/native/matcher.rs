@@ -1,7 +1,7 @@
 //! Whether a text matches a pattern, for callers that don't ask where it does.
 use memchr::memmem::Finder;
 use regex::Regex;
-use regex_syntax::hir::{Class, ClassUnicode, Hir, HirKind, Literal};
+use regex_syntax::hir::{Class, ClassUnicode, Hir, HirKind, Literal, Look};
 
 /// A pattern, and a fixed text in it where the characters before it could also be it (`\w+ing`,
 /// `\w+ing\s`): there the library, which looks for the first start, reads all of a text.
@@ -37,33 +37,37 @@ impl Matcher {
 
 /// [`Matcher::fixed`]; none, unread, for a pattern it can't help or too long to read twice.
 fn fixed(pattern: &str) -> Option<(Finder<'static>, u128)> {
-    let anchored = pattern.starts_with('^') || pattern.ends_with('$');
-    if anchored || pattern.len() > 256 || !pattern.contains(['+', '*', '?', '{']) {
+    if pattern.len() > 256 || !pattern.contains(['+', '*', '?', '{']) {
         return None;
     }
     let hir = regex_syntax::parse(pattern).ok()?;
-    let HirKind::Concat(parts) = hir.kind() else {
-        return None;
-    };
-    let parts = parts.iter().map(without_groups);
-    let parts = Vec::from_iter(parts.filter(|p| !matches!(p, HirKind::Look(_))));
-    if matches!(parts.first()?, HirKind::Literal(_)) {
+    let looks = hir.properties();
+    let start = looks.look_set_prefix().contains(Look::Start);
+    let mut parts = Vec::new();
+    parts_of(&hir, &mut parts);
+    // Anchored, the library reads one end of a text only.
+    let anchored = start || looks.look_set_suffix().contains(Look::End);
+    if anchored || matches!(parts.first()?, HirKind::Literal(_)) {
         return None;
     }
     // Each part is in every match: the longest is the rarest.
     let runs = parts.windows(2).filter_map(before_fixed);
     let (min, class, fixed) = runs.max_by_key(|(_, _, fixed)| fixed.0.len())?;
-    let whole = parts.len() == 2 && min <= 1 && hir.properties().look_set().is_empty();
+    let whole = parts.len() == 2 && min <= 1 && looks.look_set().is_empty();
     let ascii = class.iter().flat_map(|r| r.start()..=r.end().min('\x7f'));
     let before = ascii.fold(0, |bits, c| bits | (u128::from(whole) << u32::from(c)));
     Some((Finder::new(&fixed.0).into_owned(), before))
 }
 
-fn without_groups(mut hir: &Hir) -> &HirKind {
-    while let HirKind::Capture(group) = hir.kind() {
-        hir = &group.sub;
+/// What stands in every match, one after the other: the parts of `hir` and of its groups, but for
+/// assertions.
+fn parts_of<'a>(hir: &'a Hir, parts: &mut Vec<&'a HirKind>) {
+    match hir.kind() {
+        HirKind::Capture(group) => parts_of(&group.sub, parts),
+        HirKind::Concat(all) => all.iter().for_each(|hir| parts_of(hir, parts)),
+        HirKind::Look(_) => {}
+        part => parts.push(part),
     }
-    hir.kind()
 }
 
 /// A run of one class and the fixed text after it, if the class holds all of that; with the least
@@ -72,7 +76,9 @@ fn before_fixed<'a>(two: &[&'a HirKind]) -> Option<(u32, &'a ClassUnicode, &'a L
     let [HirKind::Repetition(run), HirKind::Literal(fixed)] = two else {
         return None;
     };
-    let HirKind::Class(Class::Unicode(class)) = without_groups(&run.sub) else {
+    let mut repeated = Vec::new();
+    parts_of(&run.sub, &mut repeated);
+    let [HirKind::Class(Class::Unicode(class))] = repeated[..] else {
         return None;
     };
     let holds = |c: char| class.iter().any(|r| r.start() <= c && c <= r.end());
@@ -82,6 +88,7 @@ fn before_fixed<'a>(two: &[&'a HirKind]) -> Option<(u32, &'a ClassUnicode, &'a L
 
 #[cfg(test)]
 mod tests {
+    use super::super::expr::compile_regex;
     use super::*;
 
     /// Spec: a pattern matches a text where the library says so, for drawn patterns whose fixed text
@@ -122,17 +129,25 @@ mod tests {
             "((bc))",
             r"\w+?",
             "(?i:a)",
+            "^",
+            "$",
+            r"(\w+ab)",
+            r"(?:[a-c]+ab\s)",
         ];
         let letters = ["a", "b", "c", "ab", "ca", "bc", "é", " ", "x", "abc"];
         let (mut with, mut missing, mut matched) = (0, 0, 0);
         for _ in 0..4_000 {
-            let pattern = draw(&parts, 5);
-            let library = Regex::new(&pattern).unwrap();
+            let (pattern, flags) = (draw(&parts, 5), draw(&["", "", "i", "s", "m", "x"], 2));
+            let library = compile_regex(&pattern, &flags).unwrap();
             let ours = Matcher::new(library.clone());
             for _ in 0..12 {
                 let text = draw(&letters, 9);
                 let expected = library.is_match(&text);
-                assert_eq!(ours.is_match(&text), expected, "{pattern:?} on {text:?}");
+                assert_eq!(
+                    ours.is_match(&text),
+                    expected,
+                    "{pattern:?} with {flags:?} on {text:?}"
+                );
                 if let Some((fixed, _)) = ours.fixed.as_deref() {
                     with += 1;
                     missing += usize::from(fixed.find(text.as_bytes()).is_none());
@@ -154,12 +169,18 @@ mod tests {
             (r"\w+ing", Some("ing")),
             (r"\w+ing\s[a-z]+", Some("ing")),
             (r"(\w+)ing\s", Some("ing")),
-            (r"\w+(ing) \d", Some("ing")),
+            (r"\w+(ing)\s\d", Some("ing")),
+            (r"(\w+ing)\s", Some("ing")),
+            (r"(a|b)*(\w+ing\s[a-z]+)", Some("ing")),
             (r"\s\w+er[a-z]+ing\s", Some("ing")),
             (r"\w+\s+Holmes", None),
             (r"\w+ing|x", None),
             (r"(\w+ing)?\s", None),
             (r"^\w+ing\s", None),
+            (r"(?s)^\w+ing\s", None),
+            (r"\A\w+ing\s", None),
+            (r"(^\w+)ing\s", None),
+            (r"\w+ing\s\z", None),
         ] {
             let found = fixed(pattern).map(|(finder, _)| finder.needle().to_vec());
             assert_eq!(found.as_deref(), expected.map(str::as_bytes), "{pattern}");
