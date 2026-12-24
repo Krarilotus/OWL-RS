@@ -866,6 +866,18 @@ mod tests {
             (" 7", "integer", false),
             ("7 ", "byte", false),
             ("7.0", "integer", false),
+            ("32767", "short", true),
+            ("32768", "short", false),
+            ("-32768", "short", true),
+            ("-32769", "short", false),
+            ("65535", "unsignedShort", true),
+            ("65536", "unsignedShort", false),
+            ("-2147483648", "int", true),
+            ("-2147483649", "int", false),
+            ("0", "nonPositiveInteger", true),
+            ("1", "nonPositiveInteger", false),
+            ("7", "token", false),
+            ("7", "unknownType", false),
         ] {
             let value = Value::of(&typed(lexical, datatype));
             assert_eq!(
