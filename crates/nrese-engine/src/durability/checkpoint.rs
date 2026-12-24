@@ -1142,7 +1142,9 @@ pub(crate) fn load_latest(
     let revision = reader.u64().ok_or_else(|| corrupt("truncated header"))?;
     // Name and header are written from one revision. Recovery skips the log's commits up to it.
     if revision != named {
-        return Err(corrupt(&format!("its header says revision {revision}")));
+        return Err(corrupt(&format!(
+            "its header says revision {revision}; it is damaged, and renaming it can lose commits"
+        )));
     }
     let (integers_in_dictionary, compressed) = match with_flags {
         true => {

@@ -1096,9 +1096,10 @@ fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 }
 
 /// Spec (docs/spec/02-storage-and-transactions.md, recovery): a checkpoint whose header says
-/// another revision than its name is refused as damaged, the file named and nothing in the
-/// directory changed. Here the checkpoint is of revision 10 and the log holds 11 and 12. Taken
-/// at its word, a header that says 14 covers both of those commits, one that says 11 the first.
+/// another revision than its name is refused as damaged, the file named, the checkpoint and the
+/// log left as they are. Here the checkpoint is of revision 10 and the log holds 11 and 12. Taken
+/// at its word, a header that says 14 covers both of those commits, one that says 11 the first,
+/// and one that says 8 makes 9 the next.
 #[test]
 fn an_open_refuses_a_checkpoint_of_another_revision_than_its_name_says() {
     let dir = tempfile::tempdir().unwrap();
@@ -1113,7 +1114,7 @@ fn an_open_refuses_a_checkpoint_of_another_revision_than_its_name_says() {
     let sound = fs::read(&checkpoint).unwrap();
     assert_eq!(sound[8..16], 10u64.to_le_bytes(), "the header's revision");
     let mut wrong = Vec::new();
-    for (bit, said) in [(4, 14u64), (1, 11)] {
+    for (bit, said) in [(4, 14u64), (1, 11), (2, 8)] {
         let mut damaged = sound.clone();
         damaged[8] ^= bit;
         assert_eq!(damaged[8..16], said.to_le_bytes());
