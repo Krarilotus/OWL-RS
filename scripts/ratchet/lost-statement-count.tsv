@@ -1,0 +1,1 @@
+large-file-lines	+55	the counting of what a load lost has a file of its own, quarantine/lost.rs; what is left are the fields that carry the count and its words in the load, the collector and the server, and in the reader the byte it reached

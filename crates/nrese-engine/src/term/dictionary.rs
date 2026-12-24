@@ -432,7 +432,7 @@ impl Dictionary {
     }
 
     /// Whether `term` may be interned, or the refusal, before anything of it is: as
-    /// [`check_held`] decides, against [`Self::triple_depth_limit`] and this dictionary's
+    /// `check_held` decides, against [`Self::triple_depth_limit`] and this dictionary's
     /// entries.
     pub fn check_term(&self, term: TermRef<'_>) -> Result<(), nrese_rdf::TermTooDeep> {
         check_held(term, self.triple_depth_limit(), || {
@@ -853,7 +853,7 @@ impl Dictionary {
     /// Returns the id of `term`, adding it to the dictionary if needed. O(len(term)) amortised.
     ///
     /// Invariant: `term` nests within [`Self::triple_depth_limit`]; past it is the caller's
-    /// error, a panic before anything is held or interned ([`Self::assert_within_bound`]).
+    /// error, a panic before anything is held or interned (`Self::assert_within_bound`).
     pub fn intern(&self, term: TermRef<'_>) -> TermId {
         if let Some(id) = self.inline_id(term) {
             return id; // no lock needed
