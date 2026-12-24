@@ -1,10 +1,5 @@
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
-use axum::http::{Request, Response, StatusCode};
-use tower_http::classify::{
-    ClassifiedResponse, ClassifyResponse, MakeClassifier, NeverClassifyEos, ServerErrorsAsFailures,
-    ServerErrorsFailureClass,
-};
 use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer};
 use tower_http::trace::TraceLayer;
 
@@ -35,45 +30,9 @@ pub fn build_app(state: AppState) -> Router {
         // its response carries.
         .layer(axum::middleware::map_response(problems))
         .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
-        .layer(TraceLayer::new(Failures { probe: false }))
-}
-
-/// What the log calls a failed response: a server error, but for the readiness probe's 503.
-/// That is its answer while the server isn't ready, asked every few seconds.
-#[derive(Clone, Copy)]
-struct Failures {
-    /// Whether the response is the readiness probe's.
-    probe: bool,
-}
-
-impl MakeClassifier for Failures {
-    type Classifier = Self;
-    type FailureClass = ServerErrorsFailureClass;
-    type ClassifyEos = NeverClassifyEos<ServerErrorsFailureClass>;
-
-    fn make_classifier<B>(&self, request: &Request<B>) -> Self {
-        let probe = request.uri().path() == crate::runtime_posture::READINESS_ENDPOINT;
-        Self { probe }
-    }
-}
-
-impl ClassifyResponse for Failures {
-    type FailureClass = ServerErrorsFailureClass;
-    type ClassifyEos = NeverClassifyEos<ServerErrorsFailureClass>;
-
-    fn classify_response<B>(
-        self,
-        response: &Response<B>,
-    ) -> ClassifiedResponse<Self::FailureClass, Self::ClassifyEos> {
-        if self.probe && response.status() == StatusCode::SERVICE_UNAVAILABLE {
-            return ClassifiedResponse::Ready(Ok(()));
-        }
-        ServerErrorsAsFailures::default().classify_response(response)
-    }
-
-    fn classify_error<E: std::fmt::Display + 'static>(self, error: &E) -> Self::FailureClass {
-        ServerErrorsAsFailures::default().classify_error(error)
-    }
+        // A 500 is logged with its cause and its request's id (`problems`); any other 5xx is
+        // an answer that was expected.
+        .layer(TraceLayer::new_for_http().on_failure(()))
 }
 
 /// Whether a request for `path` is the default repository's: not another repository's

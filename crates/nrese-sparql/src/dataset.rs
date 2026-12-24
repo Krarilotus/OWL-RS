@@ -62,7 +62,7 @@ impl GraphAccess {
     }
 
     /// Whether the graph `id` of `view` is in the set.
-    pub fn allows_id<V: ReadView>(&self, view: &V, id: TermId) -> bool {
+    pub fn allows_id<V: ReadView + ?Sized>(&self, view: &V, id: TermId) -> bool {
         if id == TermId::DEFAULT_GRAPH {
             return self.default_graph;
         }

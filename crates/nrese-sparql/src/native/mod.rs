@@ -554,26 +554,50 @@ pub(crate) fn write_results(
 /// envelope while they live (D16-039): their room ([`ChargedVec`]) before it grows, and their
 /// terms' text ([`Grant`], [`nrese_rdf::Term::heap_bytes`]) before each quad is kept, as
 /// CONSTRUCT and DESCRIBE charge theirs. Dropped, the quads are freed and then their charge.
-pub(crate) struct QuadChanges {
+///
+/// A graph outside `writable` refuses the update: the first a delete names, else the first an
+/// insert does. From then on nothing more is kept.
+pub(crate) struct QuadChanges<'w> {
     pub(crate) deletes: ChargedVec<nrese_rdf::Quad>,
     pub(crate) inserts: ChargedVec<nrese_rdf::Quad>,
+    writable: Option<&'w crate::GraphAccess>,
+    /// The first graph refused to an insert, and to a delete.
+    refused: [Option<nrese_rdf::GraphName>; 2],
     /// After the quads: fields drop in order, the terms freed before their charge goes.
     terms: Grant,
 }
 
-impl QuadChanges {
+impl<'w> QuadChanges<'w> {
     /// No changes yet, charged to `budget`. One thread fills them, with no sibling grant: the
     /// whole spare.
-    fn new(budget: &Arc<Budget>) -> Self {
+    fn new(budget: &Arc<Budget>, writable: Option<&'w crate::GraphAccess>) -> Self {
         Self {
             deletes: ChargedVec::new(Arc::clone(budget)),
             inserts: ChargedVec::new(Arc::clone(budget)),
+            writable,
+            refused: [None, None],
             terms: Grant::with_workers(Arc::clone(budget), 1),
         }
     }
 
-    /// Keeps `quad` among the deletes, or the inserts, its terms charged first.
+    /// The graph that refuses the update, if one does.
+    pub(crate) fn refused(&mut self) -> Option<nrese_rdf::GraphName> {
+        let [insert, delete] = &mut self.refused;
+        delete.take().or_else(|| insert.take())
+    }
+
+    /// Keeps `quad` among the deletes, or the inserts, its graph's right asked and its terms
+    /// charged first.
     fn keep(&mut self, quad: nrese_rdf::Quad, delete: bool) -> Result<(), BudgetExceeded> {
+        if let Some(writable) = self.writable {
+            if !writable.allows_graph(&quad.graph_name) {
+                self.refused[usize::from(delete)].get_or_insert(quad.graph_name);
+                return Ok(());
+            }
+            if self.refused.iter().any(Option::is_some) {
+                return Ok(());
+            }
+        }
         self.terms.take(
             quad.subject.heap_bytes()
                 + quad.predicate.heap_bytes()
@@ -594,9 +618,10 @@ impl QuadChanges {
 /// replaces it. Templates
 /// are filled as SPARQL 1.1 Update §3.1.3 says: a quad with an unbound or ill-placed term (a literal
 /// subject or graph, a non-IRI predicate) is skipped, and inserted blank nodes are fresh per
-/// solution. The changes are charged to `writes`, the `WHERE` to `options`' memory.
+/// solution. The changes are charged to `writes`, the `WHERE` to `options`' memory; `writable`
+/// says which graphs they may name ([`QuadChanges::refused`]).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn delete_insert(
+pub(crate) fn delete_insert<'w>(
     snapshot: &Snapshot,
     pattern: &GraphPattern,
     delete: &[nrese_sparql_syntax::term::GroundQuadPattern],
@@ -605,7 +630,8 @@ pub(crate) fn delete_insert(
     base: Option<&nrese_rdf::Iri<String>>,
     options: &QueryOptions,
     writes: &nrese_exec::Envelope,
-) -> Result<QuadChanges, QueryEvaluationError> {
+    writable: Option<&'w crate::GraphAccess>,
+) -> Result<QuadChanges<'w>, QueryEvaluationError> {
     use nrese_sparql_syntax::term::{GraphNamePattern, GroundTermPattern};
     // The WHERE is read where it stands, as a query's pattern is: copied only where a pass
     // changes it ([`optimised`]), a rewrite handed on as its own, so the tree it supersedes
@@ -618,16 +644,15 @@ pub(crate) fn delete_insert(
         return Err(QueryEvaluationError::Unsupported(what));
     }
     let as_written = search::as_written(&pattern, options);
-    let mut ctx = Context::in_mode(snapshot, options, using, base, as_written);
-    ctx.draws = pattern.find(&mut pushdown::draw);
-    (ctx.calls_required, ctx.grouped_calls) = sideways::calls(&pattern);
+    let found = sideways::calls(&pattern);
+    let ctx = Context::in_mode(snapshot, options, using, base, as_written, found);
     let pattern = match as_written {
         true => pattern,
         false => optimised(pattern, &mut Vec::new(), &ctx)?,
     };
     ctx.check_scoped_operators(&pattern)?;
     let solutions = ctx.eval(&pattern)?;
-    let mut changes = QuadChanges::new(&Arc::new(writes.part()));
+    let mut changes = QuadChanges::new(&Arc::new(writes.part()), writable);
     let memory = QueryEvaluationError::MemoryLimit;
     let computed = std::mem::take(&mut *ctx.computed.borrow_mut());
     let table = &solutions.table;
@@ -1802,10 +1827,8 @@ impl<'a> Context<'a> {
         let pattern = pattern_and_form(query).0;
         let as_written = search::as_written(pattern, options);
         let (dataset, base) = (query_dataset(query), query_base(query));
-        let mut ctx = Self::in_mode(snapshot, options, dataset, base, as_written);
-        ctx.draws = pattern.find(&mut pushdown::draw);
-        (ctx.calls_required, ctx.grouped_calls) = sideways::calls(pattern);
-        ctx
+        let found = sideways::calls(pattern);
+        Self::in_mode(snapshot, options, dataset, base, as_written, found)
     }
 
     /// Whether `part` draws a value: a route that evaluates it more or less often than the
@@ -1823,17 +1846,20 @@ impl<'a> Context<'a> {
         dataset: Option<&nrese_sparql_syntax::algebra::QueryDataset>,
         base: Option<&nrese_rdf::Iri<String>>,
     ) -> Self {
-        Self::in_mode(snapshot, options, dataset, base, options.as_written)
+        let unread = (false, false, true);
+        Self::in_mode(snapshot, options, dataset, base, options.as_written, unread)
     }
 
     /// [`Self::new`], evaluating as written if `as_written`: decided before the result
     /// cache's scope is, which keys by it.
+    /// The answers of [`sideways::calls`] come with it: the context, a large one, is built in place.
     fn in_mode(
         snapshot: &'a Snapshot,
         options: &QueryOptions,
         dataset: Option<&nrese_sparql_syntax::algebra::QueryDataset>,
         base: Option<&nrese_rdf::Iri<String>>,
         as_written: bool,
+        (calls_required, grouped_calls, draws): (bool, bool, bool),
     ) -> Self {
         use crate::dataset::{DefaultGraph, ResolvedDataset};
         let resolved = ResolvedDataset::resolve(
@@ -1890,10 +1916,10 @@ impl<'a> Context<'a> {
             store_default,
             as_written,
             asked_as_written: options.as_written,
-            draws: true,
-            calls_required: false,
+            draws,
+            calls_required,
             in_exists: Cell::new(false),
-            grouped_calls: false,
+            grouped_calls,
             spatial_rewrite: !options.geosparql_stated_only,
             cross_chunk_rows: options.cross_chunk_rows.unwrap_or(CROSS_CHUNK_ROWS).max(1),
             stream_rows: options.stream_rows,

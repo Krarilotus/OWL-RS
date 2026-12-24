@@ -1483,7 +1483,7 @@ fn a_transaction_reads_its_own_graphs_and_pending_inferences() {
     );
     assert!(id(8) < id(9), "the fixture's ids are in order");
     assert_eq!(
-        tx.named_graphs(),
+        tx.named_graphs(|_| true),
         vec![id(8), id(9), id(11)],
         "the non-empty named graphs, in id order, each once"
     );

@@ -26,6 +26,9 @@ from suitekit import hosts
 STEP = ('set -e; export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"; rev=$1; case=$2; systems=$3; runs=$4; '
         'export NRESE_GATE_DIR="$HOME/owlrs/$GATE_NAME" GATE="$HOME/owlrs/$GATE_NAME" GATE_BIN="$HOME/owlrs/gate-v2-bin"; '
         'trap "bash scripts/release-gate.sh clean; docker image rm nrese-bench/dl-reference:$GATE_NAME >/dev/null 2>&1 || true" EXIT; '
+        # The fleet runs a step its host stopped once more under the same id: the pins of the stopped run name images
+        # that are gone or built anew below. This is the job's one step, so nothing timed before it keeps them.
+        '(. scripts/lib/ns.sh; rm -f "$(ns_pins_file "$PWD")"); '
         'bash scripts/release-gate.sh build "$rev"; bin=$(. scripts/lib/gate-publish.sh; bin_of "$rev"); '
         'test -x "$bin/release/nrese-server" || { echo "no build of $rev at $bin"; exit 1; }; '
         # The DL kit's image of this checkout, never an older one the host has under the shared tag, which stays as it is.

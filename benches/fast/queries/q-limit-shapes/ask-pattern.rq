@@ -1,0 +1,2 @@
+PREFIX e: <http://example.org/fast/>
+ASK { ?p e:author ?u }
