@@ -3698,16 +3698,20 @@ impl<'a> Context<'a> {
         }
         // A list is held until its step, and a step before could miss its room. So only the
         // lists of the first steps are kept, those on the first's one variable alone, none of
-        // which makes more rows than it is given; and near the request's memory limit none.
+        // which makes more rows than it is given; and near the request's memory limit those of
+        // the first two, which would hold as much scanned.
         if reads.bytes() > 0 {
             let first = scans[order[0]].vars();
             let same = |&&k: &&usize| ranged[k].is_none() && scans[k].vars() == first;
-            let kept = order.iter().take_while(same).count();
-            for &k in &order[if first.len() == 1 { kept } else { 0 }..] {
+            let near = self.memory.remaining() < reads.bytes().saturating_mul(reads::TIMES_LEFT);
+            let most = match first.len() {
+                1 if near => 2,
+                1 => order.len(),
+                _ => 0,
+            };
+            let kept = order.iter().take_while(same).take(most).count();
+            for &k in &order[kept..] {
                 reads.release(k);
-            }
-            if self.memory.remaining() < reads.bytes().saturating_mul(reads::TIMES_LEFT) {
-                reads = Reads::default();
             }
         }
         reads.keep_buffer_for(order[0], order.get(1).copied());
