@@ -1104,7 +1104,7 @@ mod tests {
                 false,
             ),
             (
-                format!("?s <urn:p> ?o FILTER(?s = <urn:s299> && EXISTS {{ ?s <urn:q> ?x }})"),
+                "?s <urn:p> ?o FILTER(?s = <urn:s299> && EXISTS { ?s <urn:q> ?x })".to_owned(),
                 true,
             ),
             (format!("{last} {{ ?s <urn:q> ?x }}"), true),
