@@ -2384,6 +2384,34 @@ fn a_join_with_a_text_searchs_literal_compares_data_values() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// A vector search gives the vector it finds to its subject, and a join with it is by term, as
+/// any join of typed literals (reasoning-semantics, "Values compared by spelling"). Spec: under
+/// `owl2-ql` and `owl2-rl` with the rewriting on, the join is `sound-only` for its two
+/// spellings, run and planned.
+#[test]
+fn a_join_with_a_vector_searchs_literal_compares_data_values() {
+    let data = ":a :embedding \"[1, 0]\"^^<urn:nrese:vector:vector> . \
+                :b :embedding \"[1.0, 0]\"^^<urn:nrese:vector:vector> .";
+    let read = "SELECT ?x { ?x :embedding ?v . SERVICE <urn:nrese:vector:search> { \
+                ?v <urn:nrese:vector:near> \"[1, 0]\" ; <urn:nrese:vector:k> \"1\" } }";
+    for (ruleset, ql) in [
+        (Ruleset::Owl2Ql, QlRewritingMode::Auto),
+        (Ruleset::Owl2Rl, QlRewritingMode::On),
+    ] {
+        let (rows, status) = answer_claims(&closure(data, ruleset, ql), read);
+        assert_eq!(bound(&rows, "x"), 1, "{rows}");
+        for claim in status {
+            let claim = claim.expect("a claim");
+            let mut reasons = claim.reasons.iter();
+            assert!(
+                claim.as_str() == "sound-only"
+                    && reasons.any(|reason| reason.text.contains("two spellings of one value")),
+                "{claim:?}"
+            );
+        }
+    }
+}
+
 /// The control for a negated set with a reversed member: a join at its start compares a data
 /// value, and every route already says no more than `sound-only` there (a negated set reads
 /// the vocabulary OWL 2 entails, and the parser turns `!(^:p)` into a path ending at `?n`).
