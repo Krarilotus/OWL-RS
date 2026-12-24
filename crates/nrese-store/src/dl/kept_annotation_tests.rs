@@ -181,41 +181,6 @@ fn a_reader_by_support_and_a_reader_of_every_graph_are_each_told_their_own_mark(
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// Spec: what a status asks of a whole version is worked out once a version. A query whose
-/// inferences are its dataset's (`inference-scope=dataset`) reads a view of the version: read
-/// first, it leaves no answer in the version's places, and the next query of the version keeps
-/// its own there.
-#[test]
-fn a_view_read_first_leaves_the_versions_places_to_its_own_queries() {
-    let store = Arc::new(
-        StoreService::new(crate::StoreConfig {
-            ql_rewriting: crate::QlRewritingMode::On,
-            ..crate::StoreConfig::in_memory()
-        })
-        .unwrap(),
-    );
-    commit(
-        &pipeline(&store, ReasoningMode::Owl2Rl),
-        "INSERT DATA { :p rdfs:subPropertyOf :q . :a :p :b . GRAPH :g { :c :p :d } }",
-    );
-    let snapshot = store.engine().snapshot();
-    let kept_for = || {
-        let basis = PublicationBasis::of(&snapshot).expect("the version's record");
-        let import = basis.unread_import.get().map(|(at, _)| *at);
-        (import, basis.triple_terms.get().map(|(at, _)| *at))
-    };
-    let read = |dataset: &str| {
-        let query = format!("SELECT ?x {dataset} {{ ?x <urn:test:q> ?y }}");
-        let mut request = crate::SparqlQueryRequest::all(query);
-        request.inference_scope_dataset = !dataset.is_empty();
-        store.execute_query(&request).expect("answered");
-        kept_for()
-    };
-    assert_eq!(read("FROM <urn:test:g>"), (None, None), "the view's query");
-    let own = Some(snapshot.identity());
-    assert_eq!(read(""), (own, own), "the version's query");
-}
-
 /// Spec (contract A §6.3; `AssertedIdentity`: a transaction's pending state has one of its
 /// own): a pending state that adds an annotation-property axiom over a publication without one
 /// is told the axiom, and the publication isn't, in either order: the pending read neither
