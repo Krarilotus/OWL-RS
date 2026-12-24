@@ -1022,6 +1022,8 @@ if [[ $mode =~ ^(windows|stack|push|quick|nightly)$ ]] && [ -z "${NRESE_ON_BUILD
     1) exit 1 ;;
     *) echo "no fleet verdict for $(git rev-parse --short "$push_commit") (tree $tree): no $mode pass; the $mode" \
          "tier runs on the fleet only" >&2
+       # What to do next, where the gate knows it (fleet-gate.sh elsewhere), as the last line.
+       cat "$where" >&2
        exit 75 ;;
   esac
 fi

@@ -921,7 +921,7 @@ esac
              self.tip], cwd=self.repo, stdout=subprocess.PIPE, stderr=stderr, text=True, env=self.env, timeout=120)
         submitted = int((self.fake / "n").read_text()) if (self.fake / "n").exists() else 0
         place, *commit = where.read_text().splitlines() if where.exists() else [""]
-        self.assertEqual(commit, [self.tip] if place else [], "SPEC its-commit: the place without the commit it ran on")
+        self.assertEqual(commit, [self.tip] if done.returncode == 0 else [], "SPEC its-commit: a pass names the commit it ran on")
         return done.returncode, place, submitted, done.stderr
 
     def test_only_a_whole_consistent_record_of_this_job_gives_a_verdict(self):
@@ -1074,6 +1074,21 @@ esac
             (got, where, n, 'hosts = ["win-host"]' in (self.fake / "job-2.toml").read_text()),
             (0, "fleet:gate-2@win-host cpu=znver3 re-checking fleet:gate-1@dev-host (failed there)", 2, True),
             f"SPEC windows-unconfirmed\n{err}")
+
+    def test_a_confirming_run_lost_with_its_host_advises_no_other(self):
+        """Spec (24 Dec 2026): a call held to the host the advice names would be a first run there, and its pass
+        would say nothing of the failure that was to be confirmed. A first run lost so is advised (the control)."""
+        self.env["NRESE_FLEET_SILENT_S"] = "1"
+        failing = {"code": 1, "steps": [{"name": "test", "code": 1, "seconds": 1}]}
+        for lost in (2, 1):
+            with self.subTest(lost="the confirming run" if lost == 2 else "the first run"):
+                self.reset()
+                if lost == 2:
+                    self.job(1, "dev-host", "failed", tier="windows", **failing)
+                (self.fake / f"status-gate-{lost}").write_text(json.dumps({"state": "failed", "host": "win-host"}))
+                (self.fake / f"ended-gate-{lost}").write_text(json.dumps({"result": {"cause": "host-lost"}}))
+                got, where, n, err = self.gate("windows")
+                self.assertEqual((got, n, "win-host was lost" in where), (75, lost, lost == 1), f"SPEC lost-confirming\n{where}{err}")
 
     def test_no_gate_under_flags_its_identity_doesnt_name(self):
         """Encoded rustflags: two encoded cfgs gave one identity."""
@@ -1514,6 +1529,52 @@ class WindowsCheck(Repo):
                      'CARGO_BUILD_JOBS = "4"', f'rev = "{older}"', "ram_gb = 9", 'NRESE_MEMORY_CAP_GB = "9"'):
             self.assertIn(line, text, "SPEC windows-job")
         self.assertNotIn("hosts =", text, "SPEC windows-job: the tool picked a host")
+
+    def test_a_check_whose_host_was_lost_says_last_where_the_same_call_runs_next(self):
+        """Spec (24 Dec 2026: a Windows host crashed under a merge check, and its caller had to find out where to go
+        on): the fleet says the job ended with its host, so the check's last line names the hosts the fleet would
+        run the same job on, as the next call takes them: never the lost one, one that can't run it, or one that is closed now
+        (by a rule of the fleet, or unreachable), which is named apart. One that can't take it yet is named with the
+        fleet's reason: a pause the fleet doesn't mark as one is seen there. Without such a host, or without the fleet's answer, it says that.
+        A job that ended otherwise gets no such line, results or none."""
+        tip = self.commit("a.txt", "a changed\n")
+        fleet = (self.fake / "fleet").read_text()
+        (self.fake / "fleet").write_text(fleet.replace(
+            '  results) ', '  check) cp "$2" "$FAKE/checked"; [ -s "$FAKE/check.json" ] || exit 1; cat "$FAKE/check.json" ;;\n'
+            '  results) [ "$3" != --json ] || { cat "$FAKE/ended.json"; exit; }; [ ! -e "$FAKE/none" ] || exit 1; '), newline="\n")
+        lost, linux = {"host": "lost-host", "verdict": "later"}, {"host": "linux-host", "verdict": "never"}
+        other = {"host": "other-host", "verdict": "open"}
+        paused = {"host": "paused-host", "verdict": "later", "reason": "MANUAL-PAUSE by its owner:\n" + "x" * 90,
+                  "reason_typed": {"code": "policy"}}
+        ruled = {"host": "ruled-host", "verdict": "later", "reason_typed": {"code": "policy", "rule": "r1"}}
+        down = {"host": "down-host", "verdict": "later", "reason_typed": {"code": "unreachable"}}
+        self.env.update(NRESE_GATE_HOSTS="lost-host", NRESE_FLEET_SILENT_S="1")
+        was, call = "lost-host was lost while it ran", "call again with NRESE_GATE_HOSTS='other-host'"
+        for cause, offered, results, last in (
+                ("host-lost", [lost, linux, other], True, f"{was}: {call}"),
+                ("host-lost", [lost, linux, other], False, f"{was}: {call}"),
+                ("host-lost", [lost, ruled, other, down], True, f"{was}: {call} (closed now: ruled-host down-host)"),
+                ("host-lost", [lost, paused, ruled], True, f"{was}: call again with NRESE_GATE_HOSTS='paused-host' (paused-host not "
+                 f"yet: MANUAL-PAUSE by its owner: {'x' * 63}; closed now: ruled-host)"),
+                ("host-lost", [lost, ruled], True, f"{was}; closed now: ruled-host, and no other can run it"),
+                ("host-lost", [lost, linux], True, f"{was}, and no other host of the fleet can run it"),
+                ("host-lost", None, True, f"{was}; the fleet didn't say where else it can run"),
+                ("exit:1", [lost, other], True, "no fleet verdict for"), ("exit:1", [lost, other], False, "no fleet verdict for")):
+            with self.subTest(cause=cause, offered=offered and [h["host"] for h in offered], results=results):
+                self.fleet("failed")
+                (self.fake / "status").write_text(json.dumps({"state": "failed", "host": "lost-host"}))
+                (self.fake / "none").unlink(missing_ok=True) if results else (self.fake / "none").touch()
+                (self.fake / "ended.json").write_text(json.dumps({"result": {"cause": cause, "state": "failed"}, **(
+                    {"path": (self.fake / "results").as_posix()} if results else {})}))
+                (self.fake / "check.json").write_text(json.dumps({"jobs": [{"hosts": offered}]}) if offered else "")
+                done = self.check(tip)
+                self.assertEqual(done.returncode, 75, f"SPEC lost-host\n{done.stderr}")
+                said = done.stderr.strip().splitlines()[-1]
+                self.assertTrue(said.startswith(last) if cause == "exit:1" else said == last, f"SPEC lost-host: {last}\n{done.stderr}")
+                if cause == "host-lost":
+                    asked = (self.fake / "checked").read_text()
+                    self.assertNotIn("hosts =", asked, "SPEC lost-host: asked only for the hosts the lost job was held to")
+                    self.assertNotIn(re.search(r'^id = .*$', self.submitted()[-1].read_text(), re.M).group(0) + "\n", asked)
 
     def test_only_the_merge_checks_windows_part_is_a_merge_gate(self):
         """PR #69: every Windows check got the merge-gate class, a package's own proof included.
