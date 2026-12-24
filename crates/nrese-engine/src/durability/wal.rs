@@ -43,6 +43,8 @@ const SEGMENT_MAGIC_RAISED: &[u8; 8] = b"NRESEWL7";
 const SEGMENT_MAGIC_RAISED_V4: &[u8; 8] = b"NRESEWLD";
 const SEGMENT_MAGIC_V5: &[u8; 8] = b"NRESEWL5";
 const SEGMENT_MAGIC_V4: &[u8; 8] = b"NRESEWL4";
+/// The bytes before a segment's first record.
+pub(crate) const HEADER: u64 = SEGMENT_MAGIC.len() as u64;
 /// Magic prefix shared by every WAL format version.
 const SEGMENT_FAMILY: &[u8; 7] = b"NRESEWL";
 
@@ -70,10 +72,14 @@ fn segment_path(dir: &Path, first_revision: u64) -> PathBuf {
     dir.join(format!("{first_revision:020}.wal"))
 }
 
-/// All segments, sorted by first revision.
+/// All segments, sorted by first revision; none where the log's directory isn't there yet.
 pub(crate) fn list_segments(dir: &Path) -> EngineResult<Vec<(u64, PathBuf)>> {
     let mut segments = Vec::new();
-    for entry in fs::read_dir(dir)? {
+    let entries = match fs::read_dir(dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(segments),
+        entries => entries?,
+    };
+    for entry in entries {
         let path = entry?.path();
         let revision = path
             .file_name()

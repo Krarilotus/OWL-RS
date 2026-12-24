@@ -12,7 +12,10 @@ data must still fit one machine; partitioning across machines is a later step.
   - `GET /api/v1/replication/image` (an image of its latest revision, streamed, with its
     manifest).
 - **A replica** (`replication.mode = "replica"`) starts from the primary's image when its
-  data directory holds no store, so start one from an empty data directory. Over a directory
+  data directory holds no store, so start one from an empty data directory. (One whose
+  [`store.role`](server-setup.md#store-role) says that it is the server's own store is refused before the
+  primary is asked. With the image the
+  directory gets the role of a repository, which is what a primary serves.) Over a directory
   that holds a store (a copy of another server's, say) it takes no image and logs no warning,
   and serves what that directory holds. It then follows the log: it asks for the records after its
   revision, applies them, and asks again at once while records come, and after

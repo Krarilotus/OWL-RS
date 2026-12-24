@@ -143,11 +143,25 @@ pub fn image_revision(name: &str) -> Option<u64> {
     }
 }
 
-/// Refuses the checkpoint file `path` if this version doesn't read its format, by its first bytes.
+/// The flags a file can have: of a format with offsets in blocks, and of a raised store's.
+fn known_flags(blocks: bool, raised: bool) -> u64 {
+    INTEGERS_IN_DICTIONARY
+        | if blocks { COMPRESSED_KEYS } else { 0 }
+        | if raised { SECTION } else { 0 }
+}
+
+/// Refuses the checkpoint file `path` if this version doesn't read its format, by its first
+/// bytes: its magic, and in format 13 its flags.
 pub fn check_checkpoint_format(path: &Path) -> EngineResult<()> {
-    let mut magic = [0; MAGIC.len()];
-    std::io::Read::read_exact(&mut File::open(path)?, &mut magic)?;
-    match [MAGIC, MAGIC_RAISED].contains(&&magic) || UNTIMED.contains(&&magic) {
+    let (mut magic, mut rest) = ([0; MAGIC.len()], [0; 16]);
+    let mut file = File::open(path)?;
+    std::io::Read::read_exact(&mut file, &mut magic)?;
+    if magic == *MAGIC_RAISED {
+        std::io::Read::read_exact(&mut file, &mut rest)?;
+    }
+    let flags = u64::from_le_bytes(rest[8..].try_into().expect("8 bytes")); // after the revision
+    let known = [MAGIC, MAGIC_RAISED].contains(&&magic) || UNTIMED.contains(&&magic);
+    match known && flags & !known_flags(true, true) == 0 {
         true => Ok(()),
         false => Err(EngineError::UnsupportedFormat(path.to_path_buf())),
     }
@@ -1143,10 +1157,7 @@ pub(crate) fn load_latest(
     let (integers_in_dictionary, compressed) = match with_flags {
         true => {
             let flags = reader.u64().ok_or_else(|| corrupt("truncated header"))?;
-            let known = INTEGERS_IN_DICTIONARY
-                | if blocks { COMPRESSED_KEYS } else { 0 }
-                | if raised { SECTION } else { 0 };
-            if flags & !known != 0 {
+            if flags & !known_flags(blocks, raised) != 0 {
                 return Err(EngineError::UnsupportedFormat(path));
             }
             if flags & SECTION != 0 {

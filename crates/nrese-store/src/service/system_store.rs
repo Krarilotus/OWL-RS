@@ -2,6 +2,8 @@
 
 use std::sync::Arc;
 
+use nrese_engine::{Engine, EngineConfig, EngineError, Snapshot};
+
 use crate::error::{StoreError, StoreResult};
 use crate::update::{SparqlUpdateRequest, UpdateExecutionReport};
 use crate::{
@@ -69,13 +71,30 @@ impl SystemStore {
     }
 
     /// Refuses, as [`Self::beside`] would, a directory beside `repository` that isn't the system
-    /// store's, and writes nothing: a server asks before it opens and raises the repository.
+    /// store's or can't be opened, with nothing but its lock file written: a server asks before it
+    /// changes the repository, which an upgrade does for good. The role of one it takes is written
+    /// here, so that no other open can make it a repository meanwhile. One that isn't there
+    /// isn't made.
     pub fn check_beside(repository: &StoreConfig) -> StoreResult<()> {
         let config = config_beside(repository);
-        if config.mode == StoreMode::OnDisk {
-            crate::store_role::check(&config.data_dir, StoreRole::System)?;
+        let dir = &config.data_dir;
+        if config.mode == StoreMode::InMemory || !dir.is_dir() {
+            return Ok(());
         }
-        Ok(())
+        let (lock, says) = crate::store_role::claim(dir, StoreRole::System)?;
+        if says {
+            return Ok(());
+        }
+        let mut judged = Ok(());
+        let mut judge = |held: &Snapshot| {
+            judged = crate::store_role::judge(dir, StoreRole::System, held)
+                .and_then(|()| crate::store_role::record(dir, StoreRole::System));
+            false // asked only: the open ends here
+        };
+        match Engine::open_locked(dir, lock, EngineConfig::default(), Some(&mut judge)) {
+            Err(EngineError::Refused(_)) | Ok(_) => judged,
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Applies an update with no gate, every graph.
