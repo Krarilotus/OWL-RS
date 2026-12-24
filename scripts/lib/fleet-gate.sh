@@ -109,16 +109,16 @@ case $mode in
     # all. At a terminal someone waits: the limits above.
     [ -t 2 ] || { start_s=${NRESE_GATE_START_S:-14400} max_s=${NRESE_GATE_MAX_S:-18000}; } ;;
   quick)
-    cores=${NRESE_GATE_CORES:-8} ram=${NRESE_GATE_RAM_GB:-12} est=${NRESE_GATE_EST_MIN:-25}
+    # Measured (24 Dec 2026, fifteen runs, one of every crate's tests): at most 5.8 GB resident.
+    cores=${NRESE_GATE_CORES:-8} ram=${NRESE_GATE_RAM_GB:-8} est=${NRESE_GATE_EST_MIN:-25}
     [ -t 2 ] || { start_s=${NRESE_GATE_START_S:-14400} max_s=${NRESE_GATE_MAX_S:-18000}; }  # as push's
     reason="the quick check of a package before it is filed (scripts/check.sh quick); it lands nothing" ;;
   nightly)
-    # Measured (21 Nov 2026, 8 cores, a warm target): 651 s whole, the tests 511 s, and the memory at
-    # 13.2 GB, the cap of a 12 GB ask: 16 GB. est twice the measured run for a cold build, the step
-    # deadline three times est. The start window four hours: an 8-core ask once waited past one. The
-    # whole wait a start window and a step deadline, so a run started late in its window ends by its
-    # own deadline.
-    cores=${NRESE_GATE_CORES:-8} ram=${NRESE_GATE_RAM_GB:-16} est=${NRESE_GATE_EST_MIN:-25} deadline=75
+    # Measured (24 Dec 2026, 8 cores, a warm target): 2,979 s whole, the tests 752 s, the seeds steps 960 s, the
+    # contracts 592 s, and a memory peak of 16.9 GB. est half as much again for a cold build. The step deadline
+    # leaves room for the wait behind a push gate, whose lock it takes. The start window four hours: an 8-core
+    # ask once waited past one. The whole wait a start window and a step deadline.
+    cores=${NRESE_GATE_CORES:-8} ram=${NRESE_GATE_RAM_GB:-16} est=${NRESE_GATE_EST_MIN:-75} deadline=180
     start_s=${NRESE_GATE_START_S:-14400} max_s=${NRESE_GATE_MAX_S:-$((start_s + deadline * 60))}
     reason="the nightly run: every test in its full form (scripts/check.sh nightly); it lands nothing" ;;
   windows | stack)
@@ -261,7 +261,7 @@ submit() {
     [ "$mode" != windows ] && [ "$mode" != stack ] || echo "NRESE_MEMORY_CAP_GB = $(q "$ram")"
     # The suite contracts the Windows part runs: LIST's (scripts/check.sh windows_contracts); none, all.
     [ "$mode" != windows ] || [ ! -s "$list" ] || echo "NRESE_CONTRACTS = $(q "$(paste -sd ' ' "$list")")"
-    for var in NRESE_TARGET_CPU RUSTFLAGS NRESE_W3C_OPTIONAL NRESE_GATE_BUDGET_GB; do
+    for var in NRESE_TARGET_CPU RUSTFLAGS NRESE_W3C_OPTIONAL NRESE_GATE_BUDGET_GB NRESE_GATE_DAY; do
       [ -z "${!var:-}" ] || echo "$var = $(q "${!var}")"
     done
     [ -z "${NRESE_GATE_BORROW:-}" ] || [ -n "$own_lane" ] || echo "NRESE_GATE_BORROW = $(q "$NRESE_GATE_BORROW")"

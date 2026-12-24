@@ -56,6 +56,7 @@ pub mod expression {
 }
 
 pub use completeness::{Completeness, Outside, Regime};
+pub use native::search::finds_literal;
 pub use native::typed_results::{AlignedSolutions, SolutionTable, TypedResults};
 pub use native::{ResultsFormat, geometry_literal};
 pub use nrese_exec::{BudgetExceeded, SharedBudget};

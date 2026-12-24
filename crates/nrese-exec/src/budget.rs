@@ -28,7 +28,7 @@ use crate::memory::{Reading, Unread};
 /// process's for everything it charges.
 ///
 /// A charge is shown at no level until every level admitted it. A level within another
-/// holds its lock ([`Held::serial`]) while it checks that the charge fits here, has the
+/// holds its lock (`Held::serial`) while it checks that the charge fits here, has the
 /// level above charge it, and only then adds it here; a refill likewise. So a charge
 /// refused anywhere is seen nowhere: it refuses no other charge, shows in no reading of
 /// the room, and stays in no peak; and the fit checked here can't be lost, since under
@@ -38,7 +38,7 @@ use crate::memory::{Reading, Unread};
 /// parent (acyclic, a tree), then the root's atomics (the root has no lock). No callback
 /// runs under a lock: every lazy limit up to the root ([`Self::lazy`]) is found before the
 /// first lock is taken. Releases take no lock, and a refill takes a lock only if it is
-/// free, else nothing ([`Self::take_up_to`]). A charge, required or optional, waits for a
+/// free, else nothing (`Self::take_up_to`). A charge, required or optional, waits for a
 /// lock, held across two atomic steps, never for room.
 #[derive(Debug)]
 pub struct SharedBudget {
@@ -1332,9 +1332,10 @@ impl<B: Deref<Target = Budget>> Reservation<B> {
     }
 
     /// [`Self::charge`] with no refusal recorded, on the budget or above: for a charge of work
-    /// that runs again where it is refused ([`crate::Finish::charge`]). Its own method, so the
-    /// ordinary charge carries no choice of whether to record.
-    pub(crate) fn charge_unrecorded(&mut self, bytes: usize) -> Result<(), BudgetExceeded> {
+    /// that runs again where it is refused ([`crate::Finish::charge`]), or that its caller then
+    /// does another way in less room. Its own method, so the ordinary charge carries no choice
+    /// of whether to record.
+    pub fn charge_unrecorded(&mut self, bytes: usize) -> Result<(), BudgetExceeded> {
         if bytes == 0 {
             return Ok(());
         }

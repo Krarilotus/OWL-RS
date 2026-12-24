@@ -16,7 +16,7 @@
 #                                  root manifest, lock file or toolchain changed:
 #                                  changed_crates, below), on the fleet only
 #                                  (scripts/lib/fleet-gate.sh). fmt; clippy on them; all their
-#                                  tests, the dependents' fast tests; random tests on new
+#                                  tests, the dependents' fast tests; random tests on fixed
 #                                  seeds; the lock check; each of them and their dependents
 #                                  compiled alone (crates_alone); nrese-exec's unsafe code under Miri
 #                                  and its doc tests when it changed (scripts/miri.sh); the
@@ -38,8 +38,9 @@
 #                                  else HEAD) on its branch's files, from where it left origin's
 #                                  refactor/engine-v2 (else NRESE_PUSH_BASE), the crates by
 #                                  changed_crates as push. The push tier's own steps, fewer: fmt;
-#                                  where a crate changed, clippy on every target of the workspace
-#                                  and all their tests; the generated-views drift tests, always; one
+#                                  where a crate changed, clippy on every target of the workspace,
+#                                  the workspace's docs without a warning (a link to a private or
+#                                  missing item) and all their tests; the generated-views drift tests, always; one
 #                                  seed of their random tests (push's first); the state explorer's
 #                                  targets (scripts/lib/explorer-targets.txt); push's source scans,
 #                                  always; the guards that need
@@ -194,13 +195,6 @@ crates_told() {
 # (scripts/lib/gate-key.sh gate_covering; benches/suite/tests/test_push_tier_monotone.py).
 reaches_no_crate() { ! printf '%s\n' "$@" | grep -qE "$EVERY_CRATE|^crates/"; }
 
-# Whether COMMIT's own check.sh, which its fleet gate runs, draws its seeds from the full commit id
-# (run_seeds), so its pass names the same random cases on every host. Its pass may cover a narrower
-# push; a commit whose runner abbreviates the id keeps exact reuse only.
-stable_seeds_at() {
-  git show "$1:scripts/check.sh" 2> /dev/null | grep -qE '^[[:space:]]+local base=\$\(\( 16#\$\{head:0:6\} '
-}
-
 # The workspace crates (directories with a Cargo.toml under crates/) that `files` touch.
 crates_of() {
   local file dir name
@@ -262,7 +256,7 @@ lint() {
 # read without carriage returns: Windows writes them, and cargo rejects names with them.
 # The quick tier's options, named first: `--in TARGET
 # FILTER`, the tests of their test binary TARGET whose names hold FILTER. A run of no test
-# fails, but with `--empty none-there` where the crates hold none, and with `--empty pass` under nextest.
+# fails, but with `--empty none-there` where the crates hold none.
 run_tests() {
   local -a all=() fast_only=()
   local into=all arg target="" name="" empty="" none=""
@@ -454,19 +448,28 @@ receipt() {
     python scripts/lib/nightly-receipt.py "$receipts" "$@"
 }
 
-# The random tests of the given crates (scripts/lib/fuzz-targets.txt) with a few more seeds
-# than the one they run with otherwise: COUNT of them (push 3; quick 1, the first of push's), drawn
-# from the commit, so each push tries new ones and a failure replays (NRESE_FUZZ_SEED=<seed>). The
-# fuzz campaign runs many more.
+# The random tests of the given crates (scripts/lib/fuzz-targets.txt) with COUNT more seeds than the one they run
+# with otherwise, the same for every commit (push 3; quick 1, the first of push's; the nightly push's 3 for every
+# crate). A new seed can happen on an old fault of the line and stop a sound change (in 14 days to 24 Dec 2026 the
+# seeds step alone stopped three gates of 324, each so), so new seeds are the nightly's (fresh_seeds) and the sweeps'.
 run_seeds() {
-  local count=$1 n seeds="" head
+  local count=$1 seeds
   shift
-  # The first six hex digits of the full id: an abbreviation (--short) grows where another object
-  # shares the prefix, so the same commit would draw other seeds on another host (stable_seeds_at
-  # reads this line).
-  head=$(git rev-parse HEAD) || return 2
-  local base=$(( 16#${head:0:6} % 100000 + 1000 ))
-  for ((n = 0; n < count; n++)); do seeds+=" $((base + n))"; done
+  seeds=$(seq -s ' ' 1000 $((999 + count))) && [ -n "$seeds" ] || return 2
+  run_targets "random tests" scripts/lib/fuzz-targets.txt "$seeds" "$@"
+}
+# The same tests with COUNT new seeds, drawn from the commit and the run's day (NRESE_GATE_DAY, its submitter's: a
+# confirming run on another host draws the same), clear of the fixed ones and 1,000 apart, as a test may take its
+# seed as the start of a range: the nightly's. One that fails has found a fault. The next commit's run draws
+# others, so the finding is kept by hand that day: the fault mended, or its witness put into
+# scripts/lib/known-faults.tsv.
+fresh_seeds() {
+  local count=$1 first seeds
+  shift
+  first=$(git rev-parse HEAD) && first=$(printf '%s %s' "$first" "${NRESE_GATE_DAY:-$(date -u +%F)}" | sha256sum)
+  [[ $first =~ ^[0-9a-f]{6} ]] || { echo "random tests: no new seeds drawn" >&2; return 2; }
+  first=$((1000000 + 16#${first:0:6}))
+  seeds=$(seq -s ' ' $first 1000 $((first + 1000 * (count - 1)))) && [ -n "$seeds" ] || return 2
   run_targets "random tests" scripts/lib/fuzz-targets.txt "$seeds" "$@"
 }
 
@@ -546,7 +549,9 @@ listed_targets() {
       if ! out=$(env "${with[@]}" "$guarded" nextest run --locked --no-fail-fast \
           $(package_args "${crates[@]}") -E "$expr" 2>&1); then
         echo "$what fail${how:+ with ${how% }}:"
-        printf '%s\n' "$out" | grep -E '^ +FAIL|panicked at' -A1 | grep -v '^--' | sort -u | head -20
+        # A test that ends by a signal or at a limit isn't a FAIL to nextest; the whole output is kept.
+        printf '%s\n' "$out" | grep -E '^ +(FAIL|SIG[A-Z]+|ABORT|TIMEOUT) |panicked at' -A1 | grep -v '^--' | sort -u | head -20
+        [ -z "${FLEET_OUT:-}" ] || { mkdir -p "$FLEET_OUT/seeds" && printf '%s\n' "$out" > "$FLEET_OUT/seeds/${what// /-}-$seed.log"; }
         code=1
       fi
       printf '%s\n' "$out" | sed -n "s/^TESTS RUN:/$how&/p"
@@ -986,7 +991,8 @@ if [[ $mode =~ ^(windows|stack|push|quick|nightly)$ ]] && [ -z "${NRESE_ON_BUILD
   # A nightly pass is its day's (UTC): the advisories it reads change with no change of ours, so a later
   # day's nightly of the same tree runs again and reads them (advisories_reported); the same day's carries.
   day=""
-  [ "$mode" != nightly ] || day=" day=$(date -u +%F)"
+  # Its job is told the day (fleet-gate.sh), so a run that ends after midnight, or its confirmation, is that day's.
+  [ "$mode" != nightly ] || { export NRESE_GATE_DAY=$(date -u +%F); day=" day=$NRESE_GATE_DAY"; }
   key=$(gate_key "$mode" "$keyed" "$list_hash" "$identity$day")
   # A pass recorded here is taken without asking the fleet, so it stays in force when a later rerun of the
   # same gate fails. A Windows pass that ran every suite contract (its list empty) stands for any selection.
@@ -1001,9 +1007,8 @@ if [[ $mode =~ ^(windows|stack|push|quick|nightly)$ ]] && [ -z "${NRESE_ON_BUILD
   fi
   # A pass of this commit on more files covers these when its other files reach no crate: its
   # workspace builds, lints and tests were these files' own, and the other files only added steps
-  # (scripts/lib/gate-key.sh gate_covering, reaches_no_crate above), and its runner's seeds are the
-  # same on every host (stable_seeds_at).
-  if [ "$mode" = push ] && stable_seeds_at "$push_commit" && record=$(gate_covering "$mode" "$keyed" "$list" "$identity" "$push_commit" reaches_no_crate); then
+  # (scripts/lib/gate-key.sh gate_covering, reaches_no_crate above).
+  if [ "$mode" = push ] && record=$(gate_covering "$mode" "$keyed" "$list" "$identity" "$push_commit" reaches_no_crate); then
     echo "=== $mode: $(git rev-parse --short "$push_commit") passed on the fleet before (this commit, these files and others reaching no crate)"
     exit 0
   fi
@@ -1136,6 +1141,8 @@ case "$mode" in
     # Changed crates that hold no test pass that step; a build or test failure fails it.
     if [ ${#changed[@]} -gt 0 ]; then
       step clippy "$guarded" clippy --locked --workspace --all-targets
+      # The whole workspace, as clippy: a link breaks in the crate that points at the changed one.
+      step docs "$guarded" doc --locked --workspace --no-deps
       w3c_data
       step test run_tests --empty none-there "${changed[@]}"
     fi
@@ -1205,6 +1212,11 @@ case "$mode" in
     # - count past 64 bits: a COUNT past 2^64 (the n³ statements of 2.7 M equal identities) fails as
     #   the engine's range limit and never answers a wrapped number (nrese-sparql's
     #   a_count_past_64_bits_fails_as_a_range_limit, #[ignore]d for its size: alone, by its exact name).
+    # - fixed seeds: push's three (run_seeds), for every crate: push runs them for the changed crates only, so
+    #   a change that breaks another crate's random test at one of them is found here, not by the next change
+    #   to that crate.
+    # - fresh seeds: ten new seeds of every random test (fresh_seeds), so an old fault of the line is found
+    #   here, where it stops nobody's landing.
     # - stack guard: the product's routes at the deepest nesting the parser accepts, and each shape's
     #   stack within its allowance (stack_guard), in the release profile, one build and then each test
     #   alone by its exact name; a red guard names each shape over its allowance in the summary.
@@ -1231,6 +1243,8 @@ case "$mode" in
     step "test (full forms)" reported full-forms run_tests "${everything[@]}"
     count=equality_answer_tests::a_count_past_64_bits_fails_as_a_range_limit
     step "count past 64 bits" reported count ignored_test nrese-sparql it "$count"
+    step "fixed seeds" run_seeds 3 "${everything[@]}"
+    step "fresh seeds" fresh_seeds 10 "${everything[@]}"
     stack_guard reported
     stack=()
     for name in "${stack_tests[@]}"; do stack+=("stack-$name=exact:nrese-server::it/query_threads_tests::$name"); done

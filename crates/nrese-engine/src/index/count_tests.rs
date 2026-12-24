@@ -87,6 +87,46 @@ fn a_stopped_merge_step_stays_stopped() {
     stops_after_any_portion(&runs, Permutation::Spog.to_key(&k), 3);
 }
 
+/// Spec (`merge`'s module page): a merge yields every distinct key once, in order, with the sum of
+/// its signs, also over so many inputs that their heads are kept in a heap. Each input holds some of
+/// 120 keys, as an insert or a tombstone, and ends at another one, so most keys stand in several.
+/// Expected: what sorting all entries and adding up the signs of each key gives.
+#[test]
+fn a_merge_over_a_heap_adds_up_the_signs_of_each_key() {
+    let quad = |s| EncodedQuad::new(term(s), term(1), term(2), TermId::DEFAULT_GRAPH);
+    // A fixed mix of the input's and the key's number, no two inputs alike.
+    let drawn = |run: u64, key: u64| {
+        let mixed = (run * 1_000 + key + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        (mixed ^ (mixed >> 29)).wrapping_mul(0xBF58_476D_1CE4_E5B9) >> 61
+    };
+    for inputs in LINEAR_UP_TO as u64 + 1..=40 {
+        let mut expected = std::collections::BTreeMap::new();
+        let mut runs = Vec::new();
+        for run in 0..inputs {
+            let (mut inserts, mut tombstones) = (Vec::new(), Vec::new());
+            for key in 0..120 - run * 2 {
+                let (into, sign) = match drawn(run, key) {
+                    0..3 => (&mut inserts, 1),
+                    3..5 => (&mut tombstones, -1),
+                    _ => continue,
+                };
+                into.push(quad(10 + key));
+                *expected
+                    .entry(Permutation::Spog.to_key(&quad(10 + key)))
+                    .or_insert(0) += sign;
+            }
+            runs.push(Run::from_delta(Layout::DefaultGraph, &inserts, &tombstones));
+        }
+        let merged: Vec<_> = SignedMerge::new(runs.iter().map(|run| {
+            let perm = run.permutation(Permutation::Spog);
+            (perm, 0, perm.keys.len())
+        }))
+        .collect();
+        let expected: Vec<_> = expected.into_iter().collect();
+        assert_eq!(merged, expected, "{inputs} inputs");
+    }
+}
+
 fn stops_after_any_portion(runs: &[Run], key: crate::quad::Key, portions: usize) {
     let parts = || {
         runs.iter().map(|run| {

@@ -958,7 +958,17 @@
             "type": "integer"
           },
           "quarantined": {
-            "description": "Statements quarantined for syntax errors (the repository's quarantine).",
+            "description": "Statements lost to syntax errors, with all that an element or statement skipped for one\nheld; they are in the repository's quarantine.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "quarantined_at_least": {
+            "description": "Whether there may be more: a count is exact only where it is certain, which it never is for\nJSON-LD, where a skipped element counts as one.",
+            "type": "boolean"
+          },
+          "quarantined_records": {
+            "description": "The quarantine's records that hold them.",
             "format": "int64",
             "minimum": 0,
             "type": "integer"
@@ -983,7 +993,7 @@
             "type": "integer"
           },
           "skipped": {
-            "description": "The same count, by its older name.",
+            "description": "`quarantined`, by its older name.",
             "format": "int64",
             "minimum": 0,
             "type": "integer"
@@ -999,6 +1009,8 @@
           "quad_count",
           "repaired",
           "quarantined",
+          "quarantined_at_least",
+          "quarantined_records",
           "skipped",
           "elapsed_ms"
         ],

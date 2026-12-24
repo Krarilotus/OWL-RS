@@ -145,8 +145,8 @@ pub(crate) fn rewrite_query(
     access: Option<&GraphAccess>,
     stop: Option<&crate::Resources>,
 ) -> (GraphPattern, QlReport) {
-    let (search, variable, blank) = holds(pattern);
-    let open = (search || variable).then(|| opened(pattern));
+    let (search, outside, blanks) = holds(pattern);
+    let open = outside.then(|| opened(pattern));
     let open = open.unwrap_or_default();
     let mut rewriter = Rewriter {
         tbox,
@@ -168,7 +168,7 @@ pub(crate) fn rewrite_query(
     };
     // A blank node another node mentions is the variable it stands for, everywhere: only one
     // confined to its basic graph pattern, once [`gathered`], is existential (design §2).
-    let shared = blank.then(|| shared_blanks(pattern, &rewriter.open));
+    let shared = (blanks > 0).then(|| shared_blanks(pattern, &rewriter.open));
     let (shared, lowered) = shared.unwrap_or_default();
     let converted;
     let pattern = if shared.is_empty() && lowered.is_empty() {
@@ -546,7 +546,7 @@ impl Rewriter<'_> {
 
     /// A basic graph pattern, rewritten if the QL part of the schema adds to it.
     fn bgp(&mut self, patterns: &[TriplePattern], needed: &Needed, set: bool) -> GraphPattern {
-        let (mut cq, mut terms) = self.query(patterns, needed);
+        let (mut cq, mut terms, mut places) = self.query(patterns, needed);
         // A term the query uses as a predicate and never as a class, which the axioms can
         // make hold of an individual no statement names.
         let predicate = |t: u64| {
@@ -583,7 +583,7 @@ impl Rewriter<'_> {
         let reduced = self.reduce_universal_roles(&cq, patterns, set);
         let patterns = reduced.as_deref().unwrap_or(patterns);
         if reduced.is_some() {
-            (cq, terms) = self.query(patterns, needed);
+            (cq, terms, places) = self.query(patterns, needed);
         }
         let original = GraphPattern::Bgp {
             patterns: patterns.to_vec(),
@@ -629,6 +629,7 @@ impl Rewriter<'_> {
         // Names the new variables of each rewritten pattern apart.
         let names = Names {
             terms: &terms,
+            places: &places,
             pattern: self.report.patterns,
         };
         let union = |this: &Self, branches: &mut dyn Iterator<Item = &Branch>| {
@@ -1071,8 +1072,9 @@ impl Rewriter<'_> {
         }
     }
 
-    /// The pattern as a conjunctive query, and the term each of its variables stands for.
-    fn query(&self, patterns: &[TriplePattern], needed: &Needed) -> (Cq, Vec<TermPattern>) {
+    /// The pattern as a conjunctive query, the term each of its variables stands for, and its
+    /// triples' [`Places`].
+    fn query(&self, patterns: &[TriplePattern], needed: &Needed) -> (Cq, Vec<TermPattern>, Places) {
         // What a search takes, or could, stays as written, its blank nodes too: the rest of the
         // pattern names them as the variables they stand for.
         let stands = |t: &TermPattern| match t {
@@ -1081,13 +1083,15 @@ impl Rewriter<'_> {
         };
         let searched = |t: &TriplePattern| !plain(t) || self.open.contains(t);
         let searches = self.searches && patterns.iter().any(searched);
+        let taken = searches.then(|| search::taken(patterns));
+        let taken = taken.unwrap_or_else(|| (vec![false; patterns.len()], Vec::new()));
         let free = match searches {
-            true => free(patterns, &self.open),
+            true => free(patterns, &taken, &self.open),
             false => vec![true; patterns.len()],
         };
         let blank = |t: &TriplePattern| stands(&t.subject).or(stands(&t.object)).is_some();
         let ends = match searches && patterns.iter().any(blank) {
-            true => ends(patterns, &self.open),
+            true => ends(patterns, &taken, &self.open),
             false => Vec::new(),
         };
         let kept: HashSet<Variable> = (ends.into_iter())
@@ -1183,6 +1187,7 @@ impl Rewriter<'_> {
                 existential,
             },
             terms,
+            (free, taken.0),
         )
     }
 
@@ -1195,10 +1200,9 @@ impl Rewriter<'_> {
         cq: &Cq,
     ) -> GraphPattern {
         let merged = |v: u32| branch.merged.iter().find(|(m, _)| *m == v).map(|(_, t)| *t);
-        let free = free(patterns, &self.open);
-        let own = super::search::taken(patterns).0;
+        let (free, own) = names.places;
         let mut triples = Vec::new();
-        let mut unions = Vec::new();
+        let (mut beside, mut unions) = (Vec::new(), Vec::new());
         // Terms that must be individuals: no literal (`Part::Top`); and the predicates kept
         // as variables bound to a search vocabulary's IRI ([`stored`]).
         let mut individuals: Vec<Expression> = Vec::new();
@@ -1303,21 +1307,24 @@ impl Rewriter<'_> {
                             })
                             .collect(),
                     );
-                    unions.push(union);
+                    // One atom is joined to the others: written beside them, no plan is made only
+                    // to put it there. Not where a search reads the pattern it is written in.
+                    match union {
+                        GraphPattern::Bgp { patterns } if !self.searches => beside.extend(patterns),
+                        union => unions.push(union),
+                    }
                 }
             }
         }
-        let mut pattern = GraphPattern::join_all(
-            std::iter::once(GraphPattern::Bgp { patterns: triples })
-                .chain(unions)
-                .collect(),
+        triples.extend(beside);
+        let mut pattern = super::one_filter(
+            GraphPattern::join_all(
+                std::iter::once(GraphPattern::Bgp { patterns: triples })
+                    .chain(unions)
+                    .collect(),
+            ),
+            individuals,
         );
-        for expr in individuals {
-            pattern = GraphPattern::Filter {
-                expr,
-                inner: Box::new(pattern),
-            };
-        }
         // The variables the context reads that this branch made one with another term.
         for &(v, to) in &branch.merged {
             if cq.existential[v as usize] {
@@ -1440,10 +1447,14 @@ fn path_names(
     Some(())
 }
 
+/// Which triples of a pattern are [`free`], and which its searches take ([`search::taken`]).
+type Places = (Vec<bool>, Vec<bool>);
+
 /// How the variables of a rewritten pattern are written: the query's own, and made ones
 /// (`ql <pattern>.<n>`, also for the pattern's blank nodes, which the branches share).
 struct Names<'a> {
     terms: &'a [TermPattern],
+    places: &'a Places,
     pattern: usize,
 }
 
@@ -1461,8 +1472,32 @@ impl Names<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::one_filter;
     use super::UNSEEN;
     use nrese_engine::{TermId, TermKind};
+    use nrese_rdf::Variable;
+    use nrese_sparql_syntax::algebra::{Expression, GraphPattern};
+
+    /// Spec: ADR-0012, decision 1: a rewritten branch adds a level or two, not a level per
+    /// element, so its conditions are one filter over their balanced conjunction: four over a
+    /// pattern give `FILTER((?a && ?b) && (?c && ?d))` around it, and none give the pattern.
+    #[test]
+    fn a_branchs_conditions_are_one_filter_over_their_balanced_conjunction() {
+        let var = |name: &str| Expression::Variable(Variable::new_unchecked(name));
+        let and = |a, b| Expression::And(Box::new(a), Box::new(b));
+        let inner = GraphPattern::Bgp {
+            patterns: Vec::new(),
+        };
+        let four = ["a", "b", "c", "d"].map(var).to_vec();
+        assert_eq!(
+            one_filter(inner.clone(), four),
+            GraphPattern::Filter {
+                expr: and(and(var("a"), var("b")), and(var("c"), var("d"))),
+                inner: Box::new(inner.clone()),
+            }
+        );
+        assert_eq!(one_filter(inner.clone(), Vec::new()), inner);
+    }
 
     /// An unseen constant's id ([`super::Rewriter::unseen`]) is no term's: its tag (15) is
     /// no [`TermKind`], which reads as the default graph's tag, and it isn't the default

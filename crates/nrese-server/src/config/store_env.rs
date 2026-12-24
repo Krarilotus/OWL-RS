@@ -126,6 +126,7 @@ pub(super) fn parse_store_config(
         dl: parse_dl(source)?,
         // As found for the commands that only read (`main.rs`).
         format: nrese_store::StoreFormat::Raised,
+        rules_name_untagged: false, // set at the open too
         // The role is `replication.mode`'s, set at the open (`main.rs`).
         replica: false,
     })

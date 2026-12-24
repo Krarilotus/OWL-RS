@@ -72,7 +72,7 @@ class TestsRan(unittest.TestCase):
 
     def test_no_script_or_workflow_runs_rust_tests_past_it(self):
         # Spec: they go through scripts/cargo-guarded.sh, which counts, or this script; a build alone runs none, an
-        # echo may quote the call. benches/count/job.sh is still to change: then it goes from here.
+        # echo may quote the call.
         words = r"(?: +[+-]\S+(?: +[^-\s]\S*)??)*?"
         run = re.compile(rf"(?<!tests-ran\.sh )\bcargo{words}(?: +miri)?{words} +(?:t|test|nextest{words} +(?:r|run))(?![\w-])(?![^;&|]*--no-run)")
         for call in ("cargo test;", "(cargo test)", "$(cargo test)", 'bash -c "cargo test"', "cargo test|tee", 'cargo -p "$x" test', "cargo t", "cargo nextest --profile x r"):
@@ -80,4 +80,4 @@ class TestsRan(unittest.TestCase):
         past = [p.relative_to(isolation.ROOT).as_posix() for read in READS for p in isolation.ROOT.glob(read)
                 for line in p.read_text(encoding="utf-8").replace("\\\n", " ").splitlines() if not line.lstrip().startswith("#")
                 for m in run.finditer(line) if not re.search(r'echo "[^"]*$', line[:m.start()])]
-        self.assertEqual(past, ["benches/count/job.sh"], "SPEC counted")
+        self.assertEqual(past, [], "SPEC counted")
