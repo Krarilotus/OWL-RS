@@ -91,7 +91,10 @@ fn query(shape: &str, n: usize) -> String {
     if let Some(shape) = shape.strip_prefix("service in ") {
         let text = query(shape, n);
         let innermost = match shape.ends_with("-nested") {
-            true => text.trim_end_matches([' ', '}']).len(),
+            true => {
+                let opened = text.rfind('{').expect("the innermost braces");
+                opened + text[opened..].find('}').expect("their end")
+            }
             false => text.find("?s ?q ?o").expect("the first part"),
         };
         let (before, after) = text.split_at(innermost);
@@ -904,11 +907,17 @@ fn the_stack_figures_hold() -> Outcome {
         }
     }
     for shape in FEDERATED {
+        let levels = deepest_of(shape).2;
+        assert!(levels > 50, "{shape}: {levels} levels, so not nested");
         let (taken, thread) = (
             smallest(shape, "deepest")?,
             nrese_server::threads::QUERY_STACK,
         );
-        eprintln!("{shape}: {} KiB of {} KiB", kib(taken), kib(thread));
+        eprintln!(
+            "{shape}: {levels} levels, {} KiB of {} KiB",
+            kib(taken),
+            kib(thread)
+        );
         if taken > thread {
             over.push(format!(
                 "{shape}: {} KiB, over {} KiB",
