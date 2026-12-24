@@ -87,7 +87,8 @@ and, except on Windows, its number and the time of its last change, which renami
 they aren't, or the file can't be read again, the load goes on, and the record has no text; nor a
 line, but in Turtle and TriG, whose parser counts the lines itself. The lines before a part of a
 file of N-Triples or N-Quads are counted through its path: where that leads to another file by
-then, as when a directory's link is switched, the record has no line. It has its text only where an
+then, as when a directory's link is switched, the record has no line, and neither has the log or
+the error that ends a load: they give the byte. The record has its text only where an
 earlier bad statement of the file was read again before, which keeps the file open for the next
 ones. So it is on Windows with a file that is removed: open, it stays readable.
 
@@ -112,7 +113,7 @@ A record (`QuarantinedStatement`, one JSON line):
 |---|---|
 | `id` | `<load>.<file>.<offset>`: unique, the same whatever the threads did |
 | `load`, `file`, `line`, `column` | the load, the file as given, where the statement starts (from 1); in N-Triples and N-Quads a line ends in `\n`, `\r` or `\r\n` |
-| `reason` | the parser's message |
+| `reason` | the parser's message, after the byte it is about where the parser knows no line |
 | `format` | the file's format, as its extension |
 | `text` | the statement verbatim; none where the file was changed or gone before it was read back; `truncated` past `store.quarantine_text_bytes` (1 MiB), before a character that would pass it, `not_utf8` where its bytes aren't UTF-8 (then lossy) |
 | `context` | what was in effect: `@base`/`@prefix` lines (Turtle, TriG); the document type, where it declares entities, and the `rdf:RDF` start tag (RDF/XML); the document's `@context` (JSON-LD). An RDF/XML or JSON-LD one past `store.quarantine_text_bytes` is left out, as is any once the contexts of the load's records together would pass `store.quarantine_context_bytes` (256 MiB), and the record `truncated` |

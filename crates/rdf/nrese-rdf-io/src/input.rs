@@ -48,6 +48,10 @@ impl Before<'_> {
                 (line_ends(before, 0), last, chunk.first().copied())
             }
             Before::File(path, length) => {
+                // Asked before it is opened: a pipe in its place would wait.
+                if !std::fs::metadata(path)?.is_file() {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                }
                 let mut file = File::open(path)?.take(*length);
                 let mut buffer = vec![0_u8; COUNTED];
                 let (mut lines, mut last) = (0, 0);

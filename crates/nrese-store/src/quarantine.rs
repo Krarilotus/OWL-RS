@@ -1334,20 +1334,21 @@ impl Collector<'_> {
         let longest = self.quarantine.text_bound;
         let mut start = skipped.map_or(error.location().start, |s| s.span.start);
         let n = self.count.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        if let Some(run) = self.before_reading.lock().unwrap().as_mut() {
+            run(n);
+        }
+        let unplaced = FileVersion::unplaced(version, (source.format, &source.path), error);
+        let error = unplaced.as_ref().unwrap_or(error);
         if n < LOGGED {
             tracing::warn!(file = %source.path.display(), %error, "quarantined a statement");
         } else if n == LOGGED {
             tracing::warn!(file = %source.path.display(), "more statements quarantined; only counted from here");
         }
-        #[cfg(test)]
-        if let Some(run) = self.before_reading.lock().unwrap().as_mut() {
-            run(n);
-        }
         let mut lost = lost::count(source, version, error);
         let line = matches!(source.format, RdfFormat::NTriples | RdfFormat::NQuads);
-        // The lines before a part of such a file were counted in what its path led to.
-        let counted_there = || version.is_some_and(|version| version.at(&source.path));
-        let line_known = error.knows_lines() && (!line || counted_there());
+        // Counted here for a parser that knows no lines.
+        let count_lines = !line && !error.knows_lines();
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let length = skipped.map_or(0, |s| s.span.end.offset.saturating_sub(start.offset));
         // Taken out, and put back only where the file is still the one read.
@@ -1357,7 +1358,7 @@ impl Collector<'_> {
                 Some(open) => open,
                 None => (version.open(&source.path)?, TextPosition::default()),
             };
-            if !error.knows_lines() {
+            if count_lines {
                 move_to(&mut reader, &mut counted, start.offset).ok()?;
             }
             // A line is counted by its start, however little is kept of it.
@@ -1370,13 +1371,13 @@ impl Collector<'_> {
             if bytes.len() as u64 != read || !version.is(&reader) {
                 return None;
             }
-            if !error.knows_lines() {
+            if count_lines {
                 start = counted;
             }
             inner.sources.insert(file, (reader, counted));
             Some(bytes)
         });
-        let placed = line_known || !error.knows_lines() && bytes.is_some();
+        let placed = error.knows_lines() || count_lines && bytes.is_some();
         let (mut truncated, mut not_utf8) = (false, false);
         let text = bytes.map(|mut bytes| {
             if line {
