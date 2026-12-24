@@ -1677,6 +1677,44 @@ cap_gb = 2
 systems = ["oxigraph:plain"]
 home_turf = "oxigraph"
 
+# Reopening a store whose process was killed after 20,000 commits, by `SIGKILL`, with all of them in its log. Every process replays the
+# same log, as an open writes nothing. `reopen.proof`: perf_lab crash.rs.
+[[case]]
+name = "reopen-killed"
+area = "load"
+what = "a store of 600,000 statements whose process was killed after 20,000 commits of three: open it in a fresh process, which replays the log, and answer for the last person committed. The log ends whole: a crash in the middle of a write, which leaves a torn end, isn't in it"
+semantics = "none"
+data = "churn people=200000 changes=20000 delete=0"
+setup = ["--store", "{scratch}/store", "--load", "{data}", "--commits", "{data}.commits.ru", "--killed"]
+args = ["--store", "{scratch}/store", "--reopened", "--warmup", "0", "--runs", "1"]
+queries = "reopen-killed"
+repeat = 20
+metric = "cold_ms"
+check = { "reopen.proof" = "held", "reopen.replayed" = "expect.commits", "q.last.rows" = 1, "q.last.value" = "has dept49" }
+pinned = "q.last: the last person the generator commits, new19999, is in department 19,999 modulo 50"
+route = {}
+cap_gb = 4
+systems = []
+est_min = 3
+
+[[case]]
+name = "reopen-killed-rdfs"
+area = "load"
+what = "reopen-killed with an RDFS closure that each commit maintained, whose changes the log holds too: the answer needs an inferred type and an inferred link. Whether the inferences are current is asked after the open, as the server does, and timed apart (reopen.settle_ms); a rebuild fails the case"
+semantics = "rdfs"
+data = "churn people=200000 changes=20000 delete=0"
+setup = ["--store", "{scratch}/store", "--load", "{data}", "--reason", "rdfs", "--commits", "{data}.commits.ru", "--killed"]
+args = ["--store", "{scratch}/store", "--reason", "rdfs", "--reopened", "--warmup", "0", "--runs", "1"]
+queries = "reopen-killed-rdfs"
+repeat = 20
+metric = "cold_ms"
+check = { "reopen.proof" = "held", "reopen.replayed" = "expect.commits", "q.last.rows" = 1, "q.last.value" = "has dept49" }
+pinned = "q.last: the last person the generator commits, new19999, is in department 19,999 modulo 50"
+route = {}
+cap_gb = 4
+systems = []
+est_min = 3
+
 # --- query shapes and operators (one social network, 8 M statements) --------------------------
 
 [[case]]

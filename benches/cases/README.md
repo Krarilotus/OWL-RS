@@ -126,6 +126,11 @@ Paths in a perf-lab result: `reason.inferred`, `reason.rounds`, `reason.p50_ms`,
 - `disk.probe_p50_ms`: as many bytes as a commit logs, appended to a file and synced, after every 20th
   commit: the disk's own share. `disk.marker_write_ms`, `disk.marker_write_many_ms`: a small file
   replaced durably by the product's own steps, beside the store and in a directory of 10,000 files.
+- `reopen.proof`: with `--reopened`, `held` where the open replayed the log of a killed store: the store
+  holds what it held at the kill, a copy without the log is at an earlier revision
+  (`reopen.replayed`: how many commits lie between), the log's file is as long as before and no
+  checkpoint was written, and the inferences were current, not rebuilt. Else it names the points that failed.
+  `reopen.without_log_ms`: that copy's open, later in the same process, so warmer than the store's.
 - `log.answers`: a digest of a replayed log (`@cache-log`): every entry's rows and, of a one-row
   answer, its value. Both are reported anyway, so the check runs nothing more; the content of the
   longer answers is not in it.
