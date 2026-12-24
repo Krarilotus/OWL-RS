@@ -915,7 +915,7 @@ fn by_ontology_within(
             }
         }
     }
-    // Every name, an annotation's, the header's and OWL 2's own too: the rules alone may call
+    // Every name, the datatypes' and OWL 2's own too: the rules alone may call
     // one an individual, and copy what the data or the rules themselves say with it.
     let names = nrese_owl::profile::signature_within(ontology, &mut poll).ok()?;
     let own = (Vocabulary::IRIS.iter().map(|&(_, iri)| iri))
@@ -925,7 +925,6 @@ fn by_ontology_within(
     let own = own.filter_map(|iri| snapshot.lookup(NamedNodeRef::new_unchecked(iri).into()));
     let names = (names.names.into_iter().chain(names.datatypes))
         .chain(ontology.data.iris.keys().copied())
-        .chain(ontology.annotation_uses.iter().copied())
         .chain(own.map(TermId::raw));
     let mut names: Vec<u64> = poll.collect(names).ok()?;
     poll.sort(&mut names).ok()?;
