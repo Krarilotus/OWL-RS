@@ -3820,16 +3820,15 @@ impl<'a> Context<'a> {
         // Under a small LIMIT the first pattern's first rows may do: read alone, and the next only
         // where they don't. Only where the first morsel probes the other patterns:
         // its first rows then cost what they cost in it, and none is joined twice. (By three
-        // morsels, so that the patterns are large enough beside a head read for nothing. A third
-        // pattern meets the rows of the join before it: where these are many, it may be read whole
-        // once more.)
+        // morsels, so that the patterns are large enough beside a head read for nothing.)
         let probes = |i: &usize| self.index_join(3 * MIN_MORSEL, counts[*i]);
         let permutation = scans[first].permutation_for(join_var.as_ref());
         let first_vars = scans[first].vars();
         // And only where the pages of a query then still fit together: each is cut from the join of
         // another number of first rows, so the joins have to keep their order. They do where each
         // later pattern shares with those before it the one variable that the first is sorted by:
-        // a join sorts its rows by what it probes with.
+        // a probe sorts its rows by what it asks for. And each has to be probed for every page, as
+        // a scan may come in another order (`join_rest`).
         let sorted = sorted_columns(&scans[first], permutation, &first_vars);
         let by = (sorted.first().map(|&column| &first_vars[column]))
             .filter(|&v| Some(v) == join_var.as_ref());
@@ -3837,10 +3836,14 @@ impl<'a> Context<'a> {
             let known = |v: &&Variable| order[..at].iter().any(|&k| scans[k].vars().contains(v));
             by.is_some() && scans[order[at]].vars().iter().filter(known).eq(by)
         };
+        let in_order: Vec<bool> = match limit {
+            Some(_) => (0..order.len()).map(|at| at > 0 && in_order(at)).collect(),
+            None => Vec::new(),
+        };
         let head = limit
             .and_then(|limit| limit.checked_mul(HEAD_ROWS))
             .filter(|&rows| rows <= MAX_HEAD && order.len() > 1 && order.iter().all(probes))
-            .filter(|_| !self.as_written && (1..order.len()).all(in_order))
+            .filter(|_| !self.as_written && in_order[1..].iter().all(|&kept| kept))
             .map(|rows| rows.max(MIN_HEAD));
         // Whole too where equal names are expanded: an open read holds their merge.
         let classes = || self.snapshot.equality_classes().filter(|c| !c.is_empty());
@@ -3937,6 +3940,9 @@ impl<'a> Context<'a> {
                          from: usize,
                          offer: bool|
          -> NativeResult<Solutions> {
+            // Where each step shares the one variable of the first pattern, it has no more keys
+            // than that one gave rows, however many rows the joins before it made of them.
+            let first_rows = result.table.len();
             for (step, &next) in order.iter().enumerate().skip(from) {
                 let start = Instant::now();
                 let shared: Vec<Variable> = scans[next]
@@ -3944,7 +3950,12 @@ impl<'a> Context<'a> {
                     .into_iter()
                     .filter(|v| result.column(v).is_some())
                     .collect();
-                let probe = !shared.is_empty() && self.index_join(result.table.len(), counts[next]);
+                let rows = result.table.len();
+                let keys = match in_order.get(step) {
+                    Some(true) => rows.min(first_rows),
+                    _ => rows,
+                };
+                let probe = !shared.is_empty() && self.index_join(keys, counts[next]);
                 // A triple term between them: composed from the bound parts or taken apart
                 // into the pattern's (`triple_joins`).
                 let through = (!self.as_written && ranged[next].is_none())
