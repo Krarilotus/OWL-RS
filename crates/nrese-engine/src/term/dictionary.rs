@@ -360,6 +360,8 @@ pub struct Dictionary {
     /// Integer-derived literals (`xsd:int`, ...) are dictionary entries, not inline
     /// ([`TermKind::DerivedInteger`]): stores created before that kind keep them so.
     integers_in_dictionary: std::sync::atomic::AtomicBool,
+    /// Checkpoints say that the store is raised ([`crate::StoreFormat`]).
+    raised: std::sync::atomic::AtomicBool,
     /// Where the derived indexes are kept, and what of them was loaded and saved
     /// ([`super::derived`]).
     derived: Derived,
@@ -430,7 +432,7 @@ impl Dictionary {
     }
 
     /// Whether `term` may be interned, or the refusal, before anything of it is: as
-    /// [`check_held`] decides, against [`Self::triple_depth_limit`] and this dictionary's
+    /// `check_held` decides, against [`Self::triple_depth_limit`] and this dictionary's
     /// entries.
     pub fn check_term(&self, term: TermRef<'_>) -> Result<(), nrese_rdf::TermTooDeep> {
         check_held(term, self.triple_depth_limit(), || {
@@ -701,6 +703,16 @@ impl Dictionary {
             .store(yes, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Whether the store is raised ([`crate::StoreFormat`]), which its checkpoints say.
+    pub(crate) fn raised(&self) -> bool {
+        self.raised.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Sets it: when a store is opened, before anything is written.
+    pub(crate) fn set_raised(&self, yes: bool) {
+        self.raised.store(yes, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// The inline id of `term`, if it has one in this dictionary's encoding.
     pub(super) fn inline_id(&self, term: TermRef<'_>) -> Option<TermId> {
         match term {
@@ -841,7 +853,7 @@ impl Dictionary {
     /// Returns the id of `term`, adding it to the dictionary if needed. O(len(term)) amortised.
     ///
     /// Invariant: `term` nests within [`Self::triple_depth_limit`]; past it is the caller's
-    /// error, a panic before anything is held or interned ([`Self::assert_within_bound`]).
+    /// error, a panic before anything is held or interned (`Self::assert_within_bound`).
     pub fn intern(&self, term: TermRef<'_>) -> TermId {
         if let Some(id) = self.inline_id(term) {
             return id; // no lock needed
@@ -2553,7 +2565,9 @@ pub(super) fn decode_key(key: &[u8]) -> Term {
         TAG_TRIPLE => super::text_triple::decode(std::str::from_utf8(rest).unwrap_or_default()),
         _ => {
             let (datatype, lexical) = split_sep(rest);
-            Literal::new_typed_literal(lexical, NamedNode::new_unchecked(datatype)).into()
+            #[allow(clippy::disallowed_methods)] // a stored literal comes back as it was stored
+            let datatype = nrese_rdf::Datatype::stored(NamedNode::new_unchecked(datatype));
+            Literal::new_typed_literal(lexical, datatype).into()
         }
     }
 }
@@ -2783,6 +2797,7 @@ fn validate_key(key: &[u8]) -> EngineResult<()> {
 }
 
 mod reader_search;
+mod untagged;
 
 #[cfg(test)]
 #[path = "dictionary_lock_tests.rs"]
@@ -3313,47 +3328,49 @@ mod tests {
     #[test]
     fn views_expose_text_kind_language_and_datatype() {
         let dict = Dictionary::default();
-        let view = |term: TermRef<'_>| {
-            let id = dict.intern(term);
-            dict.with_view(id, |v| format!("{v:?}"))
+        let lang = |direction| TermView::LangString {
+            value: "Haus",
+            language: "de",
+            direction,
         };
-        assert_eq!(
-            view(NamedNodeRef::new_unchecked("http://e/a").into()).unwrap(),
-            "Iri(\"http://e/a\")"
-        );
-        assert_eq!(
-            view(BlankNodeRef::new_unchecked("b0").into()).unwrap(),
-            "BlankNode(\"b0\")"
-        );
-        assert_eq!(
-            view(LiteralRef::new_simple_literal("plain").into()).unwrap(),
-            "String(\"plain\")"
-        );
-        assert_eq!(
-            view(LiteralRef::new_language_tagged_literal_unchecked("Haus", "de").into()).unwrap(),
-            "LangString { value: \"Haus\", language: \"de\", direction: None }"
-        );
-        assert_eq!(
-            view(
-                LiteralRef::new_directional_language_tagged_literal_unchecked(
-                    "Haus",
-                    "de",
-                    nrese_rdf::BaseDirection::Rtl
-                )
-                .into()
-            )
-            .unwrap(),
-            "LangString { value: \"Haus\", language: \"de\", direction: Some(Rtl) }"
-        );
-        assert_eq!(
-            view(LiteralRef::new_typed_literal("01", xsd::INTEGER).into()).unwrap(),
-            "Typed { value: \"01\", datatype: \"http://www.w3.org/2001/XMLSchema#integer\" }"
-        );
+        let rtl = BaseDirection::Rtl;
+        let cases: [(TermRef<'_>, TermView<'_>); 6] = [
+            (
+                NamedNodeRef::new_unchecked("http://e/a").into(),
+                TermView::Iri("http://e/a"),
+            ),
+            (
+                BlankNodeRef::new_unchecked("b0").into(),
+                TermView::BlankNode("b0"),
+            ),
+            (
+                LiteralRef::new_simple_literal("plain").into(),
+                TermView::String("plain"),
+            ),
+            (
+                LiteralRef::new_language_tagged_literal_unchecked("Haus", "de").into(),
+                lang(None),
+            ),
+            (
+                LiteralRef::new_directional_language_tagged_literal_unchecked("Haus", "de", rtl)
+                    .into(),
+                lang(Some(rtl)),
+            ),
+            (
+                LiteralRef::new_typed_literal("01", xsd::INTEGER).into(),
+                TermView::Typed {
+                    value: "01",
+                    datatype: "http://www.w3.org/2001/XMLSchema#integer",
+                },
+            ),
+        ];
+        for (term, expected) in cases {
+            let seen = dict.with_view(dict.intern(term), |view| assert_eq!(view, expected));
+            assert!(seen.is_some(), "no view of {term}");
+        }
         // Inline ids carry their value; there is no dictionary text to view.
-        assert_eq!(
-            view(LiteralRef::new_typed_literal("7", xsd::INTEGER).into()),
-            None
-        );
+        let seven = dict.intern(LiteralRef::new_typed_literal("7", xsd::INTEGER).into());
+        assert_eq!(dict.with_view(seven, |_| ()), None);
         let id =
             dict.intern(LiteralRef::new_language_tagged_literal_unchecked("Haus", "de").into());
         assert_eq!(
@@ -3466,6 +3483,7 @@ mod tests {
         let intern = |dictionary: &Dictionary, range: std::ops::Range<usize>| {
             for lexical in &lexicals[range] {
                 let datatype = NamedNodeRef::new_unchecked(nrese_vector::DATATYPE);
+                let datatype = nrese_rdf::DatatypeRef::new(datatype).unwrap();
                 dictionary.intern(LiteralRef::new_typed_literal(lexical, datatype).into());
             }
         };
@@ -3630,7 +3648,10 @@ mod tests {
                 Triple::new(
                     iri("s"),
                     iri("p"),
-                    Literal::new_typed_literal("x".repeat(65_536), long(1024)),
+                    Literal::new_typed_literal(
+                        "x".repeat(65_536),
+                        nrese_rdf::Datatype::new(long(1024)).unwrap(),
+                    ),
                 )
                 .into(),
             ),

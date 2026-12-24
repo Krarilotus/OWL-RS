@@ -34,6 +34,16 @@ struct Uncalled {
     values: HashSet<u64>,
 }
 
+/// `inner`, a SERVICE block, asked for one row: where only the endpoint's word counts, that it
+/// answers or fails, not its data.
+pub(super) fn one_row(inner: &GraphPattern) -> GraphPattern {
+    GraphPattern::Slice {
+        inner: Box::new(inner.clone()),
+        start: 0,
+        length: Some(1),
+    }
+}
+
 impl Context<'_> {
     /// The join of `inputs`, some of them SERVICE clauses, in one pass however many there
     /// are. It is the join of the last SERVICE with the rest beside it, that rest the join
@@ -146,7 +156,12 @@ impl Context<'_> {
                 continue;
             }
             let (estimate, draws) = beside(s);
-            if let Some(search) = super::vectors::probing(inner, estimate, draws)? {
+            // Beside a text search the vector search goes after it: a hit's values are no
+            // seed for a search's group, whose outputs may stay unbound, and a search put in
+            // would run once per hit.
+            if let Some(search) = super::vectors::probing(inner, estimate, draws)?
+                && !(self.as_written && super::search::may_hold(&rest(s)))
+            {
                 start = Some((s, search, estimate));
                 break;
             }
@@ -270,6 +285,18 @@ impl Context<'_> {
                 )
                 .into());
             }
+            // Beside no rows its answer joins nothing, but its failure fails the query. Not in
+            // an EXISTS, which may stand where its value isn't asked for.
+            NamedNodePattern::NamedNode(endpoint)
+                if bound.is_some_and(|b| b.table.is_empty())
+                    && (silent || !self.in_exists.get()) =>
+            {
+                if !silent {
+                    let found = self.call_service(endpoint.as_str(), &one_row(inner), None)?;
+                    self.consumed(found);
+                }
+                return Ok((self.unit()?, None));
+            }
             NamedNodePattern::NamedNode(endpoint) => {
                 let found = self.call_silently(endpoint.as_str(), inner, bound, silent)?;
                 return Ok((found, None));
@@ -329,19 +356,25 @@ impl Context<'_> {
                 ordered: false,
             };
             let found = self.call_silently(endpoint.as_str(), inner, Some(&subset), silent)?;
-            // The endpoint's rows carry the endpoint, so they join to the rows that named it:
-            // its column, charged before it is made.
-            let found = if found.vars.contains(variable) {
-                found
-            } else {
-                let rows = found.table.len();
-                self.reshaped(found, rows.saturating_mul(8), |mut found| {
+            // The endpoint's rows carry the endpoint, so they join to the rows that named it, and
+            // to no other's: a row that names another is dropped. Its column, or the mask of the
+            // rows that stay, charged before it is made.
+            let rows = found.table.len();
+            let found = self.reshaped(found, rows.saturating_mul(8), |mut found| {
+                if let Some(column) = found.column(variable) {
+                    let mut columns = std::mem::take(&mut found.table).into_columns();
+                    let own = |&value: &u64| value == id || value == UNDEF;
+                    let own: Vec<bool> = columns[column].iter().map(own).collect();
+                    columns[column].fill(id);
+                    found.table = IdTable::from_columns(columns);
+                    found.table.retain_mask(&own);
+                } else {
                     found.table.push_column(vec![id; rows]);
                     found.vars.push(variable.clone());
-                    found.ordered = false;
-                    found
-                })?
-            };
+                }
+                found.ordered = false;
+                found
+            })?;
             all = Some(match all {
                 Some(all) => self.union(all, found)?,
                 None => found,
@@ -510,26 +543,30 @@ impl Scope {
     }
 
     fn of<'t>(&self, term: &'t Term) -> Cow<'t, Term> {
-        match term {
-            Term::BlankNode(b) => Cow::Owned(self.blank(b).into()),
-            Term::Triple(t) => Cow::Owned(Term::Triple(Box::new(self.triple(t)))),
-            Term::NamedNode(_) | Term::Literal(_) => Cow::Borrowed(term),
+        // The triples around the innermost term, outermost first.
+        let mut around = Vec::new();
+        let mut inner = term;
+        while let Term::Triple(triple) = inner {
+            around.push(&**triple);
+            inner = &triple.object;
         }
+        let mut renamed = match inner {
+            Term::BlankNode(b) => Cow::Owned(self.blank(b).into()),
+            inner => Cow::Borrowed(inner),
+        };
+        for triple in around.into_iter().rev() {
+            let subject = match &triple.subject {
+                NamedOrBlankNode::BlankNode(b) => self.blank(b).into(),
+                named @ NamedOrBlankNode::NamedNode(_) => named.clone(),
+            };
+            let object = renamed.into_owned();
+            renamed = Cow::Owned(Triple::new(subject, triple.predicate.clone(), object).into());
+        }
+        renamed
     }
 
     fn blank(&self, b: &BlankNode) -> BlankNode {
         BlankNode::new_unchecked(format!("r{:x}x{}", self.0, b.as_str()))
-    }
-
-    fn triple(&self, t: &Triple) -> Triple {
-        Triple {
-            subject: match &t.subject {
-                NamedOrBlankNode::BlankNode(b) => self.blank(b).into(),
-                named @ NamedOrBlankNode::NamedNode(_) => named.clone(),
-            },
-            predicate: t.predicate.clone(),
-            object: self.of(&t.object).into_owned(),
-        }
     }
 }
 

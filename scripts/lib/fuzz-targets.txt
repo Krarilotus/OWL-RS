@@ -2,7 +2,8 @@
 # (target `lib` for the unit tests), the filter the test's whole path, so it selects that test
 # (libtest and nextest match a substring). An optional ` memory_mib=N` gives a seed sweep's cap for
 # the target (else its --memory-mib). The one list: scripts/fuzz-campaign.sh (many seeds, hours),
-# the push tier of scripts/check.sh (a few seeds, for the crates a push changes) and
+# scripts/check.sh (push and quick: a few fixed seeds, for the crates a change touches; the nightly:
+# those for every crate, and ten new ones) and
 # scripts/seed-sweep.py (a range of seeds) read it, each through its one parser, scripts/lib/target_list.py
 # (the grammar and its refusals), and each first checks that every line selects a test its binary runs.
 # Add a line with the test; the suite's contract (benches/suite/tests/test_fuzz_targets.py) refuses a test
@@ -16,6 +17,9 @@
 # not run: nrese-store:it:ql_rewriting_tests::rewritten_answers_are_the_certain_answers_of_random_ql_cases - its stream is NRESE_QL_SEED's: the variable only widens it, as the nightly tier does
 # not run: nrese-store:it:ql_rewriting_tests::negation_and_exists_answer_as_the_chase - its stream is NRESE_QL_SEED's: the variable only widens it, as the nightly tier does
 # not run: nrese-shacl:it:change_differential::matrix - its rows are fixed: the variable only goes into the replay command it prints
+# not run: nrese-reasoner:lib:engine::maintain::tests::every_maintenance_plan_keeps_the_stack_over_graphs_in_either_order_of_names - its seeds are pinned: a new seed can show a rare old fault, which would stop an unrelated landing; sweeps draw new seeds with the variable
+# not run: nrese-reasoner:lib:tests::delta_equals_rematerialisation_over_cycles_in_either_order_of_names - its seeds are pinned: a new seed can show a rare old fault, which would stop an unrelated landing; sweeps draw new seeds with the variable
+# not run: nrese-store:lib:mutation::pipeline::prepare_tests::equivalence::history::the_seeded_replay_agrees_in_a_drawn_order_of_names - its seeds are pinned: a new seed can show a rare old fault, which would stop an unrelated landing; sweeps draw new seeds with the variable
 # not run: nrese-store:lib:mutation::pipeline::prepare_tests::equivalence::history::maintained_histories_equal_a_rebuild - its seeds are pinned: a new seed can show a rare old fault, which would stop an unrelated landing; new seeds are drawn in sweeps (NRESE_HISTORY_SEEDS)
 nrese-dl:bounds:fuzz::u1_is_a_model_when_clash_free_and_contains_l
 nrese-dl:classify:taxonomies_equal_brute_force
@@ -27,7 +31,9 @@ nrese-dl:tableau_fuzz:answers_agree_with_the_semantics memory_mib=8192
 nrese-dl:tableau_fuzz:ni_pattern_answers_agree_with_the_semantics memory_mib=8192
 nrese-engine:it:inferred_stack_tests::both_stacks_match_the_model_with_compaction
 nrese-engine:it:inferred_stack_tests::both_stacks_survive_checkpoints_and_reopening
+nrese-engine:it:inferred_stack_tests::a_column_read_of_random_stacks_has_the_rows_of_the_scan
 nrese-engine:lib:engine::snapshot::point_tests::a_point_read_answers_the_quads_a_pattern_read_answers
+nrese-engine:lib:index::model_tests::a_range_one_run_alone_holds_is_read_by_column
 nrese-engine:lib:index::model_tests::arbitrary_compaction_windows_preserve_contents
 nrese-engine:lib:index::model_tests::default_graph_versions_turn_into_quad_versions_at_a_named_graph
 nrese-engine:lib:index::model_tests::old_versions_are_unaffected_by_later_writes
@@ -41,6 +47,8 @@ nrese-reasoner:lib:graph_sets::tests::updates_equal_recomputation
 nrese-reasoner:lib:tests::a_merge_s_rewrites_answer_the_same_scanned_or_looked_up
 nrese-reasoner:lib:tests::a_named_only_key_over_representatives_answers_as_over_the_classes
 nrese-reasoner:lib:tests::batch_equals_naive_on_random_ontologies
+nrese-reasoner:lib:tests::commit_cost::a_declaration_lost_or_given_beside_changed_edges_keeps_a_transitive_property_closed
+nrese-reasoner:lib:tests::commit_cost::edges_deleted_and_inserted_at_once_keep_a_transitive_property_closed
 nrese-reasoner:lib:tests::delta_equality_equals_rematerialisation
 nrese-reasoner:lib:tests::delta_equals_rematerialisation_under_random_changes
 nrese-reasoner:lib:tests::every_profile_batch_equals_naive
@@ -92,11 +100,14 @@ nrese-sparql:it:native_differential_tests::updates_over_the_merged_default_graph
 nrese-sparql:it:native_differential_tests::updates_with_a_dataset_equal_the_reference
 nrese-sparql:it:result_cache_tests::answers_with_the_cache_equal_answers_without_it_over_random_commits
 nrese-sparql:it:result_cache_tests::serialised_answers_equal_fresh_ones_over_random_commits
+nrese-sparql:it:text_search_tests::searches_need_memory_in_proportion_to_their_matches_and_answers
+nrese-sparql:lib:native::matcher::tests::a_matcher_answers_as_the_library
 nrese-store:it:dl_oracle_tests::generated_cases_answer_as_the_dl_oracle
 nrese-store:it:equality_compact_tests::compact_equality_answers_as_replication_on_random_data
 nrese-store:it:equality_compact_tests::late_expansion_answers_as_early_expansion_and_replication
 nrese-store:it:mutation_pipeline_tests::owl2_rl_commits_keep_the_inferred_stack_exact
 nrese-store:it:ql_load_order_tests::a_ql_store_tells_the_same_in_every_load_order
+nrese-store:it:ql_pattern_tests::draws::random_groups_answer_as_their_status_says
 nrese-store:it:session_schedule_tests::replayed_schedules_match_atomic_commits_and_private_pending_writes
 nrese-store:lib:dl::query::cancellation_tests::a_kept_record_marks_a_pending_read_as_its_own_ontology_does
 nrese-store:lib:dl::query::cancellation_tests::the_mark_by_the_indexes_is_the_mark_of_the_whole_ontology_on_random_stores
@@ -104,3 +115,5 @@ nrese-store:lib:dl::query::cancellation_tests::the_mark_by_the_indexes_is_the_ma
 # are compared and 20 unresolved (an existing clash given a new member, on which the semantics page is
 # silent: not compared; the writers refuse all 20).
 nrese-store:lib:mutation::pipeline::prepare_tests::equivalence::prepared_writes_replay_seeded_histories_against_rematerialisation
+nrese-store:lib:order_of_names_tests::a_restricted_reader_reads_the_closure_of_its_own_graphs_in_either_order
+nrese-store:lib:order_of_names_tests::changes_under_the_rules_validate_alike_in_either_order

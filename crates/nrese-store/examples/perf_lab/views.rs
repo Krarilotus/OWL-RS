@@ -30,6 +30,22 @@ use nrese_store::{
 
 use crate::modes::percentiles;
 
+/// What `StoreService::settle` returns: an error where the maintenance failed, nothing in v1.5.0,
+/// over which the lab is built too.
+trait Settled {
+    fn ended(self) -> nrese_store::StoreResult<()>;
+}
+impl Settled for nrese_store::StoreResult<()> {
+    fn ended(self) -> nrese_store::StoreResult<()> {
+        self
+    }
+}
+impl Settled for () {
+    fn ended(self) -> nrese_store::StoreResult<()> {
+        Ok(())
+    }
+}
+
 /// Commits per level, while its views are held.
 const COMMITS: usize = 50;
 /// Acquisitions timed together (one takes well under a microsecond), and such samples.
@@ -177,7 +193,7 @@ pub fn measure(
     let mut tag = 0;
     // A fresh process may reopen a store an earlier one changed: its delta goes first.
     commit(SMALL.reset("r0"))?;
-    store.settle()?;
+    store.settle().ended()?;
     let (mut levels_json, mut all_ok) = (Vec::new(), true);
     for &held in levels {
         let base = format!("r{tag}");
@@ -264,7 +280,7 @@ pub fn measure(
         let revision = snapshot.revision();
         drop(snapshot);
         // What the views retain: the live bytes dropping them frees on this thread.
-        store.settle()?;
+        store.settle().ended()?;
         let retained = crate::bytes_freed_by(|| drop(views));
         let (a50, a99, amax) = percentiles(&mut acquire);
         let acquire_ns = format!("{:.1}, {:.1}, {:.1}", a50 * 1e6, a99 * 1e6, amax * 1e6);
@@ -331,7 +347,7 @@ fn staggered_views(
         rows,
     };
     commit(big.reset("b0"))?;
-    store.settle()?;
+    store.settle().ended()?;
     let (mut views, mut commits) = (Vec::with_capacity(count), Vec::with_capacity(count));
     for k in 0..count {
         views.push(store.read_snapshot(None)?);
@@ -349,7 +365,7 @@ fn staggered_views(
         && big.held_by(&current) == big.quads(&format!("b{count}"));
     let revisions: Vec<String> = views.iter().map(|v| v.revision().to_string()).collect();
     drop(current);
-    store.settle()?;
+    store.settle().ended()?;
     let freed: Vec<Option<i64>> = views
         .into_iter()
         .map(|view| crate::bytes_freed_by(|| drop(view)))

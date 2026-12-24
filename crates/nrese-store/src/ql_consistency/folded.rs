@@ -515,6 +515,7 @@ pub(super) fn into_ontology(folded: Folded) -> Ontology {
         qualified_data_max,
         rules_unread,
         list_cell_outside,
+        described_individuals,
         values,
         assertions: _,
     } = folded;
@@ -538,6 +539,7 @@ pub(super) fn into_ontology(folded: Folded) -> Ontology {
         qualified_data_max,
         rules_unread,
         list_cell_outside,
+        described_individuals,
         values,
         assertions: (),
     }

@@ -9,6 +9,7 @@ An assertion tagged `SPEC <tag>` states the behaviour its test is for.
 
 import datetime
 import json
+import os
 import time
 import unittest
 
@@ -28,6 +29,7 @@ case "$1" in
           cp "$2" "$FAKE/job-$n.toml"; echo gate-$n ;;
   cancel) echo "$2" >> "$FAKE/cancelled" ;;
   status | results)
+    [ -e "$FAKE/$1-$2.seq" ] || { echo "no job $2" >&2; exit 1; }
     seq="$FAKE/$1-$2.seq" calls="$FAKE/$1-$2.n"
     n=$(( $(cat "$calls" 2> /dev/null || echo 0) + 1 )); echo $n > "$calls"
     last=$(wc -l < "$seq"); [ "$n" -le "$last" ] || n=$last
@@ -41,19 +43,19 @@ case "$1" in
 esac
 """
 # Each kind of silence: no reply, a CLI error, an answer without a state, a call that takes a second.
-SILENCE = ['{"state": null}', "", "!error: the fleet's service is unreachable", '{"host": "office-pc"}', "~1"]
+SILENCE = ['{"state": null}', "", "!error: the fleet's service is unreachable", '{"host": "host-a"}', "~1"]
 # Silence without the wait: six of these in a row are more than the old six-call limit allowed.
 QUICK = SILENCE[1:4] * 2
 FAILING = {"code": 1, "steps": [{"name": "test", "code": 1, "seconds": 1}]}
 
 
 def state(name):
-    return json.dumps({"state": name, "host": "office-pc"})
+    return json.dumps({"state": name, "host": "host-a"})
 
 
 def pending(**fields):
     """A pending job's status, with FIELDS (expected_start, basis) as the fleet gives them."""
-    return json.dumps({"state": "pending", "host": None, "reason": "office-pc: needs 8.0 cores, 2.0 free", **fields})
+    return json.dumps({"state": "pending", "host": None, "reason": "host-a: needs 8.0 cores, 2.0 free", **fields})
 
 
 def expected(in_s):
@@ -80,7 +82,7 @@ class FleetFollow(push.Repo):
 
     def results(self, **record):
         """Job gate-1's results: a whole, passing record of it, changed by RECORD; their directory."""
-        self.job(1, "office-pc", "done", **record)
+        self.job(1, "host-a", "done", **record)
         return (self.fake / "results-gate-1").as_posix()
 
     def cancels(self):
@@ -99,7 +101,7 @@ class FleetFollow(push.Repo):
         self.play("status", state("running"), *SILENCE, *QUICK * 4, state("running"), state("done"))
         self.play("results", self.results())
         code, where, _, err = self.gate()
-        self.assertEqual((code, where, self.cancels()), (0, "fleet:gate-1@office-pc cpu=znver3", []),
+        self.assertEqual((code, where, self.cancels()), (0, "fleet:gate-1@host-a cpu=znver3", []),
                          f"SPEC silence-waited: a short silence ended the wait or cancelled the job\n{err}")
 
     def test_a_silence_that_reaches_the_cap_or_the_gates_limit_ends_with_one_cancel(self):
@@ -236,7 +238,7 @@ class FleetFollow(push.Repo):
         self.play("status", state("done"))
         self.play("results", "", "!error: the fleet's service is unreachable", self.results())
         code, where, _, err = self.gate()
-        self.assertEqual((code, where), (0, "fleet:gate-1@office-pc cpu=znver3"),
+        self.assertEqual((code, where), (0, "fleet:gate-1@host-a cpu=znver3"),
                          f"SPEC results-again: silent results ended the wait\n{err}")
         self.reset()
         (self.fake / "results-gate-1").mkdir()
@@ -253,8 +255,50 @@ class FleetFollow(push.Repo):
         self.play("status", state("pending"), "~5", state("pending"), state("running"), state("done"))
         self.play("results", self.results())
         code, where, _, err = self.gate()
-        self.assertEqual((code, where, self.cancels()), (0, "fleet:gate-1@office-pc cpu=znver3", []),
+        self.assertEqual((code, where, self.cancels()), (0, "fleet:gate-1@host-a cpu=znver3", []),
                          f"SPEC silence-start-window: the silence ran the start window out\n{err}")
+
+    def half_hour_polls(self):
+        """No limit set, and a poll of half an hour on the gate's own clock: its `sleep` moves SECONDS and
+        takes no time."""
+        clock = self.root / "clock.sh"
+        clock.write_text("sleep() { SECONDS=$((SECONDS + $1)); }\n", newline="\n")
+        self.env.pop("NRESE_GATE_START_S")
+        self.env.update(BASH_ENV=clock.as_posix(), NRESE_GATE_POLL_S="1800")
+
+    def test_a_push_gate_waits_four_hours_for_its_start_and_five_in_all_with_nothing_set(self):
+        """Spec (23 Dec 2026, a gate that waits in the fleet's queue isn't withdrawn after 180 s): with
+        neither limit set, a push gate that starts after three hours passes; one that never starts is
+        withdrawn at four hours, and one still running at five, each cancelled once."""
+        self.half_hour_polls()
+        for name, status, want in (
+                ("starts after three hours", [state("pending")] * 6 + [state("running"), state("done")], (0, 8, [])),
+                ("never starts", [state("pending")], (75, 9, ["gate-1"])),
+                ("never ends", [state("running")], (75, 10, ["gate-1"]))):
+            with self.subTest(name):
+                self.reset()
+                self.play("status", *status)
+                self.play("results", self.results())
+                code, _, _, err = self.gate()
+                self.assertEqual((code, self.calls("status"), self.cancels()), want, f"SPEC push-waits\n{err}")
+
+    @unittest.skipUnless(hasattr(os, "openpty"), "a terminal of its own needs POSIX")
+    def test_a_push_gate_at_a_terminal_gives_up_after_three_minutes_and_three_hours(self):
+        """Spec (as above): where the push writes to a terminal someone waits for it: one that never starts
+        is withdrawn at the first poll after 180 s, one that never ends at three hours."""
+        self.half_hour_polls()
+        for name, calls in (("pending", 2), ("running", 6)):
+            with self.subTest(name):
+                self.reset()
+                self.play("status", state(name))
+                shown, terminal = os.openpty()
+                try:
+                    code = self.gate(stderr=terminal)[0]
+                finally:
+                    os.close(terminal)
+                    os.close(shown)
+                self.assertEqual((code, self.calls("status"), self.cancels()), (75, calls, ["gate-1"]),
+                                 "SPEC push-waits: at a terminal")
 
     def test_a_start_the_fleet_expects_in_time_holds_the_window_open(self):
         """Spec (22 Nov, the gate's start window): a pending job the fleet expects to
@@ -268,7 +312,7 @@ class FleetFollow(push.Repo):
         self.play("status", *[f"+1 {pending(expected_start=at, basis=basis)}"] * 6, state("running"), state("done"))
         self.play("results", self.results())
         code, where, _, err = self.gate()
-        self.assertEqual((code, where, self.cancels()), (0, "fleet:gate-1@office-pc cpu=znver3", []),
+        self.assertEqual((code, where, self.cancels()), (0, "fleet:gate-1@host-a cpu=znver3", []),
                          f"SPEC start-window-expected: a start expected in time didn't hold the window open\n{err}")
         self.assertEqual(err.count(f"gate-1: expected start {at[11:16]} ({basis})"), 1, err)
 

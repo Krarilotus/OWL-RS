@@ -3,7 +3,7 @@
 //! Crashes are simulated at the file level: the engine is dropped (as a killed process
 //! would leave its files) and the files are then cut or damaged the way a crash would.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -14,7 +14,7 @@ use nrese_engine::{
 use nrese_rdf::vocab::xsd;
 use nrese_rdf::{GraphName, Literal, NamedNode, Quad};
 
-fn config() -> EngineConfig {
+pub(super) fn config() -> EngineConfig {
     EngineConfig {
         background_maintenance: false,
         durability: DurabilityConfig {
@@ -38,7 +38,7 @@ fn quad(n: u64) -> Quad {
     )
 }
 
-fn label(n: u64) -> Quad {
+pub(super) fn label(n: u64) -> Quad {
     Quad::new(
         NamedNode::new_unchecked(format!("http://example.com/s{n}")),
         NamedNode::new_unchecked("http://www.w3.org/2000/01/rdf-schema#label"),
@@ -47,7 +47,7 @@ fn label(n: u64) -> Quad {
     )
 }
 
-fn contents(engine: &Engine) -> HashSet<Quad> {
+pub(super) fn contents(engine: &Engine) -> HashSet<Quad> {
     let snapshot = engine.snapshot();
     snapshot
         .quads_for_pattern(&QuadPattern::all())
@@ -89,7 +89,7 @@ fn batches(range: std::ops::Range<u64>) -> Vec<(Vec<Quad>, Vec<Quad>)> {
         .collect()
 }
 
-fn segments(dir: &Path) -> Vec<PathBuf> {
+pub(super) fn segments(dir: &Path) -> Vec<PathBuf> {
     let mut paths: Vec<_> = fs::read_dir(dir.join("wal"))
         .unwrap()
         .map(|e| e.unwrap().path())
@@ -183,7 +183,7 @@ fn torn_tail_at_every_byte_recovers_the_previous_revision() {
 }
 
 /// Where each frame of a WAL segment starts, after its 8-byte magic.
-fn frame_starts(bytes: &[u8]) -> Vec<usize> {
+pub(super) fn frame_starts(bytes: &[u8]) -> Vec<usize> {
     let mut starts = Vec::new();
     let mut at = 8;
     while at + 8 <= bytes.len() {
@@ -794,6 +794,7 @@ fn background_checkpoints_bound_the_wal() {
     let config = EngineConfig {
         background_maintenance: true,
         durability: DurabilityConfig {
+            format: nrese_engine::StoreFormat::AsFound,
             wal_segment_bytes: 512,
             checkpoint_after_wal_bytes: 2048,
             sync: SyncPolicy::OsBuffered,
@@ -1079,6 +1080,63 @@ fn verify_on_open_refuses_a_damaged_checkpoint() {
         Err(EngineError::Corruption(_)) => {}
         other => panic!("expected corruption, got {other:?}"),
     }
+}
+
+/// Every file under `dir` with its bytes.
+fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut found = BTreeMap::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        match path.is_dir() {
+            true => found.extend(files(&path)),
+            false => drop(found.insert(path.clone(), fs::read(&path).unwrap())),
+        }
+    }
+    found
+}
+
+/// Spec (docs/spec/02-storage-and-transactions.md, recovery): a checkpoint whose header says
+/// another revision than its name is refused as damaged, the file named, the checkpoint and the
+/// log left as they are. Here the checkpoint is of revision 10 and the log holds 11 and 12. Taken
+/// at its word, a header that says 14 covers both of those commits, one that says 11 the first,
+/// and one that says 8 makes 9 the next.
+#[test]
+fn an_open_refuses_a_checkpoint_of_another_revision_than_its_name_says() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let engine = Engine::open(dir.path(), config()).unwrap();
+        commit_all(&engine, &batches(0..10));
+        engine.checkpoint().unwrap();
+        commit_all(&engine, &batches(10..12));
+    }
+    let name = "checkpoint-00000000000000000010.nck";
+    let checkpoint = dir.path().join(name);
+    let sound = fs::read(&checkpoint).unwrap();
+    assert_eq!(sound[8..16], 10u64.to_le_bytes(), "the header's revision");
+    let mut wrong = Vec::new();
+    for (bit, said) in [(4, 14u64), (1, 11), (2, 8)] {
+        let mut damaged = sound.clone();
+        damaged[8] ^= bit;
+        assert_eq!(damaged[8..16], said.to_le_bytes());
+        fs::write(&checkpoint, damaged).unwrap();
+        let before = files(dir.path());
+        match Engine::open(dir.path(), config()) {
+            Err(EngineError::Corruption(why)) if why.contains(name) => {}
+            Err(other) => wrong.push(format!("{said}: refused with {other}")),
+            Ok(engine) => wrong.push(format!(
+                "{said}: opened at revision {} with {} quads",
+                engine.stats().revision,
+                engine.stats().quads
+            )),
+        }
+        if files(dir.path()) != before {
+            wrong.push(format!("{said}: the open changed the directory"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    fs::write(&checkpoint, sound).unwrap();
+    let engine = Engine::open(dir.path(), config()).unwrap();
+    assert_eq!(engine.stats().revision, 12);
 }
 
 /// A running engine serves what it has checkpointed from the file, as after a restart: no
@@ -1416,7 +1474,10 @@ fn a_checkpoint_orders_equal_long_texts() {
     let text = "abcdefgh".repeat(32 << 10);
     let objects = [
         Literal::new_simple_literal(&text),
-        Literal::new_typed_literal(&text, NamedNode::new_unchecked("http://example.com/type")),
+        Literal::new_typed_literal(
+            &text,
+            nrese_rdf::Datatype::new(NamedNode::new_unchecked("http://example.com/type")).unwrap(),
+        ),
     ];
     let engine = Engine::open(dir.path(), config()).unwrap();
     let mut tx = engine.transaction();
@@ -1530,4 +1591,124 @@ fn the_asserted_identity_after_a_transaction_is_what_its_commit_publishes() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec (docs/spec/02-storage-and-transactions.md, recovery): a checkpoint of format 13 can have a
+/// section before its commit time, `bytes | their count u64`, said by bit 2 of its flags. An open
+/// skips it, whether it checks the file or not, and the next checkpoint has none. One longer than
+/// the file is damage. A flag this version doesn't know is one of a later format; in format 12, bit
+/// 2 is such a flag.
+#[test]
+fn a_section_of_a_later_version_is_skipped_and_an_unknown_flag_refused() {
+    const SECTION: u64 = 4;
+    let config = |verify_on_open: bool| {
+        let mut config = config();
+        config.durability.format = nrese_engine::StoreFormat::Raised;
+        config.durability.verify_on_open = verify_on_open;
+        config
+    };
+    let name = |revision: u64| format!("checkpoint-{revision:020}.nck");
+    let flags = |file: &[u8]| u64::from_le_bytes(file[16..24].try_into().unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(dir.path(), config(false)).unwrap();
+    commit_all(&engine, &batches(0..3));
+    let (revision, before) = (engine.checkpoint().unwrap(), contents(&engine));
+    let written = fs::read(dir.path().join(name(revision))).unwrap();
+    assert!(written.starts_with(b"NRESECKD") && !before.is_empty());
+    assert_eq!(flags(&written) & SECTION, 0);
+    let (body, time) = written[..written.len() - 4].split_at(written.len() - 12);
+    // The file with `flag` set and `section` put in with the count said.
+    let made = |magic: &[u8; 8], flag: u64, section: &[u8], count: u64| {
+        let mut file = [body, section, &count.to_le_bytes(), time].concat();
+        file[..8].copy_from_slice(magic);
+        file[16..24].copy_from_slice(&(flags(&written) | flag).to_le_bytes());
+        file.extend_from_slice(&crc32(&file).to_le_bytes());
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(name(revision)), file).unwrap();
+        dir
+    };
+    for verify in [false, true] {
+        for section in [&b""[..], b"a later section"] {
+            let dir = made(b"NRESECKD", SECTION, section, section.len() as u64);
+            let engine = Engine::open(dir.path(), config(verify)).unwrap();
+            assert_eq!(engine.stats().revision, revision);
+            assert!(contents(&engine) == before, "{verify}, {section:?}");
+            commit_all(&engine, &batches(3..4));
+            let next = engine.checkpoint().unwrap();
+            assert!(next > revision);
+            let next = fs::read(dir.path().join(name(next))).unwrap();
+            assert_eq!(flags(&next), flags(&written));
+        }
+        for count in [16, written.len() as u64, u64::MAX] {
+            let dir = made(b"NRESECKD", SECTION, b"a later section", count);
+            let error = Engine::open(dir.path(), config(verify)).unwrap_err();
+            assert!(
+                matches!(error, EngineError::Corruption(_)),
+                "{count}: {error}"
+            );
+        }
+        for (magic, flag) in [(b"NRESECKD", 8), (b"NRESECKC", SECTION)] {
+            let dir = made(magic, flag, b"", 0);
+            let error = Engine::open(dir.path(), config(verify)).unwrap_err();
+            assert!(
+                matches!(error, EngineError::UnsupportedFormat(_)),
+                "{flag}: {error}"
+            );
+        }
+    }
+}
+
+/// Spec (`Judge`): an open asks its caller with what it recovered. A "no" ends it, and so does a caller that
+/// keeps the snapshot, with an error; the directory is as it was, and the next open finds
+/// everything.
+#[test]
+fn an_open_its_caller_refuses_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let states = {
+        let engine = Engine::open(dir.path(), config()).unwrap();
+        commit_all(&engine, &batches(0..3))
+    };
+    let log = fs::read(&segments(dir.path())[0]).unwrap();
+    let mut kept = None;
+    for (keeps, answer) in [(false, false), (true, false), (true, true)] {
+        let mut asked = 0;
+        let mut judge = |held: &nrese_engine::Snapshot| {
+            asked += 1;
+            assert_eq!(held.revision(), 3);
+            kept = keeps.then(|| held.clone());
+            answer
+        };
+        let lock = nrese_engine::StoreLock::acquire(dir.path()).unwrap();
+        let opened = Engine::open_locked(dir.path(), lock, config(), Some(&mut judge));
+        let error = opened.expect_err("not opened");
+        assert_eq!(asked, 1);
+        assert_eq!(matches!(error, EngineError::Refused(_)), !answer, "{error}");
+        assert_eq!(fs::read(&segments(dir.path())[0]).unwrap(), log);
+    }
+    drop(kept);
+    let engine = Engine::open(dir.path(), config()).unwrap();
+    assert_eq!(contents(&engine), states[2]);
+}
+
+/// Spec (`Engine::open_locked`): an open that asks its caller doesn't cut the log back to a revision or a
+/// time, which it would do before it asks. The two together are refused, and nothing changes.
+#[test]
+fn a_question_and_a_cut_do_not_go_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let states = {
+        let engine = Engine::open(dir.path(), config()).unwrap();
+        commit_all(&engine, &batches(0..2))
+    };
+    for (revision, micros) in [(Some(1), None), (None, Some(0))] {
+        let mut config = config();
+        config.durability.recover_until = revision;
+        config.durability.recover_until_micros = micros;
+        let mut judge = |_: &nrese_engine::Snapshot| false;
+        let lock = nrese_engine::StoreLock::acquire(dir.path()).unwrap();
+        let opened = Engine::open_locked(dir.path(), lock, config, Some(&mut judge));
+        let error = opened.expect_err("not opened");
+        assert!(matches!(error, EngineError::Configuration(_)), "{error}");
+    }
+    let engine = Engine::open(dir.path(), config()).unwrap();
+    assert_eq!(contents(&engine), states[1]);
 }

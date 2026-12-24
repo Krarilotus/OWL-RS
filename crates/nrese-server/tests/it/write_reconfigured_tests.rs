@@ -242,7 +242,7 @@ async fn writes_stopped_by_reconfiguration_answer_service_unavailable() {
             ReasonerConfig::for_mode(ReasoningMode::Rdfs),
         )
         .expect("server state");
-        let app = nrese_server::build_app(state.clone());
+        let app = crate::support::build_app(state.clone());
 
         let seeded = send(
             &app,
@@ -450,7 +450,7 @@ async fn dl_inconsistent_write_cut_in_dl_gate_by_reconfiguration_answers_503() {
         ReasonerConfig::for_mode(ReasoningMode::Owl2Dl),
     )
     .expect("server state");
-    let app = nrese_server::build_app(state.clone());
+    let app = crate::support::build_app(state.clone());
 
     let seeded = send(
         &app,
@@ -595,7 +595,7 @@ async fn rule_violating_write_stopped_in_rejection_followup_by_reconfiguration_a
         ReasonerConfig::for_mode(ReasoningMode::Owl2Rl),
     )
     .expect("server state");
-    let app = nrese_server::build_app(state.clone());
+    let app = crate::support::build_app(state.clone());
 
     let seeded = send(
         &app,
@@ -688,7 +688,7 @@ async fn write_without_fired_stop_still_commits_before_reconfiguration_rebuild()
         ReasonerConfig::for_mode(ReasoningMode::Rdfs),
     )
     .expect("server state");
-    let app = nrese_server::build_app(state.clone());
+    let app = crate::support::build_app(state.clone());
 
     let seeded = send(
         &app,

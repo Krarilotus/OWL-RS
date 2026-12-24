@@ -38,7 +38,7 @@ pub struct Explanation {
 }
 
 /// The fact holds, and the search for its derivation reached one of its limits (`budget`
-/// inferred facts examined, or [`BRANCHES`] ordinary derivations kept of one fact, beside
+/// inferred facts examined, or `BRANCHES` ordinary derivations kept of one fact, beside
 /// any axiom candidate) without finding one: the fact may still have one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Exhausted {
@@ -419,6 +419,7 @@ mod tests {
                 body: vec![atom(facts[i - 1]), atom(facts[i - 2])],
                 guards: vec![],
                 head: Head::Facts(vec![atom(facts[i])]),
+                source: None,
             });
         }
         let explanation = explain_with(&base, &program, facts[100], 200)

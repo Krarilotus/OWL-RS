@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 
 use nrese_rdf::vocab::xsd;
-use nrese_rdf::{BaseDirection, BlankNode, Iri, Literal, NamedNode, Variable};
+use nrese_rdf::{BaseDirection, BlankNode, Datatype, Iri, Literal, NamedNode, Variable};
 
 use super::{ParseResult, Parser};
 use crate::term::REFUSED_TERM_BYTES;
@@ -386,7 +386,9 @@ impl<'a> Parser<'a> {
         let label = &self.text[start..end];
         self.pos = end;
         self.note_name(label);
-        if self.used_blank_nodes.contains(label) {
+        if self.used_blank_nodes.contains(label)
+            || self.outer_blank_nodes.iter().any(|l| l.contains(label))
+        {
             let label = excerpt(REFUSED_TERM_BYTES, |f| write!(f, "_:{label}"));
             return Err(self.error_at(
                 at,
@@ -489,7 +491,10 @@ impl<'a> Parser<'a> {
             return self.language_tag(value).map(Some);
         }
         if self.eat("^^") {
-            let datatype = self.iri()?;
+            self.ws();
+            let at = self.pos;
+            let datatype =
+                Datatype::new(self.iri()?).map_err(|error| self.error_at(at, error.to_string()))?;
             return Ok(Some(Literal::new_typed_literal(value, datatype)));
         }
         Ok(Some(Literal::new_simple_literal(value)))

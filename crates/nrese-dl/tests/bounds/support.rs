@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use nrese_dl::bounds::{self, Program, Slot};
 use nrese_owl::{Make, Normalised, Ontology, Statement, Term, TermKind, Terms};
-use nrese_rdf::{BlankNode, Literal, NamedNode, Term as RdfTerm, Triple as RdfTriple};
+use nrese_rdf::{
+    BlankNode, Datatype, DatatypeRef, Literal, NamedNode, Term as RdfTerm, Triple as RdfTriple,
+};
 use nrese_rdf_io::{RdfFormat, RdfParser};
 use nrese_reasoner::batch;
 use nrese_reasoner::eval::Schema;
@@ -136,7 +138,8 @@ impl Make for Table {
     }
 
     fn literal(&mut self, lexical: &str, datatype: &str) -> Term {
-        self.id(Literal::new_typed_literal(lexical, NamedNode::new_unchecked(datatype)).into())
+        let datatype = Datatype::new(NamedNode::new_unchecked(datatype)).unwrap();
+        self.id(Literal::new_typed_literal(lexical, datatype).into())
     }
 }
 
@@ -145,8 +148,8 @@ impl Vocabulary for Table {
         self.named(iri)
     }
 
-    fn literal(&mut self, lexical: &str, datatype: &str) -> u64 {
-        Make::literal(self, lexical, datatype)
+    fn literal(&mut self, lexical: &str, datatype: DatatypeRef<'_>) -> u64 {
+        self.id(Literal::new_typed_literal(lexical, datatype).into())
     }
 
     fn language_literal(&mut self, lexical: &str, language: &str) -> u64 {
@@ -242,6 +245,7 @@ pub fn reasoner_rules(program: &Program) -> Vec<ir::Rule> {
                 .map(|&(a, b)| ir::Guard::NotEqual(slot(a), slot(b)))
                 .collect(),
             head: ir::Head::Facts(r.head.iter().map(atom).collect()),
+            source: None,
         })
         .collect()
 }

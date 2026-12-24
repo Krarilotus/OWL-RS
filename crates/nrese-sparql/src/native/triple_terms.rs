@@ -275,22 +275,11 @@ impl Rewriter {
                     .iter()
                     .any(|v| extended.contains(v))
             });
-        let filtered =
-            |pattern: GraphPattern, conditions: Vec<Expression>| match Expression::balanced(
-                conditions,
-                Expression::And,
-            ) {
-                Some(expr) => GraphPattern::Filter {
-                    expr,
-                    inner: Box::new(pattern),
-                },
-                None => pattern,
-            };
-        pattern = filtered(pattern, early);
+        pattern = super::one_filter(pattern, early);
         for (variable, expression) in parts.extends {
             pattern = pattern.extend(variable, expression);
         }
-        filtered(pattern, late)
+        super::one_filter(pattern, late)
     }
 
     /// The conditions that make the term bound to `whole` match `pattern`.

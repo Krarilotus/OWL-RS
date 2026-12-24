@@ -1362,7 +1362,7 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
                 if shapes:
                     made.append(report_nt)
                 # The setup (a store on disk) runs once; each repeat is a fresh process opening it.
-                shell = clear + fresh + (script if index == 0 else "") + " ".join(f"'{c}'" for c in [*command, *reporting, *entry])
+                shell = clear + fresh + (script if index == 0 else "") + " ".join(f"'{c}'" for c in [*command, *reporting, *substitute(entry, data, scratch)])
                 code, _, err, w = container(name, case["cap_gb"], ["bash", "-c", shell], case.get("env"), timeout=timeout_s)
                 wall += w
                 path = SCRATCH / f"{case['name']}.json"

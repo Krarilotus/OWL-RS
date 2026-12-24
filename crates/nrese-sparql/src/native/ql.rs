@@ -13,6 +13,8 @@
 //! variables, the others existential. There an answer it misses can make an answer of the
 //! query wrong: its incompleteness makes the query's answers `unsound`.
 
+mod groups;
+
 use std::collections::HashSet;
 
 use nrese_engine::{GraphSelector, QuadPattern, ReadModel, Snapshot, TermId};
@@ -23,11 +25,18 @@ use nrese_owl::ql::{
 };
 use nrese_rdf::{Literal, NamedNode, Term, Variable};
 use nrese_sparql_syntax::algebra::{Expression, Function, GraphPattern};
+use nrese_sparql_syntax::internal;
 use nrese_sparql_syntax::term::{NamedNodePattern, TermPattern, TriplePattern};
 use nrese_sparql_syntax::visit::Node;
 
+use self::groups::{
+    as_bound, as_variables, ends, entered, free, holds, is_written, opened, plain, shared_blanks,
+};
+use super::{exists, pushdown, search};
 use crate::GraphAccess;
 use crate::ql::QlReport;
+
+pub(crate) use self::groups::gathered;
 
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 
@@ -86,14 +95,14 @@ struct Outer {
 
 impl Outer {
     /// The solutions of `patterns` joined.
-    fn of(patterns: &[&GraphPattern]) -> Self {
+    fn of(patterns: &[&GraphPattern], open: &HashSet<TriplePattern>) -> Self {
         let mut bound = HashSet::new();
         let mut certain = HashSet::new();
         for pattern in patterns {
             pattern.on_in_scope_variable(|v| {
                 bound.insert(v.clone());
             });
-            certain.extend(super::pushdown::certain(pattern));
+            certain.extend(super::pushdown::certain(&as_bound(pattern, open)));
         }
         let maybe = bound.difference(&certain).cloned().collect();
         Self { bound, maybe }
@@ -136,6 +145,9 @@ pub(crate) fn rewrite_query(
     access: Option<&GraphAccess>,
     stop: Option<&crate::Resources>,
 ) -> (GraphPattern, QlReport) {
+    let (search, outside, blanks) = holds(pattern);
+    let open = outside.then(|| opened(pattern));
+    let open = open.unwrap_or_default();
     let mut rewriter = Rewriter {
         tbox,
         snapshot,
@@ -145,11 +157,29 @@ pub(crate) fn rewrite_query(
         access,
         stop,
         unseen: std::cell::RefCell::new(Vec::new()),
+        named: HashSet::new(),
+        searches: search || !open.is_empty(),
+        open,
         report: QlReport::default(),
     };
     let needed = match needed {
         None => Needed::All,
         Some(vars) => Needed::Only(vars.into_iter().collect()),
+    };
+    // A blank node another node mentions is the variable it stands for, everywhere: only one
+    // confined to its basic graph pattern, once [`gathered`], is existential (design §2).
+    let shared = (blanks > 0).then(|| shared_blanks(pattern, &rewriter.open));
+    let (shared, lowered) = shared.unwrap_or_default();
+    let converted;
+    let pattern = if shared.is_empty() && lowered.is_empty() {
+        pattern
+    } else {
+        let mut copy = pattern.clone();
+        rewriter.named = shared.iter().map(internal::blank_variable).collect();
+        let both = shared.union(&lowered).cloned().collect();
+        as_variables(&mut copy, &both, &rewriter.open);
+        converted = copy;
+        &converted
     };
     let out = rewriter.walk(pattern, &needed, set);
     (out, rewriter.report)
@@ -171,6 +201,13 @@ struct Rewriter<'a> {
     /// The `k`-th has the id `UNSEEN - k`, which no [`TermId`] has (tag 15 is no kind:
     /// `an_unseen_constants_id_is_no_term_id`).
     unseen: std::cell::RefCell<Vec<Term>>,
+    /// The blank nodes that a path, or a pattern [`gathered`] can't reach, still shares: they
+    /// match stored terms only.
+    named: HashSet<Variable>,
+    /// Whether the query writes a search, or a value can make one of its triples a search's.
+    searches: bool,
+    /// What values from outside can make a search's, or no search's ([`opened`]).
+    open: HashSet<TriplePattern>,
     report: QlReport,
 }
 
@@ -191,6 +228,17 @@ impl Rewriter<'_> {
         use GraphPattern as P;
         let boxed = |p: GraphPattern| Box::new(p);
         // What the rewriting doesn't enter here may miss answers (design §7).
+        if !self.named.is_empty()
+            && matches!(pattern, P::Bgp { .. } | P::Path { .. })
+            && mentioned(pattern).iter().any(|v| self.named.contains(v))
+        {
+            self.report.completeness.incomplete(
+                "ql",
+                "a blank node that a property path or a second basic graph pattern shares must \
+                 match a stored term: matches that need an anonymous individual may be missing"
+                    .to_owned(),
+            );
+        }
         match pattern {
             P::Service { .. } => self.unread(Node::Pattern(pattern), "SERVICE"),
             P::Path { .. } => self.unread(Node::Pattern(pattern), "a property path"),
@@ -208,14 +256,20 @@ impl Rewriter<'_> {
             _ => {}
         }
         match pattern {
-            P::Bgp { patterns } => self.bgp(patterns, needed, set),
+            // A shared label is needed: the mention may be a search's blank node.
+            P::Bgp { patterns } => {
+                let needed = &needed.with(self.named.iter().cloned());
+                self.bgp(patterns, needed, set)
+            }
             // Each input needs what the others mention.
             P::Join { inputs } => {
                 let mentions: Vec<Vec<Variable>> = inputs.iter().map(mentioned).collect();
-                P::Join {
+                let one = inputs.iter().filter(|input| !is_written(input)).count() == 1;
+                let join = P::Join {
                     inputs: inputs
                         .iter()
                         .enumerate()
+                        .filter(|(_, input)| !is_written(input))
                         .map(|(i, input)| {
                             let others = mentions
                                 .iter()
@@ -225,7 +279,8 @@ impl Rewriter<'_> {
                             self.walk(input, &needed.with(others), set)
                         })
                         .collect(),
-                }
+                };
+                if one { P::join_all(vec![join]) } else { join }
             }
             P::LeftJoin {
                 left,
@@ -233,7 +288,7 @@ impl Rewriter<'_> {
                 expression,
             } => {
                 let condition: Vec<Variable> = expression.iter().flat_map(used).collect();
-                let outer = Outer::of(&[left, right]);
+                let outer = Outer::of(&[left, right], &self.open);
                 P::LeftJoin {
                     expression: expression
                         .as_ref()
@@ -255,7 +310,7 @@ impl Rewriter<'_> {
                 right: boxed(self.walk(right, &needed.with(mentioned(left)), set)),
             },
             P::Filter { expr, inner } => P::Filter {
-                expr: self.expression(expr, &Outer::of(&[inner]), Polarity::Positive),
+                expr: self.expression(expr, &Outer::of(&[inner], &self.open), Polarity::Positive),
                 inner: boxed(self.walk(inner, &needed.with(used(expr)), set)),
             },
             P::Union { inputs } => P::Union {
@@ -268,7 +323,7 @@ impl Rewriter<'_> {
                 bindings: bindings
                     .iter()
                     .map(|(variable, expression)| {
-                        let outer = Outer::of(&[inner]);
+                        let outer = Outer::of(&[inner], &self.open);
                         let expression = self.expression(expression, &outer, Polarity::Both);
                         (variable.clone(), expression)
                     })
@@ -295,12 +350,8 @@ impl Rewriter<'_> {
                     right: boxed(rewritten),
                 }
             }
-            // Another store's name for the default graph: read as the default graph is.
-            P::Graph {
-                name: NamedNodePattern::NamedNode(name),
-                inner,
-            } if crate::compat::names_default_graph(name.as_str()) => P::Graph {
-                name: NamedNodePattern::NamedNode(name.clone()),
+            P::Graph { name, inner } if entered(pattern) => P::Graph {
+                name: name.clone(),
                 inner: boxed(self.walk(inner, needed, set)),
             },
             P::OrderBy { inner, expression } => {
@@ -308,7 +359,7 @@ impl Rewriter<'_> {
                     .iter()
                     .flat_map(|e| used(e.expression()))
                     .collect();
-                let outer = Outer::of(&[inner]);
+                let outer = Outer::of(&[inner], &self.open);
                 let expression = expression
                     .iter()
                     .map(|key| {
@@ -455,9 +506,10 @@ impl Rewriter<'_> {
             let out = this.walk(pattern, &Needed::Only(correlated.clone()), true);
             // Where an outer solution leaves such a variable unbound, it is free inside and
             // could be an anonymous individual, which an answer variable can't.
-            if this.report.patterns > before
-                && let Some(v) = correlated.iter().find(|v| outer.maybe.contains(*v))
-            {
+            let unsure = correlated.iter().find(|v| outer.maybe.contains(*v));
+            if this.report.patterns == before && unsure.is_some() {
+                this.unread(Node::Pattern(pattern), "an EXISTS over an unbound variable");
+            } else if let Some(v) = unsure {
                 this.report.completeness.incomplete(
                     "ql",
                     format!(
@@ -494,7 +546,7 @@ impl Rewriter<'_> {
 
     /// A basic graph pattern, rewritten if the QL part of the schema adds to it.
     fn bgp(&mut self, patterns: &[TriplePattern], needed: &Needed, set: bool) -> GraphPattern {
-        let (mut cq, mut terms) = self.query(patterns, needed);
+        let (mut cq, mut terms, mut places) = self.query(patterns, needed);
         // A term the query uses as a predicate and never as a class, which the axioms can
         // make hold of an individual no statement names.
         let predicate = |t: u64| {
@@ -531,7 +583,7 @@ impl Rewriter<'_> {
         let reduced = self.reduce_universal_roles(&cq, patterns, set);
         let patterns = reduced.as_deref().unwrap_or(patterns);
         if reduced.is_some() {
-            (cq, terms) = self.query(patterns, needed);
+            (cq, terms, places) = self.query(patterns, needed);
         }
         let original = GraphPattern::Bgp {
             patterns: patterns.to_vec(),
@@ -577,6 +629,7 @@ impl Rewriter<'_> {
         // Names the new variables of each rewritten pattern apart.
         let names = Names {
             terms: &terms,
+            places: &places,
             pattern: self.report.patterns,
         };
         let union = |this: &Self, branches: &mut dyn Iterator<Item = &Branch>| {
@@ -603,7 +656,7 @@ impl Rewriter<'_> {
             .enumerate()
             .filter(|&(v, _)| !cq.existential[v])
             .filter_map(|(_, t)| match t {
-                TermPattern::Variable(v) => Some(v.clone()),
+                TermPattern::Variable(v) if needed.contains(v) => Some(v.clone()),
                 _ => None,
             })
             .collect();
@@ -911,10 +964,13 @@ impl Rewriter<'_> {
         // A seek per graph the reader lists, the default graph first. A listed graph is
         // checked against the exclusions alone: `allows` would scan the list again.
         let listed = |a: &GraphAccess| {
-            (a.default_graph && in_graph(GraphSelector::Exact(TermId::DEFAULT_GRAPH)))
-                || a.graphs.iter().any(|g| {
-                    let out = a.excluded.contains(g)
-                        || a.excluded_prefixes.iter().any(|p| g.starts_with(p));
+            (a.patterns.default_graph && in_graph(GraphSelector::Exact(TermId::DEFAULT_GRAPH)))
+                || a.patterns.graphs.iter().any(|g| {
+                    let out = a.patterns.excluded.contains(g)
+                        || a.patterns
+                            .excluded_prefixes
+                            .iter()
+                            .any(|p| g.starts_with(p));
                     !out && (self.snapshot)
                         .lookup(nrese_rdf::NamedNodeRef::new_unchecked(g).into())
                         .is_some_and(|g| in_graph(GraphSelector::Exact(g)))
@@ -923,7 +979,7 @@ impl Rewriter<'_> {
         match self.access {
             None => in_graph(GraphSelector::Any),
             Some(a) if listed(a) => true,
-            Some(a) if a.prefixes.is_empty() => false,
+            Some(a) if a.patterns.prefixes.is_empty() => false,
             // Graphs by prefix: each place scanned up to its first statement in one. A stopped
             // request stops the scan as "occurs", and the query then ends with its error.
             Some(a) => places.iter().any(|&p| {
@@ -932,7 +988,7 @@ impl Rewriter<'_> {
                     .quads_for_pattern_in(model, &pattern(p, GraphSelector::Any)))
                 .any(|q| {
                     self.stop.is_some_and(|s| s.check().is_err())
-                        || a.allows_id(self.snapshot, q.graph)
+                        || a.patterns.allows_id(self.snapshot, q.graph)
                 })
             }),
         }
@@ -1016,10 +1072,35 @@ impl Rewriter<'_> {
         }
     }
 
-    /// The pattern as a conjunctive query, and the term each of its variables stands for.
-    fn query(&self, patterns: &[TriplePattern], needed: &Needed) -> (Cq, Vec<TermPattern>) {
+    /// The pattern as a conjunctive query, the term each of its variables stands for, and its
+    /// triples' [`Places`].
+    fn query(&self, patterns: &[TriplePattern], needed: &Needed) -> (Cq, Vec<TermPattern>, Places) {
+        // What a search takes, or could, stays as written, its blank nodes too: the rest of the
+        // pattern names them as the variables they stand for.
+        let stands = |t: &TermPattern| match t {
+            TermPattern::BlankNode(b) => Some(internal::blank_variable(b)),
+            _ => None,
+        };
+        let searched = |t: &TriplePattern| !plain(t) || self.open.contains(t);
+        let searches = self.searches && patterns.iter().any(searched);
+        let taken = searches.then(|| search::taken(patterns));
+        let taken = taken.unwrap_or_else(|| (vec![false; patterns.len()], Vec::new()));
+        let free = match searches {
+            true => free(patterns, &taken, &self.open),
+            false => vec![true; patterns.len()],
+        };
+        let blank = |t: &TriplePattern| stands(&t.subject).or(stands(&t.object)).is_some();
+        let ends = match searches && patterns.iter().any(blank) {
+            true => ends(patterns, &taken, &self.open),
+            false => Vec::new(),
+        };
+        let kept: HashSet<Variable> = (ends.into_iter())
+            .filter_map(|(free, end)| stands(end).filter(|_| !free))
+            .collect();
         let mut terms: Vec<TermPattern> = Vec::new();
         let var = |t: &TermPattern, terms: &mut Vec<TermPattern>| -> u32 {
+            let kept = stands(t).filter(|v| kept.contains(v));
+            let t = &kept.map_or_else(|| t.clone(), Into::into);
             match terms.iter().position(|x| x == t) {
                 Some(at) => at as u32,
                 None => {
@@ -1044,16 +1125,14 @@ impl Rewriter<'_> {
                     TermPattern::Triple(_) => None,
                 }
             };
-            let s = term(&triple.subject, &mut terms);
-            let o = term(&triple.object, &mut terms);
+            let [s, o] = [&triple.subject, &triple.object]
+                .map(|end| free[n].then(|| term(end, &mut terms)).flatten());
             // `rdf:type` by its IRI: a store with no type statement has no id for it, and its
             // class atoms still read the schema (`⊤ ⊑ A`, no data).
             let typed = matches!(&triple.predicate,
                 NamedNodePattern::NamedNode(p) if p.as_str() == RDF_TYPE);
-            // A search the query writes is kept as written, whatever the schema says of its
-            // predicate (`search::names_search`).
             let predicate = match &triple.predicate {
-                NamedNodePattern::NamedNode(p) if super::search::names_search(p.as_str()) => None,
+                _ if !free[n] => None,
                 // A property with no dictionary id in this version: whether a hazard reaches
                 // it is the concern's, as for any other ([`Self::bgp`]).
                 NamedNodePattern::NamedNode(p) => Some(self.constant(Term::NamedNode(p.clone()))),
@@ -1065,7 +1144,9 @@ impl Rewriter<'_> {
                 _ => {
                     let mut vars = Vec::new();
                     for t in [&triple.subject, &triple.object] {
-                        if matches!(t, TermPattern::Variable(_) | TermPattern::BlankNode(_)) {
+                        // Not a blank node a search doesn't join on.
+                        let joins = |v| free[n] || kept.contains(&v);
+                        if matches!(t, TermPattern::Variable(_)) || stands(t).is_some_and(joins) {
                             vars.push(var(t, &mut terms));
                         }
                     }
@@ -1092,8 +1173,9 @@ impl Rewriter<'_> {
         let existential = terms
             .iter()
             .map(|t| match t {
+                // Confined to this pattern: a shared one is a variable by now (`shared_blanks`).
                 TermPattern::BlankNode(_) => true,
-                TermPattern::Variable(v) => !needed.contains(v),
+                TermPattern::Variable(v) => !needed.contains(v) && !kept.contains(v),
                 _ => false,
             })
             .collect();
@@ -1105,6 +1187,7 @@ impl Rewriter<'_> {
                 existential,
             },
             terms,
+            (free, taken.0),
         )
     }
 
@@ -1117,6 +1200,7 @@ impl Rewriter<'_> {
         cq: &Cq,
     ) -> GraphPattern {
         let merged = |v: u32| branch.merged.iter().find(|(m, _)| *m == v).map(|(_, t)| *t);
+        let (free, own) = names.places;
         let mut triples = Vec::new();
         let mut unions = Vec::new();
         // Terms that must be individuals: no literal (`Part::Top`); and the predicates kept
@@ -1148,12 +1232,16 @@ impl Rewriter<'_> {
                 Part::Atom(Atom::Other(n, _)) => {
                     // Kept as written, with the variables this branch made one replaced.
                     let replace = |t: &TermPattern| -> TermPattern {
-                        match names.terms.iter().position(|x| x == t) {
-                            Some(v) => match merged(v as u32) {
-                                Some(to) => self.term(to, names),
-                                None => names.term(v as u32),
-                            },
-                            None => t.clone(),
+                        let stands = |x: &TermPattern| {
+                            matches!((t, x),
+                            (TermPattern::BlankNode(b), TermPattern::Variable(v))
+                                if *v == internal::blank_variable(b))
+                        };
+                        let at = names.terms.iter().position(|x| x == t || stands(x));
+                        match at.map(|v| (v as u32, merged(v as u32))) {
+                            Some((_, Some(to))) => self.term(to, names),
+                            Some((v, None)) if free[*n] => names.term(v),
+                            _ => t.clone(),
                         }
                     };
                     let triple = &patterns[*n];
@@ -1183,6 +1271,15 @@ impl Rewriter<'_> {
                             }
                             (triple, None) => triples.push(triple),
                         },
+                        // An option no search takes stays a statement's, beside whatever search.
+                        NamedNodePattern::NamedNode(p)
+                            if !(free[*n] || own[*n] || search::names_call(p.as_str()))
+                                && !self.open.contains(&patterns[*n]) =>
+                        {
+                            let (triple, bound) = stored(triple, made);
+                            individuals.extend(bound);
+                            triples.push(triple);
+                        }
                         _ => triples.push(triple),
                     }
                 }
@@ -1214,17 +1311,14 @@ impl Rewriter<'_> {
                 }
             }
         }
-        let mut pattern = GraphPattern::join_all(
-            std::iter::once(GraphPattern::Bgp { patterns: triples })
-                .chain(unions)
-                .collect(),
+        let mut pattern = super::one_filter(
+            GraphPattern::join_all(
+                std::iter::once(GraphPattern::Bgp { patterns: triples })
+                    .chain(unions)
+                    .collect(),
+            ),
+            individuals,
         );
-        for expr in individuals {
-            pattern = GraphPattern::Filter {
-                expr,
-                inner: Box::new(pattern),
-            };
-        }
         // The variables the context reads that this branch made one with another term.
         for &(v, to) in &branch.merged {
             if cq.existential[v as usize] {
@@ -1347,10 +1441,14 @@ fn path_names(
     Some(())
 }
 
+/// Which triples of a pattern are [`free`], and which its searches take ([`search::taken`]).
+type Places = (Vec<bool>, Vec<bool>);
+
 /// How the variables of a rewritten pattern are written: the query's own, and made ones
 /// (`ql <pattern>.<n>`, also for the pattern's blank nodes, which the branches share).
 struct Names<'a> {
     terms: &'a [TermPattern],
+    places: &'a Places,
     pattern: usize,
 }
 
@@ -1368,8 +1466,32 @@ impl Names<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::one_filter;
     use super::UNSEEN;
     use nrese_engine::{TermId, TermKind};
+    use nrese_rdf::Variable;
+    use nrese_sparql_syntax::algebra::{Expression, GraphPattern};
+
+    /// Spec: ADR-0012, decision 1: a rewritten branch adds a level or two, not a level per
+    /// element, so its conditions are one filter over their balanced conjunction: four over a
+    /// pattern give `FILTER((?a && ?b) && (?c && ?d))` around it, and none give the pattern.
+    #[test]
+    fn a_branchs_conditions_are_one_filter_over_their_balanced_conjunction() {
+        let var = |name: &str| Expression::Variable(Variable::new_unchecked(name));
+        let and = |a, b| Expression::And(Box::new(a), Box::new(b));
+        let inner = GraphPattern::Bgp {
+            patterns: Vec::new(),
+        };
+        let four = ["a", "b", "c", "d"].map(var).to_vec();
+        assert_eq!(
+            one_filter(inner.clone(), four),
+            GraphPattern::Filter {
+                expr: and(and(var("a"), var("b")), and(var("c"), var("d"))),
+                inner: Box::new(inner.clone()),
+            }
+        );
+        assert_eq!(one_filter(inner.clone(), Vec::new()), inner);
+    }
 
     /// An unseen constant's id ([`super::Rewriter::unseen`]) is no term's: its tag (15) is
     /// no [`TermKind`], which reads as the default graph's tag, and it isn't the default

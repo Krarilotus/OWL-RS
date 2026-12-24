@@ -17,7 +17,7 @@
 //! binary searches run on the compressed data: first over the blocks' first keys, then
 //! inside one block.
 //!
-//! Palettes are a trade-off ([`IndexEncoding`]): on the office PC, DBpedia core's store is
+//! Palettes are a trade-off ([`IndexEncoding`]): on one benchmark host, DBpedia core's store is
 //! 3.3 % smaller (the index 8 %) and its queries 7 % slower (a dependent load per value in
 //! scans); Wikidata lexemes' store 8.6 % smaller, queries even. Off by default.
 //!
@@ -337,6 +337,24 @@ pub(crate) const HEADER_BYTES: usize = size_of::<Header>();
 const _: () = assert!(HEADER_BYTES == HEADER_BYTES_V5 + 4);
 /// What packed keys keep per block beside its data: its header and its first key.
 pub(crate) const BLOCK_META_BYTES: usize = HEADER_BYTES + size_of::<Key>();
+
+/// A column values are decoded into: a vector, or the room a charged one lends.
+/// Whoever hands one over has made its room.
+pub(crate) trait Column {
+    fn append(&mut self, values: impl ExactSizeIterator<Item = u64>);
+}
+
+impl Column for Vec<u64> {
+    fn append(&mut self, values: impl ExactSizeIterator<Item = u64>) {
+        self.extend(values);
+    }
+}
+
+impl Column for nrese_exec::Room<'_, u64> {
+    fn append(&mut self, values: impl ExactSizeIterator<Item = u64>) {
+        self.extend(values);
+    }
+}
 
 /// Arrays at least this long are packed in parallel.
 const PARALLEL_PACK: usize = 1 << 16;
@@ -1300,18 +1318,14 @@ impl PackedKeys {
     }
 
     /// Appends, for each of `positions`, the key component at that position of the keys
-    /// `start..end` to the matching vector of `out`: block by block, a column at a time.
+    /// `start..end` to the matching column of `out`: block by block, a column at a time.
     pub(crate) fn decode_columns(
         &self,
         start: usize,
         end: usize,
         positions: &[usize],
-        out: &mut [Vec<u64>],
+        out: &mut [impl Column],
     ) {
-        // Exactly: what a charged caller reserved for them ([`super::ColumnScan::decode`]).
-        for column in out.iter_mut() {
-            column.reserve_exact(end.saturating_sub(start));
-        }
         let mut i = start;
         while i < end {
             let block = i / BLOCK;
@@ -1325,14 +1339,14 @@ impl PackedKeys {
     }
 
     /// Appends component `c` of the keys `j0..j1` of `block` (indices within the block).
-    fn decode_column(&self, block: usize, j0: usize, j1: usize, c: usize, out: &mut Vec<u64>) {
+    fn decode_column(&self, block: usize, j0: usize, j1: usize, c: usize, out: &mut impl Column) {
         let header = &self.headers[block];
         let data = &self.data[header.offset as usize..];
         let (tw, pw) = (header.widths[2 * c], header.widths[2 * c + 1]);
         if header.palette(c) {
             let palette = &data[header.payload_min[c] as usize..];
             let mut bit = header.starts[2 * c + 1] as usize + j0 * pw as usize;
-            out.extend((j0..j1).map(|_| {
+            out.append((j0..j1).map(|_| {
                 let value = palette[read(data, bit, pw) as usize];
                 bit += pw as usize;
                 value
@@ -1345,7 +1359,7 @@ impl PackedKeys {
             header.starts[2 * c] as usize + j0 * tw as usize,
             header.starts[2 * c + 1] as usize + j0 * pw as usize,
         );
-        out.extend((j0..j1).map(|_| {
+        out.append((j0..j1).map(|_| {
             let value = ((tag_min + read(data, tag_bit, tw)) << TAG_SHIFT)
                 | (payload_min + read(data, payload_bit, pw));
             tag_bit += tw as usize;

@@ -9,7 +9,9 @@ use std::sync::Arc;
 use nrese_engine::vector::{DATATYPE, lexical};
 use nrese_engine::{Engine, EngineConfig, VectorQuery};
 use nrese_rdf::{GraphName, Literal, NamedNode, Quad, Term};
-use nrese_sparql::{GraphAccess, QueryOptions, QueryResults, SearchScope, evaluate_query};
+use nrese_sparql::{
+    GraphAccess, GraphPatterns, QueryOptions, QueryResults, SearchScope, evaluate_query,
+};
 use nrese_sparql_syntax::SparqlParser;
 
 const EX: &str = "http://example.com/";
@@ -38,7 +40,10 @@ impl Lcg {
 }
 
 fn literal(values: &[f32]) -> Literal {
-    Literal::new_typed_literal(lexical(values), NamedNode::new_unchecked(DATATYPE))
+    Literal::new_typed_literal(
+        lexical(values),
+        nrese_rdf::Datatype::new(NamedNode::new_unchecked(DATATYPE)).unwrap(),
+    )
 }
 
 /// `visible` items in the default graph; with `hidden`, as many again times three in graph
@@ -112,7 +117,10 @@ fn an_unreadable_graph_changes_no_vector_selection() {
     let reader = QueryOptions {
         search_scope: SearchScope::Reader,
         access: Some(Arc::new(GraphAccess {
-            default_graph: true,
+            patterns: GraphPatterns {
+                default_graph: true,
+                ..GraphPatterns::default()
+            },
             ..GraphAccess::default()
         })),
         ..QueryOptions::default()

@@ -44,7 +44,7 @@ impl ReadScope {
 
     /// The statements a read in this scope reads at most: the inferred ones too where it sees
     /// them, else the asserted ones only. Queries, statement reads and updates' `WHERE` clauses
-    /// take their model from here (`crate::support::Reading::of`).
+    /// take their model from here (`crate::scopes::resolve`).
     pub fn model(&self) -> nrese_engine::ReadModel {
         match self.sees_inferred() {
             true => nrese_engine::ReadModel::Materialised,
@@ -79,11 +79,31 @@ impl ReadScope {
     /// table that checks this boundary, [`EntryPoint`]). A reader of every graph is told
     /// everything; a reader of some, a memory refusal's kind and limit but not the bytes held
     /// and asked for, which a scan or a view of graphs it may not read can
-    /// size.
-    pub(crate) fn told<T>(&self, _entry: EntryPoint, result: StoreResult<T>) -> StoreResult<T> {
-        match result {
-            Err(error) if !self.reads_everything() => Err(error.without_amounts()),
-            result => result,
+    /// size: the limit `memory`, the request's envelope, is configured with. Asked for only
+    /// where the read failed: most reads have no other use for an envelope here.
+    pub(crate) fn told<T>(
+        &self,
+        _entry: EntryPoint,
+        memory: impl FnOnce() -> nrese_exec::Envelope,
+        result: StoreResult<T>,
+    ) -> StoreResult<T> {
+        result.map_err(|error| self.told_refusal(error, &memory()))
+    }
+
+    /// `error` as this requester may be told it, the projection of [`Self::told`]: a write's
+    /// admission refusals (the preflight's rebuild of the closure, the SHACL decision) and a
+    /// query's preparation take it too, since a decision over every graph is sized by those
+    /// it may not read. A refusal is told the limit `memory` is configured with
+    /// ([`nrese_exec::Budget::configured_limit`]), never which level refused.
+    pub(crate) fn told_refusal(
+        &self,
+        error: crate::StoreError,
+        memory: &nrese_exec::Envelope,
+    ) -> crate::StoreError {
+        if self.reads_everything() {
+            error
+        } else {
+            error.without_amounts(memory.configured_limit())
         }
     }
 }
@@ -162,7 +182,7 @@ impl WriteScope {
     /// Fails unless the write may change `graph`.
     pub(crate) fn check(&self, graph: &nrese_rdf::GraphName) -> StoreResult<()> {
         match self.access() {
-            Some(access) if !access.allows_graph(graph) => {
+            Some(access) if !access.patterns.allows_graph(graph) => {
                 Err(Refusal::Write(graph.clone()).into())
             }
             _ => Ok(()),

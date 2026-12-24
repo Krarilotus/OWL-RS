@@ -1,13 +1,11 @@
 use super::*;
+use crate::ontology_generator as generator;
 use crate::{DeltaPlanner, ReadScope, SparqlQueryRequest, UpdateContext};
 use nrese_engine::{QuadPattern, ReadModel, TermId, Transaction};
 use nrese_rdf::{GraphName, Quad};
 use nrese_rdf_io::{RdfFormat, RdfParser};
-use nrese_sparql::GraphAccess;
+use nrese_sparql::{GraphAccess, GraphPatterns};
 use std::collections::{BTreeMap, BTreeSet};
-
-#[path = "../../nrese-reasoner/src/tests/ontology_generator.rs"]
-mod generator;
 
 #[path = "prepare_fixed_edits.rs"]
 mod fixed;
@@ -65,9 +63,21 @@ enum Equality {
     Compact,
 }
 
-/// A store holding `edit` past the gates, its reasoner registered and its inferences rebuilt.
-fn fill(config: StoreConfig, edit: &Edit, reasoner: &Arc<ReasonerService>) -> Arc<StoreService> {
+/// A store that gave its first ids to `names`, holding `edit` past the gates, its reasoner
+/// registered and its inferences rebuilt. On disk the ids of `names` outlive a restart only if `edit`
+/// writes something: a commit that changes nothing isn't logged.
+fn fill(
+    config: StoreConfig,
+    names: &[nrese_rdf::Term],
+    edit: &Edit,
+    reasoner: &Arc<ReasonerService>,
+) -> Arc<StoreService> {
     let store = Arc::new(StoreService::new(config).unwrap());
+    let tx = store.engine().transaction();
+    for name in names {
+        tx.intern(name.as_ref());
+    }
+    drop(tx);
     drop(MutationPipeline::new(store.clone(), reasoner.clone()));
     let rules = reasoner.config().materialised_program().unwrap();
     follow(&store, edit, &rules);
@@ -303,7 +313,7 @@ fn replay_judged(
         false => Equality::Representatives,
     };
     let steps = edits.into_iter().map(|edit| (edit, true));
-    run_steps(&reasoner, equality, &setup, steps, |step| {
+    run_steps(&reasoner, equality, &[], &setup, steps, |step| {
         let Step { edit, accepted, .. } = *step;
         assert_eq!(accepted, [accepted[0]; 3], "the writers differ: {edit:?}");
         judge(edit, accepted, step.verdict);
@@ -329,10 +339,11 @@ struct Step<'a> {
 }
 
 /// `steps` through the three writers and the oracle, until `judge` says to stop. The reopened
-/// writer restarts before each step that says so.
+/// writer restarts before each step that says so. Every store gives its first ids to `names`.
 fn run_steps(
     reasoner: &Arc<ReasonerService>,
     equality: Equality,
+    names: &[nrese_rdf::Term],
     setup: &Edit,
     steps: impl IntoIterator<Item = (Edit, bool)>,
     mut judge: impl FnMut(&Step<'_>) -> bool,
@@ -350,12 +361,15 @@ fn run_steps(
         ..config.clone()
     };
     let rules = reasoner.config().materialised_program().unwrap();
-    let warm = MutationPipeline::new(fill(config.clone(), setup, reasoner), reasoner.clone())
-        .prepare_from_start();
+    let warm = MutationPipeline::new(
+        fill(config.clone(), names, setup, reasoner),
+        reasoner.clone(),
+    )
+    .prepare_from_start();
     ready(&warm);
-    let cold = fill(config.clone(), setup, reasoner);
-    let oracle = fill(config, setup, reasoner);
-    drop(fill(disk.clone(), setup, reasoner));
+    let cold = fill(config.clone(), names, setup, reasoner);
+    let oracle = fill(config, names, setup, reasoner);
+    drop(fill(disk.clone(), names, setup, reasoner));
     let worker = rayon::ThreadPoolBuilder::new()
         .num_threads(1)
         .build()
@@ -428,13 +442,15 @@ fn breaks_dl(store: &StoreService, edit: &Edit) -> bool {
 #[test]
 fn prepared_writes_replay_seeded_histories_against_rematerialisation() {
     for seed in [0, 4, 9] {
-        replay_history(generator::rng(0x2545_F491_4F6C_DD1D ^ seed));
+        let (setup, edits) = seeded_edits(seed);
+        replay(rl(), false, setup, edits, |_| {});
     }
 }
 
 /// A random ontology's statements, some of them set up, then four edits each inserting and removing
-/// some, replayed through the three writers against the settled verdict.
-fn replay_history(mut next: impl FnMut(usize) -> usize) {
+/// some.
+fn seeded_edits(seed: u64) -> (Edit, Vec<Edit>) {
+    let mut next = generator::rng(0x2545_F491_4F6C_DD1D ^ seed);
     let text = generator::random_ontology(&mut next).join(" .\n") + " .";
     let pool: Vec<_> = parse(&text);
     let mut active: BTreeSet<_> = (0..pool.len()).filter(|_| next(10) < 7).collect();
@@ -443,7 +459,7 @@ fn replay_history(mut next: impl FnMut(usize) -> usize) {
         ..Edit::default()
     };
     let edits = (0..4).map(|_| toggled(&pool, &mut active, &mut next));
-    replay(rl(), false, setup, edits, |_| {});
+    (setup, edits.collect())
 }
 
 /// An edit that removes some of `pool`'s `active` statements and inserts some of the others.
@@ -753,11 +769,14 @@ fn keeping_one_support_preserves_the_correct_graph_view() {
         for (graphs, expected) in [(None, true), (Some("g1"), false), (Some("g2"), true)] {
             let scope = ReadScope::of(graphs.map(|g| {
                 Arc::new(GraphAccess {
-                    graphs: vec![
-                        format!("http://example.org/{g}"),
-                        "http://example.org/gs".into(),
-                    ],
-                    default_graph: true,
+                    patterns: GraphPatterns {
+                        graphs: vec![
+                            format!("http://example.org/{g}"),
+                            "http://example.org/gs".into(),
+                        ],
+                        default_graph: true,
+                        ..GraphPatterns::default()
+                    },
                     inferred: true,
                     inferred_by_support: true,
                     ..GraphAccess::default()

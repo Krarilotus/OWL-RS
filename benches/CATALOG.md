@@ -42,7 +42,7 @@ reasoning work where known.
 
 Reasoning (same runs): LUBM 100 load and OWL 2 RL closure, NRESE 6.5 s, Nemo 411 s,
 nemo-sparq 127 s; OWL2Bench RL-1, NRESE 0.9 s, Nemo 31 min, owlrl past its limit; LUBM 1000,
-NRESE 82 s at a 21.7 GiB peak, nemo-sparq out of memory.
+NRESE 82 s at a 21.2 GiB peak, nemo-sparq out of memory.
 
 Rules of thumb from these: N-Triples take 100-190 B per statement on disk; NRESE's store
 about 56 B, its load about 100 B at peak (less under a bulk-load budget), its OWL 2 RL
@@ -178,7 +178,7 @@ Later goals, from QLever's other strengths (catalogue rows only; no work now):
 
 | Benchmark | Licence, redistribution | Data: disk / NRESE RAM | Setup | Runtime | Systems |
 |---|---|---|---|---|---|
-| LUBM | generator GPL-2.0; data generated | 1000: 24.7 GB N-Triples, 21.7 GiB peak, 5.3 GB store (measured) | 0 | 100: NRESE 6.5 s, Nemo 411 s; 1000: NRESE 82 s (measured) | NRESE, Nemo, owlrl, Jena, GraphDB, RDFox, RDF4J (RDFS) |
+| LUBM | generator GPL-2.0; data generated | 1000: 24.7 GB N-Triples, 21.2 GiB peak, 5.2 GiB store (measured) | 0 | 100: NRESE 6.5 s, Nemo 411 s; 1000: NRESE 82 s (measured) | NRESE, Nemo, owlrl, Jena, GraphDB, RDFox, RDF4J (RDFS) |
 | OWL2Bench | generator Apache-2.0, queries CC-BY-4.0 | RL-1: 7.7 MB, 1.0 GiB serving (measured, an anomaly, P2) | 0 | RL-1: NRESE 0.9 s, Nemo 31 min (measured) | as LUBM |
 | Real ontologies | as the basics mix | DBpedia core + ontology: 9.2 GB; closure est. 100-150 M statements, 15 GB peak | 1 | NRESE minutes; Nemo hours (est. from LUBM) | NRESE, Nemo, Jena, GraphDB, RDFox |
 | Claros, Reactome, UniProt | Claros: research data from RDFox's test sets, licence unstated (ask Oxford); Reactome CC-BY 4.0; UniProt CC-BY 4.0 | Claros: about 19 M facts in (reported); LE's closure is many times that: size it on a cluster first | 2 | Claros-L minutes; LE hours | NRESE, Nemo, VLog, RDFox, GraphDB |
@@ -230,25 +230,6 @@ Later goals, from QLever's other strengths (catalogue rows only; no work now):
 | Benchmark | Licence | Data | Setup | Runtime | Systems |
 |---|---|---|---|---|---|
 | ERA-SHACL | none stated in the repository (ERA's data terms); internal use only: ask the authors before publishing | 55 M statements: 8 GB N-Triples (est.), NRESE store 3 GB | 1.5 | minutes per engine for NRESE and RDF4J; pySHACL hours (reported scale) | NRESE, Jena, RDF4J, TopBraid SHACL, pySHACL |
-
-#### The gate's change validation
-
-[shacl-gate-cost](shacl-gate-cost/run.sh) times the enforcing mutation pipeline and its
-call into SHACL on OWL 2 RL with compact equality. Every case uses 100,000 conforming
-subjects and a `sh:targetSubjectsOf` shape with `sh:minCount 1`. After a warm-up it
-checks 20 unrelated inserts and 20 name inserts at the reference subject for admission
-and no new findings. Full SHACL validation checks the fixture before and after the writes.
-
-| Case | Purpose | Generated asserted data, excluding shapes | Memory | Time per tree |
-|---|---|---|---|---|
-| No equality class | Establish the cost floor of each write without an equality class | 200,000 statements | 92–157 MiB peak RSS | setup 0.1 s; a write 2.2–2.6 ms, the gate 2.0–2.2 ms |
-| 50,000 identities | Compare unrelated writes and writes into a class below the affected-focus bound | 249,999 statements | 112–183 MiB peak RSS | setup 0.2 s; an unrelated write 10.7–13.3 ms, the gate 6.4–8.8 ms; one name insert at the reference subject took about 11 min (the gate 24 ms) |
-| 150,000 identities | Measure writes into a class above the affected-focus bound | 349,999 statements | 167–229 MiB peak RSS | setup 0.2–0.5 s; an unrelated write 19.4–22.3 ms, the gate 6.2–7.9 ms |
-
-Measured on a Linux measure host (Sat 28 Nov 2026), in memory and on disk. Each build takes
-141–164 s, and a run of every case's unrelated writes on two trees, three processes per case,
-fits in about 10 min. Because the name insert takes minutes, the `controls` and `disk` cases
-time unrelated writes only; `disk` runs them on an on-disk store with the union default graph.
 
 ### 3.8 GeoSPARQL
 
@@ -643,6 +624,12 @@ the tableau). Pairs that hang are recorded in their case (`hangs`) and not run a
 | `lazy-text-order` | operator | none | none: NRESE's own column |  | the first STRSTARTS over 180 k people's names in a fresh process: the text order sorted then, every entry's key borrowed (O2's timing) |
 | `op-dates` | operator | none | qlever: plain, oxigraph: plain, jena: plain, virtuoso: plain |  | YEAR ranges, integer and dateTime comparisons as index ranges on inline literals |
 | `clients-lookups` | query | none | virtuoso: plain, qlever: plain, oxigraph: plain, jena: plain | Virtuoso | 32 concurrent clients doing point lookups for 20 s: throughput and p99 |
+| `shacl-gate-commit` | maintenance | none | none: NRESE's own column |  | a small commit with the SHACL commit gate off and on, on 20,000 people: 50 commits a process, each adding one string to a student, a note that no shape reads (unread.ru) or a nickname that one does (read.ru); with the gate on also under 150 shapes, 149 of them on classes without instances (the data's .active.ttl), and under 5 shapes on the same students (gate-5-people). The time is the median commit alone, its update's parsing included. On minus off is the whole gate, compiling the shapes at each commit included |
+| `shacl-gate-commit-10x` | maintenance | none | none: NRESE's own column |  | shacl-gate-commit's six rows on ten times the people, 200,000: whether the gate's cost follows the commit or the store, by each row against the same one there |
+| `shacl-gate-shapes-change` | maintenance | none | none: NRESE's own column |  | one commit that changes the shapes, with the SHACL commit gate off and on, on 20,000 people: a constraint added to the one of 1,000 active shapes that has instances (add-constraint), and the last active shape switched off beside 10,000 inactive ones on the same students (switch-off). A process makes one commit, its first, so the time is that commit alone, its update's parsing included. With the gate off the store still compiles the changed shapes once, so on minus off is the rest: compiling the shapes before the commit too, and validating; after switch-off no shape is active and nothing is validated, so there it is nearly the second compilation alone. The gate must use the new shapes afterwards: it refuses two notes on a student, which only the new constraint forbids, and lets a second advisor through, which only the shape switched off forbade |
+| `shacl-gate-refused` | maintenance | none | none: NRESE's own column |  | a commit that the SHACL commit gate refuses, timed, on 200,000 people: after 20 commits that it accepts, each a nickname, one gives a student a second advisor, whom nobody else has (refused.ru). One refusal a process; the commits before it are shacl-gate-commit-10x's row with the gate on, read.ru and one shape |
+| `shacl-gate-old-violation` | maintenance | none | none: NRESE's own column |  | a small commit with the SHACL commit gate off and on, on 200,000 people of whom one violated the shape before (a second advisor, loaded with the data): 20 commits a process, each a new membership of that student (touch-violator) or of another (touch-another), in a department that nobody else is in. All are accepted, since they introduce nothing. The two rows with the gate on differ by what the old violation costs a commit that touches it |
+| `shacl-gate-hard-shapes` | maintenance | none | none: NRESE's own column |  | commits whose reach the SHACL commit gate finds hard to bound, the gate on, on 200,000 people, 20 commits a process: a new student with an advisor and a department of their own (new-student), a student joining a group of 100, 10,000 or 150,000 (hub-100, hub-10000, hub-150000; the last is past the gate's limit of 100,000 affected nodes), a new subclass of the students' class (new-subclass), and a note that the shape ignores, under a closed shape (unread-20, gate-closed). The base of them all is the first row, that note under the open shape on the same data (unread-20 alone) |
 | `shacl-lubm` | service | none | jena: shacl, rdf4j: shacl |  | SHACL Core and SHACL-SPARQL over LUBM 10's asserted data |
 | `geo-within` | service | none | jena: geosparql, qlever: geosparql, virtuoso: geosparql |  | GeoSPARQL sfWithin over 1 M points in four squares |
 | `geo4` | geo | none | none: NRESE's own column |  | GeoSPARQL filters over four named graphs (1 M points, each in one graph; four squares in each): GRAPH <g>, GRAPH ?g, FROM two graphs, FROM with a join (the access paths of geo-within over several graphs) |

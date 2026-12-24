@@ -4,6 +4,11 @@ use super::*;
 use nrese_dl::limits::Deadline;
 use nrese_reasoner::rulesets::Ruleset;
 
+/// [`by_ontology_within`], never stopped.
+fn by_ontology(snapshot: &Snapshot, ontology: &Ontology) -> Option<String> {
+    by_ontology_within(snapshot, ontology, equal_terms(snapshot), &|| false).expect("never stops")
+}
+
 /// The check tier (`NRESE_CHECK_TIER`): `landing` (the default) or `nightly`.
 pub(crate) fn nightly() -> bool {
     match std::env::var("NRESE_CHECK_TIER").as_deref() {
@@ -1545,7 +1550,7 @@ fn a_punned_name_equal_to_another_is_marked_by_one_pass_over_the_ontology() {
     let right = |(marks, passes): &(Vec<String>, usize)| {
         *passes == 1
             && marks.len() == 1
-            && marks[0].starts_with("<urn:test:Dog> is a class or property name")
+            && marks[0].starts_with("<urn:test:Dog> is a class, datatype or property name")
     };
     assert!(
         reads.len() == 2 && reads.iter().all(right),

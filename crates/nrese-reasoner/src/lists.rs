@@ -136,10 +136,9 @@ impl ListVocabulary {
         (vocabulary != *self).then_some(vocabulary)
     }
 
-    pub(crate) fn is_list_predicate(&self, p: u64) -> bool {
+    /// The predicates of the axioms over a list: each one [`compile`] reads.
+    fn axioms(&self) -> [u64; 7] {
         [
-            self.first,
-            self.rest,
             self.property_chain_axiom,
             self.has_key,
             self.intersection_of,
@@ -148,7 +147,10 @@ impl ListVocabulary {
             self.members,
             self.distinct_members,
         ]
-        .contains(&p)
+    }
+
+    pub(crate) fn is_list_predicate(&self, p: u64) -> bool {
+        p == self.first || p == self.rest || self.axioms().contains(&p)
     }
 
     pub(crate) fn reads_predicate(&self, p: u64) -> bool {
@@ -185,17 +187,7 @@ impl ListVocabulary {
 
     pub(crate) fn leaves_out(&self, facts: &impl Facts) -> bool {
         let nil_is_cell = std::cell::OnceCell::new();
-        [
-            self.property_chain_axiom,
-            self.has_key,
-            self.intersection_of,
-            self.union_of,
-            self.one_of,
-            self.members,
-            self.distinct_members,
-        ]
-        .into_iter()
-        .any(|p| {
+        self.axioms().into_iter().any(|p| {
             facts.pairs(p).into_iter().any(|(_, head)| {
                 let nil_is_cell = *nil_is_cell.get_or_init(|| self.nil_is_cell(facts));
                 if !nil_is_cell && let Some(linear) = self.linear_list(facts, head) {
@@ -630,6 +622,7 @@ fn rule(name: &str, body: Vec<Atom>, guards: Vec<Guard>, head: Head) -> Rule {
         body,
         guards,
         head,
+        source: None,
     }
 }
 

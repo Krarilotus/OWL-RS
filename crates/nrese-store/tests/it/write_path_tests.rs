@@ -8,7 +8,7 @@ use std::sync::Arc;
 use nrese_engine::Transaction;
 use nrese_rdf::{GraphName, Literal, NamedNode, Quad, Triple};
 use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
-use nrese_sparql::GraphAccess;
+use nrese_sparql::{GraphAccess, GraphPatterns};
 use nrese_store::{
     DEFAULT_SHAPES_GRAPH, DeltaPlanner, GateSeverity, MutationCommand, MutationCommitReport,
     MutationError, MutationKind, MutationPipeline, MutationTicket, ReadScope, Requester, ShaclGate,
@@ -138,7 +138,10 @@ fn front_end_writes_go_through_every_gate() {
     let public_only = Requester::new(
         ReadScope::All,
         WriteScope::Graphs(Arc::new(GraphAccess {
-            prefixes: vec!["urn:g:public".to_owned()],
+            patterns: GraphPatterns {
+                prefixes: vec!["urn:g:public".to_owned()],
+                ..GraphPatterns::default()
+            },
             ..GraphAccess::default()
         })),
     );
@@ -274,6 +277,45 @@ fn ql_setting_has_one_decider() {
             }
         }
     }
+}
+
+/// `text` without its test modules, `#[cfg(test)] mod x { … }` at the margin.
+fn product(text: &str) -> String {
+    let mut lines = text.lines().peekable();
+    let mut kept = String::new();
+    while let Some(line) = lines.next() {
+        let module = |line: &&str| line.starts_with("mod ") && line.ends_with('{');
+        if line == "#[cfg(test)]" && lines.peek().is_some_and(module) {
+            lines.by_ref().find(|line| *line == "}");
+            continue;
+        }
+        kept.push_str(line);
+        kept.push('\n');
+    }
+    kept
+}
+
+/// The product builds a write path with `MutationPipeline::open`, which brings the inferences
+/// in line first. `MutationPipeline::new`, which doesn't, is called only by the catalogue's
+/// change of a repository's rules, twice: after the new inferences, or the old ones again,
+/// were made.
+#[test]
+fn only_a_change_of_rules_builds_a_pipeline_without_settling_the_inferences() {
+    let crates = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut calls = Vec::new();
+    for krate in ["nrese-store", "nrese-server"] {
+        let root = crates.join(krate);
+        let mut files = Vec::new();
+        sources(&root, &root.join("src"), &mut files);
+        for (name, text) in files {
+            let tests = name.ends_with("tests.rs") || name.contains("/tests/");
+            let count = product(&text).matches("MutationPipeline::new(").count();
+            if !tests && count > 0 {
+                calls.push((format!("{krate}/{name}"), count));
+            }
+        }
+    }
+    assert_eq!(calls, [("nrese-store/src/catalog.rs".to_owned(), 2)]);
 }
 
 /// The signature line of the function around line `at` of `lines`.
@@ -434,4 +476,52 @@ fn a_write_past_the_gates_outside_the_system_store_is_found() {
             "{name}"
         );
     }
+}
+
+/// Which statements and inferences a read sees is decided in one place, `scopes/`
+/// (docs/ARCHITECTURE.md §2.1): a rule repeated elsewhere is a route that can answer a reader
+/// from graphs another route withholds. This counts three spellings per file, against the uses
+/// known to choose a status, a refusal or a way to compute, whose list only gets shorter. It
+/// supports a review and doesn't replace one: a use swapped for another in the same file, or an
+/// accessor of another name, gets past it.
+#[test]
+fn what_a_read_sees_is_decided_in_scopes_alone() {
+    const LEFT: [(&str, &str, usize); 5] = [
+        (".inference_scope", "src/service.rs", 7),
+        // The access rules, which say it.
+        (".inferred_by_support", "src/access/mod.rs", 1),
+        (".inferred_by_support", "src/dl/query/mod.rs", 3),
+        (".inferred_by_support", "src/service.rs", 2),
+        // How a view of the store's closure is computed.
+        (".inferred_by_support", "src/support.rs", 1),
+    ];
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    sources(&root, &root.join("src"), &mut files);
+    assert!(files.len() > 50, "{} files", files.len());
+    let mut wrong = Vec::new();
+    for (name, text) in &files {
+        if name.starts_with("src/scopes/") || name.ends_with("_tests.rs") {
+            continue;
+        }
+        for asked in [".inference_scope", ".inferred_by_support", "Reading::of("] {
+            let ends = |rest: &str| !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_');
+            let found = text
+                .lines()
+                .map(|line| line.split("//").next().unwrap_or(""))
+                .flat_map(|code| {
+                    code.match_indices(asked)
+                        .filter(|(at, _)| asked.ends_with('(') || ends(&code[at + asked.len()..]))
+                })
+                .count();
+            let left = LEFT
+                .iter()
+                .find(|(what, file, _)| *what == asked && file == name)
+                .map_or(0, |(.., number)| *number);
+            if found != left {
+                wrong.push(format!("{name}: {asked} {found} times, {left} listed"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

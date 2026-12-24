@@ -27,6 +27,8 @@ pub use cache::{
     CachedOutput, OutputSlot, PinRequest, PinnedResult, ResultCache, ResultCacheStats,
 };
 pub use dataset::GraphAccess;
+mod graph_patterns;
+pub use graph_patterns::GraphPatterns;
 mod native;
 pub mod ql;
 pub mod query;
@@ -40,6 +42,7 @@ pub mod view;
 /// constraints).
 pub mod value {
     pub use crate::native::expr::compile_regex;
+    pub use crate::native::matcher::Matcher;
     pub use crate::native::value::{Value, canonical, compare, equals, lang_matches, order};
     /// The values of `SUM`, `AVG` and `GROUP_CONCAT` over a group's values.
     pub use crate::native::{average, group_concat, sum};
@@ -53,6 +56,7 @@ pub mod expression {
 }
 
 pub use completeness::{Completeness, Outside, Regime};
+pub use native::search::finds_literal;
 pub use native::typed_results::{AlignedSolutions, SolutionTable, TypedResults};
 pub use native::{ResultsFormat, geometry_literal};
 pub use nrese_exec::{BudgetExceeded, SharedBudget};

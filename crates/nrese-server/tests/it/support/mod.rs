@@ -6,8 +6,11 @@ use nrese_store::{StoreConfig, StoreService};
 use tower::util::ServiceExt;
 
 use nrese_server::policy::PolicyConfig;
-use nrese_server::{AppState, DeploymentPosture, build_app};
+use nrese_server::{AppState, DeploymentPosture};
 
+pub use described::{body_is_as_described, build_app};
+
+mod described;
 pub mod held_service;
 
 pub fn test_app() -> Result<axum::Router, Box<dyn std::error::Error>> {
@@ -68,13 +71,17 @@ pub fn test_state_with_store_config(
     Ok(test_state_with_store(store, policy, reasoner_config))
 }
 
-/// `store` as the server starts it: the inferred stack materialised for the configured
-/// ruleset (its axioms, for an empty store) unless it is current (nrese-server's main).
+/// `store` as the server starts it: the inferred stack materialised for the default
+/// repository's reasoning, which its stored settings may choose, else the configured one (its
+/// axioms, for an empty store), unless it is current (nrese-server's main).
 fn started(
     store: StoreService,
     reasoner_config: &ReasonerConfig,
 ) -> Result<StoreService, Box<dyn std::error::Error>> {
-    if let Some(program) = reasoner_config.materialised_program()
+    let default =
+        nrese_server::repositories::Effective::of_default(store.config(), reasoner_config)?;
+    let reasoner = default.reasoning.as_ref().unwrap_or(reasoner_config);
+    if let Some(program) = reasoner.materialised_program()
         && !store.reasoning_is_current(&program)
     {
         store.rematerialise(&program)?;

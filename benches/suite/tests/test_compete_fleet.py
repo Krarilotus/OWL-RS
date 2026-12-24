@@ -20,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "fast"))
 import isolation  # noqa: E402,F401
 import compete_fleet  # noqa: E402
 import fast  # noqa: E402
-from test_job_namespace import BASH  # noqa: E402
+from test_job_namespace import BASH  # noqa: E402  (Git's bash on Windows, not WSL's launcher)
 
 CASE = {"name": "mixed", "cap_gb": 4, "semantics": "none", "data": "gen:x", "tool": "tableau",
         "systems": ["oxigraph:plain", "jena:plain", "hermit:dl", "elk:el", "graphdb:plain", "qlever:rewritten"]}
@@ -165,7 +165,7 @@ class CompeteJobs(unittest.TestCase):
                 self.assertEqual(jobs, [])
                 self.assertEqual(not_run, reasons)
 
-    @unittest.skipUnless(shutil.which("bash"), "needs bash")
+    @unittest.skipUnless(BASH, "needs bash")
     def test_a_step_the_fleet_runs_again_forgets_the_images_its_stopped_run_pinned(self):
         # Spec 9: a step its host stopped runs again under the job's id. The images it built are gone or built anew.
         with tempfile.TemporaryDirectory() as tmp:

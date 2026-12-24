@@ -181,7 +181,7 @@ pub struct UpdateContext<'a> {
     /// The repository's namespaces: what a prefix an update uses without declaring it
     /// means (as for queries, [`crate::PreparedQuery::parse_with`]).
     pub(crate) namespaces: crate::NamespaceMap,
-    /// What a requester's `WHERE` clauses read ([`crate::support::Reading`], as its queries).
+    /// What a requester's `WHERE` clauses read ([`crate::scopes`], as its queries).
     pub(crate) supports: Arc<crate::support::Supports>,
     pub(crate) compilation: crate::support::Compilation,
 }
@@ -210,7 +210,7 @@ impl UpdateContext<'_> {
     /// The options of a SPARQL update for `requester` over the `using` dataset: what a
     /// write lowered to SPARQL Update's algebra runs [`nrese_sparql::apply_update`] with,
     /// the requester's graph access included, and what its `WHERE` clauses read: the data as
-    /// its queries read it, model and view (`crate::support::Reading::of`), its views
+    /// its queries read it, model and view (`crate::scopes::resolve`), its views
     /// charged to the request's envelope and stopped by its cancellation.
     pub fn update_options(
         &self,
@@ -229,13 +229,13 @@ impl UpdateContext<'_> {
         using: Option<nrese_sparql::QueryDatasetSpecification>,
         memory: &nrese_exec::Envelope,
     ) -> UpdateOptions {
-        let (read_model, read) = crate::support::Reading::of(
-            &self.supports,
-            self.compilation,
-            &requester.read,
+        let means = || crate::scopes::Means {
+            supports: &self.supports,
+            compilation: self.compilation,
             memory,
-            Some(self.cancellation),
-        );
+            cancellation: Some(self.cancellation),
+        };
+        let resolved = crate::scopes::resolve(means, &requester.read, None);
         UpdateOptions {
             using,
             resources: nrese_sparql::Resources {
@@ -248,8 +248,9 @@ impl UpdateContext<'_> {
             writable: requester.write.access().cloned(),
             geosparql_stated_only: self.geosparql_stated_only,
             search_scope: self.search_scope,
-            read_model,
-            read: read.map(|read| Arc::new(read) as Arc<dyn nrese_sparql::ReadSource>),
+            read_model: resolved.model,
+            read: (resolved.layer)
+                .map(|layer| Arc::new(layer) as Arc<dyn nrese_sparql::ReadSource>),
         }
     }
 }
@@ -315,6 +316,7 @@ pub(crate) fn apply_sparql_update<T: nrese_sparql::UpdateTarget>(
     // Its WHERE's memory refusal as its reader may be told it (`ReadScope::told`).
     requester.read.told(
         crate::EntryPoint::UpdateWhere,
+        || memory.clone(),
         apply_update_with_writes(tx, &update, &options, &context.memory).map_err(
             |error| match error {
                 nrese_sparql::UpdateError::Forbidden(graph) => crate::Refusal::Write(graph).into(),
@@ -352,7 +354,7 @@ fn check_writable(
     graphs.dedup();
     match graphs
         .into_iter()
-        .find(|&graph| !writable.allows_id(tx, graph))
+        .find(|&graph| !writable.patterns.allows_id(tx, graph))
     {
         None => Ok(()),
         Some(graph) => Err(crate::Refusal::Write(graph_name(tx, graph)).into()),
@@ -368,7 +370,7 @@ fn require_writable(
         return Ok(());
     };
     let graph = target.graph_name()?;
-    if writable.allows_graph(&graph) {
+    if writable.patterns.allows_graph(&graph) {
         Ok(())
     } else {
         Err(crate::Refusal::Write(graph).into())

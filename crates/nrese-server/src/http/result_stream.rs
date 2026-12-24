@@ -37,7 +37,7 @@
 use std::collections::VecDeque;
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -167,7 +167,12 @@ impl Outcome {
 /// before it publishes the first chunk, the first deadline claims it late; whichever comes
 /// first wins, so a chunk the client got is never followed by a cancellation for lateness.
 #[derive(Default)]
-struct Start(AtomicU8);
+struct Start {
+    state: AtomicU8,
+    /// Whether a later chunk couldn't go out: the client took none in time, or left. That is
+    /// the producer's error then, no fault of the server's.
+    unread: AtomicBool,
+}
 
 impl Start {
     const WAITING: u8 = 0;
@@ -175,12 +180,12 @@ impl Start {
     const LATE: u8 = 2;
 
     fn started(&self) -> bool {
-        self.0.load(Ordering::Acquire) == Self::STARTED
+        self.state.load(Ordering::Acquire) == Self::STARTED
     }
 
     /// The producer's claim: whether the stream has started (now or before).
     fn begin(&self) -> bool {
-        match self.0.compare_exchange(
+        match self.state.compare_exchange(
             Self::WAITING,
             Self::STARTED,
             Ordering::AcqRel,
@@ -193,7 +198,7 @@ impl Start {
 
     /// The first deadline's claim: whether nothing started before it.
     fn late(&self) -> bool {
-        self.0
+        self.state
             .compare_exchange(
                 Self::WAITING,
                 Self::LATE,
@@ -280,6 +285,9 @@ impl ChannelWriter {
         let room = self
             .runtime
             .block_on(tokio::time::timeout_at(until, self.sender.reserve()));
+        if !matches!(room, Ok(Ok(_))) {
+            self.start.unread.store(true, Ordering::Release);
+        }
         match room {
             Ok(Ok(permit)) => {
                 if !started && !self.start.begin() {
@@ -402,9 +410,10 @@ pub async fn stream_blocking(
         Pace::Stall { first, .. } => (first, false),
     };
     let watchdog = cancellation.clone();
+    let first_chunk = Arc::clone(&start);
     let watchdog = tokio::spawn(async move {
         tokio::time::sleep_until(deadline).await;
-        if total || start.late() {
+        if total || first_chunk.late() {
             watchdog.cancel();
         }
     })
@@ -431,6 +440,7 @@ pub async fn stream_blocking(
     struct State {
         receiver: mpsc::Receiver<Message>,
         first: Option<Frame<Bytes>>,
+        start: Arc<Start>,
         outcome: Arc<Outcome>,
         guard: CancelOnDrop,
         pace: Pace,
@@ -439,6 +449,7 @@ pub async fn stream_blocking(
     let state = State {
         receiver,
         first,
+        start,
         outcome,
         guard,
         pace,
@@ -455,7 +466,16 @@ pub async fn stream_blocking(
             // The producer is gone: a clean end only if it finished.
             Ok(None) => match state.outcome.take() {
                 Ok(()) => None,
-                Err(error) => Some((Err(io::Error::other(error.to_string())), None)),
+                Err(error) => {
+                    // What a 500 tells before the head, which no status can tell any more.
+                    if let ApiError::Internal(detail) = &error
+                        && !state.start.unread.load(Ordering::Acquire)
+                    {
+                        let detail = crate::error::logged(detail);
+                        tracing::error!(?detail, "an answer broke off after its head was sent");
+                    }
+                    Some((Err(io::Error::other(error.to_string())), None))
+                }
             },
             Err(_elapsed) => {
                 state.guard.0.cancel();
@@ -588,7 +608,7 @@ struct Holding {
     frames: VecDeque<Message>,
     left: u64,
     /// The bytes of `frames` charged to `envelope` beside the producer's work
-    /// ([`Envelope::charge_beside`]), released as they go out.
+    /// ([`nrese_exec::Budget::charge_beside`]), released as they go out.
     charged: usize,
     envelope: Envelope,
     /// When the client last took a frame (at first: when the answer was ready).

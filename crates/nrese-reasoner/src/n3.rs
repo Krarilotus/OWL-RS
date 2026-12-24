@@ -18,7 +18,7 @@
 use std::collections::HashMap;
 
 use nrese_rdf::vocab::xsd;
-use nrese_rdf::{BlankNode, GraphName, Literal, Term};
+use nrese_rdf::{BlankNode, DatatypeRef, GraphName, Literal, Term};
 use nrese_rdf_io::n3::{N3Parser, N3Quad, N3Term};
 
 use super::ir::{Atom, Guard, Head, ParseError, Rule, Term as IrTerm, Vocabulary};
@@ -201,6 +201,7 @@ impl Compiler {
             body: compiled,
             guards,
             head,
+            source: None,
         };
         if !rule.fits() {
             return Err(too_many_atoms());
@@ -306,7 +307,7 @@ fn formula<'a>(
 }
 
 /// A fact outside formulas, as ids.
-/// A user rule past the rule format ([`Rule::fits`]): a parse error.
+/// A rule past the rule format ([`Rule::fits`]): a parse error.
 pub(crate) fn too_many_atoms() -> String {
     format!(
         "more than {} atoms in a rule's premises or conclusion",
@@ -350,7 +351,10 @@ fn literal(literal: &Literal, vocabulary: &mut impl Vocabulary) -> Result<u64, S
     }
     Ok(match literal.language() {
         Some(language) => vocabulary.language_literal(literal.value(), language),
-        None => vocabulary.literal(literal.value(), literal.datatype().as_str()),
+        None => {
+            let datatype = DatatypeRef::new(literal.datatype()).map_err(|e| e.to_string())?;
+            vocabulary.literal(literal.value(), datatype)
+        }
     })
 }
 

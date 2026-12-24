@@ -96,7 +96,7 @@ fn construct_checks_rows_and_wide_templates_even_when_no_triple_is_emitted() {
             query_dataset(&query),
             query_base(&query),
         );
-        let (pattern, form, _, _) = native_pattern(&query, &options, &ctx).unwrap();
+        let (pattern, form, _, _) = native_pattern(&query, &options, &ctx, false).unwrap();
         let solutions = ctx
             .eval_root(&pattern, None)
             .map_err(QueryEvaluationError::from)
@@ -134,5 +134,49 @@ fn construct_checks_rows_and_wide_templates_even_when_no_triple_is_emitted() {
             "a cancelled expansion stays stopped"
         );
         assert_eq!(checks.get(), 3);
+    }
+}
+
+/// Spec: a query that is stopped does at most 1,024 more steps, however its work is shared out:
+/// two values, each looked up in 2,000 triple patterns, stopped at the tenth look.
+#[test]
+fn looks_stop_between_the_patterns_of_one_value() {
+    let engine = nrese_engine::Engine::new(Default::default()).unwrap();
+    let mut tx = engine.transaction();
+    let node = |local: String| nrese_rdf::NamedNode::new_unchecked(format!("urn:{local}"));
+    for i in 0..1000 {
+        let (s, p, o) = (node(format!("s{i}")), node("p".into()), node("o".into()));
+        tx.insert(nrese_rdf::Quad::new(s, p, o, nrese_rdf::GraphName::DefaultGraph).as_ref());
+    }
+    tx.commit().unwrap();
+    let snapshot = engine.snapshot();
+    let objects: Vec<String> = (0..2000).map(|i| format!("?o{i}")).collect();
+    let text = format!(
+        "SELECT ?x {{ VALUES ?x {{ <urn:s1> <urn:s2> }} MINUS {{ ?x <urn:p> {} }} }}",
+        objects.join(", ")
+    );
+    let query = (nrese_sparql_syntax::SparqlParser::new().parse_query(&text)).unwrap();
+    for (stop, looked) in [(false, 4000), (true, 1024)] {
+        let token = CancellationToken::new();
+        let looks = std::rc::Rc::new(Cell::new(0));
+        let (count, flag) = (std::rc::Rc::clone(&looks), token.clone());
+        CHECKPOINT.set(Some(Box::new(move || {
+            count.set(count.get() + 1);
+            if stop && count.get() == 10 {
+                flag.cancel();
+            }
+        })));
+        let options = QueryOptions {
+            resources: crate::Resources {
+                cancellation: Some(token),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let result = typed_results::evaluate(snapshot.clone(), &query, &options).map(drop);
+        CHECKPOINT.set(None);
+        assert_eq!(looks.get(), looked, "looks, stopped: {stop}");
+        let cancelled = matches!(result, Err(QueryEvaluationError::Cancelled));
+        assert_eq!(cancelled, stop, "{result:?}");
     }
 }

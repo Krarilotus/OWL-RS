@@ -274,7 +274,7 @@ async fn shacl_receipt_refusals_have_one_response_for_unreadable_causes() -> Tes
                 nrese_store::ReceiptKind::Marked(nrese_store::ShaclCause::Import)
             );
         }
-        let app = nrese_server::build_app(state);
+        let app = crate::support::build_app(state);
         let response = receipt_update(&app, &writer, "ex:a ex:p ex:o").await?;
         let status = response.status();
         let headers = response.headers().clone();
@@ -607,6 +607,149 @@ async fn unusable_stored_shapes_conflict_with_data_writes() -> TestResult {
         }
     }
     Ok(())
+}
+
+/// Control (the disclosure exception, docs/ops/http-api.md): a writer who may not read the
+/// shapes graph sends the same data write in two states its view can't tell apart, the
+/// stored shapes not compiling, and compiling with the write breaking one, and gets the same
+/// answer: status, headers and problem.
+#[tokio::test]
+async fn hidden_unusable_shapes_and_a_hidden_violation_are_answered_alike() -> TestResult {
+    let admin = format!("Bearer {}", token(&["nrese.admin"]));
+    let writer = format!("Bearer {}", token(&["writer"]));
+    let uri = format!(
+        "/api/v1/repositories/nrese/import?graph={}",
+        encode(SHAPES_GRAPH)
+    );
+    let unusable = "ex:NameShape a sh:PropertyShape ; sh:targetClass ex:Person ; sh:path \"bad\" .";
+    let mut answers = Vec::new();
+    for shapes in [unusable, NAMED_SHAPE] {
+        let app = restricted_shacl_app(false, None)?;
+        let setup = send(
+            &app,
+            Method::POST,
+            &uri,
+            &[("content-type", "text/turtle"), ("authorization", &admin)],
+            format!("{PREFIXES}{shapes}"),
+        )
+        .await?;
+        assert_eq!(
+            setup.status(),
+            StatusCode::OK,
+            "{}",
+            body_text(setup).await?
+        );
+        let response = send(
+            &app,
+            Method::POST,
+            "/dataset/update",
+            &[
+                ("content-type", "application/sparql-update"),
+                ("authorization", &writer),
+            ],
+            "PREFIX ex: <http://example.com/>
+             INSERT DATA { GRAPH ex:open { ex:bob a ex:Person } }",
+        )
+        .await?;
+        answers.push(answer_of_its_request(response).await?);
+    }
+    assert_eq!(answers[0], answers[1]);
+    let problem = &answers[0].2;
+    assert_eq!(
+        (answers[0].0, problem["type"].as_str()),
+        (
+            StatusCode::BAD_REQUEST,
+            Some("https://nrese.dev/problems/commit-reject")
+        ),
+        "{problem}"
+    );
+    Ok(())
+}
+
+/// Control: the preflight's rebuild of a stale RDFS closure, which infers
+/// from statements in a graph the writer may not read, refused at the process's memory
+/// limit, is answered alike to that writer and to an administrator: status, headers and
+/// problem, its advice included. The store is loaded and its inferences made without the
+/// limit; it is served under one far below any process's memory, and its closure made stale.
+#[tokio::test]
+async fn a_preflight_refusal_is_answered_alike_to_a_restricted_writer() -> TestResult {
+    let facts: String = (0..2_000)
+        .map(|i| format!("ex:s{i} ex:says ex:o{i} . "))
+        .collect();
+    let trig = format!(
+        "{PREFIXES}<http://example.com/secret> {{ {facts} }}
+         ex:open {{ ex:says <http://www.w3.org/2000/01/rdf-schema#subPropertyOf> ex:claims }}"
+    );
+    let policy = r#"default = "deny"
+inferred = "hidden"
+[[role]]
+name = "writer"
+read = ["http://example.com/open"]
+write = ["http://example.com/open"]"#;
+    let mut answers = Vec::new();
+    for roles in [&["nrese.admin"][..], &["writer"][..]] {
+        let dir = tempfile::tempdir()?;
+        let data = dir.path().join("data.trig");
+        std::fs::write(&data, &trig)?;
+        let at = dir.path().join("store");
+        let loaded = nrese_store::StoreService::new(StoreConfig::on_disk(&at))?;
+        loaded.bulk_load(&nrese_store::BulkLoadRequest {
+            files: vec![data],
+            replace: false,
+            graph: nrese_store::GraphTarget::DefaultGraph,
+            invalid: None,
+        })?;
+        loaded.rematerialise(nrese_reasoner::rulesets::Ruleset::Rdfs)?;
+        drop(loaded);
+        let store = nrese_store::StoreService::new(StoreConfig {
+            process_memory_bytes: nrese_store::ProcessMemory::Bytes(1 << 20),
+            ..StoreConfig::on_disk(&at)
+        })?;
+        let app = crate::support::test_app_with_store(
+            store.clone(),
+            policy_of(policy)?,
+            ReasonerConfig::for_mode(ReasoningMode::Rdfs),
+        )?;
+        store.invalidate_reasoning()?;
+        let authorization = format!("Bearer {}", token(roles));
+        let response = send(
+            &app,
+            Method::POST,
+            "/dataset/update",
+            &[
+                ("content-type", "application/sparql-update"),
+                ("authorization", &authorization),
+            ],
+            "PREFIX ex: <http://example.com/> INSERT DATA { GRAPH ex:open { ex:a ex:p ex:b } }",
+        )
+        .await?;
+        answers.push(answer_of_its_request(response).await?);
+    }
+    assert!(!answers[0].0.is_success(), "{answers:?}");
+    let detail = answers[0].2["detail"].as_str().unwrap_or_default();
+    assert!(detail.contains("memory limit"), "{answers:?}");
+    assert_eq!(answers[0], answers[1]);
+    Ok(())
+}
+
+/// What an answer tells of anything but its own request: its status, its headers but the
+/// date and the request's id, and its problem but that id.
+async fn answer_of_its_request(
+    response: Response,
+) -> Result<(StatusCode, Vec<(String, String)>, serde_json::Value), Box<dyn std::error::Error>> {
+    let status = response.status();
+    let headers = response
+        .headers()
+        .iter()
+        .filter(|(name, _)| !matches!(name.as_str(), "date" | "x-request-id"))
+        .map(|(name, value)| (name.to_string(), format!("{value:?}")))
+        .collect();
+    let mut problem: serde_json::Value = serde_json::from_str(&body_text(response).await?)?;
+    let id = problem
+        .as_object_mut()
+        .and_then(|problem| problem.remove("request_id"));
+    assert!(id.is_some(), "a problem names its request: {problem}");
+    Ok((status, headers, problem))
 }
 
 /// Spec (docs/ops/http-api.md): a reporting gate also refuses a data write

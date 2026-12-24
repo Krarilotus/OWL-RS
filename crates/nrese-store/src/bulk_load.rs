@@ -26,15 +26,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
-use nrese_engine::{BulkLoad, BulkMode, Engine, memory};
+use nrese_engine::{BulkLoad, BulkMode, Engine, ReadModel, memory};
 use nrese_rdf::{BlankNode, GraphName, NamedOrBlankNode, Quad, Term};
 use nrese_rdf_io::{RdfFormat, RdfParseError, RdfParser};
 use rayon::prelude::*;
 
 use crate::error::{StoreError, StoreResult};
 use crate::graph_store::GraphTarget;
-use crate::quarantine::{Collector, InvalidStatements, LoadFile, Quarantine, QuarantinedStatement};
+use crate::quarantine::{
+    Collector, FileVersion, InvalidStatements, LoadFile, Quarantine, QuarantinedStatement,
+};
 use crate::rdf_io::file_base_iri;
+use crate::repairs::{Repaired, Repairs};
 use crate::{Publication, RecordPublication, WriteEffect};
 
 /// Quads per interning batch: large enough to amortise the dictionary lock, small enough
@@ -73,8 +76,19 @@ pub struct BulkLoadReport {
     /// Asserted quads added and removed.
     pub inserted: u64,
     pub deleted: u64,
-    /// Statements quarantined for syntax errors ([`crate::quarantine`]).
+    /// Of the quads parsed, those that were the same as another one: of the files, or, adding
+    /// to a store, one it held.
+    pub merged: u64,
+    /// Asserted quads the store holds after the load: the others parsed and, adding to a
+    /// store, what it held.
+    pub quad_count: u64,
+    pub repaired: Repaired,
+    /// Statements lost to syntax errors, all that an element or statement skipped for one held
+    /// ([`crate::quarantine`]); `quarantined_at_least`: there may be more.
     pub quarantined: u64,
+    pub quarantined_at_least: bool,
+    /// The quarantine's records that hold them.
+    pub quarantined_records: u64,
     /// The load's id in the quarantine, if it quarantined any.
     pub load: Option<String>,
     /// The first of them in the files' order (at most [`crate::quarantine::EXAMPLES`]).
@@ -88,9 +102,17 @@ struct Skipping<'c, 'q> {
     collector: &'c Collector<'q>,
     /// The file's place in the load.
     file: usize,
+    /// The file as its parser opened it.
+    version: Option<FileVersion>,
 }
 
 impl Skipping<'_, '_> {
+    /// This for a parser that reads `file` and hasn't begun.
+    fn reading(self, file: Option<&File>) -> Self {
+        let version = file.and_then(|file| FileVersion::of(file.metadata()));
+        Self { version, ..self }
+    }
+
     /// `Ok` (quarantined) for a syntax error the parser reads on after, the error otherwise:
     /// skipping one that ends its document would load its first part as the whole. A triple
     /// term nested past the reader's limit is the bound's refusal, not a statement to skip.
@@ -100,7 +122,7 @@ impl Skipping<'_, '_> {
             RdfParseError::Syntax(syntax) if syntax.term_too_deep().is_some() => {
                 Err(RdfParseError::Syntax(syntax).into())
             }
-            RdfParseError::Syntax(syntax) => self.collector.add(self.file, &syntax),
+            RdfParseError::Syntax(syntax) => self.collector.add(self.file, self.version, &syntax),
             error => Err(error.into()),
         }
     }
@@ -114,6 +136,7 @@ pub struct LoadProgress {
     files_done: AtomicU64,
     files: AtomicU64,
     parsed: AtomicU64,
+    repaired: AtomicU64,
     cancelled: nrese_sparql::CancellationToken,
     latest: parking_lot::Mutex<Option<Arc<LoadCompletion>>>,
 }
@@ -130,6 +153,13 @@ pub(crate) struct LoadRun<'a> {
     publication: RecordPublication,
 }
 
+impl LoadRun<'_> {
+    /// The load's result, read against its record once, at its end.
+    pub(crate) fn told<T>(&self, result: StoreResult<T>) -> StoreResult<T> {
+        self.publication.told(result)
+    }
+}
+
 impl LoadProgress {
     pub(crate) fn begin(&self) -> LoadRun<'_> {
         let (answer, publication) = Publication::record();
@@ -138,6 +168,7 @@ impl LoadProgress {
             unchanged: parking_lot::Mutex::new(None),
         });
         *self.latest.lock() = Some(completion.clone());
+        self.repaired.store(0, Ordering::Relaxed);
         LoadRun {
             progress: self,
             completion,
@@ -165,6 +196,21 @@ impl LoadProgress {
                 run.publication.effect()
             })
     }
+
+    /// The latest load's repaired statements ([`BulkLoadReport::repaired`]), once the engine
+    /// answered it: what fails after that still tells them.
+    pub fn repaired(&self) -> u64 {
+        self.repaired.load(Ordering::Relaxed)
+    }
+
+    /// [`Self::repaired`] as a sentence after a space; nothing if there are none.
+    pub fn repaired_note(&self) -> String {
+        let count = self.repaired();
+        let told =
+            format!(" Language strings without a language tag read as plain strings: {count}.");
+        if count > 0 { told } else { String::new() }
+    }
+
     /// Files loaded, of how many.
     pub fn files(&self) -> (u64, u64) {
         (
@@ -219,7 +265,7 @@ pub(crate) fn bulk_load(
         true => BulkMode::Replace,
         false => BulkMode::Append,
     };
-    let mut load = engine.bulk_load(mode);
+    let mut load = engine.try_bulk_load(mode)?;
     load.note_publication(run.publication.note(receipt));
     #[cfg(test)]
     crate::service::hooks::run(&crate::service::hooks::BEFORE_LOAD_READS);
@@ -241,7 +287,8 @@ pub(crate) fn bulk_load(
             ),
         ),
     };
-    let mut parsed = 0;
+    let (mut parsed, mut quad_count) = (0, 0);
+    let repairs = Repairs::default();
     // Chunks are numbered in input order over all files, from 1 (the engine's own `add`
     // numbers chunk 0): new terms take their ids in the order they first occur.
     let mut next_chunk = 1;
@@ -253,10 +300,21 @@ pub(crate) fn bulk_load(
         if progress.is_cancelled() {
             return Err(StoreError::LoadCancelled);
         }
-        let skipping = collector
-            .as_ref()
-            .map(|collector| Skipping { collector, file });
-        let quads = source.load_into(&load, &mut next_chunk, &graph, &blank_nodes, skipping)?;
+        let skipping = collector.as_ref().map(|collector| Skipping {
+            collector,
+            file,
+            version: None,
+        });
+        let set = |parser| {
+            let name = source.path.display().to_string();
+            let parser = repairs.of(parser, request.replace, &name);
+            match skipping {
+                Some(_) => parser.recovering(),
+                None => parser,
+            }
+        };
+        let quads =
+            source.load_into(&load, &mut next_chunk, &graph, &blank_nodes, set, skipping)?;
         parsed += quads;
         progress.parsed.fetch_add(quads, Ordering::Relaxed);
         progress.files_done.fetch_add(1, Ordering::Relaxed);
@@ -278,6 +336,7 @@ pub(crate) fn bulk_load(
     let summary = prepared
         .and_then(|load| {
             let certificate = load.snapshot().certificate().cloned();
+            quad_count = load.snapshot().len_in(ReadModel::Asserted);
             load.adopt(certificate)
         })
         .map(|finished| finished.summary());
@@ -285,23 +344,22 @@ pub(crate) fn bulk_load(
     if !published && let Ok(summary) = &summary {
         *run.completion.unchanged.lock() = Some(summary.revision);
     }
+    let repaired = (published || summary.is_ok()).then(|| repairs.finish());
+    let repaired = repaired.unwrap_or_default();
+    progress.repaired.store(repaired.count, Ordering::Relaxed);
     memory::release_all();
     let summary = summary?;
     // A no-op load can still have a quarantine to record.
     let quarantined = collector
         .map(|collector| collector.commit(published))
         .transpose()
-        .map_err(|error| match published {
-            true => StoreError::LoadPublished {
-                revision: summary.revision,
-                reason: error,
-            },
-            false => StoreError::LoadQuarantineNotRecorded(error),
-        })?
+        .map_err(StoreError::LoadQuarantineNotRecorded)?
         .unwrap_or_default();
     if quarantined.count > 0 {
         tracing::warn!(
-            count = quarantined.count,
+            records = quarantined.count,
+            statements = quarantined.lost.0,
+            at_least = quarantined.lost.1,
             load = quarantined.load.as_deref().unwrap_or_default(),
             "the load quarantined statements it couldn't read"
         );
@@ -312,11 +370,36 @@ pub(crate) fn bulk_load(
         parsed,
         inserted: summary.inserted,
         deleted: summary.deleted,
-        quarantined: quarantined.count,
+        merged: match request.replace {
+            true => parsed - quad_count,
+            false => parsed - summary.inserted,
+        },
+        quad_count,
+        repaired,
+        quarantined: quarantined.lost.0,
+        quarantined_at_least: quarantined.lost.1,
+        quarantined_records: quarantined.count,
         load: quarantined.load,
         examples: quarantined.examples,
         elapsed: started.elapsed(),
     })
+}
+
+impl BulkLoadReport {
+    /// What the load lost, in words.
+    pub fn lost(&self) -> String {
+        let at_least = if self.quarantined_at_least {
+            "at least "
+        } else {
+            ""
+        };
+        format!(
+            "{at_least}{} statements could not be read, in {} quarantined records (load {})",
+            self.quarantined,
+            self.quarantined_records,
+            self.load.as_deref().unwrap_or_default()
+        )
+    }
 }
 
 struct Source<'a> {
@@ -339,20 +422,17 @@ impl<'a> Source<'a> {
         Ok(Self { path, format })
     }
 
-    /// Parses the file into `load`, its chunks numbered from `next_chunk` on (which moves
-    /// past them); returns the number of quads parsed.
+    /// Parses the file into `load` with a parser `set` up, its chunks numbered from
+    /// `next_chunk` on (which moves past them); returns the number of quads parsed.
     fn load_into(
         &self,
         load: &BulkLoad<'_>,
         next_chunk: &mut u32,
         graph: &GraphName,
         blank_nodes: &BlankNodeScope,
+        set: impl Fn(RdfParser) -> RdfParser,
         skipping: Option<Skipping<'_, '_>>,
     ) -> StoreResult<u64> {
-        let recovering = |parser: RdfParser| match skipping {
-            Some(_) => parser.recovering(),
-            None => parser,
-        };
         match self.format {
             // Split exactly (Turtle and TriG at statement ends, by a skim of the file) and
             // parsed on its lanes, a thread each.
@@ -368,8 +448,7 @@ impl<'a> Source<'a> {
                     true => parser,
                     false => parser.with_default_graph(graph.clone()),
                 };
-                let chunks =
-                    recovering(parser).split_file_for_parallel_parsing(self.path, parts)?;
+                let chunks = set(parser).split_file_for_parallel_parsing(self.path, parts)?;
                 let first = *next_chunk;
                 *next_chunk += u32::try_from(chunks.len()).expect("fewer than 2^32 chunks");
                 chunks
@@ -377,6 +456,8 @@ impl<'a> Source<'a> {
                     .enumerate()
                     .map(|(i, chunk)| {
                         let chunk_number = first + i as u32;
+                        let file = chunk.reader().map(|part| part.get_ref().get_ref());
+                        let skipping = skipping.map(|skipping| skipping.reading(file));
                         feed(load, chunk_number, chunk, blank_nodes, skipping)
                     })
                     .sum()
@@ -389,7 +470,9 @@ impl<'a> Source<'a> {
                     true => parser,
                     false => parser.with_default_graph(graph.clone()),
                 };
-                let quads = recovering(parser).for_reader(BufReader::new(File::open(self.path)?));
+                let file = File::open(self.path)?;
+                let skipping = skipping.map(|skipping| skipping.reading(Some(&file)));
+                let quads = set(parser).for_reader(BufReader::new(file));
                 // Parse here, intern on the pool; one chunk, its batches in order.
                 let chunk = *next_chunk;
                 *next_chunk += 1;
@@ -399,7 +482,7 @@ impl<'a> Source<'a> {
                     let mut terms = TripleTerms::default();
                     let (mut parsed, mut number, mut bytes) = (0, 0, 0);
                     for quad in quads {
-                        let quad = match (quad, skipping) {
+                        let quad = match (quad, &skipping) {
                             (Ok(quad), _) => quad,
                             // An earlier statement's refusal stops the load before this one
                             // counts.
@@ -472,7 +555,7 @@ fn feed(
     let mut terms = TripleTerms::default();
     let (mut parsed, mut number, mut bytes) = (0, 0, 0);
     for quad in quads {
-        let quad = match (quad, skipping) {
+        let quad = match (quad, &skipping) {
             (Ok(quad), _) => quad,
             // An earlier statement's refusal stops the load before this one counts.
             (Err(error), Some(skipping)) => {

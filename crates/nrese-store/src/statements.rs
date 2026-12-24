@@ -63,7 +63,9 @@ impl StatementPattern {
         };
         let mut graphs: Vec<TermId> = match (access, self.contexts.is_empty()) {
             (None, true) => return vec![pattern(GraphSelector::Any)],
-            (Some(_), true) => view.named_graphs().chain([TermId::DEFAULT_GRAPH]).collect(),
+            (Some(access), true) => (view.allowed_named_graphs(access).into_iter())
+                .chain((access.patterns.default_graph).then_some(TermId::DEFAULT_GRAPH))
+                .collect(),
             (_, false) => self
                 .contexts
                 .iter()
@@ -75,11 +77,9 @@ impl StatementPattern {
                         GraphName::BlankNode(b) => view.lookup(b.as_ref().into()),
                     },
                 )
+                .filter(|&graph| access.is_none_or(|access| access.patterns.allows_id(view, graph)))
                 .collect(),
         };
-        if let Some(access) = access {
-            graphs.retain(|&graph| access.allows_id(view, graph));
-        }
         graphs.sort_unstable();
         graphs.dedup();
         graphs
@@ -225,7 +225,7 @@ fn remove_matching<T: nrese_sparql::UpdateTarget>(
                 if allowed.contains(&quad.graph) {
                     continue;
                 }
-                if !writable.allows_id(&view, quad.graph) {
+                if !writable.patterns.allows_id(&view, quad.graph) {
                     let graph = crate::mutation::command::graph_name(&*tx, quad.graph);
                     return requester.write.check(&graph);
                 }

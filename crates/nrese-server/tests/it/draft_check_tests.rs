@@ -39,6 +39,36 @@ async fn call(
     Ok((status, body_text(response).await?))
 }
 
+/// Spec: a draft is no repository. That its data clash is its check's answer, and nothing in
+/// the server's log, which tells a repository in quarantine.
+#[test]
+fn a_draft_that_clashes_is_told_to_its_client_alone() -> Result<(), Box<dyn std::error::Error>> {
+    let log = crate::fault_log_tests::Log::default();
+    let dispatch = log.dispatch();
+    // The check runs on a blocking thread: each of the runtime's threads writes to the log.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .on_thread_start(move || {
+            std::mem::forget(tracing::dispatcher::set_default(&dispatch));
+        })
+        .build()?;
+    let reply = runtime.block_on(async {
+        let told = tokio::task::spawn_blocking(|| tracing::error!("a blocking thread's"));
+        told.await?;
+        assert_eq!(log.lines().len(), 1, "setup: a blocking thread's line");
+        let app = test_app()?;
+        let mut asked = request(&capabilities(&app).await?);
+        asked["operation"] = json!("reasoning");
+        let clash = "<urn:a> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> \
+                     <http://www.w3.org/2002/07/owl#Nothing> .\n";
+        asked["inputs"] = json!({"data": clash, "schema": ""});
+        check(&app, asked).await
+    })?;
+    assert_eq!(reply["logical_consistent"], json!(false), "{reply}");
+    assert_eq!(log.lines(), Vec::<String>::new());
+    Ok(())
+}
+
 async fn capabilities(app: &axum::Router) -> Result<Value, Box<dyn std::error::Error>> {
     let (status, text) = call(app, Method::GET, "/api/v1/draft-check/capabilities", None).await?;
     assert_eq!(status, StatusCode::OK, "{text}");

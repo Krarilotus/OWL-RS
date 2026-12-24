@@ -46,7 +46,10 @@ impl Intern for Table {
     fn literal_id(&mut self, lexical: &str, datatype: &str, language: Option<&str>) -> Term {
         let literal = match language {
             Some(tag) => Literal::new_language_tagged_literal_unchecked(lexical, tag),
-            None => Literal::new_typed_literal(lexical, NamedNode::new_unchecked(datatype)),
+            None => {
+                let datatype = nrese_rdf::Datatype::new(NamedNode::new_unchecked(datatype));
+                Literal::new_typed_literal(lexical, datatype.expect("a datatype without a tag"))
+            }
         };
         self.id(literal.into())
     }

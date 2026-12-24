@@ -506,26 +506,19 @@ impl GraphPattern {
         }
     }
 
-    /// `patterns` joined as the parser joins a group's parts: nested joins flattened,
-    /// empty basic graph patterns dropped (the join's identity), and a basic graph pattern
-    /// following one that is all so far continues it. One pattern is itself, none the
+    /// `patterns` joined as the parser joins a group's parts: nested joins flattened and
+    /// empty basic graph patterns dropped (the join's identity). Two basic graph patterns
+    /// stay two: each is a syntactic one (SPARQL 1.1 §5.1). One pattern is itself, none the
     /// empty basic graph pattern.
     pub fn join_all(patterns: Vec<Self>) -> Self {
         let flat = flatten(patterns, |pattern| match pattern {
             Self::Join { inputs } => Some(std::mem::take(inputs)),
             _ => None,
         });
-        let mut inputs: Vec<Self> = Vec::with_capacity(flat.len());
-        for pattern in flat {
-            match pattern {
-                Self::Bgp { patterns } if patterns.is_empty() => {}
-                Self::Bgp { patterns } => match inputs.as_mut_slice() {
-                    [Self::Bgp { patterns: first }] => first.extend(patterns),
-                    _ => inputs.push(Self::Bgp { patterns }),
-                },
-                pattern => inputs.push(pattern),
-            }
-        }
+        let mut inputs: Vec<Self> = flat
+            .into_iter()
+            .filter(|p| !matches!(p, Self::Bgp { patterns } if patterns.is_empty()))
+            .collect();
         match inputs.len() {
             0 => Self::default(),
             1 => inputs.pop().expect("one"),

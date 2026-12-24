@@ -2,8 +2,10 @@
 //! opened again and removed without a server.
 
 use crate::support::Writes;
-use nrese_reasoner::{ReasonerConfig, ReasonerService};
-use nrese_store::catalog::{Catalog, CatalogError, DEFAULT_REPOSITORY, RepositorySettings};
+use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode, UserRules};
+use nrese_store::catalog::{
+    Catalog, CatalogError, DEFAULT_REPOSITORY, Effective, RepositorySettings,
+};
 use nrese_store::{StoreConfig, StoreService};
 use std::sync::Arc;
 
@@ -386,22 +388,22 @@ fn a_removed_repository_stays_removed() {
         .create("gone", RepositorySettings::default())
         .expect("created");
     // What a removal leaves when neither the rename nor the deletion succeeds: its
-    // tombstone beside the repositories, the directory as it was.
+    // empty mark beside the repositories, the directory as it was.
     let root = dir.path().join("repositories");
     let repository = root.join("gone");
-    std::fs::write(root.join("~removed-gone"), b"").expect("tombstone");
+    std::fs::write(root.join("~deleted-gone"), b"").expect("tombstone");
     let catalog = open(dir.path());
     assert!(catalog.get("gone").is_none());
     assert!(catalog.unavailable("gone").is_none());
     assert!(!repository.exists(), "reclaimed");
     assert!(
-        !root.join("~removed-gone").exists(),
+        !root.join("~deleted-gone").exists(),
         "its tombstone goes with it"
     );
 }
 
 /// Settings that would be silently ignored are refused: unknown fields, an unknown rules
-/// format, rules without a reasoning mode.
+/// format, with a reasoning mode or without.
 #[test]
 fn settings_that_would_be_ignored_are_refused() {
     assert!(serde_json::from_str::<RepositorySettings>(r#"{"reasonning": "rdfs"}"#).is_err());
@@ -429,9 +431,9 @@ fn settings_that_would_be_ignored_are_refused() {
             },
         ),
         (
-            "rules without a mode",
+            "unknown format without a mode",
             RepositorySettings {
-                rules: Some(rules("n3")),
+                rules: Some(rules("turtle")),
                 ..RepositorySettings::default()
             },
         ),
@@ -452,6 +454,121 @@ fn settings_that_would_be_ignored_are_refused() {
             },
         )
         .expect("created");
+}
+
+/// Rules without a reasoning mode join the server's mode, in place of the server's own rules;
+/// where it has none to join (`custom` is rules alone, `disabled` nothing) they run alone. So
+/// it is when they are set and when the repository is opened again, for the default repository
+/// and another.
+#[test]
+fn rules_without_a_mode_join_the_servers_mode() {
+    let user = |name: &str, relation: &str| {
+        let text = format!("@prefix : <urn:> . {{ ?x :p ?y }} => {{ ?y :{relation} ?x }} .");
+        UserRules::n3(name, text).expect("rules")
+    };
+    let server_rules = Arc::new(user("server.n3", "server"));
+    let own = user("own.n3", "own");
+    let settings = RepositorySettings {
+        rules: Some(nrese_store::catalog::RepositoryRules {
+            name: own.name().to_owned(),
+            format: "n3".to_owned(),
+            text: own.text().to_owned(),
+        }),
+        ..RepositorySettings::default()
+    };
+    let own = Arc::new(own);
+    let with = |mode, rules: Option<&Arc<UserRules>>| {
+        ReasonerConfig::for_mode(mode)
+            .with_rules(rules.cloned())
+            .expect("a configuration")
+    };
+    for (server, joined) in [
+        (
+            with(ReasoningMode::Owl2Rl, Some(&server_rules)),
+            ReasoningMode::Owl2Rl,
+        ),
+        (with(ReasoningMode::Rdfs, None), ReasoningMode::Rdfs),
+        (
+            with(ReasoningMode::Custom, Some(&server_rules)),
+            ReasoningMode::Custom,
+        ),
+        (with(ReasoningMode::Disabled, None), ReasoningMode::Custom),
+    ] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let open = || {
+            let store = StoreService::new(StoreConfig::on_disk(dir.path())).expect("store");
+            Catalog::open(store, ReasonerService::new(server.clone())).expect("catalogue")
+        };
+        let expected = with(joined, Some(&own));
+        let reasoning = |catalog: &Catalog, id: &str| {
+            let (_, pipeline) = catalog.observe(id).expect("it serves");
+            pipeline.reasoner().config().clone()
+        };
+        {
+            let catalog = open();
+            catalog.create("r", settings.clone()).expect("created");
+            catalog
+                .change(DEFAULT_REPOSITORY, settings.clone())
+                .expect("changed");
+            assert_eq!(reasoning(&catalog, "r"), expected);
+            assert_eq!(reasoning(&catalog, DEFAULT_REPOSITORY), expected);
+        }
+        let catalog = open();
+        assert_eq!(reasoning(&catalog, "r"), expected, "opened again");
+        assert_eq!(
+            reasoning(&catalog, DEFAULT_REPOSITORY),
+            expected,
+            "opened again"
+        );
+    }
+}
+
+/// A reasoning mode that doesn't exist is refused, with rules beside it too: it isn't read
+/// as no mode, which would run the rules under the server's. The default repository's stored
+/// settings are refused where a start and the commands that open no catalogue resolve them,
+/// naming the file; settings that name no mode are taken there.
+#[test]
+fn a_mode_that_does_not_exist_is_not_read_as_none() {
+    let text = "@prefix : <urn:> . { ?x :p ?y } => { ?y :q ?x } .";
+    let rules = serde_json::json!({"name": "own.n3", "format": "n3", "text": text});
+    let dir = tempfile::tempdir().expect("temp dir");
+    let config = StoreConfig::on_disk(dir.path());
+    let own = Arc::new(UserRules::n3("own.n3", text).expect("rules"));
+    for (mode, joined) in [
+        (ReasoningMode::Disabled, ReasoningMode::Custom),
+        (ReasoningMode::Rdfs, ReasoningMode::Rdfs),
+    ] {
+        let server = ReasonerConfig::for_mode(mode);
+        let store = StoreService::new(StoreConfig::in_memory()).expect("store");
+        let catalog =
+            Catalog::open(store, ReasonerService::new(server.clone())).expect("catalogue");
+        let stored = |settings: &serde_json::Value| {
+            std::fs::write(dir.path().join("repository.json"), settings.to_string())
+                .expect("written");
+            Effective::of_default(&config, &server)
+        };
+        for misspelt in [
+            serde_json::json!({"reasoning": "rdfz", "rules": rules}),
+            serde_json::json!({"reasoning": "rdfz"}),
+        ] {
+            let refused = stored(&misspelt).expect_err("refused").to_string();
+            assert!(
+                refused.contains("no reasoning mode 'rdfz'") && refused.contains("repository.json"),
+                "{mode:?}: {refused}"
+            );
+            let settings = serde_json::from_value(misspelt).expect("settings");
+            let created = catalog.create("r", settings);
+            assert!(
+                matches!(&created, Err(CatalogError::Invalid(why)) if why.contains("'rdfz'")),
+                "{mode:?}: {created:?}"
+            );
+        }
+        let absent = stored(&serde_json::json!({ "rules": rules })).expect("taken");
+        let expected = ReasonerConfig::for_mode(joined)
+            .with_rules(Some(Arc::clone(&own)))
+            .expect("a configuration");
+        assert_eq!(absent.reasoning, Some(expected), "{mode:?}");
+    }
 }
 
 /// A removal whose files are held (Windows: its directory open without delete sharing, so

@@ -2,7 +2,7 @@
 
 use nrese_engine::{EncodedQuad, EncodedTriple, Engine, EngineConfig};
 use nrese_rdf::{Literal, vocab::xsd};
-use nrese_sparql::GraphAccess;
+use nrese_sparql::{GraphAccess, GraphPatterns};
 
 use super::*;
 use crate::{ReadScope, SparqlQueryRequest};
@@ -88,7 +88,10 @@ fn a_restricted_spelling_reason_does_not_inspect_hidden_data() {
     let prepared = query(
         OBJECTS,
         Some(GraphAccess {
-            graphs: vec!["urn:public".into()],
+            patterns: GraphPatterns {
+                graphs: vec!["urn:public".into()],
+                ..GraphPatterns::default()
+            },
             inferred: true,
             ..GraphAccess::default()
         }),
@@ -168,10 +171,11 @@ fn spelling_evidence_for_a_subject_join_depends_on_literal_aliases() {
         }),
     );
     let (query_ast, reads) = restricted.reads();
+    assert!(spelling_reason(query_ast, reads, Some(&before_alias), false).is_none());
     assert!(
-        spelling_reason(query_ast, reads, Some(&before_alias), false)
+        spelling_reason(query_ast, reads, Some(&after_alias), false)
             .is_some_and(|reason| reason.contains("literal evidence could not be checked")),
-        "restricted readers get the same reason for any subject join"
+        "a literal alias a restricted reader sees must mark their subject join"
     );
 }
 

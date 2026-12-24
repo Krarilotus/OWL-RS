@@ -46,14 +46,19 @@
 
 use std::collections::HashMap;
 
-use super::ir::{Atom, Guard, Head, ParseError, Rule, Term, Vocabulary};
+use nrese_rdf::{DatatypeRef, NamedNodeRef};
+
+use super::ir::{Atom, Guard, Head, ParseError, Rule, Term, Vocabulary, constant_datatype, shown};
 use super::n3::N3Program;
 use super::vocabulary::LocalVocabulary;
 
-/// Compiles `text`, a `.pie` document (`name` prefixes errors).
+/// Compiles `text`, a `.pie` document (`name` prefixes errors). One already `stored` keeps the
+/// constants an earlier version took: of a datatype that needs a language tag or is no IRI, or
+/// with a language tag that isn't well-formed.
 pub fn compile(
     name: &str,
     text: &str,
+    stored: bool,
     vocabulary: &mut impl Vocabulary,
 ) -> Result<N3Program, ParseError> {
     // Errors name the line they are on (comments are stripped line for line, so the
@@ -61,9 +66,9 @@ pub fn compile(
     let error = |rule: &str, line: usize, message: String| {
         let error = ParseError::new(
             if rule.is_empty() {
-                name.to_owned()
+                shown(name)
             } else {
-                format!("{name}#{rule}")
+                format!("{}#{}", shown(name), shown(rule))
             },
             message,
         );
@@ -107,7 +112,8 @@ pub fn compile(
                 number,
                 format!("a variable in an axiom: {v}"),
             )),
-            other => constant(other, &prefixes, vocabulary).map_err(|m| error("axioms", number, m)),
+            other => constant(other, &prefixes, stored, vocabulary)
+                .map_err(|m| error("axioms", number, m)),
         };
         facts.push([
             constant(s, vocabulary)?,
@@ -119,7 +125,7 @@ pub fn compile(
     for (kind, rule_name, body, number) in
         rule_blocks(&rules_text.0, rules_text.1).map_err(|m| error("", 0, m))?
     {
-        let rule = compile_rule(&kind, &rule_name, &body, &prefixes, vocabulary)
+        let rule = compile_rule(&kind, &rule_name, &body, &prefixes, stored, vocabulary)
             .map_err(|m| error(&rule_name, number, m))?;
         rules.push(rule);
     }
@@ -392,6 +398,7 @@ fn expand(iri: &str, prefixes: &HashMap<String, String>) -> String {
 fn constant(
     token: &Token,
     prefixes: &HashMap<String, String>,
+    stored: bool,
     vocabulary: &mut impl Vocabulary,
 ) -> Result<u64, String> {
     Ok(match token {
@@ -402,15 +409,29 @@ fn constant(
             lexical,
             language: Some(language),
             ..
-        } => vocabulary.language_literal(lexical, language),
+        } => {
+            if !stored && !nrese_rdf::language::is_well_formed(language) {
+                return Err(format!(
+                    "\"{}\"@{}: a language tag that isn't well-formed BCP 47",
+                    shown(lexical),
+                    shown(language)
+                ));
+            }
+            vocabulary.language_literal(lexical, language)
+        }
         Token::Literal {
             lexical, datatype, ..
         } => {
-            let datatype = datatype.as_deref().map_or_else(
+            let iri = datatype.as_deref().map_or_else(
                 || "http://www.w3.org/2001/XMLSchema#string".to_owned(),
                 |datatype| expand(datatype, prefixes),
             );
-            vocabulary.literal(lexical, &datatype)
+            let datatype = match stored && !iri.contains('\0') {
+                #[allow(clippy::disallowed_methods)] // a stored ruleset keeps its meaning
+                true => DatatypeRef::stored(NamedNodeRef::new_unchecked(&iri)),
+                false => constant_datatype(lexical, &iri)?,
+            };
+            vocabulary.literal(lexical, datatype)
         }
     })
 }
@@ -494,6 +515,7 @@ fn compile_rule(
     name: &str,
     lines: &[String],
     prefixes: &HashMap<String, String>,
+    stored: bool,
     vocabulary: &mut impl Vocabulary,
 ) -> Result<Rule, String> {
     let divider = lines
@@ -510,7 +532,7 @@ fn compile_rule(
                 let next = u8::try_from(variables.len()).map_err(|_| "too many variables")?;
                 Ok(Term::Var(*variables.entry(v.clone()).or_insert(next)))
             }
-            other => constant(other, prefixes, vocabulary).map(Term::Const),
+            other => constant(other, prefixes, stored, vocabulary).map(Term::Const),
         }
     };
     // Statements of a block of lines, with the lines' constraints.
@@ -561,7 +583,7 @@ fn compile_rule(
                     .get(v)
                     .map(|&v| Term::Var(v))
                     .ok_or_else(|| format!("constraint variable {v} isn't in a premise")),
-                other => constant(other, prefixes, vocabulary).map(Term::Const),
+                other => constant(other, prefixes, stored, vocabulary).map(Term::Const),
             }
         };
         if right.trim() == "blank_node" {
@@ -605,6 +627,7 @@ fn compile_rule(
         body,
         guards,
         head,
+        source: None,
     };
     if !rule.fits() {
         return Err(super::n3::too_many_atoms());
@@ -628,7 +651,7 @@ mod tests {
         let mut vocabulary = LocalVocabulary::default();
         // A conclusion variable no premise binds: the line of its rule's `Id:`.
         let broken = RULES.replace("  x  <rdf:type>  z\n", "  w  <rdf:type>  z\n");
-        let error = compile("test", &broken, &mut vocabulary).unwrap_err();
+        let error = compile("test", &broken, false, &mut vocabulary).unwrap_err();
         assert_eq!(error.rule, "test#rdfs2");
         assert_eq!(
             error.position.map(|p| p.line),
@@ -639,7 +662,7 @@ mod tests {
         let broken = RULES
             .replace("// A test ruleset.", "/* A test\n   ruleset. */")
             .replace("<ex:a> <rdfs:label> \"A label\"@en", "<ex:a> <rdfs:label>");
-        let error = compile("test", &broken, &mut vocabulary).unwrap_err();
+        let error = compile("test", &broken, false, &mut vocabulary).unwrap_err();
         assert_eq!(
             error.position.map(|p| p.line),
             Some(line(&broken, "  <ex:a> <rdfs:label>")),
@@ -712,7 +735,7 @@ Consistency: self_friend
     #[test]
     fn a_ruleset_compiles_into_rules_axioms_and_checks() {
         let mut vocabulary = LocalVocabulary::default();
-        let program = compile("test.pie", RULES, &mut vocabulary).unwrap();
+        let program = compile("test.pie", RULES, false, &mut vocabulary).unwrap();
         assert_eq!(program.facts.len(), 2);
         assert_eq!(program.rules.len(), 3);
         let rdfs2 = &program.rules[0];
@@ -759,7 +782,7 @@ Consistency: self_friend
             ("Things { }", "unknown section"),
         ];
         for (text, expected) in cases {
-            let error = compile("bad.pie", text, &mut vocabulary).unwrap_err();
+            let error = compile("bad.pie", text, false, &mut vocabulary).unwrap_err();
             assert!(error.message.contains(expected), "{text}: {error}");
         }
     }
@@ -770,7 +793,7 @@ Consistency: self_friend
         for n in [256, 257] {
             let premises: String = (1..=n).map(|i| format!(" x <p:a{i}> y\n")).collect();
             let text = format!("Rules {{ Id: r\n{premises} ---\n x <p:b> y\n }}");
-            let compiled = compile("long.pie", &text, &mut LocalVocabulary::default());
+            let compiled = compile("long.pie", &text, false, &mut LocalVocabulary::default());
             match (n, compiled) {
                 (256, Ok(program)) => assert_eq!(program.rules[0].body.len(), 256),
                 (257, Err(error)) => assert!(error.message.contains("atoms"), "{error}"),
@@ -784,10 +807,9 @@ Consistency: self_friend
 /// points to them: each compiles. They are Ontotext's files and aren't in this repository.
 #[cfg(test)]
 #[test]
+#[ignore = "needs GraphDB's rulesets: NRESE_PIE_DIR names their directory"]
 fn graphdb_rulesets_compile() {
-    let Some(dir) = std::env::var_os("NRESE_PIE_DIR") else {
-        return;
-    };
+    let dir = std::env::var_os("NRESE_PIE_DIR").expect("NRESE_PIE_DIR");
     let mut failures = Vec::new();
     let mut files: Vec<_> = std::fs::read_dir(&dir)
         .expect("NRESE_PIE_DIR")
@@ -807,7 +829,7 @@ fn graphdb_rulesets_compile() {
         } else {
             None
         };
-        match (compile(&name, &text, &mut vocabulary), unsupported) {
+        match (compile(&name, &text, false, &mut vocabulary), unsupported) {
             (Ok(program), None) => eprintln!(
                 "{name}: {} rules, {} axioms",
                 program.rules.len(),

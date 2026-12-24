@@ -31,7 +31,7 @@ use std::sync::Arc;
 use nrese_engine::{
     EncodedQuad, EncodedTriple, GraphSelector, QuadPattern, ReadModel, Snapshot, TermId, TermKind,
 };
-use nrese_rdf::{LiteralRef, NamedNodeRef, TermRef};
+use nrese_rdf::{DatatypeRef, LiteralRef, NamedNodeRef, TermRef};
 
 use crate::RuleProgram;
 use crate::batch::Schema;
@@ -59,6 +59,8 @@ pub use materialise::{
 pub struct Program {
     pub program: RuleProgram,
     rules: Arc<[Rule]>,
+    /// How many of them, first, are the built-in ruleset's.
+    built_in: usize,
     lists: Option<ListVocabulary>,
     schema: Schema,
     /// Leave out memberships in unnamed classes nothing consumes (W7).
@@ -125,7 +127,7 @@ impl Program {
 
     /// Whether a run of a program with list rules over `snapshot` would leave out a list
     /// axiom (any list diagnostic). Only the list vocabulary is bound, by the snapshot's ids
-    /// ([`Self::list_vocabulary`]); no rule is compiled.
+    /// (`list_vocabulary`); no rule is compiled.
     pub fn leaves_out_a_list(snapshot: &Snapshot) -> bool {
         let lists = Self::list_vocabulary(snapshot);
         let base = explain::SnapshotBase {
@@ -206,6 +208,7 @@ impl Program {
         Ok(Self {
             program: program.clone(),
             rules: rules.into(),
+            built_in,
             lists,
             schema,
             hide_unnamed_classes: false,
@@ -396,9 +399,8 @@ impl<E> Vocabulary for Constants<'_, E> {
         self.id(NamedNodeRef::new_unchecked(iri).into())
     }
 
-    fn literal(&mut self, lexical: &str, datatype: &str) -> u64 {
-        let literal = LiteralRef::new_typed_literal(lexical, NamedNodeRef::new_unchecked(datatype));
-        self.id(literal.into())
+    fn literal(&mut self, lexical: &str, datatype: DatatypeRef<'_>) -> u64 {
+        self.id(LiteralRef::new_typed_literal(lexical, datatype).into())
     }
 
     fn language_literal(&mut self, lexical: &str, language: &str) -> u64 {

@@ -12,7 +12,7 @@ mod pending;
 pub(super) use self::pending::{Pending, SnapshotChanges};
 use super::{Inner, ReadModel, Snapshot, Version, VersionData, Watch};
 use crate::durability::codec::CommitRecord;
-use crate::error::EngineResult;
+use crate::error::{EngineResult, assert_tagged, check_tagged};
 use crate::index::Layout;
 use crate::quad::{EncodedQuad, EncodedTriple, QuadPattern};
 use crate::term::TermId;
@@ -92,7 +92,7 @@ impl<'e> Transaction<'e> {
         self._slot.as_ref().map(|_| super::WriterHeld::new())
     }
 
-    /// The stack this commit publishes is read with `same_as` ([`VersionData::reading`]): its
+    /// The stack this commit publishes is read with `same_as` (`VersionData::reading`): its
     /// inferred stack holds the closure over representatives of `same_as` classes, or with
     /// `None` is read as stored. Installed with the commit's changes, in one install; a commit
     /// without changes installs nothing.
@@ -560,9 +560,9 @@ impl<'e> Transaction<'e> {
         self.pending.contains_named_graph(graph)
     }
 
-    /// Named graphs that are non-empty including pending changes, in id order.
-    pub fn named_graphs(&self) -> Vec<TermId> {
-        self.pending.named_graphs()
+    /// Named graphs that are `asked` for and non-empty including pending changes, in id order.
+    pub fn named_graphs(&self, asked: impl Fn(TermId) -> bool) -> Vec<TermId> {
+        self.pending.named_graphs(asked)
     }
 
     /// Returns the id of `term`, adding it to the dictionary if needed. Invariant: `term` nests
@@ -577,6 +577,12 @@ impl<'e> Transaction<'e> {
     pub fn try_intern(&self, term: TermRef<'_>) -> EngineResult<TermId> {
         self.engine.shared.dictionary.check_term(term)?;
         Ok(self.intern(term))
+    }
+
+    /// [`Self::intern`] of what takes the place of a term the store holds, no deeper than that
+    /// one: past [`crate::Dictionary::triple_depth_limit`] where the store's own term is.
+    pub fn intern_in_place(&self, term: TermRef<'_>) -> TermId {
+        self.engine.shared.dictionary.intern_in_place(term)
     }
 
     /// Whether this transaction takes `term` ([`Self::try_insert`]), or the refusal of a
@@ -603,9 +609,11 @@ impl<'e> Transaction<'e> {
     /// ([`Self::try_insert`] charges it).
     ///
     /// Invariant: its object nests within the engine's triple-term limit
-    /// ([`crate::EngineConfig::max_triple_term_depth`]); past it is the caller's error, a panic
+    /// ([`crate::EngineConfig::max_triple_term_depth`]) and holds no literal of `rdf:langString`
+    /// or `rdf:dirLangString` without a language tag; another is the caller's error, a panic
     /// before anything is interned. A request's quads go through [`Self::try_insert`].
     pub fn insert(&mut self, quad: QuadRef<'_>) -> bool {
+        assert_tagged(quad.object);
         let encoded = self.engine.shared.dictionary.intern_quad(quad);
         self.insert_encoded(encoded)
     }
@@ -614,10 +622,13 @@ impl<'e> Transaction<'e> {
     /// ([`Self::charge_pending_to`]) before it happens, and before `quad`'s terms are interned:
     /// refused ([`crate::EngineError::MemoryLimit`]), nothing changes and nothing is interned.
     /// Without a budget attached it is [`Self::insert`]. A quad whose object nests past the
-    /// engine's triple-term limit is refused ([`crate::EngineError::TermTooDeep`]) first:
-    /// nothing changes and nothing of it is interned.
+    /// engine's triple-term limit is refused ([`crate::EngineError::TermTooDeep`]) first, and
+    /// so is one with an untagged language string
+    /// ([`crate::EngineError::UntaggedLanguageString`]): nothing changes and nothing of it is
+    /// interned.
     pub fn try_insert(&mut self, quad: QuadRef<'_>) -> EngineResult<bool> {
         self.engine.shared.dictionary.check_term(quad.object)?;
+        check_tagged(quad.object)?;
         if self.pending.insert_may_grow() {
             let dictionary = &self.engine.shared.dictionary;
             match dictionary.lookup_quad_bounded(quad, u64::MAX) {
@@ -689,6 +700,7 @@ impl<'e> Transaction<'e> {
     /// Returns `false` if it was already asserted; asserting an inferred quad returns `true`
     /// (it becomes explicit). Growth past the room [`Self::try_reserve_inserts`] reserved is
     /// uncharged here ([`Self::try_insert_encoded`] charges it).
+    /// In a raised store none may be a language string's without a language: nothing checks it.
     pub fn insert_encoded(&mut self, quad: EncodedQuad) -> bool {
         let changed = self.pending.insert_asserted(quad);
         self.assert_unanswered(changed)

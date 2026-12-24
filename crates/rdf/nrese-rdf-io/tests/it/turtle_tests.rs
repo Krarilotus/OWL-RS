@@ -14,7 +14,7 @@ fn parse(format: RdfFormat, text: &str) -> Result<Vec<Quad>, RdfParseError> {
 }
 
 /// A reader that gives one byte per call.
-struct Trickle<'a>(&'a [u8]);
+pub struct Trickle<'a>(pub &'a [u8]);
 
 impl Read for Trickle<'_> {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
@@ -27,17 +27,6 @@ impl Read for Trickle<'_> {
             _ => Ok(0),
         }
     }
-}
-
-#[test]
-fn a_byte_order_mark_is_skipped_from_any_input() {
-    let text = "\u{FEFF}<http://e/s> <http://e/p> <http://e/o> .";
-    assert_eq!(parse(RdfFormat::Turtle, text).unwrap().len(), 1);
-    let read: Vec<Quad> = RdfParser::from_format(RdfFormat::Turtle)
-        .for_reader(Trickle(text.as_bytes()))
-        .collect::<Result<_, _>>()
-        .unwrap();
-    assert_eq!(read.len(), 1);
 }
 
 #[test]

@@ -25,7 +25,7 @@ use nrese_sparql_results::{QueryResultsFormat, QueryResultsSerializer};
 use nrese_sparql_syntax::Query;
 use nrese_sparql_syntax::algebra::QueryDataset;
 
-use crate::error::{StoreError, StoreResult};
+use crate::error::{Output, StoreError, StoreResult};
 use crate::query::{GraphResultFormat, QueryResultKind, SolutionsResultFormat, SparqlQueryRequest};
 
 #[cfg(test)]
@@ -435,7 +435,7 @@ impl PreparedQuery {
     /// query or any of its clones); later ones keep that decision.
     pub(crate) fn announce_on(&self, view: &nrese_engine::Snapshot) {
         let access = self.access.as_deref();
-        let read = |graph| access.is_none_or(|a| a.allows_id(view, graph));
+        let read = |graph| access.is_none_or(|a| a.patterns.allows_id(view, graph));
         let holds = || view.holds_triple_terms(self.read_model, read);
         self.holds_rdf12.get_or_init(holds);
     }
@@ -623,7 +623,7 @@ fn scoped_dataset(
     request: &SparqlQueryRequest,
     query: &mut Query,
 ) -> StoreResult<(QueryDatasetSpecification, nrese_sparql::GraphAccess)> {
-    use nrese_sparql::{GraphAccess, QueryEvaluationError::Argument};
+    use nrese_sparql::QueryEvaluationError::Argument;
     let bad = |reason: &str| StoreError::from(Argument(reason.into()));
     if request.read_model.unwrap_or_default() != ReadModel::Materialised {
         return Err(bad("inference-scope=dataset conflicts with infer=false"));
@@ -645,7 +645,7 @@ fn scoped_dataset(
     }) {
         return Err(bad("every FROM NAMED graph must also be a FROM graph"));
     }
-    let mut graphs: Vec<_> = defaults
+    let graphs: Vec<_> = defaults
         .iter()
         .filter_map(|graph| match graph {
             GraphName::NamedNode(iri) => Some(iri.as_str().to_owned()),
@@ -663,19 +663,9 @@ fn scoped_dataset(
             "a pseudo-graph or default graph name cannot scope inference",
         ));
     }
-    if let Some(access) = request.scope.access() {
-        graphs.retain(|iri| access.allows(iri));
-    }
-    graphs.sort_unstable();
-    graphs.dedup();
     dataset.include_scoped_inference();
-    let scope = GraphAccess {
-        graphs,
-        inferred: true,
-        inferred_by_support: true,
-        ..Default::default()
-    };
-    Ok((dataset, scope))
+    let premises = crate::scopes::of_dataset(graphs, &request.scope);
+    Ok((dataset, premises))
 }
 
 fn pseudo_graph_model(explicit: bool, implicit: bool) -> Option<ReadModel> {
@@ -854,7 +844,7 @@ fn serialize(
     if let Some(OnEvaluation(entered)) = &prepared.on_evaluation {
         entered();
     }
-    let mut out = out;
+    let mut out = Output(out);
     let version = prepared.announced().then_some("1.2");
     let format = match prepared.solutions_format {
         SolutionsResultFormat::Json => Some(ResultsFormat::Json),
@@ -868,7 +858,7 @@ fn serialize(
     {
         return written.map_err(|error| match error {
             WriteResultsError::Evaluation(error) => StoreError::SparqlEvaluation(error),
-            WriteResultsError::Io(error) => StoreError::Io(error),
+            WriteResultsError::Io(error) => StoreError::of_writer(error),
         });
     }
     serialize_answers(
@@ -889,17 +879,21 @@ fn serialize_answers(
     let version = prepared.announced().then_some("1.2");
     match answers {
         QueryResults::Boolean(value) => {
-            results_serializer(prepared, version).serialize_boolean_to_writer(out, value)?;
+            results_serializer(prepared, version)
+                .serialize_boolean_to_writer(out, value)
+                .map_err(StoreError::of_writer)?;
         }
         QueryResults::Solutions(solutions) => {
             let mut writer = results_serializer(prepared, version)
-                .serialize_solutions_to_writer(out, solutions.variables().to_vec())?;
+                .serialize_solutions_to_writer(out, solutions.variables().to_vec())
+                .map_err(StoreError::of_writer)?;
             for solution in solutions {
                 cancellation.check()?;
-                writer.serialize(&solution?)?;
+                let written = writer.serialize(&solution?);
+                written.map_err(StoreError::of_writer)?;
             }
             cancellation.check()?;
-            writer.finish()?;
+            writer.finish().map_err(StoreError::of_writer)?;
         }
         QueryResults::Graph(triples) => {
             let mut serializer = RdfSerializer::from_format(prepared.graph_format.rdf_format());
@@ -909,10 +903,11 @@ fn serialize_answers(
             let mut writer = serializer.for_writer(out);
             for triple in triples {
                 cancellation.check()?;
-                writer.serialize_triple(&triple?)?;
+                let written = writer.serialize_triple(&triple?);
+                written.map_err(StoreError::of_writer)?;
             }
             cancellation.check()?;
-            writer.finish()?;
+            writer.finish().map_err(StoreError::of_writer)?;
         }
     }
     Ok(cancellation.check()?)
@@ -951,7 +946,7 @@ pub(crate) fn write_answers(
     cancellation: &CancellationToken,
     out: impl Write,
 ) -> StoreResult<()> {
-    serialize_answers(prepared, answers.into_results(), out, cancellation)
+    serialize_answers(prepared, answers.into_results(), Output(out), cancellation)
 }
 
 /// The results serializer of `prepared`'s format, announcing `version`.

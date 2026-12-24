@@ -17,7 +17,7 @@ use super::record::ReasoningRunRecord;
 use super::ticket::{MutationTicket, publishing};
 use crate::config::ShaclGate;
 use crate::delta::MutationDeltaPreview;
-use crate::error::StoreError;
+use crate::error::{StoreError, StoreResult};
 use crate::graph_store::{GraphDeleteReport, GraphTarget, GraphWriteReport, GraphWriteRequest};
 use crate::service::{ConsistencyReport, PublicationBasis, StoreService, severity};
 use crate::update::{SparqlUpdateRequest, UpdateExecutionReport};
@@ -61,6 +61,10 @@ impl Drop for MutationPipeline {
 }
 
 impl MutationPipeline {
+    /// The write path of a store whose inferences are in line with `reasoner`'s rules already
+    /// ([`Self::open`] brings them in line). Over another store, reads until its first write
+    /// have the inferences as they are stored, `not-certified` unless the store's record
+    /// vouches for them.
     pub fn new(store: Arc<StoreService>, reasoner: Arc<ReasonerService>) -> Self {
         let rules = reasoner
             .config()
@@ -79,6 +83,23 @@ impl MutationPipeline {
             #[cfg(any(test, feature = "fault-points"))]
             holds: Arc::default(),
         }
+    }
+
+    /// The write path of `store` under `reasoner`'s rules, the inferences brought in line with
+    /// them first ([`StoreService::settle_inferences`]): how a program that embeds the store
+    /// opens it. After a write that didn't finish, or a change of rules, that is a rebuild, and
+    /// its error (the process's memory limit, say) is returned. A store has one pipeline at a
+    /// time: opening another replaces its rules and mode. Where the rules name a language string
+    /// without its tag, the store is opened with [`crate::StoreConfig::rules_name_untagged`].
+    pub fn open(store: Arc<StoreService>, reasoner: Arc<ReasonerService>) -> StoreResult<Self> {
+        store.settle_inferences(reasoner.config())?;
+        if reasoner.config().names_untagged() && store.untagged_language_strings() == 0 {
+            let dir = store.config().data_dir.display();
+            tracing::warn!(
+                "the rules of the store in {dir} name a language string without a language, and the store holds none that is stated: one opened for writing without these rules has plain strings instead. Name the plain string in the rules"
+            );
+        }
+        Ok(Self::new(store, reasoner))
     }
 
     pub(crate) fn prepare_from_start(self) -> Arc<Self> {
@@ -251,6 +272,7 @@ impl MutationPipeline {
         requester: &crate::Requester,
         ticket: &MutationTicket,
     ) -> Result<MutationCommitReport, MutationError> {
+        ticket.claim(command.kind())?;
         self.apply_noted(command, requester, ticket, None)
     }
 
@@ -263,8 +285,10 @@ impl MutationPipeline {
         ticket: &MutationTicket,
         note: Option<nrese_engine::CommitNote<'p>>,
     ) -> Result<MutationCommitReport, MutationError> {
+        let kind = command.kind();
         let write_stop = WriteStop::new(self, ticket);
-        write_stop.finish(self.apply_noted_inner(command, requester, ticket, note, &write_stop))
+        let result = self.apply_noted_inner(command, requester, ticket, note, &write_stop);
+        ticket.told(kind, write_stop.finish(result))
     }
 
     fn apply_noted_inner<'p>(
@@ -277,7 +301,15 @@ impl MutationPipeline {
     ) -> Result<MutationCommitReport, MutationError> {
         let kind = command.kind();
         let known_error = |error| ticket.end_error(error);
-        let store_error = |source| known_error(MutationError::Store { kind, source });
+        // Every store refusal of this write as its writer may be told it, the SHACL gate's
+        // and the preflight's included (`ReadScope::told_refusal`).
+        let store_error = |source| {
+            // A write's envelope has no limit of its own ([`StoreService::envelope`]).
+            let source = requester
+                .read
+                .told_refusal(source, &self.store.envelope(None));
+            known_error(MutationError::Store { kind, source })
+        };
         write_stop.check_entry()?;
         // A read replica's content is its primary's: refused before anything is interned.
         if let Err(refused) = self.store.refuse_on_replica() {
@@ -313,7 +345,8 @@ impl MutationPipeline {
             }
             #[cfg(test)]
             crate::service::hooks::run(&crate::service::hooks::AFTER_PREFLIGHT);
-            let tx = self.store.engine().transaction();
+            let tx = (self.store.engine().try_transaction())
+                .map_err(|error| store_error(error.into()))?;
             let held_since = trace_ql.then(std::time::Instant::now);
             let Some(rules) = &rules else {
                 break (tx, None, held_since);
@@ -324,12 +357,6 @@ impl MutationPipeline {
             }
             let entry = preparation.entry.lock();
             let covered = cached(&entry, ground_key(tx.base())).is_some();
-            if !covered {
-                self.store
-                    .engine()
-                    .check_writable()
-                    .map_err(|error| store_error(error.into()))?;
-            }
             if covered || self.store.config().replica || rayon::current_thread_index().is_some() {
                 break (tx, Some(entry), held_since);
             }
@@ -728,6 +755,9 @@ impl MutationPipeline {
             let quarantined = crate::service::Certificate::assessment(tx.base(), replica).held;
             if quarantined {
                 self.store.forget_marker(writer).map_err(store_error)?;
+            } else if literal_equality {
+                let marked = self.store.literals_equated(writer, tx.base());
+                marked.map_err(store_error)?;
             }
             // The commit's membership changes are noted in the rewriting its publication gets,
             // the store's, before it publishes; a publication without one notes nothing.
@@ -804,7 +834,8 @@ impl MutationPipeline {
             #[cfg(test)]
             crate::service::hooks::run(&crate::service::hooks::BEFORE_REVALIDATION);
             // In quarantine the commit checked only its own facts: revalidate everything, so
-            // the store leaves quarantine once the data is repaired. The commit itself stands.
+            // the store leaves quarantine once the data is repaired. The commit itself stands,
+            // and its caller is told of both.
             if quarantined
                 && let Err(error) = self
                     .store
@@ -812,6 +843,9 @@ impl MutationPipeline {
                 && !(matches!(error, StoreError::MaterialisationCancelled) && self.is_retired())
             {
                 tracing::error!(%error, "revalidation after a commit in quarantine failed");
+                if summary.revision != before {
+                    return Err(store_error(error));
+                }
             }
             return Ok(report);
         }
@@ -991,6 +1025,8 @@ impl<'a> WriteStop<'a> {
     ) -> MutationError {
         match error {
             StoreError::MaterialisationCancelled => self.caller_error(),
+            // The rebuild's install, not this write's.
+            StoreError::Installed { cause, .. } => store_error(*cause),
             error => store_error(error),
         }
     }
