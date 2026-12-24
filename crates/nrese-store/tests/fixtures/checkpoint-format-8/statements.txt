@@ -1,0 +1,18 @@
+<urn:s0-0> <urn:p> "7"^^<http://www.w3.org/2001/XMLSchema#int> <urn:g>
+<urn:s0-1> <urn:p> "70"^^<http://www.w3.org/2001/XMLSchema#integer>
+<urn:s0-2> <urn:p> "007"^^<http://www.w3.org/2001/XMLSchema#int>
+<urn:s0-3> <urn:p> "1.50"^^<http://www.w3.org/2001/XMLSchema#decimal> <urn:g>
+<urn:s0-4> <urn:p> "text 0"
+<urn:s0-5> <urn:p> "x"@en
+<urn:s0-6> <urn:p> "x"^^<http://www.w3.org/1999/02/22-rdf-syntax-ns#langString> <urn:g>
+<urn:s0-7> <urn:p> <<( <urn:a> <urn:b> "9"^^<http://www.w3.org/2001/XMLSchema#int> )>>
+<urn:s0-8> <urn:p> <urn:o>
+<urn:s1-0> <urn:p> "8"^^<http://www.w3.org/2001/XMLSchema#int> <urn:g>
+<urn:s1-1> <urn:p> "71"^^<http://www.w3.org/2001/XMLSchema#integer>
+<urn:s1-2> <urn:p> "007"^^<http://www.w3.org/2001/XMLSchema#int>
+<urn:s1-3> <urn:p> "1.50"^^<http://www.w3.org/2001/XMLSchema#decimal> <urn:g>
+<urn:s1-4> <urn:p> "text 1"
+<urn:s1-5> <urn:p> "x"@en
+<urn:s1-6> <urn:p> "x"^^<http://www.w3.org/1999/02/22-rdf-syntax-ns#langString> <urn:g>
+<urn:s1-7> <urn:p> <<( <urn:a> <urn:b> "9"^^<http://www.w3.org/2001/XMLSchema#int> )>>
+<urn:s1-8> <urn:p> <urn:o>

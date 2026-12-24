@@ -32,6 +32,7 @@ mod graph_store_executor;
 mod huge_pages_tests;
 pub mod image_backup;
 pub mod jobs;
+mod language_strings;
 mod loader;
 mod metadata;
 pub mod mutation;
@@ -120,7 +121,7 @@ pub use nrese_engine::memory::set_release as set_memory_release;
 pub use nrese_engine::place;
 pub use nrese_engine::{
     Applied, CorpusTuning, DEFAULT_READER_CORPUS_BYTES, EngineError, EngineStats, IndexEncoding,
-    LogCounts, LogExpectation, ReadModel, VocabularyEncoding, WalDamage,
+    LogCounts, LogExpectation, ReadModel, StoreFormat, VocabularyEncoding, WalDamage,
 };
 pub use nrese_engine::{RestoreReport, RestoreStop};
 pub use nrese_shacl::{ValidationReport, ValidationResult};

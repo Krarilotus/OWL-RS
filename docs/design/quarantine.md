@@ -122,6 +122,15 @@ document.
   again, and the log is rewritten without it (aside, synced, renamed) before anything
   commits, so a later commit at that revision can't bring it back.
 
+`converted-<revision>-<time>.jsonl` lies beside them and is no part of the quarantine: the statements
+the commit of that revision changed when it made the store's language strings without a
+language plain ones ([limits](../limits.md#language-datatypes)). A line has `was` and `now`, whole
+statements in N-Quads, the `reason`, and `joined` where the store held `now` already; lines with
+one `now` became one statement. The file is written aside, synced and named before the commit is
+made. If that commit never was, after a crash or a failed try, the next open removes the file; the
+others stay. While a store isn't in the new format yet, such a file says that a part of it is
+converted, and the store opens only once the rest is. Neither image backups nor replicas carry it: archive it with them.
+
 Both survive restarts; checkpoints and the WAL don't touch them. Image backups and
 restores carry the engine's files only, as for the namespaces: a restored store starts
 with the quarantine its directory has. A store in memory keeps them in memory.

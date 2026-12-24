@@ -130,11 +130,21 @@ come with. What is in is on
   string `"x"` and say so ([older exports](ops/backups.md#older-exports)). A repository's stored
   GraphDB ruleset, or the server's configured one, that names one, or a literal with a malformed
   language tag (`"x"@`), still opens and matches as it did, and the log warns of it at each
-  start: correct the rule. A store written by an earlier
-  version can hold such a literal, since its RDF/XML, JSON-LD and Binary RDF readers and SPARQL
-  took one. It is answered as it was stored, and an update whose `INSERT` template takes it
-  from the data writes the plain string `"x"`. `DELETE DATA` can't name it: remove it with
+  start: correct the rule. A store written by an earlier version can hold such a literal. The open
+  that [upgrades such a store](ops/server-setup.md#upgrading) makes each the plain string `"x"`,
+  inside triple terms too, once, and keeps the originals
+  ([the quarantine's directory](design/quarantine.md#3-where-it-is-kept)). A shape that asks for
+  `rdf:langString` stops nothing: the log names the violation. One in a triple term nested more than
+  128 levels deep stays. A replica gets
+  the change with a new image of its primary, and `print-query` and `backup` don't convert and give the
+  count. Until then the literal is answered as it was stored, and an update whose `INSERT` template
+  takes it from the data writes the plain string `"x"`. `DELETE DATA` can't name it: remove it with
   `DELETE { ?s ?p ?o } WHERE { ?s ?p ?o FILTER(DATATYPE(?o) = rdf:langString && LANG(?o) = "") }`.
+  A stored ruleset that names such a
+  literal keeps its meaning and can still derive it. An application that embeds the store derives
+  the inferences again after such an open, as after an ontology preload
+  (`MutationPipeline::open` does it): until then, reads see
+  the old ones, not certified.
 - N3 has no form for a triple term, so the library's two N3 writers (`n3::N3Serializer`,
   and `RdfSerializer` for `RdfFormat::N3`) refuse a graph that holds one, and the error names
   the term. N-Triples, N-Quads, Turtle and TriG write and read triple terms.

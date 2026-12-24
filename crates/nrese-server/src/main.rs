@@ -348,7 +348,30 @@ async fn run() -> Result<()> {
         }
     }
     // The role is the store's before it opens: a replica takes no certificate at its open.
-    let store = StoreService::new(config.store.clone())?;
+    let only_reads = matches!(
+        &cli.command,
+        CliCommand::Backup(_) | CliCommand::PrintQuery(_)
+    );
+    if cli.command == CliCommand::Serve {
+        nrese_store::SystemStore::check_beside(&config.store)?;
+    }
+    let store = StoreService::new(nrese_store::StoreConfig {
+        format: match only_reads {
+            true => nrese_store::StoreFormat::AsFound,
+            false => config.store.format,
+        },
+        ..config.store.clone()
+    })?;
+    if only_reads {
+        let held = store.untagged_language_strings();
+        if held > 0 {
+            eprintln!(
+                "this store has {held} literals of a form RDF doesn't have, language strings \
+                 without a language: open it once for writing to convert them (a replica takes \
+                 that from its primary)"
+            );
+        }
+    }
     default.apply(&store);
     if let CliCommand::Backup(dir) = &cli.command {
         let manifest = store

@@ -196,6 +196,11 @@ impl Engine {
             // The active segment may grow while it is read: its complete records count,
             // up to `latest`.
             let contents = wal::read_open_segment(&mut file, &path)?;
+            // A raised store's log from before it was raised isn't served: a replica could stop
+            // within a conversion. It starts again from an image.
+            if shared.dictionary.raised() && contents.raised != Some(true) {
+                continue;
+            }
             for record in contents.records {
                 oldest.get_or_insert(record.revision);
                 if record.revision < expected {
@@ -273,6 +278,12 @@ impl Engine {
     ) -> EngineResult<Applied> {
         let _slot = super::admit(&self.inner.writer, "writer")?;
         let shared = &self.inner.shared;
+        if shared.dictionary.raised() {
+            // Nothing checks what a log brings against what a raised store promises.
+            return Err(EngineError::Configuration(
+                "a store in the new format takes no primary's log: open it as a replica".to_owned(),
+            ));
+        }
         // Asked once for every answer: an empty or all-skipped one publishes no record, so no
         // append asks the log.
         shared.acknowledge_unchanged()?;

@@ -159,7 +159,7 @@ impl StoreService {
         self.make_receipt(ReceiptKind::Marked(ShaclCause::Rebuild))
     }
 
-    pub(super) fn ungated_receipt(&self) -> Receipt {
+    pub(crate) fn ungated_receipt(&self) -> Receipt {
         self.make_receipt(ReceiptKind::Marked(ShaclCause::Ungated))
     }
 

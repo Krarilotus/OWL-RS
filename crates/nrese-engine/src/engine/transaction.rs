@@ -579,6 +579,12 @@ impl<'e> Transaction<'e> {
         Ok(self.intern(term))
     }
 
+    /// [`Self::intern`] of what takes the place of a term the store holds, no deeper than that
+    /// one: past [`crate::Dictionary::triple_depth_limit`] where the store's own term is.
+    pub fn intern_in_place(&self, term: TermRef<'_>) -> TermId {
+        self.engine.shared.dictionary.intern_in_place(term)
+    }
+
     /// Whether this transaction takes `term` ([`Self::try_insert`]), or the refusal of a
     /// term nested too deep ([`crate::Dictionary::check_term`]), before anything of it is
     /// interned.
@@ -694,6 +700,7 @@ impl<'e> Transaction<'e> {
     /// Returns `false` if it was already asserted; asserting an inferred quad returns `true`
     /// (it becomes explicit). Growth past the room [`Self::try_reserve_inserts`] reserved is
     /// uncharged here ([`Self::try_insert_encoded`] charges it).
+    /// In a raised store none may be a language string's without a language: nothing checks it.
     pub fn insert_encoded(&mut self, quad: EncodedQuad) -> bool {
         let changed = self.pending.insert_asserted(quad);
         self.assert_unanswered(changed)

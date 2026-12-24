@@ -119,13 +119,19 @@ also refuses an image with no commit time, or a log record with none that comes 
 first record past `T` (restore by revision).
 These images have none:
 
-- images written before 7 November 2026 (checkpoint format 11);
+- images written before 7 November 2026 (checkpoint format 11 and earlier);
 - every image, a bulk replacement's included, of a store upgraded from such a checkpoint, or
   created before 2 October 2026;
 - images of a replica of one of these.
 
 To get restore by time for such a store, export it as N-Quads and `nrese-server load` the export
 into a new, empty data directory. That store's images have commit times.
+
+An image is in the format of the store it was taken of. One from before an
+[upgrade](server-setup.md#upgrading) can be restored by the old version and by the new one, whose first
+start then brings the store over. One from after it can't be opened by the old version. The originals of
+the text values an upgrade changed (`quarantine/converted-*.jsonl`) are in no image: copy them too, and
+move those of another store out of a directory before an image is placed there.
 
 The target data directory must be empty apart from `LOCK` and an empty `wal/`. If the store
 reports an unfinished restore, empty the directory and restore again.
