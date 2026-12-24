@@ -12,7 +12,7 @@
 //!     [--export FILE]
 //!     [--canonicalize FILE]... [--prepare-vector-graph DIM:METRIC] [--read-graphs IRI,...]
 //!     [--replication COMMITS:QUADS [--store DIR] [--replication-probe swap-one]]
-//!     [--held-views N,...] [--staggered-views VIEWS:ROWS]
+//!     [--disk-proof] [--held-views N,...] [--staggered-views VIEWS:ROWS]
 //!     [--recovery-prepare COMMITS:QUADS] [--recovery COMMITS:QUADS --store DIR --load FILE]
 //!     [--support-sets K|off] [--support-reader FILE [--support-commits FILE] [--support-updates FILE]]
 //! cargo run --release -p nrese-store --example perf_lab -- generate KIND OUT [key=value]...
@@ -77,6 +77,8 @@
 //!   every query measured as `NAME@STEM` (FILE's stem); a second file goes on from there. The
 //!   report's `states` tell what each measurement ran on (`modes::State`). `--after-only` leaves
 //!   out the first measurement, on the loaded store.
+//!   `--disk-proof`, with `--commits`, proves after them what they did with the disk, on a store on
+//!   disk or in memory, and times the disk's own part beside them (the report's `disk`, `disk.rs`).
 //!   `--cache-bytes N` gives the store a result cache (0, the lab's default: none; `default`: the
 //!   one a store has that sets none). `--cache-hits` reports what it answered in each query's
 //!   measured runs (`cache_hits`). The reading walks the whole cache just before them, outside
@@ -124,6 +126,7 @@
 
 use std::collections::BTreeMap;
 use std::io::Write;
+mod disk;
 mod generate;
 mod modes;
 mod recovery;
@@ -485,6 +488,7 @@ struct Args {
     first_read: bool,
     then_commits: Vec<PathBuf>,
     after_only: bool,
+    disk_proof: bool,
     readers: usize,
     clients: Vec<usize>,
     cache_bytes: usize,
@@ -552,6 +556,7 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
         first_read: false,
         then_commits: Vec::new(),
         after_only: false,
+        disk_proof: false,
         readers: 0,
         clients: Vec::new(),
         cache_bytes: 0,
@@ -639,6 +644,7 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
             "--first-read" => args.first_read = true,
             "--then-commits" => args.then_commits.push(value()?.into()),
             "--after-only" => args.after_only = true,
+            "--disk-proof" => args.disk_proof = true,
             "--readers" => {
                 args.readers = value()?.parse().map_err(|e| format!("--readers: {e}"))?
             }
@@ -769,6 +775,9 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
     }
     if args.after_only && args.then_commits.is_empty() {
         return Err("--after-only needs --then-commits".into());
+    }
+    if args.disk_proof && args.commits.is_none() {
+        return Err("--disk-proof needs --commits".into());
     }
     Ok(args)
 }
@@ -1548,6 +1557,7 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
         return Ok(());
     }
     let mut phases: Vec<(&'static str, String)> = Vec::new();
+    let proved = args.disk_proof.then(|| config.clone());
     let started = Instant::now();
     let store = Arc::new(StoreService::new(config)?);
     report.open_s = started.elapsed().as_secs_f64();
@@ -1779,6 +1789,8 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
             )
         });
         let mut receipts = args.shacl_gate.map(|_| modes::Receipts::default());
+        let logged = || store.engine_stats().wal_bytes_since_checkpoint;
+        let (logged_before, mut synced) = (logged(), Vec::new());
         report.sections.extend(modes::commits(
             &pipeline,
             file,
@@ -1786,7 +1798,13 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
             args.readers,
             args.first_read,
             receipts.as_mut(),
+            &mut synced,
         )?);
+        if let Some(config) = &proved {
+            let logged = logged().saturating_sub(logged_before);
+            let proof = disk::proof(&store, config, &synced, logged)?;
+            report.sections.push(("disk", proof));
+        }
         if let Some(program) = &program {
             // The maintained closure against one computed afresh, both as stored: the
             // report's count is the closure handed to the engine, which in compact mode
@@ -2273,6 +2291,13 @@ mod results_tests {
         let (ended, queries, _) = lab("after-nothing", &[LOADED], &["--after-only"], &[]);
         assert_eq!(ended, Err("--after-only needs --then-commits".into()));
         assert!(queries.is_empty());
+    }
+
+    /// Spec: `--disk-proof` proves something of commits, so without any it is refused.
+    #[test]
+    fn a_disk_proof_without_commits_is_refused() {
+        let args = parse_args(vec!["--disk-proof".to_owned()]).map(|_| ());
+        assert_eq!(args, Err("--disk-proof needs --commits".into()));
     }
 
     /// Spec: a state is what its commits made it, so a refused one ends the run.
