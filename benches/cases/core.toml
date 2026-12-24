@@ -2626,7 +2626,7 @@ est_min = 1
 [[case]]
 name = "read-rdfxml"
 area = "parse"
-what = "the RDF/XML reader alone, as read-brf: 5,000 nodes of ten statements each, with languages, an entity, relative IRIs and nested nodes"
+what = "the RDF/XML reader alone, as read-brf: 5,000 nodes of ten statements each, with languages, an entity, relative IRIs and nested nodes. A watch: it guards the only case that reads RDF/XML, and no loss has been shown with it (-0.01 % instructions where one was looked for)"
 semantics = "none"
 data = "documents literals=20000 nodes=5000"
 tool_loads = false
@@ -2673,7 +2673,7 @@ est_min = 1
 [[case]]
 name = "lookup-limit"
 area = "query"
-what = "one subject's name with a LIMIT: so short that a query's set-up shows, which longer queries hide"
+what = "one subject's name with a LIMIT: so short that a query's set-up shows, which longer queries hide. A dearer set-up showed as 1.18 % more instructions here, and more clearly in lookup-ask"
 semantics = "none"
 data = "social people=5000"
 args = ["--runs", "50", "--batch", "1000"]
