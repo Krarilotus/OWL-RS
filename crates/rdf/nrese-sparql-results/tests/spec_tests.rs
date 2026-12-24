@@ -65,7 +65,7 @@ fn slice_rows(format: QueryResultsFormat, bytes: &[u8]) -> Result<Rows, String> 
         Err(error) => Err(error.to_string()),
         Ok(SliceQueryResultsParserOutput::Boolean(_)) => Err("a boolean".to_owned()),
         Ok(SliceQueryResultsParserOutput::Solutions(parser)) => parser
-            .map(|row| row.map(|s| s.values().to_vec()).map_err(|e| e.to_string()))
+            .map(|row| row.map(|s| s.into_values()).map_err(|e| e.to_string()))
             .collect(),
     }
 }
@@ -76,7 +76,7 @@ fn reader_rows(format: QueryResultsFormat, bytes: &[u8]) -> Result<Rows, String>
         Err(error) => Err(error.to_string()),
         Ok(ReaderQueryResultsParserOutput::Boolean(_)) => Err("a boolean".to_owned()),
         Ok(ReaderQueryResultsParserOutput::Solutions(parser)) => parser
-            .map(|row| row.map(|s| s.values().to_vec()).map_err(|e| e.to_string()))
+            .map(|row| row.map(|s| s.into_values()).map_err(|e| e.to_string()))
             .collect(),
     }
 }
@@ -223,8 +223,46 @@ fn a_triple_term_is_read_whole_or_refused() {
         let outcome = reads(format, &document, vec![vec![Some(nested.clone())]]);
         table.row(true, document, outcome);
     }
-    let literal = r#"{"type":"literal","value":"p"}"#;
+    // Of members or parts that come twice, the last counts, at the top and further in.
     let json_inner = parts(&s, &p, &o);
+    let value = |members: &str| format!("{{{members}}}");
+    let triple = |object: &str| format!(r#"{{"subject":{s},"predicate":{p},"object":{object}}}"#);
+    let (first, last) = (triple(&s), triple(&json_inner));
+    let twice = [
+        value(&format!(
+            r#""type":"triple","value":{first},"value":{last}"#
+        )),
+        value(&format!(r#""type":"triple","value":"x","value":{last}"#)),
+        value(&format!(
+            r#""value":{first},"type":"uri","type":"triple","value":{last}"#
+        )),
+        json_triple(&format!(
+            r#""subject":{s},"predicate":{p},"object":{first_object},"object":{json_inner}"#,
+            first_object = parts(&s, &p, &s)
+        )),
+    ];
+    let text_last = value(&format!(r#""type":"uri","value":{first},"value":"urn:s""#));
+    for (document, expected) in twice
+        .iter()
+        .map(|value| (value, nested.clone()))
+        .chain([(&text_last, NamedNode::new_unchecked("urn:s").into())])
+    {
+        let outcome = reads(
+            Json,
+            &json_value(document),
+            vec![vec![Some(expected.clone())]],
+        );
+        table.row(true, document, outcome);
+        let [subject, predicate] = ["urn:s", "urn:p"].map(NamedNode::new_unchecked);
+        let around = Triple::new(subject, predicate, expected).into();
+        let outcome = reads(
+            Json,
+            &json_value(&parts(&s, &p, document)),
+            vec![vec![Some(around)]],
+        );
+        table.row(true, ("inside", document), outcome);
+    }
+    let literal = r#"{"type":"literal","value":"p"}"#;
     for (format, document) in [
         // A triple term, or a literal, where only a node or an IRI may stand.
         (Json, json_value(&parts(&json_inner, &p, &o))),
@@ -279,7 +317,13 @@ fn a_triple_term_is_read_whole_or_refused() {
             Tsv,
             "?x\n<<( <urn:s> <urn:p> <<( <urn:s> <urn:p> <urn:o> )>>\n".to_owned(),
         ),
-        // A triple's value where the type says an IRI, and the reverse.
+        // A triple's value where the type says an IRI, and the reverse; the last value counts.
+        (
+            Json,
+            json_value(&format!(
+                r#"{{"type":"triple","value":{first},"value":"urn:s"}}"#
+            )),
+        ),
         (
             Json,
             json_value(&json_inner.replacen(r#""type":"triple""#, r#""type":"uri""#, 1)),
@@ -288,6 +332,127 @@ fn a_triple_term_is_read_whole_or_refused() {
     ] {
         let outcome = refused(format, &document);
         table.row(true, document, outcome);
+    }
+    // A triple term as subject is refused in words, not by writing it out.
+    let in_json = json_value(&parts(&json_inner, &p, &o));
+    let in_xml = xml_value(&format!(
+        "<triple><subject>{xml_inner}</subject>{xp}{xo}</triple>"
+    ));
+    let in_tsv = "?x\n<<( <<( <urn:s> <urn:p> <urn:o> )>> <urn:p> <urn:o> )>>\n".to_owned();
+    for (format, document, words) in [
+        (
+            Json,
+            in_json,
+            "a triple's subject must be an IRI or a blank node",
+        ),
+        (
+            Xml,
+            in_xml,
+            "a triple's subject must be an IRI or a blank node",
+        ),
+        (Tsv, in_tsv, "a triple term can only be a triple's object"),
+    ] {
+        let told = slice_rows(format, document.as_bytes()).unwrap_err();
+        let outcome = match told.contains(words) {
+            true => Ok(()),
+            false => Err(told),
+        };
+        table.row(false, ("words", document), outcome);
+    }
+    table.done();
+}
+
+/// A term holds its text and no more, however its document wrote that text: whoever keeps the
+/// terms counts them by their length.
+#[test]
+fn a_term_holds_no_room_beside_its_text() {
+    /// The strings `term` holds.
+    fn held(term: Term) -> Vec<String> {
+        match term {
+            Term::NamedNode(node) => vec![node.into_string()],
+            Term::BlankNode(node) => vec![node.into_string()],
+            Term::Literal(literal) => {
+                let (value, datatype, language, _) = literal.destruct();
+                [Some(value), datatype.map(NamedNode::into_string), language]
+                    .into_iter()
+                    .flatten()
+                    .collect()
+            }
+            Term::Triple(triple) => {
+                let mut texts = held(triple.subject.into());
+                texts.push(triple.predicate.into_string());
+                texts.extend(held(triple.object));
+                texts
+            }
+        }
+    }
+    let json = |a: &str| {
+        format!(
+            r#"{{"head":{{"vars":["x","y","z"]}},"results":{{"bindings":[{{
+                "x":{{"type":"uri","value":"urn:{a}"}},
+                "y":{{"type":"literal","value":"{a}","xml:lang":"{a}"}},
+                "z":{{"type":"triple","value":{{
+                    "subject":{{"type":"bnode","value":"{a}"}},
+                    "predicate":{{"type":"uri","value":"urn:{a}"}},
+                    "object":{{"type":"literal","value":"{a}","datatype":"urn:{a}"}}}}}}}}]}}}}"#
+        )
+    };
+    let xml = |a: &str| {
+        format!(
+            r#"<sparql xmlns="{NS}"><head><variable name="x"/><variable name="y"/><variable name="z"/></head>
+               <results><result><binding name="x"><uri>urn:{a}</uri></binding>
+               <binding name="y"><literal xml:lang="{a}">{a}</literal></binding>
+               <binding name="z"><triple><subject><bnode>{a}</bnode></subject>
+               <predicate><uri>urn:{a}</uri></predicate>
+               <object><literal datatype="urn:{a}">{a}</literal></object></triple></binding>
+               </result></results></sparql>"#
+        )
+    };
+    // A blank node's label and a language tag have no escapes in TSV.
+    let tsv = |a: &str| {
+        format!(
+            "?x\t?y\t?z\n<urn:{a}>\t\"{a}\"@aaaaa\t<<( _:aaaaa <urn:{a}> \"{a}\"^^<urn:{a}> )>>\n"
+        )
+    };
+    let mut table = Table::default();
+    for (format, plain, escaped) in [
+        (
+            QueryResultsFormat::Json,
+            json("aaaaa"),
+            json(&r"\u0061".repeat(5)),
+        ),
+        (
+            QueryResultsFormat::Xml,
+            xml("aaaaa"),
+            xml(&"&#97;".repeat(5)),
+        ),
+        (
+            QueryResultsFormat::Tsv,
+            tsv("aaaaa"),
+            tsv(&r"\U00000061".repeat(5)),
+        ),
+    ] {
+        for (document, guard) in [(plain, true), (escaped, false)] {
+            for read in [slice_rows, reader_rows] {
+                let texts: Vec<String> = read(format, document.as_bytes())
+                    .unwrap_or_else(|error| panic!("{format}: {error}: {document}"))
+                    .remove(0)
+                    .into_iter()
+                    .flatten()
+                    .flat_map(held)
+                    .collect();
+                let mut expected = vec!["urn:aaaaa", "aaaaa", "aaaaa", "aaaaa", "urn:aaaaa"];
+                expected.extend(["aaaaa", "urn:aaaaa"]);
+                table.row(
+                    true,
+                    (format, "the text"),
+                    same(texts.iter().map(String::as_str).collect(), expected),
+                );
+                let room = texts.iter().map(|text| (text.capacity(), text.len()));
+                let room: Vec<_> = room.filter(|(held, long)| held != long).collect();
+                table.row(guard, (format, "held, long"), same(room, vec![]));
+            }
+        }
     }
     table.done();
 }
