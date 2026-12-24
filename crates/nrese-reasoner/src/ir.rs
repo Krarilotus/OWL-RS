@@ -19,6 +19,8 @@
 
 use std::fmt;
 
+use nrese_rdf::{DatatypeRef, NamedNodeRef};
+
 use crate::eval::Poller;
 
 pub use nrese_owl::vocab::{OWL, RDF, RDFS, XSD};
@@ -27,7 +29,7 @@ pub use nrese_owl::vocab::{OWL, RDF, RDFS, XSD};
 /// engine's dictionary; tests use a local one.
 pub trait Vocabulary {
     fn iri(&mut self, iri: &str) -> u64;
-    fn literal(&mut self, lexical: &str, datatype: &str) -> u64;
+    fn literal(&mut self, lexical: &str, datatype: DatatypeRef<'_>) -> u64;
     /// A language-tagged string (user rules may mention one).
     fn language_literal(&mut self, lexical: &str, language: &str) -> u64;
     /// The ids blank nodes take, `low..=high`, where they are one range: GraphDB's
@@ -650,6 +652,34 @@ fn tokens(text: &str) -> Vec<String> {
     out
 }
 
+/// The datatype `iri` of a rule's constant `lexical`: an IRI, so without the U+0000 that ends
+/// one in a dictionary key, and none that needs a language tag.
+pub(crate) fn constant_datatype<'a>(
+    lexical: &str,
+    iri: &'a str,
+) -> Result<DatatypeRef<'a>, String> {
+    let wrong = |why: &str| format!("\"{}\"^^<{}>: {why}", shown(lexical), shown(iri));
+    let node = NamedNodeRef::new(iri).map_err(|error| wrong(&error.to_string()))?;
+    DatatypeRef::new(node).map_err(|_| wrong("this datatype needs a language tag"))
+}
+
+/// `text` as a message shows it: its first 100 characters, on one line.
+pub(crate) fn shown(text: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in text.chars().enumerate() {
+        match c {
+            _ if i == 100 => {
+                out.push('…');
+                break;
+            }
+            '\u{2028}' | '\u{2029}' => out.extend(c.escape_default()),
+            _ if c.is_control() => out.extend(c.escape_default()),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 fn expand(prefixed: &str) -> Result<String, String> {
     let (prefix, local) = prefixed
         .split_once(':')
@@ -685,7 +715,10 @@ fn term(
         let (lexical, datatype) = rest
             .split_once("\"^^")
             .ok_or_else(|| format!("expected \"…\"^^type: {text}"))?;
-        return Ok(Term::Const(vocabulary.literal(lexical, &expand(datatype)?)));
+        let iri = expand(datatype)?;
+        return Ok(Term::Const(
+            vocabulary.literal(lexical, constant_datatype(lexical, &iri)?),
+        ));
     }
     Ok(Term::Const(vocabulary.iri(&expand(text)?)))
 }
@@ -719,6 +752,21 @@ mod tests {
         assert_eq!(error.position, Some(Position { line: 2, column: 4 }));
     }
 
+    /// Spec (RDF 1.2 Concepts §3.3): a literal has `rdf:langString` from its language tag
+    /// only, so a rule that names one without a tag names no literal: an error, not a
+    /// constant no statement holds.
+    #[test]
+    fn a_constant_of_a_language_datatype_is_refused() {
+        let rule = |datatype: &str| {
+            let text = format!("r: (?x rdf:value \"a\"^^{datatype}) -> (?x rdf:type rdf:List)\n");
+            parse_rules(&text, &mut LocalVocabulary::default())
+        };
+        assert!(rule("xsd:token").is_ok());
+        for datatype in ["rdf:langString", "rdf:dirLangString"] {
+            assert!(rule(datatype).is_err(), "{datatype}");
+        }
+    }
+
     #[test]
     fn parses_rules_with_guards_continuations_and_false_heads() {
         let mut vocabulary = LocalVocabulary::default();
@@ -740,7 +788,7 @@ mod tests {
         );
         assert_eq!(rules[0].variables(), 4);
         assert_eq!(rules[1].head, Head::Inconsistent);
-        let literal = vocabulary.literal("1", &format!("{XSD}nonNegativeInteger"));
+        let literal = vocabulary.literal("1", nrese_rdf::vocab::xsd::NON_NEGATIVE_INTEGER);
         assert_eq!(rules[2].body[0].0[2], Term::Const(literal));
     }
 

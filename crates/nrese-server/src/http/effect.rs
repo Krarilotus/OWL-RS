@@ -70,7 +70,8 @@ fn spawn<T: Clone + Send + Sync + 'static, H: Send + 'static>(
 pub(super) const UNKNOWN_OUTCOME: &str =
     "whether it was applied is unknown: read the data before sending it again";
 
-pub(super) fn unknown() -> ApiError {
+/// The one answer to a write whose outcome is unknown, whichever route it came by.
+pub(crate) fn unknown() -> ApiError {
     ApiError::internal(UNKNOWN_OUTCOME)
 }
 

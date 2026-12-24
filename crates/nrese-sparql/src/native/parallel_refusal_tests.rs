@@ -550,18 +550,17 @@ fn an_index_join_keeps_the_first_shared_refusal_in_a_key() {
 #[test]
 fn spatial_chunks_on_many_workers_are_refused_only_where_one_worker_is() {
     const GEO: &str = "http://www.opengis.net/ont/geosparql#";
-    let wkt = NamedNode::new_unchecked(format!("{GEO}wktLiteral"));
+    let wkt = nrese_rdf::vocab::geosparql::WKT_LITERAL;
     let as_wkt = NamedNode::new_unchecked(format!("{GEO}asWKT"));
     let points = 2 * PARALLEL_EXPRESSION_ROWS;
     let far: Vec<String> = (0..512)
         .map(|k| format!("({} {})", -5_000 - k, -5_000 - k))
         .collect();
-    let multipoint =
-        Literal::new_typed_literal(format!("MULTIPOINT({})", far.join(", ")), wkt.clone());
+    let multipoint = Literal::new_typed_literal(format!("MULTIPOINT({})", far.join(", ")), wkt);
     let engine = store(
         (1..=points)
             .map(|i| {
-                let point = Literal::new_typed_literal(format!("POINT({i} {i})"), wkt.clone());
+                let point = Literal::new_typed_literal(format!("POINT({i} {i})"), wkt);
                 (node(&format!("g{i}")), as_wkt.clone(), point.into())
             })
             .chain(std::iter::once((

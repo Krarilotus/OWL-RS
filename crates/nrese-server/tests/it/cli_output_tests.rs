@@ -537,6 +537,56 @@ fn published_load_names_its_kept_quarantine() -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
+/// A load whose rebuild of the inferences meets the process's memory limit, with only errors
+/// logged: the error names the revision the load published and says not to load it again, and
+/// the store holds the data at that revision. A load that published nothing claims no revision.
+#[test]
+fn a_load_whose_rebuild_fails_names_its_revision() -> Result<(), Box<dyn std::error::Error>> {
+    if !nrese_exec::memory::READS_MEMORY {
+        // No process limit can be enforced on this target: nothing to stop.
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let data = dir.path().join("data");
+    let stored = "<urn:a> <urn:p> <urn:b> .\n";
+    for (name, content, expected) in [
+        (
+            "new.nt",
+            format!("{stored}_:c <urn:p> <urn:b> .\n"),
+            "Error: the load completed at published revision 1. Don't load it again. The rebuild of the inferences didn't complete",
+        ),
+        (
+            "known.nt",
+            stored.to_owned(),
+            "Error: reasoning after the bulk load failed",
+        ),
+    ] {
+        let file = dir.path().join(name);
+        std::fs::write(&file, content)?;
+        let output = run(nrese(dir.path(), &data)
+            .env("RUST_LOG", "error")
+            .env("NRESE_REASONING_MODE", "rdfs")
+            .env("NRESE_PROCESS_MEMORY_BYTES", "1MiB")
+            .arg("load")
+            .arg(&file))?;
+        assert_eq!(output.status.code(), Some(1), "{name}: {}", output.stderr);
+        assert!(
+            output.stderr.contains("at the process's memory limit"),
+            "{name}: the rebuild wasn't stopped at the limit: {}",
+            output.stderr
+        );
+        let told = output
+            .stderr
+            .lines()
+            .find(|line| line.starts_with("Error:"));
+        assert_eq!(told, Some(expected), "{name}: {}", output.stderr);
+        let store = nrese_store::StoreService::new(nrese_store::StoreConfig::on_disk(&data))?;
+        assert_eq!(store.current_revision(), 1, "{name}");
+        assert_eq!(store.stats()?.quad_count, 2, "{name}");
+    }
+    Ok(())
+}
+
 /// Spec (docs/design/owl2-dl.md, `dl.answers`): with `dl.answers = exact`, `query` refuses what
 /// the server refuses: an answer OWL 2 DL doesn't certify, here one the rules derive from an
 /// annotation property's domain. Nothing is printed on standard output.

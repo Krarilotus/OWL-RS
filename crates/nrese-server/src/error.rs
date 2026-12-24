@@ -168,6 +168,18 @@ impl ApiError {
     pub fn internal(message: impl Into<String>) -> Self {
         Self::Internal(message.into())
     }
+
+    /// This error of the repository, its status as it is, with `note` (a sentence after a
+    /// space, or nothing) after its text.
+    pub(crate) fn noted(mut self, note: &str) -> Self {
+        use ApiError::{Busy, Internal, NotFound, ServiceUnavailable};
+        if let Internal(told) | NotFound(told) | ServiceUnavailable(told) | Busy(told) = &mut self
+            && !note.is_empty()
+        {
+            *told = format!("{told}.{note}");
+        }
+        self
+    }
 }
 
 impl IntoResponse for ApiError {

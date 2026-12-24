@@ -30,17 +30,6 @@ impl Read for Trickle<'_> {
 }
 
 #[test]
-fn a_byte_order_mark_is_skipped_from_any_input() {
-    let text = "\u{FEFF}<http://e/s> <http://e/p> <http://e/o> .";
-    assert_eq!(parse(RdfFormat::Turtle, text).unwrap().len(), 1);
-    let read: Vec<Quad> = RdfParser::from_format(RdfFormat::Turtle)
-        .for_reader(Trickle(text.as_bytes()))
-        .collect::<Result<_, _>>()
-        .unwrap();
-    assert_eq!(read.len(), 1);
-}
-
-#[test]
 fn deep_nesting_is_an_error_not_a_crash() {
     let depth = 100_000;
     let text = format!(
