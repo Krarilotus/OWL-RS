@@ -58,15 +58,49 @@ pub enum PatternError {
 type Tables =
     Pool<meta::Cache, Box<dyn Fn() -> meta::Cache + Send + Sync + UnwindSafe + RefUnwindSafe>>;
 
-/// A pattern with the tables of whoever searches with it many times, a filter or a shape: they go
-/// when it does.
+/// A pattern for whoever searches with it many times, a filter or a shape: a clone of the library's,
+/// whose tables go when it does.
 #[derive(Debug)]
-pub struct Matcher(Arc<Pattern>, Tables);
+pub struct Matcher {
+    regex: meta::Regex,
+    literal: Option<Arc<Literal>>,
+    /// What the rest is charged to.
+    _pattern: Arc<Pattern>,
+}
 
 impl Matcher {
     #[inline]
     pub fn is_match(&self, text: &str) -> bool {
-        self.0.is_match_on(Some(&self.1), text)
+        let known = self.literal.as_deref().and_then(|l| l.decides(text));
+        known.unwrap_or_else(|| self.regex.is_match(text))
+    }
+}
+
+/// A fixed text that decides for many texts whether a pattern matches, without a search.
+#[derive(Debug)]
+enum Literal {
+    /// The whole pattern.
+    Whole(Finder<'static>),
+    /// Its ending where the characters before it could also be it (`\w+ing`): there the library,
+    /// which looks for the first start, reads all of a text. With the ASCII characters, as bits,
+    /// that directly before it make a match.
+    Ending(Finder<'static>, u128),
+}
+
+impl Literal {
+    #[inline]
+    fn decides(&self, text: &str) -> Option<bool> {
+        let text = text.as_bytes();
+        match self {
+            Self::Whole(fixed) => Some(fixed.find(text).is_some()),
+            Self::Ending(ending, before) => match ending.find(text) {
+                None => Some(false),
+                Some(at) => {
+                    let last = text[..at].last();
+                    (last.is_some_and(|&b| b < 128 && (before >> b) & 1 == 1)).then_some(true)
+                }
+            },
+        }
     }
 }
 
@@ -74,12 +108,7 @@ impl Matcher {
 #[derive(Debug)]
 pub(super) struct Pattern {
     regex: meta::Regex,
-    /// Its ending where the characters before it could also be it (`\w+ing`): there the library,
-    /// which looks for the first start, reads all of a text. With the ASCII characters, as bits,
-    /// that directly before it make a match.
-    ending: Option<(Finder<'static>, u128)>,
-    /// The fixed text that is the whole pattern.
-    fixed: Option<Finder<'static>>,
+    literal: Option<Arc<Literal>>,
     groups: usize,
     /// Those of its searches outside a [`Matcher`]; `None`: each makes them and lets them go.
     tables: Option<Tables>,
@@ -91,32 +120,15 @@ pub(super) struct Pattern {
 
 impl Pattern {
     pub(super) fn is_match(&self, text: &str) -> bool {
-        self.is_match_on(self.tables.as_ref(), text)
-    }
-
-    #[inline]
-    fn is_match_on(&self, tables: Option<&Tables>, text: &str) -> bool {
-        if let Some(fixed) = &self.fixed {
-            return fixed.find(text.as_bytes()).is_some();
-        }
-        if let Some((ending, before)) = &self.ending {
-            let Some(at) = ending.find(text.as_bytes()) else {
-                return false;
-            };
-            let last = text.as_bytes()[..at].last();
-            if last.is_some_and(|&b| b < 128 && (before >> b) & 1 == 1) {
-                return true;
-            }
-        }
+        let known = self.literal.as_deref().and_then(|l| l.decides(text));
         let input = Input::new(text).earliest(true);
-        self.lend(tables, |cache| {
-            self.regex.search_half_with(cache, &input).is_some()
+        known.unwrap_or_else(|| {
+            self.lend(|cache| self.regex.search_half_with(cache, &input).is_some())
         })
     }
 
-    #[inline]
-    fn lend<T>(&self, tables: Option<&Tables>, search: impl FnOnce(&mut meta::Cache) -> T) -> T {
-        match (&self.own, tables) {
+    fn lend<T>(&self, search: impl FnOnce(&mut meta::Cache) -> T) -> T {
+        match (&self.own, &self.tables) {
             (Some(own), _) => search(&mut own.lock().unwrap_or_else(PoisonError::into_inner)),
             (None, Some(tables)) => search(&mut tables.get()),
             (None, None) => search(&mut self.regex.create_cache()),
@@ -135,7 +147,7 @@ impl Pattern {
 
     /// `text` with every match replaced: `replacement` as `Captures::interpolate_string` reads it.
     pub(super) fn replace_all(&self, text: &str, replacement: &str) -> String {
-        self.lend(self.tables.as_ref(), |cache| {
+        self.lend(|cache| {
             // Without a `$` only the places are asked for.
             let mut found = (replacement.contains('$')).then(|| self.regex.create_captures());
             let mut searcher = Searcher::new(Input::new(text));
@@ -245,11 +257,14 @@ impl Patterns {
         token.is_some_and(CancellationToken::is_cancelled)
     }
 
-    /// [`Self::get`], with tables for many searches.
+    /// [`Self::get`], for many searches.
     pub fn matcher(&self, text: &str, flags: &str) -> Result<Matcher, PatternError> {
         let pattern = self.get(text, flags, false)?;
-        let tables = pattern.tables();
-        Ok(Matcher(pattern, tables))
+        Ok(Matcher {
+            regex: pattern.regex.clone(),
+            literal: pattern.literal.clone(),
+            _pattern: pattern,
+        })
     }
 
     /// The pattern `text` with `flags` (XPath's: i, s, m, x, and q, the text is a literal
@@ -295,18 +310,17 @@ impl Patterns {
         }
         // Its key, its fixed text and its place in the map, which grows to twice its size.
         let kept = 2 * (text.len() + flags.len()) + 4 * size_of::<(Written, Known)>();
-        // A short text is built small first: few need more, and a small query has room for it.
-        let mut program = match built <= build::SHORT {
-            true => build::SMALL,
-            false => build::PROGRAM,
-        };
+        let ceiling = |program| build::ceiling(built, program) + 2 * built + kept;
+        // Without room for the largest program a short text is built small first: few need more, and
+        // one that does is then built twice.
+        let small = built <= build::SHORT && self.budget.remaining() < ceiling(build::PROGRAM);
+        let mut program = if small { build::SMALL } else { build::PROGRAM };
         let shared = known.len() < sharing;
         let mut forget = || forget_unused(&mut known);
         let compiled = loop {
             if self.stopped() {
                 return Err(PatternError::Stopped);
             }
-            let ceiling = build::ceiling(built, program) + 2 * built + kept;
             let mut held = Reservation::new(Arc::clone(&self.budget));
             let mut room = |held: &mut Reservation, bytes| {
                 if held.bytes() + self.budget.remaining() < bytes {
@@ -314,7 +328,7 @@ impl Patterns {
                 }
                 held.resize(bytes).map_err(PatternError::Memory)
             };
-            room(&mut held, ceiling)?;
+            room(&mut held, ceiling(program))?;
             match self.compile(&asked, program, held, kept, &mut room) {
                 Err((PatternError::Limit(PatternLimit::Program), _))
                     if program < build::PROGRAM =>
@@ -371,10 +385,9 @@ impl Patterns {
             Ok(built) => built,
             Err(error) => return Err((error, held)),
         };
-        let ending = ending(&hir);
-        let fixed = match hir.kind() {
-            HirKind::Literal(text) => Some(Finder::new(&text.0).into_owned()),
-            _ => None,
+        let literal = match hir.kind() {
+            HirKind::Literal(text) => Some(Literal::Whole(Finder::new(&text.0).into_owned())),
+            _ => ending(&hir),
         };
         let groups = hir.properties().explicit_captures_len();
         drop(written);
@@ -395,8 +408,7 @@ impl Patterns {
         Ok(Pattern {
             own: own.then(|| Box::new(Mutex::new(regex.create_cache()))),
             tables: None,
-            ending,
-            fixed,
+            literal: literal.map(Arc::new),
             groups,
             regex,
             _held: held,
@@ -416,8 +428,8 @@ const OUTSIDE: usize = 16 << 10;
 /// 1 MiB of what is in use, and keeping more.
 const TABLES: usize = 9 << 20;
 
-/// [`Pattern::ending`], of a pattern it can help.
-fn ending(hir: &Hir) -> Option<(Finder<'static>, u128)> {
+/// [`Literal::Ending`], of a pattern it can help.
+fn ending(hir: &Hir) -> Option<Literal> {
     let HirKind::Concat(parts) = hir.kind() else {
         return None;
     };
@@ -437,7 +449,7 @@ fn ending(hir: &Hir) -> Option<(Finder<'static>, u128)> {
         let whole = parts.len() == 2 && run.min <= 1 && hir.properties().look_set().is_empty();
         let ascii = class.iter().flat_map(|r| r.start()..=r.end().min('\x7f'));
         let before = ascii.fold(0, |bits, c| bits | (u128::from(whole) << u32::from(c)));
-        return covered.then(|| (Finder::new(&ending.0).into_owned(), before));
+        return covered.then(|| Literal::Ending(Finder::new(&ending.0).into_owned(), before));
     }
     None
 }
