@@ -376,6 +376,79 @@ fn edges_deleted_and_inserted_at_once_keep_a_transitive_property_closed() {
     assert!(both > 50, "cases that lose pairs and gain an edge: {both}");
 }
 
+/// The same under OWL 2 RL where the commit changes the property's declaration too: `ex:p` is
+/// declared transitive itself, through a class below `owl:TransitiveProperty`, both ways or
+/// not at all, before the commit and after it, each drawn. So a commit takes the declaration
+/// away, gives it, or takes away one way while the other gives it back, always beside a
+/// deleted and an inserted edge; half the deleted edges come back through the other property.
+#[test]
+fn a_declaration_lost_or_given_beside_changed_edges_keeps_a_transitive_property_closed() {
+    const WAYS: [&str; 2] = ["ex:p rdf:type owl:TransitiveProperty", "ex:p rdf:type ex:S"];
+    let mut next = rng(0x7a5_1e55);
+    let (mut lost, mut given, mut regained) = (0, 0, 0);
+    for case in 0..test_cases(200, 1500) {
+        let edge = |next: &mut dyn FnMut(usize) -> usize| {
+            let property = ["p", "q"][next(2)];
+            format!("ex:n{} ex:{property} ex:n{}", next(6), next(6))
+        };
+        let mut edges: Vec<String> = (0..4 + next(6)).map(|_| edge(&mut next)).collect();
+        edges.sort();
+        edges.dedup();
+        let mut deleted: Vec<String> = (0..1 + next(2))
+            .map(|_| edges[next(edges.len())].clone())
+            .collect();
+        deleted.sort();
+        deleted.dedup();
+        let mut inserted = vec![edge(&mut next)];
+        while edges.contains(&inserted[0]) {
+            inserted[0] = edge(&mut next);
+        }
+        for gone in &deleted {
+            let other = match gone.contains(" ex:p ") {
+                true => gone.replace(" ex:p ", " ex:q "),
+                false => gone.replace(" ex:q ", " ex:p "),
+            };
+            if next(2) == 0 && !edges.contains(&other) && !inserted.contains(&other) {
+                inserted.push(other);
+            }
+        }
+        // Which ways declare it, by bit.
+        let (before, after) = (next(4), next(4));
+        for (bit, way) in WAYS.into_iter().enumerate() {
+            let [was, is] = [before, after].map(|ways| ways & (1 << bit) != 0);
+            if was {
+                edges.push(way.to_owned());
+            }
+            match (was, is) {
+                (true, false) => deleted.push(way.to_owned()),
+                (false, true) => inserted.push(way.to_owned()),
+                _ => {}
+            }
+        }
+        lost += usize::from(before != 0 && after == 0);
+        given += usize::from(before == 0 && after != 0);
+        regained += usize::from(before & !after != 0 && after != 0);
+        edges.push("ex:S rdfs:subClassOf owl:TransitiveProperty".to_owned());
+        edges.push("ex:q rdfs:subPropertyOf ex:p".to_owned());
+        let mut vocabulary = LocalVocabulary::default();
+        let mut facts = |lines: &[String]| {
+            let mut facts = load(&mut vocabulary, &lines.join("\n"));
+            facts.sort_unstable();
+            facts
+        };
+        let (asserted, added, removed) = (facts(&edges), facts(&inserted), facts(&deleted));
+        let (maintained, expected, _) = commit(&mut vocabulary, None, &asserted, &added, &removed);
+        assert_eq!(
+            maintained, expected,
+            "case {case}: {edges:?} without {deleted:?}, with {inserted:?}"
+        );
+    }
+    assert!(
+        lost > 15 && given > 15 && regained > 15,
+        "declarations lost {lost}, given {given}, regained {regained}"
+    );
+}
+
 /// Two changes a random draw may miss, under OWL 2 RL. An edge inserted beside a deleted one,
 /// behind a node that lost nothing. And a deleted declaration that a class below
 /// `owl:TransitiveProperty` still gives, where the edge that closes the new pair is derived
