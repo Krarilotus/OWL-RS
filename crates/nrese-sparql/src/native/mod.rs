@@ -7456,10 +7456,15 @@ impl<'a> Context<'a> {
             .collect();
         let first: Vec<Option<&nrese_exec::IdMap<Number>>> =
             layers.iter().map(|maps| maps.first().copied()).collect();
-        let states = states(&plans, table, group_of, groups, |a, id| {
-            let others = || layers[a].iter().skip(1).find_map(|map| map.get(&id));
-            first[a].and_then(|map| map.get(&id)).or_else(others)
-        });
+        let in_first = |a: usize, id: u64| first[a].and_then(|map| map.get(&id));
+        let states = if layers.iter().all(|maps| maps.len() < 2) {
+            states(&plans, table, group_of, groups, in_first)
+        } else {
+            states(&plans, table, group_of, groups, |a, id| {
+                let others = || layers[a].iter().skip(1).find_map(|map| map.get(&id));
+                in_first(a, id).or_else(others)
+            })
+        };
         let Some(states) = states else {
             return Ok(None);
         };
@@ -8070,6 +8075,10 @@ fn remembered<'m>(
 
 /// `added` into `into`: an expression's map moved where `into` has none for it.
 fn merge_numbers(into: &mut Numbers, added: Numbers) {
+    if into.is_empty() {
+        *into = added;
+        return;
+    }
     for (key, new) in added {
         match into.entry(key) {
             hashbrown::hash_map::Entry::Occupied(mut known) => known.get_mut().extend(new),
