@@ -16,11 +16,13 @@ use super::{LoadFile, percent_encode_iris, rdf_end_tag};
 pub(super) const MAX_TEXT: u64 = MAX_STATEMENT_TEXT as u64;
 
 /// What a line of N-Triples or N-Quads held, `line` being its first [`MAX_TEXT`] bytes or more:
-/// none where it doesn't start as a statement does, else one. The one is exact where the line
-/// reads as a single statement once its IRIs are percent-encoded. Any other may hold a second one,
-/// as where files are joined without a line end, or be the first line of one that was broken.
+/// none where it doesn't start as a statement does, a byte order mark aside, else one. The one is
+/// exact where the line reads as a single statement once its IRIs are percent-encoded. Any other
+/// may hold a second one, as where files are joined without a line end, or be the first line of one
+/// that was broken.
 pub(super) fn of_line(source: &LoadFile, line: &[u8]) -> (u64, bool) {
     let start = &line[..line.len().min(MAX_STATEMENT_TEXT)];
+    let start = start.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(start);
     if !matches!(start.trim_ascii_start().first(), Some(b'<' | b'_')) {
         return (0, true);
     }

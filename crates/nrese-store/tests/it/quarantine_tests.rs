@@ -913,7 +913,8 @@ fn a_load_reports_as_many_statements_as_it_lost() {
         // Refused by the unchecked reading, too.
         ("a.nt", &lines, r#"<urn:s> <urn:p> "@@" ."#, r"\q", "q", Some(1)),
         ("a.nt", &lines, "<urn:s> <urn:p> @@ .", "42", r#""42""#, Some(1)),
-        // No statement starts so.
+        // A byte order mark before a statement, and before what holds none. No statement starts so.
+        ("a.nt", &alone, "@@<urn:a> <urn:p> <urn:o> .\n", "\u{FEFF}", "", Some(1)),
         ("a.nt", &alone, "@@# made by hand\n<urn:a> <urn:p> <urn:o> .\n", "\u{FEFF}", "", Some(0)),
         ("a.nq", &lines, r#"@@VERSION "1.2""#, "\u{A0}", "", Some(0)),
         ("a.nq", &lines, r#"VERSION "1.2"@@<urn:s> <urn:p> <urn:a> ."#, " ", "\n", Some(0)),
