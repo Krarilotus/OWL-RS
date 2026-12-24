@@ -20,6 +20,7 @@ use nrese_shacl::{
     ValidationResult, ValidationView, compile_change_shapes_beside, compile_change_shapes_within,
     compile_within, validate, validate_changes, validate_shapes_change_with_outcome,
 };
+use nrese_sparql::compat::{JENA_DEFAULT_GRAPH, RDFLIB_DEFAULT_GRAPH, names_default_graph};
 use nrese_sparql::{CancellationToken, QueryEvaluationError, ReadView, Resources};
 
 use crate::ShaclCause;
@@ -88,6 +89,17 @@ pub enum ValidatedGraphs {
     AllData,
     Default,
     Named(String),
+}
+
+impl ValidatedGraphs {
+    /// With another store's name for the default graph read as that graph, as in every
+    /// graph name of a request ([`nrese_sparql::compat`]).
+    fn resolved(&self) -> &Self {
+        match self {
+            Self::Named(iri) if names_default_graph(iri) => &Self::Default,
+            graphs => graphs,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -252,6 +264,16 @@ fn graph_iri(iri: &str) -> StoreResult<NamedNode> {
     NamedNode::new(iri).map_err(|_| StoreError::InvalidGraphIri(iri.to_owned()))
 }
 
+/// Why shapes can't stand in the graph `iri`, where it is a name of the default graph.
+pub(crate) fn no_shapes_graph(iri: &str) -> Option<String> {
+    names_default_graph(iri).then(|| {
+        format!(
+            "'{iri}': shapes need a named graph, and {JENA_DEFAULT_GRAPH} and \
+             {RDFLIB_DEFAULT_GRAPH} name the default graph"
+        )
+    })
+}
+
 fn shapes_error(errors: Vec<ShapeError>) -> StoreError {
     StoreError::ShaclShapes(errors.iter().map(ToString::to_string).collect())
 }
@@ -286,7 +308,7 @@ fn validate_view<V: ReadView + Sync>(
         resources,
     )?
     .map_err(shapes_error)?;
-    let mut data = match &request.graphs {
+    let mut data = match request.graphs.resolved() {
         ValidatedGraphs::AllData => {
             let data = Selection::of(GraphSelector::Any).excluding(shapes_graph);
             also_excluded.map_or(data, |graph| data.excluding(graph))
@@ -1053,7 +1075,10 @@ impl StoreService {
         match &request.shapes {
             ShapesSource::Stored | ShapesSource::Graph(_) => {
                 let shapes_graph = match &request.shapes {
-                    ShapesSource::Graph(iri) => graph_iri(iri)?,
+                    ShapesSource::Graph(iri) => match no_shapes_graph(iri) {
+                        Some(why) => return Err(StoreError::InvalidGraphIri(why)),
+                        None => graph_iri(iri)?,
+                    },
                     _ => stored.clone(),
                 };
                 let snapshot = self.engine().snapshot();
@@ -1086,7 +1111,7 @@ impl StoreService {
                 let reads = std::sync::Arc::new(resources.memory.part());
                 let mut tx = self.engine().speculative(std::sync::Arc::clone(&reads));
                 let revision = tx.base().revision();
-                let validated = match &request.graphs {
+                let validated = match request.graphs.resolved() {
                     ValidatedGraphs::Named(iri) => Some(graph_iri(iri)?),
                     ValidatedGraphs::AllData | ValidatedGraphs::Default => None,
                 };

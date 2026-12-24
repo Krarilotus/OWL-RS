@@ -223,6 +223,7 @@ Known bypasses:
 
 - `crates/nrese-engine/src/term/derived.rs:115`: Derived index files repeat write-aside/sync/rename/directory-sync at :137–141.
 - `crates/nrese-store/src/loader.rs:40`: Ontology preload commits directly without `MutationPipeline`.
+- `crates/nrese-store/src/language_strings.rs`: `make_plain` commits directly at the open; it reports what the shapes say and refuses nothing.
 - `crates/nrese-store/src/service.rs:1512`: `apply_ungated` commits without ticket/gates.
 - `crates/nrese-store/src/bulk_load.rs:187`: Bulk load has its own final stop check and commits via `finish`; quarantine commit follows at :192.
 

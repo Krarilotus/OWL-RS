@@ -43,7 +43,7 @@ mod write_program {
                 ReasonerConfig::for_mode(ReasoningMode::Owl2Rl),
             )?;
             entered.recv_timeout(Duration::from_secs(10))?;
-            let app = nrese_server::app::build_app(state);
+            let app = crate::support::build_app(state);
             let ready =
                 tokio::time::timeout(Duration::from_secs(2), app.oneshot(get("/readyz"))).await??;
             assert_eq!(ready.status(), StatusCode::OK);
@@ -68,7 +68,7 @@ mod write_program {
         entered.recv_timeout(Duration::from_secs(10))?;
         let revision = state.store().current_revision();
         let pipeline = state.pipeline();
-        let app = nrese_server::app::build_app(state);
+        let app = crate::support::build_app(state);
         let response = app.oneshot(update(
             "INSERT DATA { <http://example.org/x> <http://example.org/p> <http://example.org/y> }",
         )).await?;

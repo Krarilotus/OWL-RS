@@ -25,9 +25,9 @@ struct Claims {
 
 /// Who sends a request: a user name (the token's subject) and roles.
 #[derive(Clone, Copy)]
-struct As<'a>(Option<&'a str>, &'a [&'a str]);
+pub(super) struct As<'a>(Option<&'a str>, &'a [&'a str]);
 
-const ADMIN: As<'static> = As(Some("root"), &["nrese.admin"]);
+pub(super) const ADMIN: As<'static> = As(Some("root"), &["nrese.admin"]);
 
 fn token(who: As<'_>) -> String {
     encode(
@@ -42,8 +42,9 @@ fn token(who: As<'_>) -> String {
     .expect("jwt")
 }
 
-fn app() -> axum::Router {
-    let policy = PolicyConfig {
+/// The server's policy: test-secret bearer tokens, no access policy file.
+pub(super) fn policy() -> PolicyConfig {
+    PolicyConfig {
         auth: AuthConfig::BearerJwt(JwtBearerConfig {
             shared_secret: "test-secret".to_owned(),
             issuer: None,
@@ -53,8 +54,11 @@ fn app() -> axum::Router {
             leeway_seconds: 0,
         }),
         ..PolicyConfig::default()
-    };
-    test_app_with_settings(policy, ReasonerConfig::default()).unwrap()
+    }
+}
+
+fn app() -> axum::Router {
+    test_app_with_settings(policy(), ReasonerConfig::default()).unwrap()
 }
 
 async fn send(
@@ -82,7 +86,12 @@ async fn send(
     (status, body_text(response).await.unwrap())
 }
 
-async fn put(app: &axum::Router, who: As<'_>, uri: &str, body: Value) -> (StatusCode, Value) {
+pub(super) async fn put(
+    app: &axum::Router,
+    who: As<'_>,
+    uri: &str,
+    body: Value,
+) -> (StatusCode, Value) {
     let (status, text) = send(
         app,
         who,
@@ -95,7 +104,7 @@ async fn put(app: &axum::Router, who: As<'_>, uri: &str, body: Value) -> (Status
     (status, serde_json::from_str(&text).unwrap_or(Value::Null))
 }
 
-async fn get(app: &axum::Router, who: As<'_>, uri: &str) -> (StatusCode, Value) {
+pub(super) async fn get(app: &axum::Router, who: As<'_>, uri: &str) -> (StatusCode, Value) {
     let (status, text) = send(app, who, Method::GET, uri, None, "").await;
     (status, serde_json::from_str(&text).unwrap_or(Value::Null))
 }

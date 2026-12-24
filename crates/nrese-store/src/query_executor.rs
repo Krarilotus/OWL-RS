@@ -25,7 +25,7 @@ use nrese_sparql_results::{QueryResultsFormat, QueryResultsSerializer};
 use nrese_sparql_syntax::Query;
 use nrese_sparql_syntax::algebra::QueryDataset;
 
-use crate::error::{StoreError, StoreResult};
+use crate::error::{Output, StoreError, StoreResult};
 use crate::query::{GraphResultFormat, QueryResultKind, SolutionsResultFormat, SparqlQueryRequest};
 
 #[cfg(test)]
@@ -846,7 +846,7 @@ fn serialize(
     if let Some(OnEvaluation(entered)) = &prepared.on_evaluation {
         entered();
     }
-    let mut out = out;
+    let mut out = Output(out);
     let version = prepared.announced().then_some("1.2");
     let format = match prepared.solutions_format {
         SolutionsResultFormat::Json => Some(ResultsFormat::Json),
@@ -860,7 +860,7 @@ fn serialize(
     {
         return written.map_err(|error| match error {
             WriteResultsError::Evaluation(error) => StoreError::SparqlEvaluation(error),
-            WriteResultsError::Io(error) => StoreError::Io(error),
+            WriteResultsError::Io(error) => StoreError::of_writer(error),
         });
     }
     serialize_answers(
@@ -881,17 +881,21 @@ fn serialize_answers(
     let version = prepared.announced().then_some("1.2");
     match answers {
         QueryResults::Boolean(value) => {
-            results_serializer(prepared, version).serialize_boolean_to_writer(out, value)?;
+            results_serializer(prepared, version)
+                .serialize_boolean_to_writer(out, value)
+                .map_err(StoreError::of_writer)?;
         }
         QueryResults::Solutions(solutions) => {
             let mut writer = results_serializer(prepared, version)
-                .serialize_solutions_to_writer(out, solutions.variables().to_vec())?;
+                .serialize_solutions_to_writer(out, solutions.variables().to_vec())
+                .map_err(StoreError::of_writer)?;
             for solution in solutions {
                 cancellation.check()?;
-                writer.serialize(&solution?)?;
+                let written = writer.serialize(&solution?);
+                written.map_err(StoreError::of_writer)?;
             }
             cancellation.check()?;
-            writer.finish()?;
+            writer.finish().map_err(StoreError::of_writer)?;
         }
         QueryResults::Graph(triples) => {
             let mut serializer = RdfSerializer::from_format(prepared.graph_format.rdf_format());
@@ -901,10 +905,11 @@ fn serialize_answers(
             let mut writer = serializer.for_writer(out);
             for triple in triples {
                 cancellation.check()?;
-                writer.serialize_triple(&triple?)?;
+                let written = writer.serialize_triple(&triple?);
+                written.map_err(StoreError::of_writer)?;
             }
             cancellation.check()?;
-            writer.finish()?;
+            writer.finish().map_err(StoreError::of_writer)?;
         }
     }
     Ok(cancellation.check()?)
@@ -943,7 +948,7 @@ pub(crate) fn write_answers(
     cancellation: &CancellationToken,
     out: impl Write,
 ) -> StoreResult<()> {
-    serialize_answers(prepared, answers.into_results(), out, cancellation)
+    serialize_answers(prepared, answers.into_results(), Output(out), cancellation)
 }
 
 /// The results serializer of `prepared`'s format, announcing `version`.

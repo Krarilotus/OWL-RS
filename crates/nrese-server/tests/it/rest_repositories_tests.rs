@@ -13,7 +13,6 @@ use axum::body::Body;
 use axum::http::{HeaderMap, Method, Request, StatusCode};
 use nrese_reasoner::ReasonerConfig;
 use nrese_server::auth::{AuthConfig, StaticBearerConfig};
-use nrese_server::build_app;
 use nrese_server::policy::PolicyConfig;
 use nrese_store::StoreConfig;
 use serde_json::Value;
@@ -375,7 +374,7 @@ async fn rest_list_uri_follows_the_public_url() {
     )
     .unwrap()
     .with_public_url(Some("https://example.org/x".to_owned()));
-    let app = build_app(state);
+    let app = crate::support::build_app(state);
     let (status, _, body) = send(&app, Method::GET, "/rest/repositories", &[], Vec::new()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
@@ -830,7 +829,7 @@ async fn rest_create_on_a_read_replica_is_404() {
         ..ReplicationConfig::default()
     });
     state.mark_ready();
-    let app = build_app(state);
+    let app = crate::support::build_app(state);
     let config = config_with_ruleset("made-by-rest", "empty");
     let (status, _, body) = create(&app, &[], &[config_part(&config)]).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
@@ -898,7 +897,7 @@ async fn rest_routes_answer_while_the_default_is_unavailable() {
         .unavailable_flag()
         .set("a change failed".to_owned())
         .unwrap();
-    let app = build_app(state);
+    let app = crate::support::build_app(state);
     let (status, _, body) = send(&app, Method::GET, "/rest/repositories", &[], Vec::new()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(listed(&json(&body), "nrese")["readable"], false, "{body}");

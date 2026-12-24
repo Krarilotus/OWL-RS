@@ -38,7 +38,11 @@ impl std::fmt::Display for WriteError {
 
 impl From<WriteError> for crate::StoreError {
     fn from(error: WriteError) -> Self {
-        crate::StoreError::Io(std::io::Error::new(error.error.kind(), error.to_string()))
+        let told = std::io::Error::new(error.error.kind(), error.to_string());
+        match error.renamed {
+            true => crate::StoreError::Unsettled(told),
+            false => crate::StoreError::Io(told),
+        }
     }
 }
 
@@ -157,7 +161,7 @@ pub(crate) mod tests {
     /// - a namespace change is refused, not published, and leaves the store available;
     /// - a rematerialisation is refused before it publishes anything: the removal of the
     ///   certificate of the closure it would replace can't be made durable (Q06 remainder; before it, the marker was refused after the publication,
-    ///   `InferencesNotRecorded`),
+    ///   `Installed`),
     ///   and the inferences aren't there;
     /// - reopened, neither the binding nor the reasoning is there;
     /// - once naming works, the same change and rematerialisation are acknowledged (a retry
