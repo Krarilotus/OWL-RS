@@ -1374,13 +1374,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = QUERY_MEMORY.set(bytes);
     }
     if !args.read_graphs.is_empty() {
-        let access = nrese_sparql::GraphAccess {
-            patterns: nrese_sparql::GraphPatterns {
-                graphs: args.read_graphs.clone(),
-                ..nrese_sparql::GraphPatterns::default()
-            },
-            ..nrese_sparql::GraphAccess::default()
-        };
+        let access = support::access(args.read_graphs.clone(), false);
         let _ = SCOPE.set(nrese_store::ReadScope::of(Some(Arc::new(access))));
     }
     if let Some(access) = &args.support_reader {
