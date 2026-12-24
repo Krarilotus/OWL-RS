@@ -205,12 +205,11 @@ follow from their rules); nothing is assumed.
   names, a wrong "non-entailment" on five W3C tests), ill-typed literals (§5.7), what the
   reader can't map; "inconsistent" and entailments from the rest still hold.
 - *Evidence:* five differential campaigns of 1,000 random ontologies with rules, compared with
-  two other reasoners (13 October 2026): NRESE decided 4,920, and on 4,663 of them every
-  reasoner that answered agreed with it
-  ([the table](../benches/reasoning/dl/README.md#the-rule-campaigns)). The W3C
+  two other reasoners (24 December 2026): in the 4,917 cases NRESE decides, every difference
+  was settled by SWRL's semantics, and no answer of NRESE's was found wrong. The W3C
   suite's species-Full tests with direct-semantics answers run in the gate: no wrong answer but two the suite
   mislabels (listed with why).
-- *Open:* models the certificate builder can't fold (counting cases; 66 of the campaigns'
+- *Open:* models the certificate builder can't fold (counting cases; 72 of the campaigns'
   5,000), native rules in the hypertableau should rule-heavy inputs need many rounds.
 
 ## Audit work (the outside audit of 2 October)
