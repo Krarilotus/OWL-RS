@@ -87,6 +87,8 @@ class Report(unittest.TestCase):
         self.asked = {name: {side: {"answer": "rows 7", "digest": "d", "operators": ["index scan", "limit"], "runs": 2} for side in night.SIDES} for name in self.rows}
         # What a counted run answers, where it isn't "rows 7".
         self.runs, self.said_by = 5, {}
+        # How much two of the five larger runs count more: over 100,000, a row's spread.
+        self.noise = {}
         self.pair, self.sums = "a" * 40 + " " + "b" * 40, "1" * 64 + "  before\n" + "2" * 64 + "  after"
         self.lab = "d" * 40
         self.lab_sums, self.features, self.crates = "3" * 64 + "  lab-before\n" + "4" * 64 + "  lab-after", ("one\ntwo", "two\nthree"), "all"
@@ -105,7 +107,7 @@ class Report(unittest.TestCase):
         return str(file)
 
     def write(self):
-        counts = ["\t".join(map(str, (side, name, calls, run, 1_000_000 + calls * each, 0, self.said_by.get((side, name, calls), "rows 7"))))
+        counts = ["\t".join(map(str, (side, name, calls, run, 1_000_000 + calls * each + (self.noise.get((side, name), 0) if calls == 200 and run < 3 else 0), 0, self.said_by.get((side, name, calls), "rows 7"))))
                   for (side, name), each in self.calls.items() for calls in (100, 200) for run in range(1, self.runs + 1)]
         for name, text in {"pair.txt": self.pair, "sha256.txt": self.sums, "host.txt": "host h", "tools-after.txt": "release: 1", "tool.txt": "c" * 40 + "\n" + self.lab,
                            "plan.json": json.dumps({"runs": self.runs, "release": {"name": "v0", "commit": "a" * 40}, "crates": self.crates, "of": 9, "rows": self.rows}),
@@ -139,7 +141,8 @@ class Report(unittest.TestCase):
     def test_a_row_above_its_best_stands_first_every_night_until_it_is_back_or_accepted(self):
         # 20 % cheaper than the release at its best, then 10 %: 0.9 over 0.8 is 12.5 % more.
         nights = []
-        for after, rose, said in ((800, False, "no earlier table to compare with"), (900, True, "1 rose above their best"), (900, True, "1 rose above their best"), (800, False, "0 rose above their best")):
+        for after, rose, said in ((800, False, "no row has a best to compare with"), (900, True, "1 of the 3 rows with a best rose above it"),
+                                  (900, True, "1 of the 3 rows with a best rose above it"), (800, False, "0 of the 3 rows with a best rose above it")):
             self.calls["after", "other"] = after
             row, lines = self.report(best=nights)["other"], [line for line in night.table(self.said).splitlines() if line.startswith(("| ", "**v0"))]
             self.assertEqual((row["says"], row.get("rose", False)), ("fewer", rose))
@@ -149,6 +152,30 @@ class Report(unittest.TestCase):
         # Accepted: the first night is no longer given.
         self.calls["after", "other"] = 900
         self.assertFalse(self.report(best=nights[1:3])["other"]["rose"])
+
+    def test_an_unsteady_row_is_held_against_its_best_and_is_none(self):
+        self.calls["after", "other"] = 800
+        self.report()
+        best = self.kept("best")
+        # 0.4 % dearer than the release with a spread of 0.3 %, and 25.5 % above its best.
+        self.calls["after", "other"], self.noise = 1004, {("before", "other"): 300}
+        row = self.report(best=[best])["other"]
+        self.assertEqual((row["says"], row.get("rose")), ("unsteady", True))
+        self.assertAlmostEqual(row["above"], 0.255)
+        self.assertNotIn("above", self.report(best=[self.kept("unsteady")])["other"])
+
+    def test_a_noisy_best_hides_no_rise_against_another_night(self):
+        nights = []
+        for after, noise in ((800, 3200), (805, 80)):
+            self.calls["after", "other"], self.noise = after, {("after", "other"): noise}
+            self.report()
+            nights.append(self.kept(f"night-{after}"))
+        # 3.75 % above the lowest, which has a spread of 4 %, and 3.1 % above the other.
+        self.calls["after", "other"], self.noise = 830, {}
+        self.assertFalse(self.report(best=nights[:1])["other"]["rose"])
+        row = self.report(best=nights)["other"]
+        self.assertTrue(row["rose"])
+        self.assertAlmostEqual(row["above"], 0.0375)
 
     def test_only_the_same_row_with_the_same_answer_has_a_best(self):
         self.rows["other"] = {**self.rows["other"], "query": "s/other"}
@@ -178,7 +205,7 @@ class Report(unittest.TestCase):
         for self.history, self.pair, why in ((False, self.pair, "whole counted bbbbbbbbb, which isn't in this head's history"), (True, "c" * 40 + " " + "b" * 40, "whole is against another release")):
             self.assertFalse(any("above" in row for row in self.report(best=[kept]).values()))
             self.assertIn(why, night.table(self.said))
-            self.assertIn("no earlier table to compare with", night.table(self.said))
+            self.assertIn("no row has a best to compare with", night.table(self.said))
 
     def test_the_first_line_says_what_was_asked_for_and_what_is_not_known(self):
         self.crates = "nrese-store"
@@ -186,7 +213,7 @@ class Report(unittest.TestCase):
         self.asked["after"]["after"] = {"answer": "", "error": "refused"}
         self.report()
         self.assertIn("Only nrese-store: 5 of 9 rows for 1 of 9 catalogued cases. 1 counted more than their bound against v0 (aaaaaaaaa), "
-                      "no earlier table to compare with; 0 more, within their bound; 1 not known.", night.table(self.said).splitlines()[0])
+                      "no row has a best to compare with; 0 more, within their bound; 1 not known.", night.table(self.said).splitlines()[0])
         self.assertIn("| after | **no count** |", night.table(self.said))
         self.assertIn("before alone one; after alone three", night.table(self.said))
 
@@ -194,13 +221,8 @@ class Report(unittest.TestCase):
         # Its runs lie 3 % of the work apart: 2 % may be nothing, 10 % can't be, and neither can 10 % fewer be a loss.
         for after, says in ((1020, "unsteady"), (1100, "more"), (900, "fewer")):
             with self.subTest(after):
-                self.calls["after", "other"] = after
-                self.write()
-                text = (self.out / "counts.tsv").read_text(encoding="utf-8")
-                for run in (1, 2):
-                    text = text.replace(f"before\tother\t200\t{run}\t1200000", f"before\tother\t200\t{run}\t1203000")
-                (self.out / "counts.tsv").write_text(text, encoding="utf-8")
-                row = self.report(write=False)["other"]
+                self.calls["after", "other"], self.noise = after, {("before", "other"): 3000}
+                row = self.report()["other"]
                 self.assertEqual((row["says"], row["compared"]), (says, says != "unsteady"))
                 self.assertIn(f"{int(says == 'unsteady')} not known", night.table(self.said).splitlines()[0])
 
@@ -232,6 +254,12 @@ class Report(unittest.TestCase):
         self.calls["after", "star"], self.calls["after", "planted"] = 850, 867
         rows = self.report()
         self.assertEqual((rows["star"]["says"], rows["planted"]["says"], self.said["planted"]), ("fewer", "planted", "found"))
+
+    def test_the_planted_loss_is_found_where_it_stands_on_its_own_bound(self):
+        # Its twin is 1.5 % cheaper, so it is 0.5 % dearer than the release, give or take 0.1 %.
+        self.calls["after", "star"], self.calls["after", "planted"], self.noise = 985, 1005, {("before", "planted"): 100}
+        rows = self.report()
+        self.assertEqual((self.said["planted"], rows["planted"]["says"], rows["other"]["compared"]), ("found", "planted", True))
 
     def test_a_wrong_answer_gives_no_count(self):
         for change, says, why in (({"digest": "e"}, "not comparable", "not the same ones"), ({"answer": "", "error": "refused"}, "no count", "refused")):
