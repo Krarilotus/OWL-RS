@@ -5,7 +5,8 @@
 //!     [--store DIR] [--load FILE]... --queries DIR [--runs 5] [--warmup 1] [--batch 1 [--batch-queries A,B]] \
 //!     [--timeout-s 120] [--only SUBSTRING] [--label NAME] [--json OUT] [--baseline JSON] \
 //!     [--explain] [--qerror] [--format tsv|json|xml|csv] [--shapes FILE]
-//!     [--shacl-report FILE] [--reason MODE]
+//!     [--shacl-report FILE] [--shacl-gate off|enforce [--gate-probe FILE] [--gate-passes FILE]]
+//!     [--reason MODE]
 //!     [--rules FILE.n3] [--reason-runs 1] [--results DIR] [--routes]
 //!     [--commits FILE [--first-read]] [--then-commits FILE]... [--readers 0] [--clients N --duration-s 10] [--threads N]
 //!     [--export FILE]
@@ -79,6 +80,11 @@
 //!   one a store has that sets none). `--cache-hits` reports what it answered in each query's
 //!   measured runs (`cache_hits`). The reading walks the whole cache just before them, outside
 //!   the time but not without effect on it, so only a case that needs it asks.
+//!   `--shacl-gate off|enforce` sets the store's SHACL commit gate for `--commits` (shapes from
+//!   `--shapes`), and the report's `gate` proves what it did (`modes::gate`): the commits it
+//!   checked; whether it then refused `--gate-probe FILE`, one update that violates a shape, and
+//!   let `--gate-passes FILE` through, one that did until the commits changed the shapes; and
+//!   whether a validation of the whole store found the same before and after the commits.
 //!   `--clients N` runs the query set on N threads for `--duration-s`. `--threads N` sizes the thread pool (1: single-threaded). `--export`
 //!   writes the store's statements, inferred ones included, as N-Triples (the closure the
 //!   stores without reasoning load). `--canonicalize` canonicalises blank nodes.
@@ -132,8 +138,8 @@ use std::time::{Duration, Instant};
 
 use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode, UserRules};
 use nrese_store::{
-    BulkLoadRequest, CancellationToken, GraphTarget, MutationPipeline, PreparedQuery,
-    QueryResultKind, ShaclValidationRequest, SolutionsResultFormat, SparqlQueryRequest,
+    BulkLoadRequest, CancellationToken, GateSeverity, GraphTarget, MutationPipeline, PreparedQuery,
+    QueryResultKind, ShaclGate, ShaclValidationRequest, SolutionsResultFormat, SparqlQueryRequest,
     StoreConfig, StoreService,
 };
 
@@ -465,6 +471,9 @@ struct Args {
     format: SolutionsResultFormat,
     shapes: Option<PathBuf>,
     shacl_report: Option<PathBuf>,
+    shacl_gate: Option<ShaclGate>,
+    gate_probe: Option<PathBuf>,
+    gate_passes: Option<PathBuf>,
     reason: Option<ReasoningMode>,
     rules: Option<PathBuf>,
     reason_runs: usize,
@@ -527,6 +536,9 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
         format: SolutionsResultFormat::Tsv,
         shapes: None,
         shacl_report: None,
+        shacl_gate: None,
+        gate_probe: None,
+        gate_passes: None,
         reason: None,
         rules: None,
         reason_runs: 1,
@@ -594,6 +606,15 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
             "--qerror" => args.qerror = true,
             "--shapes" => args.shapes = Some(value()?.into()),
             "--shacl-report" => args.shacl_report = Some(value()?.into()),
+            "--shacl-gate" => {
+                args.shacl_gate = Some(match value()?.as_str() {
+                    "off" => ShaclGate::Off,
+                    "enforce" => ShaclGate::Enforce(GateSeverity::Violation),
+                    other => return Err(format!("--shacl-gate off|enforce, not {other}")),
+                })
+            }
+            "--gate-probe" => args.gate_probe = Some(value()?.into()),
+            "--gate-passes" => args.gate_passes = Some(value()?.into()),
             "--reason" => {
                 let name = value()?;
                 args.reason = Some(
@@ -1442,6 +1463,7 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
         ))
         .unwrap_or_default(),
         support_sets: args.support_sets.unwrap_or(config.support_sets),
+        shacl_gate: args.shacl_gate.unwrap_or(config.shacl_gate),
         // What searches rank and select among, as the server takes it (`NRESE_SEARCH_SCOPE`:
         // global, reader).
         search_scope: nrese_store::SearchScope::from_name(&setting("NRESE_SEARCH_SCOPE"))
@@ -1659,6 +1681,7 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
         }
         phases.push(("reason", phase.json()));
     }
+    let mut validated = None;
     if let Some(shapes) = &args.shapes {
         all_read(&store.bulk_load(&BulkLoadRequest {
             files: vec![shapes.clone()],
@@ -1702,6 +1725,7 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
                 samples.join(", ")
             ),
         ));
+        validated = last.filter(|_| args.shacl_gate.is_some());
     }
     if let Some(access) = &args.support_reader {
         report.sections.extend(support::measure(
@@ -1740,12 +1764,14 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
                 Arc::new(ReasonerService::new(reasoner.clone())),
             )
         });
+        let mut receipts = args.shacl_gate.map(|_| modes::Receipts::default());
         report.sections.extend(modes::commits(
             &pipeline,
             file,
             &texts,
             args.readers,
             args.first_read,
+            receipts.as_mut(),
         )?);
         if let Some(program) = &program {
             // The maintained closure against one computed afresh, both as stored: the
@@ -1769,6 +1795,11 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
             ));
         }
         phases.push(("commits", phase.json()));
+        if let (Some(policy), Some(receipts)) = (args.shacl_gate, &receipts) {
+            let probes = [args.gate_probe.as_deref(), args.gate_passes.as_deref()];
+            let gate = modes::gate(&pipeline, policy, receipts, validated.as_ref(), probes)?;
+            report.sections.push(("gate", gate));
+        }
     }
     let views = !args.held_views.is_empty() || args.staggered_views.is_some();
     if views || args.recovery_prepare.is_some() {

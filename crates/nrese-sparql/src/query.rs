@@ -223,7 +223,7 @@ pub fn cached_output<'v, V: ReadView>(
     if held.charge(weight.saturating_mul(2)).is_err() {
         return CachedOutput::Off;
     }
-    match crate::native::output_key(snapshot, query, options, format, context) {
+    match crate::native::output_key(snapshot, query, options, format, context, weight) {
         Some(part) => cache.output(admission, part, held),
         None => CachedOutput::Off,
     }

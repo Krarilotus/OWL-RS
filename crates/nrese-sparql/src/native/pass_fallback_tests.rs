@@ -240,7 +240,7 @@ fn aggregated(
             }
             aggregates
                 .iter()
-                .map(|aggregate| ctx.aggregate_column(&solutions, &members, aggregate))
+                .map(|aggregate| ctx.aggregate_column(&solutions, &members, aggregate, 0))
                 .collect()
         }
     };
