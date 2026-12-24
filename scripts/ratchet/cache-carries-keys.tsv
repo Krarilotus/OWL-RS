@@ -1,0 +1,1 @@
+large-file-lines	+113	A key is charged, looked up and given back where a part is evaluated through the cache, so its budget stands in cache.rs and its use in native/cached.rs; the rest is what the branches under this one add to the same files, a mark for an ASK and one walk for a query's calls.
