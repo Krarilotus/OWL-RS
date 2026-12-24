@@ -2088,6 +2088,145 @@ mod tests {
         );
     }
 
+    /// The inferred stack of `engine`'s head as stored, and as a materialisation gives it.
+    fn stored_and_fresh(
+        engine: &Engine,
+        program: &Program,
+    ) -> [std::collections::BTreeSet<Triple>; 2] {
+        let snapshot = engine.snapshot();
+        let stored = (snapshot.stored())
+            .quads_for_pattern_in(ReadModel::Inferred, &QuadPattern::all())
+            .map(triple)
+            .collect();
+        let fresh = (super::super::materialise(program, &snapshot)
+            .inferred
+            .iter())
+        .filter(|t| !snapshot.contains_in(ReadModel::Asserted, &t.in_default_graph()))
+        .map(|t| triple(t.in_default_graph()))
+        .collect();
+        [stored, fresh]
+    }
+
+    /// A commit pays for what it changes: once a commit has found the ruleset's premise-free
+    /// statements in the state, a later one looks up the statements it writes, and no more.
+    #[test]
+    fn a_commit_asks_for_the_premise_free_statements_once() {
+        use crate::witness::{self, Site};
+        let engine = Engine::new(EngineConfig {
+            background_maintenance: false,
+            ..EngineConfig::default()
+        })
+        .unwrap();
+        let mut tx = engine.transaction();
+        let program = Program::compile(&crate::rulesets::Ruleset::Owl2Rl.into(), &|t| tx.intern(t));
+        let iri = |s: &str| tx.intern(NamedNodeRef::new_unchecked(s).into()).raw();
+        let rdf_type = iri("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
+        let subclass = iri("http://www.w3.org/2000/01/rdf-schema#subClassOf");
+        let [c, d] = ["C", "D"].map(|s| iri(&format!("http://example.com/{s}")));
+        let members: Vec<Triple> = (0..5)
+            .map(|i| [iri(&format!("http://example.com/i{i}")), rdf_type, c])
+            .collect();
+        for fact in [[c, subclass, d], members[0]] {
+            tx.insert_encoded(encode(fact).in_default_graph());
+        }
+        let loaded = maintain(&program, None, &mut tx, crate::eval::NEVER).unwrap();
+        tx.commit().unwrap();
+        let mut ground = loaded.program.expect("the ground program after the load");
+        let mut lookups = Vec::new();
+        // Three inserts, one with two statements, and a delete.
+        let changes = [
+            &members[1..2],
+            &members[2..3],
+            &members[3..5],
+            &members[1..2],
+        ];
+        for (at, change) in changes.into_iter().enumerate() {
+            let mut tx = engine.transaction();
+            for &fact in change {
+                let quad = encode(fact).in_default_graph();
+                match at < 3 {
+                    true => tx.insert_encoded(quad),
+                    false => tx.remove_encoded(quad),
+                };
+            }
+            let before = witness::get(Site::KnownBefore);
+            let done = maintain(&program, Some(&ground), &mut tx, crate::eval::NEVER).unwrap();
+            lookups.push(witness::get(Site::KnownBefore) - before);
+            tx.commit().unwrap();
+            ground = done.program.unwrap_or(ground);
+            let [stored, fresh] = stored_and_fresh(&engine, &program);
+            assert_eq!(stored, fresh, "commit {at}");
+        }
+        assert_eq!(lookups[1..], [1, 2, 0], "the first asked {}", lookups[0]);
+    }
+
+    /// The premise-free statements stay in the closure where a commit may not take them for
+    /// granted: over a state written without reasoning, after a change that was dropped, and
+    /// where one was asserted, in the default graph or a named one, and deleted again.
+    #[test]
+    fn the_premise_free_statements_survive_every_commit() {
+        let engine = Engine::new(EngineConfig {
+            background_maintenance: false,
+            ..EngineConfig::default()
+        })
+        .unwrap();
+        let mut tx = engine.transaction();
+        let program = Program::compile(&crate::rulesets::Ruleset::Owl2Rl.into(), &|t| tx.intern(t));
+        let iri = |s: &str| tx.intern(NamedNodeRef::new_unchecked(s).into()).raw();
+        let rdf_type = iri("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
+        let graph = TermId::from_raw(iri("http://example.com/g"));
+        let member = |tx: &Transaction<'_>, i: usize| -> Triple {
+            let iri = |s: String| tx.intern(NamedNodeRef::new_unchecked(&s).into()).raw();
+            let class = iri("http://example.com/C".to_owned());
+            [iri(format!("http://example.com/i{i}")), rdf_type, class]
+        };
+        // Written without reasoning: nothing is inferred.
+        let first = member(&tx, 0);
+        tx.insert_encoded(encode(first).in_default_graph());
+        tx.commit().unwrap();
+        let mut ground = program.ground_program(&engine.snapshot());
+        assert!(
+            program.axioms().len() > 16,
+            "setup: the rule table's statements"
+        );
+        // A change maintained and dropped, then the same one committed.
+        for commits in [false, true] {
+            let mut tx = engine.transaction();
+            let next = member(&tx, 1);
+            tx.insert_encoded(encode(next).in_default_graph());
+            let done = maintain(&program, Some(&ground), &mut tx, crate::eval::NEVER).unwrap();
+            if commits {
+                tx.commit().unwrap();
+                ground = done.program.unwrap_or(ground);
+            }
+        }
+        let [stored, fresh] = stored_and_fresh(&engine, &program);
+        assert_eq!(stored, fresh, "over a state written without reasoning");
+        for (at, &axiom) in program.axioms().iter().enumerate() {
+            for (named, insert) in [(false, true), (false, false), (true, true), (true, false)] {
+                let mut tx = engine.transaction();
+                let mut quad = encode(axiom).in_default_graph();
+                if named {
+                    quad.graph = graph;
+                }
+                match insert {
+                    true => tx.insert_encoded(quad),
+                    false => tx.remove_encoded(quad),
+                };
+                // With another statement every other time.
+                if at % 2 == 0 {
+                    let other = member(&tx, 2 + at);
+                    tx.insert_encoded(encode(other).in_default_graph());
+                }
+                let done = maintain(&program, Some(&ground), &mut tx, crate::eval::NEVER).unwrap();
+                tx.commit().unwrap();
+                ground = done.program.unwrap_or(ground);
+                let [stored, fresh] = stored_and_fresh(&engine, &program);
+                assert_eq!(stored, fresh, "{axiom:?}, named {named}, inserted {insert}");
+            }
+        }
+    }
+
     #[test]
     fn a_first_load_is_materialised_and_the_next_commit_takes_the_delta() {
         use crate::delta::policy::Plan;
