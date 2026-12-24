@@ -70,17 +70,13 @@ A second plan, with its own list and report: the catalogue's cases on the last r
     bash benches/count/night.sh [HEAD] [--crates A,B]   # prints the job's name; --crates: only their rows
     bash benches/count/night.sh report JOB [--json]     # the table, what got worse first
 
-`night.toml` is the list and says what a row can be. A row names its catalogued case, its executions, the
-rows of its answer, the operators its plan must have and the crates whose code it runs.
-
-**A row's figure** is what one call costs: the median of five processes with twice the calls less the median
-of five with the calls, over the calls. A load is a file against one of twice its size, so it is the second
-half's cost.
+`night.toml` is the list and says what a row can be. **A row's figure** is what one call costs: the median of
+five processes with twice the calls less the median of five with the calls, over the calls. A load is a file
+against one of twice its size, so it is the second half's cost.
 
 **It says what it saw of the instructions, never "level" or "faster".** A pool, a table or a lock that threads
 share can cost far more time than instructions. So every row is marked "needs a time", whichever way its count
-went, and is level only with a timed run beside it. `alone` in the list frees a row, with the
-reason: it runs on one thread at any size a user has, and shares no table, pool or lock between threads.
+went, and is level only with a timed run beside it, unless the list says why not (`alone`).
 
 | It says | When |
 |---|---|
@@ -91,26 +87,17 @@ reason: it runs on one thread at any size a user has, and shares no table, pool 
 | fits, **no longer fits** | the query was answered within the row's memory limit, or no more on the head; it is not counted |
 | not comparable, not compared | the sides answer differently or one of them doesn't build; both are one program |
 | no count | a run failed or answered wrongly; every row, if the job didn't end well or a file is missing |
-| planted | see below |
 
 - **The planted loss:** one row's query runs 2 % more often on the head than the row says. If the report
   doesn't find that, beyond what the same query's own row shows, no row counts.
-- **The route:** where a side's plan lacks an operator the row names, the row says so beside its figure. That
-  figure may show nothing of what the row is there for.
+- **The route:** where a side's plan lacks an operator the row names, the row says so beside its figure, which
+  may then show nothing of what the row is there for.
 - **What both sides share:** the perf lab, the runner and `.cargo/config.toml` come from the commit you
-  submit from, whatever HEAD is. So a head without this tool can be counted, if it is in your history.
-- **A finished job is reported with its own plan,** not with today's list.
-- **One commit against itself** (`COUNT_BEFORE=X night.sh X`) checks the tool and shows the spread; the report's
-  first line says that it is no comparison.
+  submit from. So a head without this tool can be counted, if it is in your history.
+- **One commit against itself** (`COUNT_BEFORE=X night.sh X`) checks the tool and shows the spread.
 - **Hosts:** 16 cores or more, and valgrind exactly as `job-parts.sh` pins it in the host's package sources.
-  A host with another version there can't run the job, and two versions' counts can't be compared.
-
-**With the result cache,** a small query's two rows count two ways: a hit, and setting up, evaluating and
-keeping an answer. The cache keeps a part of a query only if it took 20 microseconds or more. Under the
-counter everything takes longer, so the second row also counts keeping what a server would let go.
 
 **What reads as no more here and may be slower,** besides time, memory, disk, waiting and HTTP: what a process
 does once (its start, the first execution, the first half of a load); parsing, in the rows of a repeated query;
-work on more threads than the row's one or its `threads`; a change of `.cargo/config.toml`, which both sides
-get, or of a setting only the server has; a wrong answer with the right number of rows where a row compares
-only that.
+work on more threads than the row's one or its `threads`; a change of `.cargo/config.toml` or of a setting only
+the server has; a wrong answer with the right number of rows where a row compares only that.

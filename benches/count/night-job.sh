@@ -2,11 +2,8 @@
 # The fleet job of benches/count/night.sh: night-job.sh BEFORE HEAD CRATES (full ids), in a checkout of
 # the tool's own commit, which has both in its history. Only the fleet starts it.
 #
-# The sides lie far apart, and neither need know this tool. So the tool's commit lends both its runner,
-# its perf lab and its build settings (.cargo/config.toml): they differ by their product alone.
-#
-# Results ($FLEET_OUT): job.sh's, with the lab's hashes in lab-sha256.txt, the tool's commit in tool.txt,
-# and night.py's asked.json and plan.json.
+# The tool's commit lends both sides its runner, its perf lab and its build settings: they differ by their
+# product alone. Results ($FLEET_OUT): job.sh's, lab-sha256.txt, tool.txt, and night.py's asked.json and plan.json.
 set -euo pipefail
 before=$1 head=$2 crates=$3 out=$FLEET_OUT here=$PWD
 # Where `build` takes the runner from.

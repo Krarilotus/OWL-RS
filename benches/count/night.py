@@ -273,15 +273,13 @@ def plant(rows: dict, found: dict) -> str | None:
 def night(job_id: str, given: object) -> dict:
     """The report of JOB from the fleet's answer, as data: its pair, tools, and every row in the table's order."""
     said = {"job": job_id, "pair": "", "itself": False, "where": "", "tool": "", "planted": "", "release": release(), "rows": []}
-    try:
-        state, out = given["result"]["state"], Path(given["run_path"])
-    except (KeyError, TypeError):
-        state, out = None, None
-    rows = listed()
+    given, rows = given if isinstance(given, dict) else {}, listed()
+    state = (given.get("result") or {}).get("state")
     if state != "done":
         found = report.alike(f"no count: the job is {state or 'not known'}", rows)
     else:
         try:
+            out = Path(given["run_path"])
             plan = json.loads((out / "plan.json").read_text(encoding="utf-8"))
             rows, said["release"] = plan["rows"], plan["release"]
             said["tool"] = (out / "tool.txt").read_text(encoding="utf-8")[:9]

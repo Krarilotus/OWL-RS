@@ -13,7 +13,7 @@
 # `route` (the operators the plan must have), `args` for the perf lab, `threads`, `beside` (the ending of the file to
 # take beside the data's own), `bound` (else 0.005: more than that is worse; below 0, a gain that has to stay).
 # `alone` says why a row needs no time beside its count: it runs on one thread at any size a user has, and shares no
-# table, pool or lock between threads. Every other row is marked "needs a time". `compare` says what of a query's answer both sides must share:
+# table, pool or lock between threads. `compare` says what of a query's answer both sides must share:
 #   answers   all of it, in its order: its ORDER BY leaves no tie
 #   bag       all of it, in any order
 #   rows      the number of rows: a LIMIT without an order, or a tie at its end, has more than one right answer
