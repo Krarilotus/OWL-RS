@@ -35,6 +35,41 @@ fn shacl_receipt_cli_refuses_an_unchecked_import_before_opening_rdf()
     Ok(())
 }
 
+/// Spec (`docs/ops/backups.md`): a load into a repository's directory comes after the removal of its
+/// name is finished: beside a mark of it the command names the mark and makes nothing. Once the mark
+/// is gone the load goes through.
+#[test]
+fn a_load_comes_after_the_removal_of_its_name() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let data = dir.path().join("repositories").join("films");
+    let export = dir.path().join("export.nq");
+    std::fs::write(&export, "<urn:s> <urn:p> <urn:o> .\n")?;
+    std::fs::create_dir(dir.path().join("repositories"))?;
+    let load = || {
+        run(nrese(dir.path(), &data)
+            .args(["load", "--replace"])
+            .arg(&export))
+    };
+    for name in ["~deleted-films", "~removed-films"] {
+        let mark = data.with_file_name(name);
+        std::fs::write(&mark, "")?;
+        let refused = load()?;
+        assert!(
+            !refused.status.success() && !data.exists(),
+            "{name}: loaded"
+        );
+        assert!(refused.stderr.contains(name), "{}", refused.stderr);
+        std::fs::remove_file(&mark)?;
+    }
+    let loaded = load()?;
+    assert!(
+        loaded.status.success() && data.exists(),
+        "{}",
+        loaded.stderr
+    );
+    Ok(())
+}
+
 /// `nrese-server --version` prints the server's name and version, and the source revision
 /// the build was given (`NRESE_BUILD_REVISION`, trimmed) when it was given one, and exits.
 #[test]

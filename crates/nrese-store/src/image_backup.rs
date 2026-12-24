@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{StoreError, StoreResult};
+use crate::removal::{self, Mark};
 use crate::store_role::{ROLE_FILE, StoreRole};
 
 /// The manifest's file name in a backup directory.
@@ -60,11 +61,11 @@ fn sha256(path: &Path) -> StoreResult<(String, u64)> {
     Ok((digest.iter().map(|b| format!("{b:02x}")).collect(), bytes))
 }
 
-/// Writes an image of `engine`'s latest snapshot and its manifest into `dir`, which must
+/// Writes an image of `store`'s latest snapshot and its manifest into `dir`, which must
 /// not hold a backup yet. `for_replica`: refused, the image removed, where the version
 /// written is stored over representatives ([`StoreError::CompactPrimary`]).
 pub(crate) fn backup_image(
-    engine: &nrese_engine::Engine,
+    store: &crate::StoreService,
     dir: &Path,
     for_replica: bool,
 ) -> StoreResult<ImageManifest> {
@@ -74,8 +75,8 @@ pub(crate) fn backup_image(
             dir.display()
         )));
     }
-    nrese_engine::place::create_dir_all(dir).map_err(|e| io(e, dir))?;
-    let image = engine.write_image(dir)?;
+    store.make_dir(dir).map_err(|e| io(e, dir))?;
+    let image = store.engine().write_image(dir)?;
     if for_replica && image.equality.is_some() {
         let _ = fs::remove_file(&image.path);
         return Err(StoreError::CompactPrimary);
@@ -180,6 +181,7 @@ pub fn restore_until_within(
     let name = manifest.image_name()?;
     let image = backup.join(name);
     check_image(&image, &manifest)?;
+    check_marks(data_dir)?;
     // Segments are named by their first revision; one ends where the next begins. Chosen
     // before the target is created or locked: a refusal leaves it as it was.
     let mut segments: Vec<(u64, PathBuf)> = Vec::new();
@@ -361,6 +363,7 @@ pub fn place_image(
 ) -> StoreResult<ImageManifest> {
     let name = manifest.image_name()?;
     check_image(image, &manifest)?;
+    check_marks(data_dir)?;
     // Every new level durably named, as the placement owns it. Locked to the end: no store
     // begins there meanwhile.
     place::create_dir_all(data_dir).map_err(|e| io(e, data_dir))?;
@@ -393,6 +396,32 @@ pub fn place_image(
     // leave a short image, or one with regions that never landed, under the name.
     place::copy(image, &target).map_err(|e| io(e, image))?;
     Ok(manifest)
+}
+
+/// Refuses a restore or an offline load into `data_dir` before anything is made there, while a
+/// removal's mark of its name lies beside it or can't be read: the removal comes first.
+pub fn check_marks(data_dir: &Path) -> StoreResult<()> {
+    let dir = std::path::absolute(data_dir).map_err(|e| io(e, data_dir))?;
+    let name = dir.file_name().and_then(|name| name.to_str());
+    let (Some(root), Some(id)) = (dir.parent(), name) else {
+        return Ok(());
+    };
+    // A start finishes only a removal of this version's.
+    let (mark, once) =
+        match removal::mark(root, id).map_err(|e| io(e, &removal::mark_path(root, id)))? {
+            Mark::None => return Ok(()),
+            Mark::Decided => (
+                removal::mark_path(root, id),
+                "start the server once and stop it again, so that it finishes the removal, or ",
+            ),
+            Mark::Foreign => (removal::mark_path(root, id), ""),
+            Mark::Held => (removal::held_path(root, id), ""),
+        };
+    Err(StoreError::Configuration(format!(
+        "{} lies beside the directory to write to: first {once}move it out of the folder with the \
+         server stopped",
+        mark.display()
+    )))
 }
 
 fn check_image(image: &Path, manifest: &ImageManifest) -> StoreResult<()> {

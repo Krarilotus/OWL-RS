@@ -3673,16 +3673,26 @@ impl StoreService {
         (context.scope).told(entry, || self.read_memory(context), whole)
     }
 
+    /// Makes the directory `dir` for a file of this store's; below the store's own directory without
+    /// that one ([`nrese_engine::place::create_last_levels`]).
+    pub fn make_dir(&self, dir: &Path) -> std::io::Result<()> {
+        let levels = match (self.config.mode, dir.strip_prefix(&self.config.data_dir)) {
+            (StoreMode::OnDisk, Ok(below)) => below.components().count(),
+            _ => usize::MAX,
+        };
+        nrese_engine::place::create_last_levels(dir, levels)
+    }
+
     /// Writes an image backup of the latest snapshot into `dir` ([`crate::image_backup`]).
     pub fn backup_image(&self, dir: &std::path::Path) -> StoreResult<crate::ImageManifest> {
-        crate::image_backup::backup_image(&self.engine, dir, false)
+        crate::image_backup::backup_image(self, dir, false)
     }
 
     /// A read replica's start: [`Self::backup_image`], refused
     /// ([`crate::StoreError::CompactPrimary`]) where the version written is stored over
     /// representatives, which the image doesn't say.
     pub fn replication_image(&self, dir: &std::path::Path) -> StoreResult<crate::ImageManifest> {
-        crate::image_backup::backup_image(&self.engine, dir, true)
+        crate::image_backup::backup_image(self, dir, true)
     }
 
     /// A read replica's feed: the committed records after revision `after`, at most about
