@@ -1430,7 +1430,7 @@ mod tests {
                     _ => options.clone(),
                 };
                 // A request's envelope is its own: every third has little.
-                let limit = ((thread + i) % 3 == 0).then_some(80 << 10);
+                let limit = (thread + i).is_multiple_of(3).then_some(80 << 10);
                 own.resources.memory = nrese_exec::Envelope::new(limit, None);
                 ended[usize::from(evaluate_query(&snapshot, &query, &own).is_ok())] += 1;
             }
