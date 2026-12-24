@@ -606,8 +606,9 @@ fn told(claim: Option<nrese_store::Claim>) -> (String, Vec<String>) {
 /// A read of a literal while the rules equate two, with the QL rewriting on (its report is what
 /// the status starts from) and off (there is none). Spec: a reader of every graph and one by
 /// support, whose graphs hold the pair, are told of the equality, once and not `complete`, by the
-/// run, by the rewriting's report, by the plan and inside a transaction with a statement pending;
-/// the run, its report and the plan tell the same.
+/// run, the plan, EXPLAIN and inside a transaction with a statement pending; the run, the plan and
+/// EXPLAIN tell the same. The report an answer carries repeats the answer's own status, so it
+/// shows only that the rewriting ran.
 #[test]
 fn a_literal_equality_is_told_alike_however_the_read_is_answered() {
     use nrese_store::{CancellationToken, ReadScope, StatementOp, StatementsRequest};
@@ -632,15 +633,16 @@ fn a_literal_equality_is_told_alike_however_the_read_is_answered() {
                 let result = store.execute_query(&request).expect("read");
                 let run = told(result.completeness);
                 let mut places = vec![("run", run.clone())];
-                let report = result.ql.map(|ql| told(Some(ql.completeness)));
-                if report.is_some() != (rewriting == QlRewritingMode::On) {
-                    unmet.push(format!("setup: {case}: a report: {}", report.is_some()));
+                let report = result.ql.is_some();
+                if report != (rewriting == QlRewritingMode::On) {
+                    unmet.push(format!("setup: {case}: a report: {report}"));
                 }
-                places.extend(report.map(|report| ("report", report)));
                 let prepared = store.prepare_query(&request).expect("prepared");
                 let token = CancellationToken::new();
                 let plan = store.plan_query(&prepared, &token).expect("planned");
                 places.push(("plan", told(plan.completeness)));
+                let explained = store.explain_query(&prepared, &token).expect("explained");
+                places.push(("EXPLAIN", told(explained.completeness)));
                 for (place, status) in &places {
                     if *status != run {
                         unmet.push(format!("{case}: the {place} {status:?}, the run {run:?}"));
