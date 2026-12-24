@@ -281,8 +281,9 @@ async fn run() -> Result<()> {
     // The default repository's settings as changed through the engine API (kept in the data
     // directory) are in effect for it: its reasoning and its store's modes. The configured
     // reasoning stays the server's, for the repositories that name none.
-    let default = nrese_server::repositories::Effective::of_default(&config.store)
-        .map_err(|error| anyhow::anyhow!(error))?;
+    let default =
+        nrese_server::repositories::Effective::of_default(&config.store, &config.reasoner)
+            .map_err(|error| anyhow::anyhow!(error))?;
     let default_reasoner = default
         .reasoning
         .clone()
@@ -364,7 +365,7 @@ async fn run() -> Result<()> {
     }
     let program = default_reasoner.materialised_program();
     if let CliCommand::Query(query) = cli.command {
-        bring_inferences_up_to_date(&store, program.as_ref(), replica)?;
+        bring_inferences_up_to_date(&store, &default_reasoner)?;
         // A replica's marker is left from a start as a primary: one not for the configured
         // rules vouches for a closure they don't make. Here, not in the shared arm: the
         // server's start goes on to apply the primary's rebuild.
@@ -389,7 +390,7 @@ async fn run() -> Result<()> {
         return print_query(&store, print, ql_without_basis);
     }
     if let CliCommand::Load(load) = cli.command {
-        load_and_settle(&store, load, &default_reasoner, program.as_ref())?;
+        load_and_settle(&store, load, program.as_ref())?;
         // The planner's statistics belong to the loaded store: built here, saved beside
         // the checkpoint, read by the server at its first query.
         let started = std::time::Instant::now();
@@ -400,7 +401,7 @@ async fn run() -> Result<()> {
         );
         return Ok(());
     }
-    bring_inferences_up_to_date(&store, program.as_ref(), replica)?;
+    bring_inferences_up_to_date(&store, &default_reasoner)?;
     if config.store.federation.enabled() {
         let client = nrese_server::federation::HttpServiceClient::new(
             config.store.federation.clone(),
@@ -518,49 +519,43 @@ async fn run() -> Result<()> {
     served.context("nrese-server terminated unexpectedly")
 }
 
-/// Reasoner v2: brings the inferred stack in line with the configured rules, unless the
-/// recorded state says it already is (same rules and semantics). Without reasoning, a
-/// leftover stack is cleared so reads never see stale inferences. Before the first read of
-/// whatever reads inferences: the server, and `query`.
-fn bring_inferences_up_to_date(
-    store: &StoreService,
-    program: Option<&nrese_reasoner::RuleProgram>,
-    replica: bool,
-) -> Result<()> {
-    match program {
-        // A replica's inferences come with the primary's records.
-        _ if replica => {
+/// The inferences brought in line with the configured rules
+/// ([`StoreService::settle_inferences`]), and what that did logged: before the first read of
+/// the server, and of `query`.
+fn bring_inferences_up_to_date(store: &StoreService, reasoning: &ReasonerConfig) -> Result<()> {
+    use nrese_store::SettledInferences::{Cleared, Current, Rebuilt, Replica};
+    let program = reasoning.materialised_program();
+    let settled = rebuilding(store, || store.settle_inferences(reasoning));
+    match settled.context(match program {
+        Some(_) => "startup reasoning failed",
+        None => "clearing inferences failed",
+    })? {
+        Replica => {
             tracing::info!("read replica: no reasoning here, the primary's log carries it");
         }
-        Some(program) if store.reasoning_is_current(program) => {
-            tracing::info!(ruleset = %program.name(), "inferred stack is current");
+        Current => {
+            let ruleset = program.map(|program| program.name());
+            tracing::info!(ruleset = ruleset.as_deref(), "inferred stack is current");
         }
-        Some(program) => {
-            rematerialise(store, program).context("startup reasoning failed")?;
+        Cleared(cleared) if cleared > 0 => {
+            tracing::info!(cleared, "reasoning is off: inferred stack cleared");
         }
-        None => {
-            let cleared = store
-                .clear_inferred()
-                .context("clearing inferences failed")?;
-            if cleared > 0 {
-                tracing::info!(cleared, "reasoning is off: inferred stack cleared");
-            }
-        }
+        Rebuilt | Cleared(_) => {}
     }
     Ok(())
 }
 
-/// The inferences rebuilt; a panic in the rebuild (a defect) ends in a message that names
+/// `rebuild` of the store's inferences; a panic in it (a defect) ends in a message that names
 /// the store and how to start without reasoning, not an anonymous exit. A debug build
 /// panics there for a test with `NRESE_TEST_PANIC_IN_REBUILD`.
-fn rematerialise(
+fn rebuilding<T>(
     store: &StoreService,
-    program: &nrese_reasoner::RuleProgram,
-) -> Result<nrese_store::MaterialisationReport> {
+    rebuild: impl FnOnce() -> nrese_store::StoreResult<T>,
+) -> Result<T> {
     let rebuild = || {
         #[cfg(debug_assertions)]
         assert!(std::env::var_os("NRESE_TEST_PANIC_IN_REBUILD").is_none());
-        store.rematerialise(program)
+        rebuild()
     };
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(rebuild)) {
         Ok(report) => Ok(report?),
@@ -658,7 +653,6 @@ fn print_query(
 fn load_and_settle(
     store: &StoreService,
     load: LoadCommand,
-    reasoner: &ReasonerConfig,
     program: Option<&nrese_reasoner::RuleProgram>,
 ) -> Result<()> {
     let progress = LoadProgress::default();
@@ -677,9 +671,8 @@ fn load_and_settle(
         let Some(program) = program else {
             return Ok(());
         };
-        store.use_dl(reasoner.mode().is_dl(), reasoner.rules.is_some());
-        let report =
-            rematerialise(store, program).context("reasoning after the bulk load failed")?;
+        let report = rebuilding(store, || store.rematerialise(program))
+            .context("reasoning after the bulk load failed")?;
         let publication = store.publication_report();
         use nrese_store::ConsistencyStatus::{Inconsistent, NotAssessed, Undecided};
         if let Inconsistent { violations } = publication.claim.consistency() {

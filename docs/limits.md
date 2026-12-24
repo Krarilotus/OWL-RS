@@ -53,17 +53,6 @@ come with. What is in is on
   ([full-text search](ops/http-api.md#sparql)). Words without `AND` match as any of them, as
   `OR` would. To require words, join them with `AND` (every word is then needed), and to search
   one property, name it in `text:query`'s list.
-- A full-text search in the same group as a spatial relation with a fixed side
-  (`{ ?g geo:sfWithin ex:box . ?g text:query "needle" }`) can miss matches: the search is read
-  there as a stored statement. Not fixed yet.
-- A full-text search joined with a vector search (`SERVICE nrv:search`) can miss its matches
-  when the vector search runs first over many candidates: the search is then read as a stored
-  statement. Not fixed yet.
-- Two groups written side by side, `{ { … } { … } }`, are read as one group, so a full-text
-  search and the other group's triples are taken together. For one,
-  `SELECT ?o ?r { { ?o bds:search "alpha" } { ?o bds:relevance ?r } }` applies the second
-  group's option to the search and gives each match with its relevance, where the groups as
-  written give no row (with no `bds:relevance` statement stored). Not fixed yet.
 - Under `SELECT DISTINCT`, a vector search (`SERVICE nrv:search`) whose query vector comes from
   outside the `SERVICE` (a `VALUES`, say) can fail with an argument error: the vector isn't
   passed in. Not fixed yet.
@@ -127,7 +116,8 @@ come with. What is in is on
   update applied. A triple term pattern only matches stored terms, so it matches none deeper
   and refuses nothing. Another server's refusal over `SERVICE` follows SERVICE's own rules,
   `SILENT` included. A query or update is refused even where the deeper term is only built for
-  a row a later step drops. RDF 1.2 sets no such limit: the refusal is this server's. The SPARQL
+  a row a later step drops, but not for one that a `LIMIT` or an `ASK` never reaches.
+  RDF 1.2 sets no such limit: the refusal is this server's. The SPARQL
   results readers (XML, TSV, JSON) read a triple term to about 64 levels only: a deeper
   binding returned by another server over `SERVICE` fails the call, and under `SERVICE SILENT`
   its bindings are dropped.
@@ -420,7 +410,8 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   super-property of an annotation property, or another kind of property made its
   sub-property; `rdfs:label`, `rdfs:comment` and the other built-in ones count without a
   declaration), a punned name (one IRI as a class or
-  property and as an individual), or an empty intersection or union (`owl:intersectionOf
+  property and as an individual, or one blank node as the description of a class, property or
+  data range and as an individual), or an empty intersection or union (`owl:intersectionOf
   rdf:nil`, used or not) leaves the rules-only route: reads that were `complete` by the rules
   alone lose that or take a slower way. Where none of the SHACL properties used as predicates also
   has an OWL use, their statements are read as SHACL content, with no OWL meaning: a shape's
@@ -753,6 +744,9 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   other, so a check made inside one of them (is this item still unclaimed?) can pass in both. A read, then a write
   that depends on it, fits in one SPARQL update (`DELETE … INSERT … WHERE`), which is one
   commit.
+- The [quarantine](design/quarantine.md#2-what-is-kept) keeps at most 256 MiB of contexts (prefixes, a JSON-LD
+  `@context`) for one load. A statement quarantined past that keeps its text without its context, and re-admitting
+  it takes a corrected text that needs none or brings its own.
 - A stop signal during start-up acts as a kill, and on Windows a service stop or
   `taskkill /F` ends the server without letting its requests finish. Acknowledged commits
   are kept either way ([stopping](ops/server-setup.md#stopping)). On Windows, stop it

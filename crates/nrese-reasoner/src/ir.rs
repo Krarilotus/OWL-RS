@@ -126,11 +126,11 @@ pub struct SharedClasses(std::sync::Arc<std::sync::RwLock<nrese_exec::classes::C
 
 impl SharedClasses {
     pub fn set(&self, classes: &nrese_exec::classes::Classes) {
-        *self.0.write().expect("classes lock") = classes.clone();
+        *self.0.write().unwrap_or_else(|p| p.into_inner()) = classes.clone();
     }
 
     pub fn read(&self) -> std::sync::RwLockReadGuard<'_, nrese_exec::classes::Classes> {
-        self.0.read().expect("classes lock")
+        self.0.read().unwrap_or_else(|p| p.into_inner())
     }
 }
 
@@ -350,9 +350,19 @@ pub struct Rule {
     pub body: Vec<Atom>,
     pub guards: Vec<Guard>,
     pub head: Head,
+    /// Its place among its program's rules, which tells rules of one name apart; `None` for
+    /// one of no program's text (a list axiom's).
+    pub source: Option<u32>,
 }
 
+/// What tells a rule from every other: its name, and its place in the program's text.
+pub(crate) type RuleId<'r> = (&'r str, Option<u32>);
+
 impl Rule {
+    pub(crate) fn id(&self) -> RuleId<'_> {
+        (&self.name, self.source)
+    }
+
     /// Whether the rule format holds it: at most [`crate::eval::MAX_RULE_ATOMS`] atoms in its
     /// body, and in its conclusion beside a body.
     pub fn fits(&self) -> bool {
@@ -386,10 +396,12 @@ pub type Triple = [u64; 3];
 
 pub use super::violations::Violations;
 
-/// A consistency rule that fired: its name and the bindings of its variables.
+/// A consistency rule that fired: its name, its place in the program ([`Rule::source`]; `None`
+/// for a list axiom's rule and the datatype checks) and the bindings of its variables.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Violation {
     pub rule: String,
+    pub source: Option<u32>,
     pub bindings: Vec<u64>,
 }
 
@@ -545,12 +557,17 @@ fn parse_rule(name: &str, source: &str, vocabulary: &mut impl Vocabulary) -> Res
         }
         Head::Facts(atoms)
     };
-    Ok(Rule {
+    let rule = Rule {
         name: name.to_owned(),
         body,
         guards,
         head,
-    })
+        source: None,
+    };
+    if !rule.fits() {
+        return Err(super::n3::too_many_atoms());
+    }
+    Ok(rule)
 }
 
 /// Splits on commas outside parentheses and quotes.

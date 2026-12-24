@@ -23,7 +23,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::BufRead;
+use std::io::{self, BufRead};
 use std::sync::Arc;
 
 use nrese_rdf::vocab::rdf;
@@ -35,11 +35,13 @@ use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 
 use crate::blank::BlankNodes;
-use crate::error::{RdfParseError, RdfSyntaxError, TextPosition};
+use crate::error::{RdfParseError, RdfSyntaxError, SkippedStatement, TextPosition};
 
 const RDF: &str = rdf::NAMESPACE;
 const XML: &str = "http://www.w3.org/XML/1998/namespace";
 const ITS: &str = "http://www.w3.org/2005/11/its";
+
+const CUT: &str = "the document ends inside an element";
 
 /// The settings an RDF/XML parser takes from [`crate::RdfParser`].
 #[derive(Debug, Clone)]
@@ -174,9 +176,19 @@ pub(crate) struct RdfXmlParser<R: BufRead> {
     /// `rdf:parseType="Triple"` elements open: their statements go to their frames.
     capturing: usize,
     pub(crate) current: Option<Quad>,
+    /// No event to read: before the first, with `pending` to give, or at the end.
     done: bool,
     /// The XML reader failed (not well-formed) or the input ended: nothing to resume.
     broken: bool,
+    /// The bytes of a byte order mark, which the reader's offsets leave out (`None`: nothing
+    /// read yet).
+    mark: Option<u64>,
+    /// The reader's offset at the start of the outermost node element open.
+    outermost_start: u64,
+    /// What an element reads under ([`SkippedStatement::context`]), kept when recovering.
+    header: String,
+    /// The error that ended the document inside an element being skipped.
+    pending: Option<RdfParseError>,
     /// The work of every entity inclusion so far (see [`RdfXmlParser::entity`]), and of the
     /// current top-level reference's.
     expanded: Cell<u64>,
@@ -231,8 +243,12 @@ impl<R: BufRead> RdfXmlParser<R> {
             queue: VecDeque::new(),
             capturing: 0,
             current: None,
-            done: false,
+            done: true,
             broken: false,
+            mark: None,
+            outermost_start: 0,
+            header: String::new(),
+            pending: None,
             expanded: Cell::new(0),
             reference: Cell::new(0),
         }
@@ -245,61 +261,106 @@ impl<R: BufRead> RdfXmlParser<R> {
                 self.current = Some(quad);
                 return Ok(true);
             }
-            if self.done {
+            if self.done && !self.begin()? {
                 self.current = None;
                 return Ok(false);
             }
-            if let Err(error) = self.event() {
+            if let Err(mut error) = self.event() {
                 self.queue.clear();
-                let syntax = matches!(error, RdfParseError::Syntax(_));
-                self.done = !(syntax && self.settings.recover && self.resync());
-                return Err(error.ending(self.done, false));
+                self.done = true;
+                let mut ends = true;
+                if self.settings.recover
+                    && let RdfParseError::Syntax(syntax) = error
+                {
+                    error = match self.resync() {
+                        Some(skipped) => {
+                            ends = false;
+                            self.done = self.pending.is_some();
+                            syntax.with_statement(skipped).into()
+                        }
+                        None => syntax.into(),
+                    };
+                }
+                return Err(error.ending(ends, false));
             }
         }
     }
 
-    /// After a syntax error: the rest of the outermost node element it is in (below
-    /// `rdf:RDF`, or the document's root) is skipped, with the statements of the failing
-    /// event not handed out yet, and parsing goes on after that element. `false` where
-    /// there is nothing to resume: the XML isn't well-formed, the input ended, or the error
-    /// is in `rdf:RDF` itself.
-    fn resync(&mut self) -> bool {
-        if self.broken {
-            return false;
+    /// `true` before the first event, with the byte order mark looked for; at the end `false`.
+    #[cold]
+    fn begin(&mut self) -> Step<bool> {
+        if let Some(error) = self.pending.take() {
+            return Err(error.ending(true, false));
         }
-        // The stack's index of the outermost node element.
-        let top = match self.stack.first().map(|scope| &scope.frame) {
-            Some(Frame::Rdf) => 1,
-            Some(_) => 0,
-            None => return false,
+        if self.mark.replace(0).is_some() {
+            return Ok(false);
+        }
+        let marked = loop {
+            match self.reader.get_mut().fill_buf() {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                start => break start?.starts_with(b"\xEF\xBB\xBF"),
+            }
         };
+        self.mark = Some(if marked { 3 } else { 0 });
+        self.done = false;
+        Ok(true)
+    }
+
+    /// The stack's index of the outermost node element: below `rdf:RDF`, or the document's root.
+    fn outermost(&self) -> usize {
+        let root = self.stack.first().map(|scope| &scope.frame);
+        usize::from(matches!(root, Some(Frame::Rdf)))
+    }
+
+    /// After a syntax error: the outermost node element it is in, read to its end and skipped,
+    /// with the statements of the failing event not handed out yet; parsing goes on after it.
+    /// An error that ends the document before that is the next one (`pending`). `None` where
+    /// there is nothing to resume: the XML isn't well-formed, the input ended, or the error is
+    /// in `rdf:RDF` itself.
+    #[cold]
+    fn resync(&mut self) -> Option<SkippedStatement> {
+        if self.broken || self.stack.is_empty() || self.namespaces.is_empty() {
+            return None;
+        }
+        let top = self.outermost();
         // Elements open in the XML: one namespace entry each, pushed at a start tag and
         // popped at its end tag even when the element's own handling failed.
-        let open = self.namespaces.len();
-        if open <= top {
-            // The outermost node element has ended (its end tag failed): go on after it.
-            self.stack.truncate(top);
-            self.capturing = 0;
-            return top == 1 && open == 1;
+        let mut open = self.namespaces.len();
+        let mut buffer = std::mem::take(&mut self.buffer);
+        // An element with no frame yet, or text between two: the event itself, still in the buffer.
+        let start = match self.stack.len() > top {
+            true => self.outermost_start,
+            false => self.reader.buffer_position() - buffer.len() as u64,
+        };
+        while open > top {
+            buffer.clear();
+            match self.reader.read_event_into(&mut buffer) {
+                Ok(Event::Start(_)) => open += 1,
+                Ok(Event::End(_)) => open -= 1,
+                Ok(Event::Eof) => {
+                    self.pending = Some(self.error(CUT));
+                    break;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    self.pending = Some(self.unreadable(error));
+                    break;
+                }
+            }
         }
-        let depth = open - top - 1;
-        if self.stack.len() > top {
-            self.stack.truncate(top + 1);
-            self.stack[top].frame = Frame::Ignored { depth };
-        } else {
-            // Its start tag failed before its frame was pushed.
-            let inherited = self
-                .stack
-                .last()
-                .map(|scope| scope.inherited.clone())
-                .unwrap_or_default();
-            self.stack.push(Scope {
-                frame: Frame::Ignored { depth },
-                inherited,
-            });
-        }
+        self.buffer = buffer;
+        self.stack.truncate(top);
+        self.namespaces.truncate(top);
         self.capturing = 0;
-        true
+        let at = |offset| TextPosition {
+            offset: offset + self.mark.unwrap_or(0),
+            ..TextPosition::default()
+        };
+        Some(SkippedStatement {
+            span: at(start)..at(self.reader.buffer_position()),
+            context: self.header.clone(),
+            graph: None,
+        })
     }
 
     fn error(&self, message: impl Into<String>) -> RdfParseError {
@@ -609,15 +670,23 @@ impl<R: BufRead> RdfXmlParser<R> {
         result
     }
 
+    /// The error of an event the XML reader couldn't read.
+    #[cold]
+    fn unreadable(&mut self, error: quick_xml::Error) -> RdfParseError {
+        match error {
+            // A read error is one, not a syntax error a recovering reader would skip.
+            quick_xml::Error::Io(e) => io::Error::new(e.kind(), e).into(),
+            e => {
+                self.broken = true;
+                self.error(format!("not well-formed XML: {e}"))
+            }
+        }
+    }
+
     fn dispatch(&mut self, buffer: &mut Vec<u8>) -> Step<()> {
         let event = match self.reader.read_event_into(buffer) {
             Ok(event) => event,
-            // A read error is one, not a syntax error a recovering reader would skip.
-            Err(quick_xml::Error::Io(e)) => return Err(std::io::Error::new(e.kind(), e).into()),
-            Err(e) => {
-                self.broken = true;
-                return Err(self.error(format!("not well-formed XML: {e}")));
-            }
+            Err(error) => return Err(self.unreadable(error)),
         };
         match event {
             Event::Start(start) => {
@@ -639,7 +708,7 @@ impl<R: BufRead> RdfXmlParser<R> {
                     return self.literal_start(&start);
                 }
                 let element = self.element(&start)?;
-                self.start(element)
+                self.start(element, &start)
             }
             Event::End(_) => {
                 let ended = match self.stack.last_mut() {
@@ -677,12 +746,15 @@ impl<R: BufRead> RdfXmlParser<R> {
             }
             Event::DocType(doctype) => {
                 let text = doctype.xml10_content().into_owned();
+                if self.settings.recover && text.trim_end().ends_with(']') {
+                    self.header = format!("<!DOCTYPE {}>\n", text.trim_end());
+                }
                 self.declare_entities(&text)
             }
             Event::Eof => {
                 self.broken = true;
                 if !self.stack.is_empty() {
-                    return Err(self.error("the document ends inside an element"));
+                    return Err(self.error(CUT));
                 }
                 self.done = true;
                 Ok(())
@@ -911,10 +983,15 @@ impl<R: BufRead> RdfXmlParser<R> {
                 && inherited.rdf_12())
     }
 
-    fn start(&mut self, element: Element) -> Step<()> {
+    fn start(&mut self, element: Element, tag: &str) -> Step<()> {
         let inherited = self.scope(&element)?;
         let expects_node = match self.stack.last().map(|s| &s.frame) {
-            None | Some(Frame::Rdf) | Some(Frame::Collection { .. }) => true,
+            None | Some(Frame::Rdf) => {
+                // One past it for an empty element, in which nothing can fail.
+                self.outermost_start = self.reader.buffer_position() - tag.len() as u64 - 2;
+                true
+            }
+            Some(Frame::Collection { .. }) => true,
             Some(Frame::Property { .. }) | Some(Frame::Triple { .. }) => true,
             Some(Frame::Node { .. }) => false,
             Some(Frame::Literal { .. }) | Some(Frame::Ignored { .. }) => {
@@ -922,6 +999,9 @@ impl<R: BufRead> RdfXmlParser<R> {
             }
         };
         if self.stack.is_empty() && element.is_rdf("RDF") {
+            if self.settings.recover {
+                self.header.extend(["<", tag, ">"]);
+            }
             self.stack.push(Scope {
                 frame: Frame::Rdf,
                 inherited,

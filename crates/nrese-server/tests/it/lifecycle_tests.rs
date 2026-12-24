@@ -195,3 +195,67 @@ async fn an_undecided_store_is_quarantined_and_says_why() -> Result<(), Box<dyn 
     );
     Ok(())
 }
+
+/// What the server logs at `ERROR` while `requests` are answered, and their statuses.
+async fn errors_logged(
+    app: axum::Router,
+    requests: Vec<Request<Body>>,
+) -> Result<(String, Vec<StatusCode>), Box<dyn std::error::Error>> {
+    #[derive(Clone, Default)]
+    struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("the log").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::ERROR)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    // This thread's, on which the test's runtime runs every task.
+    let _logged = tracing::subscriber::set_default(subscriber);
+    let mut statuses = Vec::new();
+    for request in requests {
+        let response = app.clone().oneshot(request).await?;
+        statuses.push(response.status());
+        body_text(response).await?;
+    }
+    let logged = log.0.lock().expect("the log").clone();
+    Ok((String::from_utf8(logged)?, statuses))
+}
+
+/// Spec (docs/ops/http-api.md: `/readyz` answers 503 while the server isn't ready): that is
+/// the probe's answer, not a failure of the server, so a load balancer's probes put no error
+/// in the log.
+#[tokio::test]
+async fn a_probe_of_a_server_not_ready_logs_no_error() -> Result<(), Box<dyn std::error::Error>> {
+    let store = StoreService::new(StoreConfig::in_memory())?;
+    let import = MutationPipeline::new(
+        std::sync::Arc::new(store.clone()),
+        std::sync::Arc::new(ReasonerService::new(ReasonerConfig::default())),
+    );
+    import.execute_update(&SparqlUpdateRequest::new(format!(
+        "INSERT DATA {{ <{EX}A> <http://www.w3.org/2002/07/owl#disjointWith> <{EX}B> .
+                       <{EX}x> a <{EX}A> , <{EX}B> }}"
+    )))?;
+    store.rematerialise(Ruleset::Owl2Rl)?;
+    let rl = ReasonerConfig::for_mode(ReasoningMode::Owl2Rl);
+    let app = test_app_with_store(store, PolicyConfig::default(), rl)?;
+    let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+
+    let health = errors_logged(app.clone(), vec![get("/api/v1/health")]).await?;
+    assert_eq!(health.1, [unavailable]);
+    assert_eq!(health.0, "", "the health's");
+
+    let probes = errors_logged(app, vec![get("/readyz"), get("/readyz?from=lb")]).await?;
+    assert_eq!(probes.1, [unavailable, unavailable]);
+    assert_eq!(probes.0, "", "the probes'");
+    Ok(())
+}

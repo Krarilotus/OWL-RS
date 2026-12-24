@@ -24,9 +24,11 @@ use crate::error::{EngineError, EngineResult};
 /// (released) between listing and opening.
 const OPEN_ATTEMPTS: usize = 3;
 
-/// The log segments of the store at `root` that may hold `after + 1` or later, in order,
-/// archived ones first, each open. Segments are named after their first revision. `None`
-/// when they kept moving through every attempt: the log is being cut faster than it is read.
+/// The log segments of the store at `root` that may hold `after + 1` or later, in order, each
+/// open. The log is listed before the archive: a segment moves only from the one to the other,
+/// so it is seen in at least one; of two copies the log's is read, the only one that grows.
+/// Segments are named after their first revision. `None` when they kept moving through every
+/// attempt: the log is being cut faster than it is read.
 fn open_segments(
     root: &std::path::Path,
     after: u64,
@@ -35,7 +37,11 @@ fn open_segments(
     'list: loop {
         attempt += 1;
         let mut segments = Vec::new();
-        for dir in [wal::archive_dir(root), wal::wal_dir(root)] {
+        for dir in [wal::wal_dir(root), wal::archive_dir(root)] {
+            #[cfg(test)]
+            if !segments.is_empty() {
+                tests::between_the_listings();
+            }
             if dir.is_dir() {
                 segments.extend(wal::list_segments(&dir)?);
             }
@@ -225,7 +231,8 @@ impl Engine {
     /// it follows a revision this engine has reached (its records up to this engine's
     /// revision are skipped, as an answer applied twice); the frames are complete records,
     /// nothing else; their revisions are exactly `after + 1 ..= last`, `records` of them;
-    /// their dictionary entries follow on from each other; their commit times are ones a
+    /// their dictionary entries follow on from each other; each record's statements name no
+    /// dictionary entry at or past its own end; their commit times are ones a
     /// store keeps (`crate::durability::check_commit_time`); where it says what the version
     /// it reaches covers, its last record ends the dictionary there; its dictionary keys pass
     /// every check that doesn't depend on this engine (valid, none twice, each triple term's
@@ -234,7 +241,9 @@ impl Engine {
     /// was. Then the first record this engine doesn't have must start the dictionary where
     /// its published version ends: an answer that doesn't is refused
     /// ([`EngineError::LogMismatch`]) with the engine as it was, and the replica starts again
-    /// from an image. Then the batch's dictionary entries are restored at once, all or none,
+    /// from an image. Then no record this engine doesn't have may delete more statements than
+    /// its stack then holds (refused as corruption, the engine as it was). Then the batch's
+    /// dictionary entries are restored at once, all or none,
     /// each checked as `Dictionary::restore_key` takes one (an entry this dictionary holds
     /// must be the same key; refused as corruption, the engine as it was). Then the records
     /// are published one by one. `stop` is checked before each:
@@ -297,6 +306,17 @@ impl Engine {
                  ends at {published}",
                 next.revision, next.dictionary_start
             )));
+        }
+        // A primary's record deletes only what is there: checked before anything is logged.
+        let counts = LogCounts::of(&shared.versions.load());
+        let mut held = [counts.quads, counts.inferred];
+        for record in records.iter().filter(|record| record.revision > reached) {
+            held = record.counts_after(held).ok_or_else(|| {
+                EngineError::Corruption(format!(
+                    "a replicated batch has record {} deleting more statements than there are",
+                    record.revision
+                ))
+            })?;
         }
         shared
             .dictionary
@@ -396,6 +416,19 @@ impl Engine {
                 ));
             }
         }
+        // A record's statements name only entries before its dictionary end: an id at or past
+        // it names no entry the record or the dictionary before it holds. Ids that aren't
+        // dictionary entries (inline values, the default graph) aren't compared.
+        for record in &records {
+            let end = record.dictionary_start + record.keys.len() as u64;
+            if let Some(id) = entry_at_or_past(record, end) {
+                return refuse(format!(
+                    "has record {} naming entry {} at or past its dictionary end {end}",
+                    record.revision,
+                    id.payload()
+                ));
+            }
+        }
         // A primary's records continue each other's dictionary entries.
         for pair in records.windows(2) {
             let ends = pair[0].dictionary_start + pair[0].keys.len() as u64;
@@ -462,6 +495,23 @@ impl Engine {
     }
 }
 
+/// The first id `record`'s statements name that is a dictionary entry at or past `end`.
+fn entry_at_or_past(record: &CommitRecord, end: u64) -> Option<crate::TermId> {
+    let quads = record
+        .inserts
+        .iter()
+        .chain(&record.deletes)
+        .flat_map(|quad| [quad.subject, quad.predicate, quad.object, quad.graph]);
+    let triples = record
+        .inferred_inserts
+        .iter()
+        .chain(&record.inferred_deletes)
+        .flat_map(|triple| [triple.subject, triple.predicate, triple.object]);
+    quads
+        .chain(triples)
+        .find(|id| id.kind().is_dictionary() && id.payload() >= end)
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -487,6 +537,18 @@ mod tests {
                 act(revision);
             }
         });
+    }
+
+    thread_local! {
+        /// What a test does once the feed has listed segments in the first of its two
+        /// directories, before it lists the second.
+        static BETWEEN_LISTINGS: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    }
+
+    pub(super) fn between_the_listings() {
+        if let Some(act) = BETWEEN_LISTINGS.take() {
+            act();
+        }
     }
 
     pub(super) fn between_listing_and_opening() {
@@ -580,6 +642,54 @@ mod tests {
         let batch = engine.log_since(0, 1 << 20).unwrap();
         BETWEEN.with(|between| *between.borrow_mut() = None);
         assert_eq!((batch.records, batch.last), (3, 3));
+    }
+
+    /// Spec (docs/ops/replication.md): a primary that archives its log has every record since
+    /// its archive began, also while a checkpoint moves a segment to the archive: one that
+    /// moves between the feed's two listings is found. The log is `1[1]`, archived, `2[2]`,
+    /// which moves, and `3[3]`.
+    #[test]
+    fn a_segment_archived_between_the_two_listings_is_still_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let small = EngineConfig {
+            durability: DurabilityConfig {
+                wal_segment_bytes: 1,
+                ..durable().durability
+            },
+            ..durable()
+        };
+        let engine = Engine::open(dir.path(), small).unwrap();
+        for n in 0..3 {
+            commit(&engine, n);
+        }
+        let (wal, archive) = (
+            super::wal::wal_dir(dir.path()),
+            super::wal::archive_dir(dir.path()),
+        );
+        std::fs::create_dir_all(&archive).unwrap();
+        let moved = move |name: u64| {
+            let name = format!("{name:020}.wal");
+            std::fs::rename(wal.join(&name), archive.join(&name)).unwrap();
+        };
+        moved(1);
+        BETWEEN_LISTINGS.set(Some(Box::new(move || moved(2))));
+        let batch = engine.log_since(1, 1 << 20).unwrap();
+        assert!(BETWEEN_LISTINGS.take().is_none(), "the segment moved");
+        assert_eq!((batch.records, batch.last), (2, 3));
+    }
+
+    /// Spec: where a segment is both in the log and in the archive, the feed reads the log's,
+    /// which alone can have grown since the other was copied: here the archive's holds
+    /// revisions 1 to 3, the log's 4 too.
+    #[test]
+    fn of_two_copies_of_a_segment_the_feed_reads_the_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = three_commits(dir.path());
+        let archive = super::wal::archive_dir(dir.path());
+        copy_dir(&super::wal::wal_dir(dir.path()), &archive);
+        commit(&engine, 3);
+        let batch = engine.log_since(3, 1 << 20).unwrap();
+        assert_eq!((batch.records, batch.last), (1, 4));
     }
 
     fn durable() -> EngineConfig {
@@ -883,6 +993,15 @@ mod tests {
             let mut records = decoded(&batch.frames);
             records.truncate(1);
             edit(&mut records[0]);
+            // Its one statement names only an entry before every row's end (the image's
+            // predicate): the batch is what it says, and only doesn't continue the replica.
+            let p = records[0].inserts[0].predicate;
+            records[0].inserts = vec![crate::EncodedQuad::new(
+                p,
+                p,
+                p,
+                crate::TermId::DEFAULT_GRAPH,
+            )];
             encoded(&records)
         };
         let rows: [(&str, Vec<u8>); 3] = [
@@ -1057,6 +1176,360 @@ mod tests {
             wrong.push(format!("the boundary alone: {guard:?}"));
         }
         wrong.extend(changed.map(|changed| format!("the boundary alone: {changed}")));
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Spec: a record whose statements name a dictionary entry at or past its own dictionary
+    /// end (its start plus its keys) is refused as such (`EngineError::Corruption`, an error
+    /// retried), the replica's revision and dictionary as they were: an asserted statement's
+    /// object or graph, a deleted statement's subject, an inferred statement's subject, an
+    /// inferred deletion's object, a triple term's id; such a statement in the answer's second
+    /// record (its first record then unpublished too); and such a statement in an answer whose
+    /// dictionary entries also don't continue the replica's (corruption, not the mismatch that
+    /// stops a replica following its primary). Guards (pass before the check too): an inline
+    /// value, an entry before the record's start, and the answer as the log has it apply, the
+    /// replica then holding exactly the image's statements and those the answer's records
+    /// insert, each decoding. Every row is checked.
+    #[test]
+    fn a_record_naming_an_entry_at_or_past_its_dictionary_end_is_corruption() {
+        use std::collections::BTreeSet;
+
+        use crate::{EncodedQuad, EncodedTriple, QuadPattern, TermId, TermKind};
+        let (primary, image) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let batch = primary_and_image(primary.path(), image.path());
+        let all = decoded(&batch.frames);
+        let first_end = all[0].dictionary_start + all[0].keys.len() as u64;
+        let second_end = all[1].dictionary_start + all[1].keys.len() as u64;
+        let last_end = all[2].dictionary_start + all[2].keys.len() as u64;
+        let edited = |edit: &dyn Fn(&mut Vec<super::CommitRecord>)| {
+            let mut records = decoded(&batch.frames);
+            edit(&mut records);
+            encoded(&records)
+        };
+        let iri = |entry: u64| TermId::new(TermKind::Iri, entry);
+        let answer = batch.expectation(1);
+        // The answer with every record's dictionary range one entry later: what it says, but
+        // not continuing the replica (the primary's entry count not said: it no longer holds).
+        let later = super::LogExpectation {
+            terms: None,
+            ..answer
+        };
+        let refused: [(&str, Vec<u8>, &super::LogExpectation); 8] = [
+            (
+                "an object at its record's dictionary end",
+                edited(&|records| records[0].inserts[0].object = iri(first_end)),
+                &answer,
+            ),
+            (
+                "a graph past the answer's last entry",
+                edited(&|records| records[0].inserts[0].graph = iri(last_end + 5)),
+                &answer,
+            ),
+            (
+                "a deleted statement's subject at its record's end",
+                edited(&|records| {
+                    let mut quad = records[0].inserts[0];
+                    quad.subject = iri(first_end);
+                    records[0].deletes.push(quad);
+                }),
+                &answer,
+            ),
+            (
+                "an inferred statement's subject past its record's end",
+                edited(&|records| {
+                    let quad = records[0].inserts[0];
+                    records[0].inferred_inserts.push(EncodedTriple::new(
+                        iri(first_end + 1),
+                        quad.predicate,
+                        quad.object,
+                    ));
+                }),
+                &answer,
+            ),
+            (
+                "an inferred deletion's object past its record's end",
+                edited(&|records| {
+                    let quad = records[0].inserts[0];
+                    records[0].inferred_deletes.push(EncodedTriple::new(
+                        quad.subject,
+                        quad.predicate,
+                        iri(first_end + 1),
+                    ));
+                }),
+                &answer,
+            ),
+            (
+                "a triple term's id at its record's end",
+                edited(&|records| {
+                    records[0].inserts[0].object = TermId::new(TermKind::Triple, first_end);
+                }),
+                &answer,
+            ),
+            (
+                "an object at the second record's dictionary end",
+                edited(&|records| records[1].inserts[0].object = iri(second_end)),
+                &answer,
+            ),
+            (
+                "an object at its record's end, the entries not continuing the replica's",
+                edited(&|records| {
+                    for record in records.iter_mut() {
+                        record.dictionary_start += 1;
+                    }
+                    records[0].inserts[0].object = iri(first_end + 1);
+                }),
+                &later,
+            ),
+        ];
+        let applies: [(&str, Vec<u8>); 3] = [
+            (
+                "an inline value",
+                edited(&|records| {
+                    records[0].inserts[0].object = TermId::inline_integer(7).unwrap();
+                }),
+            ),
+            (
+                "an entry before the record's start",
+                edited(&|records| {
+                    records[0].inserts[0].object = records[0].inserts[0].predicate;
+                }),
+            ),
+            ("the answer as the log has it", batch.frames.clone()),
+        ];
+        let stop = nrese_exec::stop::StopSource::none();
+        // Every statement `engine` reads, each with its decoding (`None`: not decoded); `None`
+        // where the read panics.
+        let read = |engine: &Engine| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let snapshot = engine.snapshot();
+                snapshot
+                    .quads_for_pattern(&QuadPattern::all())
+                    .map(|quad| {
+                        (
+                            quad,
+                            snapshot.decode_quad(quad).map(|quad| quad.to_string()),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            }))
+            .ok()
+        };
+        // The answer `frames`, which `expected` describes, applied to a copy of the image in
+        // `dir`: its result, how the replica's revision and dictionary changed if they did,
+        // the statements it held before, and what it reads after.
+        let apply = |dir: &str, frames: &[u8], expected: &super::LogExpectation| {
+            let dir = primary.path().join(dir);
+            copy_dir(image.path(), &dir);
+            let config = EngineConfig {
+                replica: true,
+                ..durable()
+            };
+            let replica = Engine::open(&dir, config).unwrap();
+            let before = (replica.stats().revision, replica.stats().dictionary.terms);
+            let held: BTreeSet<EncodedQuad> = read(&replica)
+                .expect("the image reads")
+                .into_iter()
+                .map(|(quad, _)| quad)
+                .collect();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                replica.apply_log(frames, expected, &stop)
+            }))
+            .unwrap_or_else(|_| Err(EngineError::Configuration("panicked".to_owned())));
+            let after = (replica.stats().revision, replica.stats().dictionary.terms);
+            let changed = (after != before).then(|| format!("{before:?} became {after:?}"));
+            (result, changed, held, read(&replica))
+        };
+        let mut wrong = Vec::new();
+        for (index, (row, frames, expected)) in refused.iter().enumerate() {
+            let (result, changed, _, reads) = apply(&format!("replica-{index}"), frames, expected);
+            if !matches!(result, Err(EngineError::Corruption(_))) {
+                wrong.push(format!("{row}: {result:?}; then {reads:#?}"));
+            }
+            wrong.extend(changed.map(|changed| format!("{row}: {changed}")));
+        }
+        for (index, (row, frames)) in applies.iter().enumerate() {
+            let (result, _, held, reads) = apply(&format!("guard-{index}"), frames, &answer);
+            if !matches!(
+                result,
+                Ok(super::Applied {
+                    revision: 4,
+                    stopped: false
+                })
+            ) {
+                wrong.push(format!("{row}: {result:?}; then {reads:#?}"));
+            }
+            // It holds the image's statements and those the answer's records insert, no other.
+            let mut expected = held;
+            expected.extend(
+                decoded(frames)
+                    .iter()
+                    .flat_map(|record| record.inserts.iter().copied()),
+            );
+            let reads = reads.unwrap_or_default();
+            let holds: BTreeSet<EncodedQuad> = reads.iter().map(|(quad, _)| *quad).collect();
+            if holds != expected {
+                wrong.push(format!("{row}: holds {holds:?}, not {expected:?}"));
+            }
+            wrong.extend(
+                reads
+                    .iter()
+                    .filter(|(_, decoded)| decoded.is_none())
+                    .map(|(quad, _)| format!("{row}: {quad:?} doesn't decode")),
+            );
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Spec: an answer in which a record deletes more statements than its stack then holds is
+    /// refused as such (`EngineError::Corruption`, an error retried), before anything is applied:
+    /// the replica's revision, statements and dictionary are as they were, it opens again, and
+    /// it then takes the answer as the log has it. Each stack counts by itself: an inferred
+    /// deletion with no inference held; three stated deletions with two statements; an inferred
+    /// deletion in the answer's second record. Every id is one the record may name. Guards (pass
+    /// before the check too): a record deletes what the record before it inserted, stated and
+    /// inferred; and an answer that deletes the replica's only statement, taken twice, the
+    /// second time skipped. Every row is checked.
+    #[test]
+    fn a_record_deleting_more_than_there_is_is_corruption() {
+        use crate::{EncodedQuad, EncodedTriple};
+        type Answer = (Vec<u8>, super::LogExpectation);
+        let (primary, image) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let batch = primary_and_image(primary.path(), image.path());
+        // The answer after revision 1, its records edited.
+        let answer = |edit: &dyn Fn(&mut Vec<super::CommitRecord>)| -> Answer {
+            let mut records = decoded(&batch.frames);
+            edit(&mut records);
+            let expected = super::LogExpectation {
+                records: records.len() as u64,
+                last: 1 + records.len() as u64,
+                terms: None,
+                ..batch.expectation(1)
+            };
+            (encoded(&records), expected)
+        };
+        let first = decoded(&batch.frames)[0].inserts[0];
+        let triple = EncodedTriple::from(first);
+        // Three more statements of the first record's terms, none of them held.
+        let [s, p, o] = [first.subject, first.predicate, first.object];
+        let absent = [[p, p, s], [o, p, s], [o, p, p]]
+            .map(|[s, p, o]| EncodedQuad::new(s, p, o, first.graph));
+        let stop = nrese_exec::stop::StopSource::none();
+        let open = |dir: &std::path::Path| {
+            let config = EngineConfig {
+                replica: true,
+                ..durable()
+            };
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                Engine::open(dir, config).unwrap()
+            }))
+            .ok()
+        };
+        let apply = |replica: &Engine, (frames, expected): &Answer| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                replica.apply_log(frames, expected, &stop)
+            }))
+            .unwrap_or_else(|_| Err(EngineError::Configuration("panicked".to_owned())))
+        };
+        let held = |replica: &Engine| {
+            let stats = replica.stats();
+            (
+                stats.revision,
+                stats.quads,
+                stats.inferred,
+                stats.dictionary.terms,
+            )
+        };
+        let right = answer(&|_| {});
+        let refused = [
+            (
+                "an inferred deletion, no inference held",
+                answer(&|records| records[0].inferred_deletes.push(triple)),
+            ),
+            (
+                "three stated deletions, two statements",
+                answer(&|records| records[0].deletes.extend(absent)),
+            ),
+            (
+                "an inferred deletion in the second record",
+                answer(&|records| records[1].inferred_deletes.push(triple)),
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (row, malformed) in &refused {
+            let dir = tempfile::tempdir().unwrap();
+            copy_dir(image.path(), dir.path());
+            let replica = open(dir.path()).expect("the image opens");
+            let before = held(&replica);
+            let result = apply(&replica, malformed);
+            if !matches!(result, Err(EngineError::Corruption(_))) {
+                wrong.push(format!("{row}: {result:?}"));
+            }
+            if held(&replica) != before {
+                wrong.push(format!("{row}: {before:?} became {:?}", held(&replica)));
+            }
+            drop(replica);
+            let Some(replica) = open(dir.path()) else {
+                wrong.push(format!("{row}: the replica doesn't open again"));
+                continue;
+            };
+            if held(&replica) != before {
+                wrong.push(format!("{row}: opened again, {:?}", held(&replica)));
+            }
+            let result = apply(&replica, &right);
+            let whole = super::Applied {
+                revision: 4,
+                stopped: false,
+            };
+            if !matches!(result, Ok(applied) if applied == whole) || held(&replica) != (4, 4, 0, 6)
+            {
+                wrong.push(format!(
+                    "{row}, then the right answer: {result:?}, {:?}",
+                    held(&replica)
+                ));
+            }
+        }
+        let copy = tempfile::tempdir().unwrap();
+        copy_dir(image.path(), copy.path());
+        let only = open(copy.path())
+            .expect("the image opens")
+            .snapshot()
+            .quads_for_pattern(&crate::QuadPattern::all())
+            .next()
+            .expect("the image's statement");
+        let applies = [
+            (
+                "deletions of what the record before inserted",
+                answer(&|records| {
+                    records[0].inferred_inserts.push(absent[0].into());
+                    records[1].inferred_deletes.push(absent[0].into());
+                    records[1].deletes.push(first);
+                }),
+                (4, 3, 0, 6),
+            ),
+            (
+                "the only statement deleted, the answer taken twice",
+                answer(&|records| {
+                    records.truncate(1);
+                    records[0].inserts.clear();
+                    records[0].deletes.push(only);
+                }),
+                (2, 0, 0, 4),
+            ),
+        ];
+        for (row, answer, after) in &applies {
+            let dir = tempfile::tempdir().unwrap();
+            copy_dir(image.path(), dir.path());
+            let replica = open(dir.path()).expect("the image opens");
+            for time in ["first", "second"] {
+                let result = apply(&replica, answer);
+                if result.is_err() || held(&replica) != *after {
+                    wrong.push(format!(
+                        "{row}, the {time} time: {result:?}, {:?}",
+                        held(&replica)
+                    ));
+                }
+            }
+        }
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 

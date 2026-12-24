@@ -143,7 +143,7 @@ pub enum Unavailable {
     /// The memory it needs is past a budget: the store's support budget (what is kept)
     /// or the reading query's (what computing it reads and builds).
     Memory(BudgetExceeded),
-    /// [`Self::Memory`] as a reader of some graphs is told it ([`Reading::committed`]): the
+    /// [`Self::Memory`] as a reader of some graphs is told it (`Reading::committed`): the
     /// server's query memory is in use, and nothing more.
     QueryMemoryInUse,
     /// The process held more than its memory limit.
@@ -154,7 +154,7 @@ pub enum Unavailable {
     Cancelled,
     /// The rules in place aren't the ones the snapshot's certificate was made with (they
     /// were changed or removed, the store not rematerialised), or nothing vouches for its
-    /// inferred statements; true: the store is a read replica ([`Compilation::replica`]).
+    /// inferred statements; true: the store is a read replica (`Compilation::replica`).
     OtherProgram(bool),
 }
 

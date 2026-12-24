@@ -1071,9 +1071,9 @@ async fn removing_on_disk_repository_during_import_refuses_recreate_until_old_st
         tokio::time::sleep(POLL_INTERVAL).await;
     }
 
-    // While the removed store is still open, re-creating the same id is refused: 409 Conflict
-    // when reclaim stayed Pending (Windows open handles), or 500 Internal Server Error when
-    // StoreLock::acquire refuses reopening the locked path in the same process (Linux).
+    // While the removed store is still open, re-creating the same id is refused with 409
+    // (docs/ops/http-api.md, the 409 row): where its open handles keep the directory
+    // (Windows), and where the directory is gone but the store still has its path's lock.
     let recreated_while_held = send(
         &app,
         None,
@@ -1170,20 +1170,15 @@ async fn removing_on_disk_repository_during_import_refuses_recreate_until_old_st
         "an import whose on-disk repository was removed while rebuilding must end failed with \
          not-found (state={job_state:?}, error={job_error:?})"
     );
-    assert!(
-        recreated_while_held.status == StatusCode::CONFLICT
-            || recreated_while_held.status == StatusCode::INTERNAL_SERVER_ERROR,
-        "re-creating an on-disk repository while the removed store is still alive must be \
-         refused with 409 or 500, got {} ({})",
+    assert_eq!(
         recreated_while_held.status,
+        StatusCode::CONFLICT,
+        "re-creating an on-disk repository while the removed store is still alive: {}",
         recreated_while_held.body
     );
     assert!(
-        recreated_while_held.body.contains("locked")
-            || recreated_while_held.body.contains("still being removed"),
-        "refusal while old on-disk store is held must explain the lock or pending removal: \
-         {} ({})",
-        recreated_while_held.status,
+        recreated_while_held.body.contains("still being removed"),
+        "the refusal must name the pending removal: {}",
         recreated_while_held.body
     );
     assert_eq!(
