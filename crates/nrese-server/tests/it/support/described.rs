@@ -49,6 +49,10 @@ const EARLIER: [(&str, &str); 8] = [
     ("admin/dataset/image", "repositories/{id}/image"),
 ];
 
+/// The header that says whether an answer is complete: the one a client must not miss, so
+/// the description lists it wherever it is sent.
+const COMPLETENESS: &str = "NRESE-Completeness";
+
 /// The product's app, each of its answers compared with the description.
 pub fn build_app(state: AppState) -> Router {
     nrese_server::build_app(state).layer(axum::middleware::from_fn(compare))
@@ -63,7 +67,8 @@ async fn compare(request: Request, next: Next) -> Response {
         let media = response.headers().get(header::CONTENT_TYPE);
         let media = media.map(|value| value.to_str().expect("a media type is ASCII"));
         let media = media.map(|value| value.split(';').next().unwrap_or_default().trim());
-        if let Err(finding) = described(&method, route.as_str(), response.status(), media) {
+        let told = response.headers().contains_key(COMPLETENESS);
+        if let Err(finding) = described(&method, route.as_str(), response.status(), media, told) {
             panic!("{finding}");
         }
     }
@@ -132,13 +137,14 @@ fn fits(schema: &Value, body: &Value) -> bool {
     }
 }
 
-/// Whether the description lists an answer of `status` as `media` to `method` on `route`; if
-/// not, what is missing.
+/// Whether the description lists an answer of `status` as `media` to `method` on `route`, with
+/// [`COMPLETENESS`] if the answer `told` it; if not, what is missing.
 fn described(
     method: &Method,
     route: &str,
     status: StatusCode,
     media: Option<&str>,
+    told: bool,
 ) -> Result<(), String> {
     let description = description();
     let path = described_path(route);
@@ -167,7 +173,11 @@ fn described(
     };
     let reference = listed["$ref"].as_str().and_then(|to| to.strip_prefix('#'));
     let listed = reference.map_or(Some(listed), |to| description.pointer(to));
-    let listed = listed.expect("a reference names a component")["content"].as_object();
+    let listed = listed.expect("a reference names a component");
+    if told && listed["headers"].get(COMPLETENESS).is_none() {
+        return Err(format!("{answer}: {COMPLETENESS} is not described"));
+    }
+    let listed = listed["content"].as_object();
     match media {
         Some(media) if listed.is_some_and(|content| content.contains_key(media)) => Ok(()),
         // An answer to HEAD may leave out what the body would be (RFC 9110 §9.3.2).

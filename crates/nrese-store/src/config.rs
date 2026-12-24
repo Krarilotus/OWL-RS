@@ -609,6 +609,12 @@ impl StoreConfig {
                 self.shapes_graph
             )));
         }
+        if let Some(why) = crate::shacl::no_shapes_graph(&self.shapes_graph) {
+            return Err(StoreError::Configuration(format!(
+                "shacl.shapes_graph can't be {why}; set a named graph's IRI, or nothing for \
+                 {DEFAULT_SHAPES_GRAPH}"
+            )));
+        }
         if matches!(self.ontology_path.as_ref(), Some(path) if path.as_os_str().is_empty()) {
             return Err(StoreError::Configuration(
                 "ontology_path must not be empty if set".to_owned(),
