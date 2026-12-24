@@ -67,7 +67,7 @@ count" in the next count and is repaired then. Each job runs the runner's tests 
 A second plan, with its own list and report: the catalogue's cases on the last release and on one head.
 
     export FLEET_OWNER=t3:<your own thread>
-    bash benches/count/night.sh [HEAD] [--crates A,B]   # prints the job's name; --crates: only their rows
+    bash benches/count/night.sh [HEAD] [--crates A,B]   # prints the job's name and how to get its table; --crates: only their rows
     bash benches/count/night.sh report JOB [--json] [--best TABLE.json ...]   # the table, what counted more first
 
 `night.toml` is the list and says what a row can be. **A row's figure** is what one call costs: the median of
