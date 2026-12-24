@@ -2660,7 +2660,7 @@ fn told_a_reader_of_some_graphs(
     seen
 }
 
-/// A ruleset, the rewriting's mode, and whether equality is read by representatives.
+/// A ruleset, the rewriting's mode, and whether equality is compact.
 type Reading = (Ruleset, QlRewritingMode, bool);
 
 /// The regimes under which a reader of some graphs is told a status of the rewriting.
@@ -2671,7 +2671,7 @@ const READERS: [(&str, Reading); 3] = [
         (Ruleset::Owl2Rl, QlRewritingMode::On, false),
     ),
     (
-        "owl2-rl rewriting on, equality by representatives",
+        "owl2-rl rewriting on, compact equality",
         (Ruleset::Owl2Rl, QlRewritingMode::On, true),
     ),
 ];
@@ -2700,8 +2700,9 @@ const NODE_JOINS: [&str; 2] = [CHAIN, "SELECT ?b { ?b :next ?c . ?b :next ?d }"]
 
 /// No literal is a subject, so a join there compares no data value, whoever reads. Spec: under
 /// `owl2-rl` with the rewriting on, a reader of some graphs is told `complete` of each of
-/// [`NODE_JOINS`]; under `owl2-ql`, which tells such a reader `sound-only` at best, not that
-/// literal evidence could not be checked.
+/// [`NODE_JOINS`]. Under `owl2-ql` such a reader is told `sound-only` at best, and under compact
+/// equality, whose view shows them no inferences (config-reference, `reasoner.equality`),
+/// `not-certified`. None is told that literal evidence could not be checked.
 #[test]
 fn a_reader_of_some_graphs_is_told_complete_of_a_join_of_nodes() {
     let readable = ":a1 :link :b1 . :b1 :next :c1 .";
@@ -2710,9 +2711,35 @@ fn a_reader_of_some_graphs_is_told_complete_of_a_join_of_nodes() {
         for read in NODE_JOINS {
             let told = told_a_reader_of_some_graphs(reading, readable, "", read);
             eprintln!("{regime}, {read}: {told:#?}");
-            let complete = told[1].starts_with("complete;") || regime == "owl2-ql";
+            let word = match regime {
+                "owl2-ql" => "sound-only;",
+                "owl2-rl rewriting on" => "complete;",
+                _ => "not-certified ",
+            };
             let unchecked = told.iter().any(|t| t.contains("could not be checked"));
-            if told[0].matches("\"type\":\"uri\"").count() == 0 || !complete || unchecked {
+            if told[0].matches("\"type\":\"uri\"").count() == 0
+                || !told[1].starts_with(word)
+                || unchecked
+            {
+                wrong.push(format!("{regime}, {read}: {told:#?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// An equality can give a joined node a literal's name. Spec: a reader of some graphs who may read
+/// `:b1 owl:sameAs 7` is told of each of [`NODE_JOINS`] that literal evidence could not be
+/// checked, where their status is theirs to be told.
+#[test]
+fn an_equality_with_a_literal_marks_a_join_of_nodes_for_a_reader_who_sees_it() {
+    let readable = ":a1 :link :b1 . :b1 :next :c1 . GRAPH :open { :b1 owl:sameAs 7 }";
+    let mut wrong = Vec::new();
+    for (regime, reading) in READERS.into_iter().filter(|(_, reading)| !reading.2) {
+        for read in NODE_JOINS {
+            let told = told_a_reader_of_some_graphs(reading, readable, "", read);
+            eprintln!("{regime}, {read}: {told:#?}");
+            if !told[1].starts_with("sound-only;") || !told[1].contains("could not be checked") {
                 wrong.push(format!("{regime}, {read}: {told:#?}"));
             }
         }
