@@ -51,6 +51,11 @@ const REPORTS: Offers<ReportFormat> = &[
     ),
 ];
 
+/// The media types a report is sent as, for the API's description.
+pub(super) fn report_media() -> impl Iterator<Item = &'static str> {
+    REPORTS.iter().map(|(media, _)| *media)
+}
+
 /// `graph=<IRI>` or `default` (else every graph but the shapes), `shapes-graph=<IRI>`
 /// (stored shapes other than the configured graph), `infer=false` (asserted statements
 /// only).

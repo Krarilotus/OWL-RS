@@ -10,6 +10,7 @@ use axum::http::{Request, StatusCode, header};
 use serde_json::json;
 use tower::util::ServiceExt;
 
+use super::support::body_is_as_described;
 use super::upgrade_tests::{Server, configure};
 
 const LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString";
@@ -65,6 +66,8 @@ async fn a_restore_says_what_it_repaired() -> Result<(), Box<dyn std::error::Err
         let counts = ["read", "merged", "quad_count"].map(|name| answer[name].as_u64());
         assert_eq!(counts, [Some(2), Some(0), Some(2)], "{text}");
         assert_eq!(answer["repaired"], repaired, "{text}");
+        let path = "/api/v1/repositories/{id}/restore";
+        assert!(body_is_as_described("post", path, &answer), "{text}");
     }
     let output = server.output();
     let warned = |line: &&str| line.contains("WARN") && line.contains("count=1");
@@ -216,6 +219,8 @@ async fn a_refused_write_names_the_way_to_load_an_older_file()
     let (status, text, _) = send("POST", &import, "application/n-quads", lines).await;
     assert_eq!(status, StatusCode::OK, "{text}");
     let report: serde_json::Value = serde_json::from_str(&text)?;
+    let path = "/api/v1/repositories/{id}/import";
+    assert!(body_is_as_described("post", path, &report), "{text}");
     let reason = report["examples"][0]["reason"].as_str().ok_or("a record")?;
     assert!(reason.contains("without a language tag"), "{reason}");
     assert!(!reason.contains("/import"), "{reason}");

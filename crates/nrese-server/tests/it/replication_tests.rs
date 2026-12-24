@@ -9,11 +9,11 @@ use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
 use nrese_server::ai::AiSuggestionService;
 use nrese_server::policy::PolicyConfig;
 use nrese_server::replication::{self, ReplicationConfig, ReplicationMode};
-use nrese_server::{AppState, DeploymentPosture, build_app};
+use nrese_server::{AppState, DeploymentPosture};
 use nrese_store::{StoreConfig, StoreService};
 use tower::util::ServiceExt;
 
-use crate::support::{body_text, query_text};
+use crate::support::{body_text, build_app, query_text};
 
 const PREFIXES: &str = "PREFIX ex: <http://example.com/> \
      PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> ";
