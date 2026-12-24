@@ -199,6 +199,7 @@ case "$*" in
   *"${EMPTY:-no empty selection}"*|*"${EMPTY_AT_END:-no empty selection}")
     case "$NRESE_NO_TESTS $*" in none-there*|*--no-tests=pass*) ;; *) exit 4 ;; esac ;;
   test*|"nextest run"*) echo "TESTS RUN: 5 (2 left out)" ;;
+  doc*) [ "$CARGO_BUILD_WARNINGS" = deny ] || exit 101 ;;  # rustdoc's findings are warnings: not denied, they pass
 esac
 exit 0
 """
@@ -292,7 +293,8 @@ class QuickTier(unittest.TestCase):
         # Spec (design §1), worked by hand for a change to alpha (beta depends on it, has the listed
         # explorer target): fmt, message strings; clippy on every target of the workspace, so a crate that no
         # longer compiles with this change is found (24 Dec 2026: two packages, each compiling alone, didn't
-        # together); all of alpha's tests, the W3C data there for them; nrese-server's generated views; one
+        # together), and the workspace's docs, whose links into alpha can break too; all of alpha's tests, the
+        # W3C data there for them; nrese-server's generated views; one
         # seed of alpha's random tests; beta's explorer target; the lock files and the test-only features,
         # though no Cargo file changed, and alpha compiled on its own, as push has them (the checklist's one
         # command, 22 Nov 2026: push's steps that run no test); the source scans (none listed here); the
@@ -300,11 +302,13 @@ class QuickTier(unittest.TestCase):
         # alone, Miri, the other suite contracts (none reads it).
         alone = "guarded check --locked -p alpha --lib --bins --tests"
         fallback = ["guarded clippy --locked --workspace --all-targets",
+                    "guarded doc --locked --workspace --no-deps",
                     "guarded none-there test --locked --no-fail-fast -p alpha --lib --bins --tests",
                     "guarded test --locked --no-fail-fast -p nrese-server --test it -- generated_views",
                     "guarded seed=SEED test --locked -q -p alpha --lib -- random",
                     "guarded test --locked -q -p beta --lib -- explore::", alone]
         nextest = ["guarded clippy --locked --workspace --all-targets",
+                   "guarded doc --locked --workspace --no-deps",
                    "guarded none-there nextest run --locked --no-fail-fast --no-tests=pass -p alpha",
                    "guarded nextest run --locked --no-fail-fast --no-tests=fail -p nrese-server "
                    "-E (binary_id(nrese-server::it)) & test(generated_views)",
@@ -312,7 +316,7 @@ class QuickTier(unittest.TestCase):
                    "guarded seed=SEED nextest run --locked --no-fail-fast -p alpha -E (binary_id(alpha) & test(random))",
                    "guarded nextest list --locked --message-format json -p beta",
                    "guarded nextest run --locked --no-fail-fast -p beta -E (binary_id(beta) & test(explore::))", alone]
-        steps = {"fmt", "message strings", "clippy", "W3C data", "test", "generated views", "seeds", "explorer",
+        steps = {"fmt", "message strings", "clippy", "docs", "W3C data", "test", "generated views", "seeds", "explorer",
                  "locks", "features", "crates alone", "source scans", "crate scan"}
         for has, want in (("", fallback), ("1", nextest)):
             with self.subTest(nextest=bool(has)):
@@ -437,11 +441,12 @@ class QuickTier(unittest.TestCase):
                 self.assertEqual((code, steps), (2, {}), f"SPEC miri-by-range: an unreadable list ran the tier\n{out}")
 
     def test_a_failing_clippy_test_or_drift_step_fails_the_tier(self):
-        # Spec (design §8): a planted clippy finding, a planted failure of the changed crate's tests (its
-        # integration tests too: the call names every target) and a planted drift each fail the tier at that step;
+        # Spec (design §8): a planted clippy finding, a planted doc warning, a planted failure of the changed
+        # crate's tests (its integration tests too: the call names every target) and a planted drift each fail the tier at that step;
         # the drift tests run whatever changed, a document alone included. Controls: nothing planted, it
         # passes.
         cases = ((ALPHA, None, 0, "clippy"), (ALPHA, "clippy", 1, "clippy"),
+                 (ALPHA, "doc --locked --workspace --no-deps", 1, "docs"),
                  (ALPHA, None, 0, "test"), (ALPHA, "test --locked --no-fail-fast -p alpha --lib --bins --tests", 1, "test"),
                  (ALPHA, None, 0, "generated views"), (ALPHA, "generated_views", 1, "generated views"),
                  (["docs/a.md"], None, 0, "generated views"), (["docs/a.md"], "generated_views", 1, "generated views"))
