@@ -277,7 +277,7 @@ def fast(root: Path, tier: str, settings: dict) -> Plan:
     if queries == "@cache-log":
         plan.replay = True
     if settings.get("FAST_QUERIES"):
-        # Several cases on the same data in one run: their queries merged (compete.py).
+        # A generated or printed query set (compete.py).
         plan.queries = Path(settings["FAST_QUERIES"])
     plan.answers = fast_answers(case, semantics, settings)
     args = case.get("args", [])

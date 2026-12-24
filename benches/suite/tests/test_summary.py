@@ -592,6 +592,17 @@ class Contracts(unittest.TestCase):
                 self.assertIn("0 faster", text, "SPEC answer contract: no time from an answer it doesn't time")
                 self.assertIn("1 not comparable", text)
 
+    def test_an_integer_type_is_as_good_as_ok_and_a_wrong_answer_worse_than_either(self):
+        for before, after, worse in (("ok", "integer-type", False), ("integer-type", "ok", False), ("ok", "wrong", True), ("integer-type", "wrong", True)):
+            with self.subTest(before=before, after=after):
+                runs = []
+                for verdict in (before, after):
+                    path = write(self.dir / f"{before}-{after}" / f"{len(runs)}", [load(), query("q1", 10)])
+                    (path.parent / "answers.json").write_text(json.dumps({"verdicts": [
+                        {"workload": "w", "tier": "t", "regime": "none", "query": "q1.rq", "system": "nrese", "verdict": verdict}]}), encoding="utf-8")
+                    runs.append(str(path))
+                self.assertEqual("WORSE" in output(compare.main, runs), worse)
+
     def test_b4_report_and_compare_estimate_alike(self):
         rows = [load(1), load(2), load(3)]
         for run, values in ((1, [1, 1, 1000]), (2, [2, 2, 1000]), (3, [100, 1000, 1000])):
@@ -751,16 +762,16 @@ class CompetitorCompleteness(unittest.TestCase):
         self.assertEqual(verdict["publish"], "permission")
 
     def test_an_answer_the_contract_doesnt_time_excludes_winners(self):
-        """A COUNT in xsd:int for xsd:integer has the same row count, but its answer
-        deviates (answers.json): no time comes from it, nor from a wrong or undecided one.
+        """An integer for a decimal has the same row count, but its answer deviates (answers.json): no time comes from it,
+        nor from a wrong or undecided one. A COUNT in xsd:int for xsd:integer is timed, the difference named.
         Nor from one whose answer capture failed after its timed runs (incomplete). PR #56:
         nor from one no reference checked (unchecked): one rule (answers.timed) for every report."""
         rows = [load(), load(system="other"), query("q1", 10), query("q1", 1, system="other")]
-        for verdict, times in (("ok", (10, 1)), ("deviates", (None, None)), ("wrong", (None, None)),
+        for verdict, times in (("ok", (10, 1)), ("integer-type", (10, 1)), ("deviates", (None, None)), ("wrong", (None, None)),
                                ("unqualified", (None, None)), ("incomplete", (None, None)), ("unchecked", (None, None))):
             record = {"workload": "w", "tier": "t", "regime": "none", "query": "queries/q1.rq", "system": "other",
                       "verdict": "incomplete" if verdict == "unchecked" else verdict,
-                      "note": "no reference answered" if verdict == "unchecked" else ""}
+                      "note": {"unchecked": "no reference answered", "integer-type": "xsd:int for xsd:integer"}.get(verdict, "")}
             with patch("suitekit.summary.adjudications", return_value={}):
                 summary = compete.summarise_suite(rows, answers.TimingVerdicts([record]))
             got = compete.verdicts(summary)["other"]
@@ -768,6 +779,7 @@ class CompetitorCompleteness(unittest.TestCase):
                 self.assertEqual(self.times(got), times, f"SPEC answer contract: {got['answers']}")
                 if times == (None, None):
                     self.assertIn(verdict, got["answers"])
+                self.assertEqual("xsd:int for xsd:integer (other)" in got["answers"], verdict == "integer-type")
 
 
 def recorded(path: Path, records: list[tuple[str, str]], systems=("nrese",)) -> Path:

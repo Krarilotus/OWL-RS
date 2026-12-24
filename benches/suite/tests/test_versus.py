@@ -5,22 +5,61 @@ answers before time, compare's rule for the verdict, licensed systems kept out.
 """
 from __future__ import annotations
 
+import contextlib
+import io
+import itertools
 import json
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
+import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from suitekit import standings, versus  # noqa: E402
-from suitekit.schema import Result, Writer  # noqa: E402
+from suitekit import compare, report, standings, versus  # noqa: E402
+from suitekit.schema import Result, Writer, read  # noqa: E402
 
 READS = ("benches/",)
 
 
-def run(directory: Path, times: dict[str, dict[str, float]], wrong: tuple = (), publish=None):
-    """A suite run of tier `c~plain`: per system and query a latency (three runs of five)."""
+def receipt(directory: Path, systems, complete=True, settings=None, runs=3, **plan):
+    """What the driver writes of an attempt at `c~plain` on SYSTEMS: its journal, before the work, and once the whole
+    protocol ran, each cell's receipt with what it was to do."""
+    path, attempt = directory / "manifest.json", uuid.uuid4().hex
+    earlier = json.loads(path.read_text(encoding="utf-8"))["invocations"] if path.exists() else []
+    cells = {f"fast/c~plain/{s}": {"attempt": attempt, "complete": True, "settings": settings or {},
+                                   "protocol": {"runs": runs, "query_runs": 5}} for s in systems}
+    with open(directory / "attempts.jsonl", "a", encoding="utf-8") as f:
+        f.writelines(json.dumps({"cell": cell, "attempt": attempt}) + "\n" for cell in cells)
+    plans = {cell: {"queries": ["q1", "q2"], "repeats": 5, "views": ["plain", "prompt"], "answers": "captured", **plan} for cell in cells}
+    path.write_text(json.dumps({"invocations": [*earlier, {"dataset_sha256": {}, **({"cells": cells, "plans": plans} if complete else {})}]}), encoding="utf-8")
+
+
+def rewrite(path: Path, change):
+    """A result file with CHANGE made to each row; None takes a row out."""
+    rows = [r for r in map(change, read(path)) if r]
+    path.unlink()
+    writer = Writer(path)
+    for r in rows:
+        writer.write(Result(**r))
+
+
+def run(directory: Path, times: dict[str, dict[str, float]], wrong: tuple = (), publish=None, prompt=None, plans=None):
+    """A suite run of tier `c~plain`: per system and query a latency (three runs of five); `prompt`: the same as a client
+    that acknowledges at once saw it, in prompt.csv, each system's receipt beside it (`plans`: what a system's says else)."""
+    if prompt:
+        run(directory, prompt)
+        (directory / "answers.json").rename(directory / "prompt-answers.json")
+        rows = [r for r in read(directory / "results.csv") if r["task"] == "query"]
+        (directory / "results.csv").unlink()
+        writer = Writer(directory / "prompt.csv")
+        for r in rows:
+            writer.write(Result(**r))
+        for system, queries in times.items():
+            receipt(directory, [system], **{"queries": sorted(queries), **(plans or {}).get(system, {})})
     writer = Writer(directory / "results.csv")
     for system, queries in times.items():
         for n in (1, 2, 3):
@@ -53,6 +92,38 @@ class Versus(unittest.TestCase):
         self.assertEqual(found["oxigraph"]["verdict"], "tie")
         self.assertEqual(found["qlever"]["home_turf"], "qlever")
         self.assertEqual(found["qlever"]["load"], 0.5)
+
+    def test_the_verdict_is_the_client_s_that_acknowledges_at_once(self):
+        """A store that sends a small answer in two pieces waits about 40 ms for a plain client's acknowledgement: the
+        time of the wait is no engine's. The plain client's times stand beside the verdict, without one of their own."""
+        plain, prompt = {"nrese": {"q1": 10}, "qlever": {"q1": 44}}, {"nrese": {"q1": 10}, "qlever": {"q1": 2}}
+        found = self.entries(plain, prompt=prompt)["qlever"]
+        self.assertEqual((found["verdict"], found["time"]["their_ms"]), ("loss", 2.06))
+        self.assertEqual(found["client"], "prompt")
+        self.assertEqual(found["plain_client"], {"nrese_ms": 10.3, "their_ms": 45.32})
+        self.assertEqual(found["load"], 0.5)
+
+    def test_no_reader_pools_or_compares_the_two_views(self):
+        times = {"nrese": {"q1": 44}, "qlever": {"q1": 44}}
+        with tempfile.TemporaryDirectory() as tmp:
+            run(Path(tmp), times, prompt={"nrese": {"q1": 2}, "qlever": {"q1": 2}})
+            plain, prompt = str(Path(tmp) / "results.csv"), str(Path(tmp) / "prompt.csv")
+            for main, argv in ((report.main, [plain, prompt]), (compare.main, [plain, prompt]), (compare.main, [f"{plain},{prompt}", plain])):
+                with self.subTest(argv), self.assertRaisesRegex(SystemExit, "two views"), contextlib.redirect_stdout(io.StringIO()):
+                    main(argv)
+            # Nobody compares two builds by that view; a plain one without answers says how it was checked.
+            with self.assertRaisesRegex(SystemExit, "prompt.csv"), contextlib.redirect_stdout(io.StringIO()):
+                compare.main([prompt, prompt])
+            (Path(tmp) / "answers.json").unlink()
+            with contextlib.redirect_stdout(io.StringIO()) as shown:
+                compare.main([plain, plain])
+            self.assertIn("checked by counts only", shown.getvalue())
+            for path, said in ((plain, "plain client"), (prompt, "acknowledging at once")):
+                script = subprocess.run([sys.executable, "-B", str(Path(versus.__file__).parents[1] / "summarise.py"), path],
+                                        capture_output=True, text=True, check=True).stdout
+                with contextlib.redirect_stdout(io.StringIO()) as shown:
+                    report.main([path])
+                self.assertEqual([said in shown.getvalue(), said in script], [True, True])
 
     def test_an_answer_with_no_verdict_captured_is_never_timed(self):
         """versus.py's spec: "only queries both answered right are timed"; an answer nobody checked
@@ -113,10 +184,188 @@ class Versus(unittest.TestCase):
         self.assertEqual(found["qlever"]["verdict"], "win")
 
 
+# Every word an answer can be judged with, by its name: one the code no longer knows is still tried.
+VERDICTS = ("ok", "reference", "integer-type", "wrong", "deviates", "unqualified", "incomplete", "unsupported", "unchecked", "missing")
+
+
+def ahead_by(who: str, tie: bool = False) -> dict:
+    return {s: {q: 1 if s == who or tie else 40 for q in ("q1", "q2")} for s in ("nrese", "qlever")}
+
+
+def answer(who: str, verdict: str | None, note: str = ""):
+    """The timed server's own answer of WHO to q2 judged VERDICT; None: nobody judged it."""
+    def change(d: Path):
+        path = d / "prompt-answers.json"
+        kept = [v if (v["system"], v["query"]) != (who, "q2.rq") else verdict and {**v, "verdict": verdict, "note": note}
+                for v in json.loads(path.read_text(encoding="utf-8"))["verdicts"]]
+        path.write_text(json.dumps({"verdicts": [v for v in kept if v]}), encoding="utf-8")
+    return change
+
+
+def rows(who: str, change, item: str = "q2"):
+    return lambda d: rewrite(d / "prompt.csv", lambda r: change(r) if (r["system"], r["item"]) == (who, item) else r)
+
+
+def timed_out(r):
+    return {**r, "status": "timeout", "ms": "", "rows": ""} if r["repeat"] == "1" else None
+
+
+class Lead(unittest.TestCase):
+    """Spec: a lead is claimed only where every one of versus.py's seven conditions is shown; anything else gives none."""
+
+    def entry(self, times, change=None, plans=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            run(Path(tmp), times, prompt=times, plans=plans)
+            (found,) = versus.versus(change and change(Path(tmp)) or Path(tmp))
+        return found
+
+    def test_one_condition_broken_leaves_no_lead(self):
+        for ahead, behind in (("nrese", "qlever"), ("qlever", "nrese")):
+            both = lambda **plan: {ahead: plan, behind: plan}
+            of = lambda **plan: {behind: plan}
+            for what, change, plans, why in (
+                    ("nothing", None, None, None),
+                    ("1: a batch", lambda d: shutil.copytree(shutil.copytree(d, d / "batch" / "one"), d / "batch" / "two").parent, None, "each folder by itself"),
+                    ("2: a second attempt, stopped", lambda d: receipt(d, [behind], complete=False), None, "attempt"),
+                    ("2: a second attempt, whole", lambda d: receipt(d, [ahead]), None, "attempt"),
+                    ("2: no journal", lambda d: (d / "attempts.jsonl").unlink(), None, "attempt"),
+                    ("2: a side without a plan", None, {behind: {"complete": False}}, "attempt"),
+                    ("3: other settings", None, of(settings={"QLEVER_SIMULTANEOUS_QUERIES": "16"}), "differ"),
+                    ("3: another protocol", None, of(runs=4), "differ"),
+                    ("3: another plan", None, of(queries=["q1", "q2", "q3"]), "differ"),
+                    ("4: one side seen by the plain client alone", None, of(views=["plain"]), "acknowledges at once"),
+                    ("5: counts only", None, both(answers="counts"), "counts only"),
+                    ("5: no answer file", lambda d: (d / "prompt-answers.json").unlink(), None, "q1, q2"),
+                    ("6: a planned query nobody asked", None, both(queries=["q1", "q2", "q3"]), "q3"),
+                    ("6: an execution missing", rows(ahead, lambda r: None if r["repeat"] == "3" else r), None, "q2"),
+                    ("6: an execution twice", rows(ahead, lambda r: {**r, "repeat": "1"} if r["repeat"] == "2" else r), None, "q2"),
+                    ("6: ok without a time", rows(ahead, lambda r: {**r, "ms": ""} if r["repeat"] == "3" else r), None, "q2"),
+                    ("6: the other side's gap isn't on record", rows(behind, lambda r: None if r["run"] == "3" else r), None, "q2"),
+                    ("6: the other side timed out in one run of three", rows(behind, lambda r: timed_out(r) if r["run"] == "3" else r), None, "q2"),
+                    ("6: the other side's server didn't start once", rows(
+                        behind, lambda r: r if r["run"] != "1" else {**r, "item": "*", "status": "failed", "ms": "", "rows": ""}, "q1"), None, "q1"),
+                    ("a time-out that hides a missing count", lambda d: (rows(ahead, lambda r: {**r, "rows": ""})(d), rows(behind, timed_out)(d))[0],
+                     both(answers="counts"), "counts only"),
+                    ("7: an answer deviates", answer(behind, "deviates"), None, "q2")):
+                with self.subTest(what, ahead=ahead):
+                    found = self.entry(ahead_by(ahead), change, plans)
+                    verdict = {"nrese": "win", "qlever": "loss"}[ahead]
+                    self.assertEqual((found.get("lead"), found["verdict"]), (False, "no-verdict") if why else (True, verdict))
+                    self.assertEqual("time" in found, not why)
+                    self.assertIn(why or "", found.get("why", ""))
+
+    def test_a_lead_by_every_verdict_and_every_outcome_of_a_query_s_runs(self):
+        """NRESE is ahead. It leads where its own query succeeded in all three runs and its answer is right, its integers in whatever
+        integer type; where the other side's succeeded in all three and its answer is right too; or where the other side's failed or timed out in all three and
+        its answer is incomplete or unsupported. Nothing else leads: where the answers differ, nobody does."""
+        def leads(who, outcomes, verdict):
+            if set(outcomes) == {"ok"}:
+                return verdict in ("ok", "reference", "integer-type")
+            return who == "qlever" and set(outcomes) <= {"failed", "timeout"} and verdict in ("incomplete", "unsupported")
+
+        for who in ("nrese", "qlever"):
+            for outcomes in itertools.product(("ok", "wrong", "failed", "timeout"), repeat=3):
+                def ended(r):
+                    status = outcomes[int(r["run"]) - 1]
+                    if status in ("ok", "wrong"):
+                        return {**r, "status": status}
+                    return {**r, "status": status, "ms": "", "rows": ""} if r["repeat"] == "1" else None
+
+                with tempfile.TemporaryDirectory() as tmp:
+                    run(Path(tmp), ahead_by("nrese"), prompt=ahead_by("nrese"))
+                    rows(who, ended)(Path(tmp))
+                    judged = (Path(tmp) / "prompt-answers.json").read_text(encoding="utf-8")
+                    for verdict in (*VERDICTS, "a verdict of no name here", None):
+                        with self.subTest(of=who, outcomes=outcomes, verdict=verdict):
+                            (Path(tmp) / "prompt-answers.json").write_text(judged, encoding="utf-8")
+                            answer(who, verdict)(Path(tmp))
+                            self.assertEqual(versus.versus(Path(tmp))[0]["lead"], leads(who, outcomes, verdict))
+
+    def test_answers_that_differ_are_all_a_pair_shows(self):
+        for ahead, wrong in itertools.product(("nrese", "qlever"), repeat=2):
+            with self.subTest(ahead=ahead, wrong=wrong):
+                entry = self.entry(ahead_by(ahead), answer(wrong, "wrong"))
+                self.assertEqual((entry["verdict"], entry["lead"], "time" in entry, entry["why"]), ("no-verdict", False, False, f"answers differ: q2 ({wrong})"))
+                text = standings.render([{"id": "r", "started": "2026-12-23", "versus": [entry]}], {"nrese": {}, "qlever": {}}, Path("."))
+                self.assertIn(f"| q2 wrong ({wrong}) | 1/2 | - | **no-verdict** |", text)
+
+    def test_a_tie_leads_nowhere_and_hides_no_missing_check(self):
+        for change, verdict in ((None, "tie"), (answer("qlever", None), "no-verdict")):
+            found = self.entry(ahead_by("nrese", tie=True), change)
+            self.assertEqual((found.get("lead"), found["verdict"]), (False, verdict))
+
+    def test_a_failed_retry_inherits_no_win(self):
+        """NRESE alone first, once; then both, twice, and NRESE's first load fails: its rows of the two attempts together
+        are one time for each planned execution."""
+        def retried(d):
+            for name in ("results.csv", "prompt.csv"):
+                rewrite(d / name, lambda r: r if r["run"] != "3" else None)
+            Writer(d / "results.csv").write(Result(**{**read(d / "results.csv")[0], "status": "failed", "ms": "", "run": "1"}))
+            receipt(d, ["nrese"], runs=2, answers="counts")
+        plans = {"nrese": {"runs": 1, "answers": "counts"}, "qlever": {"runs": 2, "answers": "counts"}}
+        found = self.entry(ahead_by("nrese"), retried, plans)
+        self.assertEqual((found.get("lead"), found["verdict"]), (False, "no-verdict"))
+
+    def test_another_folder_supplies_no_missing_check(self):
+        times = ahead_by("nrese")
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ("stopped", "whole"):
+                (Path(tmp) / name).mkdir()
+                run(Path(tmp) / name, times, prompt=times)
+            (Path(tmp) / "stopped" / "prompt-answers.json").unlink()
+            self.assertEqual([versus.versus(d)[0]["verdict"] for d in (Path(tmp), Path(tmp) / "stopped", Path(tmp) / "whole")],
+                             ["no-verdict", "no-verdict", "win"])
+
+    def test_an_integer_type_that_differs_is_named_beside_the_lead(self):
+        entry = self.entry(ahead_by("nrese"), answer("qlever", "integer-type", "xsd:int for xsd:integer"))
+        self.assertEqual((entry["lead"], entry["timed"], entry["answers"]), (True, "2/2", "ok"))
+        text = standings.render([{"id": "r", "started": "2026-12-23", "versus": [entry]}], {"nrese": {}, "qlever": {}}, Path("."))
+        self.assertEqual(["**win** (xsd:int for xsd:integer: qlever) |" in text, "| 1 / 0 / 0 |" in text], [True, True])
+        self.assertIn("with converted integers: qlever 1 of 1.", text.split("## Home turf")[0])
+        plain = standings.render([{"id": "r", "started": "2026-12-23", "versus": [self.entry(ahead_by("nrese"))]}], {"nrese": {}, "qlever": {}}, Path("."))
+        self.assertNotIn("with converted integers", plain)
+
+    def test_a_stopped_attempt_gives_no_verdict_with_or_without_a_plan(self):
+        """A run killed after its last warm-up has rows but no receipt, so no plan either. One whose receipts are from
+        before the plans is judged as it was."""
+        for complete, verdict in ((True, "win"), (False, "no-verdict")):
+            with self.subTest(complete=complete), tempfile.TemporaryDirectory() as tmp:
+                run(Path(tmp), ahead_by("nrese"))
+                receipt(Path(tmp), ["nrese", "qlever"], complete=complete)
+                manifest = json.loads((Path(tmp) / "manifest.json").read_text(encoding="utf-8"))
+                manifest["invocations"][0].pop("plans", None)
+                (Path(tmp) / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+                (found,) = versus.versus(Path(tmp))
+                self.assertEqual((found["verdict"], found["lead"], "time" in found), (verdict, False, complete))
+                self.assertEqual("did not run its whole protocol (nrese)" in found.get("why", ""), not complete)
+
+    def test_the_standings_count_nothing_but_a_lead(self):
+        """A record from before the plans is judged as it was and says so; a rule engine's materialisation has no plan; an
+        entry stored without the field claims nothing, whoever's client its verdict names."""
+        with tempfile.TemporaryDirectory() as tmp:
+            run(Path(tmp), ahead_by("nrese"))
+            (old,) = versus.versus(Path(tmp))
+        with tempfile.TemporaryDirectory() as tmp:
+            writer = Writer(Path(tmp) / "results.csv")
+            for system, ms in (("nrese", 1.0), ("qlever", 10.0)):
+                writer.write(Result(date="d", host="h", runtime="native", system=system, version="-", publish="free", workload="fast",
+                                    tier="c~plain", regime="none", run=1, task="reason", ms=ms))
+            (rules,) = versus.versus(Path(tmp))
+        whole = self.entry(ahead_by("nrese"))
+        stored = {k: v for k, v in whole.items() if k != "lead"}
+        for entry, cell, summary in ((whole, "| **win** |", "| 1 / 0 / 0 |"), (old, "| **win** (plain client, no receipt) |", "| 0 / 0 / 1 |"),
+                                     (rules, "| **win** (no receipt) |", "| 0 / 0 / 1 |"), (stored, "| **win** (no lead) |", "| 0 / 0 / 1 |")):
+            with self.subTest(entry=entry):
+                self.assertEqual(entry["verdict"], "win")
+                text = standings.render([{"id": "r", "started": "2026-12-23", "versus": [entry]}], {"nrese": {}, "qlever": {"runs": ["docker"]}}, Path("."))
+                self.assertIn(cell, text)
+                self.assertIn(summary, text)
+
+
 class Standings(unittest.TestCase):
     def test_the_newest_comparison_shows_and_a_licensed_system_only_that_it_ran(self):
         entry = {"case": "c", "semantics": "plain", "system": "qlever", "home_turf": "qlever", "answers": "ok",
-                 "timed": "2/2", "verdict": "win", "time": {"ratio": 0.25, "ci": [0.2, 0.3]}}
+                 "timed": "2/2", "client": "prompt", "verdict": "win", "lead": True, "time": {"ratio": 0.25, "ci": [0.2, 0.3]}}
         records = [
             {"id": "old", "started": "2026-10-01", "host": "shared-a", "commit": "a", "versus": [{**entry, "verdict": "loss"}]},
             {"id": "new", "started": "2026-10-10", "host": "shared-a", "commit": "b", "versus": [entry],
@@ -124,7 +373,7 @@ class Standings(unittest.TestCase):
         ]
         systems = {"nrese": {}, "qlever": {"publish": "free"}, "graphdb": {"publish": "permission"}, "jena": {}}
         text = standings.render(records, systems, Path("."))
-        self.assertIn("| qlever | 1 / 0 / 0 / 0 | 1 / 0 / 0 / 0 | 0 |", text)
+        self.assertIn("| qlever | 1 / 0 / 0 | 1 / 0 / 0 | 0 |", text)
         self.assertIn("c ★", text)
         self.assertNotIn("loss", text.split("## qlever")[1])
         self.assertIn("| graphdb | restricted | restricted | - | ran in 1 runs; results stay local |", text)
@@ -150,7 +399,7 @@ class Standings(unittest.TestCase):
         """The owner's bar, "Beat each competitor on its home turf": per contender its home-turf cases,
         whether they can run here, its newest verdict (marked before the reset); none is a gap, named."""
         entry = {"case": "c", "semantics": "plain", "system": "qlever", "answers": "ok", "timed": "2/2",
-                 "verdict": "win", "time": {"ratio": 0.25, "ci": [0.2, 0.3]}}
+                 "client": "prompt", "verdict": "win", "lead": True, "time": {"ratio": 0.25, "ci": [0.2, 0.3]}}
         systems = {"nrese": {}, "qlever": {"publish": "free", "runs": ["docker"]},
                    "graphdb": {"publish": "permission", "runs": ["docker"]},
                    "rdfox": {"publish": "permission", "refused": "no licence"}, "jena": {"publish": "free", "runs": ["docker"]}}

@@ -15,9 +15,8 @@ from pathlib import Path
 
 from . import cases as registry
 from .compare import CROSS_SYSTEM_KIND
+from .versus import seen
 from .ledger import PRE_RESET, PRE_RESET_NOTE, load_records, page_date, pre_reset
-
-VERDICTS = ("win", "tie", "loss", "no-verdict")
 
 
 def newest(records: list[dict]) -> dict[tuple, list[tuple[dict, dict]]]:
@@ -99,7 +98,7 @@ def home_turf(records: list[dict], systems: dict, catalog: list[dict]) -> list[s
                 verdicts.append(f"{c['name']}: {'ran (local)' if found else 'not measured'}")
             elif found:
                 e, r = max(found, key=lambda er: str(er[1].get("started", "")))
-                verdicts.append(f"{c['name']}: {e['verdict']} {str(r.get('started', ''))[:10]}"
+                verdicts.append(f"{c['name']}: {e['verdict']}{seen(e)} {str(r.get('started', ''))[:10]}"
                                 + (PRE_RESET if pre_reset(r) else ""))
             else:
                 verdicts.append(f"{c['name']}: not measured")
@@ -130,7 +129,9 @@ def render(records: list[dict], systems: dict, root: Path) -> str:
         "reference systems; a wrong, missing or unchecked answer is never timed), then NRESE's time over the "
         "queries both answered right, as NRESE / contender with its 95 % bootstrap interval (below 1: NRESE "
         "faster). **win**: faster beyond max(10 %, the spread) and 2 ms, the interval below 1; **loss**: the "
-        "other way round; **tie**: neither; **no-verdict**: nothing both answered right. A rule engine's time is its "
+        "other way round; **tie**: neither; **no-verdict**: nothing both answered right, or a condition missed. The time is that of a client that "
+        "acknowledges at once. The summary counts only a lead: a win or loss whose record shows all seven conditions of "
+        "[versus.py](suite/suitekit/versus.py); one marked **no receipt** claims none. A rule engine's time is its "
         "materialisation (`reason`), timed only where its derived relations' counts passed their checks. Load and memory "
         "(serve peak, with its kind) as the same ratio. A case marked ★ is the contender's home turf "
         "([cases/](cases/README.md) `home_turf`).",
@@ -140,10 +141,10 @@ def render(records: list[dict], systems: dict, root: Path) -> str:
         "",
         "## Summary",
         "",
-        "| Contender | Home turf: win / tie / loss / no verdict | All cases: win / tie / loss / no verdict | Answers not ok | Newest |",
+        "| Contender | Home turf: win / loss / no lead | All cases: win / loss / no lead | Answers not ok | Newest |",
         "|---|---|---|---|---|",
     ]
-    sections = []
+    sections, converted = [], []
     from . import reported as published
     by_system: dict[str, list[dict]] = defaultdict(list)
     for entry in published.load():
@@ -178,11 +179,15 @@ def render(records: list[dict], systems: dict, root: Path) -> str:
             lines.append(f"| {system} | - | - | - | not measured yet |")
             continue
         def counts(subset):
-            return " / ".join(str(sum(1 for e, _ in subset if e["verdict"] == v)) for v in VERDICTS)
+            led = [e["verdict"] for e, _ in subset if e.get("lead") is True]
+            return f"{led.count('win')} / {led.count('loss')} / {len(subset) - led.count('win') - led.count('loss')}"
         turf = [er for er in rows if er[0].get("home_turf") == system]
         wrong = sum(1 for e, _ in rows if e["answers"] != "ok")
         latest = max(str(r.get("started", ""))[:10] for _, r in rows)
         old = all(pre_reset(r) for _, r in rows)
+        led = [e for e, _ in rows if e.get("lead") is True]
+        if typed := sum(1 for e in led if e.get("types")):
+            converted.append(f"{system} {typed} of {len(led)}")
         lines.append(f"| {system} | {counts(turf) if turf else '-'} | {counts(rows)} | {wrong} | {latest}{PRE_RESET if old else ''} |")
         sections += ["", f"## {system}", "",
                      "| Case | Semantics | Answers | Timed | Time NRESE/them [95 %] | Verdict | Load | Memory | Run |",
@@ -198,9 +203,11 @@ def render(records: list[dict], systems: dict, root: Path) -> str:
                       if "ratio" in memory and memory.get("kind") == CROSS_SYSTEM_KIND
                       else f"no ratio ({memory.get('kind', 'unknown')})")
             sections.append(f"| {e['case']}{star} | {e.get('semantics', '-')} | {e['answers']} | {e.get('timed', '-')} | "
-                            f"{cell_time(e)} | **{e['verdict']}** | {cell_load(e)} | {memory} | "
+                            f"{cell_time(e)} | **{e['verdict']}**{seen(e)} | {cell_load(e)} | {memory} | "
                             f"[{r['id']}](runs/{r['id']}.toml) ({r.get('host', '?')}, {str(r.get('commit', '?'))[:7]})"
                             f"{' ' + PRE_RESET if pre_reset(r) else ''} |")
+    if converted:
+        lines += ["", f"Wins and losses above that rest on answers with converted integers: {', '.join(converted)}."]
     catalog = registry.load(root / "benches" / "cases") if (root / "benches" / "cases").is_dir() else []
     turf = ["", "## Home turf, per contender", "",
             "The owner's bar: beat each competitor on its home turf. Per contender of "

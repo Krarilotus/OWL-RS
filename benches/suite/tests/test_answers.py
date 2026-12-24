@@ -150,7 +150,7 @@ class OracleCompare(unittest.TestCase):
                 return f'"{term["value"]}"@{term["xml:lang"]}'
             return f'"{term["value"]}"^^<{term["datatype"]}>' if term.get("datatype") else f'"{term["value"]}"'
 
-        bucket = {"ok": "agree", "deviates": "cross-type", "unqualified": "division", "wrong": "a difference"}
+        bucket = {"ok": "agree", "deviates": "cross-type", "integer-type": "cross-type", "unqualified": "division", "wrong": "a difference"}
         wrong = []
         for case in json.loads(FIXTURES.read_text(encoding="utf-8"))["compare"]:
             if "oracle" in case:
@@ -214,12 +214,78 @@ class SameAnswers(unittest.TestCase):
 
 
 class Compare(unittest.TestCase):
-    def test_an_int_count_deviates_and_names_the_datatype(self):
+    def test_an_int_count_is_timed_names_its_type_and_is_no_reference(self):
         reference = parse(["n"], [lit(300, "integer")])
         qlever = parse(["n"], [lit(300, "int")])
         verdict = answers.compare(qlever, reference, ops=answers.operators("SELECT (COUNT(*) AS ?n) { ?s ?p ?o }"))
-        self.assertEqual((verdict["verdict"], verdict["value_match"]), ("deviates", False))
-        self.assertIn("COUNT not xsd:integer: ?n xsd:int", verdict["note"])
+        self.assertEqual((verdict["verdict"], verdict["strict_match"], verdict["note"]), ("integer-type", False, "xsd:int for xsd:integer"))
+        self.assertEqual([answers.timed(v) for v in ("integer-type", "deviates")], [True, False])
+        # Its COUNT makes it no reference; two references that differ only in an integer's type agree.
+        for asked, expected in (("(COUNT(*) AS ?n)", {"qlever": "integer-type", "jena": "reference", "nrese": "ok"}),
+                                ("?n", {"qlever": "integer-type", "jena": "ok", "nrese": "ok"})):
+            with self.subTest(asked), tempfile.TemporaryDirectory() as tmp:
+                query, recorder = Path(tmp) / "q.rq", answers.Recorder(Path(tmp), "jena,qlever")
+                query.write_text(f"SELECT {asked} {{ ?s ?p ?n }}", encoding="utf-8")
+                for system, kind in (("qlever", "int"), ("jena", "integer"), ("nrese", "integer")):
+                    recorder.capture(lambda url, data, timeout, kind=kind: (200, select(["n"], [lit(300, kind)])), "http://x",
+                                     ("w", "t", "none", "q.rq"), system, "off", 1, query, Path(tmp), 10)
+                self.assertEqual({v["system"]: v["verdict"] for v in recorder.verdicts()}, expected)
+
+    def test_only_an_answer_s_int_or_long_is_converted_canonical_and_in_range(self):
+        """The reference stands as it is written, and nothing else is the same integer."""
+        for mine, theirs, verdict in (
+                ([("7", "int")], [("7", "integer")], "integer-type"), ([("0", "long")], [("0", "integer")], "integer-type"),
+                ([("-2147483648", "int")], [("-2147483648", "integer")], "integer-type"),
+                ([("9223372036854775807", "long")], [("9223372036854775807", "integer")], "integer-type"),
+                ([("7", "int"), ("8", "int")], [("8", "integer"), ("+7", "integer")], "integer-type"),
+                ([("7", "int"), ("7", "int")], [("7", "int"), ("7", "integer")], "deviates"),  # one of two distinct rows, twice
+                ([("7", "int"), ("8", "long")], [("7", "long"), ("8", "int")], "deviates"),
+                ([("7", "integer")], [("7", "int")], "deviates"), ([("7", "int")], [("7.0", "integer")], "deviates"),
+                ([("300", "unsignedByte")], [("300", "integer")], "deviates"), ([("-1", "nonNegativeInteger")], [("-1", "integer")], "deviates"),
+                ([("3000000000", "int")], [("3000000000", "integer")], "deviates"), ([("2147483648", "int")], [("2147483648", "integer")], "deviates"),
+                ([("9223372036854775808", "long")], [("9223372036854775808", "integer")], "deviates"),
+                ([("+7", "int")], [("7", "integer")], "deviates"), ([("007", "int")], [("7", "integer")], "deviates"),
+                ([("-0", "int")], [("0", "integer")], "deviates"), ([("7.0", "int")], [("7", "integer")], "deviates"),
+                ([("7", "short")], [("7", "integer")], "deviates"), ([("7", "int")], [("8", "integer")], "wrong")):
+            answer, reference = (parse(["n"], *([lit(*term)] for term in side)) for side in (mine, theirs))
+            for order in ("bag", "sequence", "limit") if len(mine) == 1 else ("bag", "limit"):
+                with self.subTest(mine=mine, theirs=theirs, order=order):
+                    got = answers.compare(answer, reference, order, len(theirs), reference, {})
+                    self.assertEqual(got["verdict"], verdict)
+                    self.assertEqual(got["note"] == f"xsd:{mine[0][1]} for xsd:integer", verdict == "integer-type")
+            if len(mine) == 1 and theirs[0][1] == "integer" and theirs[0][0] != "7.0":  # the same against a known value
+                with self.subTest(mine=mine, known=theirs[0][0]):
+                    self.assertEqual(answers.same_value(lit(*mine[0]), theirs[0][0]),
+                                     {"integer-type": "integer-type", "deviates": "cross-type", "wrong": None}[verdict])
+
+    def recorded(self, query, references, known=None, **captures):
+        """The verdicts of a query of which each system gave these answers, one a run: `(answer, its unlimited answer)`."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path, recorder, item = Path(tmp) / "q.rq", answers.Recorder(Path(tmp), references), ("w", "t", "none", "q.rq")
+            path.write_text(query, encoding="utf-8")
+            recorder.check(item, known)
+            for system, runs in captures.items():
+                for n, (limited, whole) in enumerate(runs, start=1):
+                    recorder.capture(lambda url, data, timeout, limited=limited, whole=whole: (200, limited if "LIMIT" in data["query"] else whole),
+                                     "http://x", item, system, "off", n, path, Path(tmp), 10)
+            return {v["system"]: v for v in recorder.verdicts()}
+
+    def test_one_wrong_capture_is_never_hidden_by_a_good_one(self):
+        one = lambda value, kind: (None, select(["n"], [lit(value, kind)]))
+        ask = (None, json.dumps({"head": {}, "boolean": True}))
+        for known in (None, {"value": 7}):
+            for mine, verdict in (([one(7, "int"), ask], "wrong"), ([ask, one(7, "int")], "wrong"), ([one(7, "int"), one(8, "integer")], "wrong"),
+                                  ([one(7, "int"), one("7.0", "decimal")], "deviates"), ([one(7, "integer"), one(7, "int")], "integer-type")):
+                with self.subTest(known=known, mine=mine):
+                    found = self.recorded("SELECT (COUNT(*) AS ?n) { ?s ?p ?o }", "jena", known, qlever=mine, jena=[one(7, "integer")])
+                    self.assertEqual(found["qlever"]["verdict"], verdict)
+
+    def test_a_count_of_another_type_in_the_unlimited_pool_makes_no_reference(self):
+        rows = lambda *kinds: select(["n", "s"], *([lit(n, kind), iri(n)] for n, kind in enumerate(kinds, start=1)))
+        good = (rows("integer"), rows("integer", "integer"))
+        found = self.recorded("SELECT ?s (COUNT(*) AS ?n) { ?s ?p ?o } GROUP BY ?s LIMIT 1", "qlever,jena",
+                              qlever=[(rows("integer"), rows("integer", "int"))], jena=[good], nrese=[good])
+        self.assertEqual({v["reference"] for v in found.values()}, {"jena"})
 
     def test_values_compare_within_one_datatype(self):
         integer = parse(["n"], [lit(1, "integer")])
@@ -620,10 +686,9 @@ class Groups(unittest.TestCase):
             self.assertEqual(group["verdict"], "wrong")
             self.assertEqual(group["wrong"], ["virtuoso"])
             self.assertEqual(group["unsupported"], ["rdfox"])
-            # The same number in another datatype: deviates, named, not timed (the answer contract).
-            self.assertEqual(group["deviates"], ["qlever"])
-            self.assertIn("xsd:int for xsd:integer", group["systems"]["qlever"]["note"])
-            self.assertIn("deviates: qlever", answers.table(groups))
+            # The same integer in another integer type: named, timed, no fault (the answer contract).
+            self.assertEqual((group["deviates"], group["systems"]["qlever"]["verdict"]), ([], "integer-type"))
+            self.assertIn("qlever: xsd:int for xsd:integer", answers.table(groups))
 
     def test_captures_read_back_classify_the_same(self):
         with tempfile.TemporaryDirectory() as tmp:

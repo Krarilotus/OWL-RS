@@ -25,7 +25,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from suitekit import driver, ledger, manifest, receipts, schema  # noqa: E402
+from suitekit import coverage, driver, ledger, manifest, receipts, schema  # noqa: E402
 from suitekit.workloads import Plan  # noqa: E402
 
 READS = ("benches/competitors/millenniumdb/Dockerfile", "benches/hosts.toml",
@@ -402,6 +402,27 @@ class Driver(unittest.TestCase):
         self.assertEqual(cells["w/1/x"]["answers"]["worst"], "wrong")  # its counts since F2 (below)
         self.assertNotIn("answers", cells.get("w/2/x", {}))
 
+    def test_what_a_cell_was_to_do_stands_beside_its_receipt(self):
+        """From the plan, never from the rows: a query that wrote none is seen to be missing. The receipt's own fields stay
+        as coverage reads them."""
+        (self.root / "q").mkdir()
+        for name in ("b", "a"):
+            (self.root / "q" / f"{name}.rq").write_text("ASK {}", encoding="utf-8")
+        for plan, repeats, asked in ((Plan("w", "1", queries=self.root / "q"), 3, "captured"),
+                                     (Plan("w", "1", queries=self.root / "q", replay=True), 1, "counts")):
+            suite = self.suite(runs=1, results=asked)
+            suite.answers = Mock()
+            suite.offered = {"w/1/x": [True]}
+            self.run_tiers(suite, [plan], self.system())
+            self.assertEqual(suite.manifest.entry["plans"]["w/1/x"], {
+                "queries": ["a", "b"], "repeats": repeats, "views": ["plain", "prompt"], "answers": asked})
+            self.assertEqual(set(self.cells(suite)["w/1/x"]), coverage.RECEIPT)
+            # Coverage judges what the ledger records, and that is the same with the plan and without it.
+            path, record = suite.results / "manifest.json", ledger.from_results(suite.results, self.root)
+            path.write_text(json.dumps({"invocations": [{k: v for k, v in i.items() if k != "plans"} for i in json.loads(
+                path.read_text(encoding="utf-8"))["invocations"]]}), encoding="utf-8")
+            self.assertEqual(ledger.from_results(suite.results, self.root), record)
+
     def test_a_cell_s_answers_qualify_only_if_every_query_s_do(self):
         """P2 design review F2: the receipt kept one worst verdict, and `deviates` ranks above
         `incomplete` (answers.PRECEDENCE), so a cell with one query never captured read `deviates`.
@@ -409,7 +430,7 @@ class Driver(unittest.TestCase):
         cases = {"one never captured": (["deviates", "incomplete"], False),
                  "one only its reference's": (["ok", "reference"], False),
                  "one answered past the recorder's cap": (["ok", "unchecked"], False),
-                 "ok and across datatypes": (["ok", "deviates", "ok"], True)}
+                 "ok, across datatypes and in another integer type": (["ok", "deviates", "integer-type"], True)}
         for name, (verdicts, qualified) in cases.items():
             with self.subTest(name), patch.object(self, "root", self.root / name.replace(" ", "-")):
                 (self.root / "data").mkdir(parents=True)
@@ -1420,6 +1441,18 @@ class Driver(unittest.TestCase):
                     self.assertEqual(a["attempt"], i2)
         # D2's own name was on disk before any of its attempts (its Manifest): it can't vanish.
         self.assertIn(self.root / "batch", synced)
+
+    def test_each_folder_of_a_batch_with_a_plan_is_judged_by_itself(self):
+        """All entries in one record, each naming its folder; a batch from before the plans is judged as one."""
+        subprocess.run(["git", "init", "-q", str(self.root)], capture_output=True, check=True)
+        (self.root / "q").mkdir()
+        (self.root / "q" / "a.rq").write_text("ASK {}", encoding="utf-8")
+        for batch, queries, judged in (("new", self.root / "q", ["d1", "d2"]), ("old", None, ["old"])):
+            for name in ("d1", "d2"):
+                self.run_tiers(self.suite(runs=1, results=f"{batch}/{name}"), [Plan("w", "1", queries=queries)], self.system())
+            with patch("suitekit.versus.versus", side_effect=lambda d, turfs: [{"run": d.name, "publish": "free"}]), \
+                    patch("suitekit.cases.load", return_value=[]):
+                self.assertEqual(ledger.from_results(self.root / batch, self.root)["versus"], [{"run": name} for name in judged])
 
     def test_two_starters_at_once_never_truncate_the_winner_s_rows(self):
         """Two runs started at once into one

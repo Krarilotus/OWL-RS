@@ -19,7 +19,7 @@ import isolation  # noqa: E402,F401
 import compete  # noqa: E402
 import fast  # noqa: E402
 from suitekit import driver, runtime, versus  # noqa: E402
-from suitekit.adapters import Step  # noqa: E402
+from suitekit.adapters import Endpoint, Step  # noqa: E402
 from suitekit.answers import TimingVerdicts  # noqa: E402
 from suitekit.schema import Result, Writer, read  # noqa: E402
 from suitekit.workloads import Plan  # noqa: E402
@@ -48,7 +48,7 @@ def competed(case: dict, runs: int, run_case=None, docker=None, suite=None, fail
                 suite(options)
         return subprocess.CompletedProcess(command, failing[0], "", "") if failing else done
 
-    args = SimpleNamespace(cases=case["name"], areas=None, systems=None, runs=runs, licensed=False, merge=False,
+    args = SimpleNamespace(cases=case["name"], areas=None, systems=None, runs=runs, licensed=False,
                            counts_only=False)
     with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as patched:
         root = Path(tmp).resolve()
@@ -63,7 +63,7 @@ def competed(case: dict, runs: int, run_case=None, docker=None, suite=None, fail
         (root / "scratch").mkdir()
         code = compete.compete(args)
         report = json.loads(next(root.glob("*/compete.json")).read_text(encoding="utf-8"))
-    return {**report["cases"][case["name"]], "exit": code, "nrese": report.get("nrese")}, suites
+    return {**report["cases"][case["name"]], "exit": code, "nrese": report.get("nrese"), "cores": report.get("cores")}, suites
 
 
 class TheSameWork(unittest.TestCase):
@@ -150,6 +150,118 @@ class FailedRequests(unittest.TestCase):
         note = compete.summarise_suite(rows)["virtuoso"]["clients"]["clients-64"]["note"]
         self.assertIn("no free thread", note)
         self.assertIn("operation timed out", note)
+
+
+class BothViews(unittest.TestCase):
+    """Every query is asked by a plain client and by the same client acknowledging at once, each view from the same
+    start: a server of its own, its caches empty. The second would else time what the first left in them."""
+
+    def cycle(self, received="9", clients=(), wrong="", **system):
+        """The servers' life, results.csv, prompt.csv and the prompt view's answer verdicts of NRESE and QLever, each in
+        both cache modes; `received`: how often the library says it acknowledged a receipt; `wrong`: whose server
+        answers otherwise at its own address."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "queries").mkdir()
+            (root / "queries" / "q1.rq").write_text("ASK {}", encoding="utf-8")
+            suite = driver.Suite(driver.arguments(["--runtime", "process", "--data", tmp, "--results", str(root / "r"),
+                                                   "--query-runs", "1", "--cache", "off,on", "--answers", "full",
+                                                   "--answers-reference", "qlever"]), {}, {}, root)
+            life = []
+
+            def client(command, log, environ=None):
+                life.append("prompt" if environ else "plain")
+                if environ and received is not None:
+                    Path(environ["PROMPT_ACK_COUNT"]).write_text(received, encoding="utf-8")
+                ms = 1.0 if environ else 44.0
+                level = {"errors": 0, "completed": 40, "queries_per_s": 1.0, "per_query": [{"id": "q1", "p99_ms": ms}]}
+                Path(command[command.index("--report-json") + 1]).write_text(json.dumps(
+                    {"queries": [{"id": "q1", "rows": 1, "first_ms": ms, "latencies_ms": [ms]}],
+                     "throughput": level if "--clients" in command else None}), encoding="utf-8")
+                return 0
+
+            suite.say, suite.host_command, suite.prompt_library = Mock(), client, root / "library.so"
+            suite.runtime.direct = lambda server, url: f"{url}?direct"
+            answer = lambda url, *_, **__: (200, json.dumps({"head": {"vars": ["x"]}, "results": {"bindings": [
+                {"x": {"type": "literal", "value": "wrong" if wrong and "direct" in url and key == wrong else "right"}}]}}))
+            store = SimpleNamespace(**{**dict(
+                result_cache=True, persistent=True, answers_only=False, in_memory=lambda regime: False, lazy=lambda regime: False,
+                load=lambda *_: Step(runtime.Measured(1.0, None, 0)), version=lambda *_: life.append("version") or "-",
+                serve=lambda ctx, *_: life.append(f"start, cache {ctx.cache}") or Endpoint("http://x/sparql"),
+                stop=lambda ctx: life.append("stop") or 23), **system})
+            with patch.object(driver, "count_all", side_effect=lambda *_: life.append("count") or (1, 1.0, "")), \
+                    patch.object(driver, "capped_post", answer):
+                for key in ("nrese", "qlever"):
+                    suite.cycle(Plan("fast", "c~plain", queries=root / "queries", clients=list(clients)), key, store, "none", 1)
+            rows, prompt = (read(p) if (p := suite.results / f"{name}.csv").exists() else [] for name in ("results", "prompt"))
+            self.assertEqual([r.task for r in suite.written], [r["task"] for r in rows])
+            answered = {v["system"]: v["verdict"] for v in suite.prompt_answers.verdicts()}
+        return life[:len(life) // 2], rows, prompt, answered
+
+    def test_each_view_and_cache_mode_starts_on_a_fresh_server(self):
+        life, rows, prompt, answered = self.cycle()
+        self.assertEqual(life, [step for cache in ("off", "on") for view in ("plain", "prompt")
+                                for step in (f"start, cache {cache}", "version", "count", view, "stop")])
+        self.assertEqual(answered, {"nrese": "ok", "qlever": "reference"})
+        times = lambda found: {(r["cache"], r["ms"]) for r in found if r["task"] == "query"}
+        self.assertEqual(times(rows), {("off", "44.00"), ("on", "44.00")})
+        self.assertEqual(times(prompt), {("off", "1.00"), ("on", "1.00")})
+        found = compete.with_prompt(compete.verdicts(compete.summarise_suite(rows)), rows, prompt)
+        for system in ("qlever", "qlever (cache on)"):
+            self.assertEqual([found[system][k] for k in ("their_query_ms", "nrese_query_ms", "prompt_their_query_ms",
+                                                         "prompt_nrese_query_ms")], [44.0, 44.0, 1.0, 1.0])
+
+    def test_a_store_that_can_t_start_again_keeps_the_plain_view_alone(self):
+        life, _, prompt, _ = self.cycle(persistent=False)
+        self.assertEqual((life, prompt), (["start, cache off", "version", "count", "plain", "stop"], []))
+
+    def test_a_prompt_server_that_doesn_t_start_costs_its_own_view_alone(self):
+        starts = []
+
+        def serve(ctx, *_):
+            starts.append(ctx.cache)
+            if len(starts) == 2:  # NRESE's prompt server with the cache off
+                raise RuntimeError("the port is taken")
+            return Endpoint("http://x/sparql")
+
+        _, rows, prompt, _ = self.cycle(serve=serve)
+        self.assertEqual(starts, ["off", "off", "on", "on"] * 2)
+        self.assertEqual({(r["system"], r["cache"]) for r in rows if r["task"] == "query" and r["status"] == "ok"},
+                         {(s, c) for s in ("nrese", "qlever") for c in ("off", "on")})
+        self.assertEqual({r["status"] for r in rows}, {"ok"})
+        self.assertEqual([(r["system"], r["cache"], r["item"], r["note"]) for r in prompt if r["status"] != "ok"],
+                         [("nrese", "off", "*", "the port is taken")])
+
+    def test_the_timed_server_s_own_answers_are_the_ones_checked(self):
+        self.assertEqual(self.cycle(wrong="nrese")[3], {"nrese": "wrong", "qlever": "reference"})
+
+    def test_a_client_that_acknowledged_nothing_at_once_is_refused(self):
+        # Two queries are sent one after the other; one, then 40 under 32 clients: fewer receipts acknowledged are no such view.
+        for received in (None, "", "0", "1"):
+            with self.subTest(received=received):
+                _, rows, prompt, _ = self.cycle(received=received)
+                self.assertEqual({(r["item"], r["status"], r["ms"]) for r in prompt if r["task"] == "query"}, {("*", "failed", "")})
+                self.assertEqual({r["status"] for r in rows}, {"ok"})
+        level = lambda received: {r["status"] for r in self.cycle(received=received, clients=(32,))[2] if r["item"] == "clients-32"}
+        self.assertEqual((level("40"), level("41")), ({"failed"}, {"ok"}))
+
+
+class ReplayedLog(unittest.TestCase):
+    def test_its_queries_are_in_the_record(self):
+        # They were taken for several cases' and split by a name they don't carry: none was left.
+        case = {"name": "log", "semantics": "none", "data": "social people=10", "queries": "@cache-log", "cap_gb": 4,
+                "systems": ["qlever:plain"]}
+
+        def suite(options):
+            writer = Writer(Path(options.results) / "results.csv")
+            for system in ("nrese", "qlever"):
+                base = dict(date="d", host="h", runtime="docker", version="-", publish="free", workload="fast",
+                            tier="log~plain", regime="none", run=1, system=system)
+                writer.write(Result(**base, task="load", ms=1.0))
+                writer.write(Result(**base, task="query", item="00000", repeat=1, ms=5.0, rows=1))
+
+        found, _ = competed(case, 1, suite=suite)
+        self.assertEqual(found["comparisons"]["plain"]["verdicts"]["qlever"]["queries_compared"], 1)
 
 
 class CountOfEverything(unittest.TestCase):
@@ -420,6 +532,17 @@ class StoppedRuns(unittest.TestCase):
                 writer.write(Result(**base, task="query", item="q1", repeat=1, ms=ms, rows=100))
         (directory / "manifest.json").write_text(json.dumps({"invocations": [{"protocol": {"runs": asked}}]}), encoding="utf-8")
 
+    def test_a_failed_suite_run_gives_no_times(self):
+        done = {"nrese": 3, "oxigraph": 3}
+        with tempfile.TemporaryDirectory() as tmp:
+            self.rows(Path(tmp), done, 3)
+            rows = read(Path(tmp) / "results.csv")
+        for code, times in ((0, (10.0, 40.0)), (9, (None, None))):
+            with self.subTest(exit=code):
+                ran = {"exit": code, "runs_asked": 3, "runs_done": done}
+                found = compete.verdicts(compete.summarise_suite(rows), ran)["oxigraph"]
+                self.assertEqual((found["nrese_query_ms"], found["their_query_ms"]), times)
+
     def test_no_ratio_from_fewer_repetitions_than_asked_for(self):
         for nrese, other, asked, whole in ((3, 3, 3, True), (1, 1, 3, False), (3, 2, 3, False)):
             with self.subTest(nrese=nrese, other=other), tempfile.TemporaryDirectory() as tmp:
@@ -478,10 +601,11 @@ class TimedBuild(unittest.TestCase):
             return subprocess.run(["git", "-C", str(fast.ROOT), *argv], capture_output=True, text=True, check=True).stdout.strip()
 
         revision = git("rev-parse", "HEAD")
-        with patch.dict("os.environ", {"NRESE_FAST_REVISION": revision}):
+        with patch.dict("os.environ", {"NRESE_FAST_REVISION": revision, "NRESE_STEP_CORES": "8"}):
             found, _ = competed({**DL, "systems": ["hermit:dl"]}, 1, *(lambda s: (s.run_case, s.docker))(
                 Sides([("ok", 2.0, "consistent")], hermit=[("consistent", 30)])))
         self.assertEqual(found["nrese"], {"commit": revision, "tree": git("rev-parse", "HEAD^{tree}")})
+        self.assertEqual(found["cores"], "8")  # the CPUs its job found
 
     def test_a_build_without_a_stated_revision_is_never_said_to_be_the_harness_s(self):
         with patch.dict("os.environ", {"NRESE_FAST_REVISION": ""}):
