@@ -1166,6 +1166,7 @@ fn pages(p: &Params, nt: &mut Nt) -> std::io::Result<Expect> {
         nt.t(&ex(format!("b{i}")), &ex(p), &object)?;
     }
     let mut e = Expect::new();
+    e.insert("own".into(), json!(rows));
     e.insert("own_with_inferred".into(), json!(rows + inferred));
     e.insert("both".into(), json!(both));
     Ok(e)

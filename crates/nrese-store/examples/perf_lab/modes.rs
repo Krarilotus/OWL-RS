@@ -307,7 +307,7 @@ pub fn gate(
 /// rows are summed apart after the commits that insert and after the others, since a read that
 /// lags behind its commit finds too few after the ones and too many after the others. `receipts`
 /// counts the commits and those the SHACL gate checked, read after each commit's time is taken.
-/// `synced` gets each commit's syncs of a file's data ([`crate::disk::synced`]).
+/// `watch` sees each commit's syncs of a file's data, and probes the disk between the commits.
 pub fn commits(
     pipeline: &MutationPipeline,
     file: &Path,
@@ -315,7 +315,7 @@ pub fn commits(
     readers: usize,
     first_read: bool,
     mut receipts: Option<&mut Receipts>,
-    synced: &mut Vec<u64>,
+    mut watch: Option<&mut crate::disk::Watch>,
 ) -> Result<Vec<(&'static str, String)>, Box<dyn std::error::Error>> {
     let store = Arc::clone(pipeline.store());
     let after: Vec<PreparedQuery> = queries
@@ -346,7 +346,7 @@ pub fn commits(
         receipts.kept = receipt(&store) != format!("{NoReceipt:?}");
     }
     for update in &updates {
-        let synced_before = crate::disk::synced();
+        let syncs_before = crate::disk::syncs();
         let at = Instant::now();
         match pipeline.apply(
             MutationCommand::Update(SparqlUpdateRequest::new(update.clone())),
@@ -360,7 +360,9 @@ pub fn commits(
             }
         }
         times.push(at.elapsed());
-        synced.push(crate::disk::synced() - synced_before);
+        if let Some(watch) = &mut watch {
+            watch.commit(syncs_before)?;
+        }
         if let Some(receipts) = &mut receipts {
             let before = std::mem::replace(&mut revision, store.current_revision());
             let moved = revision != before;
@@ -1145,8 +1147,7 @@ mod commit_tests {
         std::fs::write(&file, updates.join("\n")).expect("the updates written");
         let queries: Vec<String> = query.into_iter().collect();
         let first_read = !queries.is_empty();
-        let mut synced = Vec::new();
-        let measured = super::commits(&pipeline, &file, &queries, 0, first_read, None, &mut synced);
+        let measured = super::commits(&pipeline, &file, &queries, 0, first_read, None, None);
         std::fs::remove_file(&file).expect("the updates removed");
         let sections = measured.expect("measured").into_iter();
         let section = |json: String| serde_json::from_str(&json).expect("a JSON object");

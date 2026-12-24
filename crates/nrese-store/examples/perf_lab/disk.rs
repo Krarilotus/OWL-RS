@@ -1,28 +1,34 @@
-//! What the disk takes of a commit, and the proof that its log got there (`--disk-proof`, after
+//! What the disk takes of a commit, and the proof that its log got there (`--disk-proof`, with
 //! `--commits`), on a store on disk and, for the same commits, on one in memory.
 //!
 //! `proof` is `held`, or says which of three points failed:
-//! 1. the syncs: on disk every single commit synced a file's data before it returned, in memory none did;
+//! 1. the syncs: on disk every single commit made an `fdatasync` before it returned, each of a file longer
+//!    than the one before it, and the last of one as long as the log then was; in memory none made any;
 //! 2. the file system under the store is one that keeps its files on a disk;
 //! 3. the store's files, copied as the last commit left them and opened: the same revision and as many
 //!    statements.
 //!
 //! Not proven: that the data outlives a power cut. That is the disk's word, and a virtual one's host's.
 //!
-//! Beside it, each a median over [`TIMES`], after the commits: `probe_p50_ms`, as many bytes as a commit
-//! logged, appended to a file and synced, which no commit that syncs can be faster than; and
-//! `marker_write_ms`, a small file replaced durably (written aside, synced, renamed, its directory
-//! synced), in an empty directory and, `marker_write_many_ms`, in one of [`MANY`] files: the disk's part
-//! of what such a write would add to a commit, so the lower bound of its price.
+//! Beside it, medians, all outside the commits' times:
+//! - `probe_p50_ms`, taken after every [`EVERY`]th commit: as many bytes as that commit logged, appended to
+//!   a file beside the store and synced. The disk's own share at the time of the commits.
+//! - `marker_write_ms`, [`TIMES`] times after the commits: a small file beside the store replaced durably by
+//!   the product's own steps (`nrese_engine::place`): the directories above synced, the file written aside,
+//!   synced and renamed, its directory synced. `marker_write_many_ms` is the same in a directory of
+//!   [`MANY`] files. The disk's part of what such a write would add to a commit.
 
 use std::fs::{self, File};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use nrese_engine::place;
 use nrese_store::{StoreConfig, StoreMode, StoreService};
+use tempfile::TempDir;
 
+const EVERY: usize = 20;
 const TIMES: usize = 200;
 const MANY: usize = 10_000;
 /// The file systems taken for a disk's. Any other fails the proof: one in memory, a container's
@@ -31,11 +37,12 @@ const ON_A_DISK: [&str; 8] = [
     "ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "zfs", "bcachefs",
 ];
 
-static SYNCED: AtomicU64 = AtomicU64::new(0);
+static SYNCS: AtomicU64 = AtomicU64::new(0);
+static SYNCED_LENGTH: AtomicU64 = AtomicU64::new(0);
 
 /// How often this process has synced a file's data (`fdatasync`, as the log does after a record).
-pub fn synced() -> u64 {
-    SYNCED.load(Ordering::SeqCst)
+pub fn syncs() -> u64 {
+    SYNCS.load(Ordering::SeqCst)
 }
 
 /// The C library's `fdatasync`, defined here: the linker takes this one, for the standard library's
@@ -46,6 +53,10 @@ pub fn synced() -> u64 {
 ))]
 mod counted {
     use std::ffi::{c_int, c_long};
+    use std::mem::ManuallyDrop;
+    use std::os::fd::FromRawFd;
+
+    use super::{File, Ordering, SYNCED_LENGTH, SYNCS};
 
     #[cfg(target_arch = "x86_64")]
     const FDATASYNC: c_long = 75;
@@ -58,15 +69,95 @@ mod counted {
 
     #[unsafe(no_mangle)]
     extern "C" fn fdatasync(file: c_int) -> c_int {
-        super::SYNCED.fetch_add(1, super::Ordering::SeqCst);
+        if file >= 0 {
+            // SAFETY: the caller's descriptor, open for the call; never closed here.
+            let file = ManuallyDrop::new(unsafe { File::from_raw_fd(file) });
+            let length = file.metadata().map_or(0, |file| file.len());
+            SYNCED_LENGTH.store(length, Ordering::SeqCst);
+        }
+        SYNCS.fetch_add(1, Ordering::SeqCst);
         // SAFETY: the kernel's call of that number with its one argument, a file descriptor of any
         // value; `syscall` returns and sets `errno` as the C library's own `fdatasync` does.
         unsafe { syscall(FDATASYNC, file) as c_int }
     }
 }
 
+/// A commit's syncs of a file's data, and how long the file of its last one was.
+#[derive(Clone, Copy)]
+struct Synced {
+    times: u64,
+    length: u64,
+}
+
+/// What each commit synced, and between them the disk's own time for the same.
+pub struct Watch {
+    commits: Vec<Synced>,
+    beside: Option<Beside>,
+}
+
+/// A directory beside a store on disk, so on its file system, with the probe's file.
+struct Beside {
+    dir: TempDir,
+    store: PathBuf,
+    probe: File,
+    times: Vec<Duration>,
+}
+
+fn temporary_beside(store: &Path) -> io::Result<TempDir> {
+    let parent = store.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    tempfile::tempdir_in(parent)
+}
+
+impl Watch {
+    /// For commits to the open store of `config`.
+    pub fn new(config: &StoreConfig) -> io::Result<Self> {
+        let beside = || {
+            let store = config.data_dir.canonicalize()?;
+            let dir = temporary_beside(&store)?;
+            let probe = File::create_new(dir.path().join("probe"))?;
+            let times = Vec::new();
+            io::Result::Ok(Beside {
+                dir,
+                store,
+                probe,
+                times,
+            })
+        };
+        let on_disk = config.mode == StoreMode::OnDisk;
+        Ok(Self {
+            commits: Vec::new(),
+            beside: on_disk.then(beside).transpose()?,
+        })
+    }
+
+    /// After a commit, its time taken: `before` is [`syncs`] from before it.
+    pub fn commit(&mut self, before: u64) -> io::Result<()> {
+        let length = SYNCED_LENGTH.load(Ordering::SeqCst);
+        let earlier = self.commits.last().map_or(length, |last| last.length);
+        self.commits.push(Synced {
+            times: syncs() - before,
+            length,
+        });
+        let Some(beside) = &mut self.beside else {
+            return Ok(());
+        };
+        if self.commits.len().is_multiple_of(EVERY) {
+            let record = vec![b'r'; length.saturating_sub(earlier) as usize];
+            let at = Instant::now();
+            beside.probe.write_all(&record)?;
+            beside.probe.sync_data()?;
+            beside.times.push(at.elapsed());
+        }
+        Ok(())
+    }
+}
+
 /// The type of the file system that holds `path` (absolute, no links), by the kernel's list of mounts.
+/// None for a path with a blank or a backslash, which that list writes in another way.
 fn mounted(mounts: &str, path: &str) -> Option<String> {
+    if path.contains(|c: char| c.is_whitespace() || c == '\\') {
+        return None;
+    }
     let mut found: Option<(usize, String)> = None;
     for line in mounts.lines() {
         let Some((mount, kind)) = line.split_once(" - ") else {
@@ -97,29 +188,53 @@ fn held(store: &StoreService) -> Held {
     (store.current_revision(), stats.quads, stats.inferred)
 }
 
-/// The points that failed: `synced` counts each commit's syncs, `disk` is, on disk, the store's file
-/// system and what its copied files hold.
-fn failed(synced: &[u64], store: Held, disk: Option<(&str, Held)>) -> Vec<String> {
-    let mut failed = Vec::new();
-    let wrong = synced.iter().filter(|&&n| (n > 0) != disk.is_some());
-    let wrong = wrong.count();
-    if wrong > 0 || synced.is_empty() {
-        let kind = if disk.is_some() {
-            "without a"
-        } else {
-            "with a"
-        };
-        failed.push(format!("1 {wrong} of {} commits {kind} sync", synced.len()));
+/// What is under a store on disk: its file system, how long its log is, what its copied files hold.
+struct Files {
+    system: String,
+    log: u64,
+    copy: Held,
+}
+
+/// The points that failed for `commits` to a store that now holds `store`, on disk with `files`.
+fn failed(commits: &[Synced], store: Held, files: Option<&Files>) -> Vec<String> {
+    let (all, mut failed) = (commits.len(), Vec::new());
+    let mut wrong = |wrong: usize, what: &str| {
+        if wrong > 0 || all == 0 {
+            failed.push(format!("1 {wrong} of {all} commits {what}"));
+        }
+    };
+    let Some(files) = files else {
+        let synced = commits.iter().filter(|commit| commit.times > 0);
+        wrong(synced.count(), "with a sync");
+        return failed;
+    };
+    let without = commits.iter().filter(|commit| commit.times == 0);
+    wrong(without.count(), "without a sync");
+    let pairs = commits.windows(2);
+    let no_longer = pairs.filter(|pair| pair[1].length <= pair[0].length);
+    wrong(no_longer.count(), "synced a file no longer than before");
+    if let Some(last) = commits.last().filter(|last| last.length != files.log) {
+        let (synced, log) = (last.length, files.log);
+        failed.push(format!("1 {synced} bytes synced last, the log has {log}"));
     }
-    if let Some((system, copy)) = disk {
-        if !ON_A_DISK.contains(&system) {
-            failed.push(format!("2 the file system: {system}"));
-        }
-        if copy != store {
-            failed.push(format!("3 the store holds {store:?}, its files {copy:?}"));
-        }
+    if !ON_A_DISK.contains(&files.system.as_str()) {
+        failed.push(format!("2 the file system: {}", files.system));
+    }
+    if files.copy != store {
+        let copy = files.copy;
+        failed.push(format!("3 the store holds {store:?}, its files {copy:?}"));
     }
     failed
+}
+
+/// The length of the newest file of the log of the store in `dir`.
+fn log_length(dir: &Path) -> io::Result<u64> {
+    let mut newest = None;
+    for entry in fs::read_dir(dir.join("wal"))? {
+        // Named by their first revision, in as many digits each.
+        newest = newest.max(Some(entry?.path()));
+    }
+    newest.map_or(Ok(0), |file| Ok(fs::metadata(file)?.len()))
 }
 
 fn copy(from: &Path, to: &Path) -> io::Result<()> {
@@ -135,132 +250,157 @@ fn copy(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// The median time of `step`, in ms.
-fn median(mut step: impl FnMut() -> io::Result<()>) -> io::Result<f64> {
+fn marker_write(dir: &Path) -> io::Result<f64> {
+    let (staged, named) = (dir.join("marker.tmp"), dir.join("marker"));
     let mut times = Vec::with_capacity(TIMES);
     for _ in 0..TIMES {
         let at = Instant::now();
-        step()?;
+        place::name_existing(dir)?;
+        let mut file = File::create_new(&staged)?;
+        file.write_all(&[b'm'; 200])?;
+        file.sync_all()?;
+        drop(file);
+        place::rename(&staged, &named)?;
+        place::sync_dir(dir)?;
         times.push(at.elapsed());
     }
     Ok(crate::modes::percentiles(&mut times).0)
 }
 
-fn marker_write(dir: &Path) -> io::Result<f64> {
-    let (staged, named) = (dir.join("marker.tmp"), dir.join("marker"));
-    median(|| {
-        let mut file = File::create_new(&staged)?;
-        file.write_all(&[b'm'; 200])?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&staged, &named)?;
-        File::open(dir)?.sync_all()
-    })
-}
-
-/// The `disk` section, after commits that synced as often as `synced` says, one by one, and logged
-/// `logged` bytes together, on the store that `config` opened.
+/// The `disk` section, after the commits `watch` saw on `store`, which `config` opened.
 pub fn proof(
     store: &StoreService,
     config: &StoreConfig,
-    synced: &[u64],
-    logged: u64,
+    watch: Watch,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let least = synced.iter().min().copied().unwrap_or(0);
-    let most = synced.iter().max().copied().unwrap_or(0);
+    let Watch { commits, beside } = watch;
+    let times = || commits.iter().map(|commit| commit.times);
     let counts = format!(
-        "\"commits\": {}, \"synced_min\": {least}, \"synced_max\": {most}",
-        synced.len()
+        "\"commits\": {}, \"synced_min\": {}, \"synced_max\": {}",
+        commits.len(),
+        times().min().unwrap_or(0),
+        times().max().unwrap_or(0)
     );
     let verdict = |failed: Vec<String>| match failed.is_empty() {
         true => "held".to_owned(),
         false => format!("failed: {}", failed.join("; ")),
     };
-    if config.mode != StoreMode::OnDisk {
-        let proof = verdict(failed(synced, held(store), None));
+    let Some(mut beside) = beside else {
+        let proof = verdict(failed(&commits, held(store), None));
         eprintln!("in memory: {proof}");
         return Ok(format!(
             "{{\"store\": \"in memory\", {counts}, \"proof\": {proof:?}}}"
         ));
-    }
-    let at = config.data_dir.canonicalize()?;
-    let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
-    let system = mounted(&mounts, &at.to_string_lossy()).unwrap_or("unknown".to_owned());
-    // Beside the store, so on its file system.
-    let beside = tempfile::tempdir_in(at.parent().ok_or("a store at the root")?)?;
-    let files = beside.path().join("store");
-    copy(&at, &files)?;
-    let copied = held(&StoreService::new(StoreConfig {
-        data_dir: files,
-        ..config.clone()
-    })?);
-    let proof = verdict(failed(synced, held(store), Some((&system, copied))));
-
-    let bytes = usize::try_from(logged)? / synced.len().max(1);
-    let mut log = File::create_new(beside.path().join("log"))?;
-    let record = vec![b'r'; bytes];
-    let probe = median(|| log.write_all(&record).and_then(|()| log.sync_data()))?;
-    let (few, many) = (beside.path().join("few"), beside.path().join("many"));
-    fs::create_dir(&few)?;
-    fs::create_dir(&many)?;
+    };
+    let probes = beside.times.len();
+    let probe = crate::modes::percentiles(&mut beside.times).0;
+    // The marker's steps before the copy, which leaves the disk much to write.
+    let marker = marker_write(beside.dir.path())?;
+    let full = temporary_beside(&beside.store)?;
     for i in 0..MANY {
-        File::create_new(many.join(i.to_string()))?;
+        File::create_new(full.path().join(i.to_string()))?;
     }
-    File::open(&many)?.sync_all()?;
-    let (few, many) = (marker_write(&few)?, marker_write(&many)?);
+    place::sync_dir(full.path())?;
+    let marker_many = marker_write(full.path())?;
+
+    let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    let system = mounted(&mounts, &beside.store.to_string_lossy());
+    let data_dir = beside.dir.path().join("store");
+    copy(&beside.store, &data_dir)?;
+    let copied = StoreService::new(StoreConfig {
+        data_dir,
+        ..config.clone()
+    })?;
+    let files = Files {
+        system: system.unwrap_or("unknown".to_owned()),
+        log: log_length(&beside.store)?,
+        copy: held(&copied),
+    };
+    let proof = verdict(failed(&commits, held(store), Some(&files)));
+    let system = files.system;
     eprintln!(
-        "on disk ({system}): {proof}; {bytes} bytes appended and synced {probe:.3} ms; \
-         a marker written {few:.3} ms, among {MANY} files {many:.3} ms"
+        "on disk ({system}): {proof}; a commit's bytes appended and synced {probe:.3} ms ({probes} times between \
+         the commits); a marker written {marker:.3} ms, among {MANY} files {marker_many:.3} ms"
     );
     Ok(format!(
-        "{{\"store\": \"on disk\", \"file_system\": {system:?}, {counts}, \"bytes_a_commit\": {bytes}, \
-         \"probe_p50_ms\": {probe:.4}, \"marker_write_ms\": {few:.4}, \"marker_write_many_ms\": {many:.4}, \
-         \"proof\": {proof:?}}}"
+        "{{\"store\": \"on disk\", \"file_system\": {system:?}, {counts}, \"log_bytes\": {}, \"probes\": {probes}, \
+         \"probe_p50_ms\": {probe:.4}, \"marker_write_ms\": {marker:.4}, \
+         \"marker_write_many_ms\": {marker_many:.4}, \"proof\": {proof:?}}}",
+        files.log
     ))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{failed, mounted};
+    use super::{Files, Held, Synced, failed, mounted};
 
-    const STORE: super::Held = (9, 100, 7);
+    const STORE: Held = (9, 100, 7);
+
+    fn commits(synced: &[(u64, u64)]) -> Vec<Synced> {
+        let one = |&(times, length): &(u64, u64)| Synced { times, length };
+        synced.iter().map(one).collect()
+    }
+
+    fn files(system: &str, log: u64, copy: Held) -> Files {
+        let system = system.to_owned();
+        Files { system, log, copy }
+    }
 
     /// Spec: one commit without its sync fails a store on disk, one with a sync a store in memory; no
     /// commit at all proves nothing.
     #[test]
     fn every_single_commit_counts() {
-        let disk = Some(("ext4", STORE));
-        assert!(failed(&[1, 2, 1], STORE, disk).is_empty());
-        assert!(failed(&[0, 0, 0], STORE, None).is_empty());
-        let one = failed(&[1, 0, 1], STORE, disk);
+        let disk = files("ext4", 30, STORE);
+        let on_disk = |synced: &[(u64, u64)]| failed(&commits(synced), STORE, Some(&disk));
+        assert!(on_disk(&[(1, 10), (2, 20), (1, 30)]).is_empty());
+        let one = on_disk(&[(1, 10), (0, 20), (1, 30)]);
         assert_eq!(one, ["1 1 of 3 commits without a sync"]);
-        let one = failed(&[0, 1, 0], STORE, None);
+        assert!(!on_disk(&[]).is_empty());
+        let in_memory = |synced: &[(u64, u64)]| failed(&commits(synced), STORE, None);
+        assert!(in_memory(&[(0, 0), (0, 0)]).is_empty());
+        let one = in_memory(&[(0, 0), (1, 5), (0, 5)]);
         assert_eq!(one, ["1 1 of 3 commits with a sync"]);
-        assert_eq!(failed(&[], STORE, disk).len(), 1);
-        assert_eq!(failed(&[], STORE, None).len(), 1);
+        assert!(!in_memory(&[]).is_empty());
+    }
+
+    /// Spec: a commit's sync is its log's: of a file that has grown since the last commit's, and that
+    /// is no longer when all is done. So neither another file's sync counts, nor one before the write.
+    #[test]
+    fn a_sync_of_something_else_is_none() {
+        let disk = files("ext4", 30, STORE);
+        let on_disk = |synced: &[(u64, u64)]| failed(&commits(synced), STORE, Some(&disk));
+        let another = on_disk(&[(1, 10), (1, 10), (1, 30)]);
+        assert_eq!(
+            another,
+            ["1 1 of 3 commits synced a file no longer than before"]
+        );
+        let too_early = on_disk(&[(1, 0), (1, 10), (1, 20)]);
+        assert_eq!(too_early, ["1 20 bytes synced last, the log has 30"]);
     }
 
     /// Spec: files in memory, on a container's overlay or on a share are no disk's, and files that hold
     /// another revision, or more or fewer statements, are not the store's.
     #[test]
     fn the_files_must_be_on_a_disk_and_hold_the_store() {
+        let one = commits(&[(1, 30)]);
         for system in ["tmpfs", "overlay", "9p", "unknown"] {
-            let points = failed(&[1], STORE, Some((system, STORE)));
+            let points = failed(&one, STORE, Some(&files(system, 30, STORE)));
             assert_eq!(points, [format!("2 the file system: {system}")]);
         }
         for copy in [(8, 100, 7), (9, 99, 7), (9, 100, 0)] {
-            assert_eq!(failed(&[1], STORE, Some(("ext4", copy))).len(), 1);
+            assert_eq!(failed(&one, STORE, Some(&files("ext4", 30, copy))).len(), 1);
         }
     }
 
     /// Spec: the innermost mount holds a path, the later one of two on one point; a name that only
-    /// begins like a mount's isn't below it.
+    /// begins like a mount's isn't below it. A path the list writes in another way isn't guessed at.
     #[test]
     fn a_path_is_on_its_innermost_mount() {
         let mounts = "22 1 8:32 / / rw,relatime - ext4 /dev/sdc rw\n\
                       30 22 0:25 / /tmp rw - ext4 /dev/sdd rw\n\
                       31 22 0:26 / /tmp rw,nosuid shared:5 - tmpfs tmpfs rw\n\
-                      40 31 8:48 / /tmp/disk rw - xfs /dev/sde rw\n";
+                      40 31 8:48 / /tmp/disk rw - xfs /dev/sde rw\n\
+                      41 22 0:27 / /mnt/a\\040b rw - tmpfs tmpfs rw\n";
         for (path, system) in [
             ("/", "ext4"),
             ("/home/store", "ext4"),
@@ -271,6 +411,7 @@ mod tests {
         ] {
             assert_eq!(mounted(mounts, path).as_deref(), Some(system), "{path}");
         }
+        assert_eq!(mounted(mounts, "/mnt/a b/store"), None);
         assert_eq!(mounted("", "/home"), None);
     }
 
@@ -281,9 +422,9 @@ mod tests {
     ))]
     #[test]
     fn a_sync_of_the_standard_library_is_counted() {
-        let before = super::synced();
+        let before = super::syncs();
         let file = tempfile::tempfile().expect("a file");
         file.sync_data().expect("synced");
-        assert!(super::synced() > before);
+        assert!(super::syncs() > before);
     }
 }

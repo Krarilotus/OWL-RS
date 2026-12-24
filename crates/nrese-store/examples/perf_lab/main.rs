@@ -77,8 +77,8 @@
 //!   every query measured as `NAME@STEM` (FILE's stem); a second file goes on from there. The
 //!   report's `states` tell what each measurement ran on (`modes::State`). `--after-only` leaves
 //!   out the first measurement, on the loaded store.
-//!   `--disk-proof`, with `--commits`, proves after them what they did with the disk, on a store on
-//!   disk or in memory, and times the disk's own part beside them (the report's `disk`, `disk.rs`).
+//!   `--disk-proof`, with `--commits`, proves what they did with the disk, on a store on disk or in
+//!   memory, and times the disk's own part between and after them (the report's `disk`, `disk.rs`).
 //!   `--cache-bytes N` gives the store a result cache (0, the lab's default: none; `default`: the
 //!   one a store has that sets none). `--cache-hits` reports what it answered in each query's
 //!   measured runs (`cache_hits`). The reading walks the whole cache just before them, outside
@@ -1789,8 +1789,7 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
             )
         });
         let mut receipts = args.shacl_gate.map(|_| modes::Receipts::default());
-        let logged = || store.engine_stats().wal_bytes_since_checkpoint;
-        let (logged_before, mut synced) = (logged(), Vec::new());
+        let mut watch = proved.as_ref().map(disk::Watch::new).transpose()?;
         report.sections.extend(modes::commits(
             &pipeline,
             file,
@@ -1798,11 +1797,10 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
             args.readers,
             args.first_read,
             receipts.as_mut(),
-            &mut synced,
+            watch.as_mut(),
         )?);
-        if let Some(config) = &proved {
-            let logged = logged().saturating_sub(logged_before);
-            let proof = disk::proof(&store, config, &synced, logged)?;
+        if let (Some(config), Some(watch)) = (&proved, watch) {
+            let proof = disk::proof(&store, config, watch)?;
             report.sections.push(("disk", proof));
         }
         if let Some(program) = &program {
