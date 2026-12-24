@@ -2819,7 +2819,9 @@ impl StoreService {
 
     /// The one composition of a read's status (T3), on the snapshot `at` it read, after the
     /// status of its `route` (the closure's, the QL report's or the bounds'; asked for only
-    /// where the read's rests on it), each step only taking away. A read of a version no one
+    /// where the read's rests on it), each step only taking away. A route `reported`, the
+    /// rewriting's certified report, has taken the store's conditions on that snapshot
+    /// ([`Self::certify_ql`]): they aren't asked again. A read of a version no one
     /// vouched for, or of an unpublished one passed as committed, is `not-certified`: `None`
     /// only where the version carries no
     /// certificate, no reasoner was ever registered on the store (clearing the rules
@@ -2833,6 +2835,7 @@ impl StoreService {
         prepared: &PreparedQuery,
         at: Revision<'_>,
         route: impl FnOnce() -> Option<nrese_sparql::Completeness>,
+        reported: bool,
     ) -> Option<nrese_sparql::Completeness> {
         let snapshot = at.snapshot();
         if prepared.inference_scope.is_some() {
@@ -2882,8 +2885,10 @@ impl StoreService {
                 self.canonical_spelling_read(prepared, snapshot),
             );
         }
-        let rules = if certificate.dl { "dl" } else { "rules" };
-        crate::dl::query::withhold(&mut status, reads, rules, (snapshot, certificate), self);
+        if !reported {
+            let rules = if certificate.dl { "dl" } else { "rules" };
+            crate::dl::query::withhold(&mut status, reads, rules, (snapshot, certificate), self);
+        }
         Some(status)
     }
 
