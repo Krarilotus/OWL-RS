@@ -171,6 +171,21 @@ fn a_cancelled_scan_ends_as_cancelled() {
     }
 }
 
+/// Spec: a stack whose matches are all deleted adds nothing to the other's rows.
+///
+/// - Input: 1,000 statements of `p` in one stack; two more in the other, then deleted there.
+/// - Expected: the 1,000 rows, in order, whichever stack holds them.
+#[test]
+fn a_stack_with_every_match_deleted_leaves_the_other_ones_rows() {
+    for inferred in [false, true] {
+        let engine = loaded(inferred);
+        for insert in [true, false] {
+            commit(&engine, !inferred, (N..N + 2).map(numbered), insert);
+        }
+        assert_eq!(read(&engine).0, rows(0..N), "inferred {inferred}");
+    }
+}
+
 /// Spec: a scan's rows are charged to the query before they are decoded, and past the
 /// query's memory it is refused, whether or not a commit elsewhere came between.
 ///
@@ -206,5 +221,294 @@ fn a_scan_past_its_memory_is_refused_before_it_decodes() {
             "{commits} commits"
         );
         assert!(beyond <= 2 << 10, "{commits} commits: {beyond} bytes");
+    }
+}
+
+/// `nI p nJ` for I from 1 to `2n` and J from 1 to `n`, two subjects an object, the odd I
+/// asserted and the even ones inferred (asserted too without `inferred`), in one commit; then a
+/// statement of another predicate in one of its own. With the terms `p`, `n1`, `n2` and on.
+fn near_limit(n: usize, inferred: bool) -> (Engine, Vec<TermId>) {
+    let engine = loaded(false);
+    let mut tx = engine.transaction();
+    let ids: Vec<TermId> = (0..2 * n + 2)
+        .map(|i| {
+            let name = match i {
+                0 => "p2".to_owned(),
+                _ => format!("n{i}"),
+            };
+            let iri = NamedNode::new_unchecked(format!("http://e/{name}"));
+            tx.intern(iri.as_ref().into())
+        })
+        .collect();
+    for i in 0..2 * n {
+        let triple = EncodedTriple::new(ids[i + 1], ids[0], ids[1 + (i * 7) % n]);
+        assert!(match inferred && i % 2 == 1 {
+            false => tx.insert_encoded(triple.in_default_graph()),
+            true => tx.insert_inferred(triple),
+        });
+    }
+    tx.commit().unwrap();
+    commit(&engine, false, [elsewhere()], true);
+    (engine, ids)
+}
+
+/// What `read` gives within `limit` bytes, and whether the request was marked refused. The
+/// reader itself always has room.
+fn within(
+    engine: &Engine,
+    limit: Option<usize>,
+    read: impl FnOnce(&Context<'_>, &ScanPattern) -> NativeResult<Solutions>,
+) -> (Result<Vec<[u64; 2]>, QueryEvaluationError>, bool) {
+    let snapshot = engine.snapshot();
+    let options = QueryOptions {
+        resources: crate::Resources {
+            memory: nrese_exec::Envelope::new(limit, None),
+            ..crate::Resources::default()
+        },
+        ..QueryOptions::default()
+    };
+    let ctx = Context::new(&snapshot, &options, None, None);
+    assert!(!ctx.memory.refused(), "no room for the reader in {limit:?}");
+    let rows = read(&ctx, &scan(&ctx.snapshot, "?s p2 ?o")).map(|solutions| {
+        let table = &solutions.table;
+        let rows = (0..table.len()).map(|row| [table.get(row, 0), table.get(row, 1)]);
+        let rows = rows.collect();
+        ctx.consumed(solutions);
+        rows
+    });
+    let refused = ctx.memory.refused() || ctx.budget.refused();
+    (rows.map_err(QueryEvaluationError::from), refused)
+}
+
+/// Spec: a read of both stacks for which the columns and their merge have no room is answered row
+/// by row, where that fits, and the request isn't told of a refusal.
+///
+/// - Input: 131,072 and 200,000 rows of `?s p2 ?o` over both stacks after a commit elsewhere,
+///   within the smallest limits at which release 1.5.0 answers them row by row; and without a
+///   limit.
+/// - Expected: every row, in the same order, and nothing marked refused. Within 4 KiB the
+///   memory error, and marked.
+#[test]
+fn a_read_of_both_stacks_without_room_to_merge_columns_is_answered_row_by_row() {
+    for (n, limit) in [(65_536, 2_621_536), (100_000, 5_242_976)] {
+        let (engine, ids) = near_limit(n, true);
+        let scan = |ctx: &Context<'_>, pattern: &ScanPattern| ctx.scan(pattern, None);
+        let (whole, _) = within(&engine, None, scan);
+        let whole = whole.expect("an unlimited read");
+        let mut rows = whole.clone();
+        rows.sort_unstable();
+        let mut written: Vec<[u64; 2]> = (0..2 * n)
+            .map(|i| [ids[i + 1].raw(), ids[1 + (i * 7) % n].raw()])
+            .collect();
+        written.sort_unstable();
+        assert!(rows == written, "{n}: other rows than written");
+        let (near, refused) = within(&engine, Some(limit), scan);
+        let near = near.unwrap_or_else(|e| panic!("{n}: within {limit} bytes: {e}"));
+        assert!(near == whole, "{n}: other rows within {limit} bytes");
+        assert!(!refused, "{n}: marked refused");
+        let none = within(&engine, Some(4 << 10), scan);
+        assert!(
+            matches!(none, (Err(QueryEvaluationError::MemoryLimit(_)), true)),
+            "{n}: within 4 KiB"
+        );
+    }
+}
+
+/// Spec: a read over ranges of the object is answered wherever release 1.5.0 answers it: its table
+/// is held first, and columns are decoded beside it only where they fit too.
+///
+/// - Input: 131,072 and 200,000 rows of `?s p2 ?o` after a commit elsewhere, over both stacks and
+///   over the asserted one alone, read as one range of the objects, and as two of which the first
+///   holds all but one object; within the smallest limits at which release 1.5.0 answers them.
+/// - Expected: every row, in the same order, and nothing marked refused; within 4 KiB the memory
+///   error, and marked.
+#[test]
+fn a_range_read_without_room_for_columns_beside_its_table_is_answered_row_by_row() {
+    for (n, limit) in [(65_536, 2_621_536), (100_000, 5_242_976)] {
+        for inferred in [true, false] {
+            let (engine, ids) = near_limit(n, inferred);
+            let all = [(ids[1], ids[n])];
+            let split = [(ids[1], ids[n - 1]), (ids[n], ids[n])];
+            for ranges in [&all[..], &split[..]] {
+                let case = format!("{n}, inferred {inferred}, {} ranges", ranges.len());
+                let read = |ctx: &Context<'_>, pattern: &ScanPattern| {
+                    let object = Variable::new_unchecked("o");
+                    let order = pattern.permutation_for(Some(&object));
+                    ctx.scan_ranges(pattern, order, ranges, None)
+                };
+                let (whole, _) = within(&engine, None, read);
+                let whole = whole.expect("an unlimited read");
+                assert_eq!(whole.len(), 2 * n, "{case}: rows without a limit");
+                let (near, refused) = within(&engine, Some(limit), read);
+                let near = near.unwrap_or_else(|e| panic!("{case}: within {limit} bytes: {e}"));
+                assert!(near == whole, "{case}: other rows within {limit} bytes");
+                assert!(!refused, "{case}: marked refused");
+                let none = within(&engine, Some(4 << 10), read);
+                assert!(
+                    matches!(none, (Err(QueryEvaluationError::MemoryLimit(_)), true)),
+                    "{case}: within 4 KiB"
+                );
+            }
+        }
+    }
+}
+
+/// Spec: a read over ranges of a cancelled query ends as cancelled, also where its table has no
+/// room.
+///
+/// - Input: 1,000 rows of `?s p ?o` read as one range within 4 KiB, a quarter of what they need,
+///   the query cancelled before the read.
+/// - Expected: the cancellation, not the memory error.
+#[test]
+fn a_cancelled_range_read_ends_as_cancelled_before_it_is_refused() {
+    let engine = loaded(false);
+    let token = CancellationToken::new();
+    let options = QueryOptions {
+        resources: crate::Resources {
+            memory: nrese_exec::Envelope::new(Some(4 << 10), None),
+            cancellation: Some(token.clone()),
+            ..crate::Resources::default()
+        },
+        ..QueryOptions::default()
+    };
+    let snapshot = engine.snapshot();
+    let ctx = Context::new(&snapshot, &options, None, None);
+    token.cancel();
+    let pattern = scan(&ctx.snapshot, "?s p ?o");
+    let order = pattern.permutation_for(Some(&Variable::new_unchecked("o")));
+    let iris = TermId::kind_range(nrese_engine::TermKind::Iri);
+    let answer = ctx.scan_ranges(&pattern, order, &[iris], None).map(drop);
+    assert!(matches!(
+        answer.map_err(QueryEvaluationError::from),
+        Err(QueryEvaluationError::Cancelled)
+    ));
+}
+
+/// Spec: a list planning read is held once, also while its step takes it over.
+///
+/// - Input: `a p ?x`, `b p ?x` and `c p ?x` over 128, 2,048 and 3,072 values, none shared: `a`'s
+///   in two commits, `c`'s half inferred; within 30,000 bytes. Planning gets a list of `b` alone,
+///   whose 16,384 bytes don't fit twice.
+/// - Expected: no row, as without a limit, and no error.
+#[test]
+fn a_list_its_step_takes_over_is_held_once() {
+    let engine = loaded(false);
+    let values = |s: &'static str, range: std::ops::Range<usize>| {
+        range.map(move |i| (s.to_owned(), "r", format!("{s}{i}")))
+    };
+    commit(&engine, false, values("a", 0..64), true);
+    commit(&engine, false, values("b", 0..2_048), true);
+    commit(&engine, false, values("c", 0..1_536), true);
+    commit(&engine, true, values("c", 1_536..3_072), true);
+    commit(&engine, false, values("a", 64..128), true);
+    let text = "SELECT ?x WHERE { <http://e/a> <http://e/r> ?x . <http://e/b> <http://e/r> ?x . \
+                <http://e/c> <http://e/r> ?x }";
+    let query = nrese_sparql_syntax::SparqlParser::new()
+        .parse_query(text)
+        .unwrap();
+    for limit in [None, Some(30_000)] {
+        let options = QueryOptions {
+            resources: crate::Resources {
+                memory: nrese_exec::Envelope::new(limit, None),
+                ..crate::Resources::default()
+            },
+            ..QueryOptions::default()
+        };
+        let (lists, snapshot) = (LIST_READS.get(), engine.snapshot());
+        let rows = match crate::evaluate_query(&snapshot, &query, &options) {
+            Ok(QueryResults::Solutions(solutions)) => {
+                solutions.collect::<Result<Vec<_>, _>>().map(|s| s.len())
+            }
+            Ok(_) => unreachable!("a SELECT"),
+            Err(error) => Err(error),
+        };
+        assert!(matches!(rows, Ok(0)), "{limit:?}: {rows:?}");
+        assert!(LIST_READS.get() > lists, "{limit:?}: planning read no list");
+    }
+}
+
+/// Spec: a read over ranges holds its table once: with room to spare, its peak is what the table
+/// takes as it grows row by row.
+///
+/// - Input: 131,072 rows of `?s p ?o` in one range of the objects, two runs of the index, without
+///   a limit.
+/// - Expected: a peak within the smallest limit at which release 1.5.0 answers such a read.
+#[test]
+fn a_range_read_with_room_to_spare_holds_its_table_once() {
+    let engine = loaded(false);
+    commit(&engine, false, (N..131_072).map(numbered), true);
+    let snapshot = engine.snapshot();
+    let options = QueryOptions::default();
+    let ctx = Context::new(&snapshot, &options, None, None);
+    let pattern = scan(&ctx.snapshot, "?s p ?o");
+    let order = pattern.permutation_for(Some(&Variable::new_unchecked("o")));
+    let iris = TermId::kind_range(nrese_engine::TermKind::Iri);
+    let Ok(solutions) = ctx.scan_ranges(&pattern, order, &[iris], None) else {
+        panic!("an unlimited read")
+    };
+    assert_eq!(solutions.table.len(), 131_072);
+    ctx.consumed(solutions);
+    let peak = ctx.memory.peak();
+    assert!(peak <= 2_621_536, "{peak} bytes");
+}
+
+/// Spec: a pattern read over ranges hands its join a table without spare room, where planning
+/// counted its rows.
+///
+/// - Input: 24,576 subjects with the integer 1 and 8,192 with the decimal 1.5 for `p2`, 32,768
+///   others with a value for `q2`, and a commit elsewhere; the join of the two over `?s`, `p2`'s
+///   value at least 0, within 2,250,000 bytes. Two tables of 32,768 rows and the join's own need
+///   2,097,152; with the first grown to 49,152 rows, 2,359,296.
+/// - Expected: no row, as without a limit, and no error.
+#[test]
+fn a_range_read_hands_its_join_a_table_without_spare_room() {
+    let engine = loaded(false);
+    let mut tx = engine.transaction();
+    let iri = |tx: &Transaction<'_>, name: String| {
+        tx.intern(
+            NamedNode::new_unchecked(format!("http://e/{name}"))
+                .as_ref()
+                .into(),
+        )
+    };
+    let number = |tx: &Transaction<'_>, text: &str, kind: &str| {
+        let kind = format!("http://www.w3.org/2001/XMLSchema#{kind}");
+        let kind = NamedNode::new_unchecked(kind);
+        let number = nrese_rdf::Literal::new_typed_literal(text, kind);
+        tx.intern(number.as_ref().into())
+    };
+    let (one, more) = (number(&tx, "1", "integer"), number(&tx, "1.5", "decimal"));
+    let (p, q) = (iri(&tx, "p2".into()), iri(&tx, "q2".into()));
+    for i in 0..65_536 {
+        let subject = iri(&tx, format!("j{i}"));
+        let triple = match i {
+            0..24_576 => EncodedTriple::new(subject, p, one),
+            24_576..32_768 => EncodedTriple::new(subject, p, more),
+            _ => EncodedTriple::new(subject, q, one),
+        };
+        assert!(tx.insert_encoded(triple.in_default_graph()));
+    }
+    tx.commit().unwrap();
+    commit(&engine, false, [elsewhere()], true);
+    let text = "SELECT * WHERE { ?s <http://e/p2> ?o . ?s <http://e/q2> ?z FILTER(?o >= 0) }";
+    let query = nrese_sparql_syntax::SparqlParser::new()
+        .parse_query(text)
+        .unwrap();
+    for limit in [None, Some(2_250_000)] {
+        let options = QueryOptions {
+            resources: crate::Resources {
+                memory: nrese_exec::Envelope::new(limit, None),
+                ..crate::Resources::default()
+            },
+            ..QueryOptions::default()
+        };
+        let rows = match crate::evaluate_query(&engine.snapshot(), &query, &options) {
+            Ok(QueryResults::Solutions(solutions)) => {
+                solutions.collect::<Result<Vec<_>, _>>().map(|s| s.len())
+            }
+            Ok(_) => unreachable!("a SELECT"),
+            Err(error) => Err(error),
+        };
+        assert!(matches!(rows, Ok(0)), "{limit:?}: {rows:?}");
     }
 }

@@ -22,7 +22,7 @@ use serde_json::Value;
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const USAGE: &str =
-    "usage: nrese-count commit|request|rebuild|classify-horn|classify-tableau CALLS";
+    "usage: nrese-count commit|request|lookup|lateral|rebuild|classify-horn|classify-tableau CALLS";
 
 type Outcome<T> = Result<T, String>;
 
@@ -129,31 +129,62 @@ fn commit_with(there: &str, back: &str, calls: u64) -> Outcome<String> {
     Ok(format!("commits={}", 2 * calls))
 }
 
-/// A query of three patterns over a ring of 300 nodes, asked as a client's request is: parsed,
-/// planned, run, its status assessed, its 300 rows written as JSON.
-fn request(calls: u64) -> Outcome<String> {
-    request_over(300, calls)
+/// A query over a ring of nodes, its variables, and its rows as worked out by hand: node numbers.
+struct Question {
+    text: String,
+    variables: &'static [&'static str],
+    rows: Vec<Vec<usize>>,
 }
 
-fn request_over(nodes: usize, calls: u64) -> Outcome<String> {
+/// The question of `case`, over a ring of `nodes`.
+fn question(case: &str, nodes: usize) -> Question {
+    let (n0, knows) = (inputs::node(0), inputs::iri("knows"));
+    let (text, variables, rows): (_, &[_], _) = match case {
+        // Whom node 0 knows, under two conditions that both hold: the next two nodes.
+        "lookup" => (
+            format!("SELECT ?b WHERE {{ {n0} {knows} ?b FILTER(?b != {n0} && isIRI(?b)) }}"),
+            &["b"],
+            vec![vec![1], vec![2]],
+        ),
+        // Whom each known node knows, asked for each known node by itself.
+        "lateral" => (
+            format!("SELECT * WHERE {{ ?a {knows} ?b LATERAL {{ ?b {knows} ?c }} }}"),
+            &["a", "b", "c"],
+            inputs::two_steps(nodes),
+        ),
+        // Three patterns that close a triangle.
+        _ => (
+            format!("SELECT * WHERE {{ ?a {knows} ?b . ?b {knows} ?c . ?c {knows} ?a }}"),
+            &["a", "b", "c"],
+            inputs::triangles(nodes),
+        ),
+    };
+    Question {
+        text,
+        variables,
+        rows,
+    }
+}
+
+/// `question` over a ring of `nodes`, asked as a client's request is: parsed, planned, run, its
+/// status assessed, its rows written as JSON.
+fn ask(nodes: usize, question: &Question, calls: u64) -> Outcome<String> {
     let opened = Opened::new(ReasoningMode::Disabled, &inputs::ring(nodes))?;
-    let knows = inputs::iri("knows");
-    let text = format!("SELECT * WHERE {{ ?a {knows} ?b . ?b {knows} ?c . ?c {knows} ?a }}");
-    let first = opened.payload(&text)?;
-    check_rows(&first, nodes)?;
+    let first = opened.payload(&question.text)?;
+    check_rows(&first, question)?;
     let mut last = Vec::new();
     for _ in 0..calls {
-        last = opened.payload(&text)?;
+        last = opened.payload(&question.text)?;
         if last.len() != first.len() {
             return Err(format!("{} bytes, then {}", first.len(), last.len()));
         }
     }
-    check_rows(&last, nodes)?;
-    Ok(format!("rows={}", nodes))
+    check_rows(&last, question)?;
+    Ok(format!("rows={}", question.rows.len()))
 }
 
-/// Whether `payload` holds exactly the triangles of the ring of `nodes`, each row once.
-fn check_rows(payload: &[u8], nodes: usize) -> Outcome<()> {
+/// Whether `payload` holds exactly the question's rows, each as often as worked out, in any order.
+fn check_rows(payload: &[u8], question: &Question) -> Outcome<()> {
     let answer: Value = serde_json::from_slice(payload).map_err(|e| format!("answer: {e}"))?;
     let rows = answer["results"]["bindings"]
         .as_array()
@@ -162,14 +193,20 @@ fn check_rows(payload: &[u8], nodes: usize) -> Outcome<()> {
         let value = row[name]["value"].as_str().unwrap_or_default();
         format!("<{value}>")
     };
-    let mut found: Vec<[String; 3]> = rows
+    let mut found: Vec<Vec<String>> = rows
         .iter()
-        .map(|row| ["a", "b", "c"].map(|name| term(row, name)))
+        .map(|row| question.variables.iter().map(|v| term(row, v)).collect())
+        .collect();
+    let mut expected: Vec<Vec<String>> = question
+        .rows
+        .iter()
+        .map(|row| row.iter().map(|&n| inputs::node(n)).collect())
         .collect();
     found.sort();
-    match found == inputs::triangles(nodes) {
+    expected.sort();
+    match found == expected {
         true => Ok(()),
-        false => Err(format!("{} rows, not the ring's triangles", found.len())),
+        false => Err(format!("{} rows, not the ones worked out", found.len())),
     }
 }
 
@@ -247,7 +284,7 @@ fn run(args: &[String]) -> Outcome<String> {
     let calls = calls.parse().map_err(|_| USAGE.to_owned())?;
     match case.as_str() {
         "commit" => commit(calls),
-        "request" => request(calls),
+        "request" | "lookup" | "lateral" => ask(300, &question(case, 300), calls),
         "rebuild" => rebuild(calls),
         "classify-horn" => classify(&inputs::horn(1500), HORN, calls),
         "classify-tableau" => classify(&inputs::numbers(24, 100), TABLEAU, calls),
