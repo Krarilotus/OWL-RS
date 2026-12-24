@@ -1,4 +1,4 @@
-"""The one list of seeded tests (scripts/lib/fuzz-targets.txt), which the push tier's seeds step, the
+"""The one list of seeded tests (scripts/lib/fuzz-targets.txt), which the seeds steps of push, quick and the nightly, the
 fuzz campaign and the seed sweep read.
 
 Spec (the seeds list, the master's form of 2 Dec 2026 and his ruling of 11:47): the list and the code
