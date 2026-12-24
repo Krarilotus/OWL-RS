@@ -82,12 +82,13 @@ class Report(unittest.TestCase):
         # What a counted run answers, where it isn't "rows 7".
         self.runs, self.said_by = 5, {}
         self.pair, self.sums = "a" * 40 + " " + "b" * 40, "1" * 64 + "  before\n" + "2" * 64 + "  after"
+        self.lab = "d" * 40
         self.lab_sums, self.features, self.crates = "3" * 64 + "  lab-before\n" + "4" * 64 + "  lab-after", ("one\ntwo", "two\nthree"), "all"
 
     def write(self):
         counts = ["\t".join(map(str, (side, name, calls, run, 1_000_000 + calls * each, 0, self.said_by.get((side, name, calls), "rows 7"))))
                   for (side, name), each in self.calls.items() for calls in (100, 200) for run in range(1, self.runs + 1)]
-        for name, text in {"pair.txt": self.pair, "sha256.txt": self.sums, "host.txt": "host h", "tools-after.txt": "release: 1", "tool.txt": "c" * 40,
+        for name, text in {"pair.txt": self.pair, "sha256.txt": self.sums, "host.txt": "host h", "tools-after.txt": "release: 1", "tool.txt": "c" * 40 + "\n" + self.lab,
                            "plan.json": json.dumps({"runs": self.runs, "release": {"name": "v0", "commit": "a" * 40}, "crates": self.crates, "of": 9, "rows": self.rows}),
                            "lab-sha256.txt": self.lab_sums, "lab-features-before.txt": self.features[0], "lab-features-after.txt": self.features[1], "asked.json": json.dumps(self.asked), "counts.tsv": "\n".join(counts), "complete": ""}.items():
             (self.out / name).write_text(text + "\n", encoding="utf-8")
@@ -127,11 +128,18 @@ class Report(unittest.TestCase):
         first = [line for line in night.table(self.said).splitlines() if line.startswith("| ")][1]
         self.assertTrue(first.startswith("| other | fewer | -10.00 % | **+12.50 %** |"), first)
         self.assertIn("1 counted more than their bound", night.table(self.said).splitlines()[0])
-        # Another query, or another answer of the head's: not the same row any more. Another release: not one row.
-        self.rows["other"] = {**self.rows["other"], "query": "s/other"}
+        self.assertNotIn("another perf lab", night.table(self.said))
+        # Another query, an expected answer of another one's, or another answer of the head's: not the same row any more.
+        # Another release: not one row. Another lab: the rows stand, and the table says so.
+        self.rows["other"], self.rows["fits"] = {**self.rows["other"], "query": "s/other"}, self.rows["star"]
+        self.rows["later"], self.asked["later"] = {**self.rows["star"], "value": "2"}, {side: {**self.asked["star"][side], "value": "2"} for side in night.SIDES}
+        self.calls |= {(side, name): 1000 for side in night.SIDES for name in ("later", "fits")}
         self.said_by = {(side, "after", 200): "rows 8" for side in night.SIDES}
+        last["rows"].append({**next(row for row in last["rows"] if row["row"] == "star"), "row": "later"})
+        self.lab = "e" * 40
         rows = self.report(last=last)
-        self.assertFalse("since" in rows["other"] or "since" in rows["after"])
+        self.assertFalse(any("since" in rows[name] for name in ("other", "later", "after")))
+        self.assertIn("another perf lab", night.table(self.said))
         self.assertIn("since", rows["star"])
         self.assertFalse(any("since" in row for row in self.report(last={**last, "pair": "ccccccccc to bbbbbbbbb"}).values()))
 
