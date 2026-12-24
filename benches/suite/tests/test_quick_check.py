@@ -199,6 +199,7 @@ case "$*" in
   *"${EMPTY:-no empty selection}"*|*"${EMPTY_AT_END:-no empty selection}")
     case "$NRESE_NO_TESTS $*" in none-there*|*--no-tests=pass*) ;; *) exit 4 ;; esac ;;
   test*|"nextest run"*) echo "TESTS RUN: 5 (2 left out)" ;;
+  doc*) [ "$CARGO_BUILD_WARNINGS" = deny ] || exit 101 ;;  # rustdoc's findings are warnings: not denied, they pass
 esac
 exit 0
 """
@@ -337,7 +338,7 @@ class QuickTier(unittest.TestCase):
                            ("crates/nrese-exec/src/region.rs", "doc tests (nrese-exec)"),
                            ("crates/nrese-store/examples/perf_lab/views.rs", OVER_RELEASE),
                            ("benches/count/src/main.rs", OVER_RELEASE), ("benches/count/Cargo.toml", OVER_RELEASE),
-                           ("benches/count/night.toml", OVER_RELEASE), ("rust-toolchain.toml", OVER_RELEASE),
+                           ("benches/count/night.toml", OVER_RELEASE), (".cargo/config.toml", OVER_RELEASE),
                            ("scripts/lib/over-release.sh", OVER_RELEASE)):
             for mode in ("quick", "push"):
                 with self.subTest(file=file, mode=mode):
@@ -349,10 +350,10 @@ class QuickTier(unittest.TestCase):
 
     def test_only_the_counting_programs_own_files_have_them_checked_over_the_release(self):
         # Spec (24 Dec 2026: the perf lab no longer built over v1.5.0, and only a count found it): the release's
-        # crates never change, so only the programs' own files can break that build, which costs a minute: no
+        # crates and toolchain never change, so only the programs' own files can break that build: no
         # crate's sources, no other example, no page or report of the count. Where it fails, so does the tier.
         for file in (*ALPHA, "crates/nrese-store/src/lib.rs", "crates/nrese-store/examples/restart.rs",
-                     "benches/count/README.md", "benches/count/report.py"):
+                     "benches/count/README.md", "benches/count/report.py", "rust-toolchain.toml"):
             for mode in ("quick", "push"):
                 with self.subTest(file=file, mode=mode):
                     self.assertNotIn(OVER_RELEASE, self.tier(mode, [file])[1], "SPEC over-release-when")

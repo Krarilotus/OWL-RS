@@ -659,9 +659,9 @@ side_steps() {
     step "counting programs over the release" bash scripts/lib/over-release.sh
   fi
 }
-# What can break the counting programs' build over the release: their own files, the release they name and the
-# toolchain. Never a crate's: the release's are its own.
-OVER_RELEASE='^(crates/nrese-store/examples/perf_lab/|benches/count/(src/|Cargo\.toml$|night\.toml$)|rust-toolchain(\.toml)?$|scripts/lib/over-release\.sh$)'
+# What can break the counting programs' build over the release: their own files, the release they name and this
+# tree's build settings, which the count lays over it. Never a crate's or the toolchain's: the release has its own.
+OVER_RELEASE='^(crates/nrese-store/examples/perf_lab/|benches/count/(src/|Cargo\.toml$|night\.toml$)|\.cargo/|scripts/lib/over-release\.sh$)'
 # The suite contracts of the given module names, the crate scan (crate_scan) its own step: every
 # contract when none is given, none for `none` (benches/suite/tests/contracts.py select's answers).
 suite_contracts() {
