@@ -326,7 +326,7 @@ impl Patterns {
         let mut reserved = Reservation::new(Arc::clone(&self.budget));
         let most = ceiling(build::PROGRAM);
         let large = built > build::SHORT
-            || self.budget.remaining() / 16 >= most && reserved.charge_unrecorded(most).is_ok();
+            || self.budget.remaining() / 16 >= most && reserved.charge(most).is_ok();
         let mut program = if large { build::PROGRAM } else { build::SMALL };
         let mut forget = || forget_unused(&mut known);
         let compiled = loop {
