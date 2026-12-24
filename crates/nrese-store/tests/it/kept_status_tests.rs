@@ -95,8 +95,8 @@ fn a_commit_changes_what_the_next_query_is_told() {
         ("INSERT", HEADER, &[]),
         ("DELETE", HEADER, &[IMPORT]),
         ("DELETE", UNREAD, &[]),
-        ("INSERT", ":a owl:sameAs :b .", &[EQUAL]),
-        ("DELETE", ":a owl:sameAs :b .", &[]),
+        ("INSERT", ":b owl:sameAs :e .", &[EQUAL]),
+        ("DELETE", ":b owl:sameAs :e .", &[]),
         ("INSERT", SECOND, &[EQUAL]),
         ("DELETE", SECOND, &[]),
         ("INSERT", term, &[TRIPLE]),
@@ -190,26 +190,31 @@ fn a_transaction_is_told_of_its_own_state() {
 }
 
 /// A graph the reader can't read holds what a reader of every graph is told of: neither takes
-/// the other's answer, whichever reads first.
+/// the other's answer, whichever reads first. A reader who sees every inference may read the
+/// version's own snapshot; with the rewriting on they are told no reasons, so it is off.
 #[test]
 fn a_reader_of_some_graphs_is_told_of_theirs_alone() {
-    let some = ReadScope::Graphs(Arc::new(GraphAccess {
-        patterns: GraphPatterns {
-            default_graph: true,
-            ..GraphPatterns::default()
-        },
-        inferred: true,
-        inferred_by_support: true,
-        ..GraphAccess::default()
-    }));
+    let term = ":u :says <<( :s :age 7 )>> .";
     let mut wrong = Vec::new();
-    for (hidden, reason) in [
-        (UNREAD, IMPORT),
-        (SECOND, EQUAL),
-        (":u :says <<( :s :age 7 )>> .", TRIPLE),
+    for (inferred_by_support, rewriting, hidden, reason) in [
+        (true, QlRewritingMode::On, UNREAD, IMPORT),
+        (true, QlRewritingMode::On, SECOND, EQUAL),
+        (true, QlRewritingMode::On, term, TRIPLE),
+        (false, QlRewritingMode::Off, UNREAD, IMPORT),
+        (false, QlRewritingMode::Off, term, TRIPLE),
     ] {
+        let some = ReadScope::Graphs(Arc::new(GraphAccess {
+            patterns: GraphPatterns {
+                default_graph: true,
+                ..GraphPatterns::default()
+            },
+            inferred: true,
+            inferred_by_support,
+            ..GraphAccess::default()
+        }));
         for some_first in [true, false] {
             let pipeline = pipeline();
+            pipeline.store().set_ql_rewriting(rewriting);
             insert(&pipeline, &format!("GRAPH :secret {{ {hidden} }}")).expect("hidden");
             let mut readers = [
                 ("some graphs", &some, &[][..]),
@@ -219,7 +224,10 @@ fn a_reader_of_some_graphs_is_told_of_theirs_alone() {
                 readers.reverse();
             }
             for (reader, scope, reasons) in readers {
-                let case = format!("{hidden}, some graphs first: {some_first}, {reader}");
+                let case = format!(
+                    "{hidden}, by support: {inferred_by_support}, some graphs first: {some_first}, \
+                     {reader}"
+                );
                 check(pipeline.store(), scope, &case, reasons, &mut wrong);
             }
         }
