@@ -20,7 +20,7 @@
 # wt/target at the cache's root) can match it: quick/ is swept by quick alone, under its lock.
 # A second quick check beside it runs in quick-2/, the same again (its build up to 40 GB): the fleet, which
 # knows no locks, sees one that waits use nothing, and so sent seven to one host, six to wait (24 Dec 2026). Where
-# the disk hasn't room to make it, or both run, a check waits for quick/.
+# the disk hasn't room for it, or both run, a check waits for quick/.
 #
 # NRESE_GATE_BORROW (its submitter's, scripts/lib/fleet-gate.sh): a push gate or a quick check that finds
 # its own directory's lock taken runs in the other's if that is free, all it writes there, and its record
@@ -69,10 +69,10 @@ home=$cache tag=gate other=$cache/quick other_tag=quick lane=
 mkdir -p "$home"
 exec 9> "$home/lock"
 if ! flock -n 9; then
-  # Room for its build and the 20 GB that builds leave free (cargo-guarded.sh); made once, it is only used again.
-  if [ "$mode" = quick ] && { [ -d "$cache/quick-2" ] || [ "$(df -Pk "$cache" | awk 'NR == 2 { print int($4 / 1048576) }')" -ge 60 ]; } \
-      && mkdir -p "$cache/quick-2" && exec 7> "$cache/quick-2/lock" && flock -n 7; then
-    home=$cache/quick-2  # its lock held, on 7, until the job ends
+  # Room for its build and the 20 GB that builds leave free (cargo-guarded.sh).
+  if [ "$mode" = quick ] && [ "$(df -Pk "$cache" | awk 'NR == 2 { print int($4 / 1048576) }')" -ge 60 ] \
+      && mkdir -p "$cache/quick-2" && exec 6> "$cache/quick-2/lock" && flock -n 6; then
+    home=$cache/quick-2  # its lock held, on 6, until the job ends (7 is the tools' below)
     echo "another quick check runs on this host: this one runs in $home"
   elif [ -n "${NRESE_GATE_BORROW:-}" ] && [ "$mode" != nightly ] && mkdir -p "$other" \
       && exec 8> "$other/lock" && flock -n 8; then
@@ -222,7 +222,7 @@ mkdir -p "$CARGO_TARGET_DIR" && echo "$EPOCHSECONDS" > "$CARGO_TARGET_DIR/.last-
 # (wt/target) is a target too. This mode's entries only (push's at the root,
 # quick's in quick/), under its lock; the whole cache counts against the budget.
 sweep() {
-  python3 - "$cache" "$home" "${NRESE_HOST_CACHE_GB:-100}" "$CARGO_TARGET_DIR" << 'EOF'
+  python3 - "$cache" "$home" "${NRESE_HOST_CACHE_GB:-140}" "$CARGO_TARGET_DIR" << 'EOF'
 import glob, os, shutil, sys, time
 cache, home, budget, now = sys.argv[1], sys.argv[2], float(sys.argv[3]) * 2**30, time.time()
 def size(path):

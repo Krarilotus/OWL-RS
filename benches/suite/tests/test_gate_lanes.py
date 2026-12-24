@@ -112,6 +112,8 @@ class Lanes(quick.GateHost):
     def setUp(self):
         super().setUp()
         self.lanes = {"quick-2": self.cache / "quick-2", "quick": self.cache / "quick", "push": self.cache}
+        (self.stubs / "df").write_text('#!/bin/sh\nprintf "head\\n/dev/x 1 1 %s 1%% /\\n" $((${FREE_GB:-500} * 1048576))\n')
+        (self.stubs / "df").chmod(0o755)
         (self.stubs / "rustup").write_text(  # HOLD_SETUP: a gate held while it readies its tools, until killed
             '#!/bin/sh\n[ -n "${HOLD_SETUP:-}" ] || exit 0\n: > "$HOLD_SETUP"\nexec sleep 30\n')
         cargo = (self.stubs / "cargo").read_text()
@@ -186,20 +188,26 @@ class Lanes(quick.GateHost):
                 for release in releases:
                     release()
 
-    def test_the_second_quick_lane_is_made_only_where_the_disk_has_room(self):
+    def test_a_check_in_the_second_quick_lane_keeps_it_to_its_end(self):
+        # Spec (24 Dec 2026, a reader: its lock went when the tools' was taken, and a third check changed the tree under
+        # it): while a check works there no other gets that lane's lock; once it has ended, one does.
+        self.locked(self.lanes["quick"] / "lock")
+        second = self.gate("second", "quick", hold=True)
+        probe = ["flock", "-n", str(self.lanes["quick-2"] / "lock"), "true"]
+        during = subprocess.run(probe).returncode
+        (self.root / "second-hold.go").touch()
+        self.assertEqual((self.ended(second), self.ran("second", "quick")[0]), (0, "quick-2"), self.log())
+        self.assertEqual((during, subprocess.run(probe).returncode), (1, 0), "SPEC second-lane-held")
+
+    def test_the_second_quick_lane_is_used_only_where_the_disk_has_room(self):
         # Spec (24 Dec 2026): its build grows to 40 GB and a build refuses to run with less than 20 GB free. With less
-        # than 60 a check waits for the first lane and makes no second; one that is there already is used.
-        (self.stubs / "df").write_text('#!/bin/sh\nprintf "head\\n/dev/x 1 1 %s 1%% /\\n" $((FREE_GB * 1048576))\n')
-        (self.stubs / "df").chmod(0o755)
+        # than 60 a check waits for the first lane, a second there or not; with 60 it makes one where none is.
         release, _ = self.locked(self.lanes["quick"] / "lock")
-        shutil.rmtree(self.lanes["quick-2"])
         waits = self.gate("low", "quick", FREE_GB="59")
         self.assertIsNone(self.ended(waits, 2), f"SPEC lane-room\n{self.log()}")
-        self.assertFalse(self.lanes["quick-2"].exists(), "SPEC lane-room")
-        self.lanes["quick-2"].mkdir()
-        shutil.copytree(self.cache / f"py-{self.empty[:12]}", self.lanes["quick-2"] / f"py-{self.empty[:12]}")
-        self.assertEqual(self.ended(self.gate("there", "quick", FREE_GB="25")), 0, self.log())
-        self.assertEqual(self.ran("there", "quick")[0], "quick-2", "SPEC lane-room")
+        shutil.rmtree(self.lanes["quick-2"])
+        self.gate("room", "quick", FREE_GB="60")
+        self.assertTrue(self.appeared(self.lanes["quick-2"] / "lock"), f"SPEC lane-room\n{self.log()}")
         release()
         self.assertEqual(self.ended(waits), 0)
         self.assertEqual(self.ran("low", "quick")[0], "quick", "SPEC lane-room")
