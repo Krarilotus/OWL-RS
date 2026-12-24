@@ -695,8 +695,15 @@ fn load_and_settle(
         let Some(program) = program else {
             return Ok(());
         };
-        let report = rebuilding(store, || store.rematerialise(program))
-            .context("reasoning after the bulk load failed")?;
+        let report = rebuilding(store, || store.rematerialise(program)).with_context(|| {
+            match load_effect.revision() {
+                Some(revision) => format!(
+                    "the load completed at published revision {revision}. Don't load it again.{} Rebuilding the inferences failed",
+                    progress.repaired_note()
+                ),
+                None => "reasoning after the bulk load failed".to_owned(),
+            }
+        })?;
         let publication = store.publication_report();
         use nrese_store::ConsistencyStatus::{Inconsistent, NotAssessed, Undecided};
         if let Inconsistent { violations } = publication.claim.consistency() {
