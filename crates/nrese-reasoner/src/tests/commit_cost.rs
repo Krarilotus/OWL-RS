@@ -93,6 +93,10 @@ fn commit(
         .copied()
         .filter(|t| after.binary_search(t).is_err())
         .collect();
+    // What the update is told is new to the state: neither asserted nor inferred before.
+    let inserted: Vec<Triple> = (inserted.iter().copied())
+        .filter(|t| before.binary_search(t).is_err())
+        .collect();
     let base = MemoryBase::new(&after, &stack);
     let policy = Policy {
         force: Some(Plan::Dred),
@@ -101,7 +105,7 @@ fn commit(
     let reads = get(Site::PartnerRead);
     let result = update_with(
         &base,
-        inserted,
+        &inserted,
         deleted,
         compiled,
         None,
@@ -307,7 +311,7 @@ fn a_delete_reads_only_its_own_part_of_a_transitive_property() {
 #[test]
 fn edges_deleted_and_inserted_at_once_keep_a_transitive_property_closed() {
     let mut next = rng(0x5ec1_05ed);
-    let mut lost = 0;
+    let mut both = 0;
     for case in 0..test_cases(300, 5000) {
         let mut vocabulary = LocalVocabulary::default();
         let edge = |next: &mut dyn FnMut(usize) -> usize| {
@@ -329,6 +333,7 @@ fn edges_deleted_and_inserted_at_once_keep_a_transitive_property_closed() {
             facts
         };
         let (asserted, added, removed) = (facts(&edges), facts(&inserted), facts(&deleted));
+        let (_, before, _) = commit(&mut vocabulary, Some(TRANSITIVE), &asserted, &[], &[]);
         let (maintained, expected, _) = commit(
             &mut vocabulary,
             Some(TRANSITIVE),
@@ -336,11 +341,47 @@ fn edges_deleted_and_inserted_at_once_keep_a_transitive_property_closed() {
             &added,
             &removed,
         );
-        lost += usize::from(!expected.is_empty());
+        let lost = |t: &Triple| expected.binary_search(t).is_err() && !added.contains(t);
+        both += usize::from(!added.is_empty() && before.iter().any(lost));
         assert_eq!(
             maintained, expected,
             "case {case}: {edges:?} without {deleted:?}, with {inserted:?}"
         );
     }
-    assert!(lost > 100, "cases with inferred pairs left: {lost}");
+    assert!(both > 50, "cases that lose pairs and gain an edge: {both}");
+}
+
+/// Two changes a random draw may miss, under OWL 2 RL. An edge inserted beside a deleted one,
+/// behind a node that lost nothing. And a deleted declaration that a class below
+/// `owl:TransitiveProperty` still gives, where the edge that closes the new pair is derived
+/// only once the property is transitive again.
+#[test]
+fn an_edge_beside_a_deleted_one_closes_a_transitive_property() {
+    for (asserted, deleted, inserted, expected) in [
+        (
+            "ex:p rdf:type owl:TransitiveProperty\nex:u ex:p ex:a\nex:c ex:p ex:d\nex:d ex:p ex:e",
+            "ex:c ex:p ex:d",
+            "ex:a ex:p ex:b",
+            "ex:u ex:p ex:b",
+        ),
+        (
+            "ex:p rdf:type owl:TransitiveProperty\nex:p rdf:type ex:S
+             ex:S rdfs:subClassOf owl:TransitiveProperty\nex:q rdfs:subPropertyOf ex:p
+             ex:a ex:p ex:b",
+            "ex:p rdf:type owl:TransitiveProperty\nex:a ex:p ex:b",
+            "ex:x ex:p ex:a\nex:a ex:q ex:b",
+            "ex:x ex:p ex:b",
+        ),
+    ] {
+        let mut vocabulary = LocalVocabulary::default();
+        let mut asserted = load(&mut vocabulary, asserted);
+        asserted.sort_unstable();
+        let deleted = load(&mut vocabulary, deleted);
+        let inserted = load(&mut vocabulary, inserted);
+        let pair = load(&mut vocabulary, expected)[0];
+        let (maintained, rebuilt, _) =
+            commit(&mut vocabulary, None, &asserted, &inserted, &deleted);
+        assert!(rebuilt.binary_search(&pair).is_ok(), "rebuilt: {expected}");
+        assert_eq!(maintained, rebuilt, "{expected}");
+    }
 }
