@@ -341,100 +341,135 @@ fn other_empty_list_rules_keep_their_answers() {
     });
 }
 
-/// The number of reasons in a read of `:x :p ?o` that name `:C`'s key as one without a
-/// property, and whether the read is told `complete`.
-fn told_of_the_key(store: &StoreService, scope: ReadScope) -> (usize, bool) {
+/// The reasons in a read of `:x :p ?o` that name a key without a property, and whether the
+/// read is told `complete`.
+fn told_of_a_key(store: &StoreService, scope: ReadScope) -> (Vec<String>, bool) {
     let query = format!("{PREFIXES}SELECT ?o {{ :x :p ?o }}");
     let result = store.execute_query(&SparqlQueryRequest::new(query, scope));
     let status = result.expect("read").completeness.expect("a status");
-    let key = "a key without a property: <http://example.com/C>";
-    let named = status.reasons.iter().filter(|r| r.text.contains(key));
-    (named.count(), status.complete)
+    let texts = status.reasons.iter().map(|r| r.text.clone());
+    let named = texts.filter(|t| t.contains("a key without a property"));
+    (named.collect(), status.complete)
 }
 
-/// Spec: a key has at least one property (OWL 2 Structural Specification §9.5), so the
-/// `owl2-rl` rules read one without as no axiom. Every answer over their closure says so once,
-/// naming the key's class: by a commit and after a rebuild, the list written as `rdf:nil` or
-/// equal to it. With the OWL 2 QL rewriting on, whose report names what OWL 2 leaves out, no
-/// answer is `complete`, and the key written as `rdf:nil` is named once too. A key with a
-/// property isn't named.
+/// Spec: a key has at least one property (OWL 2 Structural Specification §9.5). An answer over
+/// the plain `owl2-rl` closure says once that the data holds one without, naming its class: by
+/// a commit and after a rebuild, the list written as `rdf:nil` or equal to it. With the OWL 2
+/// QL rewriting on, whose report names what OWL 2 leaves out, no answer is `complete`, and the
+/// key written as `rdf:nil` is named once too. A key with a property isn't named; neither is
+/// any under `owl2-ql` or `rdfs`, which have no keys.
 #[test]
-fn an_owl2_rl_answer_names_a_key_without_a_property() {
-    let mode = ReasoningMode::Owl2Rl;
-    let mut wrong = Vec::new();
+fn an_answer_over_the_owl2_rl_closure_names_a_key_without_a_property() {
+    use QlRewritingMode::{Off, On};
+    let (rl, nil) = (ReasoningMode::Owl2Rl, ":C owl:hasKey rdf:nil .");
+    let equal = ":C owl:hasKey :l . :l owl:sameAs rdf:nil .";
+    let mut cases = vec![
+        ("representatives", ReasoningMode::Owl2Ql, Off, nil, 0),
+        ("representatives", ReasoningMode::Rdfs, Off, nil, 0),
+    ];
     for equality in ["representatives", "replicate", "compact"] {
-        for ql_rewriting in [QlRewritingMode::On, QlRewritingMode::Off] {
-            for (key, named) in [
-                (":C owl:hasKey rdf:nil .", true),
-                (":C owl:hasKey :l . :l owl:sameAs rdf:nil .", true),
-                (":C owl:hasKey ( :k ) .", false),
-            ] {
-                for rebuilt in [false, true] {
-                    let store = StoreService::new(StoreConfig {
-                        ql_rewriting,
-                        ..config(equality, in_memory_store_config())
-                    });
-                    let writer = pipeline(store.expect("store"), mode);
-                    let data = format!("{key} :x a :C ; :p :v .");
-                    if rebuilt {
-                        load_past_the_pipeline(writer.store(), &format!("{PREFIXES}{data}"));
-                        rebuild(writer.store(), mode).expect("rebuilt");
-                    } else {
-                        insert(&writer, &data).expect("committed");
-                    }
-                    let (times, complete) = told_of_the_key(writer.store(), ReadScope::All);
-                    let by_report = ql_rewriting == QlRewritingMode::On && key.contains(":l");
-                    let told = usize::from(named && !by_report);
-                    if times != told || (named && complete) {
-                        wrong.push(format!(
-                            "{equality}, {ql_rewriting:?}, {key} rebuilt {rebuilt}: named {times} \
-                             times, complete {complete}"
-                        ));
-                    }
-                }
+        cases.extend([
+            (equality, rl, Off, nil, 1),
+            (equality, rl, Off, equal, 1),
+            (equality, rl, Off, ":C owl:hasKey ( :k ) .", 0),
+            (equality, rl, On, nil, 1),
+            (equality, rl, On, equal, 0),
+        ]);
+    }
+    let mut wrong = Vec::new();
+    for (equality, mode, ql_rewriting, key, times) in cases {
+        for rebuilt in [false, true] {
+            let store = StoreService::new(StoreConfig {
+                ql_rewriting,
+                ..config(equality, in_memory_store_config())
+            });
+            let writer = pipeline(store.expect("store"), mode);
+            let data = format!("{key} :x a :C ; :p :v .");
+            if rebuilt {
+                load_past_the_pipeline(writer.store(), &format!("{PREFIXES}{data}"));
+                rebuild(writer.store(), mode).expect("rebuilt");
+            } else {
+                insert(&writer, &data).expect("committed");
+            }
+            let (named, complete) = told_of_a_key(writer.store(), ReadScope::All);
+            let class = "a key without a property: <http://example.com/C>";
+            if named.len() != times
+                || named.iter().any(|t| !t.contains(class))
+                || (mode == rl && !key.contains(":k") && complete)
+            {
+                wrong.push(format!(
+                    "{equality}, {mode:?}, {ql_rewriting:?}, {key} rebuilt {rebuilt}: {named:?}, \
+                     complete {complete}"
+                ));
             }
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// Spec: a reader of some graphs is told of a key without a property only where a graph they
-/// read states it as it is, whether they see every inference or those their graphs support: an
-/// inferred one may rest on a graph they can't read. A reader of every graph always is.
+/// Spec (docs/spec/reasoning-semantics.md, "Graph scope"): what a reader of some graphs is told
+/// depends on the graphs they read alone, whether they see every inference or those their
+/// graphs support. They are told of a key a graph they read states with `rdf:nil`; of several,
+/// the class whose name sorts first, whatever the store met first. A list equal to `rdf:nil`
+/// is told to a reader of every graph alone: the equality may stand in a graph they can't
+/// read. (By support such a list is one the rules can't build, told `not-certified`.)
 #[test]
-fn a_reader_of_some_graphs_is_told_of_their_own_keys_alone() {
+fn a_reader_of_some_graphs_is_told_of_the_keys_their_graphs_state() {
+    let two = "GRAPH :open { :A owl:hasKey rdf:nil . :B owl:hasKey rdf:nil }";
+    let (a, c) = ("<http://example.com/A>", "<http://example.com/C>");
+    let unnamed = "an unnamed class";
+    // The commits, the class named to a reader of every graph, and to one of some graphs.
+    let cases: [(&[&str], &str, Option<&str>); 7] = [
+        (&["GRAPH :open { :C owl:hasKey rdf:nil }"], c, Some(c)),
+        (&["GRAPH :hidden { :C owl:hasKey rdf:nil }"], c, None),
+        (
+            &["GRAPH :open { :C owl:hasKey :l . :l owl:sameAs rdf:nil }"],
+            c,
+            None,
+        ),
+        (
+            &["GRAPH :open { :C owl:hasKey :l } GRAPH :hidden { :l owl:sameAs rdf:nil }"],
+            c,
+            None,
+        ),
+        (&[two], a, Some(a)),
+        (&["GRAPH :hidden { :B :seen :g }", two], a, Some(a)),
+        (
+            &["GRAPH :open { [] owl:hasKey rdf:nil }"],
+            unnamed,
+            Some(unnamed),
+        ),
+    ];
     let mut wrong = Vec::new();
-    for graph in ["open", "hidden"] {
-        for key in [
-            ":C owl:hasKey rdf:nil .",
-            ":C owl:hasKey :l . :l owl:sameAs rdf:nil .",
-        ] {
-            let store = StoreService::new(in_memory_store_config()).expect("store");
-            let writer = pipeline(store, ReasoningMode::Owl2Rl);
-            let data = format!(":x a :C ; :p :v . GRAPH :{graph} {{ {key} }}");
-            insert(&writer, &data).expect("committed");
-            let some = |inferred_by_support| {
-                ReadScope::Graphs(Arc::new(GraphAccess {
-                    patterns: GraphPatterns {
-                        graphs: vec!["http://example.com/open".to_owned()],
-                        default_graph: true,
-                        ..GraphPatterns::default()
-                    },
-                    inferred: true,
-                    inferred_by_support,
-                    ..GraphAccess::default()
-                }))
+    for (commits, every, some) in cases {
+        let store = StoreService::new(in_memory_store_config()).expect("store");
+        let writer = pipeline(store, ReasoningMode::Owl2Rl);
+        for data in commits.iter().chain(&[":x a :C ; :p :v ."]) {
+            insert(&writer, data).expect("committed");
+        }
+        let reader = |inferred_by_support| {
+            ReadScope::Graphs(Arc::new(GraphAccess {
+                patterns: GraphPatterns {
+                    graphs: vec!["http://example.com/open".to_owned()],
+                    default_graph: true,
+                    ..GraphPatterns::default()
+                },
+                inferred: true,
+                inferred_by_support,
+                ..GraphAccess::default()
+            }))
+        };
+        let mut readers = vec![(ReadScope::All, Some(every)), (reader(false), some)];
+        if !commits.iter().any(|data| data.contains(":l")) {
+            readers.push((reader(true), some));
+        }
+        for (scope, class) in readers {
+            let text = |class| {
+                format!("the data holds a key without a property: {class}; OWL 2 has no such key")
             };
-            let stated = graph == "open" && key.contains("hasKey rdf:nil");
-            for (reader, scope, told) in [
-                ("every graph", ReadScope::All, true),
-                ("by support", some(true), stated),
-                ("every inference", some(false), stated),
-            ] {
-                let (times, _) = told_of_the_key(writer.store(), scope);
-                if times != usize::from(told) {
-                    wrong.push(format!("{key} in :{graph}, {reader}: named {times} times"));
-                }
+            let (named, _) = told_of_a_key(writer.store(), scope.clone());
+            if named != Vec::from_iter(class.map(text)) {
+                wrong.push(format!("{commits:?}, {scope:?}: {named:?}"));
             }
         }
     }
