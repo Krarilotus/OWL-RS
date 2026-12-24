@@ -868,7 +868,7 @@ def ensure_data(spec: str) -> dict:
         return {}
     if spec.startswith("concat:"):
         target = data_file(spec)
-        parts = " ".join(data_file(part) for part in spec[len("concat:"):].split("+"))
+        parts = " ".join(f"'{data_file(part)}'" for part in spec[len("concat:"):].split("+"))
         if OPTIONS["prepared"]:
             if files(f"test -s {target}").returncode != 0:
                 raise RuntimeError(f"missing input: {spec} was not prepared (fast.py prepare)")
@@ -884,11 +884,11 @@ def ensure_data(spec: str) -> dict:
         # restored). A failed making leaves nothing beside it (a TARGET.* there is a sidecar).
         part = f"{target}.{ns.name('part', ROOT)}"
         with ns.lock(FAST_LOCK):
-            done = files(f"set -e; trap 'rm -f {part} {part}.parts' EXIT; for p in {parts}; do test -f \"$p\"; done\n"
+            done = files(f"set -e; trap \"rm -f '{part}' '{part}.parts'\" EXIT; for p in {parts}; do test -f \"$p\"; done\n"
                          f"sums=$(sha256sum {parts} | cut -d' ' -f1)\n"
-                         f"[ -s {target} ] && [ \"$sums\" = \"$(cat {target}.parts 2>/dev/null)\" ] && exit 0\n"
-                         f"cat {parts} > {part}; printf '%s\\n' \"$sums\" > {part}.parts\n"
-                         f"rm -f {target}.parts; mv -f {part} {target}; mv -f {part}.parts {target}.parts")
+                         f"[ -s '{target}' ] && [ \"$sums\" = \"$(cat '{target}.parts' 2>/dev/null)\" ] && exit 0\n"
+                         f"cat {parts} > '{part}'; printf '%s\\n' \"$sums\" > '{part}.parts'\n"
+                         f"rm -f '{target}.parts'; mv -f '{part}' '{target}'; mv -f '{part}.parts' '{target}.parts'")
         if done.returncode != 0:
             raise RuntimeError(f"missing input: {spec} wasn't made from its parts: {done.stderr.strip()[-200:]}")
         return {}
@@ -911,11 +911,12 @@ def ensure_data(spec: str) -> dict:
         print(f"  generating {path}", flush=True)
         folder, name = path.rsplit("/", 1)
         stage = f"{folder}/.{ns.name('gen', ROOT)}"
-        script = (f"rm -rf {stage} && mkdir -p {stage} && /target/release/examples/perf_lab generate {kind} "
-                  f"{stage}/{name} {' '.join(params)} > {stage}/{name}.expect.json"
-                  f" && for f in {stage}/{name}.*; do case $f in *.expect.json) ;; *) mv -f $f {folder}/ ;; esac; done"
-                  f" && mv -f {stage}/{name} {path} && mv -f {stage}/{name}.expect.json {path}.expect.json"
-                  f" && rm -rf {stage} && cat {path}.expect.json")
+        # Every path quoted: natively they are the data folder's, which can hold a space.
+        script = (f"rm -rf '{stage}' && mkdir -p '{stage}' && /target/release/examples/perf_lab generate {kind} "
+                  f"'{stage}/{name}' {' '.join(params)} > '{stage}/{name}.expect.json'"
+                  f" && for f in '{stage}/{name}.'*; do case $f in *.expect.json) ;; *) mv -f \"$f\" '{folder}/' ;; esac; done"
+                  f" && mv -f '{stage}/{name}' '{path}' && mv -f '{stage}/{name}.expect.json' '{path}.expect.json'"
+                  f" && rm -rf '{stage}' && cat '{path}.expect.json'")
         code, out, err, _ = container("gen", 8, ["bash", "-c", script], measured=False)
     if code != 0:
         raise RuntimeError(f"generating {spec} failed: {err[-500:]}")
@@ -1229,11 +1230,23 @@ def log_answers(result: dict) -> str | None:
     return hashlib.sha256(text.encode()).hexdigest()[:16]
 
 
+# A query's whole answer by its digest: as written, or its rows in any order.
+WRITTEN = ("answers", "bag")
+
+
+def bag_digest(path: Path) -> str:
+    """A written answer by its sorted rows, behind its header where it has one: TSV has, `?s` ..., a
+    CONSTRUCT's N-Triples have none."""
+    lines = path.read_bytes().splitlines(keepends=True)
+    head = 0 if lines and lines[0].startswith((b"<", b"_:")) else 1
+    return hashlib.sha256(b"".join([*lines[:head], *sorted(lines[head:])])).hexdigest()[:16]
+
+
 def refusals_unjudged(checks: list[dict], refused: dict) -> list[dict]:
     """The checks, but a digest over the answer of a query refused at its memory limit unjudged (ok
     None): there is no answer to be wrong. A refused query's own checks (`q.NAME...`) are left to
     failing(). The run still fails for the refusal."""
-    unanswered = {f"answers.{name}" for name in refused} | ({"log.answers"} if refused else set())
+    unanswered = {f"{kind}.{name}" for name in refused for kind in WRITTEN} | ({"log.answers"} if refused else set())
     return [{**c, "ok": None, "note": "not answered: refused at its memory limit"} if c["path"] in unanswered else c
             for c in checks]
 
@@ -1297,17 +1310,22 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
         script = ""
         # `fresh_scratch`: every process starts with an empty scratch (a load into a new store
         # each repetition, never into the one an earlier process filled).
-        fresh = f"rm -rf {scratch} && mkdir -p {scratch} && " if case.get("fresh_scratch") else ""
+        fresh = f"rm -rf '{scratch}' && mkdir -p '{scratch}' && " if case.get("fresh_scratch") else ""
         if "setup" in case:
             setup = ["/target/release/examples/perf_lab", *substitute(case["setup"], data, scratch)]
-            script = f"rm -rf {scratch} && mkdir -p {scratch} && {' '.join(setup)} >/dev/null 2>&1 && "
-        # A case that checks whole answers (`answers.NAME`) has each written, one more execution of the
-        # query after its timed ones; no other case does.
+            script = f"rm -rf '{scratch}' && mkdir -p '{scratch}' && {' '.join(setup)} >/dev/null 2>&1 && "
+        # A case that checks whole answers (`answers.NAME`, `bag.NAME`) has each written, one more
+        # execution of the query after its timed ones; no other case does.
         # The vector cases' recall is read from the written answers too.
-        whole = any(path.startswith("answers.") for path in case.get("check", {}))
+        whole = any(path.split(".")[0] in WRITTEN for path in case.get("check", {}))
         vectors = case.get("queries", "").startswith("@vectors")
+        clear = ""
         if whole or vectors:
             command += ["--results", f"/out/results/{case['name']}"]
+            # An earlier process's answers are never this one's. The container clears them: under Docker they are
+            # its user's, not the host's to remove. Where it can't, the perf lab doesn't run and the case fails.
+            # Quoted, as every path of the command: natively it is the checkout's, which can hold a space.
+            clear = f"rm -rf '/out/results/{case['name']}' && "
         samples_runs = []
         code = 0
         err = ""
@@ -1343,10 +1361,8 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
                 reporting = ["--shacl-report", f"/out/{report_nt.name}"] if shapes else []
                 if shapes:
                     made.append(report_nt)
-                for old in (SCRATCH / "results" / case["name"]).glob("*.out") if whole or vectors else ():
-                    old.unlink()  # an earlier process's answers are never this one's
                 # The setup (a store on disk) runs once; each repeat is a fresh process opening it.
-                shell = fresh + (script if index == 0 else "") + " ".join(f"'{c}'" for c in [*command, *reporting, *entry])
+                shell = clear + fresh + (script if index == 0 else "") + " ".join(f"'{c}'" for c in [*command, *reporting, *entry])
                 code, _, err, w = container(name, case["cap_gb"], ["bash", "-c", shell], case.get("env"), timeout=timeout_s)
                 wall += w
                 path = SCRATCH / f"{case['name']}.json"
@@ -1373,17 +1389,19 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
                     if errors:
                         # No recall without every answer. A refusal is named as one below; any other
                         # error fails the run, as the perf lab's exit did before it went on past one.
-                        result["_unanswered"] = {"recall": f"not answered: {', '.join(sorted(errors))}"}
+                        result["_unanswered"] = dict.fromkeys(("recall", "recall_worst"),
+                                                              f"not answered: {', '.join(sorted(errors))}")
                         if failed := sorted(errors.keys() - refused_queries(result).keys()):
                             record["status"] = "failed"
                             record["notes"] += [f"{q}: {errors[q]}" for q in failed]
                     else:
-                        result["recall"] = vector_recall(case, expect)
+                        result.update(vector_recall(case, expect))
                 if case.get("queries") == "@cache-log":
                     result["log"] = {"answers": log_answers(result)}
                 if whole:
-                    result["answers"] = {p.stem: file_digest(p)[:16]
-                                         for p in (SCRATCH / "results" / case["name"]).glob("*.out")}
+                    written = {p.stem: p for p in (SCRATCH / "results" / case["name"]).glob("*.out")}
+                    result["answers"] = {q: file_digest(p)[:16] for q, p in written.items()}
+                    result["bag"] = {q: bag_digest(p) for q, p in written.items() if f"bag.{q}" in case["check"]}
                 observation = invocation_observation(case, result, err, identity)
                 if refused := refused_queries(result):
                     observation["refused"] = refused
@@ -1603,19 +1621,20 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
 
 
 def invocation_plan(case: dict, modes: list[str] | None = None) -> list[dict]:
-    """Process identities, distinct from repeats performed inside a single process."""
+    """Process identities, distinct from repeats performed inside a single process. A sweep's entries take
+    turns, each once per repeat: its result is their difference, and a slow spell on the host is no entry's."""
     if case.get("tool", "perf_lab") != "perf_lab":
         return [{"sweep": 0, "repeat": 0, "cache": "warm"}]
     return [{"sweep": s, "repeat": r, "cache": m}
-            for s in range(len(case.get("sweep", [[]]))) for r in range(int(case.get("repeat", 1)))
+            for r in range(int(case.get("repeat", 1))) for s in range(len(case.get("sweep", [[]])))
             for m in (modes if modes is not None else case.get("page_cache", ["warm"]))]
 
 
 def reversed_plan(runs: list[dict]) -> list[dict]:
-    """A case's processes with its sweep entries in reverse order, each entry's own processes in their order (the
+    """A case's processes with its sweep entries in reverse order in every repeat, each entry's own in their order (the
     first process stays warm: it runs the setup), each marked `order = reversed`: a gate's named case, run once
     more per side beside its rows (block(), GATE_REVERSED)."""
-    return [{**i, "order": "reversed"} for i in sorted(runs, key=lambda i: -i["sweep"])]
+    return [{**i, "order": "reversed"} for i in sorted(runs, key=lambda i: (i["repeat"], -i["sweep"]))]
 
 
 def invocation_observation(case: dict, result: dict, stderr: str, identity: dict) -> dict:
@@ -2111,8 +2130,12 @@ def metric_value(case: dict, result: dict):
     value = lookup(case["metric"], result)
     if value is not None:
         value = value * scale
-    if "_repeats" in result and (scale != 1.0 or case["metric"] in ("clients.p99_ms", "canonicalize.p50_ms")):
-        values = [lookup(case["metric"], r) for r in result["_repeats"]]
+    if "_repeats" in result:
+        runs = result["_repeats"]
+        if scale == 1.0:
+            # The last sweep entry's and page-cache mode's processes: another's time is another quantity.
+            runs = [r for r in runs if all(r.get(k) == result.get(k) for k in ("_sweep", "_page_cache"))]
+        values = [lookup(case["metric"], r) for r in runs]
         values = [v * scale for v in values if v is not None]
         value = statistics.median(values) if values else value
     return value
@@ -2197,7 +2220,9 @@ def case_manifest(catalog: list[dict], root: Path = ROOT) -> dict:
             elif query == "@cache-log":
                 series[name] = ["_"]  # the replay is one timing (samples())
             else:
-                series[name] = [p.stem for p in paths]
+                args = case.get("args", [])  # the set, then again after each file of commits
+                after = [Path(file).stem for flag, file in zip(args, args[1:]) if flag == "--then-commits"]
+                series[name] = [p.stem + state for state in ["", *(f"@{s}" for s in after)] for p in paths]
         elif case.get("metric") == "cold_ms":
             modes = case.get("page_cache", ["warm"])
             cache_modes[name] = modes
@@ -2221,15 +2246,17 @@ def case_manifest(catalog: list[dict], root: Path = ROOT) -> dict:
                 for i in invocation_plan(c)] for c in catalog}}
 
 
-def vector_recall(case: dict, expect: dict) -> float:
-    found = 0
+def vector_recall(case: dict, expect: dict) -> dict[str, float]:
+    """The share of the true nearest the five queries found together (`recall`), and the worst query's own
+    (`recall_worst`): one that lost half of its answers hides in the first."""
+    found = []
     for q in range(5):
         path = SCRATCH / "results" / case["name"] / f"knn-{q}.out"
         if not path.exists():
-            return 0.0
+            return {"recall": 0.0, "recall_worst": 0.0}
         got = {m.group(1) for m in re.finditer(r"(item\d+)>", path.read_text(encoding="utf-8"))}
-        found += len(got & set(expect[f"nearest_{q}"]))
-    return found / 50.0
+        found.append(len(got & set(expect[f"nearest_{q}"])))
+    return {"recall": sum(found) / 50.0, "recall_worst": min(found) / 10.0}
 
 
 # --- run -------------------------------------------------------------------------------------
@@ -2997,13 +3024,13 @@ def clean(args) -> int:
     import shutil
     if runtime() == "native":
         shutil.rmtree(SCRATCH, ignore_errors=True)
-        files(f"rm -rf {VOLUME_SCRATCH}")
+        files(f"rm -rf '{VOLUME_SCRATCH}'")
         print(f"removed {SCRATCH} and {VOLUME_SCRATCH}")
         if args.data:
             shutil.rmtree(FAST_DATA, ignore_errors=True)
             print(f"removed the generated data {FAST_DATA}")
         return 0
-    files(f"rm -rf {VOLUME_SCRATCH}")
+    files(f"rm -rf '{VOLUME_SCRATCH}'")
     removed = [] if not args.build else ns.clean(ROOT, OWNER, run=docker)
     shutil.rmtree(SCRATCH, ignore_errors=True)
     print(f"removed {SCRATCH} and {VOLUME_SCRATCH}" + (f"; this checkout's {', '.join(removed)}" if removed else ""))

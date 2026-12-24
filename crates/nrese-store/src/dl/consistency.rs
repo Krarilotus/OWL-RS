@@ -68,7 +68,7 @@ impl Budget {
 
 /// Why a model of `ontology` says nothing for the source: parts of the source weren't
 /// read (fatal diagnostics), so they may have no model. An inconsistency found stands.
-/// Names nothing ([`nameless`]).
+/// Names nothing (`nameless`).
 pub fn left_out(ontology: &Ontology) -> Option<String> {
     left_out_within(ontology, &mut Poll::unstopped()).expect("never stops")
 }
@@ -151,7 +151,7 @@ pub(crate) fn named(tx: &impl PendingView, term: u64) -> String {
 /// Whether `ontology` is consistent: the context core's Horn stage where it takes the
 /// ontology, else the hypertableau within `budget`. `Consistent` only if nothing of the
 /// source was left out ([`left_out`]), else `Unknown` says so; an inconsistency stands. Where
-/// an axiom reads a name as two kinds, which the engines read as one name ([`joined_kinds`]),
+/// an axiom reads a name as two kinds, which the engines read as one name (`joined_kinds`),
 /// every verdict is `Unknown`, saying so.
 pub fn check(ontology: &Ontology, budget: &Budget) -> Checked {
     check_naming(ontology, budget, &nameless)
