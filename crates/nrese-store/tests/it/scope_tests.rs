@@ -952,6 +952,74 @@ fn a_reader_of_some_graphs_is_told_the_same_whichever_budget_refused_its_view() 
     assert!(differ.is_empty(), "told apart from {class:?}: {differ:#?}");
 }
 
+/// Spec (`ReadScope::told`): a reader of some graphs refused for memory is told the limit
+/// that what was refused is configured with, whichever read it was made for.
+///
+/// - Input: pending changes only the read replays. An update whose `WHERE` scans past 64 KiB,
+///   with that limit of its own, for a query with 128 KiB; the same without one; and
+///   statements to add past a pool of 64 KiB, for a query without a limit and for a read of
+///   the statements.
+/// - Expected: the update's own 64 KiB; the query's 128 KiB; the pool's 64 KiB, as shared.
+#[test]
+fn a_refused_pending_change_tells_a_reader_of_some_graphs_the_limit_it_ran_under() {
+    const KIB: usize = 1 << 10;
+    let told = |read: nrese_store::StoreResult<()>| match read {
+        Err(nrese_store::StoreError::MemoryLimitWithoutAmounts { limit, shared }) => {
+            (limit, shared)
+        }
+        other => panic!("refused without its amounts, not {other:?}"),
+    };
+    let query = |store: &StoreService, op: StatementOp, limit: Option<usize>| {
+        let mut request = SparqlQueryRequest::new("ASK { ?s ?p ?o }", public());
+        request.memory_limit = limit;
+        let prepared = store.prepare_query(&request).unwrap();
+        let token = nrese_store::CancellationToken::new();
+        let pending = StatementsRequest::new(vec![op]);
+        store
+            .run_query_pending(&pending, &prepared, &token, std::io::sink())
+            .map(|_| ())
+    };
+    let update = |limit| {
+        let mut update = SparqlUpdateRequest::new(
+            "INSERT { GRAPH <urn:g:public> { ?s <urn:copy> ?o } }
+             WHERE { GRAPH ?g { ?s <urn:p> ?o } }",
+        );
+        update.memory_limit = limit;
+        StatementOp::Update(update)
+    };
+    let store = store_with_hidden(10_000, 0);
+    let within = Some(128 * KIB);
+    let own = query(&store, update(Some(64 * KIB)), within);
+    assert_eq!(told(own), (Some(64 * KIB), false), "its own limit");
+    let of_the_query = query(&store, update(None), within);
+    assert_eq!(told(of_the_query), (within, false), "the query's limit");
+
+    let store = store_with_hidden(1, 64 * KIB);
+    let add = || {
+        let statements = (0..5_000).map(|i| format!("<urn:s{i}> <urn:p> <urn:o{i}> .\n"));
+        StatementOp::Add {
+            data: nrese_store::RdfPayload {
+                payload: statements.collect::<String>().into_bytes().into(),
+                format: GraphResultFormat::NTriples,
+                base_iri: None,
+            },
+            contexts: vec![GraphName::NamedNode(nrese_rdf::NamedNode::new_unchecked(
+                "urn:g:public",
+            ))],
+        }
+    };
+    let pool = (Some(64 * KIB), true);
+    assert_eq!(told(query(&store, add(), None)), pool, "a query, the pool");
+    let pending = StatementsRequest::new(vec![add()]);
+    let read = store.write_statements(
+        &ReadContext::new(public()).on(Some(&pending)),
+        &StatementPattern::default(),
+        GraphResultFormat::NQuads,
+        std::io::sink(),
+    );
+    assert_eq!(told(read.map(|_| ())), pool, "the statements, the pool");
+}
+
 /// A dataset's view (`inference-scope=dataset`) refused for memory is told by who reads it, not
 /// by the graphs the query selects: a reader of every graph is told as before, 413 with its
 /// limit, and a reader of some graphs the class only, as of its own view. The selector is the
