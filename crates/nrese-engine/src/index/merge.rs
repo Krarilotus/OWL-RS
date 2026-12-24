@@ -14,6 +14,7 @@
 //! key on top, so each occurrence a step takes costs O(log k) comparisons. A last live input
 //! is read without comparing.
 
+use std::cell::Cell;
 use std::collections::BinaryHeap;
 use std::collections::binary_heap::PeekMut;
 
@@ -35,31 +36,44 @@ struct Cursor<'a> {
 }
 
 /// A live cursor's key and its index in the merge's list, ordered so that the heap's top
-/// holds the least key. Each comparison is counted where it is made, in a build with the
-/// work counters.
+/// holds the least key; in a cell, as [`change_top`] works in place. Each comparison is
+/// counted where it is made, in a build with the work counters.
 #[derive(PartialEq, Eq)]
-struct Head {
-    key: Key,
-    cursor: usize,
-}
+struct Head(Cell<(Key, usize)>);
 
 impl Ord for Head {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         worked(1);
-        other
-            .key
-            .cmp(&self.key)
-            .then(other.cursor.cmp(&self.cursor))
+        other.0.get().cmp(&self.0.get())
     }
 }
 
 impl Head {
     fn of((cursor, input): (usize, &Cursor<'_>)) -> Self {
-        Self {
-            key: input.key,
-            cursor,
-        }
+        Self(Cell::new((input.key, cursor)))
     }
+}
+
+/// The key of `heads`' top changed to `key`, and the heap repaired from there. Our own, always built
+/// into the step: the library's repair, which `peek_mut` ends with, is one copy for all callers, and
+/// as a call it cost a read over ten runs 11 instructions a match.
+///
+/// The library forbids that an item changes its order within its heap: so the order is right again
+/// before this returns, and nothing else may change a [`Head`]'s cell.
+#[inline(always)]
+fn change_top(heads: &BinaryHeap<Head>, key: Key) {
+    let heads = heads.as_slice();
+    let top = Head(Cell::new((key, heads[0].0.get().1)));
+    let (mut at, mut child) = (0, 1);
+    while child < heads.len() {
+        child += usize::from(child + 1 < heads.len() && heads[child] <= heads[child + 1]);
+        if top >= heads[child] {
+            break;
+        }
+        heads[at].0.set(heads[child].0.get());
+        (at, child) = (child, 2 * child + 1);
+    }
+    heads[at].0.set(top.0.get());
 }
 
 impl PartialOrd for Head {
@@ -336,7 +350,7 @@ impl<'a> SignedMerge<'a> {
         if self.heads.len() == 1 {
             // The last other head went in the step before. Popping a heap's last head
             // compares nothing.
-            self.single = self.heads.pop().map(|head| head.cursor);
+            self.single = self.heads.pop().map(|head| head.0.get().1);
         }
         if let Some(i) = self.single {
             let key = self.cursors[i].key;
@@ -346,7 +360,7 @@ impl<'a> SignedMerge<'a> {
             }
             return Ok(Some((key, sign)));
         }
-        let Some(key) = self.heads.peek().map(|head| head.key) else {
+        let Some(key) = self.heads.peek().map(|head| head.0.get().0) else {
             // Counted too, so a stopped account's read answers Stopped, not the end.
             return match account.take(1) {
                 true => Ok(None),
@@ -354,19 +368,18 @@ impl<'a> SignedMerge<'a> {
             };
         };
         let mut sign = 0;
-        while let Some(i) = self.heads.peek().map(|head| head.cursor) {
+        while let Some(i) = self.heads.peek().map(|head| head.0.get().1) {
             let repair = 2 * levels(self.heads.len()) + 1;
             let (taken, live) = self.take_from(i, repair, account)?;
             sign += taken;
             // The top's change, or its pop, repairs the heap as it ends.
             if live {
-                let next = self.cursors[i].key;
-                self.heads.peek_mut().expect("peeked").key = next;
+                change_top(&self.heads, self.cursors[i].key);
             } else {
                 let _ = PeekMut::pop(self.heads.peek_mut().expect("peeked"));
             }
             worked(1);
-            if self.heads.peek().is_none_or(|head| head.key != key) {
+            if self.heads.peek().is_none_or(|head| head.0.get().0 != key) {
                 break;
             }
         }
