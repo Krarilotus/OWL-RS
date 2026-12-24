@@ -59,8 +59,8 @@ only what is wrong in it. The count is exact only where that is certain; elsewhe
 - **RDF/XML, Turtle, TriG:** the skipped text is read once more, as it stands but with its IRIs and
   language tags unchecked. If it reads to its end, only such a term was wrong and the count is
   exact. If not, it is what that reading gave, or one; for Turtle and TriG the text is read again
-  with its IRIs percent-encoded, which finds more. A text longer than 1 MiB is counted by its first
-  1 MiB, "at least". A Turtle or TriG statement that starts with a directive counts as none, "at
+  with its IRIs percent-encoded, which finds more. A text longer than 64 KiB is counted by its
+  first 64 KiB, "at least". A Turtle or TriG statement that starts with a directive counts as none, "at
   least", since it may have taken a statement with it. RDF/XML's statements before the error were
   loaded and don't count.
 - **JSON-LD:** never exact. A skipped element counts as one.

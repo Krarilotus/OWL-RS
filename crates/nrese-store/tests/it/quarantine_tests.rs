@@ -859,15 +859,17 @@ fn a_load_reports_as_many_statements_as_it_lost() {
     let trig = |s: &str| format!("@prefix e: <urn:e:> .\ne:g {{ e:a e:p 1 .\n{s}\ne:z a e:C . }}\n");
     let json = |s: &str| format!(r#"[{{"@id": "urn:a", "urn:p": 1}}, {s}, {{"@id": "urn:z", "@type": "urn:C"}}]"#);
     let lines = |s: &str| format!("<urn:a> <urn:p> \"1\" .\n{s}\n<urn:z> <urn:p> \"1\" .\n");
-    let long = format!(r#"<r:Description r:about="urn:s"><e:p r:resource="@@"/><e:q>{}</e:q><e:r>3</e:r></r:Description>"#, "long ".repeat(300_000));
-    // Cut at 1 MiB, right after `1.`, it would read as a whole statement.
-    let cut = format!("<urn:s> <urn:p> {}1.5 ; <urn:q> <@@> .", " ".repeat((1 << 20) - 18));
+    let element = |text: &str| format!(r#"<r:Description r:about="urn:s"><e:p r:resource="@@"/><e:q>{text}</e:q><e:r>3</e:r></r:Description>"#);
+    let (whole, long) = (element(&"long ".repeat(12_000)), element(&"long ".repeat(14_000)));
+    // Cut at 64 KiB, right after `1.`, it would read as a whole statement.
+    let cut = format!("<urn:s> <urn:p> {}1.5 ; <urn:q> <@@> .", " ".repeat((64 << 10) - 18));
     let mut wrong = Vec::new();
     for (name, document, statement, bad, good, at_least) in [
         ("a.rdf", &xml as &dyn Fn(&str) -> String, r#"<r:Description r:about="urn:s"><e:p>1</e:p><e:q r:resource="@@"/><e:r>3</e:r><e:t>4</e:t></r:Description>"#, "bad iri", "urn:o", None),
         ("a.rdf", &xml, r#"<e:C r:about="@@"><e:p>1</e:p><e:q>2</e:q><e:r><e:D r:about="urn:d"/></e:r></e:C>"#, "bad iri", "urn:s", None),
         ("a.rdf", &xml, r#"<r:Description r:about="@@"/>"#, "bad iri", "urn:s", None),
-        // Counted by its first 1 MiB, which ends inside its second statement.
+        ("a.rdf", &xml, &whole, "bad iri", "urn:o", None),
+        // Counted by its first 64 KiB, which end inside its second statement.
         ("a.rdf", &xml, &long, "bad iri", "urn:o", Some(1)),
         // Its base is relative to the file's.
         ("a.rdf", &alone, r#"<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:e="urn:e:" xml:base="sub/"><e:C r:about="@@" e:p="1"/></r:RDF>"#, "bad iri", "s", None),
