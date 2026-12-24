@@ -1532,7 +1532,9 @@ fn update_body<B: Base + ?Sized>(
         // from other rules are closed then.
         let mut produced: Vec<Triple> = Vec::new();
         for &p in &program.transitive {
-            if !transitive_before.contains(&p) || reclose.remove(&p) {
+            // Closed here either way, so the next round takes only its new edges.
+            let lost = reclose.remove(&p);
+            if lost || !transitive_before.contains(&p) {
                 let mut all = Vec::new();
                 if transitive_before.contains(&p) {
                     all = pairs_to_reclose(&state, p, &hidden, &stage).map_err(stopped)?;
