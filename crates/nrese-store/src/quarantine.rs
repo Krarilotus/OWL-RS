@@ -1303,7 +1303,7 @@ impl Collector<'_> {
         } else if n == LOGGED {
             tracing::warn!(file = %source.path.display(), "more statements quarantined; only counted from here");
         }
-        let mut lost = lost::count(source, error)?;
+        let mut lost = lost::count(source, error);
         let line = matches!(source.format, RdfFormat::NTriples | RdfFormat::NQuads);
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let (text, mut truncated, not_utf8) = match skipped {
@@ -1328,8 +1328,7 @@ impl Collector<'_> {
                 let read = length.min(longest.max(counted).saturating_add(3));
                 reader.take(read).read_to_end(&mut bytes)?;
                 if line {
-                    let at = error.location().start.offset;
-                    lost = lost::of_line(&bytes, at.saturating_sub(start.offset));
+                    lost = lost::of_line(source, &bytes);
                 }
                 if length > longest {
                     bytes.truncate(cut(&bytes, longest));
@@ -2155,6 +2154,38 @@ mod tests {
                 (Some("e:s e:p ."), "", true),
             ]
         );
+    }
+
+    // Spec: docs/design/quarantine.md section 1: a load goes on where the count can't read its
+    // file again, which was removed meanwhile, and counts one at least.
+    #[test]
+    fn an_error_is_counted_though_its_file_was_removed_during_the_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.ttl");
+        let text = "<urn:s> <urn:p> 1, <urn:a b> .\n<urn:s> <urn:p> 1, <urn:c d> .\n";
+        fs::write(&path, text).unwrap();
+        let read = nrese_rdf_io::RdfParser::from_format(RdfFormat::Turtle)
+            .recovering()
+            .for_slice(text.as_bytes());
+        let errors: Vec<_> = read
+            .filter_map(|quad| match quad {
+                Err(nrese_rdf_io::RdfParseError::Syntax(error)) => Some(error),
+                _ => None,
+            })
+            .collect();
+        let quarantine = Quarantine::open(None, 0, &crate::StoreConfig::in_memory()).unwrap();
+        let file = LoadFile {
+            path: path.clone(),
+            format: RdfFormat::Turtle,
+            base: None,
+        };
+        let collector = quarantine.begin(vec![file], &GraphName::DefaultGraph, String::new());
+        collector.add(0, &errors[0]).unwrap();
+        fs::remove_file(&path).unwrap();
+        collector.add(0, &errors[1]).unwrap();
+        let quarantined = collector.commit(true).unwrap();
+        // Two of the first statement, one of the second.
+        assert_eq!((quarantined.count, quarantined.lost), (2, (3, true)));
     }
 
     // Spec: docs/design/quarantine.md section 2: a text longer than

@@ -51,19 +51,23 @@ The statements lost are the ones that the corrected file would add: what is skip
 only what is wrong in it. The count is exact only where that is certain; elsewhere the report says
 "at least":
 
-- **N-Triples, N-Quads:** a line is one statement, exact unless the error is behind a finished one
-  (two on one line, as where files are joined without a line end). A line that starts with
-  `VERSION` counts as none, one whose error is past its first 1 MiB as one, both "at least".
+- **N-Triples, N-Quads:** a line is one statement. That is exact where the line reads as a single
+  one once what its IRIs can't hold is percent-encoded. If it doesn't, or is longer than 1 MiB, it is
+  "at least" one: there may be a second one on it, as where files are joined without a line end. A
+  line that doesn't start with `<` or `_` counts as none, "at least": `VERSION`, a byte order mark, or
+  the rest of a statement with a line break in it.
 - **RDF/XML, Turtle, TriG:** the skipped text is read once more, as it stands but with its IRIs and
   language tags unchecked. If it reads to its end, only such a term was wrong and the count is
   exact. If not, it is what that reading gave, or one; for Turtle and TriG the text is read again
-  with its IRIs percent-encoded, which finds more. A Turtle or TriG statement longer than 1 MiB is
-  counted by its first 1 MiB, and one that starts with a directive as none, though it may have
-  taken a statement with it. RDF/XML's statements before the error were loaded and don't count.
+  with its IRIs percent-encoded, which finds more. A text longer than 1 MiB is counted by its first
+  1 MiB, "at least". A Turtle or TriG statement that starts with a directive counts as none, "at
+  least", since it may have taken a statement with it. RDF/XML's statements before the error were
+  loaded and don't count.
 - **JSON-LD:** never exact. A skipped element counts as one.
 
-What can't be read to its end counts as one at least, though it may hold none. How much of a text
-is kept (section 2) changes nothing of the count.
+What can't be read to its end counts as one at least, though it may hold none; so does what can't
+be read again because its file is gone, and the load goes on. How much of a text is kept (section 2)
+changes nothing of the count.
 
 ## 2. What is kept
 

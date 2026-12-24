@@ -866,7 +866,8 @@ fn a_load_reports_as_many_statements_as_it_lost() {
         ("a.rdf", &xml as &dyn Fn(&str) -> String, r#"<r:Description r:about="urn:s"><e:p>1</e:p><e:q r:resource="@@"/><e:r>3</e:r><e:t>4</e:t></r:Description>"#, "bad iri", "urn:o", None),
         ("a.rdf", &xml, r#"<e:C r:about="@@"><e:p>1</e:p><e:q>2</e:q><e:r><e:D r:about="urn:d"/></e:r></e:C>"#, "bad iri", "urn:s", None),
         ("a.rdf", &xml, r#"<r:Description r:about="@@"/>"#, "bad iri", "urn:s", None),
-        ("a.rdf", &xml, &long, "bad iri", "urn:o", None),
+        // Counted by its first 1 MiB, which ends inside its second statement.
+        ("a.rdf", &xml, &long, "bad iri", "urn:o", Some(1)),
         // Its base is relative to the file's.
         ("a.rdf", &alone, r#"<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:e="urn:e:" xml:base="sub/"><e:C r:about="@@" e:p="1"/></r:RDF>"#, "bad iri", "s", None),
         ("a.rdf", &xml, r#"<r:Description r:about="urn:s"><@@:p>1</@@:p><e:q>2</e:q></r:Description>"#, "x", "e", Some(1)),
@@ -894,6 +895,27 @@ fn a_load_reports_as_many_statements_as_it_lost() {
         ("a.nq", &lines, r#"VERSION@@ "1.2""#, ":", "", Some(0)),
         // Two on one line, as when files are joined without the first one's last line end.
         ("a.nt", &lines, "<urn:s> <urn:p> <urn:a> .@@<urn:s> <urn:p> <urn:b> .", " ", "\n", Some(1)),
+        ("a.nq", &lines, "<urn:s> <urn:p> <urn:a> .@@<urn:s> <urn:p> <urn:b> .", "", "\n", Some(1)),
+        ("a.nt", &lines, "<urn:s> <urn:p> <urn:a> .@@<urn:s> <urn:p> <urn:b> .", "\u{FEFF}", "\n", Some(1)),
+        ("a.nq", &lines, "<urn:s> <urn:p> <urn:a> .@@<urn:s> <urn:p> <urn:b> .", "\u{A0}", "\n", Some(1)),
+        ("a.nt", &lines, "<urn:s> <urn:p> <@@<urn:s> <urn:p> <urn:b> .", "a b> . ", "urn:a> .\n", Some(1)),
+        // And as when the first one was cut off: in a string, in an IRI, between two terms.
+        ("a.nt", &lines, r#"<urn:s> <urn:p> "ab@@<urn:s> <urn:p> "x" ."#, "", "\" .\n", Some(1)),
+        ("a.nq", &lines, r#"<urn:s> <urn:p> "ab@@<urn:s> <urn:p> "x" ."#, "", "\" .\n", Some(1)),
+        ("a.nt", &lines, "<urn:s> <urn:p> <urn:a@@<urn:s> <urn:p> <urn:b> .", "", "> .\n", Some(1)),
+        ("a.nq", &lines, "<urn:s> <urn:p> <urn:a@@<urn:s> <urn:p> <urn:b> .", "", "> .\n", Some(1)),
+        ("a.nt", &lines, "<urn:s@@<urn:s> <urn:p> <urn:b> .", "", "> <urn:p> <urn:a> .\n", Some(1)),
+        ("a.nt", &lines, "<urn:s> <urn:p> @@<urn:s> <urn:p> <urn:b> .", "", "<urn:a> .\n", Some(1)),
+        ("a.nq", &lines, "<urn:s> <urn:p> @@<urn:s> <urn:p> <urn:b> .", "", "<urn:a> .\n", Some(1)),
+        // A dot in a string and a comment behind the statement start no second one.
+        ("a.nq", &lines, r#"<urn:s> <@@> "a. b" <urn:g> ."#, "bad iri", "urn:p", None),
+        ("a.nt", &lines, "<urn:s> <urn:p> <@@> . # as <urn:a> .", "bad iri", "urn:o", None),
+        // Refused by the unchecked reading, too.
+        ("a.nt", &lines, r#"<urn:s> <urn:p> "@@" ."#, r"\q", "q", Some(1)),
+        ("a.nt", &lines, "<urn:s> <urn:p> @@ .", "42", r#""42""#, Some(1)),
+        // No statement starts so.
+        ("a.nt", &alone, "@@# made by hand\n<urn:a> <urn:p> <urn:o> .\n", "\u{FEFF}", "", Some(0)),
+        ("a.nq", &lines, r#"@@VERSION "1.2""#, "\u{A0}", "", Some(0)),
         ("a.nq", &lines, r#"VERSION "1.2"@@<urn:s> <urn:p> <urn:a> ."#, " ", "\n", Some(0)),
     ] {
         let loaded = |text: &str| {
@@ -922,24 +944,33 @@ fn the_count_of_what_was_lost_is_the_same_however_much_text_is_kept() {
     // Refused past the first MiB of the line, so there may be more than the one.
     let long = format!("<urn:s> <urn:p> \"{}\" <bad iri> .", "x".repeat(1 << 20));
     let mut wrong = Vec::new();
-    for (name, text, lost) in [
-        ("a.nt", "<urn:s> <urn:p> <bad iri> .", (1, false)),
+    let ttl = "<urn:s> <urn:p> 1, 1 ; <urn:q> <a%&b> .";
+    let cases: [(&str, &[u8], u64, (u64, bool)); 9] = [
+        ("a.nt", b"<urn:s> <urn:p> <bad iri> .", 1, (1, false)),
+        ("a.nt", b"<urn:s> <urn:p> \"\xFF\" .", 1, (1, false)),
         (
             "a.nt",
-            "<urn:s> <urn:p> <urn:a> . <urn:s> <urn:p> 1 .",
+            b"<urn:s> <urn:p> _:a . <urn:s> <urn:p> _:b .",
+            1,
             (1, true),
         ),
-        ("a.nq", r#"VERSION "1.2" ."#, (0, true)),
-        ("a.nq", long.as_str(), (1, true)),
         (
-            "a.ttl",
-            "<urn:s> <urn:p> 1, 1 ; <urn:q> <a%&b> .",
-            (3, false),
+            "a.nq",
+            b"<urn:s> <urn:p> _:a . _:a <urn:p> \"\xFF\" .",
+            1,
+            (1, true),
         ),
-        ("a.jsonld", r#"[{"@id": 42, "urn:p": 1}]"#, (1, true)),
-    ] {
+        // One statement, broken into two lines.
+        ("a.nt", b"<urn:s> <urn:p> \"a\nb\" .", 2, (1, true)),
+        ("a.nq", b"VERSION \"1.2\" .", 1, (0, true)),
+        ("a.nq", long.as_bytes(), 1, (1, true)),
+        ("a.ttl", ttl.as_bytes(), 1, (3, false)),
+        ("a.jsonld", b"[{\"@id\": 42, \"urn:p\": 1}]", 1, (1, true)),
+    ];
+    for (name, text, records, lost) in cases {
         let file = dir.path().join(name);
-        fs::write(&file, format!("{text}\n")).unwrap();
+        fs::write(&file, [text, b"\n"].concat()).unwrap();
+        let text = String::from_utf8_lossy(text);
         for kept in [0, 8, 1 << 20, 4 << 20] {
             let store = StoreService::new(StoreConfig {
                 quarantine_text_bytes: kept,
@@ -948,7 +979,7 @@ fn the_count_of_what_was_lost_is_the_same_however_much_text_is_kept() {
             .unwrap();
             let report = load(&store, &[&file], GraphTarget::DefaultGraph);
             let got = (report.quarantined, report.quarantined_at_least);
-            if got != lost || report.quarantined_records != 1 {
+            if got != lost || report.quarantined_records != records {
                 wrong.push(format!("{text:.60}, {kept} bytes kept: {got:?}"));
             }
         }
