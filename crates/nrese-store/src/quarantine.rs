@@ -841,6 +841,8 @@ impl Quarantine {
             },
             blank_nodes,
             count: AtomicU64::new(0),
+            #[cfg(test)]
+            before_reading: Mutex::new(tests::BEFORE_READING.take()),
             inner: Mutex::default(),
         }
     }
@@ -1259,6 +1261,8 @@ pub(crate) struct Collector<'q> {
     target: Option<String>,
     blank_nodes: String,
     count: AtomicU64,
+    #[cfg(test)]
+    before_reading: Mutex<Option<tests::BeforeReading>>,
     inner: Mutex<Collecting>,
 }
 
@@ -1302,6 +1306,10 @@ impl Collector<'_> {
             tracing::warn!(file = %source.path.display(), %error, "quarantined a statement");
         } else if n == LOGGED {
             tracing::warn!(file = %source.path.display(), "more statements quarantined; only counted from here");
+        }
+        #[cfg(test)]
+        if let Some(run) = self.before_reading.lock().unwrap().as_mut() {
+            run(n);
         }
         let mut lost = lost::count(source, error);
         let line = matches!(source.format, RdfFormat::NTriples | RdfFormat::NQuads);
@@ -1719,7 +1727,13 @@ fn percent_encode(c: char, out: &mut String) {
 mod tests {
     use super::*;
 
+    /// Runs before each of a load's statements is read again in its file, with its number.
+    pub(super) type BeforeReading = Box<dyn FnMut(u64) + Send>;
+
     thread_local! {
+        /// The next load's.
+        pub(super) static BEFORE_READING: std::cell::Cell<Option<BeforeReading>> =
+            const { std::cell::Cell::new(None) };
         /// Repeat a candidate load ID across simulated process restarts.
         pub(super) static CLOCK_AND_SEQUENCE: std::cell::Cell<Option<(u128, u64)>> =
             const { std::cell::Cell::new(None) };
@@ -2287,6 +2301,233 @@ mod tests {
             .map(|s| (s.text.as_deref().unwrap(), s.truncated, s.not_utf8))
             .collect();
         assert_eq!(kept, lines.map(|(_, text, bad)| (text, true, bad)));
+    }
+
+    /// Loads `path` into a new store in memory on `threads` threads, `before` running before each
+    /// of its bad statements is read again.
+    fn load_on(
+        threads: usize,
+        path: &Path,
+        before: BeforeReading,
+    ) -> (
+        StoreResult<crate::BulkLoadReport>,
+        Vec<QuarantinedStatement>,
+    ) {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads);
+        pool.build().unwrap().install(|| {
+            BEFORE_READING.set(Some(before));
+            let store = crate::StoreService::new(crate::StoreConfig::in_memory()).unwrap();
+            let loaded = store.bulk_load(&crate::BulkLoadRequest {
+                files: vec![path.to_owned()],
+                replace: false,
+                graph: crate::GraphTarget::DefaultGraph,
+                invalid: None,
+            });
+            let listed = store.quarantine().list(&QuarantineFilter::default());
+            let listed = listed.unwrap().into_iter().map(|item| item.statement);
+            (loaded, listed.collect())
+        })
+    }
+
+    /// Overwrites `path` with another text of `document`'s length.
+    fn overwrite(path: &Path, document: &str) {
+        fs::write(path, document.replace("old", "new")).unwrap();
+    }
+
+    fn set_written(path: &Path, at: SystemTime) {
+        let file = File::options().write(true).open(path).unwrap();
+        file.set_modified(at).unwrap();
+    }
+
+    /// Spec: docs/design/quarantine.md sections 1 and 2: what a record has of a file is of the
+    /// file the load read. Where that file is changed or gone before a bad statement is read
+    /// again, its record is without its text, the statement counts as one, at least, those before
+    /// it keep theirs, and the load goes on.
+    #[test]
+    fn a_record_has_nothing_of_a_file_changed_during_the_load() {
+        // Two bad statements around a good one; how many a bad one holds, and whether that is
+        // told exactly.
+        let documents = [
+            (
+                "a.nt",
+                "<urn:a b> <urn:p> \"old\" .\n<urn:s> <urn:p> \"kept\" .\n<urn:c d> <urn:p> \"old\" .\n",
+                (1, false),
+            ),
+            (
+                "a.ttl",
+                "<urn:a b> <urn:p> \"old\", \"old2\" .\n<urn:s> <urn:p> \"kept\" .\n<urn:c d> <urn:p> \"old\", \"old2\" .\n",
+                (2, false),
+            ),
+            (
+                "a.rdf",
+                r#"<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:e="urn:e:">
+<r:Description r:about="urn:a b" e:p="old" e:q="old"/>
+<r:Description r:about="urn:s" e:p="kept"/>
+<r:Description r:about="urn:c d" e:p="old" e:q="old"/>
+</r:RDF>"#,
+                (2, false),
+            ),
+            (
+                "a.jsonld",
+                r#"[{"@id": 1, "urn:p": "old"}, {"@id": "urn:s", "urn:p": "kept"}, {"@id": 2, "urn:p": "old"}]"#,
+                (1, true),
+            ),
+        ];
+        type Change = fn(&Path, &str);
+        let changes: [(&str, Change); 3] = [
+            ("overwritten", |path, document| {
+                overwrite(path, document);
+                let later = SystemTime::now() + std::time::Duration::from_secs(10);
+                set_written(path, later);
+            }),
+            ("cut", |path, document| {
+                fs::write(path, &document[..40]).unwrap();
+            }),
+            ("removed", |path, _| fs::remove_file(path).unwrap()),
+        ];
+        // As long and as old as before: told by the file's number and the time of its last change.
+        #[cfg(not(unix))]
+        let unseen: [(&str, Change); 0] = [];
+        #[cfg(unix)]
+        let unseen: [(&str, Change); 3] = [
+            ("overwritten, its time set back", |path, document| {
+                use std::os::unix::fs::MetadataExt;
+                let before = fs::metadata(path).unwrap();
+                let changed = |file: &fs::Metadata| (file.ctime(), file.ctime_nsec());
+                // The clock of a file system can be coarse.
+                while changed(&fs::metadata(path).unwrap()) == changed(&before) {
+                    overwrite(path, document);
+                    set_written(path, before.modified().unwrap());
+                }
+            }),
+            ("another file of its name", |path, document| {
+                let written = fs::metadata(path).unwrap().modified().unwrap();
+                let other = path.with_extension("other");
+                overwrite(&other, document);
+                set_written(&other, written);
+                fs::rename(&other, path).unwrap();
+            }),
+            ("a directory of its name", |path, _| {
+                fs::remove_file(path).unwrap();
+                fs::create_dir(path).unwrap();
+            }),
+        ];
+        let mut wrong = Vec::new();
+        for (name, document, holds) in documents {
+            for (what, change) in changes.iter().chain(&unseen) {
+                // Before the first bad statement is read again, or the second.
+                for at in [0, 1] {
+                    let dir = tempfile::tempdir().unwrap();
+                    let path = dir.path().join(name);
+                    fs::write(&path, document).unwrap();
+                    let (read, change) = (path.clone(), *change);
+                    let before = move |n| {
+                        if n == at {
+                            change(&read, document);
+                        }
+                    };
+                    let (loaded, listed) = load_on(1, &path, Box::new(before));
+                    let loaded = loaded.map(|report| {
+                        let lost = (report.quarantined, report.quarantined_at_least);
+                        (report.inserted, lost)
+                    });
+                    // Whether each has its text, and whether its line is known: a Turtle parser
+                    // counts the lines itself.
+                    let kept: Vec<_> = (listed.into_iter())
+                        .map(|s| (s.text.map(|text| text.contains("old")), s.line > 0))
+                        .collect();
+                    let gone = (None, name == "a.ttl");
+                    let (first, lost) = match at {
+                        0 => (gone, 1),
+                        _ => ((Some(true), true), holds.0),
+                    };
+                    if !matches!(loaded, Ok((1, told)) if told == (lost + 1, true))
+                        || kept != [first, gone]
+                    {
+                        wrong.push((name, what, at, loaded, kept));
+                    }
+                }
+            }
+            // Left as it is, the file gives both texts, lines and counts.
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(name);
+            fs::write(&path, document).unwrap();
+            let (loaded, listed) = load_on(1, &path, Box::new(|_| ()));
+            let loaded = loaded.unwrap();
+            assert_eq!(
+                (loaded.quarantined, loaded.quarantined_at_least),
+                (2 * holds.0, holds.1),
+                "{name}"
+            );
+            assert!(listed.iter().all(|s| s.text.is_some() && s.line > 0));
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Spec: docs/design/quarantine.md section 2: a record's line is the document's. A part of an
+    /// N-Triples file is read on its own, and the lines before it are counted in the file: where
+    /// that is gone by then, the line is told as unknown.
+    #[test]
+    fn a_line_that_cant_be_counted_in_the_file_read_is_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.nt");
+        let lines = (1..=64).map(|n| format!("<urn:a b> <urn:p> \"{n}\" .\n"));
+        fs::write(&path, lines.collect::<String>()).unwrap();
+        let read = path.clone();
+        let before = move |n| {
+            if n == 0 {
+                fs::remove_file(&read).unwrap();
+            }
+        };
+        let (loaded, listed) = load_on(4, &path, Box::new(before));
+        assert_eq!(loaded.unwrap().quarantined_records, 64);
+        // The parts' errors come in any order: some may have been read before the removal.
+        let wrong: Vec<_> = (listed.iter())
+            .map(|s| (s.text.as_deref(), s.line))
+            .filter(|(text, line)| match text {
+                Some(text) => !text.contains(&format!("\"{line}\"")),
+                None => *line != 0,
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        assert!(listed.iter().any(|s| s.text.is_none()));
+    }
+
+    /// Spec: docs/design/quarantine.md section 5: a listing, and the look for one record, hold
+    /// what they return: in a store in memory they copy no other record.
+    #[test]
+    fn a_listing_copies_only_what_it_returns() {
+        if !nrese_exec::measure::alone() {
+            return;
+        }
+        const RECORDS: usize = 64;
+        const TEXT: usize = 100_000;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.nt");
+        let line = format!("<urn:a b> <urn:p> \"{}\" .\n", "x".repeat(TEXT));
+        fs::write(&path, line.repeat(RECORDS)).unwrap();
+        let store = crate::StoreService::new(crate::StoreConfig::in_memory()).unwrap();
+        store
+            .bulk_load(&crate::BulkLoadRequest {
+                files: vec![path],
+                replace: false,
+                graph: crate::GraphTarget::DefaultGraph,
+                invalid: None,
+            })
+            .unwrap();
+        let last = QuarantineFilter {
+            offset: RECORDS - 1,
+            limit: Some(1),
+            ..QuarantineFilter::default()
+        };
+        let quarantine = store.quarantine();
+        let (listed, peak) = nrese_exec::measure::measure(|| quarantine.list(&last).unwrap());
+        assert_eq!(listed.len(), 1);
+        assert!(peak < 2 * TEXT, "a listing of one record held {peak} bytes");
+        let id = &listed[0].statement.id;
+        let (found, peak) = nrese_exec::measure::measure(|| quarantine.get(id).unwrap());
+        assert_eq!(found.as_ref(), listed.first());
+        assert!(peak < 2 * TEXT, "the look for one record held {peak} bytes");
     }
 
     /// A load of one invalid statement: it publishes nothing.
