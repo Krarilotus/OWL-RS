@@ -56,8 +56,11 @@ use crate::error::{EngineError, EngineResult};
 use crate::mapped::Mapped;
 use crate::quad::EncodedQuad;
 
-/// Dictionary entries handed to the full-text index per batch while it is built.
-const TEXT_BATCH: u64 = 1 << 20;
+/// Dictionary entries handed to the full-text index per batch while it is built. The words of
+/// a batch are held until the shards have them, so this bounds most of the build's peak: with
+/// four times as many they were 264 MiB of the 461 MiB live at the peak over 1,000,000 short
+/// texts.
+const TEXT_BATCH: u64 = 1 << 18;
 
 const TAG_IRI: u8 = b'I';
 const TAG_BNODE: u8 = b'B';
