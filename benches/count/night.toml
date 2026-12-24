@@ -20,7 +20,8 @@
 # A query of some ten thousand instructions runs with the result cache at its default size, as on a server, and
 # `cache` says what every run has to be: "all hits", the same query again and again, or "no hits", each call about
 # another subject, put in the place of `subject`. A larger one runs without the cache: repeated, it would count
-# hits. So does one without a subject to change: limit-pattern and ask-pattern have only the first kind.
+# hits. limit-pattern and ask-pattern have no subject to change, so only the first kind. The hits stand for the
+# `route`: with the cache on, EXPLAIN shows what was kept and not the query's plan.
 
 [release]
 name = "v1.5.0"
@@ -39,8 +40,8 @@ read = ["nrese-rdf-io", "nrese-rdf", "nrese-xsd"]
 classify = ["nrese-dl", "nrese-owl", "nrese-store", "nrese-exec", "nrese-xsd"]
 
 [row]
-point-again = { case = "clients-lookups", crates = "query", query = "lookups/person", calls = 20000, compare = "bag", cache = "all hits", rows = 13, route = ["scan"] }
-point-each = { case = "clients-lookups", crates = "query", query = "lookups/person", calls = 2500, compare = "bag", cache = "no hits", subject = "u4711", rows = 32500, route = ["scan"] }
+point-again = { case = "clients-lookups", crates = "query", query = "lookups/person", calls = 20000, compare = "bag", cache = "all hits", rows = 13 }
+point-each = { case = "clients-lookups", crates = "query", query = "lookups/person", calls = 2500, compare = "bag", cache = "no hits", subject = "u4711", rows = 32500 }
 star = { case = "q-star", crates = "query", query = "q-star/star-city", calls = 2000, compare = "bag", rows = 5, route = ["index join"] }
 planted = { case = "q-star", crates = "query", query = "q-star/star-city", calls = 2000, planted = "star", compare = "bag", rows = 5, route = ["index join"] }
 snowflake = { case = "q-snowflake", crates = "query", query = "q-snowflake/snowflake", calls = 1500, compare = "bag", rows = 1, value = "2", route = ["index join", "join"] }
@@ -54,10 +55,10 @@ group-join = { case = "op-aggregates", crates = "query", query = "op-aggregates/
 sum = { case = "op-aggregates", crates = "query", query = "op-aggregates/score-by-tag", calls = 50, compare = "bag", rows = 12, route = ["join"] }
 top = { case = "q-topk", crates = "query", query = "q-topk/top-scores", calls = 200, compare = "answers", rows = 100, route = ["slice", "scan"] }
 top-offset = { case = "q-topk-shapes", crates = "query", query = "q-topk-shapes/c-offset", calls = 100, compare = "answers", rows = 100, route = ["slice", "scan"] }
-limit-again = { case = "q-limit-shapes", crates = "query", query = "q-limit-shapes/limit-pattern", calls = 20000, compare = "rows", cache = "all hits", rows = 10, route = ["limit pushdown"] }
+limit-again = { case = "q-limit-shapes", crates = "query", query = "q-limit-shapes/limit-pattern", calls = 20000, compare = "rows", cache = "all hits", rows = 10 }
 limit-join = { case = "q-limit-shapes", crates = "query", query = "q-limit-shapes/limit-join", calls = 200, compare = "rows", rows = 10, route = ["limit pushdown", "join"] }
 limit-optional = { case = "q-limit-shapes", crates = "query", query = "q-limit-shapes/limit-optional", calls = 1000, compare = "rows", rows = 10, route = ["limit pushdown", "index join"] }
-ask-again = { case = "q-limit-shapes", crates = "query", query = "q-limit-shapes/ask-pattern", calls = 20000, compare = "bag", cache = "all hits", rows = 1, route = ["limit pushdown"] }
+ask-again = { case = "q-limit-shapes", crates = "query", query = "q-limit-shapes/ask-pattern", calls = 20000, compare = "bag", cache = "all hits", rows = 1 }
 strings = { case = "op-strings", crates = "query", query = "op-strings/contains", calls = 500, compare = "bag", rows = 1, value = "71", route = ["dictionary string test"] }
 dates = { case = "op-dates", crates = "query", query = "op-dates/born-1990s", calls = 60, compare = "bag", rows = 1, value = "944", route = ["key count"] }
 construct = { case = "q-construct", crates = "query", query = "construct/pairs", calls = 12, compare = "bag", rows = 40000, route = ["scan"] }
@@ -76,10 +77,10 @@ read-rdfxml = { case = "read-rdfxml", crates = "read", read = "--read", data = "
 load-brf = { case = "load-brf", crates = "load", load = true, data = "documents literals=75000 nodes=0", twice = "documents literals=150000 nodes=0", beside = ".brf", calls = 1, rows = 75000 }
 limit-join-deep = { case = "limit-join-deep", crates = "query", query = "limit-join-deep/page", data = "pages rows=100000 partners=3 inferred=2000", calls = 80, compare = "rows", rows = 10, route = ["index join"] }
 inferred-page = { case = "inferred-page", crates = "query", query = "inferred-page/page", data = "pages rows=100000 partners=3 inferred=2000", args = ["--reason", "rdfs"], calls = 30, compare = "rows", rows = 10, route = ["index join"] }
-lookup-limit-again = { case = "lookup-limit", crates = "query", query = "lookup-limit/limit", calls = 50000, compare = "bag", cache = "all hits", rows = 1, route = ["limit pushdown"] }
-lookup-limit-each = { case = "lookup-limit", crates = "query", query = "lookup-limit/limit", calls = 2500, compare = "bag", cache = "no hits", subject = "u1234", rows = 2500, route = ["limit pushdown"] }
-lookup-ask-again = { case = "lookup-ask", crates = "query", query = "lookup-ask/ask", calls = 30000, compare = "bag", cache = "all hits", rows = 1, route = ["limit pushdown"] }
-lookup-ask-each = { case = "lookup-ask", crates = "query", query = "lookup-ask/ask", calls = 2500, compare = "bag", cache = "no hits", subject = "u1234", rows = 2500, route = ["limit pushdown"] }
+lookup-limit-again = { case = "lookup-limit", crates = "query", query = "lookup-limit/limit", calls = 50000, compare = "bag", cache = "all hits", rows = 1 }
+lookup-limit-each = { case = "lookup-limit", crates = "query", query = "lookup-limit/limit", calls = 2500, compare = "bag", cache = "no hits", subject = "u1234", rows = 2500 }
+lookup-ask-again = { case = "lookup-ask", crates = "query", query = "lookup-ask/ask", calls = 30000, compare = "bag", cache = "all hits", rows = 1 }
+lookup-ask-each = { case = "lookup-ask", crates = "query", query = "lookup-ask/ask", calls = 2500, compare = "bag", cache = "no hits", subject = "u1234", rows = 2500 }
 filter-regex = { case = "filter-regex", crates = "query", query = "filter-regex/ten", data = "labels rows=5000", calls = 12, compare = "bag", rows = 1, value = "0", route = ["key count"] }
 replace-short = { case = "replace-short", crates = "query", query = "replace-short/replace", data = "labels rows=5000", calls = 1, compare = "bag", rows = 1, value = "272626", route = ["group"], bound = -0.95 }
 fits = { case = "fits", crates = "query", query = "fits/both", data = "pages rows=0 both=131072", args = ["--reason", "rdfs", "--after-only"], after = "one", fits = 2760000, compare = "bag", rows = 131072, route = ["scan"] }

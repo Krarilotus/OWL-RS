@@ -41,7 +41,7 @@ class List(unittest.TestCase):
                     self.assertEqual(row["query"].split("/")[0], case["queries"])
                     text = (ROOT / "benches/fast/queries" / f"{row['query']}.rq").read_text(encoding="utf-8")
                     self.assertEqual(text.count(f":{row['subject']} "), 1) if "subject" in row else None
-                    self.assertTrue(row.get("route") and "rows" in row, "a query without its rows or its route")
+                    self.assertTrue("rows" in row and ("route" in row) != ("cache" in row), "a query without its rows, or its route or hits")
                     self.assertIn(row["compare"], ("answers", "bag", "rows") if "ORDER BY" in text else ("bag", "rows"))
                 if "after" in row:
                     self.assertTrue((ROOT / "benches/fast/updates/after-load" / f"{row['after']}.ru").is_file())
