@@ -642,12 +642,16 @@ impl Context<'_> {
                         bound_at.entry(v).or_insert(step + 1);
                     }
                 }
-                // One budget for the chain, by the weight of all of it.
+                let mut encoder = self.key_start(scope, 0);
+                encoder.tag(b'Q');
+                let start = encoder.bytes.len();
+                // One budget for the chain, by the weight of all of it: the sum of its keys'.
                 let conjuncts =
                     (joins.filters.iter()).map(|(c, _)| Node::Expression(c).held_bytes());
+                let ranges = joins.ranged.iter().flatten().map(|(_, r)| 16 * r.len());
                 let weights = joins.triples.iter().map(triple_bytes).chain(conjuncts);
                 let weight =
-                    weights.sum::<usize>() + joins.order.len() * (scope.context.len() + 64);
+                    weights.chain(ranges).sum::<usize>() + joins.order.len() * (start + 64);
                 let budget = scope.cache.key_budget(weight, &self.memory);
                 let mut keys = PrefixKeys {
                     keys: Vec::with_capacity(joins.order.len()),
@@ -661,9 +665,6 @@ impl Context<'_> {
                     .iter()
                     .map(|(_, read)| keys.applies_from(read))
                     .collect();
-                let mut encoder = self.key_start(scope, 0);
-                encoder.tag(b'Q');
-                let start = encoder.bytes.len();
                 let mut link = [0u8; 32];
                 let mut keyed = true;
                 for (step, &i) in joins.order.iter().enumerate() {
