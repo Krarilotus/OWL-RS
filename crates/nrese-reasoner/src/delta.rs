@@ -1526,18 +1526,23 @@ fn update_body<B: Base + ?Sized>(
             candidates.extend(equality.run(&state, operation)?);
         }
         drop(jobs);
-        // Transitive properties: newly declared ones closed in full (SCC condensation), the
-        // others per new edge. The module's own pairs keep the relation closed, so the
-        // next round skips them; edges from other rules are closed then.
+        // Transitive properties: newly declared ones closed in full (SCC condensation), one
+        // that lost pairs from the nodes whose pairs may differ, the others per new edge. The
+        // module's own pairs keep the relation closed, so the next round skips them; edges
+        // from other rules are closed then.
         let mut produced: Vec<Triple> = Vec::new();
         for &p in &program.transitive {
             if !transitive_before.contains(&p) || reclose.remove(&p) {
                 let mut all = Vec::new();
-                state
-                    .scan([None, Some(p), None], Seg::All, &stage, &mut |t| {
-                        all.push((t[0], t[2]))
-                    })
-                    .map_err(stopped)?;
+                if transitive_before.contains(&p) {
+                    all = pairs_to_reclose(&state, p, &hidden, &stage).map_err(stopped)?;
+                } else {
+                    state
+                        .scan([None, Some(p), None], Seg::All, &stage, &mut |t| {
+                            all.push((t[0], t[2]))
+                        })
+                        .map_err(stopped)?;
+                }
                 let closure: Vec<Triple> = nrese_exec::graph::transitive_closure_until(&all, stop)
                     .ok_or_else(Interrupted::default)?
                     .into_iter()
@@ -2099,6 +2104,49 @@ impl<B: Base + ?Sized> Prover<'_, '_, B> {
         }
         Ok(false)
     }
+}
+
+/// The pairs of the transitive `p` whose closure gives every pair `state` lacks, where `p`
+/// was closed before the update hid `hidden` and added `state`'s delta. A node that lost no
+/// pair and reached no new edge's start still has its pairs, and they are closed: so the
+/// pairs out of the other nodes, and out of the nodes those lead to, are enough. Each fact
+/// scanned counts on `poll`.
+fn pairs_to_reclose<S: Source + ?Sized>(
+    state: &S,
+    p: u64,
+    hidden: &HashSet<Triple>,
+    poll: &Poller<'_>,
+) -> Result<Vec<(u64, u64)>, Stopped> {
+    let lost = hidden.iter().filter(|f| f[1] == p).map(|f| f[0]);
+    let mut from: Vec<u64> = lost.collect();
+    let mut starts = Vec::new();
+    state.scan([None, Some(p), None], Seg::Delta, poll, &mut |t| {
+        if !hidden.contains(&t) {
+            starts.push(t[0]);
+        }
+    })?;
+    starts.sort_unstable();
+    starts.dedup();
+    for &a in &starts {
+        state.scan([None, Some(p), Some(a)], Seg::All, poll, &mut |t| {
+            from.push(t[0])
+        })?;
+    }
+    from.extend(starts);
+    let (mut seen, mut pairs) = (HashSet::new(), Vec::new());
+    // Those nodes, then the ones their pairs lead to.
+    for _ in 0..2 {
+        from.sort_unstable();
+        from.retain(|&x| seen.insert(x));
+        let first = pairs.len();
+        for &x in &from {
+            state.scan([Some(x), Some(p), None], Seg::All, poll, &mut |t| {
+                pairs.push((t[0], t[2]))
+            })?;
+        }
+        from = pairs[first..].iter().map(|&(_, y)| y).collect();
+    }
+    Ok(pairs)
 }
 
 /// Closes `p` after adding `edges` to a relation that is transitively closed apart from
