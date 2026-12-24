@@ -256,11 +256,11 @@ class Lead(unittest.TestCase):
 
     def test_a_lead_by_every_verdict_and_every_outcome_of_a_query_s_runs(self):
         """NRESE is ahead. It leads where its own query succeeded in all three runs and its answer is right, its integers in whatever
-        integer type; where the other side's succeeded in all three and its answer is right or wrong; or where the other side's failed or timed out in all
-        three and its answer is incomplete or unsupported. Nothing else leads."""
+        integer type; where the other side's succeeded in all three and its answer is right too; or where the other side's failed or timed out in all three and
+        its answer is incomplete or unsupported. Nothing else leads: where the answers differ, nobody does."""
         def leads(who, outcomes, verdict):
             if set(outcomes) == {"ok"}:
-                return verdict in ("ok", "reference", "integer-type") or who == "qlever" and verdict == "wrong"
+                return verdict in ("ok", "reference", "integer-type")
             return who == "qlever" and set(outcomes) <= {"failed", "timeout"} and verdict in ("incomplete", "unsupported")
 
         for who in ("nrese", "qlever"):
@@ -280,6 +280,14 @@ class Lead(unittest.TestCase):
                             (Path(tmp) / "prompt-answers.json").write_text(judged, encoding="utf-8")
                             answer(who, verdict)(Path(tmp))
                             self.assertEqual(versus.versus(Path(tmp))[0]["lead"], leads(who, outcomes, verdict))
+
+    def test_answers_that_differ_are_all_a_pair_shows(self):
+        for ahead, wrong in itertools.product(("nrese", "qlever"), repeat=2):
+            with self.subTest(ahead=ahead, wrong=wrong):
+                entry = self.entry(ahead_by(ahead), answer(wrong, "wrong"))
+                self.assertEqual((entry["verdict"], entry["lead"], "time" in entry, entry["why"]), ("no-verdict", False, False, f"answers differ: q2 ({wrong})"))
+                text = standings.render([{"id": "r", "started": "2026-12-23", "versus": [entry]}], {"nrese": {}, "qlever": {}}, Path("."))
+                self.assertIn(f"| q2 wrong ({wrong}) | 1/2 | - | **no-verdict** |", text)
 
     def test_a_tie_leads_nowhere_and_hides_no_missing_check(self):
         for change, verdict in ((None, "tie"), (answer("qlever", None), "no-verdict")):
