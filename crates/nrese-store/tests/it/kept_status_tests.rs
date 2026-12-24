@@ -16,7 +16,10 @@ use nrese_store::{
     SparqlUpdateRequest, StatementOp, StatementsRequest, StoreConfig, StoreService,
 };
 
-use crate::dl::{PREFIXES, insert, update};
+use crate::{
+    dl::{PREFIXES, insert, update},
+    support::Writes,
+};
 
 /// The reasons looked for, by a part of their text.
 const IMPORT: &str = "no ontology with that IRI is loaded";
