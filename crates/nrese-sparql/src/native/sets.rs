@@ -315,7 +315,7 @@ impl Context<'_> {
                 let mut solutions = self.eval_set(inner, &keep)?;
                 for ((variable, expression), read) in bindings.iter().zip(read) {
                     if read {
-                        solutions = self.extend(solutions, variable, expression)?;
+                        solutions = self.extend(solutions, variable, expression, 0)?;
                     }
                 }
                 solutions
@@ -563,7 +563,7 @@ impl Context<'_> {
             for &a in selected {
                 held.charge(group_count.saturating_mul(8))
                     .map_err(QueryEvaluationError::MemoryLimit)?;
-                values[a] = Some(self.aggregate_column(solutions, members, &aggregates[a])?);
+                values[a] = Some(self.aggregate_column(solutions, members, &aggregates[a], 0)?);
             }
             Ok(())
         };

@@ -1419,6 +1419,7 @@ dependencies = [
  "nrese-xsd",
  "parking_lot",
  "rayon",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
