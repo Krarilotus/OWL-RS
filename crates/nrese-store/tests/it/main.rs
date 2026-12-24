@@ -30,14 +30,18 @@ mod ill_typed_literal_status_tests;
 mod image_backup_tests;
 mod implicit_prefix_tests;
 mod inferred_access_tests;
+mod language_datatype_tests;
 mod literal_equality_status_tests;
 mod mutation_pipeline_tests;
 mod mutation_safety_tests;
+mod old_file_tests;
+mod open_settles_tests;
 mod ql_assertion_tests;
 mod ql_consistency_cases_tests;
 mod ql_consistency_setting_tests;
 mod ql_consistency_tests;
 mod ql_load_order_tests;
+mod ql_pattern_tests;
 mod ql_probe_warmth_tests;
 mod ql_rewriting_tests;
 // The schema reads' work counters it reads are in debug builds only.

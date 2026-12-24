@@ -84,8 +84,9 @@ pub trait PendingView: sealed::Sealed {
     /// True if the named graph `graph` has a quad, including pending changes.
     fn contains_named_graph(&self, graph: TermId) -> bool;
 
-    /// Non-empty named graphs, including pending changes, in id order.
-    fn named_graphs(&self) -> Vec<TermId>;
+    /// Non-empty named graphs, including pending changes, in id order: those `asked` for,
+    /// which is called before a graph is looked into.
+    fn named_graphs(&self, asked: impl Fn(TermId) -> bool) -> Vec<TermId>;
 
     /// Id of `term` in the transaction's vocabulary, if it has one. Never adds it.
     fn lookup(&self, term: TermRef<'_>) -> Option<TermId>;
@@ -213,8 +214,8 @@ impl<'e> PendingView for Transaction<'e> {
     }
 
     #[inline]
-    fn named_graphs(&self) -> Vec<TermId> {
-        Transaction::named_graphs(self)
+    fn named_graphs(&self, asked: impl Fn(TermId) -> bool) -> Vec<TermId> {
+        Transaction::named_graphs(self, asked)
     }
 
     #[inline]
@@ -359,8 +360,8 @@ impl<'e> PendingView for PrivateTransaction<'e> {
     }
 
     #[inline]
-    fn named_graphs(&self) -> Vec<TermId> {
-        PrivateTransaction::named_graphs(self)
+    fn named_graphs(&self, asked: impl Fn(TermId) -> bool) -> Vec<TermId> {
+        PrivateTransaction::named_graphs(self, asked)
     }
 
     #[inline]

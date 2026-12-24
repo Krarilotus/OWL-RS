@@ -733,7 +733,7 @@ fn canonical_number(literal: &Literal) -> Literal {
         _ => None,
     };
     match text {
-        Some(text) => Literal::new_typed_literal(text, literal.datatype().into_owned()),
+        Some(text) => literal.with_value(text),
         None => literal.clone(),
     }
 }
@@ -973,8 +973,14 @@ fn cell_by_value(cell: &str) -> String {
         return cell.to_owned();
     };
     let datatype = datatype.trim_end_matches('>');
-    by_value(&Literal::new_typed_literal(lexical, NamedNode::new_unchecked(datatype)).into())
-        .to_string()
+    by_value(
+        &Literal::new_typed_literal(
+            lexical,
+            nrese_rdf::Datatype::new(NamedNode::new_unchecked(datatype)).unwrap(),
+        )
+        .into(),
+    )
+    .to_string()
 }
 
 /// Whether a query's results hold a `MIN` or `MAX`, whose extreme may be any of equal values.
@@ -1621,6 +1627,11 @@ fn limits_stop_early_with_rows_of_the_full_result() {
         format!("?s <{EX}type> ?c ; <{EX}value> ?v FILTER NOT EXISTS {{ ?s <{EX}extra> ?t }}"),
         format!("?s <{EX}value> ?v OPTIONAL {{ ?s <{EX}extra> ?t }}"),
         format!("?s <{EX}value> ?v BIND(?v + 1 AS ?w) BIND(STR(?w) AS ?t)"),
+        format!("{{ ?s <{EX}value> ?v }} UNION {{ ?s <{EX}link> ?t }}"),
+        format!("{{ ?s <{EX}none> ?v }} UNION {{ ?s <{EX}value> ?v }}"),
+        format!(
+            "{{ ?s <{EX}link> ?s }} UNION {{ ?s <{EX}extra> ?t }} OPTIONAL {{ ?s <{EX}type> ?t }}"
+        ),
         format!("?s <{EX}type> ?c ; <{EX}link> ?t BIND(?t + 1 AS ?v)"),
     ] {
         let full_text = format!("SELECT * WHERE {{ {body} }}");
@@ -1642,6 +1653,34 @@ fn limits_stop_early_with_rows_of_the_full_result() {
     }
 }
 
+/// Spec: SPARQL 1.1 §18.5: a UNION holds the solutions of both arms, each as often as the arms
+/// do. A LIMIT that the first arm seems to fill, by the statements it may match, and doesn't, is
+/// filled from the next: of four statements one is a loop, once in each arm.
+#[test]
+fn a_limit_goes_on_in_the_next_arm_of_a_union_and_keeps_copies() {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let mut tx = engine.transaction();
+    for (s, o) in [("a", "a"), ("a", "b"), ("b", "c"), ("c", "a")] {
+        tx.insert(Quad::new(ex(s), ex("p"), ex(o), GraphName::DefaultGraph).as_ref());
+    }
+    tx.commit().unwrap();
+    let arm = format!("{{ ?x <{EX}p> ?x }}");
+    let snapshot = engine.snapshot();
+    let given = |end: &str| {
+        let text = format!("SELECT * WHERE {{ {arm} UNION {arm} }} {end}");
+        let query = SparqlParser::new().parse_query(&text).unwrap();
+        rows(
+            evaluate_query(&snapshot, &query, &QueryOptions::default()).unwrap(),
+            false,
+        )
+    };
+    let twice = vec![format!("<{EX}a>"); 2];
+    assert_eq!(given(""), twice);
+    assert_eq!(given("LIMIT 2"), twice);
+    assert_eq!(given("LIMIT 1"), twice[..1]);
+    assert_eq!(given("LIMIT 1 OFFSET 1"), twice[..1]);
+}
+
 /// String tests on a pattern's object (`CONTAINS`, `STRSTARTS`, `STRENDS`, on `?v` or
 /// `STR(?v)`) narrow its scan to the terms the dictionary says can pass: the same answers as
 /// the reference, over values of every kind (IRIs, simple, typed and language-tagged
@@ -1657,7 +1696,11 @@ fn dictionary_first_string_tests_equal_the_reference() {
         Literal::new_language_tagged_literal_unchecked("Web sémantique", "fr").into(),
         Literal::new_language_tagged_literal_unchecked("Semantic", "semantic").into(),
         Literal::new_typed_literal("Semantic", xsd::STRING).into(),
-        Literal::new_typed_literal("Semantic", ex("Semantic")).into(),
+        Literal::new_typed_literal(
+            "Semantic",
+            nrese_rdf::Datatype::new(ex("Semantic")).unwrap(),
+        )
+        .into(),
         Literal::new_typed_literal("1879", xsd::INTEGER).into(),
         Literal::new_typed_literal("18790", xsd::INTEGER).into(),
         Literal::new_typed_literal("1879-03-14", xsd::DATE).into(),
@@ -2793,7 +2836,7 @@ fn grouped_queries_with_aliases() {
                     ex("embedding"),
                     Literal::new_typed_literal(
                         lexical(&vector),
-                        NamedNode::new_unchecked(DATATYPE),
+                        nrese_rdf::Datatype::new(NamedNode::new_unchecked(DATATYPE)).unwrap(),
                     ),
                     GraphName::DefaultGraph,
                 )
@@ -3761,7 +3804,7 @@ impl Setting {
                     out.push(Quad::new(
                         ex(&format!("e{e}")),
                         geo("asWKT"),
-                        Literal::new_typed_literal(wkt, geo("wktLiteral")),
+                        Literal::new_typed_literal(wkt, nrese_rdf::vocab::geosparql::WKT_LITERAL),
                         GraphName::DefaultGraph,
                     ));
                 }
@@ -5636,8 +5679,11 @@ fn direct_results_equal_the_results_serialiser() {
         Literal::new_simple_literal("control \u{1} \u{1f} \u{8} \u{c} \r and unicode é ü 漢字 😀")
             .into(),
         Literal::new_language_tagged_literal_unchecked("hello", "en-GB").into(),
-        Literal::new_typed_literal("custom", NamedNode::new_unchecked("http://example.com/dt"))
-            .into(),
+        Literal::new_typed_literal(
+            "custom",
+            nrese_rdf::Datatype::new(NamedNode::new_unchecked("http://example.com/dt")).unwrap(),
+        )
+        .into(),
         Literal::new_typed_literal("typed string", xsd::STRING).into(),
         nrese_rdf::BlankNode::new_unchecked("b1").into(),
         NamedNode::new_unchecked("http://example.com/a\"b").into(),
@@ -7258,7 +7304,7 @@ fn numeric_expressions_and_totals_equal_the_reference() {
 fn numeric_values_keep_their_sparql_semantics() {
     let engine = Engine::new(EngineConfig::default()).unwrap();
     let snapshot = engine.snapshot();
-    let check = |body: String, expected: Option<(&str, nrese_rdf::NamedNodeRef<'_>)>| {
+    let check = |body: String, expected: Option<(&str, nrese_rdf::DatatypeRef<'_>)>| {
         let text = format!("PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> {body}");
         let query = SparqlParser::new().parse_query(&text).unwrap();
         let QueryResults::Solutions(mut solutions) =
@@ -7497,7 +7543,7 @@ fn aggregates_by_group_drop_erring_arguments_from_the_count() {
 #[test]
 fn counts_beside_a_sum_count_their_own_variable() {
     let xsd = |t: &str| format!("http://www.w3.org/2001/XMLSchema#{t}");
-    let decimal = |v: &str| Literal::new_typed_literal(v, NamedNode::new_unchecked(xsd("decimal")));
+    let decimal = |v: &str| Literal::new_typed_literal(v, nrese_rdf::vocab::xsd::DECIMAL);
     let int = |n: i64| format!("\"{n}\"^^<{}>", xsd("integer"));
     let kinds: [([Term; 3], String); 2] = [
         ([1_i64, 2, 3].map(|v| Literal::from(v).into()), int(3)),

@@ -41,6 +41,10 @@ store whose asserted data is inconsistent. This one holds statements that are no
    statements API, sessions, `TELL`) stay strict: they answer their client at once.
 6. `store.invalid_statements = "quarantine" | "strict"`, default `quarantine`; a load may
    ask for either (`--strict`, `--quarantine`; `invalid=` on the import endpoints).
+7. One invalid statement is read, not quarantined, strict or not: `"x"^^rdf:langString` without a
+   language tag, which earlier versions exported, is the plain string `"x"` in a replacing load
+   and in any load of RDF/XML, JSON-LD and Binary RDF ([older
+   exports](../ops/backups.md#older-exports)). An adding load of the other formats quarantines it.
 
 ## 2. What is kept
 

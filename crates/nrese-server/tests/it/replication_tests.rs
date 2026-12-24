@@ -146,7 +146,38 @@ async fn a_replica_follows_its_primary() -> Result<(), Box<dyn std::error::Error
         "the primary's inference: {inferred}"
     );
 
-    // The replica takes no writes.
+    // So does a backup of an earlier version the primary restores: what is written is the
+    // plain string, and what is inferred is made of it.
+    let old = "<http://example.com/a> <http://example.com/p> \"x\"^^<http://www.w3.org/1999/02/22-rdf-syntax-ns#langString> .\n\
+         <http://example.com/p> <http://www.w3.org/2000/01/rdf-schema#subPropertyOf> <http://example.com/q> .\n";
+    let restore = "/api/v1/repositories/nrese/restore";
+    let restored = reqwest::Client::new()
+        .post(format!("{base}{restore}"))
+        .header("content-type", "application/n-quads")
+        .body(old)
+        .send()
+        .await?;
+    assert!(restored.status().is_success(), "{}", restored.text().await?);
+    let written = "SELECT ?p ?o WHERE { ?s ?p ?o FILTER(ISLITERAL(?o) && DATATYPE(?o) = \
+         <http://www.w3.org/2001/XMLSchema#string>) } ORDER BY ?p";
+    catch_up(&base, &replica_state).await;
+    let want = query_text(primary_app.clone(), written).await?;
+    assert_eq!(want.matches("\"x\"").count(), 2, "{want}");
+    assert_eq!(query_text(replica_app.clone(), written).await?, want);
+
+    // The replica takes no writes, such a backup neither.
+    let response = replica_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(restore)
+                .method(Method::POST)
+                .header("content-type", "application/n-quads")
+                .body(Body::from(old))?,
+        )
+        .await?;
+    assert!(!response.status().is_success(), "{}", response.status());
+    assert_eq!(query_text(replica_app.clone(), written).await?, want);
     let response = replica_app
         .clone()
         .oneshot(

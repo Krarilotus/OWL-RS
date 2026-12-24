@@ -634,8 +634,9 @@ async fn explanations_through_the_engine_api() {
     assert_eq!(status, StatusCode::OK, "{text}");
     let body: serde_json::Value = serde_json::from_str(&text).unwrap();
     // Each of the two bodies has the form the description gives it.
-    let described =
-        |body| crate::support::body_is_as_described("/api/v1/repositories/{id}/explain", body);
+    let described = |body| {
+        crate::support::body_is_as_described("get", "/api/v1/repositories/{id}/explain", body)
+    };
     assert!(described(&body), "{text}");
     let steps = body["steps"].as_array().unwrap();
     assert_eq!(steps[0]["origin"], "inferred");

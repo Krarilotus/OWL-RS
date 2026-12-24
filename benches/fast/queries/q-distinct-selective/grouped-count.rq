@@ -1,0 +1,2 @@
+PREFIX e: <http://example.org/fast/>
+SELECT ?f (COUNT(?p) AS ?n) WHERE { e:u7 e:follows ?f OPTIONAL { ?p e:author ?f } } GROUP BY ?f HAVING (COUNT(?p) > 0)

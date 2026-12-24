@@ -115,7 +115,6 @@ run() {
     || infra "no Python $version for the suite (python.org's, scripts/lib/gate-tools.txt python-windows)"
   pybin=$(suite_python "$cache" benches/suite/requirements.txt "$base" "$runtime") \
     || infra "no Python environment for the suite with the declared runtime"
-  echo "$EPOCHSECONDS" | tee "${pybin%/*}/.last-used" > "${base%/tools/python.exe}/.last-used"
   export PATH="$pybin:$PATH"
   # The console's Node (scripts/lib/gate-node.sh), the job's own under the host's cache, first on
   # PATH: the tier's console step runs with the pinned build, never the host's. The stack tier
@@ -125,7 +124,6 @@ run() {
     # shellcheck source=gate-node.sh
     . scripts/lib/gate-node.sh
     nodebin=$(NRESE_PYTHON=python gate_node "$cache" scripts/lib/gate-tools.txt) || infra "no Node for the console"
-    echo "$EPOCHSECONDS" > "$nodebin/.last-used"
     export PATH="$nodebin:$PATH"
   fi
   # The pinned cargo-nextest (scripts/lib/gate-nextest.sh), first on PATH. Then the one the tier gets:

@@ -90,6 +90,10 @@ struct RepositoryView {
     default: bool,
     /// The reasoning mode in effect.
     reasoning: &'static str,
+    /// In words, what a repository with rules of its own reasons with: whose mode, and whether
+    /// the server's rules apply. Absent without such rules.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasons_with: Option<String>,
     /// Its settings as created or since changed; none while they are the defaults (the server's).
     #[serde(skip_serializing_if = "Option::is_none")]
     settings: Option<crate::repository_config::RepositorySettings>,
@@ -111,14 +115,17 @@ pub async fn repository_get(
     let (settings, reasoning) = repository
         .observe_repository()
         .ok_or_else(|| ApiError::not_found(format!("no repository '{id}'")))?;
-    Ok(Json(repository_view(id, settings, reasoning)).into_response())
+    let server = state.repositories().server_reasoner().config();
+    Ok(Json(repository_view(id, settings, reasoning, server)).into_response())
 }
 
 fn repository_view(
     id: String,
     settings: crate::repository_config::RepositorySettings,
     reasoning: &'static str,
+    server: &nrese_reasoner::ReasonerConfig,
 ) -> RepositoryView {
+    let reasons_with = reasons_with(&settings, reasoning, server);
     let settings = Some(settings)
         .filter(|settings| *settings != crate::repository_config::RepositorySettings::default());
     RepositoryView {
@@ -129,9 +136,35 @@ fn repository_view(
             .unwrap_or_else(|| format!("NRESE: {id}")),
         default: id == DEFAULT_REPOSITORY,
         reasoning,
+        reasons_with,
         settings,
         id,
     }
+}
+
+/// What a repository with rules of its own reasons with, in words: `reasoning` is the mode in
+/// effect for its `settings`, `server` the server's configuration. `None` without rules.
+fn reasons_with(
+    settings: &crate::repository_config::RepositorySettings,
+    reasoning: &str,
+    server: &nrese_reasoner::ReasonerConfig,
+) -> Option<String> {
+    let own = format!(
+        "this repository's rules '{}'",
+        settings.rules.as_ref()?.name
+    );
+    let mut words = match (reasoning, &settings.reasoning) {
+        ("custom", _) => format!("{own} alone"),
+        (mode, Some(_)) => format!("this repository's mode {mode} with {own}"),
+        (mode, None) => format!("the server's mode {mode} with {own}"),
+    };
+    if let Some(unused) = &server.rules {
+        words.push_str(&format!(
+            "; the server's rules '{}' don't apply",
+            unused.name()
+        ));
+    }
+    Some(words)
 }
 
 #[utoipa::path(put, path = "/api/v1/repositories/{id}", tag = "repositories", params(("id" = String, Path, description = "The repository's id (`nrese` is the default one)")),
@@ -786,6 +819,11 @@ struct ImportReport {
     parsed: u64,
     inserted: u64,
     deleted: u64,
+    /// Of those parsed, the same as another one, in the files or held before.
+    merged: u64,
+    /// All the repository asserts after the load, what it held before included.
+    quad_count: u64,
+    repaired: nrese_store::Repaired,
     /// Statements quarantined for syntax errors (the repository's quarantine).
     quarantined: u64,
     /// The same count, by its older name.
@@ -984,7 +1022,7 @@ pub async fn import(
                     )
                 }
                 ImportIssue::Load(error @ nrese_store::StoreError::LoadPublished { .. }) => {
-                    ApiError::internal(error.to_string())
+                    ApiError::internal(format!("{error}{}", progress.repaired_note()))
                 }
                 ImportIssue::Load(error) if error.is_term_too_deep() => {
                     ApiError::bad_request(format!("{error} (rdf.max_triple_term_depth)"))
@@ -992,7 +1030,7 @@ pub async fn import(
                 ImportIssue::Load(error) if error.is_request_error() => {
                     ApiError::bad_request(error.to_string())
                 }
-                ImportIssue::Load(_) => after_load(load, "send", None)
+                ImportIssue::Load(_) => after_load(&progress, "send", None)
                     .map_or_else(super::effect::unknown, ApiError::internal),
                 ImportIssue::Settle {
                     revision,
@@ -1012,14 +1050,15 @@ pub async fn import(
                         // sent again.
                         (None, None, Some(stopped)) => stopped,
                         _ => ApiError::internal(format!(
-                            "the load completed at published revision {revision}. Reasoning failed: {error}. Don't send it again."
+                            "the load completed at published revision {revision}. Reasoning failed: {error}. Don't send it again.{}",
+                            progress.repaired_note()
                         )),
                     }
                 }
             };
             error.render(Some(PublicationEffect::Import(load)))
         }
-        Err(error) => after_load(load, "send", None)
+        Err(error) => after_load(&progress, "send", None)
             .map_or(error, ApiError::internal)
             .render(Some(PublicationEffect::Import(load))),
     };
@@ -1027,14 +1066,15 @@ pub async fn import(
 }
 
 fn after_load(
-    load: WriteEffect,
+    progress: &LoadProgress,
     retry: &str,
     issue: Option<&nrese_store::StoreError>,
 ) -> Option<String> {
-    let revision = load.revision()?;
+    let revision = progress.load_effect().revision()?;
     let detail = issue.map_or_else(String::new, |issue| format!("{issue}. "));
     Some(format!(
-        "the load was published at revision {revision}, then the import stopped. {detail}Don't {retry} it again."
+        "the load was published at revision {revision}, then the import stopped. {detail}Don't {retry} it again.{}",
+        progress.repaired_note()
     ))
 }
 
@@ -1091,6 +1131,9 @@ fn import_report(
         parsed: loaded.parsed,
         inserted: loaded.inserted,
         deleted: loaded.deleted,
+        merged: loaded.merged,
+        quad_count: loaded.quad_count,
+        repaired: loaded.repaired.clone(),
         quarantined: loaded.quarantined,
         skipped: loaded.quarantined,
         load: loaded.load.clone(),
@@ -1143,7 +1186,8 @@ fn start_import(
         let outcome = import_worker(&state, &request, job.progress(), remove, || {
             job.phase("reasoning")
         });
-        let load = job.progress().load_effect();
+        let progress = job.progress();
+        let load = progress.load_effect();
         let outcome = match outcome {
             Ok((loaded, reasoning)) => {
                 serde_json::to_value(import_report(&loaded, reasoning.as_ref(), load))
@@ -1155,10 +1199,10 @@ fn start_import(
                     reason.published_note()
                 );
                 Ok(
-                    serde_json::json!({ "revision": revision, "warning": warning, "load_effect": load }),
+                    serde_json::json!({ "revision": revision, "warning": warning, "load_effect": load, "repaired": { "count": progress.repaired() } }),
                 )
             }
-            Err(ImportIssue::Load(error)) => Err(match after_load(load, retry, Some(&error)) {
+            Err(ImportIssue::Load(error)) => Err(match after_load(progress, retry, Some(&error)) {
                 Some(detail) => JobFailure::Failed(detail),
                 None => JobFailure::of_load(error, retry, Some(state.repositories().data_dir())),
             }),
@@ -1527,6 +1571,7 @@ async fn change_repository(
             changing.repository_id().to_owned(),
             settings,
             reasoning,
+            changing.repositories().server_reasoner().config(),
         )))
     })
     .await
@@ -1630,10 +1675,11 @@ pub async fn rules_get(
     responses((status = 200, description = "Stored; the inferences recomputed", body = RepositoryView, headers(("NRESE-SHACL"))),
         (status = 400, description = "Rules that don't compile: the first problem, with its line and column; or another `format`. Nothing changed", body = crate::http::openapi::Problem)))]
 /// Replaces the repository's user rules (administrators). They are compiled before they are
-/// stored, and take effect at once (the inferences recomputed). A GraphDB ruleset is the
-/// whole program; Notation3 rules add to the repository's ruleset. A repository without
-/// reasoning of its own gets what the rules need: `custom` for a ruleset, else the
-/// reasoning it has now.
+/// stored, and take effect at once (the inferences recomputed). The mode the
+/// repository names decides what they are, not the file's format: with `custom` the whole
+/// program, with any other mode added to its ruleset. Where it names none, Notation3 rules join
+/// the server's mode, in place of the server's rules (alone on a server without reasoning), and
+/// a GraphDB ruleset, a whole program of its own, runs alone: the repository becomes `custom`.
 pub async fn rules_put(
     authenticated: crate::auth::Authenticated,
     State(state): State<AppState>,
@@ -1663,15 +1709,12 @@ pub async fn rules_put(
     };
     let text = String::from_utf8(body.to_vec())
         .map_err(|_| ApiError::bad_request("the rules are not UTF-8"))?;
-    let changing = repository.clone();
     Ok(change_repository(repository, move |current| {
         let mut settings = current.clone();
-        if settings.reasoning.is_none() {
-            // The mode in effect now, under the change's lock.
-            settings.reasoning = Some(match (format.as_str(), changing.reasoner_mode_name()) {
-                ("pie", _) | (_, "disabled") => "custom".to_owned(),
-                (_, mode) => mode.to_owned(),
-            });
+        // A ruleset is a whole program; Notation3 rules join the server's mode, which stays
+        // the server's: it is never written here.
+        if settings.reasoning.is_none() && format == "pie" {
+            settings.reasoning = Some("custom".to_owned());
         }
         settings.rules = Some(crate::repository_config::RepositoryRules { name, format, text });
         Ok(settings)
@@ -1683,8 +1726,9 @@ pub async fn rules_put(
     params(("id" = String, Path, description = "The repository's id")),
     responses((status = 204, description = "Removed; the inferences recomputed", headers(("NRESE-SHACL"))),
         (status = 404, description = "No user rules", body = crate::http::openapi::Problem)))]
-/// Removes the repository's user rules (administrators); its reasoning stays, but a
-/// `custom` repository (the rules alone) returns to the server's.
+/// Removes the repository's user rules (administrators). A mode it names stays, but for
+/// `custom` (the rules alone); without one it reasons as the server does, with the server's
+/// rules.
 pub async fn rules_delete(
     authenticated: crate::auth::Authenticated,
     Repository(state): Repository,

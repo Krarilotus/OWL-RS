@@ -14,11 +14,13 @@ mod engine_tests;
 mod group_range_tests;
 mod index_encoding_tests;
 mod inferred_stack_tests;
+mod log_names_tests;
 mod private_search_tests;
 mod replication_tests;
 mod support;
 mod text_scope_tests;
 mod triple_depth_tests;
+mod untagged_insert_tests;
 mod vector_tests;
 mod vocabulary_tests;
 

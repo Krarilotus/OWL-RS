@@ -124,7 +124,7 @@ pub(crate) fn payload(headers: &HeaderMap, body: &Bytes) -> Result<RdfPayload, A
     Ok(RdfPayload {
         payload: body.clone(),
         format: parse_graph_content_format(header_value_str(headers.get(header::CONTENT_TYPE)))?,
-        base_iri: parse_rdf_base_iri(headers),
+        base_iri: parse_rdf_base_iri(headers)?,
     })
 }
 
@@ -992,10 +992,7 @@ mod tests {
         );
         assert_eq!(
             term("\"1\"^^<http://www.w3.org/2001/XMLSchema#int>").unwrap(),
-            Term::from(Literal::new_typed_literal(
-                "1",
-                NamedNode::new("http://www.w3.org/2001/XMLSchema#int").unwrap()
-            ))
+            Term::from(Literal::new_typed_literal("1", nrese_rdf::vocab::xsd::INT))
         );
         assert_eq!(
             term("\"caf\\u00E9\"").unwrap(),

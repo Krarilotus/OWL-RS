@@ -166,6 +166,11 @@ impl<R: Read> Lines<'_, R> {
         (self.line.saturating_sub(1), self.line_start)
     }
 
+    /// The byte offset the line returned last ends at, before its terminator.
+    pub(crate) fn end(&self) -> u64 {
+        self.offset - u64::from(!self.unterminated)
+    }
+
     /// The line `range` (from [`Lines::next`]).
     pub(crate) fn slice(&self, range: Range<usize>) -> &[u8] {
         match &self.source {

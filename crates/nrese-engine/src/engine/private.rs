@@ -20,7 +20,7 @@ use parking_lot::Mutex;
 
 use super::transaction::{Pending, SnapshotChanges};
 use super::{Inner, ReadModel, Snapshot, Version, VersionData, Watch};
-use crate::error::{EngineError, EngineResult};
+use crate::error::{EngineError, EngineResult, check_tagged};
 use crate::quad::{EncodedQuad, EncodedTriple, QuadPattern};
 use crate::term::TermId;
 use crate::term::overlay::Overlay;
@@ -143,11 +143,13 @@ impl<'e> PrivateTransaction<'e> {
     }
 
     /// Asserts `quad`, its terms interned as [`Self::try_intern`] does; `false` if it was
-    /// already asserted. The pending changes' growth is charged as
+    /// already asserted. An untagged language string is refused first
+    /// ([`EngineError::UntaggedLanguageString`]). The pending changes' growth is charged as
     /// [`Self::try_insert_encoded`]'s; refused there, the terms interned for it stay, its own and
     /// charged, as a refused triple term's components do.
     pub fn try_insert(&mut self, quad: QuadRef<'_>) -> EngineResult<bool> {
         self.overlay.check_term(quad.object)?;
+        check_tagged(quad.object)?;
         let encoded = self.overlay.intern_quad(quad)?;
         self.try_insert_encoded(encoded)
     }
@@ -374,8 +376,8 @@ impl<'e> PrivateTransaction<'e> {
         self.pending.contains_named_graph(graph)
     }
 
-    pub fn named_graphs(&self) -> Vec<TermId> {
-        self.pending.named_graphs()
+    pub fn named_graphs(&self, asked: impl Fn(TermId) -> bool) -> Vec<TermId> {
+        self.pending.named_graphs(asked)
     }
 
     /// Asserts an encoded quad, its ids from this transaction's vocabulary ([`Self::try_intern`]

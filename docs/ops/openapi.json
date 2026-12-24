@@ -924,8 +924,20 @@
           "load_effect": {
             "$ref": "#/components/schemas/ImportEffect"
           },
+          "merged": {
+            "description": "Of those parsed, the same as another one, in the files or held before.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "parsed": {
             "description": "Statements parsed, duplicates included.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "quad_count": {
+            "description": "All the repository asserts after the load, what it held before included.",
             "format": "int64",
             "minimum": 0,
             "type": "integer"
@@ -947,6 +959,9 @@
               }
             ]
           },
+          "repaired": {
+            "$ref": "#/components/schemas/Repaired"
+          },
           "revision": {
             "format": "int64",
             "minimum": 0,
@@ -965,6 +980,9 @@
           "parsed",
           "inserted",
           "deleted",
+          "merged",
+          "quad_count",
+          "repaired",
           "quarantined",
           "skipped",
           "elapsed_ms"
@@ -1060,7 +1078,7 @@
             ]
           },
           "report": {
-            "description": "Its report when done. A failed import whose load's effect is known keeps it\nbeside its `error`.",
+            "description": "Its report when done. A failed import whose load's effect is known keeps it, with the\n`count` of statements `repaired`, beside its `error`.",
             "type": [
               "object",
               "null"
@@ -1361,7 +1379,7 @@
             ]
           },
           "request_id": {
-            "description": "The request's id, as in the `x-request-id` header.",
+            "description": "The request's id, as in the `x-request-id` header; a 500 is in the server's log under it.",
             "type": [
               "string",
               "null"
@@ -1603,18 +1621,43 @@
         ],
         "type": "object"
       },
+      "Repaired": {
+        "description": "Statements of the input that were read repaired.",
+        "properties": {
+          "count": {
+            "description": "Language strings without a language tag, which are no literals: read as plain strings.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "examples": {
+            "description": "The first of them in the files' order, at most five: the file, the byte the reader had\nreached after the statement (JSON-LD: none), then up to 100 characters each of its subject\nand its predicate as N-Triples writes them (a long IRI loses its `>`) and of the literal's\ntext, and the datatype; not its graph nor the triple terms around the literal.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "note": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "count"
+        ],
+        "type": "object"
+      },
       "ReplicationStatus": {
         "description": "`GET /api/v1/replication/status`.",
         "properties": {
           "checked": {
-            "description": "A replica's: whether a round has come to its verdict since this server started,\napplied or stopped following. Until one has, the checks that stop it following\nhaven't run since the start: a replica that had stopped following is ready again\nafter a restart, and its first round, run at once, checks it again.",
+            "description": "A replica's: whether a round has come to its verdict since this server started:\napplied, or found it out of line (`diverged`). Until one has, the checks of that\nhaven't run since the start: a replica that had stopped following is ready again\nafter a restart, and its first round, run at once, checks it again.",
             "type": [
               "boolean",
               "null"
             ]
           },
           "diverged": {
-            "description": "Set when this replica stopped following: at its primary's latest revision its counts\ndiffer from the primary's, the primary's latest revision is before its own, or the\nprimary's records don't continue its dictionary. It isn't ready, and starts again from\nan empty data directory.",
+            "description": "Set when this replica stopped following: at its primary's latest revision its counts\ndiffer from the primary's, the primary's latest revision is before its own, or the\nprimary's records don't continue its dictionary. It isn't ready, and starts again from\nan empty data directory. Set too while the primary's log doesn't hold its next revision:\nit isn't ready, but goes on asking, and the next round that succeeds clears it.",
             "type": [
               "string",
               "null"
@@ -1826,6 +1869,13 @@
             "description": "The reasoning mode in effect.",
             "type": "string"
           },
+          "reasons_with": {
+            "description": "In words, what a repository with rules of its own reasons with: whose mode, and whether\nthe server's rules apply. Absent without such rules.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "settings": {
             "oneOf": [
               {
@@ -1847,6 +1897,66 @@
           "path",
           "default",
           "reasoning"
+        ],
+        "type": "object"
+      },
+      "RestoreReport": {
+        "properties": {
+          "checksum_sha256": {
+            "type": "string"
+          },
+          "checksum_verified": {
+            "description": "The payload's closing checksum comment (`# nrese-sha256`) was there and matched.",
+            "type": "boolean"
+          },
+          "format": {
+            "type": "string"
+          },
+          "merged": {
+            "description": "Of those read, the same as another one.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "quad_count": {
+            "description": "All the repository asserts now.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "read": {
+            "description": "The backup's statements, as many as its `x-nrese-quad-count`.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "repaired": {
+            "$ref": "#/components/schemas/Repaired"
+          },
+          "replaced_existing": {
+            "description": "The repository held statements before.",
+            "type": "boolean"
+          },
+          "revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "revision",
+          "read",
+          "merged",
+          "quad_count",
+          "repaired",
+          "format",
+          "checksum_sha256",
+          "checksum_verified",
+          "replaced_existing"
         ],
         "type": "object"
       },
@@ -7686,7 +7796,9 @@
           "200": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/RestoreReport"
+                }
               }
             },
             "description": "Restored",
@@ -7785,7 +7897,7 @@
             "$ref": "#/components/responses/Unavailable"
           }
         },
-        "summary": "Removes the repository's user rules (administrators); its reasoning stays, but a\n`custom` repository (the rules alone) returns to the server's.",
+        "summary": "Removes the repository's user rules (administrators). A mode it names stays, but for\n`custom` (the rules alone); without one it reasons as the server does, with the server's\nrules.",
         "tags": [
           "reasoning"
         ]
@@ -7938,7 +8050,7 @@
             "$ref": "#/components/responses/Unavailable"
           }
         },
-        "summary": "Replaces the repository's user rules (administrators). They are compiled before they are\nstored, and take effect at once (the inferences recomputed). A GraphDB ruleset is the\nwhole program; Notation3 rules add to the repository's ruleset. A repository without\nreasoning of its own gets what the rules need: `custom` for a ruleset, else the\nreasoning it has now.",
+        "summary": "Replaces the repository's user rules (administrators). They are compiled before they are\nstored, and take effect at once (the inferences recomputed). The mode the\nrepository names decides what they are, not the file's format: with `custom` the whole\nprogram, with any other mode added to its ruleset. Where it names none, Notation3 rules join\nthe server's mode, in place of the server's rules (alone on a server without reasoning), and\na GraphDB ruleset, a whole program of its own, runs alone: the repository becomes `custom`.",
         "tags": [
           "reasoning"
         ]

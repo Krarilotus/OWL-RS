@@ -131,11 +131,11 @@ fn eager_aggregation_keeps_what_a_blank_node_joins() {
         plain,
         "?a is shared: aggregated first"
     );
-    // The path's two steps are joined through a blank node, one on each side.
-    let path = pattern(
-        "SELECT ?b (COUNT(*) AS ?n) WHERE { ?a <urn:p1> ?b . ?a <urn:p0> <urn:e0> . ?b <urn:p2>/<urn:p2> ?d } GROUP BY ?b",
+    // Two triples joined through a blank node, one on each side.
+    let blank = pattern(
+        "SELECT ?b (COUNT(*) AS ?n) WHERE { ?a <urn:p1> ?b . ?a <urn:p0> <urn:e0> . ?b <urn:p2> _:m . _:m <urn:p2> ?d } GROUP BY ?b",
     );
-    assert_eq!(super::eager_aggregation(&path), path);
+    assert_eq!(super::eager_aggregation(&blank), blank);
 }
 
 #[test]
