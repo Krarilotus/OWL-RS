@@ -336,6 +336,11 @@ async fn run() -> Result<()> {
         );
         return Ok(());
     }
+    if cli.command == CliCommand::Serve {
+        // First of all: the repository isn't changed before the server's own store is known to
+        // be that, which its directory then says.
+        nrese_store::SystemStore::check_beside(&config.store)?;
+    }
     let replica = config.store.replica;
     if replica && cli.command == CliCommand::Serve {
         // A replica's start: the primary's image, if the data directory holds no store.
@@ -348,7 +353,27 @@ async fn run() -> Result<()> {
         }
     }
     // The role is the store's before it opens: a replica takes no certificate at its open.
-    let store = StoreService::new(config.store.clone())?;
+    let only_reads = matches!(
+        &cli.command,
+        CliCommand::Backup(_) | CliCommand::PrintQuery(_)
+    );
+    let store = StoreService::new(nrese_store::StoreConfig {
+        format: match only_reads {
+            true => nrese_store::StoreFormat::AsFound,
+            false => config.store.format,
+        },
+        ..config.store.clone()
+    })?;
+    if only_reads {
+        let held = store.untagged_language_strings();
+        if held > 0 {
+            eprintln!(
+                "this store has {held} literals of a form RDF doesn't have, language strings \
+                 without a language: open it once for writing to convert them (a replica takes \
+                 that from its primary)"
+            );
+        }
+    }
     default.apply(&store);
     if let CliCommand::Backup(dir) = &cli.command {
         let manifest = store
@@ -365,7 +390,7 @@ async fn run() -> Result<()> {
     }
     let program = default_reasoner.materialised_program();
     if let CliCommand::Query(query) = cli.command {
-        bring_inferences_up_to_date(&store, program.as_ref(), replica)?;
+        bring_inferences_up_to_date(&store, &default_reasoner)?;
         // A replica's marker is left from a start as a primary: one not for the configured
         // rules vouches for a closure they don't make. Here, not in the shared arm: the
         // server's start goes on to apply the primary's rebuild.
@@ -390,7 +415,7 @@ async fn run() -> Result<()> {
         return print_query(&store, print, ql_without_basis);
     }
     if let CliCommand::Load(load) = cli.command {
-        load_and_settle(&store, load, &default_reasoner, program.as_ref())?;
+        load_and_settle(&store, load, program.as_ref())?;
         // The planner's statistics belong to the loaded store: built here, saved beside
         // the checkpoint, read by the server at its first query.
         let started = std::time::Instant::now();
@@ -401,7 +426,7 @@ async fn run() -> Result<()> {
         );
         return Ok(());
     }
-    bring_inferences_up_to_date(&store, program.as_ref(), replica)?;
+    bring_inferences_up_to_date(&store, &default_reasoner)?;
     if config.store.federation.enabled() {
         let client = nrese_server::federation::HttpServiceClient::new(
             config.store.federation.clone(),
@@ -519,49 +544,43 @@ async fn run() -> Result<()> {
     served.context("nrese-server terminated unexpectedly")
 }
 
-/// Reasoner v2: brings the inferred stack in line with the configured rules, unless the
-/// recorded state says it already is (same rules and semantics). Without reasoning, a
-/// leftover stack is cleared so reads never see stale inferences. Before the first read of
-/// whatever reads inferences: the server, and `query`.
-fn bring_inferences_up_to_date(
-    store: &StoreService,
-    program: Option<&nrese_reasoner::RuleProgram>,
-    replica: bool,
-) -> Result<()> {
-    match program {
-        // A replica's inferences come with the primary's records.
-        _ if replica => {
+/// The inferences brought in line with the configured rules
+/// ([`StoreService::settle_inferences`]), and what that did logged: before the first read of
+/// the server, and of `query`.
+fn bring_inferences_up_to_date(store: &StoreService, reasoning: &ReasonerConfig) -> Result<()> {
+    use nrese_store::SettledInferences::{Cleared, Current, Rebuilt, Replica};
+    let program = reasoning.materialised_program();
+    let settled = rebuilding(store, || store.settle_inferences(reasoning));
+    match settled.context(match program {
+        Some(_) => "startup reasoning failed",
+        None => "clearing inferences failed",
+    })? {
+        Replica => {
             tracing::info!("read replica: no reasoning here, the primary's log carries it");
         }
-        Some(program) if store.reasoning_is_current(program) => {
-            tracing::info!(ruleset = %program.name(), "inferred stack is current");
+        Current => {
+            let ruleset = program.map(|program| program.name());
+            tracing::info!(ruleset = ruleset.as_deref(), "inferred stack is current");
         }
-        Some(program) => {
-            rematerialise(store, program).context("startup reasoning failed")?;
+        Cleared(cleared) if cleared > 0 => {
+            tracing::info!(cleared, "reasoning is off: inferred stack cleared");
         }
-        None => {
-            let cleared = store
-                .clear_inferred()
-                .context("clearing inferences failed")?;
-            if cleared > 0 {
-                tracing::info!(cleared, "reasoning is off: inferred stack cleared");
-            }
-        }
+        Rebuilt | Cleared(_) => {}
     }
     Ok(())
 }
 
-/// The inferences rebuilt; a panic in the rebuild (a defect) ends in a message that names
+/// `rebuild` of the store's inferences; a panic in it (a defect) ends in a message that names
 /// the store and how to start without reasoning, not an anonymous exit. A debug build
 /// panics there for a test with `NRESE_TEST_PANIC_IN_REBUILD`.
-fn rematerialise(
+fn rebuilding<T>(
     store: &StoreService,
-    program: &nrese_reasoner::RuleProgram,
-) -> Result<nrese_store::MaterialisationReport> {
+    rebuild: impl FnOnce() -> nrese_store::StoreResult<T>,
+) -> Result<T> {
     let rebuild = || {
         #[cfg(debug_assertions)]
         assert!(std::env::var_os("NRESE_TEST_PANIC_IN_REBUILD").is_none());
-        store.rematerialise(program)
+        rebuild()
     };
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(rebuild)) {
         Ok(report) => Ok(report?),
@@ -659,7 +678,6 @@ fn print_query(
 fn load_and_settle(
     store: &StoreService,
     load: LoadCommand,
-    reasoner: &ReasonerConfig,
     program: Option<&nrese_reasoner::RuleProgram>,
 ) -> Result<()> {
     let progress = LoadProgress::default();
@@ -679,9 +697,8 @@ fn load_and_settle(
         let Some(program) = program else {
             return Ok(());
         };
-        store.use_dl(reasoner.mode().is_dl(), reasoner.rules.is_some());
-        let report =
-            rematerialise(store, program).context("reasoning after the bulk load failed")?;
+        let report = rebuilding(store, || store.rematerialise(program))
+            .context("reasoning after the bulk load failed")?;
         let publication = store.publication_report();
         use nrese_store::ConsistencyStatus::{Inconsistent, NotAssessed, Undecided};
         if let Inconsistent { violations } = publication.claim.consistency() {
@@ -756,24 +773,24 @@ fn bulk_load(store: &StoreService, load: LoadCommand, progress: &LoadProgress) -
         invalid: load.invalid,
     };
     let report = store.bulk_load_with(&request, progress).map_err(|error| match error {
-        nrese_store::StoreError::LoadPublished { revision, reason, .. } => anyhow::anyhow!(
-            "the load completed at published revision {revision}. Its quarantine record couldn't be kept: {reason}.{} Don't load it again.{}",
-            reason.published_note(),
-            progress.repaired_note()
-        ),
         nrese_store::StoreError::LoadQuarantineNotRecorded(error) => {
             let data_dir = &store.config().data_dir;
             anyhow::Error::msg(error.unpublished_message("load", Some(data_dir)))
         }
         error @ nrese_store::StoreError::ShaclImportRefused => anyhow::Error::new(error),
-        error => match progress.load_effect().revision() {
-            Some(revision) => anyhow::Error::new(error).context(
+        error => match (error.unkept_quarantine(), progress.load_effect().revision()) {
+            (Some((revision, reason)), _) => anyhow::anyhow!(
+                "the load completed at published revision {revision}. Its quarantine record couldn't be kept: {reason}.{} Don't load it again.{}",
+                reason.published_note(),
+                progress.repaired_note()
+            ),
+            (None, Some(revision)) => anyhow::Error::new(error).context(
                 format!(
                     "the load was published at revision {revision}. Don't load it again.{}",
                     progress.repaired_note()
                 ),
             ),
-            None => anyhow::Error::new(error).context("bulk load failed"),
+            (None, None) => anyhow::Error::new(error).context("bulk load failed"),
         },
     })?;
     let seconds = report.elapsed.as_secs_f64();

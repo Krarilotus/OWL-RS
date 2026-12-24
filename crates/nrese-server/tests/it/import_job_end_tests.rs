@@ -32,7 +32,7 @@ async fn import_panicking_at(at: LoadPanic, again: bool) -> (Router, u64, Value)
     )
     .unwrap();
     let store = state.store();
-    let app = nrese_server::build_app(state);
+    let app = crate::support::build_app(state);
     if again {
         let (status, body) = send(&app, Method::POST, IMPORT, Some("text/turtle"), STATEMENT).await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -77,7 +77,7 @@ async fn shacl_receipt_import_keeps_the_load_after_an_engine_install_error() {
         .unwrap();
         let store = state.store();
         let revision = store.current_revision() + 1;
-        let app = nrese_server::build_app(state);
+        let app = crate::support::build_app(state);
         let _fault = BulkInstallFailure::arm(dir.path());
         let uri = format!("{IMPORT}?async={asynchronous}");
         let (status, body) = send(&app, Method::POST, &uri, Some("text/turtle"), STATEMENT).await;
@@ -120,7 +120,7 @@ async fn shacl_receipt_import_keeps_its_load_after_a_marker_error() {
         .unwrap();
         let store = state.store();
         let load_revision = store.current_revision() + 1;
-        let app = nrese_server::build_app(state);
+        let app = crate::support::build_app(state);
         std::fs::create_dir(dir.path().join("reasoning.state.tmp")).unwrap();
         let uri = format!("{IMPORT}?async={asynchronous}");
         let (status, body) = send(
@@ -179,7 +179,7 @@ async fn shacl_receipt_rebuild_answer_keeps_the_install_on_engine_error() {
                 .unwrap();
         }
         let revision = store.current_revision() + u64::from(change);
-        let app = nrese_server::build_app(state);
+        let app = crate::support::build_app(state);
         let _fault = BulkInstallFailure::arm(dir.path());
         let (status, body) = send(
             &app,
@@ -214,7 +214,7 @@ async fn shacl_receipt_rolled_back_settings_have_no_receipt_in_the_answer() {
     )
     .unwrap();
     let store = state.store();
-    let app = nrese_server::build_app(state);
+    let app = crate::support::build_app(state);
     let (status, body) = send(
         &app,
         Method::POST,
@@ -274,7 +274,7 @@ async fn shacl_receipt_refused_candidate_only_reports_the_conflict() {
             invalid: None,
         })
         .unwrap();
-    let app = nrese_server::build_app(state);
+    let app = crate::support::build_app(state);
     let (status, body) = send(
         &app,
         Method::POST,
@@ -391,7 +391,7 @@ async fn a_published_repair_is_told_when_a_later_step_fails() {
         )
         .unwrap();
         let store = state.store();
-        let app = nrese_server::build_app(state);
+        let app = crate::support::build_app(state);
         let document = if quarantine {
             store.quarantine().fail_next_commit();
             format!("{repaired}this is not a statement\n")

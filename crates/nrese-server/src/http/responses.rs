@@ -228,20 +228,23 @@ pub struct ExtendedHealthResponse {
     pub degraded: Vec<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+#[schema(as = RestoreReport)]
 pub struct AdminRestoreResponse {
     pub status: &'static str,
     pub revision: u64,
-    /// The backup's statements, as many as its `x-nrese-quad-count`; `merged` of them were
-    /// the same as another one.
+    /// The backup's statements, as many as its `x-nrese-quad-count`.
     pub read: u64,
+    /// Of those read, the same as another one.
     pub merged: u64,
+    /// All the repository asserts now.
     pub quad_count: u64,
     pub repaired: nrese_store::Repaired,
     pub format: &'static str,
     pub checksum_sha256: String,
     /// The payload's closing checksum comment (`# nrese-sha256`) was there and matched.
     pub checksum_verified: bool,
+    /// The repository held statements before.
     pub replaced_existing: bool,
 }
 

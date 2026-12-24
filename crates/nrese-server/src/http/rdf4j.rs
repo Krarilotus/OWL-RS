@@ -124,7 +124,7 @@ pub(crate) fn payload(headers: &HeaderMap, body: &Bytes) -> Result<RdfPayload, A
     Ok(RdfPayload {
         payload: body.clone(),
         format: parse_graph_content_format(header_value_str(headers.get(header::CONTENT_TYPE)))?,
-        base_iri: parse_rdf_base_iri(headers),
+        base_iri: parse_rdf_base_iri(headers)?,
     })
 }
 
@@ -174,6 +174,9 @@ pub(crate) fn update(
 pub(crate) fn store_error(error: nrese_store::StoreError) -> ApiError {
     if error.is_request_error() {
         return ApiError::bad_request(error.to_string());
+    }
+    if error.is_unsettled() {
+        return crate::access::unsettled(&error.to_string());
     }
     crate::http::sparql::memory_stopped(&error)
         .unwrap_or_else(|| ApiError::internal(error.to_string()))

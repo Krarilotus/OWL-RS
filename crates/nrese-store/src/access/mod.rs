@@ -359,6 +359,8 @@ pub enum AccessError {
     /// Too many password checks at once: try again shortly.
     Busy(String),
     Store(String),
+    /// Whether the change is stored is unknown until the server starts again; it isn't served.
+    Unsettled(String),
     /// The request's memory has no room for it: the request's refusal, as a query's is.
     MemoryLimit(nrese_exec::BudgetExceeded),
 }
@@ -372,13 +374,24 @@ impl fmt::Display for AccessError {
             | Self::Conflict(m)
             | Self::Throttled(m)
             | Self::Busy(m)
-            | Self::Store(m) => f.write_str(m),
+            | Self::Store(m)
+            | Self::Unsettled(m) => f.write_str(m),
             Self::MemoryLimit(exceeded) => exceeded.fmt(f),
         }
     }
 }
 
 impl std::error::Error for AccessError {}
+
+/// What a write of the system store met.
+impl From<crate::StoreError> for AccessError {
+    fn from(error: crate::StoreError) -> Self {
+        match error.is_unsettled() {
+            true => Self::Unsettled(error.to_string()),
+            false => Self::Store(error.to_string()),
+        }
+    }
+}
 
 /// The personal space's workspace name of `user`.
 pub fn personal_space(user: &str) -> String {

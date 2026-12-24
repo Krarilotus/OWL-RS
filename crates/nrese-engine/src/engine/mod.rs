@@ -85,7 +85,7 @@ pub use snapshot::{
 pub use transaction::{CommitSummary, Transaction};
 pub use watched::WatchedRef;
 pub(crate) use watched::{Version, Watch};
-pub use writer::{CommitNote, CommitPublication, Finished, NoteError, WriterHeld};
+pub use writer::{CommitNote, CommitPublication, Finished, NoteError, RecordWriter, WriterHeld};
 
 /// `slot` (the writer or checkpoint slot, `name`d), taken if free; otherwise waited for off
 /// the Rayon pool, and refused on a pool thread ([`EngineError::SlotBusy`]). Its holder runs
@@ -111,12 +111,15 @@ fn on_the_pool(instead: &str) -> ! {
     )
 }
 
-/// The infallible bulk forms' answer to a refusal: a read replica's
-/// ([`EngineError::ReplicaWrite`], the caller's error), or the pool's ([`on_the_pool`]).
+/// The infallible writer forms' answer to a refusal: a read replica's
+/// ([`EngineError::ReplicaWrite`], the caller's error), a poisoned log's, or the pool's
+/// ([`on_the_pool`]).
 #[cold]
 fn refused(error: EngineError, instead: &str) -> ! {
     match error {
-        EngineError::ReplicaWrite => panic!("{error}: use Engine::{instead}"),
+        EngineError::ReplicaWrite | EngineError::WalPoisoned => {
+            panic!("{error}: use Engine::{instead}")
+        }
         _ => on_the_pool(instead),
     }
 }
@@ -139,7 +142,7 @@ pub struct EngineConfig {
     pub max_triple_term_depth: usize,
     /// A read replica's engine: its content comes only from its primary's log
     /// ([`Engine::apply_log`]). Local content is refused ([`EngineError::ReplicaWrite`]): a
-    /// transaction's commit, a bulk load, a rematerialisation and new system vocabulary.
+    /// writer, a commit, a bulk load, a rematerialisation and new system vocabulary.
     pub replica: bool,
     /// `budgets.compaction_memory`: what a merge of runs may hold beside the run it builds,
     /// by a conservative planning bound computed before the merge, the open's replay included.
@@ -268,6 +271,19 @@ impl CommitRecord {
                 &in_default_graph(&self.inferred_deletes),
             ),
         ]
+    }
+
+    /// The statements the asserted and the inferred stack hold after this record, where they
+    /// held `held` before; `None` where it deletes more than there is.
+    pub(crate) fn counts_after(&self, [asserted, inferred]: [u64; 2]) -> Option<[u64; 2]> {
+        Some([
+            asserted
+                .checked_add(self.inserts.len() as u64)?
+                .checked_sub(self.deletes.len() as u64)?,
+            inferred
+                .checked_add(self.inferred_inserts.len() as u64)?
+                .checked_sub(self.inferred_deletes.len() as u64)?,
+        ])
     }
 
     /// Whether the record puts a quad in a named graph: then a default-graph asserted stack
@@ -1098,8 +1114,8 @@ struct Inner {
 
 impl Inner {
     /// Refuses local content on a read replica's engine ([`EngineConfig::replica`]): asked
-    /// where a commit, bulk load or rematerialisation starts and where system vocabulary is
-    /// asked for ([`EngineConfig::replica`] says what each leaves untouched).
+    /// where a transaction, commit, bulk load or rematerialisation starts and where system
+    /// vocabulary is asked for ([`EngineConfig::replica`] says what each leaves untouched).
     fn refuse_local_content(&self) -> EngineResult<()> {
         match self.replica.load(Ordering::Relaxed) {
             true => Err(EngineError::ReplicaWrite),
@@ -1145,6 +1161,17 @@ impl std::fmt::Debug for Engine {
     }
 }
 
+/// A snapshot of a version recovered and not yet an engine's, for what its open asks of it.
+pub(crate) fn recovered_snapshot(version: &Arc<Version>, dictionary: &Arc<Dictionary>) -> Snapshot {
+    Snapshot::new(
+        Arc::clone(version),
+        Arc::clone(dictionary),
+        Arc::new(statistics::Statistics::for_engine()),
+        None,
+        Arc::new(nrese_exec::Budget::unlimited()),
+    )
+}
+
 impl Engine {
     /// An in-memory engine.
     pub fn new(config: EngineConfig) -> EngineResult<Self> {
@@ -1158,20 +1185,31 @@ impl Engine {
     }
 
     /// [`Self::open`] under `lock`, which the caller took on `dir` and under which it checked
-    /// the directory ([`crate::check_unfinished_restore`] among its checks).
+    /// the directory ([`crate::check_unfinished_restore`] among its checks). `judge` is asked with
+    /// what was recovered before anything else is written there; not with a cut
+    /// (`DurabilityConfig::recover_until` and its time), which is made before.
     pub fn open_locked(
         dir: impl AsRef<Path>,
         lock: crate::StoreLock,
         config: EngineConfig,
+        judge: Option<crate::Judge<'_>>,
     ) -> EngineResult<Self> {
-        Self::open_under(dir.as_ref(), Some(lock), config)
+        let until = &config.durability;
+        if judge.is_some() && (until.recover_until, until.recover_until_micros) != (None, None) {
+            let why = "an open that asks before it writes doesn't cut the log back";
+            return Err(EngineError::Configuration(why.to_owned()));
+        }
+        Self::open_under(dir.as_ref(), Some((lock, judge)), config)
     }
 
     fn open_under(
         dir: &Path,
-        lock: Option<crate::StoreLock>,
-        config: EngineConfig,
+        lock: Option<(crate::StoreLock, Option<crate::Judge<'_>>)>,
+        mut config: EngineConfig,
     ) -> EngineResult<Self> {
+        if config.replica {
+            config.durability.format = crate::StoreFormat::Earlier;
+        }
         let dictionary = Arc::new(Dictionary::default());
         let recovered = Durable::open(
             dir,
@@ -1201,6 +1239,13 @@ impl Engine {
         )?;
         engine.inner.shared.statistics.set_dir(derived);
         Ok(engine)
+    }
+
+    /// Whether the store holds language strings without a language that keep it from being raised
+    /// ([`crate::StoreFormat::Raised`]): once they are plain strings, the next open raises it.
+    pub fn needs_conversion(&self) -> bool {
+        let durable = self.inner.shared.durable.as_ref();
+        durable.is_some_and(|durable| durable.needs_conversion)
     }
 
     /// `version.dictionary_len` is replaced by the dictionary's actual length; `clock` is
@@ -1349,29 +1394,63 @@ impl Engine {
         self.inner.shared.acknowledge_unchanged()
     }
 
+    /// The writer slot, for a holder that may write: refused on a poisoned log, to a writer
+    /// that waited for the slot too. What it does before its commit (a file removed, a term
+    /// interned) would stand though the log refuses the commit.
+    fn admit_writer(&self) -> EngineResult<MutexGuard<'_, ()>> {
+        let slot = admit(&self.inner.writer, "writer")?;
+        self.check_writable()?;
+        Ok(slot)
+    }
+
     /// Starts a transaction, waiting for the writer slot. Dropping it without
-    /// [`commit`](Transaction::commit) aborts it. On a read replica's engine its commit is
-    /// refused ([`EngineError::ReplicaWrite`]).
+    /// [`commit`](Transaction::commit) aborts it. Invariant: not on a read replica's engine,
+    /// where it panics ([`Self::try_transaction`] refuses).
     ///
     /// Contract (here, for [`Self::bulk_load`] and for [`Self::rematerialisation`]): a Rayon
     /// pool thread never waits for the writer slot, whose holder runs parallel work on its
     /// caller's pool. On a pool thread that finds it held, this panics, naming
-    /// [`Self::try_transaction`], which returns [`EngineError::SlotBusy`] instead.
+    /// [`Self::try_transaction`], which returns [`EngineError::SlotBusy`] instead. So it does
+    /// on a poisoned log ([`EngineError::WalPoisoned`]).
     pub fn transaction(&self) -> Transaction<'_> {
         self.try_transaction()
-            .unwrap_or_else(|_| on_the_pool("try_transaction"))
+            .unwrap_or_else(|error| refused(error, "try_transaction"))
     }
 
     /// [`Self::transaction`], or [`EngineError::SlotBusy`] on a Rayon pool thread while the
-    /// writer slot is held.
+    /// writer slot is held, or [`EngineError::WalPoisoned`] once the log takes no more writes.
+    /// Refused on a read replica's engine ([`EngineError::ReplicaWrite`]): a term a writer
+    /// adds stays, and would take the place of its primary's next one.
     pub fn try_transaction(&self) -> EngineResult<Transaction<'_>> {
-        let slot = admit(&self.inner.writer, "writer")?;
+        self.inner.refuse_local_content()?;
+        let slot = self.admit_writer()?;
         Ok(Transaction::new(&self.inner, Some(slot)))
     }
 
-    /// Opens a writer only if its slot is free, including outside the Rayon pool.
+    /// [`Self::transaction_for_record`] where the marker file that keeps the record changes
+    /// too: refused as [`Self::try_transaction`] is, but not for being a read replica's.
+    pub fn transaction_for_marker(&self) -> EngineResult<RecordWriter<'_>> {
+        let slot = self.admit_writer()?;
+        Ok(RecordWriter(Transaction::new(&self.inner, Some(slot))))
+    }
+
+    /// The writer slot for a change of the served version's record alone
+    /// ([`Transaction::install`]): the rules registered, a query setting. It reaches no file, so
+    /// a poisoned log doesn't refuse it, and a store that takes no more writes is still read
+    /// under its settings. Every caller is named in the
+    /// workspace `clippy.toml`; on a Rayon pool thread, the contract of [`Self::transaction`].
+    pub fn transaction_for_record(&self) -> RecordWriter<'_> {
+        let slot =
+            admit(&self.inner.writer, "writer").unwrap_or_else(|_| on_the_pool("try_transaction"));
+        RecordWriter(Transaction::new(&self.inner, Some(slot)))
+    }
+
+    /// Opens a writer only if its slot is free and the log takes writes, including outside the
+    /// Rayon pool. Never on a read replica's engine.
     pub fn transaction_if_idle(&self) -> Option<Transaction<'_>> {
+        self.inner.refuse_local_content().ok()?;
         let slot = self.inner.writer.try_lock()?;
+        self.check_writable().ok()?;
         Some(Transaction::new(&self.inner, Some(slot)))
     }
 
@@ -1388,9 +1467,13 @@ impl Engine {
     /// enter the dictionary. Temporary: until V1b, for the RL refutation's rule constants
     /// (`nrese-store/src/entailment.rs`), the one caller the workspace `clippy.toml` allows;
     /// removed with V1b (the reasoner's maintenance over either transaction kind).
-    /// [`Transaction::commit`] fails on it.
+    /// [`Transaction::commit`] fails on it. Invariant: not on a read replica's engine, where it
+    /// panics.
     #[doc(hidden)]
     pub fn speculative_shared(&self) -> Transaction<'_> {
+        if let Err(error) = self.inner.refuse_local_content() {
+            refused(error, "speculative");
+        }
         Transaction::new(&self.inner, None)
     }
 
@@ -1443,7 +1526,7 @@ impl Engine {
     /// ([`EngineError::ReplicaWrite`]) before anything is read, interned or spilled.
     pub fn try_bulk_load(&self, mode: BulkMode) -> EngineResult<BulkLoad<'_>> {
         self.inner.refuse_local_content()?;
-        let slot = admit(&self.inner.writer, "writer")?;
+        let slot = self.admit_writer()?;
         Ok(BulkLoad::new(&self.inner, slot, mode))
     }
 
@@ -1461,7 +1544,7 @@ impl Engine {
     /// ([`EngineError::ReplicaWrite`]) before anything is interned, computed or written.
     pub fn try_rematerialisation(&self) -> EngineResult<Rematerialisation<'_>> {
         self.inner.refuse_local_content()?;
-        let slot = admit(&self.inner.writer, "writer")?;
+        let slot = self.admit_writer()?;
         Ok(Rematerialisation::new(&self.inner, slot))
     }
 

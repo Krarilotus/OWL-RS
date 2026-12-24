@@ -5,10 +5,13 @@
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 
-use nrese_rdf_io::{RdfFormat, RdfParseError, RdfParser, RdfSyntaxError};
+use nrese_rdf_io::{MAX_STATEMENT_TEXT, RdfFormat, RdfParseError, RdfParser, RdfSyntaxError};
 
-use super::{LoadFile, MAX_TEXT, percent_encode_iris, rdf_end_tag};
+use super::{LoadFile, percent_encode_iris, rdf_end_tag};
 use crate::error::StoreResult;
+
+/// The most of a skipped text that is read to count it, whatever the quarantine keeps of it.
+const MAX_TEXT: u64 = MAX_STATEMENT_TEXT as u64;
 
 /// What `text`, a line of N-Triples or N-Quads refused at its byte `at`, held: one statement. There
 /// may be more if one ended before that byte, as where files are joined without a line end. A line

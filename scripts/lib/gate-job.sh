@@ -185,16 +185,13 @@ exec 7>&-
 # shellcheck source=suite-python.sh
 . "$tool/scripts/lib/suite-python.sh"
 pybin=$(suite_python "$home" "$tool/benches/suite/requirements.txt" python3) || infra "no Python for the suite"
-py=${pybin%/*}
 export PATH="$pybin:$PATH"
 # The console's Node (scripts/lib/gate-node.sh), first on PATH, where the push changes the console:
 # its step runs with the pinned build, never the host's.
-node=""
 if [ "$mode" = push ] && grep -q '^apps/nrese-console/' "$files"; then
   # shellcheck source=gate-node.sh
   . "$tool/scripts/lib/gate-node.sh"
   nodebin=$(gate_node "$home" "$tool/scripts/lib/gate-tools.txt") || infra "no Node for the console"
-  node=${nodebin%/bin}
   export PATH="$nodebin:$PATH"
 fi
 
@@ -210,17 +207,16 @@ identity=$(gate_identity HEAD) || infra "no rustc"
 release=$(rustc -vV | sed -n 's/^release: //p')
 export CARGO_TARGET_DIR="$home/target-$tag-$release"
 export NRESE_TARGET_BUDGET_GB=${NRESE_GATE_BUDGET_GB:-40}
-used=("$CARGO_TARGET_DIR" "$py" ${node:+"$node"})
-for entry in "${used[@]}"; do mkdir -p "$entry" && echo "$EPOCHSECONDS" > "$entry/.last-used"; done
-# bin-* after 7 days unused, target-*, py-* and node-* after 14, then the least recently used until the
-# root fits NRESE_HOST_CACHE_GB; never what this run used (nor wt, bin, rustup, cargo, tools). Miri's
-# build in the worktree (wt/target) is an entry too. This mode's entries only (push's at the root,
+mkdir -p "$CARGO_TARGET_DIR" && echo "$EPOCHSECONDS" > "$CARGO_TARGET_DIR/.last-used"
+# bin-* after 7 days unused, target-*, py-* and node-* after 14, then the least recently used targets until
+# the root fits NRESE_HOST_CACHE_GB: never a tool for that, as a job without this lock may be using it and it
+# relieves nothing; never this run's target (nor wt, bin, rustup, cargo, tools). Miri's build in the worktree
+# (wt/target) is a target too. This mode's entries only (push's at the root,
 # quick's in quick/), under its lock; the whole cache counts against the budget.
 sweep() {
-  GATE_KEEP=$(IFS=:; echo "${used[*]}") python3 - "$cache" "$home" "${NRESE_HOST_CACHE_GB:-100}" << 'EOF'
+  python3 - "$cache" "$home" "${NRESE_HOST_CACHE_GB:-100}" "$CARGO_TARGET_DIR" << 'EOF'
 import glob, os, shutil, sys, time
 cache, home, budget, now = sys.argv[1], sys.argv[2], float(sys.argv[3]) * 2**30, time.time()
-keep = set(os.environ["GATE_KEEP"].split(":"))
 def size(path):
     seen, total = set(), 0
     for root, _, files in os.walk(path):
@@ -240,11 +236,12 @@ def used(path):
         return os.stat(path).st_mtime
 candidates = [p for pattern in ("bin-*", "target-*", "py-*", "node-*") for p in glob.glob(os.path.join(home, pattern))]
 candidates.append(os.path.join(home, "wt", "target"))
-entries = sorted((p for p in candidates if os.path.isdir(p) and p not in keep), key=used)
+entries = sorted((p for p in candidates if os.path.isdir(p) and p != sys.argv[4]), key=used)
 total = size(cache)
 for path in entries:
     days = 7 if os.path.basename(path).startswith("bin-") else 14
-    why = "unused too long" if now - used(path) > days * 86400 else "over the host's cache budget" if total > budget else None
+    over = total > budget and os.path.basename(path).startswith("target")
+    why = "unused too long" if now - used(path) > days * 86400 else "over the host's cache budget" if over else None
     if why:
         freed = size(path)
         shutil.rmtree(path)

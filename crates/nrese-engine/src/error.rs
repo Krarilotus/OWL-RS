@@ -19,13 +19,18 @@ pub enum EngineError {
     WalPoisoned,
     #[error("maintenance ended: {0}")]
     MaintenanceEnded(&'static str),
+    /// Its caller doesn't open what was recovered in this directory ([`crate::Judge`]): nothing
+    /// was written there.
+    #[error("{0} was not opened: its caller refused what it holds")]
+    Refused(std::path::PathBuf),
     /// A commit's note ([`crate::Transaction::note_commit`]) refused it: nothing of the commit
     /// was written, and the log takes the next one.
     #[error("the commit's note refused it: {0}")]
     CommitNoteRefused(std::io::Error),
-    /// A bulk load or rematerialisation whose checkpoint may be on disk without its revision
-    /// being served (its placement's outcome unknown, or it couldn't be mapped): the engine
-    /// takes no more writes, and reopening it recovers whatever is on disk.
+    /// A write that may be on disk without its revision being served: a commit whose record or
+    /// journal was cut off, a bulk load or rematerialisation whose checkpoint's placement is
+    /// unknown or couldn't be mapped. The engine takes no more writes, and reopening it
+    /// recovers whatever is on disk.
     #[error(
         "revision {revision} may be committed but isn't served; the engine takes no more writes: reopen it to recover what is on disk"
     )]
@@ -64,7 +69,7 @@ pub enum EngineError {
     #[error("a literal of rdf:langString or rdf:dirLangString needs a language tag: {0}")]
     UntaggedLanguageString(String),
     /// A local change of a read replica's content ([`crate::EngineConfig::replica`]),
-    /// refused: a commit, a bulk load, a rematerialisation or new system vocabulary.
+    /// refused: a writer, a commit, a bulk load, a rematerialisation or new system vocabulary.
     #[error("a read replica takes no local write: its content comes only from its primary's log")]
     ReplicaWrite,
     /// A replicated batch, well formed and what its answer says, whose dictionary entries

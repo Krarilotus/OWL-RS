@@ -376,8 +376,8 @@ impl<'e> PrivateTransaction<'e> {
         self.pending.contains_named_graph(graph)
     }
 
-    pub fn named_graphs(&self) -> Vec<TermId> {
-        self.pending.named_graphs()
+    pub fn named_graphs(&self, asked: impl Fn(TermId) -> bool) -> Vec<TermId> {
+        self.pending.named_graphs(asked)
     }
 
     /// Asserts an encoded quad, its ids from this transaction's vocabulary ([`Self::try_intern`]
@@ -385,6 +385,7 @@ impl<'e> PrivateTransaction<'e> {
     /// charged to the transaction's budget before it happens (D16-039's `Pending` charge, which
     /// this transaction's opening attached): refused ([`EngineError::MemoryLimit`]), nothing
     /// changes. Every private write is fallible and charged (§1.1).
+    /// In a raised store none may be a language string's without a language: nothing checks it.
     pub fn try_insert_encoded(&mut self, quad: EncodedQuad) -> EngineResult<bool> {
         let changed = self.pending.try_insert_asserted(quad)?;
         Ok(self.note(changed))

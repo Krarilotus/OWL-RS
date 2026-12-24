@@ -73,6 +73,18 @@ impl StoreLock {
         })
     }
 
+    /// Whether this process has the store of `dir` open, also where the directory is gone: a
+    /// store keeps its path until it is dropped.
+    pub fn held_here(dir: &Path) -> bool {
+        let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
+            return false;
+        };
+        let open = OPEN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (parent.canonicalize()).is_ok_and(|parent| open.contains(&parent.join(name)))
+    }
+
     /// Replays and cuts a restore target under this lock, its merges within
     /// `compaction_memory` (`budgets.compaction_memory`), then returns the lock still held.
     pub fn recover_restore(
@@ -83,11 +95,11 @@ impl StoreLock {
         let root = self.dir.clone();
         let recovered = Durable::open(
             &root,
-            &Dictionary::default(),
+            &std::sync::Arc::new(Dictionary::default()),
             &CompactionPolicy::default(),
             compaction_memory,
             config,
-            Some(self),
+            Some((self, None)),
             true,
         )?;
         Ok((

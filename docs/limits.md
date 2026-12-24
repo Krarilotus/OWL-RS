@@ -130,11 +130,21 @@ come with. What is in is on
   string `"x"` and say so ([older exports](ops/backups.md#older-exports)). A repository's stored
   GraphDB ruleset, or the server's configured one, that names one, or a literal with a malformed
   language tag (`"x"@`), still opens and matches as it did, and the log warns of it at each
-  start: correct the rule. A store written by an earlier
-  version can hold such a literal, since its RDF/XML, JSON-LD and Binary RDF readers and SPARQL
-  took one. It is answered as it was stored, and an update whose `INSERT` template takes it
-  from the data writes the plain string `"x"`. `DELETE DATA` can't name it: remove it with
+  start: correct the rule. A store written by an earlier version can hold such a literal. The open
+  that [upgrades such a store](ops/server-setup.md#upgrading) makes each the plain string `"x"`,
+  inside triple terms too, once, and keeps the originals
+  ([the quarantine's directory](design/quarantine.md#3-where-it-is-kept)). A shape that asks for
+  `rdf:langString` stops nothing: the log names the violation. One in a triple term nested more than
+  128 levels deep stays. A replica gets
+  the change with a new image of its primary, and `print-query` and `backup` don't convert and give the
+  count. Until then the literal is answered as it was stored, and an update whose `INSERT` template
+  takes it from the data writes the plain string `"x"`. `DELETE DATA` can't name it: remove it with
   `DELETE { ?s ?p ?o } WHERE { ?s ?p ?o FILTER(DATATYPE(?o) = rdf:langString && LANG(?o) = "") }`.
+  A stored ruleset that names such a
+  literal keeps its meaning and can still derive it. An application that embeds the store derives
+  the inferences again after such an open, as after an ontology preload
+  (`MutationPipeline::open` does it): until then, reads see
+  the old ones, not certified.
 - N3 has no form for a triple term, so the library's two N3 writers (`n3::N3Serializer`,
   and `RdfSerializer` for `RdfFormat::N3`) refuse a graph that holds one, and the error names
   the term. N-Triples, N-Quads, Turtle and TriG write and read triple terms.
@@ -424,7 +434,8 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   super-property of an annotation property, or another kind of property made its
   sub-property; `rdfs:label`, `rdfs:comment` and the other built-in ones count without a
   declaration), a punned name (one IRI as a class or
-  property and as an individual), or an empty intersection or union (`owl:intersectionOf
+  property and as an individual, or one blank node as the description of a class, property or
+  data range and as an individual), or an empty intersection or union (`owl:intersectionOf
   rdf:nil`, used or not) leaves the rules-only route: reads that were `complete` by the rules
   alone lose that or take a slower way. Where none of the SHACL properties used as predicates also
   has an OWL use, their statements are read as SHACL content, with no OWL meaning: a shape's
@@ -757,9 +768,12 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   other, so a check made inside one of them (is this item still unclaimed?) can pass in both. A read, then a write
   that depends on it, fits in one SPARQL update (`DELETE … INSERT … WHERE`), which is one
   commit.
-- The [quarantine](design/quarantine.md#2-what-is-kept) keeps at most 256 MiB of contexts (prefixes, a JSON-LD
-  `@context`) for one load. A statement quarantined past that keeps its text without its context, and re-admitting
-  it takes a corrected text that needs none or brings its own.
+- The [quarantine](design/quarantine.md#2-what-is-kept) keeps the first 1 MiB of a statement's text, or what
+  [`store.quarantine_text_bytes`](ops/config-reference.md#store.quarantine_text_bytes) says; a longer statement is re-admitted
+  with its text given again. It keeps at most 256 MiB of contexts (prefixes, a JSON-LD `@context`) for one load, or
+  what [`store.quarantine_context_bytes`](ops/config-reference.md#store.quarantine_context_bytes) says. A statement
+  quarantined past that keeps its text without its context, and re-admitting it takes a corrected text that needs none or
+  brings its own.
 - A stop signal during start-up acts as a kill, and on Windows a service stop or
   `taskkill /F` ends the server without letting its requests finish. Acknowledged commits
   are kept either way ([stopping](ops/server-setup.md#stopping)). On Windows, stop it

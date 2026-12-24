@@ -582,7 +582,7 @@ pub(crate) async fn image_server()
     state.mark_ready();
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
-    let app = nrese_server::build_app(state);
+    let app = crate::support::build_app(state);
     let task = tokio::spawn(async move { axum::serve(listener, app).await });
     Ok((addr, task, dir))
 }

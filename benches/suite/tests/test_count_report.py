@@ -1,6 +1,6 @@
 """The report of an instruction count (benches/count/report.py): what may be read as a comparison.
 
-Spec (benches/count/README.md): every report has its five rows, says first what it can't see and how
+Spec (benches/count/README.md): every report has its seven rows, says first what it can't see and how
 many cases were compared; a case is compared only from every planned run of both sides, with one
 answer, by two different programs, out of a job the fleet calls done, its result finished.
 
@@ -22,7 +22,7 @@ spec = importlib.util.spec_from_file_location("count_report", ROOT / "benches/co
 count = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(count)
 
-FIVE = ["commit", "request", "rebuild", "classify-horn", "classify-tableau"]
+SEVEN = ["commit", "request", "lookup", "lateral", "rebuild", "classify-horn", "classify-tableau"]
 # The `state` in `fleet results JOB --json`'s `result`, from three real jobs, one for each way to end.
 DONE, FAILED, CANCELLED = {"state": "done"}, {"state": "failed"}, {"state": "cancelled"}
 
@@ -57,14 +57,14 @@ class Report(unittest.TestCase):
 
     def table(self, text: str) -> dict[str, str]:
         table = [x.strip("| ").split(" | ") for x in text.splitlines() if x.startswith("| ")][1:]
-        self.assertEqual([case for case, _ in table], FIVE)
+        self.assertEqual([case for case, _ in table], SEVEN)
         return dict(table)
 
     def none(self, text: str, starts: str):
-        """TEXT is a report without a count, each of its five rows starting with STARTS."""
+        """TEXT is a report without a count, each of its seven rows starting with STARTS."""
         for said in self.table(text).values():
             self.assertTrue(said.startswith(starts), said)
-        self.assertIn("0 of 5 cases compared", text)
+        self.assertIn("0 of 7 cases compared", text)
 
     def assert_none(self, starts: str, **given):
         self.none(self.report(**given)[0], starts)
@@ -92,7 +92,7 @@ class Report(unittest.TestCase):
                 self.set("after", after)
                 text, rows = self.report()
                 self.assertTrue(rows["commit"].startswith(said), rows["commit"])
-                self.assertIn("5 of 5 cases compared", text)
+                self.assertIn("7 of 7 cases compared", text)
 
     def test_both_classifications_have_a_threshold_of_1_percent_and_say_why(self):
         # Spec (README.md, "What a row says"): 15 equal runs of each differ by up to 0.8 % and 1.3 %.
@@ -117,14 +117,14 @@ class Report(unittest.TestCase):
                 change()
                 text, rows = self.report()
                 self.assertTrue(rows["commit"].startswith("no count: after"), rows["commit"])
-                self.assertIn("4 of 5 cases compared", text)
+                self.assertIn("6 of 7 cases compared", text)
 
     def test_sides_that_answer_differently_are_not_comparable(self):
         for run in range(1, 6):
             self.rows["after", "rebuild", 100, run][2] = "inferred=1"
         text, rows = self.report()
         self.assertTrue(rows["rebuild"].startswith("not comparable"), rows["rebuild"])
-        self.assertIn("4 of 5 cases compared", text)
+        self.assertIn("6 of 7 cases compared", text)
 
     def test_one_program_on_both_sides_is_not_compared(self):
         # Two counts of one binary say "no difference" whatever the code.
@@ -140,13 +140,13 @@ class Report(unittest.TestCase):
         self.assert_none("no count: failed on AFTER: the runner's tests")
 
     def test_only_a_job_the_fleet_calls_done_has_a_count_whatever_another_left(self):
-        self.assertIn("5 of 5 cases compared", self.report(DONE)[0])
+        self.assertIn("7 of 7 cases compared", self.report(DONE)[0])
         # The last three: a word the fleet doesn't use for a state, no word, and no result at all.
         for result in (FAILED, CANCELLED, {**DONE, "state": "succeeded"}, {**DONE, "state": None}, None):
             with self.subTest(result=result):
                 self.assert_none("no count: the job is", result=result)
 
-    def test_a_result_that_is_not_whole_gives_five_rows_without_a_count(self):
+    def test_a_result_that_is_not_whole_gives_seven_rows_without_a_count(self):
         # Spec (README.md, "What a row says"): no figure from a file that is missing, cut or damaged, however
         # good the rest is. Every file is whole again for the next line of the table.
         self.report()

@@ -1,1 +1,0 @@
-file-steps	+1	binary.rs, the one file of the Binary RDF format, was a line below the step; reading a byte into place takes ten more and saves 40 % of the reader's instructions on typed literals

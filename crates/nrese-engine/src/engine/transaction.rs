@@ -560,9 +560,9 @@ impl<'e> Transaction<'e> {
         self.pending.contains_named_graph(graph)
     }
 
-    /// Named graphs that are non-empty including pending changes, in id order.
-    pub fn named_graphs(&self) -> Vec<TermId> {
-        self.pending.named_graphs()
+    /// Named graphs that are `asked` for and non-empty including pending changes, in id order.
+    pub fn named_graphs(&self, asked: impl Fn(TermId) -> bool) -> Vec<TermId> {
+        self.pending.named_graphs(asked)
     }
 
     /// Returns the id of `term`, adding it to the dictionary if needed. Invariant: `term` nests
@@ -577,6 +577,12 @@ impl<'e> Transaction<'e> {
     pub fn try_intern(&self, term: TermRef<'_>) -> EngineResult<TermId> {
         self.engine.shared.dictionary.check_term(term)?;
         Ok(self.intern(term))
+    }
+
+    /// [`Self::intern`] of what takes the place of a term the store holds, no deeper than that
+    /// one: past [`crate::Dictionary::triple_depth_limit`] where the store's own term is.
+    pub fn intern_in_place(&self, term: TermRef<'_>) -> TermId {
+        self.engine.shared.dictionary.intern_in_place(term)
     }
 
     /// Whether this transaction takes `term` ([`Self::try_insert`]), or the refusal of a
@@ -694,6 +700,7 @@ impl<'e> Transaction<'e> {
     /// Returns `false` if it was already asserted; asserting an inferred quad returns `true`
     /// (it becomes explicit). Growth past the room [`Self::try_reserve_inserts`] reserved is
     /// uncharged here ([`Self::try_insert_encoded`] charges it).
+    /// In a raised store none may be a language string's without a language: nothing checks it.
     pub fn insert_encoded(&mut self, quad: EncodedQuad) -> bool {
         let changed = self.pending.insert_asserted(quad);
         self.assert_unanswered(changed)

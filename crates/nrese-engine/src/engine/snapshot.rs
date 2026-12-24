@@ -16,6 +16,7 @@ use crate::quad::{AccessPlan, EncodedQuad, GraphSelector, Permutation, QuadPatte
 use crate::term::resolve::Vocabulary;
 use crate::term::{Dictionary, TermId};
 use crate::visit::Account;
+use nrese_exec::PartStop;
 
 /// A pattern's heavy groups as the engine keeps them ([`Snapshot::heavy_groups_in`]): values
 /// with their match counts, in id order, charged for as long as any holder keeps them.
@@ -213,6 +214,8 @@ mod reference {
     }
 }
 
+#[cfg(test)]
+mod column_stop_tests;
 #[cfg(test)]
 mod pending_bound_tests;
 #[cfg(test)]
@@ -1973,11 +1976,12 @@ impl Snapshot {
         high: TermId,
         components: &[usize],
         budget: &'b nrese_exec::Budget,
-    ) -> Result<Option<ScanColumns<'b>>, nrese_exec::BudgetExceeded> {
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Option<ScanColumns<'b>>, PartStop> {
         let Some(plan) = self.range_plan(model, pattern, permutation, low, high) else {
             return Ok(None);
         };
-        self.columns_of_stacks(model, &plan, permutation, components, budget)
+        self.columns_of_stacks(model, &plan, permutation, components, budget, stop)
     }
 
     /// Whether a statement read in `model` in a graph `graph` admits has a triple term (RDF
@@ -2025,6 +2029,24 @@ impl Snapshot {
         })
     }
 
+    /// The objects of asserted statements that are a literal RDF doesn't have, or a triple term
+    /// that holds one: `"x"^^rdf:langString` and `"x"^^rdf:dirLangString`, without the language
+    /// tag their datatypes need, which an earlier version stored. Each once, found as the walk
+    /// goes: over the statements in object order, those with a typed literal or a triple term as
+    /// their object only. For a published snapshot.
+    pub fn untagged_language_strings(&self) -> impl Iterator<Item = TermId> + use<'_> {
+        let (mut judge, mut last) = (self.underlying().untagged_judge(), None);
+        [crate::TermKind::TypedLiteral, crate::TermKind::Triple]
+            .into_iter()
+            .filter_map(move |kind| {
+                let ((low, high), all) = (TermId::kind_range(kind), QuadPattern::all());
+                self.scan_range_in(ReadModel::Asserted, &all, Permutation::Ospg, low, high)
+            })
+            .flatten()
+            .map(|quad| quad.object)
+            .filter(move |&object| last.replace(object) != Some(object) && judge(object))
+    }
+
     /// Exact number of quads [`scan_range_in`](Self::scan_range_in) yields.
     pub fn count_range_in(
         &self,
@@ -2070,8 +2092,9 @@ impl Snapshot {
         if bound >= 4 || plan.exclude_default_graph || !supported {
             return None;
         }
-        plan.low[bound] = low.raw();
-        plan.high[bound] = high.raw();
+        // Within the pattern's own range there: `AnyNamed` starts past the default graph.
+        plan.low[bound] = plan.low[bound].max(low.raw());
+        plan.high[bound] = plan.high[bound].min(high.raw());
         Some(plan)
     }
 
@@ -2334,14 +2357,16 @@ impl Snapshot {
     /// matching `pattern` in `model`, as columns in `permutation`'s order: what
     /// [`scan_sorted_in`](Self::scan_sorted_in) yields, decoded a block and a column at a
     /// time instead of a quad at a time. `None` where that can't answer: the matches lie
-    /// in several runs or a run with deletions, which must be merged quad by quad, or in
-    /// both stacks with columns that can't order them (`Self::columns_of_stacks`); or
-    /// the plan needs a post-filter. Decided before anything is charged.
+    /// in several runs or have deletions among them, and must be merged quad by quad, or in
+    /// both stacks with columns that can't order them, or that `budget` has no room to merge
+    /// (`Self::columns_of_stacks`); or the plan needs a post-filter. Decided before anything
+    /// is decoded, and no refusal recorded.
     ///
     /// The columns are charged to `budget` before they are decoded (each stack's rows are
     /// known from its index first), and the result holds exactly their charge: a query's
     /// scan can't decode past its budget (D16-039 F1, F2). Refused, nothing is decoded
-    /// beyond what was charged, and the budget is as it was.
+    /// beyond what was charged, and the budget is as it was. The same where `stop` turns true:
+    /// [`PartStop::Cancelled`], never the columns read so far.
     pub fn scan_columns_in<'b>(
         &self,
         model: ReadModel,
@@ -2349,7 +2374,8 @@ impl Snapshot {
         permutation: Permutation,
         components: &[usize],
         budget: &'b nrese_exec::Budget,
-    ) -> Result<Option<ScanColumns<'b>>, nrese_exec::BudgetExceeded> {
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Option<ScanColumns<'b>>, PartStop> {
         let pattern = self.read_pattern(model, pattern);
         let pattern = &*pattern;
         if self.expanding(model, pattern).is_some() {
@@ -2366,17 +2392,18 @@ impl Snapshot {
         }) {
             return Ok(None);
         }
-        self.columns_of_stacks(model, &plan, permutation, components, budget)
+        self.columns_of_stacks(model, &plan, permutation, components, budget, stop)
     }
 
     /// The columns `components` of the quads matching `plan` in each stack of `model`, each
     /// decoded a block and a column at a time, and merged in `permutation`'s order where
     /// both stacks have matches (they hold no quad twice): asserted and inferred
     /// statements of one pattern, as reasoning gives them. `None` where a stack can't be
-    /// decoded so (several runs, deletions), or where both have matches and the columns
+    /// decoded so (runs to merge), or where both have matches and the columns
     /// can't order them: rows compare on the columns alone, so every column the plan lets
-    /// vary must be among them up to the last of them in `permutation`'s order. Every
-    /// "can't" is decided before anything is charged.
+    /// vary must be among them up to the last of them in `permutation`'s order; or where both
+    /// have matches and `budget` no room for the parts beside their merge, which a merge row
+    /// by row doesn't need.
     ///
     /// Charged to `budget` before anything is decoded: each stack's part (its rows are
     /// its index range's), and where both have matches their merge too, which exists
@@ -2388,9 +2415,24 @@ impl Snapshot {
         permutation: Permutation,
         components: &[usize],
         budget: &'b nrese_exec::Budget,
-    ) -> Result<Option<ScanColumns<'b>>, nrese_exec::BudgetExceeded> {
-        let matching = Stack::ALL
-            .map(|stack| model.includes(stack) && self.data(model).stack(stack).any_plan(plan));
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Option<ScanColumns<'b>>, PartStop> {
+        if stop() {
+            return Err(PartStop::Cancelled);
+        }
+        // A stack without matches scans no row; one whose matches are all deleted declines, as
+        // any with a deletion does.
+        let mut scans = Vec::with_capacity(Stack::ALL.len());
+        for stack in Stack::ALL {
+            if !model.includes(stack) {
+                continue;
+            }
+            match self.data(model).stack(stack).column_scan(plan, components) {
+                Some(scan) if scan.rows() == 0 => {}
+                Some(scan) => scans.push(scan),
+                None => return Ok(None),
+            }
+        }
         let order = permutation.order();
         let projected = |position: usize| components.contains(&order[position]);
         let last = (0..4).rev().find(|&position| projected(position));
@@ -2398,18 +2440,8 @@ impl Snapshot {
             (0..last)
                 .all(|position| plan.low[position] == plan.high[position] || projected(position))
         });
-        if matching.iter().all(|&matches| matches) && !ordered {
+        if scans.len() > 1 && !ordered {
             return Ok(None);
-        }
-        let mut scans = Vec::with_capacity(Stack::ALL.len());
-        for (stack, matches) in Stack::ALL.into_iter().zip(matching) {
-            if !matches {
-                continue;
-            }
-            match self.data(model).stack(stack).column_scan(plan, components) {
-                Some(scan) => scans.push(scan),
-                None => return Ok(None),
-            }
         }
         let width = components.len();
         let bytes = |rows: usize| rows.saturating_mul(width).saturating_mul(size_of::<u64>());
@@ -2419,23 +2451,29 @@ impl Snapshot {
             .fold(0, usize::saturating_add);
         let merged = if scans.len() > 1 { bytes(rows) } else { 0 };
         let mut held = nrese_exec::Reservation::new(budget);
-        held.charge(bytes(rows).saturating_add(merged))?;
+        let needed = bytes(rows).saturating_add(merged);
+        // Row by row, a merge holds its result alone: no refusal of the request yet.
+        if scans.len() > 1 {
+            if held.charge_unrecorded(needed).is_err() {
+                return Ok(None);
+            }
+        } else {
+            held.charge(needed)?;
+        }
         // Declared after `held`: freed before their charge is released.
-        let mut parts: Vec<Vec<Vec<u64>>> = scans
-            .iter()
-            .map(|scan| {
-                let mut out = vec![Vec::new(); width];
-                scan.decode(&mut out);
-                out
-            })
-            .collect();
+        let mut parts: Vec<Vec<Vec<u64>>> = Vec::with_capacity(scans.len());
+        for scan in &scans {
+            let mut out = vec![Vec::new(); width];
+            scan.decode(&mut out, stop)?;
+            parts.push(out);
+        }
         let columns = match parts.len() {
             0 => vec![Vec::new(); width],
             1 => parts.pop().expect("one part"),
             _ => {
                 let right = parts.pop().expect("two parts");
                 let left = parts.pop().expect("two parts");
-                merge_columns(left, right, permutation, components)
+                merge_columns(left, right, permutation, components, stop)?
             }
         };
         held.resize(columns_bytes(&columns))?;
@@ -2839,6 +2877,13 @@ impl Snapshot {
         self.underlying().text_order_ready()
     }
 
+    /// [`Self::decode`] of an object [`Self::untagged_language_strings`] found, a triple term an
+    /// early version keyed by its text included. One nested deeper than any triple term can be
+    /// written ([`nrese_rdf::MAX_TRIPLE_TERM_DEPTH`]) is refused.
+    pub fn decode_as_written(&self, id: TermId) -> EngineResult<Option<Term>> {
+        self.underlying().decode_as_written(id)
+    }
+
     /// The size of this snapshot's dictionary text in bytes (the arena: what
     /// [`matching_strings`](Self::matching_strings) reads).
     pub fn dictionary_bytes(&self) -> u64 {
@@ -3126,14 +3171,22 @@ fn columns_bytes(columns: &[Vec<u64>]) -> usize {
         .sum()
 }
 
+/// The rows of a block of [`merge_columns`], which keeps the side of each on the stack.
+const MERGE_BLOCK: usize = 1024;
+const _: () = assert!(MERGE_BLOCK <= nrese_exec::POLL_UNITS as usize);
+
 /// Two column sets (`components` of quads), each sorted in `permutation`'s order, merged
 /// into one in that order: rows compared on the components by their place in the order.
+/// A block of rows at a time: first which side each row comes from, then column by column its
+/// values. What is left of one side alone is copied. `stop` is asked at least once in
+/// `POLL_UNITS` rows.
 fn merge_columns(
     left: Vec<Vec<u64>>,
     right: Vec<Vec<u64>>,
     permutation: Permutation,
     components: &[usize],
-) -> Vec<Vec<u64>> {
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Result<Vec<Vec<u64>>, PartStop> {
     let order = permutation.order();
     let mut keys: Vec<usize> = (0..components.len()).collect();
     keys.sort_by_key(|&c| order.iter().position(|&o| o == components[c]));
@@ -3142,25 +3195,63 @@ fn merge_columns(
     let mut out: Vec<Vec<u64>> = (0..components.len())
         .map(|_| Vec::with_capacity(n + m))
         .collect();
-    let less = |a: usize, b: usize| {
-        keys.iter()
+    let Some((&first, rest)) = keys.split_first() else {
+        return Ok(out);
+    };
+    let (left_first, right_first) = (&left[first][..], &right[first][..]);
+    // Most rows differ in the first component of the order.
+    let less = |a: usize, b: usize| match left_first[a].cmp(&right_first[b]) {
+        std::cmp::Ordering::Equal => rest
+            .iter()
             .map(|&k| left[k][a].cmp(&right[k][b]))
             .find(|ordering| ordering.is_ne())
-            .is_some_and(|ordering| ordering.is_le())
+            .is_some_and(std::cmp::Ordering::is_lt),
+        ordering => ordering.is_lt(),
     };
     let (mut i, mut j) = (0, 0);
-    while i < n || j < m {
-        let from_left = j == m || (i < n && less(i, j));
-        for (c, column) in out.iter_mut().enumerate() {
-            column.push(if from_left { left[c][i] } else { right[c][j] });
+    let mut sides = [false; MERGE_BLOCK];
+    while i < n && j < m {
+        if stop() {
+            return Err(PartStop::Cancelled);
         }
-        if from_left {
-            i += 1;
-        } else {
-            j += 1;
+        let (block_i, block_j) = (i, j);
+        for side in &mut sides {
+            if i == n || j == m {
+                break;
+            }
+            *side = less(i, j);
+            i += usize::from(*side);
+            j += usize::from(!*side);
+        }
+        let sides = &sides[..(i - block_i) + (j - block_j)];
+        for ((column, left), right) in out.iter_mut().zip(&left).zip(&right) {
+            let (left, right) = (&left[..], &right[..]);
+            let (mut a, mut b) = (block_i, block_j);
+            column.extend(sides.iter().map(|&from_left| {
+                let value = if from_left { left[a] } else { right[b] };
+                a += usize::from(from_left);
+                b += usize::from(!from_left);
+                value
+            }));
+        }
+        #[cfg(any(test, all(feature = "witness", debug_assertions)))]
+        crate::witness::add(crate::witness::Site::ColumnRows, sides.len() as u64);
+    }
+    for (side, start, end) in [(&left, i, n), (&right, j, m)] {
+        let piece = nrese_exec::POLL_UNITS as usize;
+        for start in (start..end).step_by(piece) {
+            if stop() {
+                return Err(PartStop::Cancelled);
+            }
+            let end = end.min(start + piece);
+            for (column, values) in out.iter_mut().zip(side) {
+                column.extend_from_slice(&values[start..end]);
+            }
+            #[cfg(any(test, all(feature = "witness", debug_assertions)))]
+            crate::witness::add(crate::witness::Site::ColumnRows, (end - start) as u64);
         }
     }
-    out
+    Ok(out)
 }
 
 /// The stored scan's work an upper bound reads before it bounds the stored matches by their

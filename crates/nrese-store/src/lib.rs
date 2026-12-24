@@ -32,6 +32,7 @@ mod graph_store_executor;
 mod huge_pages_tests;
 pub mod image_backup;
 pub mod jobs;
+mod language_strings;
 mod loader;
 mod metadata;
 pub mod mutation;
@@ -52,6 +53,9 @@ mod query_executor;
 mod rdf_io;
 pub mod reasoning;
 pub mod reasoning_state;
+mod removal;
+#[cfg(test)]
+mod removal_tests;
 mod repairs;
 pub mod running;
 mod runtime;
@@ -73,6 +77,8 @@ pub mod update;
 mod view;
 #[cfg(test)]
 mod witness;
+#[cfg(test)]
+mod write_effect_tests;
 
 pub use backup::{
     DIGEST_PREFIX, DatasetBackupArtifact, DatasetBackupFormat, DatasetExport, DatasetRestoreReport,
@@ -116,7 +122,7 @@ pub use nrese_engine::memory::set_release as set_memory_release;
 pub use nrese_engine::place;
 pub use nrese_engine::{
     Applied, CorpusTuning, DEFAULT_READER_CORPUS_BYTES, EngineError, EngineStats, IndexEncoding,
-    LogCounts, LogExpectation, ReadModel, VocabularyEncoding, WalDamage,
+    LogCounts, LogExpectation, ReadModel, StoreFormat, VocabularyEncoding, WalDamage,
 };
 pub use nrese_engine::{RestoreReport, RestoreStop};
 pub use nrese_shacl::{ValidationReport, ValidationResult};
@@ -146,8 +152,8 @@ pub use scope::{EntryPoint, ReadContext, ReadScope, Requester, WriteScope};
 #[cfg(feature = "fault-points")]
 pub use service::LoadPanic;
 pub use service::{
-    Publication, QueryRun, Receipt, ReceiptKind, RecordPublication, ShaclCause, StoreService,
-    SystemStore, WriteEffect,
+    Publication, QueryRun, Receipt, ReceiptKind, RecordPublication, SettledInferences, ShaclCause,
+    StoreService, SystemStore, WriteEffect,
 };
 pub use sessions::{SESSION_IDLE, Sessions};
 pub use shacl::{

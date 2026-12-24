@@ -31,7 +31,7 @@ suite says nothing about those; a change to such code adds the row and its guard
 | Order-preserving DISTINCT removes adjacent duplicates when any complete column order is known, without sorting or gathering again | A full `[1, 0]` order no longer calls the `[0, 1]` sorter: original buffers and sort metadata kept; OWL2Bench QL q01/q20's +0.1/+0.04 ms gone | `ordered_dedup_uses_any_complete_sort_order_without_gathering` (`nrese-exec`), executor differential tests | OWL2Bench QL q01/q20 |
 | Raw spill writing consumes batches without concatenating the chunk or constructing an unused Rayon pool (`f4a18a1`) | An 8 MiB input: under 2 MiB extra live heap (1 MiB of it the writer); with concatenation 8,389,234 bytes | `a_spilled_chunk_is_written_without_a_copy` (its own test binary: the spilling thread holds 1,048,692 bytes beyond each chunk while it writes it, counted for that thread alone, 5,243,020 with the chunk concatenated; the load's peak is checked apart against its budget, as it depends on how far the spilling thread falls behind: 5.95 MB keeping up, 9.45 MB a chunk behind), raw byte ordering/error cleanup, spilled ID determinism at 1/2/8 threads and reopen | forced-spill LUBM-1 load |
 | Projection consumes its input and moves retained ID columns, preserving their useful order; only a repeated output column needs a copy | Every retained column's buffer survives projection, reordered and repeated selections included; zero columns keep the row count | `projection_moves_buffers_and_preserves_order_and_empty_rows` (`nrese-exec`); SPARQL projection and duplicate-insensitive differential tests | `op-negation`, `op-aggregates` |
-| Forward search shares interval discovery while retaining slice and column-join binary searches (`10ae8d7`) | Comparison probes: slice 4,104,148 and join 3,745,795, unchanged over 732,290 cases each; WCOJ 103,789 → 94,047 over 8,385 cases | `forward_ranges_bracket_every_boundary_with_logarithmic_probes`, `fingers_keep_the_first_duplicate_and_rewind_after_exhaustion`, WCOJ intersection and cyclic-query differential tests | `kernel-intersect`, `q-cycles` |
+| Forward search shares interval discovery while retaining slice and column-join binary searches (`10ae8d7`) | A range is bracketed in at most 2 + ⌊log₂ d⌋ probes, d the distance to its boundary, at least 1: every length up to 65, start and boundary (the first guard) | `forward_ranges_bracket_every_boundary_with_logarithmic_probes`, `fingers_keep_the_first_duplicate_and_rewind_after_exhaustion`, WCOJ intersection and cyclic-query differential tests | `kernel-intersect`, `q-cycles` |
 | A QL witness the data already has wherever it folds isn't folded (7 Oct) | NPD: 9 of 12 rewritten queries run as written, sum of medians 1.27× → 1.00× of the rewriting off | `witnesses_the_data_has_are_not_folded` (a realised witness: `patterns` 0, `realised` 1; one individual without the edge: rewritten again) | `npd` A/B (`benches/probes/ql-rewriting-ab.sh`) |
 | Drivers read the batch store's runs in place, no copied drivers (P1-F1) | LUBM 1000 peak 22.2 → 12.9 GB, reasoning −31 % | `rule_jobs_copy_no_drivers_and_rounds_keep_no_derived_facts_list` (no driver bytes copied; 3.85 MB without in-place drivers) | `rl-lubm100`, `alloc-lubm10` (peak) |
 | No list of derived facts; the input kept apart (P1-F4) | LUBM 1000 peak 15.2 → 13.4 GB | the same test: after each round the heap beside the working set's runs (their byte counter) stays under 6 B per derived fact (38.8 kB on 5 Oct; a derived-facts list: 1.2 MB) | `rl-lubm100`, `alloc-lubm10` (peak) |
@@ -101,7 +101,7 @@ suite says nothing about those; a change to such code adds the row and its guard
 | Sequences in the algebra are n-ary (UNION, joins, paths, BIND runs, SELECT lists; ADR-0012): no pass recurses or builds per element | `parse-large`'s 500 UNIONs 1,500 → 1,002 plan steps | `depth_tests` (long sequences; nesting at the limit), `the_rewrite_of_a_long_pattern_stays_shallow` (`native::triple_terms`) | `parse-large` |
 | Queries and updates at the deepest nesting the parser accepts answer on threads whose stack the product sets (`nrese_server::threads`): the server's runtime and parallel pool, and the thread the command line's commands run on, never `RUST_MIN_STACK` or the stack of a process's first thread | Each nested shape's stack within its allowance, each long shape's within the base and not growing with its length, in release on Linux and on Windows (`query_threads_tests`) | `the_stack_figures_hold`, `the_command_line_answers_the_deepest_queries_the_parser_accepts`, `the_server_answers_them_whatever_stack_its_environment_sets`, `the_server_validates_a_commit_whatever_stack_its_environment_sets` (`nrese-server`, release only: the Linux nightly, and `scripts/check.sh stack` on Windows) | none |
 | The server starts on a process's first thread of the stack Windows gives one (1 MiB; on Linux the same, through `ulimit -s`) from the deepest of what its start reads: rules named by its configuration and stored for a repository, a log replayed and an ontology preloaded with triple terms at the store's deepest, the inferences brought up to date over them, a kept shape and pinned queries at the deepest the parser accepts, and a repository settled again under OWL 2 DL | It comes up ready and answers what each put there, in release on Linux and on Windows (`query_threads_tests`) | `the_server_starts_on_a_small_first_thread_from_its_deepest_inputs` (`nrese-server`, release only: the Linux nightly, and `scripts/check.sh stack` on Windows) | none |
-| The DL gate after a commit of assertions only, from a consistent revision: removals unchecked (monotone), additions decided on the ABox islands they touch (12 Oct, docs/design/owl2-dl.md §9) | `dlmode-reject-dl`'s rejecting commit found by the touched islands in 16 ms; of 3,200 random commits 707 decided on islands and 220 by monotonicity, each as a fresh store decides it | `incremental_consistency_on_commit_is_the_cold_check` (both paths taken; every verdict the cold rebuild's), `touched_islands_decide_as_a_cold_check_does` | `dlmode-reject-dl` (route: `touched-islands`) |
+| The DL gate after a commit of assertions only, from a consistent revision: removals unchecked (monotone), additions decided on the ABox islands they touch (12 Oct, docs/design/owl2-dl.md §9) | `dlmode-reject-dl`'s rejecting commit found by the touched islands in 16 ms | `incremental_consistency_on_commit_is_the_cold_check` (8 fixed random sequences of 16 commits, by default and in the nightly form; both paths taken; every verdict the cold rebuild's), `touched_islands_decide_as_a_cold_check_does` | `dlmode-reject-dl` (route: `touched-islands`) |
 | A hop through a triple term costs probes per edge (13 Oct, review v2 §2.2.1): a pattern `<<( s p o )>>` whose parts the basic graph pattern binds elsewhere is one condition `sameTerm(?t, TRIPLE(s, p, o))`, which the joins use both ways (`native/triple_joins.rs`): the triple term composed from bound parts by one hash probe (`Snapshot::triple_term`), or taken apart into them from its key (`Snapshot::components`); `SUBJECT`/`PREDICATE`/`OBJECT`/`TRIPLE`/`isTRIPLE`/`sameTerm` on ids (`fast`) | 3,000 nodes with 9,000 reified edges, the edges of one node with their reifiers: a cross product of 27,000 rows filtered on decoded triple terms → every step 3 rows, 0 terms decoded. Host B, A-B-B-A twice against 08eb6fd7 (13 Oct): `rdf12-join-2g` stopped at its 2 GiB cap in every base pass → 24.8–26.9 ms at 0.8 GiB; `rdf12-annotations` 356.9 → 50.5 ms (its `about-a42` 336.5 → 30.4 ms, the reifiers still read but on ids) | `a_hop_through_a_triple_term_costs_probes_per_edge` (the hop and its reverse keep to the edges' rows, a `triple term join` each, EXPLAIN's `decoded` 0; a reifier pattern alone decodes nothing); `reified_edges_hop_through_triple_terms_as_the_reference` | `rdf12-join-2g`, `rdf12-annotations` |
 
 Plan guards live in `crates/nrese-sparql/tests/it/plan_guard_tests.rs` (the QL rewriting's in
@@ -119,24 +119,28 @@ Every operator EXPLAIN reports carries the planner's estimate beside its actual 
 ## 1. Where NRESE stands (host A, batches A and B, 3-5 October 2026)
 
 Ryzen 9 5950X, 31 GiB, Docker; 3 runs, 3 measured repetitions each, cache off and on,
-shuffled order, 300 s per query, 3,600 s per load.
+shuffled order, 300 s per query, 3,600 s per load. NRESE was the version of 3 October 2026.
+The five datasets and materialised LUBM 100 were measured again on 15 and 16 November: NRESE
+had the lowest median on all 69 queries. Both were development versions from before v1.5.0.
 
 - **Queries without reasoning** (five datasets of 1.8 M to 67 M statements, materialised
-  LUBM 1 to 100; QLever, Oxigraph, Virtuoso, Jena, RDF4J): NRESE has the lowest median on
-  all 133 queries that it and at least one other free system answered (repeated executions, cache off). Two examples:
-  - DBpedia core (67 M statements, 13 queries): 148 ms summed, against QLever's 1.5 s;
-  - YAGO tiny (16.5 M, 10 queries): 229 ms, against QLever's 28.8 s.
-- **OWL 2 RL materialisation** against Nemo (the same closure, plus 32 axiomatic triples):
+  LUBM 1 to 100; QLever, Oxigraph, Virtuoso, Jena, RDF4J): NRESE had the lowest median on
+  all 97 queries (repeated executions, cache off). Two examples:
+  - DBpedia core (67 M statements, the 12 queries both answered): 111 ms summed, against
+    QLever's 1.5 s;
+  - YAGO tiny (16.5 M, 10 queries): 230 ms, against QLever's 28.8 s.
+- **OWL 2 RL materialisation** against Nemo (the same closure but for 32 more facts in NRESE's):
   - LUBM 100 (13.4 M asserted, 8.7 M inferred): 6.5 s for load and reasoning, against
-    Nemo's 411 s, and 127 s for nemo-sparq's LUBM-tailored rules;
+    Nemo's 411 s, and 127 s for nemo-sparq's LUBM-tailored rules, which infer 6.5 M;
   - OWL2Bench RL-1 (1.4 M inferred, mostly a symmetric-transitive clique):
     0.9 s, against Nemo's 31 min;
-  - LUBM 1000 (133.6 M asserted, 87.0 M inferred): NRESE is the only system that
-    completed (82 s, 14 of 14 queries). nemo-sparq ran out of memory at 28.6 GiB.
-- **Where others are ahead:** store size and resident memory.
-  - QLever's store is smaller (DBpedia core 2.7 GB against 3.6 GB; materialised LUBM 100
-    251 MB against 536 MB), and it serves with less memory (294 MB against 498 MB).
-  - NRESE's LUBM 1000 materialisation peaked at 21.7 GiB of the 31 GiB machine.
+  - LUBM 1000 (133.6 M asserted, 87.0 M inferred): NRESE completed its 3 runs (82 s, 14 of
+    14 queries). nemo-sparq, the one other free system tried, ran out of memory at 27.9 GiB
+    in its one run.
+- **Where others were ahead:** store size and resident memory.
+  - QLever's store was smaller (DBpedia core 2.6 GiB against 3.5 GiB; materialised LUBM 100
+    251 MiB against 536 MiB), and it served with less memory (294 MiB against 498 MiB).
+  - NRESE's LUBM 1000 materialisation peaked at 21.2 GiB of the 31 GiB machine.
 
 ## 2. Storage and loading
 
@@ -209,8 +213,8 @@ inputs' identities, every sample and the run's limits.
 
 | # | Target | At the start | Goal |
 |---|---|---|---|
-| P1 | Materialisation memory at scale | LUBM 1000 peak 21.7 GiB (about 100 B per final statement) | half, at no more than 10 % more time |
-| P2 | Serving memory and store size | QLever smaller (DBpedia 2.7 against 3.6 GB; LUBM-mat 100 251 against 536 MB); OWL2Bench RL-1 serves at 1.0 GiB on a 16 MiB store | the store within 1.2× of QLever's; serving memory explained and bounded |
+| P1 | Materialisation memory at scale | LUBM 1000 peak 21.2 GiB (about 100 B per final statement) | half, at no more than 10 % more time |
+| P2 | Serving memory and store size | QLever smaller (DBpedia 2.6 against 3.5 GiB; LUBM-mat 100 251 against 536 MiB); OWL2Bench RL-1 serves at 1.0 GiB on a 16 MiB store | the store within 1.2× of QLever's; serving memory explained and bounded |
 | P3 | The DL pipeline outside the engine | ore_ont_1066: 982 ms whole, 258 ms engine; the Horn context core 9× slower than the EL classifier | the pipeline below the engine's time; the context core within 2× of EL |
 | P4 | The heaviest queries | LUBM 1000 q06 1.7 s, q14 1.4 s, q09 0.6 s; OWL2Bench RL-1 q20 0.39 s | each cost explained by a profile; serialisation at memory bandwidth |
 | P5 | Load throughput | 3.3 M quads/s overall at LUBM 1000 | parse and index build each scaling with cores |

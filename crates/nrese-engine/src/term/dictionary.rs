@@ -360,6 +360,8 @@ pub struct Dictionary {
     /// Integer-derived literals (`xsd:int`, ...) are dictionary entries, not inline
     /// ([`TermKind::DerivedInteger`]): stores created before that kind keep them so.
     integers_in_dictionary: std::sync::atomic::AtomicBool,
+    /// Checkpoints say that the store is raised ([`crate::StoreFormat`]).
+    raised: std::sync::atomic::AtomicBool,
     /// Where the derived indexes are kept, and what of them was loaded and saved
     /// ([`super::derived`]).
     derived: Derived,
@@ -699,6 +701,16 @@ impl Dictionary {
     pub(crate) fn set_integers_in_dictionary(&self, yes: bool) {
         self.integers_in_dictionary
             .store(yes, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether the store is raised ([`crate::StoreFormat`]), which its checkpoints say.
+    pub(crate) fn raised(&self) -> bool {
+        self.raised.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Sets it: when a store is opened, before anything is written.
+    pub(crate) fn set_raised(&self, yes: bool) {
+        self.raised.store(yes, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The inline id of `term`, if it has one in this dictionary's encoding.
@@ -2785,6 +2797,7 @@ fn validate_key(key: &[u8]) -> EngineResult<()> {
 }
 
 mod reader_search;
+mod untagged;
 
 #[cfg(test)]
 #[path = "dictionary_lock_tests.rs"]

@@ -153,6 +153,22 @@ pub struct StoreConfig {
     /// quarantine it and load the rest, or stop ([`crate::quarantine`]). A load may ask
     /// for either ([`crate::BulkLoadRequest::invalid`]).
     pub invalid_statements: crate::quarantine::InvalidStatements,
+    /// The most the contexts (prefixes, an `@context`) of one load's quarantined statements
+    /// take together, in bytes (`store.quarantine_context_bytes`; `0`: none is kept): each has
+    /// its own copy, so a file's errors would otherwise multiply its context without end. Past
+    /// it a statement is kept without its context, and says so
+    /// ([`crate::QuarantinedStatement::truncated`]).
+    pub quarantine_context_bytes: u64,
+    /// The longest text kept of one quarantined statement, and the longest RDF/XML or JSON-LD
+    /// context, in bytes (`store.quarantine_text_bytes`). Of a longer text the start is kept, a
+    /// longer context is left out; the record says so.
+    pub quarantine_text_bytes: u64,
+    /// On disk: the format the open writes the store in from then on. `Raised`, the default, makes
+    /// the language strings without a language that an earlier version stored plain strings
+    /// first, once in a store's life; earlier versions can't open it after that. The inferences
+    /// are derived again after such an open, as after the ontology's preload, by
+    /// [`crate::MutationPipeline::open`]: until then reads see the old ones, not certified. A command that only reads takes `AsFound`; a replica always has `Earlier`.
+    pub format: nrese_engine::StoreFormat,
     /// On disk: keep the WAL segments checkpoints cover in `wal-archive/` of the data
     /// directory (point-in-time restore; see `nrese_engine::DurabilityConfig::wal_archive`).
     pub wal_archive: bool,
@@ -355,6 +371,12 @@ pub const DEFAULT_REASONING_RELEASE: bool = false;
 /// The write-ahead log's growth after which a checkpoint is written: 256 MiB.
 pub const DEFAULT_CHECKPOINT_AFTER_WAL_BYTES: u64 = 256 << 20;
 
+/// The contexts one load's quarantined statements keep together: 256 MiB.
+pub const DEFAULT_QUARANTINE_CONTEXT_BYTES: u64 = 256 << 20;
+
+/// The longest text kept of one quarantined statement: 1 MiB.
+pub const DEFAULT_QUARANTINE_TEXT_BYTES: u64 = 1 << 20;
+
 /// Default query result cache: 64 MiB.
 pub const DEFAULT_QUERY_CACHE_BYTES: usize = 64 << 20;
 
@@ -475,6 +497,9 @@ impl StoreConfig {
             bulk_load_memory_bytes: 0,
             compaction_memory_bytes: 0,
             invalid_statements: crate::quarantine::InvalidStatements::Quarantine,
+            quarantine_context_bytes: DEFAULT_QUARANTINE_CONTEXT_BYTES,
+            quarantine_text_bytes: DEFAULT_QUARANTINE_TEXT_BYTES,
+            format: nrese_engine::StoreFormat::Raised,
             wal_archive: false,
             wal_damage: nrese_engine::WalDamage::Refuse,
             index_encoding: nrese_engine::IndexEncoding::Fast,

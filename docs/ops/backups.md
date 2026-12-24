@@ -35,6 +35,15 @@ To restore, stop the server and run `nrese-server restore DIR` with the target's
 It checks the image against its manifest and places it in the data directory, which must hold no
 store. The server then opens at the image's revision.
 
+An image doesn't say whether it is a repository's or the server's own store's (a replica knows that
+its primary's is a repository's). The restore removes a
+`store.role` that says `role repository`, and the next open judges what was restored
+([data directories](server-setup.md#store-role)); it refuses a directory whose file says `role system`.
+An image that holds only the server's own three graphs is the server's own store's. It is restored,
+and then opens as that alone: to open it as a repository, write the line `role repository` into
+`store.role`. Restored into a directory with a `repository.json`, it opens as neither until
+`store.role` says which it is. A copy of a whole directory carries the file with it.
+
 ## N-Quads exports
 
 `GET /api/v1/repositories/{id}/backup` streams every asserted statement as
@@ -119,7 +128,7 @@ also refuses an image with no commit time, or a log record with none that comes 
 first record past `T` (restore by revision).
 These images have none:
 
-- images written before 7 November 2026 (checkpoint format 11);
+- images written before 7 November 2026 (checkpoint format 11 and earlier);
 - every image, a bulk replacement's included, of a store upgraded from such a checkpoint, or
   created before 2 October 2026;
 - images of a replica of one of these.
@@ -127,7 +136,14 @@ These images have none:
 To get restore by time for such a store, export it as N-Quads and `nrese-server load` the export
 into a new, empty data directory. That store's images have commit times.
 
-The target data directory must be empty apart from `LOCK` and an empty `wal/`. If the store
+An image is in the format of the store it was taken of. One from before an
+[upgrade](server-setup.md#upgrading) can be restored by the old version and by the new one, whose first
+start then brings the store over. One from after it can't be opened by the old version. The originals of
+the text values an upgrade changed (`quarantine/converted-*.jsonl`) are in no image: copy them too, and
+move those of another store out of a directory before an image is placed there.
+
+The target data directory must be empty apart from `LOCK`, an empty `wal/` and a `store.role` that
+says `role repository`, which is what a first start that was interrupted leaves. If the store
 reports an unfinished restore, empty the directory and restore again.
 
 `nrese-server prune-archive R` removes the archived segments whose records all come before

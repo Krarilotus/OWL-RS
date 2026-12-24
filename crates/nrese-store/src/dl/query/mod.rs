@@ -27,7 +27,7 @@ use nrese_dl::limits::{Deadline, Limit};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use nrese_engine::{QuadPattern, ReadModel, Snapshot, TermId};
+use nrese_engine::{QuadPattern, ReadModel, Snapshot, TermId, TermKind};
 use nrese_owl::{Axiom, ClassExpr, ExprId, Literal, ObjProp, Ontology, Poll, ReadView};
 use nrese_rdf::{NamedNodeRef, Term};
 use nrese_sparql::CancellationToken;
@@ -669,15 +669,15 @@ const ONLY: &str = "OWL 2 DL may not entail what the OWL 2 RL rules found here, 
                     promise is the rules' reading";
 
 /// Why L may hold what OWL 2 DL doesn't entail, where it may: theorem PR1 of OWL 2
-/// Profiles, by which L's statements are entailed, needs no annotation-property axioms
-/// (OWL 2 DL gives them no meaning for the terms annotated; the rules use them) and no
-/// punning, of which only an equality reaching a class or property name reads otherwise
-/// (OWL 2 DL equates the individuals only; the rules the names too). Off the RL route only,
-/// which both leave (`routed_to_rules` needs neither): what the store's indexes decide
-/// ([`by_index`]), else one read of the ontology `at` ([`ontology_at`], a pending one's of
-/// its own), whose refusal leaves it unknown. First [`left_out`], as recorded (pending: the
-/// base's, taken where it tells something, and where it tells nothing only where the pending
-/// changes keep it, as their commit would).
+/// Profiles, by which L's statements are entailed, needs no annotation-property axioms (OWL
+/// 2 DL gives them no meaning for the terms annotated; the rules use them) and no punning,
+/// of which only an equality reaching a class or property name, or a blank node that
+/// describes one, reads otherwise (OWL 2 DL equates the individuals only). Off the RL route
+/// only, which both leave (`routed_to_rules` needs neither): what the store's indexes
+/// decide ([`by_index`]), else one read of the ontology `at` ([`ontology_at`], a pending
+/// one's of its own), whose refusal leaves it unknown. First [`left_out`], as recorded
+/// (pending: the base's, taken where it tells something, and where it tells nothing only
+/// where the pending changes keep it, as their commit would).
 fn reads_differently(store: &StoreService, at: Revision<'_>) -> Option<String> {
     let (snapshot, pending, keeps_record) = match at {
         Revision::Decided((_, view)) if view.rules => return None,
@@ -698,7 +698,9 @@ fn reads_differently(store: &StoreService, at: Revision<'_>) -> Option<String> {
     // statements otherwise, a literal gives an object property a second kind), so it reads
     // its own, but where they keep the record (`Bounds::keeps_record`). The indexes are the
     // pending state's own.
-    match (left_out, by_index(snapshot)) {
+    let indexed = by_index(snapshot);
+    let equal = indexed.is_none();
+    match (left_out, indexed) {
         (Some(Some(why)), _) | (_, Some(Some(why))) => return Some(why),
         (Some(None), Some(None)) if keeps_record => return None,
         _ => {}
@@ -713,18 +715,22 @@ fn reads_differently(store: &StoreService, at: Revision<'_>) -> Option<String> {
     let read = if pending { read_ontology } else { ontology_at };
     let task = store.dl_stop(None);
     let stop = || task.reached();
-    let Ok(ontology) = read(store, snapshot, &stop) else {
-        return Some(format!(
+    let unknown = || {
+        let why = match stop() {
+            true => source::stopped("the revision", &task),
+            false => source::refused("the revision"),
+        };
+        Some(format!(
             "whether OWL 2 DL reads the ontology otherwise than the OWL 2 RL rules isn't known \
-             ({}): {ONLY}",
-            if stop() {
-                source::stopped("the revision", &task)
-            } else {
-                source::refused("the revision")
-            }
-        ));
+             ({why}): {ONLY}"
+        ))
     };
-    let why = by_ontology(snapshot, ontology.value());
+    let Ok(ontology) = read(store, snapshot, &stop) else {
+        return unknown();
+    };
+    let Some(why) = by_ontology_within(snapshot, ontology.value(), equal, &stop) else {
+        return unknown();
+    };
     if let Some(mut mark) = marked() {
         *mark = Some(why.clone());
     }
@@ -870,37 +876,82 @@ pub(crate) fn left_out_within(
     )))
 }
 
-/// [`reads_differently`] of `snapshot`'s whole `ontology`.
-fn by_ontology(snapshot: &Snapshot, ontology: &Ontology) -> Option<String> {
-    let name = |t: u64| {
-        let term = snapshot.decode(TermId::from_raw(t));
-        term.map_or_else(|| format!("term {t}"), |term| term.to_string())
-    };
+/// [`reads_differently`] of `snapshot`'s whole `ontology`, `equal` its [`equal_terms`]; `None`
+/// where `stop`, asked by its walks, ended it.
+fn by_ontology_within(
+    snapshot: &Snapshot,
+    ontology: &Ontology,
+    equal: bool,
+    stop: &dyn Fn() -> bool,
+) -> Option<Option<String>> {
     if let Some(why) = left_out(ontology, &consistency::nameless) {
-        return Some(why);
+        return Some(Some(why));
     }
     if let Some(&property) = ontology.annotation_schema.first() {
-        return Some(annotation_reason(snapshot, property));
+        return Some(Some(annotation_reason(snapshot, property)));
     }
-    let same_as = snapshot.lookup(NamedNodeRef::new_unchecked(OWL_SAME_AS).into())?;
-    let equated = nrese_owl::profile::punned(ontology)
-        .into_iter()
-        .find(|&t| {
-            let equal = nrese_engine::QuadPattern {
-                subject: Some(TermId::from_raw(t)),
-                predicate: Some(same_as),
-                object: None,
-                graph: nrese_engine::GraphSelector::Any,
-            };
-            snapshot
-                .quads_for_pattern_in(ReadModel::Materialised, &equal)
-                .any(|q| q.object.raw() != t)
-        })?;
-    Some(format!(
-        "{} is a class or property name and an individual equal to another, which OWL 2 DL \
-         equates as individuals only: {ONLY}, or give the individual its own IRI",
-        name(equated)
-    ))
+    let same_as = snapshot.lookup(NamedNodeRef::new_unchecked(OWL_SAME_AS).into());
+    let Some(same_as) = same_as.filter(|_| equal) else {
+        return Some(None);
+    };
+    let equated = |t: TermId| {
+        let equal = any_graph(Some(t), Some(same_as), None);
+        let mut equal = snapshot.quads_for_pattern_in(ReadModel::Materialised, &equal);
+        equal.any(|q| q.object != t)
+    };
+    let mut poll = Poll::new(stop).ok()?;
+    for predicate in describing(snapshot) {
+        let stated = any_graph(None, Some(predicate), None);
+        for quad in snapshot.quads_for_pattern_in(ReadModel::Asserted, &stated) {
+            poll.tick(1).ok()?;
+            if quad.subject.kind() == TermKind::BlankNode && equated(quad.subject) {
+                return Some(Some(format!(
+                    "a blank node that describes a class, a property or a data range, or is a \
+                     list's cell, is also an individual equal to another, which OWL 2 DL equates \
+                     as individuals only: {ONLY}, or give the individual a node of its own"
+                )));
+            }
+        }
+    }
+    // Every name, declared or built in: the rules alone may call one an individual.
+    let names = nrese_owl::profile::signature_within(ontology, &mut poll).ok()?;
+    let id = |iri: &&str| snapshot.lookup(NamedNodeRef::new_unchecked(iri).into());
+    let builtin = nrese_owl::BUILTIN_ANNOTATIONS.iter().filter_map(id);
+    let names = names.names.into_iter().chain(builtin.map(TermId::raw));
+    let mut names: Vec<u64> = poll.collect(names).ok()?;
+    poll.sort(&mut names).ok()?;
+    for name in names {
+        poll.tick(1).ok()?;
+        if equated(TermId::from_raw(name)) {
+            let term = snapshot.decode(TermId::from_raw(name));
+            let name = term.map_or_else(|| format!("term {name}"), |term| term.to_string());
+            return Some(Some(format!(
+                "{name} is a class or property name and an individual equal to another, which \
+                 OWL 2 DL equates as individuals only: {ONLY}, or give the individual its own IRI"
+            )));
+        }
+    }
+    Some(None)
+}
+
+/// The predicates `snapshot` has that make a blank node describe a class, a data range, an
+/// inverse (*Mapping to RDF* Tables 11 to 13) or a list. The rules read one no axiom uses too.
+fn describing(snapshot: &Snapshot) -> impl Iterator<Item = TermId> {
+    let id = |iri: &str| snapshot.lookup(NamedNodeRef::new_unchecked(iri).into());
+    let v = nrese_owl::Vocabulary::new(&|iri| id(iri).map(TermId::raw));
+    let predicates = [
+        v.owl_inverse_of,
+        v.owl_intersection_of,
+        v.owl_union_of,
+        v.owl_complement_of,
+        v.owl_one_of,
+        v.owl_on_property,
+        v.owl_on_properties,
+        v.owl_datatype_complement_of,
+        v.owl_on_datatype,
+        v.first,
+    ];
+    predicates.into_iter().flatten().map(TermId::from_raw)
 }
 
 /// Why a read [`denied`] names may miss rows.
@@ -1249,8 +1300,7 @@ const LITERAL_EQUALITY_UNTOLD: &str = "the rules may equate two literals as one 
                                        so a statement of one may lack its copy with the other: \
                                        a reader of some graphs isn't told whether they do";
 
-/// [`LITERAL_EQUALITY`] where it is unknown ([`crate::service::Literal::Unknown`]),
-/// told every reader alike.
+/// [`LITERAL_EQUALITY`] where it is unknown ([`crate::service::Literal::Unknown`]).
 const LITERAL_EQUALITY_UNKNOWN: &str = "the store was opened without a rebuild of its \
                                         inferences, so its rules may have equated two literals \
                                         as one value (an owl:sameAs between literals, which no \
@@ -1319,9 +1369,9 @@ fn may_equate_literals(
 ///   every inference, never `complete` here (a rewriting's
 ///   assessment is withheld from it, the closure alone is `sound-only`, and `owl2-dl` is
 ///   `not-certified` to every reader of some graphs: `status_for_its_reader`), is told nothing
-///   of it. Where it is unknown since an open without a rebuild, every reader is told
-///   [`LITERAL_EQUALITY_UNKNOWN`], with no view consulted: every such open sets it, so it
-///   tells nothing of the data.
+///   of it. Where it is unknown since an open without a rebuild, a reader of every graph is told
+///   [`LITERAL_EQUALITY_UNKNOWN`]; one of some graphs is told what it is told otherwise, since
+///   a graph it can't read may be why it is unknown.
 /// - An import no loaded ontology answers ([`unread_import`]; for a reader of some graphs, in
 ///   the graphs it reads): every read.
 /// - A reader by support under `owl2-ql`: its view holds only the inferences its own graphs
@@ -1368,8 +1418,11 @@ fn conditions(
     // The cheap test first: a reader by support's own view is read for an equality of two
     // literals only for a read of a property that holds literals.
     let told = certificate.and_then(|c| match access {
-        _ if c.literal == Literal::Unknown => Some((LITERAL_EQUALITY_UNKNOWN, None)),
-        None => (c.literal == Literal::Set).then_some((LITERAL_EQUALITY, None)),
+        None => match c.literal {
+            Literal::Clear => None,
+            Literal::Set => Some((LITERAL_EQUALITY, None)),
+            Literal::Unknown => Some((LITERAL_EQUALITY_UNKNOWN, None)),
+        },
         Some(access) if access.inferred_by_support => {
             Some((LITERAL_EQUALITY_UNTOLD, Some((access, &c.state))))
         }

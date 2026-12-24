@@ -169,8 +169,9 @@ fn reasons_with(
 
 #[utoipa::path(put, path = "/api/v1/repositories/{id}", tag = "repositories", params(("id" = String, Path, description = "The repository's id (`nrese` is the default one)")),
     request_body(content = Option<crate::repository_config::RepositorySettings>, description = "Its settings; none for the server's"),
-    responses((status = 201, description = "Created; `Location` is its path"),
-        (status = 400, description = "Invalid id or settings", body = crate::http::openapi::Problem), (status = 409, description = "It exists already", body = crate::http::openapi::Problem)))]
+    responses((status = 201, description = "Created: its `id` and `path`", body = serde_json::Value, headers(("Location"))),
+        (status = 400, description = "Invalid id or settings", body = crate::http::openapi::Problem), (status = 404, description = "Administration is switched off in this deployment", body = crate::http::openapi::Problem),
+        (status = 409, description = "It exists already, or is being created or removed", body = crate::http::openapi::Problem)))]
 /// Creates repository `id`, empty, with the settings in the JSON body (`title`,
 /// `reasoning` by mode name, `rules`; an empty body for the server's): 201 with its path,
 /// 409 if it exists.
@@ -203,7 +204,8 @@ pub async fn repository_put(
 
 #[utoipa::path(delete, path = "/api/v1/repositories/{id}", tag = "repositories", params(("id" = String, Path, description = "The repository's id (`nrese` is the default one)")),
     responses((status = 204, description = "Removed with its data"),
-        (status = 400, description = "The default repository stays", body = crate::http::openapi::Problem), (status = 404, description = "No such repository", body = crate::http::openapi::Problem)))]
+        (status = 400, description = "The default repository stays", body = crate::http::openapi::Problem), (status = 404, description = "No such repository", body = crate::http::openapi::Problem),
+        (status = 409, description = "It is being created or removed", body = crate::http::openapi::Problem)))]
 /// Removes repository `id` and its data; the default repository stays.
 pub async fn repository_delete(
     authenticated: crate::auth::Authenticated,
@@ -229,7 +231,7 @@ pub async fn namespaces_get(
 #[utoipa::path(put, path = "/api/v1/repositories/{id}/namespaces/{prefix}", tag = "namespaces",
     params(("id" = String, Path, description = "The repository's id (`nrese` is the default one)"), ("prefix" = String, Path)),
     request_body(content = String, content_type = "text/plain", description = "The namespace IRI"),
-    responses((status = 204, description = "Bound")))]
+    responses((status = 204, description = "Bound"), (status = 400, description = "Not a prefix, or not an IRI", body = crate::http::openapi::Problem)))]
 /// Binds the prefix to the IRI in the body (plain text).
 pub async fn namespace_put(
     authenticated: crate::auth::Authenticated,
@@ -262,7 +264,7 @@ pub async fn namespace_delete(
         .store()
         .namespaces()
         .remove(&prefix)
-        .map_err(|error| ApiError::internal(error.to_string()))?
+        .map_err(super::rdf4j::store_error)?
     {
         true => Ok(StatusCode::NO_CONTENT),
         false => Err(ApiError::not_found(format!("no namespace '{prefix}'"))),
@@ -327,10 +329,16 @@ fn add(
 }
 
 #[utoipa::path(post, path = "/api/v1/repositories/{id}/sessions/{session}/update", tag = "sessions",
-    params(("id" = String, Path, description = "The repository's id (`nrese` is the default one)"), ("session" = String, Path, description = "The session's id")),
-    request_body(content = String, content_type = "application/sparql-update"),
-    responses((status = 204, description = "Collected for the commit"), (status = 404, description = "No such session, or it expired", body = crate::http::openapi::Problem),
-        (status = 503, description = "No room in the memory queries and sessions share; the operations collected so far are kept", body = crate::http::openapi::Problem)))]
+    params(("id" = String, Path, description = "The repository's id (`nrese` is the default one)"), ("session" = String, Path, description = "The session's id"),
+        ("using-graph-uri" = Option<Vec<String>>, Query, description = crate::http::openapi::AFTER_BODY),
+        ("using-named-graph-uri" = Option<Vec<String>>, Query, description = crate::http::openapi::AFTER_BODY)),
+    request_body(description = "The update, as for `…/update`",
+        content((String = "application/sparql-update"), (String = "text/plain"),
+            (crate::http::openapi::UpdateForm = "application/x-www-form-urlencoded"))),
+    responses((status = 204, description = "Collected for the commit, which reads it"),
+        (status = 400, description = "An empty or repeated update, or one in the URL beside one that is the body", body = crate::http::openapi::Problem),
+        (status = 404, description = crate::http::openapi::NO_SESSION, body = crate::http::openapi::Problem), (status = 415, description = "Another `Content-Type`", body = crate::http::openapi::Problem),
+        (status = 503, description = "No room in the memory queries and sessions share; the operations collected so far are kept", body = crate::http::openapi::Problem, headers(("Retry-After")))))]
 /// A SPARQL update (as the update endpoint takes it), applied at the commit.
 pub async fn session_update(
     authenticated: crate::auth::Authenticated,
@@ -350,14 +358,9 @@ pub async fn session_update(
     )
 }
 
-#[utoipa::path(method(post, delete), path = "/api/v1/repositories/{id}/sessions/{session}/data", tag = "sessions",
-    params(("id" = String, Path, description = "The repository's id (`nrese` is the default one)"), ("session" = String, Path, description = "The session's id"), ("graph" = Option<String>, Query, description = "The graph (an IRI); else the graphs the data names")),
-    request_body(content = String, description = "RDF in any format NRESE reads (`Content-Type`)"),
-    responses((status = 204, description = "Collected: added (`POST`) or removed (`DELETE`) at the commit"),
-        (status = 404, description = "No such session, or it expired", body = crate::http::openapi::Problem),
-        (status = 503, description = "No room in the memory queries and sessions share; the operations collected so far are kept", body = crate::http::openapi::Problem)))]
 /// RDF data to add (`POST`) or remove (`DELETE`) at the commit: into the graph `graph`
-/// if given (an IRI), else into the graphs the data names.
+/// if given (an IRI), else into the graphs the data names (described in
+/// [`super::openapi`], each method by itself).
 pub async fn session_data(
     authenticated: crate::auth::Authenticated,
     Repository(state): Repository,
@@ -387,11 +390,8 @@ pub async fn session_data(
     add(&state, &session, &access, vec![op])
 }
 
-#[utoipa::path(method(get, post), path = "/api/v1/repositories/{id}/sessions/{session}/query", tag = "sessions",
-    params(("id" = String, Path, description = "The repository's id (`nrese` is the default one)"), ("session" = String, Path, description = "The session's id")),
-    responses((status = 200, description = "The results on the data as the session would leave it"),
-        (status = 404, description = "No such session", body = crate::http::openapi::Problem)))]
-/// A query on the data as the session's operations would leave it.
+/// A query on the data as the session's operations would leave it (described in
+/// [`super::openapi`], each method by itself).
 pub async fn session_query(
     authenticated: crate::auth::Authenticated,
     Repository(state): Repository,
@@ -426,9 +426,13 @@ pub async fn session_query(
 
 #[utoipa::path(post, path = "/api/v1/repositories/{id}/sessions/{session}/commit", tag = "sessions",
     params(("id" = String, Path, description = "The repository's id (`nrese` is the default one)"), ("session" = String, Path, description = "The session's id")),
-    responses((status = 204, description = "Committed as one transaction"),
-        (status = 400, description = "Rejected (a consistency or SHACL gate), with an explanation", body = crate::http::openapi::Problem),
-        (status = 404, description = "No such session", body = crate::http::openapi::Problem)))]
+    responses((status = 204, description = "Committed as one transaction", headers(("NRESE-SHACL"))),
+        (status = 400, description = "An update with a syntax error (as `text/plain` where the server is set so), RDF that can't be read, or a commit a consistency check or the SHACL gate rejects",
+            content((crate::http::openapi::Problem = "application/problem+json"), (String = "text/plain"))),
+        (status = 404, description = crate::http::openapi::NO_SESSION, body = crate::http::openapi::Problem),
+        (status = 408, description = "Timed out (`budgets.update_timeout`); nothing committed", body = crate::http::openapi::Problem),
+        (status = 409, description = "The requester's rights changed meanwhile: begin a new session; or the SHACL gate's stored shapes don't compile (`shacl-shapes-unusable`). Nothing committed", body = crate::http::openapi::Problem),
+        (status = 413, description = "An update's memory past `budgets.query_memory`", body = crate::http::openapi::Problem)))]
 /// Commits the session's operations as one transaction, through the same gates as any
 /// write.
 pub async fn session_commit(
@@ -448,7 +452,7 @@ pub async fn session_commit(
 
 #[utoipa::path(delete, path = "/api/v1/repositories/{id}/sessions/{session}", tag = "sessions",
     params(("id" = String, Path, description = "The repository's id (`nrese` is the default one)"), ("session" = String, Path, description = "The session's id")),
-    responses((status = 204, description = "Closed without committing"), (status = 404, description = "No such session", body = crate::http::openapi::Problem)))]
+    responses((status = 204, description = "Closed without committing"), (status = 404, description = crate::http::openapi::NO_SESSION, body = crate::http::openapi::Problem)))]
 /// Closes the session without committing.
 pub async fn session_rollback(
     authenticated: crate::auth::Authenticated,
@@ -464,6 +468,15 @@ pub async fn session_rollback(
         true => Ok(StatusCode::NO_CONTENT),
         false => Err(no_session(&session)),
     }
+}
+
+/// What `explain` answers: a derivation, or with `justifications` the sets.
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code)]
+#[serde(untagged)]
+enum ExplainAnswer {
+    Derivation(Explanation),
+    Sets(Justified),
 }
 
 /// Why a statement holds.
@@ -547,9 +560,9 @@ struct ExplanationStep {
     params(("id" = String, Path, description = "The repository's id (`nrese` is the default one)"), ("subj" = String, Query, description = "N-Triples term"),
         ("pred" = String, Query, description = "N-Triples term"), ("obj" = String, Query, description = "N-Triples term"),
         ("justifications" = Option<String>, Query, description = "Instead of one derivation, minimal sets of asserted statements the statement follows from: `one`, `core` (in every set), `union` (in some set), `top-k` (the `k` smallest), `all` (smallest first)"),
-        ("k" = Option<usize>, Query, description = "For `justifications=top-k`: how many (default 3)")),
-    responses((status = 200, description = "`{\"steps\": [...]}`: the statement first, each step with its premises; with `justifications`, `{\"mode\", \"justifications\" | \"statements\", \"complete\", \"verified\"}`", body = Explanation),
-        (status = 400, description = "An unknown `justifications` mode", body = crate::http::openapi::Problem),
+        ("k" = Option<usize>, Query, minimum = 1, description = "For `justifications=top-k`: how many (default 3)")),
+    responses((status = 200, description = "`{\"steps\": [...]}`: the statement first, each step with its premises; with `justifications`, `{\"mode\", \"justifications\" | \"statements\", \"complete\", \"verified\"}`", body = ExplainAnswer, headers(("NRESE-Completeness"))),
+        (status = 400, description = "`subj`, `pred` or `obj` missing or not an N-Triples term, an unknown `justifications` mode, or a `k` that isn't a positive number", body = crate::http::openapi::Problem),
         (status = 403, description = "Statement explanations require a grant to read every graph (problem type `https://nrese.dev/problems/explanation-needs-every-graph`)", body = crate::http::openapi::Problem),
         (status = 404, description = "The statement doesn't hold, or reasoning is off; under `owl2-dl`, a statement the rules don't derive is explained by `owl2_dl` (a minimal set of axioms) if OWL 2 DL entails it", body = crate::http::openapi::Problem),
         (status = 422, description = "The statement holds and the search found no derivation within its limits (4,096 inferred statements examined, up to 16 ordinary derivations kept of each, plus any axiom candidate) nor, under `owl2-dl`, an OWL 2 DL justification; or under `owl2-dl` OWL 2 DL doesn't decide it (problem type `https://nrese.dev/problems/incomplete-answer`)", body = crate::http::openapi::Problem)))]
@@ -773,7 +786,7 @@ impl From<&nrese_store::MaterialisationReport> for ReasoningRun {
 }
 
 #[utoipa::path(post, path = "/api/v1/repositories/{id}/reasoning/rematerialise", tag = "reasoning", params(("id" = String, Path, description = "The repository's id (`nrese` is the default one)")),
-    responses((status = 200, description = "The run", body = ReasoningRun), (status = 404, description = "Reasoning is off", body = crate::http::openapi::Problem)))]
+    responses((status = 200, description = "The run", body = ReasoningRun, headers(("NRESE-SHACL"))), (status = 404, description = "Reasoning is off, or no such repository", body = crate::http::openapi::Problem)))]
 /// Recomputes the repository's inferences from its asserted statements under its
 /// ruleset (after a change of ontology files or rules outside the store, or to leave
 /// quarantine after a repair). 404 without reasoning.
@@ -866,8 +879,7 @@ enum ImportCause {
 struct QuarantineExample {
     id: String,
     file: String,
-    /// From 1; 0 where the format's parser doesn't know it, and `reason` then says what it knows,
-    /// such as the byte offset.
+    /// From 1; 0 where the place isn't known, and `reason` then says what is.
     line: u64,
     column: u64,
     reason: String,
@@ -902,11 +914,16 @@ fn invalid_statements(
 #[utoipa::path(post, path = "/api/v1/repositories/{id}/import", tag = "data",
     params(("id" = String, Path, description = "The repository's id (`nrese` is the default one)"), ("graph" = Option<String>, Query, description = "The graph for triple formats"),
         ("replace" = Option<bool>, Query, description = "Replace the repository's statements"),
-        ("invalid" = Option<String>, Query, description = "Statements with syntax errors: `quarantine` (the rest loads) or `strict` (the load stops); the repository's setting without")),
-    request_body(content = String, description = "An RDF document (`Content-Type` names its format)"),
-    responses((status = 200, description = "Loaded, inferences recomputed", body = ImportReport),
-        (status = 400, description = "Unreadable data", body = crate::http::openapi::Problem),
-        (status = 500, description = "Server error during import", body = crate::http::openapi::Problem)))]
+        ("invalid" = Option<String>, Query, description = "Statements with syntax errors: `quarantine` (the rest loads) or `strict` (the load stops); the repository's setting without"),
+        ("strict" = Option<bool>, Query, description = "The older form of `invalid=strict`"),
+        ("skip_errors" = Option<bool>, Query, description = "The older form of `invalid=quarantine`"),
+        ("async" = Option<bool>, Query, description = "Load as a job: 202 at once")),
+    request_body(content = crate::http::openapi::RdfDocument, description = "The document to load"),
+    responses((status = 200, description = "Loaded, inferences recomputed", body = ImportReport, headers(("NRESE-SHACL"))),
+        (status = 202, description = "With `async=true`: started", body = JobStarted, headers(("Location"))),
+        (status = 400, description = "Data that can't be read, a parameter value it doesn't take, or a SHACL gate that refuses unchecked loads", body = crate::http::openapi::Problem),
+        (status = 415, description = crate::http::openapi::NOT_RDF, body = crate::http::openapi::Problem),
+        (status = 500, description = "The server's fault: `detail` says what to do, `load_effect` what the load published", body = crate::http::openapi::Problem)))]
 /// Bulk-loads the RDF document in the body (its format from `Content-Type`): into the
 /// graph `graph` for triple formats (the default graph without), replacing the
 /// repository's statements with `replace=true`. Statements with syntax errors go into the
@@ -1010,7 +1027,7 @@ pub async fn import(
                         error.unpublished_message("send", Some(state.repositories().data_dir())),
                     )
                 }
-                ImportIssue::Load(error @ nrese_store::StoreError::LoadPublished { .. }) => {
+                ImportIssue::Load(error) if error.unkept_quarantine().is_some() => {
                     ApiError::internal(format!("{error}{}", progress.repaired_note()))
                 }
                 ImportIssue::Load(error) if error.is_term_too_deep() => {
@@ -1019,29 +1036,19 @@ pub async fn import(
                 ImportIssue::Load(error) if error.is_request_error() => {
                     ApiError::bad_request(error.to_string())
                 }
-                ImportIssue::Load(_) => after_load(&progress, "send", None)
-                    .map_or_else(super::effect::unknown, ApiError::internal),
-                ImportIssue::Settle {
-                    revision,
-                    quarantined,
-                    error,
-                } => {
-                    match (
-                        load.revision(),
-                        quarantined,
-                        error
-                            .stop()
-                            .as_ref()
-                            .and_then(super::sparql::memory_stopped),
-                    ) {
-                        // A load that published and quarantined nothing, whose reasoning the
-                        // process's memory stopped: answered as the stop; the import may be
-                        // sent again.
-                        (None, None, Some(stopped)) => stopped,
-                        _ => ApiError::internal(format!(
-                            "the load completed at published revision {revision}. Reasoning failed: {error}. Don't send it again.{}",
-                            progress.repaired_note()
-                        )),
+                ImportIssue::Load(error) => match after_load(&progress, "send", None) {
+                    Some(told) => ApiError::internal(told),
+                    None if error.is_unsettled() => crate::access::unsettled(&error.to_string()),
+                    // Nothing of it is in: why, as a job says it.
+                    None => ApiError::internal(error.to_string()),
+                },
+                ImportIssue::Both(failed, reasoning) => ApiError::internal(
+                    both_failed(failed, reasoning, "send") + &progress.repaired_note(),
+                ),
+                ImportIssue::Settle { quarantined, error } => {
+                    match rebuild_failed(load, quarantined.as_deref(), error, "send") {
+                        Some(told) => ApiError::internal(told + &progress.repaired_note()),
+                        None => ApiError::from(error.clone()).noted(&progress.repaired_note()),
                     }
                 }
             };
@@ -1060,17 +1067,57 @@ fn after_load(
     issue: Option<&nrese_store::StoreError>,
 ) -> Option<String> {
     let revision = progress.load_effect().revision()?;
-    let detail = issue.map_or_else(String::new, |issue| format!("{issue}. "));
+    let detail = match issue {
+        Some(nrese_store::StoreError::Installed { cause, .. }) => format!("{cause}. "),
+        _ => String::new(),
+    };
     Some(format!(
         "the load was published at revision {revision}, then the import stopped. {detail}Don't {retry} it again.{}",
         progress.repaired_note()
     ))
 }
 
+/// What a client is told of an installed `load` and of its `reasoning`, which both failed later.
+fn both_failed(
+    load: &nrese_store::StoreError,
+    reasoning: &crate::repositories::CatalogError,
+    retry: &str,
+) -> String {
+    let then = format!(" Reasoning failed: {reasoning}.");
+    match load.unkept_quarantine() {
+        Some((revision, reason)) => reason.published_message(revision, &then, retry),
+        None => format!("the load was {load}.{then} Don't {retry} it again."),
+    }
+}
+
+/// What a client is told of a `load` that is done and whose rebuild failed with `error`.
+/// `None`: it changed nothing and quarantined nothing, so the rebuild's error is all there is
+/// to tell, and the import may be sent again.
+fn rebuild_failed(
+    load: WriteEffect,
+    quarantined: Option<&str>,
+    error: &crate::repositories::CatalogError,
+    retry: &str,
+) -> Option<String> {
+    let done = match load.revision() {
+        Some(revision) => format!("the load completed at published revision {revision}."),
+        None => "the load changed no data.".to_owned(),
+    };
+    let listed = match quarantined {
+        Some(id) => format!(" The statements it couldn't read are listed under load ID {id}."),
+        None if load.revision().is_none() => return None,
+        None => String::new(),
+    };
+    Some(format!(
+        "{done}{listed} Reasoning failed: {error}. Don't {retry} it again."
+    ))
+}
+
 enum ImportIssue {
     Load(nrese_store::StoreError),
+    /// The load is installed and failed later, and so did the rebuild after it.
+    Both(nrese_store::StoreError, crate::repositories::CatalogError),
     Settle {
-        revision: u64,
         /// The load's quarantine, if it kept one.
         quarantined: Option<String>,
         error: crate::repositories::CatalogError,
@@ -1091,22 +1138,29 @@ fn import_worker(
     ImportIssue,
 > {
     let store = state.store();
-    let loaded = store
-        .bulk_load_with(request, progress)
-        .map_err(ImportIssue::Load)?;
+    let loaded = store.bulk_load_with(request, progress);
+    // A load that is installed needs its inferences, whatever failed after it.
+    if progress.load_effect().revision().is_none()
+        && let Err(error) = loaded
+    {
+        return Err(ImportIssue::Load(error));
+    }
     #[cfg(feature = "fault-points")]
     store.load_panic_point(nrese_store::LoadPanic::AfterReturn);
     drop(remove);
     settling();
     let reasoning = state
         .repositories()
-        .rebuild_registered(state.repository_id(), None)
-        .map_err(|error| ImportIssue::Settle {
-            revision: loaded.revision,
-            quarantined: loaded.load.clone(),
+        .rebuild_registered(state.repository_id(), None);
+    match (loaded, reasoning) {
+        (Ok(loaded), Ok(reasoning)) => Ok((loaded, reasoning)),
+        (Ok(loaded), Err(error)) => Err(ImportIssue::Settle {
+            quarantined: loaded.load,
             error,
-        })?;
-    Ok((loaded, reasoning))
+        }),
+        (Err(load), Ok(_)) => Err(ImportIssue::Load(load)),
+        (Err(load), Err(error)) => Err(ImportIssue::Both(load, error)),
+    }
 }
 
 fn import_report(
@@ -1184,31 +1238,30 @@ fn start_import(
                 serde_json::to_value(import_report(&loaded, reasoning.as_ref(), load))
                     .map_err(|error| JobFailure::Failed(error.to_string()))
             }
-            Err(ImportIssue::Load(nrese_store::StoreError::LoadPublished { revision, reason })) => {
-                let warning = format!(
-                    "the quarantine record couldn't be kept: {reason}.{} Don't {retry} it again.",
-                    reason.published_note()
-                );
-                Ok(
-                    serde_json::json!({ "revision": revision, "warning": warning, "load_effect": load, "repaired": { "count": progress.repaired() } }),
-                )
+            Err(ImportIssue::Load(error)) => match error.unkept_quarantine() {
+                Some((revision, reason)) => {
+                    let warning = format!(
+                        "the quarantine record couldn't be kept: {reason}.{} Don't {retry} it again.",
+                        reason.published_note()
+                    );
+                    Ok(
+                        serde_json::json!({ "revision": revision, "warning": warning, "load_effect": load, "repaired": { "count": progress.repaired() } }),
+                    )
+                }
+                None => Err(match after_load(progress, retry, Some(&error)) {
+                    Some(detail) => JobFailure::Failed(detail),
+                    None => {
+                        JobFailure::of_load(error, retry, Some(state.repositories().data_dir()))
+                    }
+                }),
+            },
+            Err(ImportIssue::Both(load, reasoning)) => {
+                Err(JobFailure::Failed(both_failed(&load, &reasoning, retry)))
             }
-            Err(ImportIssue::Load(error)) => Err(match after_load(progress, retry, Some(&error)) {
-                Some(detail) => JobFailure::Failed(detail),
-                None => JobFailure::of_load(error, retry, Some(state.repositories().data_dir())),
-            }),
-            // A load that published and quarantined nothing is told by its reasoning's error
-            // alone: there is nothing it must not be sent again for.
-            Err(ImportIssue::Settle {
-                revision,
-                quarantined,
-                error,
-            }) => Err(JobFailure::Failed(match (load.revision(), quarantined) {
-                (None, None) => error.to_string(),
-                _ => format!(
-                    "the load completed at published revision {revision}. Reasoning failed: {error}. Don't {retry} it again."
-                ),
-            })),
+            Err(ImportIssue::Settle { quarantined, error }) => Err(JobFailure::Failed(
+                rebuild_failed(load, quarantined.as_deref(), &error, retry)
+                    .unwrap_or_else(|| error.to_string()),
+            )),
         };
         job.finish(outcome);
     });
@@ -1307,8 +1360,8 @@ struct ServerImport {
 #[utoipa::path(post, path = "/api/v1/repositories/{id}/import/files", tag = "data",
     params(("id" = String, Path, description = "The repository's id")),
     request_body = ServerImport,
-    responses((status = 202, description = "Started; `Location` is the job", body = JobStarted),
-        (status = 400, description = "A file outside the directory, or none", body = crate::http::openapi::Problem),
+    responses((status = 202, description = "Started", body = JobStarted, headers(("Location"))),
+        (status = 400, description = "A file outside the directory, or none; not such JSON; or a SHACL gate that refuses unchecked loads", body = crate::http::openapi::Problem),
         (status = 404, description = "No import directory, or no such file", body = crate::http::openapi::Problem)))]
 pub async fn import_server_files(
     authenticated: crate::auth::Authenticated,
@@ -1380,7 +1433,8 @@ pub async fn import_server_files(
 
 /// The jobs (imports) running and the latest finished, the latest first (operators).
 #[utoipa::path(get, path = "/api/v1/jobs", tag = "data",
-    responses((status = 200, description = "The jobs", body = Vec<nrese_store::jobs::JobView>)))]
+    responses((status = 200, description = "The jobs", body = Vec<nrese_store::jobs::JobView>),
+        (status = 404, description = crate::http::openapi::OPERATOR_OFF, body = crate::http::openapi::Problem)))]
 pub async fn jobs(
     State(state): State<AppState>,
     authenticated: crate::auth::Authenticated,
@@ -1392,7 +1446,7 @@ pub async fn jobs(
 /// One job: its state, progress and, when done, its report (operators).
 #[utoipa::path(get, path = "/api/v1/jobs/{job}", tag = "data", params(("job" = u64, Path)),
     responses((status = 200, description = "The job", body = nrese_store::jobs::JobView),
-        (status = 404, description = "No such job", body = crate::http::openapi::Problem)))]
+        (status = 400, description = "Not a job's number", body = crate::http::openapi::Problem), (status = 404, description = "No such job", body = crate::http::openapi::Problem)))]
 pub async fn job(
     authenticated: crate::auth::Authenticated,
     State(state): State<AppState>,
@@ -1410,7 +1464,7 @@ pub async fn job(
 /// commits nothing.
 #[utoipa::path(delete, path = "/api/v1/jobs/{job}", tag = "data", params(("job" = u64, Path)),
     responses((status = 204, description = "Cancelling"),
-        (status = 404, description = "No such job running", body = crate::http::openapi::Problem)))]
+        (status = 400, description = "Not a job's number", body = crate::http::openapi::Problem), (status = 404, description = "No such job running", body = crate::http::openapi::Problem)))]
 pub async fn job_cancel(
     authenticated: crate::auth::Authenticated,
     State(state): State<AppState>,
@@ -1440,7 +1494,7 @@ pub async fn running_queries(
 #[utoipa::path(delete, path = "/api/v1/repositories/{id}/queries/{query}", tag = "sparql",
     params(("id" = String, Path, description = "The repository's id"), ("query" = u64, Path)),
     responses((status = 204, description = "Cancelled"),
-        (status = 404, description = "Not running", body = crate::http::openapi::Problem)))]
+        (status = 400, description = "Not a query's number", body = crate::http::openapi::Problem), (status = 404, description = "Not running, or no such repository", body = crate::http::openapi::Problem)))]
 pub async fn cancel_query(
     authenticated: crate::auth::Authenticated,
     Repository(state): Repository,
@@ -1497,7 +1551,7 @@ pub async fn graphs(
     params(("id" = String, Path, description = "The repository's id")),
     request_body(content = crate::repository_config::RepositorySettings,
         description = "The settings to change; absent fields stay"),
-    responses((status = 200, description = "Changed", body = RepositoryView),
+    responses((status = 200, description = "Changed", body = RepositoryView, headers(("NRESE-SHACL"))),
         (status = 400, description = "Invalid settings", body = crate::http::openapi::Problem),
         (status = 404, description = "No such repository", body = crate::http::openapi::Problem)))]
 pub async fn repository_patch(
@@ -1593,8 +1647,11 @@ fn shapes_target(state: &AppState) -> Result<axum::extract::RawQuery, ApiError> 
 
 #[utoipa::path(get, path = "/api/v1/repositories/{id}/shapes", tag = "shacl",
     params(("id" = String, Path, description = "The repository's id")),
-    responses((status = 200, description = "The shapes graph, in the format the request accepts (Turtle by default)"),
-        (status = 404, description = "No shapes", body = crate::http::openapi::Problem)))]
+    responses((status = 200, response = crate::http::openapi::Graph), (status = 400, description = "A graph the asked format can't write (RDF/XML: a predicate that doesn't end in an XML name)", body = crate::http::openapi::Problem),
+        (status = 404, description = "No shapes, or no such repository", body = crate::http::openapi::Problem),
+        (status = 406, description = crate::http::openapi::NO_FORMAT, body = crate::http::openapi::Problem), (status = 408, description = crate::http::openapi::READ_408, body = crate::http::openapi::Problem),
+        (status = 413, description = crate::http::openapi::HELD_413, body = crate::http::openapi::Problem),
+        (status = 426, description = crate::http::openapi::HTTP_1_0, body = crate::http::openapi::Problem, headers(("Upgrade")))))]
 /// The repository's SHACL shapes: its shapes graph (`shacl.shapes_graph`), as the Graph
 /// Store Protocol reads it.
 pub async fn shapes_get(
@@ -1608,9 +1665,10 @@ pub async fn shapes_get(
 
 #[utoipa::path(put, path = "/api/v1/repositories/{id}/shapes", tag = "shacl",
     params(("id" = String, Path, description = "The repository's id")),
-    request_body(content = String, description = "Shapes in any RDF format NRESE reads (`Content-Type`)"),
-    responses((status = 201, description = "Stored (the graph was empty)"), (status = 200, description = "Replaced"),
-        (status = 400, description = "Shapes that don't compile, one message per problem; nothing stored", body = crate::http::openapi::Problem)))]
+    request_body(content = crate::http::openapi::RdfDocument, description = "The shapes, as RDF"),
+    responses((status = 201, description = "Stored (the graph was empty)", headers(("NRESE-SHACL"))), (status = 200, description = "Replaced", headers(("NRESE-SHACL"))),
+        (status = 415, description = crate::http::openapi::NOT_RDF, body = crate::http::openapi::Problem),
+        (status = 400, description = "Shapes that can't be read or don't compile, one message per problem; nothing stored", body = crate::http::openapi::Problem)))]
 /// Replaces the repository's shapes. They are checked before they are stored: shapes that
 /// don't compile are refused with every problem, and the shapes graph stays as it was (as
 /// for every write to it, whatever the protocol).
@@ -1626,7 +1684,8 @@ pub async fn shapes_put(
 
 #[utoipa::path(delete, path = "/api/v1/repositories/{id}/shapes", tag = "shacl",
     params(("id" = String, Path, description = "The repository's id")),
-    responses((status = 204, description = "Removed"), (status = 404, description = "No shapes", body = crate::http::openapi::Problem)))]
+    responses((status = 204, description = "Removed", headers(("NRESE-SHACL"))), (status = 404, description = "No shapes, or no such repository", body = crate::http::openapi::Problem),
+        (status = 408, description = "Timed out (`budgets.graph_write_timeout`); nothing committed", body = crate::http::openapi::Problem)))]
 /// Removes the repository's shapes.
 pub async fn shapes_delete(
     authenticated: crate::auth::Authenticated,
@@ -1657,8 +1716,8 @@ pub async fn rules_get(
         ("format" = Option<String>, Query, description = "`n3` or `pie`; else from `name`'s extension, else `n3`"),
         ("name" = Option<String>, Query, description = "Shown in errors and diagnostics (default `rules`)")),
     request_body(content = String, description = "The rules: a Notation3 document or a GraphDB ruleset (`.pie`)"),
-    responses((status = 200, description = "Stored; the inferences recomputed", body = RepositoryView),
-        (status = 400, description = "Rules that don't compile: the first problem, with its line and column; nothing changed", body = crate::http::openapi::Problem)))]
+    responses((status = 200, description = "Stored; the inferences recomputed", body = RepositoryView, headers(("NRESE-SHACL"))),
+        (status = 400, description = "Rules that don't compile: the first problem, with its line and column; or another `format`. Nothing changed", body = crate::http::openapi::Problem)))]
 /// Replaces the repository's user rules (administrators). They are compiled before they are
 /// stored, and take effect at once (the inferences recomputed). The mode the
 /// repository names decides what they are, not the file's format: with `custom` the whole
@@ -1709,7 +1768,7 @@ pub async fn rules_put(
 
 #[utoipa::path(delete, path = "/api/v1/repositories/{id}/rules", tag = "reasoning",
     params(("id" = String, Path, description = "The repository's id")),
-    responses((status = 204, description = "Removed; the inferences recomputed"),
+    responses((status = 204, description = "Removed; the inferences recomputed", headers(("NRESE-SHACL"))),
         (status = 404, description = "No user rules", body = crate::http::openapi::Problem)))]
 /// Removes the repository's user rules (administrators). A mode it names stays, but for
 /// `custom` (the rules alone); without one it reasons as the server does, with the server's
