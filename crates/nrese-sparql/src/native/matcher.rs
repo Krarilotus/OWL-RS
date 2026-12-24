@@ -73,11 +73,14 @@ impl Fixed {
         // Each part is in every match: the longest is the rarest, the first of several.
         let runs = parts.windows(2).rev().filter_map(before_fixed);
         let (_, _, text) = runs.max_by_key(|(_, _, text)| text.0.len())?;
-        // For a longer one elsewhere the library may look first.
-        let rarest = |part: &&Hir| !matches!(part.kind(), HirKind::Literal(other) if other.0.len() > text.0.len());
+        // For one that what stands before it can't be, the library looks first itself.
+        let hidden = |two: &[&Hir]| {
+            before_fixed(two).is_some() || !matches!(two[1].kind(), HirKind::Literal(_))
+        };
         let start = all.get(..2).and_then(before_fixed);
-        let start = start
-            .filter(|(run, _, first)| run.min <= 1 && *first == text && parts.iter().all(rarest));
+        let start = start.filter(|(run, _, first)| {
+            run.min <= 1 && *first == text && parts.windows(2).all(hidden)
+        });
         Some(Self {
             text: Finder::new(&text.0).into_owned(),
             start: start.map(|(run, class, _)| Start {
@@ -111,6 +114,9 @@ impl Fixed {
         let rest = start.rest.get_or_init(|| without_run(whole.as_str()));
         let rest = rest.as_ref()?;
         let from = Input::new(text).range(at..).earliest(true);
+        if start.class.is_none() {
+            return Some(rest.is_match(from));
+        }
         // Mostly the first place tells, and then nothing need be read back for a start.
         if rest.is_match(from.clone().anchored(Anchored::Yes)) {
             return Some(true);
@@ -266,8 +272,11 @@ mod tests {
                 }
             }
         }
-        let enough =
-            with > 4_000 && missing > 1_000 && matched > 1_000 && told[0].min(told[1]) > 200;
+        let enough = with > 4_000
+            && missing > 1_000
+            && matched > 1_000
+            && told[0].min(told[1]) > 200
+            && told[2] > 0;
         assert!(
             enough,
             "{with} with a fixed text, {missing} without it, {matched} match, told {told:?}"
@@ -304,6 +313,11 @@ mod tests {
             (r"\w+ing.*river", "s", "xing a\nriver", true),
             (r"\w+ing.*?river", "", "xing a river river", true),
             (r"\w+ing\s[a-z]+", "", "xinga ing b", false),
+            (r"\w+ing\s[a-z]+", "", "xing 7 ing a xing b", true),
+            (r"\w+ing\s[a-z]+", "", "xing 7 ing a xing 7", false),
+            (r"\w*ing\s[a-z]+", "", "ing 7 ing a", true),
+            (r"\w+ing(?R:$)\s", "m", "xing\r\n", true),
+            (r"\w+ing[a&&b]", "", "xinga", false),
             (r"\w+ing(?:\s+?)??x", "", "singx", true),
             (r"\w+ing(?:\d{2})??x", "", "singx", true),
             (r"\w+ing(?:\s+?){0,1}?x", "", "singx", true),
@@ -366,6 +380,9 @@ mod tests {
             (r"\w+ing\s\w+rth", Some(("ing", Short))),
             (r"\w+in\s\w+river", Some(("river", No))),
             (r"\w+ed\s+States", Some(("ed", No))),
+            (r"\w+ed\s+by", Some(("ed", No))),
+            (r"\w+s\s+\(", Some(("s", No))),
+            (r"\w+s\s+\(\w+", Some(("s", No))),
             (r"\w{2,}ing", Some(("ing", No))),
             (r"\w+\bing\s", Some(("ing", No))),
             (r"(?m)^\w+ing\s", Some(("ing", No))),
