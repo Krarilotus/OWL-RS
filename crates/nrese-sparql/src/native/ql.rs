@@ -1081,13 +1081,15 @@ impl Rewriter<'_> {
         };
         let searched = |t: &TriplePattern| !plain(t) || self.open.contains(t);
         let searches = self.searches && patterns.iter().any(searched);
+        let taken = searches.then(|| search::taken(patterns));
+        let taken = taken.unwrap_or_default();
         let free = match searches {
-            true => free(patterns, &self.open),
+            true => free(patterns, &taken, &self.open),
             false => vec![true; patterns.len()],
         };
         let blank = |t: &TriplePattern| stands(&t.subject).or(stands(&t.object)).is_some();
         let ends = match searches && patterns.iter().any(blank) {
-            true => ends(patterns, &self.open),
+            true => ends(patterns, &taken, &self.open),
             false => Vec::new(),
         };
         let kept: HashSet<Variable> = (ends.into_iter())
@@ -1195,8 +1197,8 @@ impl Rewriter<'_> {
         cq: &Cq,
     ) -> GraphPattern {
         let merged = |v: u32| branch.merged.iter().find(|(m, _)| *m == v).map(|(_, t)| *t);
-        let free = free(patterns, &self.open);
-        let own = super::search::taken(patterns).0;
+        let taken = search::taken(patterns);
+        let (free, own) = (free(patterns, &taken, &self.open), taken.0);
         let mut triples = Vec::new();
         let mut unions = Vec::new();
         // Terms that must be individuals: no literal (`Part::Top`); and the predicates kept
