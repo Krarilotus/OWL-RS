@@ -1377,7 +1377,7 @@ fn may_equate_literals(
 
 /// The conditions of the store under which a read that rests on reasoning isn't told
 /// `complete`, whatever its route (the closure, the QL rewriting, the bounds): one list,
-/// applied by `StoreService::assess`, and by [`certify_report`] to the QL rewriting's report,
+/// applied by [`certify_report`] to the QL rewriting's report, and by `StoreService::assess` elsewhere,
 /// to a status under an OWL 2 regime, then the operator rule ([`negation_rule`]) over what it
 /// took away. Each entry: the condition, the reads it touches, its reason. A reader of some
 /// graphs is told nothing of the graphs it can't read.
