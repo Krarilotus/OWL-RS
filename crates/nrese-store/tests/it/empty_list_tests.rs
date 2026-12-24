@@ -2,10 +2,11 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
+use nrese_sparql::{GraphAccess, GraphPatterns};
 use nrese_store::{
     ConsistencyStatus, InvalidStatements, MutationCommand, MutationCommitReport, MutationError,
-    MutationPipeline, MutationTicket, QlRewritingMode, ReadModel, Requester, SparqlQueryRequest,
-    SparqlUpdateRequest, StoreConfig, StoreError, StoreService,
+    MutationPipeline, MutationTicket, QlRewritingMode, ReadModel, ReadScope, Requester,
+    SparqlQueryRequest, SparqlUpdateRequest, StoreConfig, StoreError, StoreService,
 };
 use serde_json::Value;
 
@@ -257,10 +258,10 @@ fn an_empty_intersection_can_be_rebuilt_after_reopening() {
 }
 
 /// Spec: OWL 2 Profiles §4.3 tables 4–7 and 9 give no conclusions or violations
-/// from absent list members or pairs. An empty key still binds two instances
-/// through their class, so it equates them. As with the empty intersection in
-/// table 6 and OWL 2 Structural Specification §8.1.1, the expected answers are
-/// those of the partial rules, including when equality reaches the empty list.
+/// from absent list members or pairs. A key has at least one property (OWL 2
+/// Structural Specification §9.5), so an empty one equates nothing. As with the empty
+/// intersection in table 6 and §8.1.1 there, the expected answers are those of the
+/// partial rules, including when equality reaches the empty list.
 #[test]
 fn other_empty_list_rules_keep_their_answers() {
     let cases = [
@@ -338,6 +339,106 @@ fn other_empty_list_rules_keep_their_answers() {
             }
         }
     });
+}
+
+/// The number of reasons in a read of `:x :p ?o` that name `:C`'s key as one without a
+/// property, and whether the read is told `complete`.
+fn told_of_the_key(store: &StoreService, scope: ReadScope) -> (usize, bool) {
+    let query = format!("{PREFIXES}SELECT ?o {{ :x :p ?o }}");
+    let result = store.execute_query(&SparqlQueryRequest::new(query, scope));
+    let status = result.expect("read").completeness.expect("a status");
+    let key = "a key without a property: <http://example.com/C>";
+    let named = status.reasons.iter().filter(|r| r.text.contains(key));
+    (named.count(), status.complete)
+}
+
+/// Spec: a key has at least one property (OWL 2 Structural Specification §9.5), so the
+/// `owl2-rl` rules read one without as no axiom. Every answer over their closure says so once,
+/// naming the key's class: by a commit and after a rebuild, the list written as `rdf:nil` or
+/// equal to it. With the OWL 2 QL rewriting on, whose report names what OWL 2 leaves out, no
+/// answer is `complete`, and the key written as `rdf:nil` is named once too. A key with a
+/// property isn't named.
+#[test]
+fn an_owl2_rl_answer_names_a_key_without_a_property() {
+    let mode = ReasoningMode::Owl2Rl;
+    let mut wrong = Vec::new();
+    for equality in ["representatives", "replicate", "compact"] {
+        for ql_rewriting in [QlRewritingMode::On, QlRewritingMode::Off] {
+            for (key, named) in [
+                (":C owl:hasKey rdf:nil .", true),
+                (":C owl:hasKey :l . :l owl:sameAs rdf:nil .", true),
+                (":C owl:hasKey ( :k ) .", false),
+            ] {
+                for rebuilt in [false, true] {
+                    let store = StoreService::new(StoreConfig {
+                        ql_rewriting,
+                        ..config(equality, in_memory_store_config())
+                    });
+                    let writer = pipeline(store.expect("store"), mode);
+                    let data = format!("{key} :x a :C ; :p :v .");
+                    if rebuilt {
+                        load_past_the_pipeline(writer.store(), &format!("{PREFIXES}{data}"));
+                        rebuild(writer.store(), mode).expect("rebuilt");
+                    } else {
+                        insert(&writer, &data).expect("committed");
+                    }
+                    let (times, complete) = told_of_the_key(writer.store(), ReadScope::All);
+                    let by_report = ql_rewriting == QlRewritingMode::On && key.contains(":l");
+                    let told = usize::from(named && !by_report);
+                    if times != told || (named && complete) {
+                        wrong.push(format!(
+                            "{equality}, {ql_rewriting:?}, {key} rebuilt {rebuilt}: named {times} \
+                             times, complete {complete}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec: a reader of some graphs is told of a key without a property only where a graph they
+/// read states it as it is, whether they see every inference or those their graphs support: an
+/// inferred one may rest on a graph they can't read. A reader of every graph always is.
+#[test]
+fn a_reader_of_some_graphs_is_told_of_their_own_keys_alone() {
+    let mut wrong = Vec::new();
+    for graph in ["open", "hidden"] {
+        for key in [
+            ":C owl:hasKey rdf:nil .",
+            ":C owl:hasKey :l . :l owl:sameAs rdf:nil .",
+        ] {
+            let store = StoreService::new(in_memory_store_config()).expect("store");
+            let writer = pipeline(store, ReasoningMode::Owl2Rl);
+            let data = format!(":x a :C ; :p :v . GRAPH :{graph} {{ {key} }}");
+            insert(&writer, &data).expect("committed");
+            let some = |inferred_by_support| {
+                ReadScope::Graphs(Arc::new(GraphAccess {
+                    patterns: GraphPatterns {
+                        graphs: vec!["http://example.com/open".to_owned()],
+                        default_graph: true,
+                        ..GraphPatterns::default()
+                    },
+                    inferred: true,
+                    inferred_by_support,
+                    ..GraphAccess::default()
+                }))
+            };
+            let stated = graph == "open" && key.contains("hasKey rdf:nil");
+            for (reader, scope, told) in [
+                ("every graph", ReadScope::All, true),
+                ("by support", some(true), stated),
+                ("every inference", some(false), stated),
+            ] {
+                let (times, _) = told_of_the_key(writer.store(), scope);
+                if times != usize::from(told) {
+                    wrong.push(format!("{key} in :{graph}, {reader}: named {times} times"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// What a short list's question is, under `owl2-dl` by the OWL 2 Mapping to RDF, under
