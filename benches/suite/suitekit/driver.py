@@ -780,7 +780,7 @@ class Suite:
         """A benchmark's own driver (Plan.external) against the endpoint; its rows as ours."""
         suffix = "" if base["cache"] == "-" else f"-cache-{base['cache']}"
         out = ctx.logs / f"external{suffix}.json"
-        values = {"endpoint": endpoint.query, "update": endpoint.update or "", "out": str(out),
+        values = {"endpoint": endpoint.query.partition("?")[0], "update": endpoint.update or "", "out": str(out),
                   "system": key, "run": str(run)}
         command = [part.format(**values) for part in plan.external]
         rc = self.host_command(command, ctx.logs / f"external{suffix}.txt")
