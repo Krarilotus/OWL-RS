@@ -59,7 +59,7 @@ fn e1_followup_alias_retention_is_charged_once() {
         .parse_query("SELECT * WHERE {}")
         .unwrap();
     assert!(
-        native_pattern(&query, &options, &limited).is_err(),
+        native_pattern(&query, &options, &limited, false).is_err(),
         "preparation must propagate the alias refusal too"
     );
 }
@@ -1029,6 +1029,94 @@ fn a_run_inside_a_run_compares_its_own_value() {
             .collect();
         let expected = [nrese_rdf::Literal::from(1), nrese_rdf::Literal::from(false)];
         assert_eq!(rows, [expected.map(|value| value.to_string())], "{text}");
+    }
+}
+
+/// Spec: an ASK's pattern is copied where values are put in, and the copy, held while it is
+/// evaluated, is charged; without values nothing is copied, nor charged. Here the pattern holds a
+/// literal of 64 KiB.
+#[test]
+fn an_ask_with_values_put_in_is_charged_for_its_copy() {
+    const LONG: usize = 1 << 16;
+    let engine = default_store([("s".to_owned(), "p".to_owned(), "o".to_owned())]);
+    let snapshot = engine.snapshot();
+    let text = format!(
+        "ASK {{ ?this <urn:p> ?v FILTER(?v != \"{}\") }}",
+        "x".repeat(LONG)
+    );
+    let query = SparqlParser::new().parse_query(&text).unwrap();
+    let charged = |pre_bound| {
+        let options = QueryOptions {
+            pre_bound,
+            ..QueryOptions::default()
+        };
+        let ctx = Context::new(&snapshot, &options, None, None);
+        let before = ctx.budget.used();
+        let prepared = native_pattern(&query, &options, &ctx, false).unwrap();
+        let after = ctx.budget.used();
+        drop(prepared);
+        after - before
+    };
+    assert_eq!(charged(None), 0, "the query's own pattern");
+    let this = (Variable::new_unchecked("this"), Term::from(node("s")));
+    let with_value = charged(Some(Arc::new(HashMap::from([this]))));
+    assert!(with_value >= LONG, "{with_value} bytes for the copy");
+}
+
+/// Spec: one solution answers an ASK, and the evaluation stops at it: within memory that has no
+/// room for all solutions it answers, evaluated or written, without a result cache and with one,
+/// which then holds no more than that solution: the same pattern's SELECT still gives them all.
+#[test]
+fn an_ask_answers_without_room_for_all_solutions() {
+    const SUBJECTS: usize = 5_000;
+    let first = (0..SUBJECTS).map(|i| (format!("s{i}"), "p".to_owned(), format!("a{i}")));
+    let partners = (0..SUBJECTS)
+        .flat_map(|i| (0..20).map(move |j| (format!("s{i}"), "q".to_owned(), format!("b{j}"))));
+    let engine = default_store(first.chain(partners));
+    engine.compact();
+    let snapshot = engine.snapshot();
+    let limit = own_bytes(&snapshot) + (3 << 19);
+    for body in [
+        "?s <urn:p> ?a . ?s <urn:q> ?b",
+        "?s <urn:p> ?a OPTIONAL { ?s <urn:q> ?b }",
+        "?s <urn:q> ?b BIND(CONCAT(STR(?s), STR(?b)) AS ?t)",
+        "{ ?s <urn:q> ?b BIND(STR(?s) AS ?t) } UNION { ?s <urn:q> ?b BIND(STR(?b) AS ?t) }",
+    ] {
+        let query = |form: &str| {
+            let text = format!("{form} {{ {body} }}");
+            SparqlParser::new().parse_query(&text).unwrap()
+        };
+        let (ask, select) = (query("ASK"), query("SELECT *"));
+        let cache = crate::ResultCache::new(1 << 26).admitting_all();
+        for cache in [None, Some(Arc::new(cache))] {
+            let mut options = QueryOptions {
+                result_cache: cache,
+                ..QueryOptions::default()
+            };
+            options.resources.memory = Envelope::new(Some(limit), None);
+            assert!(
+                crate::evaluate_query(&snapshot, &select, &options).is_err(),
+                "no room for all: {body}"
+            );
+            let answer = crate::evaluate_query(&snapshot, &ask, &options);
+            assert!(
+                matches!(answer, Ok(crate::QueryResults::Boolean(true))),
+                "evaluated: {body}: {:?}",
+                answer.err()
+            );
+            let mut out = Vec::new();
+            let json = crate::ResultsFormat::Json;
+            let written = crate::write_results(&snapshot, &ask, &options, json, None, &mut out);
+            assert!(matches!(written, Some(Ok(()))), "written: {body}");
+            assert!(String::from_utf8_lossy(&out).contains("true"), "{body}");
+            options.resources.memory = Envelope::new(None, None);
+            let crate::QueryResults::Solutions(all) =
+                crate::evaluate_query(&snapshot, &select, &options).expect("room")
+            else {
+                panic!("a SELECT")
+            };
+            assert!(all.count() >= 20 * SUBJECTS, "all solutions: {body}");
+        }
     }
 }
 
