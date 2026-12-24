@@ -25,8 +25,8 @@
 //! recycler, Ivanova et al. 2010): `clock + cost × (1 + hits) / bytes`; the lowest goes
 //! first and sets the clock, so entries that are not hit again age out. A new part that
 //! would have to evict entries ranked above it is not admitted. Beside its entries it carries
-//! the keys that queries hold while they look a part up and compute it, up to a share of the
-//! budget more ([`KEY_SHARE`]): without room for its key, a part is evaluated without the cache.
+//! the keys that queries hold while they look a part up and compute it
+//! (`ResultCache::key_budget`).
 //!
 //! **Computed once.** A part requested while another query computes it waits for that
 //! result instead of computing it again (QLever's `computeOnce`); a waiter gets the result
@@ -72,11 +72,6 @@ use nrese_rdf::Term;
 /// A part computed faster than this isn't kept: a hit would save less than looking it
 /// up costs. An answer's bytes have no such floor (a hit replaces the whole request).
 pub const MIN_COST: Duration = Duration::from_micros(20);
-
-/// The keys of parts looked up or computed take at most this fraction of the budget beside it,
-/// within these bounds: a small cache is asked too, and a large one adds little to its size.
-const KEY_SHARE: usize = 8;
-const KEY_BOUNDS: (usize, usize) = (1 << 20, 64 << 20);
 
 /// Bytes a hit copies per microsecond: a part must have taken longer to compute than its
 /// copy takes, twice over. 10 GB/s, a fifth of what the main PC measured copying a cached
@@ -435,8 +430,7 @@ pub struct ResultCache {
     /// An unpublished version's own cache: what its entries are charged to
     /// ([`Self::owned`]); `None` for the store's.
     budget: Option<Arc<Budget>>,
-    /// What a key is charged to while a query holds it (not a pinned one, which is the
-    /// request's); a version's own cache draws from its budget's envelope, unrecorded.
+    /// The room for keys beside the budget: an eighth of it, 1 to 64 MiB; one for all versions.
     pub(crate) keys: Arc<Budget>,
     state: Mutex<State>,
     hits: AtomicU64,
@@ -515,7 +509,7 @@ pub struct OutputSlot<'s> {
     _state: Admission<'s>,
     /// The key it was looked up by, made once.
     key: Key,
-    /// The key's charge to the request's memory, while the slot holds it.
+    /// The key's charge ([`ResultCache::key_budget`]), while the slot holds it.
     _held: Reservation,
 }
 
@@ -607,9 +601,7 @@ impl ResultCache {
             capacity,
             admit_all: false,
             budget: None,
-            keys: Arc::new(Budget::new(
-                (capacity / KEY_SHARE).clamp(KEY_BOUNDS.0, KEY_BOUNDS.1),
-            )),
+            keys: Arc::new(Budget::new((capacity / 8).clamp(1 << 20, 64 << 20))),
             state: Mutex::default(),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
@@ -627,10 +619,9 @@ impl ResultCache {
             held: Some(Reservation::new(Arc::clone(&budget))),
             ..State::default()
         };
-        let beside = budget.unrecorded_beside().map(Arc::new);
         Self {
             admit_all: shared.admit_all,
-            keys: beside.unwrap_or_else(|| Arc::clone(&budget)),
+            keys: Arc::clone(&shared.keys),
             budget: Some(budget),
             state: Mutex::new(state),
             ..Self::new(shared.capacity)
@@ -651,6 +642,23 @@ impl ResultCache {
                 own.get_or_insert_with(|| ResultCache::owned(shared, Arc::new(memory.part())))
             }
         }
+    }
+
+    /// What the key of a pattern weighing `weight` is charged to, twice over, while a query holds
+    /// it: the room for keys, or while others' fill that, `memory`, the request's, as optional work.
+    pub(crate) fn key_budget(&self, weight: usize, memory: &Envelope) -> Arc<Budget> {
+        match self.keys.remaining() >= weight.saturating_mul(2) {
+            true => Arc::clone(&self.keys),
+            false => Arc::new(memory.optional_part()),
+        }
+    }
+
+    /// The queries that wait for a part another one computes.
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> usize {
+        let state = self.state();
+        let waiters = state.flights.values().map(|f| &f.waiters);
+        waiters.map(|w| w.load(Ordering::Acquire)).sum()
     }
 
     /// Whether `bytes` more fit the budget of a version's own cache (always, for the store's).

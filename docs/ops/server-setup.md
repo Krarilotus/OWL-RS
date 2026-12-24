@@ -374,7 +374,7 @@ design. Each part has a gauge in `/metrics`:
 | The data and its indexes | the statements | the data | `nrese_index_bytes`, `nrese_store_quads` |
 | The dictionary | every distinct term ever written (a deleted term keeps its entry) | the distinct terms, so a store that keeps receiving new terms keeps growing | `nrese_dictionary_terms`, `nrese_dictionary_bytes` |
 | The full-text index | the dictionary's literals, from the first text search on | as the dictionary | `nrese_text_index_terms` |
-| The result cache | repeated queries on an unchanged store (after a commit, the first result stored drops the older revisions' entries) | `budgets.result_cache` | `nrese_query_cache_bytes` |
+| The result cache | repeated queries on an unchanged store (after a commit, the first result stored drops the older revisions' entries) | `budgets.result_cache`, and the room for the keys of running queries beside it, an eighth more and at most 64 MiB ([the result cache](config-reference.md#the-result-cache)) | `nrese_query_cache_bytes`, without that room |
 | The write-ahead log (on disk) | writes | `store.checkpoint_after_wal`, then a checkpoint | `nrese_wal_bytes_since_checkpoint` |
 | A checkpoint's working memory, outside every memory limit ([limits](../limits.md#memory-and-stopping)) | the dictionary's terms | the checkpoint's end | |
 | The log archive (`store.wal_archive` on) | every checkpoint | `nrese-server prune-archive` | |

@@ -223,13 +223,13 @@ impl Context<'_> {
         // The key writes the pattern out, and is held while the part is evaluated: weighed
         // and charged before it is written, twice over for its growth. Without room for it,
         // the part is evaluated without the cache, as a whole answer is; a pin is refused.
-        // The cache carries it, unless it is pinned.
+        // Where no key is needed any more, it goes before the part is evaluated.
+        let weight = nrese_sparql_syntax::visit::Node::Pattern(pattern).held_bytes();
         let budget = match pin {
             Some(_) => Arc::clone(&self.budget),
-            None => Arc::clone(&scope.cache.keys),
+            None => scope.cache.key_budget(weight, &self.memory),
         };
         let mut key_held = nrese_exec::Reservation::new(budget);
-        let weight = nrese_sparql_syntax::visit::Node::Pattern(pattern).held_bytes();
         if let Err(refused) = key_held.charge(weight.saturating_mul(2)) {
             return match pin {
                 Some(_) => Err(QueryEvaluationError::from(refused).into()),
@@ -245,12 +245,15 @@ impl Context<'_> {
                 )
                 .into());
             }
+            drop(key_held);
             return evaluate();
         };
         // A LIMIT for a basic graph pattern: its rows are some of the part's, so they
         // aren't kept; the whole part's rows will do.
         if self.limit.get().is_some() {
-            return match scope.cache.lookup(&Key::new(scope.snapshot, key)) {
+            let found = scope.cache.lookup(&Key::new(scope.snapshot, key));
+            drop(key_held);
+            return match found {
                 Some(part) => self.solutions_of(&part, &vars, step, "hit"),
                 None => evaluate(),
             };
@@ -266,13 +269,19 @@ impl Context<'_> {
                     scope.cache.note_shared();
                     self.solutions_of(&part, &vars, step, "shared")
                 }
-                Ok(None) => evaluate(),
+                Ok(None) => {
+                    drop((key, key_held));
+                    evaluate()
+                }
             },
             Claim::Bypass if pin.is_some() => Err(QueryEvaluationError::Argument(
                 "the store changed while the result was pinned; pin it again".to_owned(),
             )
             .into()),
-            Claim::Bypass => evaluate(),
+            Claim::Bypass => {
+                drop((key, key_held));
+                evaluate()
+            }
             Claim::Compute(computing) => {
                 let start = Instant::now();
                 // On an error the claim is dropped: whoever waits computes it. A request
@@ -596,7 +605,7 @@ pub(super) struct PrefixKeys {
     numbered: Vec<usize>,
     /// The prefix length from which each variable is bound.
     bound_at: HashMap<Variable, usize>,
-    /// The keys' charge, which the cache carries.
+    /// The keys' charge ([`ResultCache::key_budget`]).
     held: nrese_exec::Reservation,
 }
 
@@ -633,12 +642,19 @@ impl Context<'_> {
                         bound_at.entry(v).or_insert(step + 1);
                     }
                 }
+                // One budget for the chain, by the weight of all of it.
+                let conjuncts =
+                    (joins.filters.iter()).map(|(c, _)| Node::Expression(c).held_bytes());
+                let weights = joins.triples.iter().map(triple_bytes).chain(conjuncts);
+                let weight =
+                    weights.sum::<usize>() + joins.order.len() * (scope.context.len() + 64);
+                let budget = scope.cache.key_budget(weight, &self.memory);
                 let mut keys = PrefixKeys {
                     keys: Vec::with_capacity(joins.order.len()),
                     vars: Vec::new(),
                     numbered: Vec::with_capacity(joins.order.len()),
                     bound_at,
-                    held: nrese_exec::Reservation::new(Arc::clone(&scope.cache.keys)),
+                    held: nrese_exec::Reservation::new(budget),
                 };
                 let applies: Vec<Option<usize>> = joins
                     .filters
@@ -995,9 +1011,11 @@ mod tests {
             result_cache: Some(std::sync::Arc::clone(&cache)),
             ..QueryOptions::default()
         };
+        let mut little = cached.clone();
+        little.resources.memory = nrese_exec::Envelope::new(Some(3 << 19), None);
         let plain = "?s <urn:p> ?o BIND(STR(?o) AS ?t)";
         let draws = "?s <urn:p> ?o BIND(RAND() AS ?t)";
-        // Its key is weighed twice over, more than this cache carries.
+        // Its key is weighed twice over, more than this cache carries, and than `little` has.
         let long = format!("?s <urn:p> ?o FILTER(?o != \"{}\")", "x".repeat(1 << 20));
         let ask = |body: &str| {
             let text = format!("ASK {{ {body} }}");
@@ -1018,7 +1036,7 @@ mod tests {
             ("computed", plain, &snapshot, &cached),
             ("found", plain, &snapshot, &cached),
             ("no key", draws, &snapshot, &cached),
-            ("no room for the key", long.as_str(), &snapshot, &cached),
+            ("no room for the key", long.as_str(), &snapshot, &little),
             ("outdated", plain, &outdated, &cached),
         ] {
             let hits = cache.stats().hits;
@@ -1126,7 +1144,7 @@ mod tests {
     /// Spec: what the cache carries of a query's keys is given back whichever way the query goes:
     /// a part computed, found, without a key, refused for its rows' memory, cancelled, and ended
     /// by a panic; a join's chain of keys; a whole answer's, found, offered or not; and an
-    /// unpublished version's, which the store's cache never carries.
+    /// unpublished version's, which take the store's room too.
     #[test]
     fn the_bytes_of_a_key_are_given_back_on_every_way_out() {
         let engine = nrese_engine::Engine::new(Default::default()).unwrap();
@@ -1205,7 +1223,7 @@ mod tests {
         }
         assert!(matches!(output(), crate::CachedOutput::Hit(..)));
         assert_eq!(cache.keys.used(), 0, "a whole answer found");
-        // An unpublished version's cache is its own, and so are its keys.
+        // An unpublished version's cache is its own, its keys are carried with the store's.
         let peak = cache.keys.peak();
         let mut tx = engine.transaction();
         tx.insert(quad(2_000, "p").as_ref());
@@ -1219,11 +1237,11 @@ mod tests {
             unreachable!("a SELECT")
         };
         assert_eq!(solutions.count(), 2_001);
-        assert_eq!(
-            (cache.keys.used(), cache.keys.peak()),
-            (0, peak),
-            "the store's"
+        assert!(
+            cache.keys.peak() > peak + (1 << 19),
+            "carried by the store's cache"
         );
+        assert_eq!(cache.keys.used(), 0, "and given back");
     }
 
     /// Spec: the keys a cache carries take an eighth of its budget more, at least 1 MiB and at
@@ -1285,13 +1303,23 @@ mod tests {
             let one = cache.keys.used();
             assert!(one > 0, "the first query's keys");
             let second = threads.spawn(rows);
-            let both = held_until(cache, |held| held > one);
+            until(|| cache.waiting() == 1);
+            let both = cache.keys.used();
             assert!(
                 both > one,
                 "the second query holds a key too: {one}, {both}"
             );
-            // Its key is charged right before it waits.
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            // A third one waits as well, and is cancelled: its key goes, the others' stay.
+            let token = crate::CancellationToken::new();
+            let mut third = options.clone();
+            third.resources.cancellation = Some(token.clone());
+            let third = threads.spawn(move || evaluate_query(snapshot, query, &third).map(|_| ()));
+            until(|| cache.waiting() == 2);
+            assert!(cache.keys.used() > both, "the third query's key");
+            token.cancel();
+            let cancelled = third.join().unwrap();
+            assert!(matches!(cancelled, Err(QueryEvaluationError::Cancelled)));
+            assert_eq!(cache.keys.used(), both, "the third query's key given back");
             drop(go);
             assert_eq!((first.join().unwrap(), second.join().unwrap()), (1, 1));
         });
@@ -1300,15 +1328,62 @@ mod tests {
         assert_eq!(cache.keys.used(), 0, "both keys given back");
     }
 
-    /// The bytes of keys `cache` carries once `enough` says so of them, or after ten seconds.
-    fn held_until(cache: &ResultCache, enough: impl Fn(usize) -> bool) -> usize {
+    /// Waits until `reached`, ten seconds at most.
+    fn until(reached: impl Fn() -> bool) {
         for _ in 0..2_000 {
-            if enough(cache.keys.used()) {
-                break;
+            if reached() {
+                return;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        cache.keys.used()
+        panic!("not reached within ten seconds");
+    }
+
+    /// Spec: a query that can't be cached, as it reads a SERVICE, holds nothing of the room for
+    /// keys while it is evaluated, however long that takes: here, while its endpoint answers.
+    #[test]
+    fn a_query_without_a_key_holds_no_room_for_one_while_it_runs() {
+        use crate::{ServiceCall, ServiceClient, ServiceResults, Services};
+        /// An endpoint that notes the room taken when it is asked.
+        struct Asked(std::sync::Arc<ResultCache>, std::sync::Mutex<Vec<usize>>);
+        impl ServiceClient for Asked {
+            fn select(
+                &self,
+                _endpoint: &str,
+                _query: &str,
+                _call: ServiceCall<'_>,
+            ) -> Result<ServiceResults, QueryEvaluationError> {
+                self.1.lock().unwrap().push(self.0.keys.used());
+                Ok(ServiceResults {
+                    variables: vec![nrese_rdf::Variable::new_unchecked("x")],
+                    rows: vec![vec![Some(NamedNode::new_unchecked("urn:a").into())]],
+                })
+            }
+        }
+        let engine = nrese_engine::Engine::new(Default::default()).unwrap();
+        let snapshot = engine.snapshot();
+        let cache = std::sync::Arc::new(ResultCache::new(1 << 20).admitting_all());
+        let asked = std::sync::Arc::new(Asked(std::sync::Arc::clone(&cache), Default::default()));
+        let options = QueryOptions {
+            result_cache: Some(std::sync::Arc::clone(&cache)),
+            services: Some(Services(asked.clone())),
+            ..QueryOptions::default()
+        };
+        let text = "SELECT * { { SELECT ?x ?t { SERVICE <urn:e> { ?x ?y ?z } BIND(STR(?x) AS ?t) } } \
+                    FILTER(?t != \"b\") }";
+        let query = SparqlParser::new().parse_query(text).unwrap();
+        let QueryResults::Solutions(solutions) =
+            evaluate_query(&snapshot, &query, &options).unwrap()
+        else {
+            unreachable!("a SELECT")
+        };
+        assert_eq!(solutions.count(), 1);
+        assert_eq!(
+            *asked.1.lock().unwrap(),
+            [0],
+            "room taken while it is asked"
+        );
+        assert!(cache.keys.peak() > 0, "a key was weighed");
     }
 
     /// Spec: after many queries at once, some answered, some refused for their memory, some
@@ -1373,10 +1448,12 @@ mod tests {
         assert_eq!(cache.keys.used(), 0, "none is left");
     }
 
-    /// Spec: without room for its key among those the cache carries, a part is evaluated without
-    /// the cache, a whole answer isn't kept, and the request isn't marked as refused.
+    /// Spec: while other queries' keys fill the room for them, a query's own memory takes its key,
+    /// so it still finds what the cache has and keeps what it computes; without room there either
+    /// it is evaluated without the cache. It gives back nothing of the others', and the request
+    /// isn't marked as refused.
     #[test]
-    fn a_query_whose_key_the_cache_has_no_room_for_goes_without_it() {
+    fn while_the_room_for_keys_is_full_a_query_holds_its_own() {
         let engine = nrese_engine::Engine::new(Default::default()).unwrap();
         let mut tx = engine.transaction();
         for name in ["a", "b", "c"] {
@@ -1398,26 +1475,43 @@ mod tests {
         // Other queries' keys, up to the last byte.
         let others = cache.keys.remaining();
         cache.keys.charge(others).unwrap();
-        let answer = evaluate_query(&snapshot, &query, &options).unwrap();
-        let QueryResults::Solutions(solutions) = answer else {
-            unreachable!("a SELECT")
+        let rows = |query, options: &QueryOptions| {
+            let answer = evaluate_query(&snapshot, query, options).unwrap();
+            let QueryResults::Solutions(solutions) = answer else {
+                unreachable!("a SELECT")
+            };
+            let rows = solutions.count();
+            assert_eq!(
+                cache.keys.used(),
+                others,
+                "nothing of the others' given back"
+            );
+            assert!(
+                !options.resources.memory.refused(),
+                "the request isn't marked"
+            );
+            rows
         };
-        assert_eq!(solutions.count(), 3);
+        assert_eq!(rows(&query, &options), 3);
+        let (stored, hits) = (cache.stats().stored, cache.stats().hits);
+        assert!(stored > 0, "kept, with keys of the request's");
+        assert_eq!(rows(&query, &options), 3);
+        assert!(cache.stats().hits > hits, "and found");
         let output = crate::cached_output(&snapshot, &query, &options, "text/csv", b"");
-        assert!(matches!(output, crate::CachedOutput::Off));
-        assert_eq!(cache.stats().stored, 0, "nothing is kept");
-        assert_eq!(
-            cache.keys.used(),
-            others,
-            "nothing of the others' given back"
+        assert!(matches!(output, crate::CachedOutput::Miss(_)), "a slot too");
+        drop(output);
+        // A key of over 128 KiB in a request of 120 KiB, which has room for its rows.
+        options.resources.memory = nrese_exec::Envelope::new(Some(120 << 10), None);
+        let long = format!(
+            "SELECT * {{ ?s <urn:p> ?o FILTER(?o != \"{}\") }}",
+            "x".repeat(1 << 16)
         );
-        assert!(
-            !options.resources.memory.refused(),
-            "the request isn't marked"
-        );
-        cache.keys.release(others);
-        evaluate_query(&snapshot, &query, &options).unwrap();
-        assert!(cache.stats().stored > 0, "with room it is kept");
+        let long = SparqlParser::new().parse_query(&long).unwrap();
+        let stored = cache.stats().stored;
+        assert_eq!(rows(&long, &options), 3);
+        assert_eq!(cache.stats().stored, stored, "nothing is kept");
+        let output = crate::cached_output(&snapshot, &long, &options, "text/csv", b"");
+        assert!(matches!(output, crate::CachedOutput::Off), "no slot");
     }
 
     #[test]

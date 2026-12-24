@@ -212,10 +212,10 @@ pub fn cached_output<'v, V: ReadView>(
     let admission = snapshot.admission();
     let cache = ResultCache::for_admission(shared, admission, &options.resources.memory);
     // The key writes the query's pattern out and is held while the answer is written:
-    // weighed and charged first, twice over for its growth, to the cache, which carries it:
-    // without room there, nothing is cached.
-    let mut held = nrese_exec::Reservation::new(std::sync::Arc::clone(&cache.keys));
+    // weighed and charged first, twice over for its growth: without room, nothing is cached.
     let weight = nrese_sparql_syntax::visit::Node::Pattern(query.pattern()).held_bytes();
+    let budget = cache.key_budget(weight, &options.resources.memory);
+    let mut held = nrese_exec::Reservation::new(budget);
     if held.charge(weight.saturating_mul(2)).is_err() {
         return CachedOutput::Off;
     }
