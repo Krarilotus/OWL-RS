@@ -1704,8 +1704,8 @@ fn limits_stop_early_with_rows_of_the_full_result() {
 ///
 /// - Input: 9,000 statements a predicate; in the chain the third pattern's terms fall as the first
 ///   one's rise, so that joining on them turns the rows round.
-/// - Expected: pages of 10 to row 200, and of 100 to row 3,000 or 1,000, are all full and have no row
-///   twice.
+/// - Expected: pages of 10 to row 200, and of 100 to row 3,000 or 1,000, are together the rows of one
+///   LIMIT so long, each once.
 #[test]
 fn pages_of_a_join_hold_each_row_once() {
     const ROWS: usize = 9_000;
@@ -1749,19 +1749,95 @@ fn pages_of_a_join_hold_each_row_once() {
             ..QueryOptions::default()
         };
         for (limit, end) in [(10, 200), (100, end)] {
-            let mut seen = std::collections::HashSet::new();
-            for offset in (0..end).step_by(limit) {
-                let text = format!(
-                    "PREFIX e: <{EX}> SELECT * WHERE {{ {body} }} LIMIT {limit} OFFSET {offset}"
-                );
-                let query = SparqlParser::new().parse_query(&text).unwrap();
-                let page = rows(evaluate_query(&snapshot, &query, &options).unwrap(), false);
-                assert_eq!(page.len(), limit, "{text}");
-                for row in page {
-                    assert!(seen.insert(row.clone()), "{text}: again {row:?}");
-                }
-            }
+            assert_pages(&snapshot, &options, body, limit, end);
         }
+    }
+}
+
+/// Asserts that the pages of `limit` rows of `body` up to row `end`, put together, are the rows of
+/// one LIMIT `end`, each once.
+fn assert_pages(
+    snapshot: &nrese_engine::Snapshot,
+    options: &QueryOptions,
+    body: &str,
+    limit: usize,
+    end: usize,
+) {
+    let read = |limit: usize, offset: usize| {
+        let text =
+            format!("PREFIX e: <{EX}> SELECT * WHERE {{ {body} }} LIMIT {limit} OFFSET {offset}");
+        let query = SparqlParser::new().parse_query(&text).unwrap();
+        rows(evaluate_query(snapshot, &query, options).unwrap(), true)
+    };
+    let whole = read(end, 0);
+    assert_eq!(whole.len(), end, "{body}");
+    let once: std::collections::HashSet<_> = whole.iter().collect();
+    assert_eq!(once.len(), end, "{body}: a row twice");
+    for offset in (0..end).step_by(limit) {
+        let page = read(limit, offset);
+        assert_eq!(
+            page,
+            whole[offset..offset + limit],
+            "{body}: {offset}, by {limit}"
+        );
+    }
+}
+
+/// Spec: as [`pages_of_a_join_hold_each_row_once`], where nothing makes the joins probe: whether they
+/// do must not depend on the page. A star's third pattern meets the rows of the second join, whose
+/// number grows with the page.
+///
+/// - Input: 99,000 statements a predicate, 500 fewer in the first pattern; for each of the first 80
+///   subjects 42 partners in the second pattern and 45 in the third, whose terms fall as the
+///   subjects rise, and there an inferred one too, of a smaller id than the asserted ones.
+/// - Expected: pages of 10 to row 200 are together the rows of `LIMIT 200`, over one graph, where a
+///   scan has a subject's asserted and inferred statements in one order and a probe one kind first;
+///   and over a merge of graphs, where a scan comes by its object.
+#[test]
+fn pages_of_a_star_hold_each_row_once_however_many_rows_its_joins_make() {
+    const ROWS: usize = 99_000;
+    let engine = Engine::new(EngineConfig {
+        background_maintenance: false,
+        ..EngineConfig::default()
+    })
+    .unwrap();
+    let mut tx = engine.transaction();
+    let mut terms = |name: &str| -> Vec<nrese_engine::TermId> {
+        (0..ROWS)
+            .map(|i| tx.intern(ex(&format!("{name}{i}")).as_ref().into()))
+            .collect()
+    };
+    let [a, s, b, c, d] = ["a", "s", "b", "c", "d"].map(&mut terms);
+    let [p, q, r] = ["p", "q", "r"].map(|name| tx.intern(ex(name).as_ref().into()));
+    let triple = nrese_engine::EncodedTriple::new;
+    for i in 0..ROWS {
+        // Behind the 80 subjects, others than those of the first pattern.
+        let subject = |partners: usize| match i < 80 * partners {
+            true => s[i / partners],
+            false => a[i],
+        };
+        if i < ROWS - 500 {
+            assert!(tx.insert_encoded(triple(a[i], p, s[i]).in_default_graph()));
+        }
+        for one in [
+            triple(subject(42), q, b[i]),
+            triple(subject(45), r, d[ROWS - 1 - i]),
+        ] {
+            assert!(tx.insert_encoded(one.in_default_graph()));
+        }
+        if i < 80 {
+            assert!(tx.insert_inferred(triple(s[i], r, c[i])));
+        }
+    }
+    tx.commit().unwrap();
+    engine.compact();
+    for union_default_graph in [false, true] {
+        let options = QueryOptions {
+            union_default_graph,
+            ..QueryOptions::default()
+        };
+        let body = "?a e:p ?s . ?s e:q ?b . ?s e:r ?c";
+        assert_pages(&engine.snapshot(), &options, body, 10, 200);
     }
 }
 

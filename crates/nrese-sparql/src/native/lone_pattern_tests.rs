@@ -210,7 +210,7 @@ fn a_scan_in_stages_gives_the_rows_of_the_whole() {
                     ..QueryOptions::default()
                 };
                 let ctx = Context::new(snapshot, &options, query_dataset(&query), None);
-                let (parsed, ..) = native_pattern(&query, &options, &ctx).unwrap();
+                let (parsed, ..) = native_pattern(&query, &options, &ctx, false).unwrap();
                 let GraphPattern::Project { inner, .. } = &*parsed else {
                     panic!("a projection: {text}");
                 };
