@@ -330,9 +330,11 @@ fn a_small_limit_reads_a_few_rows_of_a_large_pattern() {
 }
 
 /// The first pattern's first rows are read alone also where finding them may take many statements (a
-/// variable that repeats, a merge of listed graphs, which skips the others'): what is read of it is
-/// not read again. Not where joining them reads another pattern whole (no variable shared with one
-/// before it).
+/// variable that repeats): what is read of it is not read again. Not where joining them reads
+/// another pattern whole (no variable shared with one before it), nor where the joins don't keep
+/// their order, as pages of the query are cut from it: where the first pattern isn't sorted by the
+/// variable it is joined on (a merge of graphs reads a predicate's statements by object), and where
+/// a later pattern is joined on another one.
 #[test]
 fn a_small_limit_reads_a_few_rows_where_joining_them_is_cheap() {
     let engine = engine();
@@ -358,8 +360,15 @@ fn a_small_limit_reads_a_few_rows_where_joining_them_is_cheap() {
     let named = "?s e:name ?o . ?s e:sort ?k";
     for (from, body, union_default_graph, scanned) in [
         ("", "?s e:same ?s . ?s e:kind ?k", false, 64),
-        ("FROM e:g1 FROM e:g2", named, false, 64),
-        ("", named, true, 64),
+        ("FROM e:g1 FROM e:g2", named, false, 300),
+        ("", named, true, 300),
+        ("", "?s e:label ?o . ?s e:knows ?u", false, 64),
+        (
+            "",
+            "?s e:label ?o . ?s e:knows ?u . ?u e:kind ?k",
+            false,
+            3000,
+        ),
         ("", "?s e:label ?o . ?t e:knows ?u", false, 3000),
     ] {
         let text = format!("PREFIX e: <{EX}> SELECT * {from} WHERE {{ {body} }} LIMIT 5");
@@ -404,6 +413,60 @@ fn a_filtered_limit_scans_a_pattern_without_a_shared_variable_once() {
     let steps = steps(&engine, query);
     let scans = steps.iter().filter(|s| s.operator == "cross product");
     assert_eq!(scans.count(), 1, "{steps:#?}");
+}
+
+/// Spec: under a LIMIT a stage of the first pattern has as many rows as all before it, however few
+/// are wanted, so that there are never many; and EXPLAIN sets beside each what it was asked for.
+///
+/// - Input: 20,000 statements, a partner for every hundredth, `LIMIT 100`; in one run, read by
+///   column, and in two, read row by row.
+/// - Expected: 200 first rows, on to 1,024, then eight times that: 92 partners in 9,216 rows. For
+///   the other eight about 1,000 more would do, and 9,216 are read.
+#[test]
+fn a_stage_is_as_long_as_all_before_it() {
+    for runs in [1, 2] {
+        let engine = Engine::new(EngineConfig {
+            background_maintenance: false,
+            compaction: nrese_engine::CompactionPolicy {
+                fanout: 0,
+                ..nrese_engine::CompactionPolicy::default()
+            },
+            ..EngineConfig::default()
+        })
+        .unwrap();
+        for part in [0..19_990, 19_990..20_000] {
+            let mut tx = engine.transaction();
+            let mut add = |s: String, p: &str, o: String| {
+                tx.insert(Quad::new(ex(&s), ex(p), ex(&o), GraphName::DefaultGraph).as_ref());
+            };
+            for i in part {
+                add(format!("s{i}"), "p", format!("o{i}"));
+                if i % 100 == 99 {
+                    add(format!("s{i}"), "q", "w".to_owned());
+                }
+                add(format!("z{i}"), "q", "w".to_owned());
+            }
+            tx.commit().unwrap();
+        }
+        if runs == 1 {
+            engine.compact();
+        }
+        let text = format!("PREFIX e: <{EX}> SELECT * WHERE {{ ?s e:p ?o . ?s e:q ?w }} LIMIT 100");
+        let query = SparqlParser::new().parse_query(&text).unwrap();
+        let options = QueryOptions {
+            index_joins: Some(true),
+            ..QueryOptions::default()
+        };
+        let steps = explain_query(&engine.snapshot(), &query, &options)
+            .unwrap()
+            .steps;
+        let scans = steps.iter().filter(|s| s.operator == "scan");
+        let scans: Vec<(bool, u64, Option<u64>)> = scans
+            .map(|s| (s.detail.ends_with("(first rows)"), s.rows, s.estimated_rows))
+            .collect();
+        let expected = [200, 824, 8_192, 9_216].map(|rows| (rows == 200, rows, Some(rows)));
+        assert_eq!(scans, expected, "{runs} runs: {steps:#?}");
+    }
 }
 
 /// Where the first rows bring too few, the pattern is read on in stages, as far as its rows are

@@ -1018,6 +1018,73 @@ fn a_limit_that_reads_the_whole_after_its_first_rows_has_let_them_go() {
     assert_eq!(found, Ok(10), "within {limit} bytes");
 }
 
+/// Spec: a join under a LIMIT whose first pattern has asserted and inferred statements that memory
+/// has no room to merge reads them row by row, in stages, each from where the last one ended. The
+/// answer is the one given with room, in its order; once it is consumed, nothing stays charged.
+///
+/// - Input: 40,000 statements `s p a`, in turn asserted and inferred; every hundredth subject has a
+///   partner, and 120 rows are wanted. All the statements' rows are 640,000 bytes; the budget has
+///   560,000.
+/// - Expected: 120 rows, the same as with room. With room one scan gives all 40,000 statements;
+///   without, several give fewer.
+#[test]
+fn a_limit_reads_in_stages_what_memory_has_no_room_to_merge() {
+    use nrese_sparql_syntax::Query;
+    const ROWS: usize = 40_000;
+    let engine = default_store([]);
+    let mut tx = engine.transaction();
+    for i in 0..ROWS {
+        let [s, p, o] = [format!("s{i}"), "p".to_owned(), format!("a{i}")]
+            .map(|name| tx.intern(node(&name).as_ref().into()));
+        let one = nrese_engine::EncodedTriple::new(s, p, o);
+        assert!(match i % 2 {
+            0 => tx.insert_encoded(one.in_default_graph()),
+            _ => tx.insert_inferred(one),
+        });
+    }
+    let partners = (0..ROWS).step_by(100).map(|i| format!("s{i}"));
+    for s in partners.chain((0..2 * ROWS).map(|i| format!("z{i}"))) {
+        let quad = Quad::new(node(&s), node("q"), node("b"), GraphName::DefaultGraph);
+        tx.insert(quad.as_ref());
+    }
+    tx.commit().unwrap();
+    engine.compact();
+    let snapshot = engine.snapshot();
+    let text = "SELECT * WHERE { ?s <urn:p> ?a . ?s <urn:q> ?b } LIMIT 120";
+    let Query::Select { pattern, .. } = SparqlParser::new().parse_query(text).unwrap() else {
+        panic!("a SELECT")
+    };
+    let read = |limit: Option<usize>| {
+        let mut options = QueryOptions {
+            index_joins: Some(true),
+            ..QueryOptions::default()
+        };
+        options.resources.memory = Envelope::new(limit, None);
+        let mut ctx = Context::new(&snapshot, &options, None, None);
+        ctx.trace = Some(RefCell::default());
+        let before = ctx.budget.used();
+        let answer = ctx.eval(&pattern).map_err(QueryEvaluationError::from);
+        let answer = answer.unwrap_or_else(|error| panic!("within {limit:?} bytes: {error}"));
+        let columns: Vec<Vec<u64>> = answer.table.columns().iter().map(|c| c.to_vec()).collect();
+        ctx.consumed(answer);
+        // Planning's counts stay for the query.
+        let left = ctx.budget.used() - before - ctx.distinct_counts.borrow().charged();
+        assert_eq!(left, 0, "left charged within {limit:?}");
+        let steps = ctx.trace.take().expect("traced").into_inner();
+        let scans = steps.iter().filter(|s| s.operator == "scan");
+        let scans = scans.filter(|s| s.detail.contains("urn:p"));
+        (columns, scans.map(|s| s.rows).collect::<Vec<u64>>())
+    };
+    let (answer, whole) = read(None);
+    assert_eq!((answer[0].len(), &whole[..]), (120, &[ROWS as u64][..]));
+    let (staged, stages) = read(Some(own_bytes(&snapshot) + 560_000));
+    assert!(
+        stages.len() > 1 && stages.iter().sum::<u64>() < ROWS as u64,
+        "read in stages: {stages:?}"
+    );
+    assert!(staged == answer, "other rows in stages of {stages:?}");
+}
+
 /// Spec: of what a morsel's joins bring, a LIMIT keeps the rows it still wants, and copies no
 /// others into its answer. The first 64 subjects have no partner, so the first rows bring none; the
 /// next 960 have 54 each, 51,840 rows for ten wanted. The budget has room for joining them, by

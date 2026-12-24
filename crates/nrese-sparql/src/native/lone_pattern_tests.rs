@@ -278,6 +278,70 @@ fn a_scan_in_stages_gives_the_rows_of_the_whole() {
     );
 }
 
+/// Spec: a pattern whose first stage was read row by row, as memory had no room to merge its asserted
+/// and inferred statements, is read on from where that stage ended, also when there is room by then.
+///
+/// - Input: 9,000 asserted and 9,000 inferred statements, in turn; 700,000 bytes, of which 500,000
+///   are taken until the first stage has been read. All rows are 288,000 bytes.
+/// - Expected: in stages of 1,000, the rows of the sorted scan.
+#[test]
+fn a_stage_goes_on_where_the_last_ended_when_room_comes_back() {
+    let engine = Engine::new(EngineConfig {
+        background_maintenance: false,
+        ..EngineConfig::default()
+    })
+    .unwrap();
+    let mut tx = engine.transaction();
+    for i in 0..18_000 {
+        let [s, p, o] = [format!("s{i}"), "p".to_owned(), format!("o{i}")].map(|name| {
+            let name = nrese_rdf::NamedNode::new_unchecked(format!("http://e/{name}"));
+            tx.intern(name.as_ref().into())
+        });
+        let one = nrese_engine::EncodedTriple::new(s, p, o);
+        assert!(match i % 2 {
+            0 => tx.insert_encoded(one.in_default_graph()),
+            _ => tx.insert_inferred(one),
+        });
+    }
+    tx.commit().unwrap();
+    engine.compact();
+    let snapshot = engine.snapshot();
+    let memory = nrese_exec::Envelope::new(Some(own_bytes(&snapshot) + 700_000), None);
+    let options = QueryOptions {
+        resources: crate::Resources {
+            memory: memory.clone(),
+            ..Default::default()
+        },
+        ..QueryOptions::default()
+    };
+    let ctx = Context::new(&snapshot, &options, None, None);
+    let scan = join_order_tests::scan(&ctx.snapshot, "?s p ?o");
+    let permutation = scan.permutation_for(None);
+    let other = memory.part();
+    let mut taken = Reservation::new(&other);
+    taken.charge(500_000).expect("room");
+    let (mut reading, mut rows): ((Read, Option<_>), Vec<u64>) = Default::default();
+    loop {
+        let open = || ctx.quads(&scan, permutation);
+        let found = ctx.scan_stage(&scan, permutation, &mut reading, open, 1_000);
+        let found = found.map_err(QueryEvaluationError::from).expect("room");
+        assert!(found.table.len() <= 1_000, "a stage, not the whole");
+        rows.extend(found.table.column(0));
+        ctx.consumed(found);
+        taken.release(taken.bytes());
+        assert!(rows.len() <= 18_000, "rows twice");
+        if !reading.0.more {
+            break;
+        }
+    }
+    let column = |quad: nrese_engine::EncodedQuad| match scan.vars()[0].as_str() {
+        "s" => quad.subject.raw(),
+        _ => quad.object.raw(),
+    };
+    let whole: Vec<u64> = ctx.quads(&scan, permutation).map(column).collect();
+    assert!(rows == whole, "other rows than the sorted scan's");
+}
+
 /// Spec: a stage has the rows asked for as long as there are any, also where it ends just before,
 /// at or behind the 65,536 quads after which the query is asked whether to stop, and where only
 /// copies are left, which the merge of all graphs drops. A cancelled query's stage ends within

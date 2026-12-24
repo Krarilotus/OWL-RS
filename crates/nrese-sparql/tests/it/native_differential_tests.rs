@@ -1572,10 +1572,19 @@ fn is_part(part: &[String], whole: &[String]) -> bool {
 /// joining once it has enough (morsels of the first pattern; the left side of an OPTIONAL):
 /// it must return exactly min(limit, all) rows, each a row of the full result, with
 /// filters applied inside the joins, after them, OPTIONALs and expressions, at limits around
-/// the morsel size.
+/// the morsel size. Over one run, whose parts are read by column, and over two with deletions among
+/// the first pattern's rows, read row by row.
 #[test]
 fn limits_stop_early_with_rows_of_the_full_result() {
-    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let engine = Engine::new(EngineConfig {
+        background_maintenance: false,
+        compaction: nrese_engine::CompactionPolicy {
+            fanout: 0,
+            ..nrese_engine::CompactionPolicy::default()
+        },
+        ..EngineConfig::default()
+    })
+    .unwrap();
     let mut tx = engine.transaction();
     for i in 0..30_000u32 {
         let s = ex(&format!("s{i}"));
@@ -1617,7 +1626,27 @@ fn limits_stop_early_with_rows_of_the_full_result() {
         }
     }
     tx.commit().unwrap();
-    let snapshot = engine.snapshot();
+    let one_run = engine.snapshot();
+    let mut tx = engine.transaction();
+    for i in (0..30_000u32).step_by(700) {
+        let (s, new) = (ex(&format!("s{i}")), ex(&format!("s{}", 30_000 + i)));
+        for (p, held) in [("value", true), ("early", i < 9_000)] {
+            if held {
+                let value = match p {
+                    "value" => {
+                        Literal::new_typed_literal(format!("{}", i % 1000), xsd::INTEGER).into()
+                    }
+                    _ => Term::from(ex("x")),
+                };
+                let gone = Quad::new(s.clone(), ex(p), value.clone(), GraphName::DefaultGraph);
+                assert!(tx.remove(gone.as_ref()));
+                tx.insert(Quad::new(new.clone(), ex(p), value, GraphName::DefaultGraph).as_ref());
+            }
+        }
+        tx.insert(Quad::new(new, ex("link"), s, GraphName::DefaultGraph).as_ref());
+    }
+    tx.commit().unwrap();
+    let two_runs = engine.snapshot();
     let options = QueryOptions::default();
     // As over larger patterns, where a LIMIT reads the first rows of the first alone.
     let probing = QueryOptions {
@@ -1647,20 +1676,90 @@ fn limits_stop_early_with_rows_of_the_full_result() {
     ] {
         let full_text = format!("SELECT * WHERE {{ {body} }}");
         let full_query = SparqlParser::new().parse_query(&full_text).unwrap();
-        let full = rows(
-            evaluate_query(&snapshot, &full_query, &options).unwrap(),
-            false,
-        );
-        for limit in [1, 10, 1023, 1024, 1025, 4097, 9000, 20_000, 100_000] {
-            let text = format!("SELECT * WHERE {{ {body} }} LIMIT {limit}");
-            let query = SparqlParser::new().parse_query(&text).unwrap();
-            for options in [&options, &probing] {
-                let limited = rows(evaluate_query(&snapshot, &query, options).unwrap(), false);
-                assert_eq!(limited.len(), limit.min(full.len()), "{text}");
-                assert!(
-                    is_part(&limited, &full),
-                    "{text}: not rows of the full result"
+        for snapshot in [&one_run, &two_runs] {
+            let full = rows(
+                evaluate_query(snapshot, &full_query, &options).unwrap(),
+                false,
+            );
+            for limit in [1, 10, 1023, 1024, 1025, 4097, 9000, 20_000, 100_000] {
+                let text = format!("SELECT * WHERE {{ {body} }} LIMIT {limit}");
+                let query = SparqlParser::new().parse_query(&text).unwrap();
+                for options in [&options, &probing] {
+                    let limited = rows(evaluate_query(snapshot, &query, options).unwrap(), false);
+                    assert_eq!(limited.len(), limit.min(full.len()), "{text}");
+                    assert!(
+                        is_part(&limited, &full),
+                        "{text}: not rows of the full result"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Spec: the pages of a join, read one by one with OFFSET and LIMIT from one snapshot, hold each row
+/// once, though no ORDER BY says which rows a page has: clients page so. Always where the joins keep
+/// the first pattern's order (two patterns, and a star), and else in the first 1,024 rows: a chain,
+/// and a merge of graphs, whose first pattern isn't read by the variable it is joined on.
+///
+/// - Input: 9,000 statements a predicate; in the chain the third pattern's terms fall as the first
+///   one's rise, so that joining on them turns the rows round.
+/// - Expected: pages of 10 to row 200, and of 100 to row 3,000 or 1,000, are all full and have no row
+///   twice.
+#[test]
+fn pages_of_a_join_hold_each_row_once() {
+    const ROWS: usize = 9_000;
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let mut tx = engine.transaction();
+    // Terms rise with their number.
+    for name in ["a", "b", "c", "d"] {
+        for i in 0..ROWS {
+            tx.intern(ex(&format!("{name}{i}")).as_ref().into());
+        }
+    }
+    for i in 0..ROWS {
+        let falling = ROWS - 1 - i;
+        for (s, p, o) in [
+            (format!("a{i}"), "p", format!("b{i}")),
+            (format!("b{i}"), "q", format!("c{falling}")),
+            (format!("c{i}"), "r", format!("d{i}")),
+            (format!("a{i}"), "x", format!("c{falling}")),
+            (format!("a{i}"), "y", format!("d{i}")),
+            (format!("a{}", i / 3), "three", format!("b{falling}")),
+        ] {
+            for graph in [GraphName::DefaultGraph, ex("g").into()] {
+                tx.insert(Quad::new(ex(&s), ex(p), ex(&o), graph).as_ref());
+            }
+        }
+    }
+    tx.commit().unwrap();
+    let snapshot = engine.snapshot();
+    for (body, union_default_graph, end) in [
+        ("?a e:p ?b . ?b e:q ?c", false, 3_000),
+        ("?a e:p ?b . ?a e:x ?c . ?a e:y ?d", false, 3_000),
+        ("?a e:three ?b . ?a e:x ?c . ?a e:y ?d", false, 3_000),
+        ("?a e:p ?b . ?b e:q ?c . ?c e:r ?d", false, 1_000),
+        ("?a e:y ?d . ?a e:x ?c . ?c e:r ?e", false, 1_000),
+        ("?a e:p ?b . ?a e:x ?c", true, 1_000),
+    ] {
+        // Probing, as over larger patterns.
+        let options = QueryOptions {
+            index_joins: Some(true),
+            union_default_graph,
+            ..QueryOptions::default()
+        };
+        for (limit, end) in [(10, 200), (100, end)] {
+            let mut seen = std::collections::HashSet::new();
+            for offset in (0..end).step_by(limit) {
+                let text = format!(
+                    "PREFIX e: <{EX}> SELECT * WHERE {{ {body} }} LIMIT {limit} OFFSET {offset}"
                 );
+                let query = SparqlParser::new().parse_query(&text).unwrap();
+                let page = rows(evaluate_query(&snapshot, &query, &options).unwrap(), false);
+                assert_eq!(page.len(), limit, "{text}");
+                for row in page {
+                    assert!(seen.insert(row.clone()), "{text}: again {row:?}");
+                }
             }
         }
     }
