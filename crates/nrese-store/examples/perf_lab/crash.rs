@@ -3,17 +3,19 @@
 //! `--killed`, a case's set-up: this program started once more with the same arguments. That child loads,
 //! commits, says what its store holds (`DIR.killed.json`) and waits with it open, until it is killed
 //! (`SIGKILL`). So nothing closes the store, every commit was acknowledged, and the log ends whole: a
-//! crash in the middle of an append, which leaves a torn end, is another case. Beside the store stays a
-//! copy without its log (`DIR.without-log`).
+//! crash in the middle of an append, which leaves a torn end, is another case. So is a crash of the
+//! machine: here it kept running, and has the files in memory. Beside the store stays a copy without its
+//! log (`DIR.without-log`).
 //!
 //! `--reopened`, a fresh process each time: the store's open, then, as the server does after it, whether
 //! its inferences are current, rebuilt where they aren't (`settle_ms`), then the queries. The `reopen`
-//! section's `proof` is `held`, or says which of three points failed:
-//! 1. the replay: the store holds what it held when it was killed, and its copy without the log is at an
-//!    earlier revision, so the commits since came from the log (`replayed` tells how many);
-//! 2. the log as it was: its file as long as at the kill, and no checkpoint written, so the next process
+//! section's `proof` is `held`, or says which of four points failed:
+//! 1. the store holds what it held when it was killed;
+//! 2. the replay: its copy without the log lacks every commit that the child was given (`replayed` tells
+//!    how many it lacks), so they came from the log;
+//! 3. the log as it was: its file as long as at the kill, and no checkpoint written, so the next process
 //!    replays the same;
-//! 3. the inferences: current as they were opened, not rebuilt.
+//! 4. the inferences: current as they were opened, not rebuilt. Asked with `--reason` only.
 
 use std::error::Error;
 use std::fs;
@@ -70,8 +72,21 @@ fn was_killed(_: ExitStatus) -> bool {
     false
 }
 
+/// An earlier set-up's word for `store` would be taken for the child's, which would be killed at once.
+fn refuse_a_leftover(store: &Path) -> Result<(), String> {
+    let file = killed_file(store);
+    match file.exists() {
+        true => Err(format!(
+            "{} is there from an earlier --killed: remove it with its store",
+            file.display()
+        )),
+        false => Ok(()),
+    }
+}
+
 /// The set-up: a child with this process's arguments, killed once it has said that its commits are done.
 pub fn prepare(store: &Path) -> Result<(), Box<dyn Error>> {
+    refuse_a_leftover(store)?;
     let arguments = std::env::args_os().skip(1).map(|arg| match arg == KILLED {
         true => TO_BE_KILLED.into(),
         false => arg,
@@ -98,13 +113,15 @@ pub fn prepare(store: &Path) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// The child, its commits done: says what `store` in `dir` holds, then waits to be killed. Without a
-/// parent any more it ends.
-pub fn wait(store: &StoreService, dir: &Path) -> Result<(), Box<dyn Error>> {
+/// The child, its commits done: says what `store` in `dir` holds and how many commits it was given in
+/// `file`, then waits to be killed. Without a parent any more it ends.
+pub fn wait(store: &StoreService, dir: &Path, file: &Path) -> Result<(), Box<dyn Error>> {
+    let updates = fs::read_to_string(file)?;
+    let commits = updates.lines().filter(|line| !line.trim().is_empty());
     let State { held, log } = state(store, dir)?;
     let written = beside(dir, ".killed.tmp");
     let (revision, quads, inferred) = held;
-    let said = json!({"revision": revision, "quads": quads, "inferred": inferred, "log": log});
+    let said = json!({"revision": revision, "quads": quads, "inferred": inferred, "log": log, "commits": commits.count()});
     fs::write(&written, said.to_string())?;
     fs::rename(&written, killed_file(dir))?;
     io::stdin().read_to_end(&mut Vec::new())?;
@@ -132,13 +149,12 @@ pub fn settle(
     })
 }
 
-/// The points that failed: `killed` is the store's state at the kill, `opened` after the reopen, which
-/// wrote `checkpoints`; the copy without its log opened at `earlier`.
+/// The points that failed: `killed` is the store's state at the kill, after `commits`, `opened` after the
+/// reopen, which replayed `replayed` commits and wrote `checkpoints`.
 fn failed(
-    killed: State,
-    opened: State,
+    (killed, commits): (State, u64),
+    (opened, replayed): (State, u64),
     checkpoints: u64,
-    earlier: u64,
     current: bool,
 ) -> Vec<String> {
     let mut failed = Vec::new();
@@ -146,17 +162,17 @@ fn failed(
     if was != is {
         failed.push(format!("1 killed with {was:?}, opened with {is:?}"));
     }
-    if earlier >= is.0 {
-        failed.push(format!("1 without its log at revision {earlier} too"));
+    if replayed != commits || commits == 0 {
+        failed.push(format!("2 {replayed} of {commits} commits replayed"));
     }
     if killed.log != opened.log || checkpoints > 0 {
         let (was, is) = (killed.log, opened.log);
         failed.push(format!(
-            "2 a log of {was} bytes, then of {is}; {checkpoints} checkpoints written"
+            "3 a log of {was} bytes, then of {is}; {checkpoints} checkpoints written"
         ));
     }
     if !current {
-        failed.push("3 the inferences were rebuilt".to_owned());
+        failed.push("4 the inferences were rebuilt".to_owned());
     }
     failed
 }
@@ -181,14 +197,14 @@ pub fn proof(
         ..config.clone()
     })?;
     let alone = at.elapsed().as_secs_f64() * 1e3;
-    let earlier = copy.current_revision();
-    let failed = failed(killed, opened, checkpoints, earlier, settled.current);
+    let (revision, log) = (opened.held.0, opened.log);
+    let replayed = revision.saturating_sub(copy.current_revision());
+    let killed = (killed, field("commits")?);
+    let failed = failed(killed, (opened, replayed), checkpoints, settled.current);
     let proof = match failed.is_empty() {
         true => "held".to_owned(),
         false => format!("failed: {}", failed.join("; ")),
     };
-    let (revision, log) = (opened.held.0, opened.log);
-    let replayed = revision.saturating_sub(earlier);
     let settle = settled.took.as_secs_f64() * 1e3;
     eprintln!("reopened: {proof}; {replayed} commits from a log of {log} bytes");
     Ok(format!(
@@ -199,7 +215,7 @@ pub fn proof(
 
 #[cfg(test)]
 mod tests {
-    use super::{State, failed};
+    use super::{State, failed, killed_file, refuse_a_leftover};
 
     const KILLED: State = State {
         held: (30, 100, 7),
@@ -209,20 +225,38 @@ mod tests {
     /// Spec: the store opens with what it held when it was killed, not with less or more.
     #[test]
     fn a_store_that_lost_a_commit_is_not_the_one_that_was_killed() {
-        assert!(failed(KILLED, KILLED, 0, 10, true).is_empty());
+        assert!(failed((KILLED, 20), (KILLED, 20), 0, true).is_empty());
         for held in [(29, 100, 7), (30, 99, 7), (30, 100, 6), (31, 100, 7)] {
             let opened = State { held, ..KILLED };
-            assert_eq!(failed(KILLED, opened, 0, 10, true).len(), 1, "{held:?}");
+            let points = failed((KILLED, 20), (opened, 20), 0, true);
+            assert!(
+                points.len() == 1 && points[0].starts_with("1 "),
+                "{points:?}"
+            );
         }
     }
 
-    /// Spec: only commits that the checkpoint lacks are replayed: a store that opens at its revision
-    /// without the log too has replayed nothing.
+    /// Spec: every commit given is replayed. Where a checkpoint already held some or all of them, or one
+    /// was refused, fewer are; and no commits prove nothing.
     #[test]
-    fn a_checkpoint_that_holds_the_commits_is_no_replay() {
-        assert!(failed(KILLED, KILLED, 0, 29, true).is_empty());
-        let all = failed(KILLED, KILLED, 0, 30, true);
-        assert_eq!(all, ["1 without its log at revision 30 too"]);
+    fn every_commit_given_is_replayed() {
+        for replayed in [0, 1, 19] {
+            let points = failed((KILLED, 20), (KILLED, replayed), 0, true);
+            assert_eq!(points, [format!("2 {replayed} of 20 commits replayed")]);
+        }
+        assert_eq!(failed((KILLED, 0), (KILLED, 0), 0, true).len(), 1);
+    }
+
+    /// Spec: what an earlier set-up left beside a store is refused by its name, and left there.
+    #[test]
+    fn a_leftover_of_an_earlier_kill_is_refused() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let store = dir.path().join("store");
+        assert_eq!(refuse_a_leftover(&store), Ok(()));
+        std::fs::write(killed_file(&store), "{}").expect("written");
+        let refused = refuse_a_leftover(&store).expect_err("refused");
+        assert!(refused.contains("store.killed.json"), "{refused}");
+        assert!(killed_file(&store).exists());
     }
 
     /// Spec: an open that shortens the log or writes a checkpoint leaves the next process another
@@ -231,13 +265,13 @@ mod tests {
     fn an_open_that_writes_or_rebuilds_is_not_a_replay_alone() {
         let shorter = State { log: 0, ..KILLED };
         for (opened, checkpoints) in [(shorter, 0), (KILLED, 1)] {
-            let points = failed(KILLED, opened, checkpoints, 10, true);
+            let points = failed((KILLED, 20), (opened, 20), checkpoints, true);
             assert!(
-                points.len() == 1 && points[0].starts_with("2 "),
+                points.len() == 1 && points[0].starts_with("3 "),
                 "{points:?}"
             );
         }
-        let rebuilt = failed(KILLED, KILLED, 0, 10, false);
-        assert_eq!(rebuilt, ["3 the inferences were rebuilt"]);
+        let rebuilt = failed((KILLED, 20), (KILLED, 20), 0, false);
+        assert_eq!(rebuilt, ["4 the inferences were rebuilt"]);
     }
 }

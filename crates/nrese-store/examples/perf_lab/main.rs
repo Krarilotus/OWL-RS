@@ -1830,7 +1830,7 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
             watch.as_mut(),
         )?);
         if let (true, Some(dir)) = (args.to_be_killed, &args.store) {
-            return crash::wait(&store, dir);
+            return crash::wait(&store, dir, file);
         }
         if let (Some(config), Some(watch)) = (&proved, watch) {
             let proof = disk::proof(&store, config, watch)?;

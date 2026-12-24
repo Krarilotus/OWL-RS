@@ -1682,7 +1682,7 @@ home_turf = "oxigraph"
 [[case]]
 name = "reopen-killed"
 area = "load"
-what = "a store of 600,000 statements whose process was killed after 20,000 commits of three: open it in a fresh process, which replays the log, and answer for the last person committed. The log ends whole: a crash in the middle of a write, which leaves a torn end, isn't in it"
+what = "a store of 600,000 statements whose process was killed after 20,000 commits of three: open it in a fresh process, which replays the log, and answer for the last person committed. The log ends whole: a crash in the middle of a write, which leaves a torn end, isn't in it. The machine kept running: cold_ms is a new process's open and first answer, but the files are read from memory, so a restart after a crash of the machine isn't what is timed"
 semantics = "none"
 data = "churn people=200000 changes=20000 delete=0"
 setup = ["--store", "{scratch}/store", "--load", "{data}", "--commits", "{data}.commits.ru", "--killed"]
@@ -1700,7 +1700,7 @@ est_min = 3
 [[case]]
 name = "reopen-killed-rdfs"
 area = "load"
-what = "reopen-killed with an RDFS closure that each commit maintained, whose changes the log holds too: the answer needs an inferred type and an inferred link. Whether the inferences are current is asked after the open, as the server does, and timed apart (reopen.settle_ms); a rebuild fails the case"
+what = "reopen-killed with an RDFS closure that each commit maintained, whose changes the log holds too: the answer needs an inferred type and an inferred link. Whether the inferences are current is asked after the open, as the server does, and timed apart (reopen.settle_ms); a rebuild fails the case. The machine kept running: cold_ms is a new process's open and first answer, but the files are read from memory, so a restart after a crash of the machine isn't what is timed"
 semantics = "rdfs"
 data = "churn people=200000 changes=20000 delete=0"
 setup = ["--store", "{scratch}/store", "--load", "{data}", "--reason", "rdfs", "--commits", "{data}.commits.ru", "--killed"]
