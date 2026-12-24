@@ -10,7 +10,7 @@ use nrese_rdf_io::{
     SkippedStatement,
 };
 
-use super::{LoadFile, percent_encode_iris, rdf_end_tag};
+use super::{FileVersion, LoadFile, percent_encode_iris, rdf_end_tag};
 
 /// The most of a skipped line that is read to count it, whatever the quarantine keeps of it.
 pub(super) const MAX_TEXT: u64 = MAX_STATEMENT_TEXT as u64;
@@ -48,12 +48,21 @@ fn starts_with_directive(text: &str) -> bool {
 }
 
 /// The statements lost with what `error` skipped, and whether there may be more: a count is exact
-/// only where it is certain. Where the file can't be read again it is one, or more: the load has
-/// what it needs and goes on.
-pub(super) fn count(source: &LoadFile, error: &RdfSyntaxError) -> (u64, bool) {
+/// only where it is certain. Where the file can't be read again, or isn't `version`, the one the
+/// load read, any more, it is one, or more: the load has what it needs and goes on.
+pub(super) fn count(
+    source: &LoadFile,
+    version: Option<FileVersion>,
+    error: &RdfSyntaxError,
+) -> (u64, bool) {
     match (error.statement(), source.format) {
         (Some(skipped), RdfFormat::RdfXml | RdfFormat::Turtle | RdfFormat::TriG) => {
-            read_again(source, error, skipped).unwrap_or((1, true))
+            let count = version.and_then(|version| {
+                let file = version.open(&source.path)?;
+                let count = read_again(source, &file, error, skipped).ok()?;
+                version.is(&file).then_some(count)
+            });
+            count.unwrap_or((1, true))
         }
         // A JSON-LD element counts as one; a line is for [`of_line`].
         _ => (1, true),
@@ -66,12 +75,12 @@ pub(super) fn count(source: &LoadFile, error: &RdfSyntaxError) -> (u64, bool) {
 /// corrected text would. Any other count is a lower bound.
 fn read_again(
     source: &LoadFile,
+    mut file: &File,
     error: &RdfSyntaxError,
     skipped: &SkippedStatement,
 ) -> io::Result<(u64, bool)> {
     let (from, context) = (skipped.span.start.offset, &skipped.context);
     let length = skipped.span.end.offset.saturating_sub(from);
-    let mut file = File::open(&source.path)?;
     file.seek(SeekFrom::Start(from))?;
     let mut start = file.take(length.min(MAX_AGAIN));
     if source.format == RdfFormat::RdfXml {

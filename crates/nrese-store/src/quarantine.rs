@@ -39,6 +39,9 @@ use crate::query::GraphResultFormat;
 use crate::statements::{RdfPayload, StatementOp, StatementsRequest};
 
 mod lost;
+mod version;
+
+pub(crate) use version::FileVersion;
 
 pub(crate) const DIR: &str = "quarantine";
 const RESOLUTIONS: &str = "resolutions.jsonl";
@@ -92,8 +95,9 @@ pub struct QuarantinedStatement {
     pub reason: String,
     /// The file's format, as its extension (`nt`, `ttl`, …).
     pub format: String,
-    /// The statement verbatim (lossy where it isn't UTF-8, see `not_utf8`). Records of RDF/XML
-    /// and JSON-LD written before their text was kept have none.
+    /// The statement verbatim (lossy where it isn't UTF-8, see `not_utf8`). None where the file
+    /// was changed or gone before it was read again, and in records of RDF/XML and JSON-LD
+    /// written before their text was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     /// The text is the first [`crate::StoreConfig::quarantine_text_bytes`] of a longer
@@ -221,7 +225,7 @@ pub struct QuarantineItem {
 pub struct Readmission {
     /// The statement to admit in place of the quarantined text (a fix); its context, graph
     /// and base still apply. Needed where the statement wasn't kept whole. For a JSON-LD record
-    /// that is `truncated` without a context, a whole document.
+    /// without a context that is `truncated` or has no text, a whole document.
     pub text: Option<String>,
     /// Applied to the text, in order.
     pub repairs: Vec<Repair>,
@@ -482,18 +486,28 @@ impl Quarantine {
         state.total - resolved as u64
     }
 
-    /// Calls `f` with every quarantined statement and its resolution in the order they
-    /// were quarantined, until it returns `false`.
-    fn each(&self, mut f: impl FnMut(QuarantineItem) -> bool) -> StoreResult<()> {
-        let resolution = |id: &str| self.state().resolutions.get(id).cloned();
+    /// Calls `f` with the quarantined statements that are `wanted`, by themselves and their
+    /// resolutions, in the order they were quarantined, until it returns `false`. No other is
+    /// copied.
+    fn each(
+        &self,
+        mut wanted: impl FnMut(&QuarantinedStatement, Option<&Resolution>) -> bool,
+        mut f: impl FnMut(QuarantineItem) -> bool,
+    ) -> StoreResult<()> {
         let Some(dir) = self.dir.as_ref().filter(|dir| dir.exists()) else {
-            let held = self.state().held.clone();
-            for statement in held {
-                let resolution = resolution(&statement.id);
-                if !f(QuarantineItem {
-                    statement,
-                    resolution,
-                }) {
+            // None is ever taken out of those held.
+            let held = self.state().held.len();
+            for n in 0..held {
+                let item = {
+                    let state = self.state();
+                    let statement = &state.held[n];
+                    let resolution = state.resolutions.get(&statement.id);
+                    wanted(statement, resolution).then(|| QuarantineItem {
+                        statement: statement.clone(),
+                        resolution: resolution.cloned(),
+                    })
+                };
+                if item.is_some_and(|item| !f(item)) {
                     break;
                 }
             }
@@ -517,7 +531,14 @@ impl Quarantine {
                             path.display()
                         ))
                     })?;
-                let resolution = resolution(&statement.id);
+                let resolution = {
+                    let state = self.state();
+                    let resolution = state.resolutions.get(&statement.id);
+                    if !wanted(&statement, resolution) {
+                        continue;
+                    }
+                    resolution.cloned()
+                };
                 if !f(QuarantineItem {
                     statement,
                     resolution,
@@ -540,23 +561,23 @@ impl Quarantine {
         if left == 0 {
             return Ok(());
         }
-        self.each(|item| {
-            let state = match item.resolution {
+        let wanted = |statement: &QuarantinedStatement, resolution: Option<&Resolution>| {
+            let state = match resolution {
                 None => EntryState::Open,
                 Some(_) => EntryState::Resolved,
             };
             let wanted = filter
                 .load
                 .as_ref()
-                .is_none_or(|load| *load == item.statement.load)
+                .is_none_or(|load| *load == statement.load)
                 && (filter.state == EntryState::All || filter.state == state);
-            if !wanted {
-                return true;
-            }
-            if skip > 0 {
+            if wanted && skip > 0 {
                 skip -= 1;
-                return true;
+                return false;
             }
+            wanted
+        };
+        self.each(wanted, |item| {
             left -= 1;
             f(item) && left > 0
         })
@@ -575,12 +596,10 @@ impl Quarantine {
     /// The statement `id`, resolved or not.
     pub fn get(&self, id: &str) -> StoreResult<Option<QuarantineItem>> {
         let mut found = None;
-        self.each(|item| {
-            if item.statement.id == id {
-                found = Some(item);
-                return false;
-            }
-            true
+        let wanted = |statement: &QuarantinedStatement, _: Option<&Resolution>| statement.id == id;
+        self.each(wanted, |item| {
+            found = Some(item);
+            false
         })?;
         Ok(found)
     }
@@ -841,6 +860,8 @@ impl Quarantine {
             },
             blank_nodes,
             count: AtomicU64::new(0),
+            #[cfg(test)]
+            before_reading: Mutex::new(tests::BEFORE_READING.take()),
             inner: Mutex::default(),
         }
     }
@@ -1259,6 +1280,8 @@ pub(crate) struct Collector<'q> {
     target: Option<String>,
     blank_nodes: String,
     count: AtomicU64,
+    #[cfg(test)]
+    before_reading: Mutex<Option<tests::BeforeReading>>,
     inner: Mutex<Collecting>,
 }
 
@@ -1291,8 +1314,14 @@ pub struct Quarantined {
 }
 
 impl Collector<'_> {
-    /// Quarantines the statement of `error` in the load's file `file`.
-    pub(crate) fn add(&self, file: usize, error: &RdfSyntaxError) -> StoreResult<()> {
+    /// Quarantines the statement of `error` in the load's file `file`. The file is read again
+    /// for its text, and what isn't `version`, the one the parser read, gives none.
+    pub(crate) fn add(
+        &self,
+        file: usize,
+        version: Option<FileVersion>,
+        error: &RdfSyntaxError,
+    ) -> StoreResult<()> {
         let source = &self.files[file];
         let skipped = error.statement();
         let longest = self.quarantine.text_bound;
@@ -1303,44 +1332,59 @@ impl Collector<'_> {
         } else if n == LOGGED {
             tracing::warn!(file = %source.path.display(), "more statements quarantined; only counted from here");
         }
-        let mut lost = lost::count(source, error);
+        #[cfg(test)]
+        if let Some(run) = self.before_reading.lock().unwrap().as_mut() {
+            run(n);
+        }
+        let mut lost = lost::count(source, version, error);
         let line = matches!(source.format, RdfFormat::NTriples | RdfFormat::NQuads);
+        // The lines before a part of such a file were counted in what its path led to.
+        let counted_there = || version.is_some_and(|version| version.at(&source.path));
+        let line_known = error.knows_lines() && (!line || counted_there());
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        let (text, mut truncated, not_utf8) = match skipped {
-            None => (None, false, false),
-            Some(skipped) => {
-                let (reader, counted) = match inner.sources.entry(file) {
-                    std::collections::hash_map::Entry::Occupied(open) => open.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(slot) => {
-                        slot.insert((File::open(&source.path)?, TextPosition::default()))
-                    }
-                };
-                if !error.knows_lines() {
-                    move_to(reader, counted, start.offset)?;
-                    start = *counted;
-                }
-                let length = skipped.span.end.offset.saturating_sub(start.offset);
-                let mut bytes = Vec::new();
-                reader.seek(SeekFrom::Start(start.offset))?;
-                // A line is counted by its start, however little is kept of it.
-                let counted = if line { lost::MAX_TEXT } else { 0 };
-                // With what a character that starts before the cut can have after it.
-                let read = length.min(longest.max(counted).saturating_add(3));
-                reader.take(read).read_to_end(&mut bytes)?;
-                if line {
-                    lost = lost::of_line(source, &bytes);
-                }
-                if length > longest {
-                    bytes.truncate(cut(&bytes, longest));
-                    bytes.shrink_to_fit();
-                }
-                let (text, not_utf8) = match String::from_utf8(bytes) {
-                    Ok(text) => (text, false),
-                    Err(error) => (String::from_utf8_lossy(error.as_bytes()).into_owned(), true),
-                };
-                (Some(text), length > longest, not_utf8)
+        let length = skipped.map_or(0, |s| s.span.end.offset.saturating_sub(start.offset));
+        // Taken out, and put back only where the file is still the one read.
+        let bytes = version.and_then(|version| {
+            skipped?;
+            let (mut reader, mut counted) = match inner.sources.remove(&file) {
+                Some(open) => open,
+                None => (version.open(&source.path)?, TextPosition::default()),
+            };
+            if !error.knows_lines() {
+                move_to(&mut reader, &mut counted, start.offset).ok()?;
             }
-        };
+            // A line is counted by its start, however little is kept of it.
+            let most = if line { lost::MAX_TEXT } else { 0 };
+            // With what a character that starts before the cut can have after it.
+            let read = length.min(longest.max(most).saturating_add(3));
+            let mut bytes = Vec::new();
+            reader.seek(SeekFrom::Start(start.offset)).ok()?;
+            (&mut reader).take(read).read_to_end(&mut bytes).ok()?;
+            if bytes.len() as u64 != read || !version.is(&reader) {
+                return None;
+            }
+            if !error.knows_lines() {
+                start = counted;
+            }
+            inner.sources.insert(file, (reader, counted));
+            Some(bytes)
+        });
+        let placed = line_known || !error.knows_lines() && bytes.is_some();
+        let (mut truncated, mut not_utf8) = (false, false);
+        let text = bytes.map(|mut bytes| {
+            if line {
+                lost = lost::of_line(source, &bytes);
+            }
+            if length > longest {
+                truncated = true;
+                bytes.truncate(cut(&bytes, longest));
+                bytes.shrink_to_fit();
+            }
+            String::from_utf8(bytes).unwrap_or_else(|error| {
+                not_utf8 = true;
+                String::from_utf8_lossy(error.as_bytes()).into_owned()
+            })
+        });
         inner.lost = (inner.lost.0 + lost.0, inner.lost.1 || lost.1);
         let mut context = skipped.map_or("", |s| s.context.as_str());
         let length = context.len() as u64;
@@ -1351,7 +1395,6 @@ impl Collector<'_> {
             (context, truncated) = ("", true);
         }
         inner.contexts += context.len() as u64;
-        let placed = error.knows_lines() || skipped.is_some();
         let statement = QuarantinedStatement {
             id: format!("{}.{file}.{}", self.load, start.offset),
             load: self.load.clone(),
@@ -1720,7 +1763,13 @@ fn percent_encode(c: char, out: &mut String) {
 mod tests {
     use super::*;
 
+    /// Runs before each of a load's statements is read again in its file, with its number.
+    pub(super) type BeforeReading = Box<dyn FnMut(u64) + Send>;
+
     thread_local! {
+        /// The next load's.
+        pub(super) static BEFORE_READING: std::cell::Cell<Option<BeforeReading>> =
+            const { std::cell::Cell::new(None) };
         /// Repeat a candidate load ID across simulated process restarts.
         pub(super) static CLOCK_AND_SEQUENCE: std::cell::Cell<Option<(u128, u64)>> =
             const { std::cell::Cell::new(None) };
@@ -2175,6 +2224,7 @@ mod tests {
                 _ => None,
             })
             .collect();
+        let version = FileVersion::of(fs::metadata(&path));
         let quarantine = Quarantine::open(None, 0, &crate::StoreConfig::in_memory()).unwrap();
         let file = LoadFile {
             path: path.clone(),
@@ -2182,9 +2232,9 @@ mod tests {
             base: None,
         };
         let collector = quarantine.begin(vec![file], &GraphName::DefaultGraph, String::new());
-        collector.add(0, &errors[0]).unwrap();
+        collector.add(0, version, &errors[0]).unwrap();
         fs::remove_file(&path).unwrap();
-        collector.add(0, &errors[1]).unwrap();
+        collector.add(0, version, &errors[1]).unwrap();
         let quarantined = collector.commit(true).unwrap();
         // Two of the first statement, one of the second.
         assert_eq!((quarantined.count, quarantined.lost), (2, (3, true)));
@@ -2288,6 +2338,300 @@ mod tests {
             .map(|s| (s.text.as_deref().unwrap(), s.truncated, s.not_utf8))
             .collect();
         assert_eq!(kept, lines.map(|(_, text, bad)| (text, true, bad)));
+    }
+
+    /// Loads `path` into a new store in memory on `threads` threads, `before` running before each
+    /// of its bad statements is read again.
+    fn load_on(
+        threads: usize,
+        path: &Path,
+        before: BeforeReading,
+    ) -> (
+        StoreResult<crate::BulkLoadReport>,
+        Vec<QuarantinedStatement>,
+    ) {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads);
+        pool.build().unwrap().install(|| {
+            BEFORE_READING.set(Some(before));
+            let store = crate::StoreService::new(crate::StoreConfig::in_memory()).unwrap();
+            let loaded = store.bulk_load(&crate::BulkLoadRequest {
+                files: vec![path.to_owned()],
+                replace: false,
+                graph: crate::GraphTarget::DefaultGraph,
+                invalid: None,
+            });
+            let listed = store.quarantine().list(&QuarantineFilter::default());
+            let listed = listed.unwrap().into_iter().map(|item| item.statement);
+            (loaded, listed.collect())
+        })
+    }
+
+    /// Overwrites `path` with another text of `document`'s length.
+    fn overwrite(path: &Path, document: &str) {
+        fs::write(path, document.replace("old", "new")).unwrap();
+    }
+
+    fn set_written(path: &Path, at: SystemTime) {
+        let file = File::options().write(true).open(path).unwrap();
+        file.set_modified(at).unwrap();
+    }
+
+    /// Spec: docs/design/quarantine.md sections 1 and 2: what a record has of a file is of the
+    /// file the load read. Where that file is changed or gone before a bad statement is read
+    /// again, its record is without its text, the statement counts as one, at least, those before
+    /// it keep theirs, and the load goes on.
+    #[test]
+    fn a_record_has_nothing_of_a_file_changed_during_the_load() {
+        // Two bad statements around a good one; how many a bad one holds, and whether that is
+        // told exactly.
+        let documents = [
+            (
+                "a.nt",
+                "<urn:a b> <urn:p> \"old\" .\n<urn:s> <urn:p> \"kept\" .\n<urn:c d> <urn:p> \"old\" .\n",
+                (1, false),
+            ),
+            (
+                "a.ttl",
+                "<urn:a b> <urn:p> \"old\", \"old2\" .\n<urn:s> <urn:p> \"kept\" .\n<urn:c d> <urn:p> \"old\", \"old2\" .\n",
+                (2, true),
+            ),
+            (
+                "a.rdf",
+                r#"<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:e="urn:e:">
+<r:Description r:about="urn:a b" e:p="old" e:q="old"/>
+<r:Description r:about="urn:s" e:p="kept"/>
+<r:Description r:about="urn:c d" e:p="old" e:q="old"/>
+</r:RDF>"#,
+                (2, false),
+            ),
+            (
+                "a.jsonld",
+                r#"[{"@id": 1, "urn:p": "old"}, {"@id": "urn:s", "urn:p": "kept"}, {"@id": 2, "urn:p": "old"}]"#,
+                (1, true),
+            ),
+        ];
+        type Change = fn(&Path, &str);
+        let changes: [(&str, Change); 3] = [
+            ("overwritten", |path, document| {
+                overwrite(path, document);
+                let later = SystemTime::now() + std::time::Duration::from_secs(10);
+                set_written(path, later);
+            }),
+            ("cut", |path, document| {
+                fs::write(path, &document[..40]).unwrap();
+            }),
+            ("removed", |path, _| fs::remove_file(path).unwrap()),
+        ];
+        // As long and as old as before: told by the file's number and the time of its last change.
+        #[cfg(not(unix))]
+        let unseen: [(&str, Change); 0] = [];
+        #[cfg(unix)]
+        let unseen: [(&str, Change); 3] = [
+            ("overwritten, its time set back", |path, document| {
+                use std::os::unix::fs::MetadataExt;
+                let before = fs::metadata(path).unwrap();
+                let changed = |file: &fs::Metadata| (file.ctime(), file.ctime_nsec());
+                // The clock of a file system can be coarse.
+                while changed(&fs::metadata(path).unwrap()) == changed(&before) {
+                    overwrite(path, document);
+                    set_written(path, before.modified().unwrap());
+                }
+            }),
+            ("another file of its name", |path, document| {
+                let written = fs::metadata(path).unwrap().modified().unwrap();
+                let other = path.with_extension("other");
+                overwrite(&other, document);
+                set_written(&other, written);
+                fs::rename(&other, path).unwrap();
+            }),
+            ("a directory of its name", |path, _| {
+                fs::remove_file(path).unwrap();
+                fs::create_dir(path).unwrap();
+            }),
+        ];
+        let mut wrong = Vec::new();
+        for (name, document, holds) in documents {
+            for (what, change) in changes.iter().chain(&unseen) {
+                // Before the first bad statement is read again, or the second.
+                for at in [0, 1] {
+                    let dir = tempfile::tempdir().unwrap();
+                    let path = dir.path().join(name);
+                    fs::write(&path, document).unwrap();
+                    let (read, change) = (path.clone(), *change);
+                    let before = move |n| {
+                        if n == at {
+                            change(&read, document);
+                        }
+                    };
+                    let (loaded, listed) = load_on(1, &path, Box::new(before));
+                    let loaded = loaded.map(|report| {
+                        let lost = (report.quarantined, report.quarantined_at_least);
+                        (report.inserted, lost)
+                    });
+                    // Whether each has its text, and whether its line is known: a Turtle parser
+                    // counts the lines itself.
+                    let kept: Vec<_> = (listed.into_iter())
+                        .map(|s| (s.text.map(|text| text.contains("old")), s.line > 0))
+                        .collect();
+                    let gone = (None, name == "a.ttl");
+                    let (first, lost) = match at {
+                        0 => (gone, 1),
+                        _ => ((Some(true), true), holds.0),
+                    };
+                    // On Windows a file that is open stays as it was once it is removed: what
+                    // is read there is of the file read. Only its path no longer leads to it.
+                    let (second, at_least) = match cfg!(windows) && *what == "removed" && at == 1 {
+                        true => ((Some(true), name != "a.nt"), name != "a.nt"),
+                        false => (gone, true),
+                    };
+                    if !matches!(loaded, Ok((1, told)) if told == (lost + 1, at_least))
+                        || kept != [first, second]
+                    {
+                        wrong.push((name, what, at, loaded, kept));
+                    }
+                }
+            }
+            // Left as it is, the file gives both texts, lines and counts.
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(name);
+            fs::write(&path, document).unwrap();
+            let (loaded, listed) = load_on(1, &path, Box::new(|_| ()));
+            let loaded = loaded.unwrap();
+            assert_eq!(
+                (loaded.quarantined, loaded.quarantined_at_least),
+                (2 * holds.0, holds.1),
+                "{name}"
+            );
+            assert!(listed.iter().all(|s| s.text.is_some() && s.line > 0));
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Spec: docs/design/quarantine.md section 2: a record's line is the document's. A part of an
+    /// N-Triples file is read on its own, and the lines before it are counted in the file: where
+    /// that is gone by then, the line is told as unknown.
+    #[test]
+    fn a_line_that_cant_be_counted_in_the_file_read_is_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.nt");
+        let lines = (1..=64).map(|n| format!("<urn:a b> <urn:p> \"{n}\" .\n"));
+        let document = lines.collect::<String>();
+        fs::write(&path, &document).unwrap();
+        let read = path.clone();
+        let before = move |n| {
+            if n == 0 {
+                fs::remove_file(&read).unwrap();
+            }
+        };
+        let (loaded, listed) = load_on(4, &path, Box::new(before));
+        assert_eq!(loaded.unwrap().quarantined_records, 64);
+        // The parts' errors come in any order: some may have been read before the removal, and one
+        // may have its line and no text. An id ends in the statement's byte.
+        let wrong: Vec<_> = (listed.iter())
+            .map(|s| {
+                let (_, byte) = s.id.rsplit_once('.').unwrap();
+                let before = &document[..byte.parse::<usize>().unwrap()];
+                let line = before.matches('\n').count() as u64 + 1;
+                (line, s.line, s.text.as_deref())
+            })
+            .filter(|&(line, told, text)| {
+                let others = |text: &str| !text.contains(&format!("\"{line}\""));
+                told != 0 && told != line || text.is_some_and(others)
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        assert!(listed.iter().any(|s| s.line == 0));
+    }
+
+    /// Spec: docs/design/quarantine.md section 2: where the path of a file of N-Triples leads to
+    /// another one by the time the lines before a part are counted, the part's records have their
+    /// text, which is of the file read, and no line. A directory's link moves no time of the file.
+    #[cfg(unix)]
+    #[test]
+    fn a_line_counted_in_another_file_of_the_path_is_unknown() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let (read, other) = (dir.path().join("v1"), dir.path().join("v2"));
+        let current = dir.path().join("current");
+        let lines = (1..=8).map(|n| format!("<urn:a b> <urn:p> \"{n}\" .\n"));
+        let document = lines.collect::<String>();
+        // As long, with more lines.
+        for (to, text) in [(&read, &document), (&other, &"\n".repeat(document.len()))] {
+            fs::create_dir(to).unwrap();
+            fs::write(to.join("a.nt"), text).unwrap();
+        }
+        symlink(&read, &current).unwrap();
+        let path = current.join("a.nt");
+        let parts = nrese_rdf_io::RdfParser::from_format(RdfFormat::NTriples)
+            .recovering()
+            .split_file_for_parallel_parsing(&path, 2)
+            .unwrap();
+        assert_eq!(parts.len(), 2);
+        let quarantine = Quarantine::open(None, 0, &crate::StoreConfig::in_memory()).unwrap();
+        let file = LoadFile {
+            path,
+            format: RdfFormat::NTriples,
+            base: None,
+        };
+        let collector = quarantine.begin(vec![file], &GraphName::DefaultGraph, String::new());
+        for mut part in parts {
+            let opened = part.reader().unwrap().get_ref().get_ref().metadata();
+            let version = FileVersion::of(opened);
+            let Some(Err(nrese_rdf_io::RdfParseError::Syntax(error))) = part.next() else {
+                panic!("each line is a syntax error")
+            };
+            collector.add(0, version, &error).unwrap();
+            // Before the next part's first error.
+            fs::remove_file(&current).unwrap();
+            symlink(&other, &current).unwrap();
+        }
+        let kept = collector.commit(true).unwrap().examples;
+        let kept: Vec<_> = (kept.iter())
+            .map(|s| (s.text.as_deref().unwrap(), s.line))
+            .collect();
+        let [first, second] = kept[..] else {
+            panic!("one record a part: {kept:?}")
+        };
+        assert_eq!(first, ("<urn:a b> <urn:p> \"1\" .", 1));
+        assert!(document.lines().any(|line| line == second.0), "{second:?}");
+        assert_eq!(second.1, 0, "{second:?}");
+    }
+
+    /// Spec: docs/design/quarantine.md section 5: a listing, and the look for one record, hold
+    /// what they return: in a store in memory they copy no other record.
+    #[test]
+    fn a_listing_copies_only_what_it_returns() {
+        if !nrese_exec::measure::alone() {
+            return;
+        }
+        const RECORDS: usize = 64;
+        const TEXT: usize = 100_000;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.nt");
+        let line = format!("<urn:a b> <urn:p> \"{}\" .\n", "x".repeat(TEXT));
+        fs::write(&path, line.repeat(RECORDS)).unwrap();
+        let store = crate::StoreService::new(crate::StoreConfig::in_memory()).unwrap();
+        store
+            .bulk_load(&crate::BulkLoadRequest {
+                files: vec![path],
+                replace: false,
+                graph: crate::GraphTarget::DefaultGraph,
+                invalid: None,
+            })
+            .unwrap();
+        let last = QuarantineFilter {
+            offset: RECORDS - 1,
+            limit: Some(1),
+            ..QuarantineFilter::default()
+        };
+        let quarantine = store.quarantine();
+        let (listed, peak) = nrese_exec::measure::measure(|| quarantine.list(&last).unwrap());
+        assert_eq!(listed.len(), 1);
+        assert!(peak < 2 * TEXT, "a listing of one record held {peak} bytes");
+        let id = &listed[0].statement.id;
+        let (found, peak) = nrese_exec::measure::measure(|| quarantine.get(id).unwrap());
+        assert_eq!(found.as_ref(), listed.first());
+        assert!(peak < 2 * TEXT, "the look for one record held {peak} bytes");
     }
 
     /// A load of one invalid statement: it publishes nothing.

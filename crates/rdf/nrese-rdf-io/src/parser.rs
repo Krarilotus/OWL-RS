@@ -541,6 +541,15 @@ impl<R: Read> QuadParser<'_, R> {
     pub fn reached(&self) -> Option<u64> {
         self.inner.end()
     }
+
+    /// What N-Triples, N-Quads, Turtle or TriG is read from (other formats and slices: none).
+    pub fn reader(&self) -> Option<&R> {
+        match &self.inner {
+            Inner::Lines { lines, .. } => lines.reader(),
+            Inner::Turtle(parser) => parser.reader(),
+            _ => None,
+        }
+    }
 }
 
 /// Reports the statement handed out last, which was repaired. Like [`as_plain`] it stays out of
