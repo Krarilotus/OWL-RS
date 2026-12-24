@@ -214,6 +214,7 @@ STUBS = {
     "scripts/miri.sh": RECORD.format(name="miri"),
     "scripts/check-python-names.py": 'import os, sys\nopen(os.environ["CALLS"], "a")'
                                      '.write("python-names " + " ".join(sys.argv[1:]) + "\\n")\n',
+    "scripts/lib/over-release.sh": RECORD.format(name="over-release"),
     "scripts/lib/test-targets.py": 'import sys\nprint("-p " + sys.argv[2] + " --lib")\n',
     "scripts/lib/fuzz-targets.txt": "alpha:lib:random\nbeta:lib:random\n",
     "scripts/lib/gate-tools.txt": "cargo-deny 0.20.2\n",
@@ -233,6 +234,7 @@ STUBS = {
     "crates/nrese-server/Cargo.toml": '[package]\nname = "nrese-server"\n',
 }
 ALPHA = ["crates/alpha/src/lib.rs"]
+OVER_RELEASE = "counting programs over the release"
 
 
 @unittest.skipUnless(BASH, "the gate is a bash script")
@@ -292,7 +294,8 @@ class QuickTier(unittest.TestCase):
         # Spec (design §1), worked by hand for a change to alpha (beta depends on it, has the listed
         # explorer target): fmt, message strings; clippy on every target of the workspace, so a crate that no
         # longer compiles with this change is found (24 Dec 2026: two packages, each compiling alone, didn't
-        # together); all of alpha's tests, the W3C data there for them; nrese-server's generated views; one
+        # together), and the workspace's docs, whose links into alpha can break too; all of alpha's tests, the
+        # W3C data there for them; nrese-server's generated views; one
         # seed of alpha's random tests; beta's explorer target; the lock files and the test-only features,
         # though no Cargo file changed, and alpha compiled on its own, as push has them (the checklist's one
         # command, 22 Nov 2026: push's steps that run no test); the source scans (none listed here); the
@@ -300,11 +303,13 @@ class QuickTier(unittest.TestCase):
         # alone, Miri, the other suite contracts (none reads it).
         alone = "guarded check --locked -p alpha --lib --bins --tests"
         fallback = ["guarded clippy --locked --workspace --all-targets",
+                    "guarded doc --locked --workspace --no-deps",
                     "guarded none-there test --locked --no-fail-fast -p alpha --lib --bins --tests",
                     "guarded test --locked --no-fail-fast -p nrese-server --test it -- generated_views",
                     "guarded seed=SEED test --locked -q -p alpha --lib -- random",
                     "guarded test --locked -q -p beta --lib -- explore::", alone]
         nextest = ["guarded clippy --locked --workspace --all-targets",
+                   "guarded doc --locked --workspace --no-deps",
                    "guarded none-there nextest run --locked --no-fail-fast --no-tests=pass -p alpha",
                    "guarded nextest run --locked --no-fail-fast --no-tests=fail -p nrese-server "
                    "-E (binary_id(nrese-server::it)) & test(generated_views)",
@@ -312,7 +317,7 @@ class QuickTier(unittest.TestCase):
                    "guarded seed=SEED nextest run --locked --no-fail-fast -p alpha -E (binary_id(alpha) & test(random))",
                    "guarded nextest list --locked --message-format json -p beta",
                    "guarded nextest run --locked --no-fail-fast -p beta -E (binary_id(beta) & test(explore::))", alone]
-        steps = {"fmt", "message strings", "clippy", "W3C data", "test", "generated views", "seeds", "explorer",
+        steps = {"fmt", "message strings", "clippy", "docs", "W3C data", "test", "generated views", "seeds", "explorer",
                  "locks", "features", "crates alone", "source scans", "crate scan"}
         for has, want in (("", fallback), ("1", nextest)):
             with self.subTest(nextest=bool(has)):
@@ -329,7 +334,11 @@ class QuickTier(unittest.TestCase):
         # doc tests run where their files changed, as in push; a workspace-wide file with no crate found is no pass.
         for file, step in (("benches/nrese-bench-harness/src/main.rs", "clippy (bench harness)"),
                            ("apps/nrese-console/src/a.ts", "console dependencies"),
-                           ("crates/nrese-exec/src/region.rs", "doc tests (nrese-exec)")):
+                           ("crates/nrese-exec/src/region.rs", "doc tests (nrese-exec)"),
+                           ("crates/nrese-store/examples/perf_lab/views.rs", OVER_RELEASE),
+                           ("benches/count/src/main.rs", OVER_RELEASE), ("benches/count/Cargo.toml", OVER_RELEASE),
+                           ("benches/count/night.toml", OVER_RELEASE), ("rust-toolchain.toml", OVER_RELEASE),
+                           ("scripts/lib/over-release.sh", OVER_RELEASE)):
             for mode in ("quick", "push"):
                 with self.subTest(file=file, mode=mode):
                     _, steps, _, out = self.tier(mode, [file])
@@ -337,6 +346,24 @@ class QuickTier(unittest.TestCase):
         for mode in ("quick", "push"):
             code, steps, _, out = self.tier(mode, ["Cargo.lock"], METADATA_FAILS="1")
             self.assertEqual((code, steps), (2, {}), f"SPEC crates-told: {mode}\n{out}")
+
+    def test_only_the_counting_programs_own_files_have_them_checked_over_the_release(self):
+        # Spec (24 Dec 2026: the perf lab no longer built over v1.5.0, and only a count found it): the release's
+        # crates never change, so only the programs' own files can break that build, which costs a minute: no
+        # crate's sources, no other example, no page or report of the count. Where it fails, so does the tier.
+        for file in (*ALPHA, "crates/nrese-store/src/lib.rs", "crates/nrese-store/examples/restart.rs",
+                     "benches/count/README.md", "benches/count/report.py"):
+            for mode in ("quick", "push"):
+                with self.subTest(file=file, mode=mode):
+                    self.assertNotIn(OVER_RELEASE, self.tier(mode, [file])[1], "SPEC over-release-when")
+        path = self.repo / "scripts/lib/over-release.sh"
+        original = path.read_text()
+        path.write_text("exit 1\n", newline="\n")
+        try:
+            code, steps, _, out = self.tier("quick", ["benches/count/src/main.rs"])
+        finally:
+            path.write_text(original, newline="\n")
+        self.assertEqual((code, steps.get(OVER_RELEASE)), (1, 1), f"SPEC over-release-red\n{out}")
 
     def test_a_change_to_the_gates_own_files_gets_the_suite_contracts_as_in_push(self):
         # Spec (check.sh reached_contracts, one rule for both tiers): a change to the gate's own files
@@ -437,11 +464,12 @@ class QuickTier(unittest.TestCase):
                 self.assertEqual((code, steps), (2, {}), f"SPEC miri-by-range: an unreadable list ran the tier\n{out}")
 
     def test_a_failing_clippy_test_or_drift_step_fails_the_tier(self):
-        # Spec (design §8): a planted clippy finding, a planted failure of the changed crate's tests (its
-        # integration tests too: the call names every target) and a planted drift each fail the tier at that step;
+        # Spec (design §8): a planted clippy finding, a planted doc warning, a planted failure of the changed
+        # crate's tests (its integration tests too: the call names every target) and a planted drift each fail the tier at that step;
         # the drift tests run whatever changed, a document alone included. Controls: nothing planted, it
         # passes.
         cases = ((ALPHA, None, 0, "clippy"), (ALPHA, "clippy", 1, "clippy"),
+                 (ALPHA, "doc --locked --workspace --no-deps", 1, "docs"),
                  (ALPHA, None, 0, "test"), (ALPHA, "test --locked --no-fail-fast -p alpha --lib --bins --tests", 1, "test"),
                  (ALPHA, None, 0, "generated views"), (ALPHA, "generated_views", 1, "generated views"),
                  (["docs/a.md"], None, 0, "generated views"), (["docs/a.md"], "generated_views", 1, "generated views"))
