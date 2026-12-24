@@ -12,7 +12,7 @@ exec 3>&1
 # sed writes the log to its error output, which it doesn't hold back, and the counts into `counts`. It ends at the mark
 # behind CMD's last words, not at the pipe's end, which a process left behind may hold off. A stop is CMD's to answer.
 mark="tests-ran.sh $$: CMD has ended"
-counts=$({ trap : HUP INT TERM; "$@" 2>&1 3>&-; code=$?; echo "$mark"; exit $code; } \
+counts=$({ trap : HUP INT TERM; "$@" 2>&1 3>&-; code=$?; trap '' PIPE; echo "$mark" 2> /dev/null; exit $code; } \
   | (trap '' HUP INT TERM; LC_ALL=C exec sed -nE -e "/$mark\$/{s///;x;s/^/end/;x;/^\$/q}" -e 'w /dev/stderr' -e 's/\x1b\[[0-9;]*m//g' \
     -e 's/^test result: [A-Za-z]+\. ([0-9]+) passed; ([0-9]+) failed; ([0-9]+) ignored; [0-9]+ measured; ([0-9]+) filtered out(; finished in [0-9.]+s)?\r?$/\1 \2 \3 \4/p' \
     -e 's/^ +Summary \[ *[0-9.]+s\] ([0-9]+)(\/[0-9]+)? tests? run: .*, ([0-9]+) skipped\r?$/\1 0 0 \3/p' \
@@ -29,5 +29,6 @@ case "$ran:$allow:$left: $* " in
   0:*) said+=": none ran, so this run fails" ;;
   *) said+=", so this run fails" ;;
 esac
-echo "TESTS RUN: $said"
+trap '' PIPE  # a reader that has gone, here as at the mark, takes nothing from the exit
+echo "TESTS RUN: $said" 2> /dev/null
 exit $((code ? code : bad))

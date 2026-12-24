@@ -61,6 +61,15 @@ class TestsRan(unittest.TestCase):
             lines = run.stdout.read().splitlines()
         self.assertEqual((run.returncode, len(lines), lines[-2:]), (0, 45003, ["no end", "TESTS RUN: 1 (0 left out)"]), "SPEC a pause")
 
+    def test_a_reader_that_has_gone_leaves_the_commands_exit(self):
+        # Spec: the log's reader closes it, and the command writes nothing more: the caller still gets the command's own exit.
+        with subprocess.Popen([*RUN, "echo up; read -r; echo on; sleep 1; exit 75"], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, encoding="utf-8") as run:
+            self.assertEqual(run.stdout.readline(), "up\n")
+            run.stdout.close()
+            print(file=run.stdin, flush=True)
+        self.assertEqual(run.returncode, 75, "SPEC the command's exit")
+
     def test_no_script_or_workflow_runs_rust_tests_past_it(self):
         # Spec: they go through scripts/cargo-guarded.sh, which counts, or this script; a build alone runs none, an
         # echo may quote the call. benches/count/job.sh is still to change: then it goes from here.
