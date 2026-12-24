@@ -551,11 +551,30 @@ pub fn order(a: Option<&Term>, b: Option<&Term>) -> Ordering {
         {
             x.value().cmp(y.value())
         }
-        (Some(Term::Literal(x)), Some(Term::Literal(y))) => {
-            order_literals(&Value::of_literal(x), x, &Value::of_literal(y), y)
-        }
+        (Some(Term::Literal(x)), Some(Term::Literal(y))) => order_numbers(x, y)
+            .unwrap_or_else(|| order_literals(&Value::of_literal(x), x, &Value::of_literal(y), y)),
         _ => rank(a).cmp(&rank(b)),
     }
+}
+
+/// [`order_literals`] of two doubles, decimals or integers that differ in value, read without a
+/// [`Value`] of each. `None` for any other two, NaN and a text that is no such number among them.
+fn order_numbers(x: &Literal, y: &Literal) -> Option<Ordering> {
+    fn read<T: FromStr>(x: &Literal, y: &Literal) -> Option<(T, T)> {
+        let alike = x.datatype() == y.datatype();
+        alike.then(|| Some((x.value().parse().ok()?, y.value().parse().ok()?)))?
+    }
+    let datatype = x.datatype();
+    let order = if datatype == xsd::DOUBLE {
+        read::<Double>(x, y).and_then(|(x, y)| x.partial_cmp(&y))
+    } else if datatype == xsd::DECIMAL {
+        read::<Decimal>(x, y).map(|(x, y)| x.cmp(&y))
+    } else if datatype == xsd::INTEGER {
+        read::<Integer>(x, y).map(|(x, y)| x.cmp(&y))
+    } else {
+        None
+    };
+    order.filter(|order| order.is_ne())
 }
 
 /// [`order`] of equal inline integers is by datatype IRI: each datatype's rank among the
@@ -1076,6 +1095,27 @@ mod tests {
             typed("P31D", "dayTimeDuration"),
             typed("P1Y", "yearMonthDuration"),
             typed("abc", "unknownType"),
+            // Doubles, then decimals: equal values written differently, neighbours, no numbers.
+            typed("1.0", "double"),
+            typed("1.00", "double"),
+            typed("1e0", "double"),
+            typed("1.0000000000000002", "double"),
+            typed("0", "double"),
+            typed("-1", "double"),
+            typed("5e-324", "double"),
+            typed("abc", "double"),
+            typed("1.0", "decimal"),
+            typed("1.00", "decimal"),
+            typed("-0.0", "decimal"),
+            typed("-1", "decimal"),
+            // One double: two values 18 digits tell apart, and two that differ past them, read as one.
+            typed("1.000000000000000001", "decimal"),
+            typed("1.00000000000000000001", "decimal"),
+            typed("0.100000000000000001", "decimal"),
+            typed("9007199254740992.6", "decimal"),
+            typed("1e0", "decimal"),
+            typed(&format!("1{}", "0".repeat(40)), "decimal"),
+            typed(&format!("2{}", "0".repeat(40)), "decimal"),
             Literal::new_simple_literal("15").into(),
             Literal::new_simple_literal("2").into(),
             Literal::new_simple_literal("10").into(),

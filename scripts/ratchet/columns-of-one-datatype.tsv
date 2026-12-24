@@ -1,1 +1,1 @@
-large-file-lines	+13	native/value.rs holds the order of values, two texts among them, and what tells the datatypes of a column of integers apart
+large-file-lines	+33	native/value.rs holds the order of values, two texts and two numbers of one datatype among them, and what tells the datatypes of a column of integers apart
