@@ -56,6 +56,18 @@ class List(unittest.TestCase):
             night.listed("nrese-dl,nrese-none")
 
 
+class Job(unittest.TestCase):
+    def test_no_side_reads_a_file_that_is_written_for_the_other(self):
+        # The sides run at the same time, and a command writes its files when it is made.
+        row = {"query": "lookups/person", "subject": "u4711", "commits": ".ru", "data": "d", "sizes": (2, 4)}
+        with tempfile.TemporaryDirectory() as scratch:
+            work = Path(scratch)
+            (work / "d.ru").write_text("one\ntwo\n", encoding="utf-8")
+            before, after = (night.command("row", row, side, 2, {"d": work / "d"}, work) for side in night.SIDES)
+        for option in ("--commits", "--queries"):
+            self.assertNotEqual(before[before.index(option) + 1], after[after.index(option) + 1])
+
+
 class Report(unittest.TestCase):
     """A finished job of five rows. Every process costs 1,000,000 and each of its calls 1,000."""
 
