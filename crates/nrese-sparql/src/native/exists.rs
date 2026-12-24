@@ -232,7 +232,9 @@ fn walk_pattern(pattern: &GraphPattern, out: &mut Walk) {
         GraphPattern::Extend { inner, bindings } => {
             walk_pattern(inner, out);
             for (variable, expression) in bindings {
-                push(out, variable);
+                if !super::substitute::compares(variable) {
+                    push(out, variable);
+                }
                 walk_expression(expression, out);
             }
         }

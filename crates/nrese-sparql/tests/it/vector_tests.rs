@@ -8,7 +8,7 @@ use std::sync::Arc;
 use nrese_engine::vector::{DATATYPE, lexical};
 use nrese_engine::{Engine, EngineConfig};
 use nrese_rdf::{GraphName, Literal, NamedNode, Quad, Term};
-use nrese_sparql::{GraphAccess, QueryOptions, QueryResults, evaluate_query};
+use nrese_sparql::{GraphAccess, GraphPatterns, QueryOptions, QueryResults, evaluate_query};
 use nrese_sparql_syntax::SparqlParser;
 
 const EX: &str = "http://example.com/";
@@ -409,7 +409,10 @@ fn a_user_finds_only_vectors_of_graphs_it_may_read() {
     let restricted = QueryOptions {
         union_default_graph: true,
         access: Some(Arc::new(GraphAccess {
-            default_graph: true,
+            patterns: GraphPatterns {
+                default_graph: true,
+                ..GraphPatterns::default()
+            },
             ..GraphAccess::default()
         })),
         ..QueryOptions::default()

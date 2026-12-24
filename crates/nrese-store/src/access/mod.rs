@@ -34,7 +34,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use nrese_rdf::GraphName;
-use nrese_sparql::GraphAccess;
+use nrese_sparql::{GraphAccess, GraphPatterns};
 use serde::{Deserialize, Serialize};
 
 pub use control::{AccessControl, ChangeRecord, Grant, HISTORY_GRAPH, RightsCheck, STATE_GRAPH};
@@ -280,14 +280,16 @@ impl AccessView {
 
     /// Whether `graph` may be read.
     pub fn can_read(&self, graph: &GraphName) -> bool {
-        self.read.as_ref().is_none_or(|set| set.allows_graph(graph))
+        self.read
+            .as_ref()
+            .is_none_or(|set| set.patterns.allows_graph(graph))
     }
 
     /// Whether `graph` may be written.
     pub fn can_write(&self, graph: &GraphName) -> bool {
         self.write
             .as_ref()
-            .is_none_or(|set| set.allows_graph(graph))
+            .is_none_or(|set| set.patterns.allows_graph(graph))
     }
 
     /// Whether the requester sees the inferred statements.
@@ -427,42 +429,10 @@ fn valid_role_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= 256 && !name.chars().any(char::is_control)
 }
 
-/// Checks a graph entry: an IRI, or an IRI prefix ending in `*`.
-fn check_entry(entry: &str) -> Result<(), AccessError> {
-    let iri = entry.strip_suffix('*').unwrap_or(entry);
-    let bad = iri.is_empty()
-        || iri
-            .chars()
-            .any(|c| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '{' | '}' | '\\'))
-        || !iri.contains(':');
-    match bad {
-        true => Err(AccessError::Invalid(format!(
-            "'{entry}' is neither a graph IRI nor a prefix ending in '*'"
-        ))),
-        false => Ok(()),
-    }
-}
-
 /// Graph entries sorted, each once (as their statements are a set).
 fn normalise(entries: &mut Vec<String>) {
     entries.sort();
     entries.dedup();
-}
-
-/// Adds a graph entry to `set`.
-fn add(set: &mut GraphAccess, entry: &str) {
-    match entry.strip_suffix('*') {
-        Some(prefix) => set.prefixes.push(prefix.to_owned()),
-        None => set.graphs.push(entry.to_owned()),
-    }
-}
-
-/// Excludes a graph entry from `set`, whatever else it holds.
-fn exclude(set: &mut GraphAccess, entry: &str) {
-    match entry.strip_suffix('*') {
-        Some(prefix) => set.excluded_prefixes.push(prefix.to_owned()),
-        None => set.excluded.push(entry.to_owned()),
-    }
 }
 
 /// `text` with every byte outside the unreserved characters percent-encoded (for names in
@@ -652,21 +622,21 @@ impl AccessState {
         let (mut read, mut write) = (GraphAccess::default(), GraphAccess::default());
         for rule in &rules {
             for entry in rule.read.iter().chain(&rule.write) {
-                add(&mut read, entry);
+                read.patterns.include(entry);
             }
             for entry in &rule.write {
-                add(&mut write, entry);
+                write.patterns.include(entry);
             }
             for entry in &rule.deny {
-                exclude(&mut read, entry);
-                exclude(&mut write, entry);
+                read.patterns.exclude(entry);
+                write.patterns.exclude(entry);
             }
             match rule.default_graph {
                 DefaultGraphRight::None | DefaultGraphRight::Deny => {}
-                DefaultGraphRight::Read => read.default_graph = true,
+                DefaultGraphRight::Read => read.patterns.default_graph = true,
                 DefaultGraphRight::Write => {
-                    read.default_graph = true;
-                    write.default_graph = true;
+                    read.patterns.default_graph = true;
+                    write.patterns.default_graph = true;
                 }
             }
         }
@@ -678,9 +648,9 @@ impl AccessState {
                 .map(|workspace| workspace.graphs.as_slice())
                 .unwrap_or_default();
             for entry in std::iter::once(&prefix).chain(taken_in) {
-                add(&mut read, entry);
+                read.patterns.include(entry);
                 if *level >= Level::Editor {
-                    add(&mut write, entry);
+                    write.patterns.include(entry);
                 }
             }
         }
@@ -688,10 +658,10 @@ impl AccessState {
             .iter()
             .any(|rule| rule.default_graph == DefaultGraphRight::Deny)
         {
-            read.default_graph = false;
-            write.default_graph = false;
+            read.patterns.default_graph = false;
+            write.patterns.default_graph = false;
         }
-        read.inferred = read.default_graph && self.settings.inferred != Inferred::Hidden;
+        read.inferred = read.patterns.default_graph && self.settings.inferred != Inferred::Hidden;
         read.inferred_by_support = self.settings.inferred == Inferred::Supported;
         read.service = rules.iter().any(|rule| rule.service);
         AccessView {
@@ -780,7 +750,7 @@ impl AccessState {
                     )));
                 }
                 for entry in rule.read.iter().chain(&rule.write).chain(&rule.deny) {
-                    check_entry(entry)?;
+                    GraphPatterns::check(entry).map_err(AccessError::Invalid)?;
                 }
                 let summary = format!("role {} set", rule.name);
                 self.roles.insert(rule.name.clone(), rule);
@@ -869,7 +839,7 @@ impl AccessState {
                     only_admins("give workspaces graphs outside their own prefix")?;
                 }
                 for entry in graphs.iter().flatten() {
-                    check_entry(entry)?;
+                    GraphPatterns::check(entry).map_err(AccessError::Invalid)?;
                 }
                 let exists = self.workspaces.contains_key(&name);
                 let owns = match personal {
@@ -1002,7 +972,7 @@ impl AccessState {
                         )));
                     }
                     for entry in rule.read.iter().chain(&rule.write).chain(&rule.deny) {
-                        check_entry(entry)?;
+                        GraphPatterns::check(entry).map_err(AccessError::Invalid)?;
                     }
                 }
                 let summary = format!(

@@ -183,8 +183,11 @@ fn with_context(op: &str, writes: &str) -> String {
     };
     let writable = |graphs: Vec<String>, default_graph| {
         WriteScope::of(Some(std::sync::Arc::new(nrese_sparql::GraphAccess {
-            graphs,
-            default_graph,
+            patterns: nrese_sparql::GraphPatterns {
+                graphs,
+                default_graph,
+                ..nrese_sparql::GraphPatterns::default()
+            },
             ..nrese_sparql::GraphAccess::default()
         })))
     };

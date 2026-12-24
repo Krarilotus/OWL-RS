@@ -52,12 +52,7 @@ impl From<WriteError> for crate::StoreError {
 pub(crate) fn write(file: &Path, bytes: &[u8]) -> Result<(), WriteError> {
     let mut staged = file.as_os_str().to_owned();
     staged.push(STAGING);
-    write_staged(file, Path::new(&staged), bytes)
-}
-
-/// [`write`], staged at `staged` (beside `file`): for a file whose name plus [`STAGING`] can be
-/// another's final name (a removal's mark, `crate::removal`).
-pub(crate) fn write_staged(file: &Path, staged: &Path, bytes: &[u8]) -> Result<(), WriteError> {
+    let staged = Path::new(&staged);
     let dir = file.parent().unwrap_or_else(|| Path::new("."));
     name(dir).map_err(|error| WriteError {
         error,
@@ -121,7 +116,7 @@ pub(crate) fn sync(dir: &Path) -> std::io::Result<()> {
 /// there. A store's open that finds its directory leaves exactly these to the first durable
 /// write (the engine's own writes sync them through it); a metadata write is one, and the
 /// catalogue's directory has no engine at all, so this names them itself.
-fn name(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn name(dir: &Path) -> std::io::Result<()> {
     #[cfg(test)]
     if tests::FAIL_NAMING_OF.with_borrow(|failing| failing.as_deref() == Some(dir)) {
         return Err(std::io::Error::other(format!(

@@ -60,6 +60,7 @@ mod repairs;
 pub mod running;
 mod runtime;
 pub mod scope;
+mod scopes;
 pub mod service;
 #[allow(
     dead_code,

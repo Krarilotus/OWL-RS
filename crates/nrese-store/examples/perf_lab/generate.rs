@@ -145,7 +145,10 @@ pub fn main(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "layered" => layered(&params, &mut rng, &mut nt, &commits)?,
         "entities" => entities(&params, &mut rng, &mut nt, false)?,
         "entities-turtle" => entities(&params, &mut rng, &mut nt, true)?,
-        "churn" => churn(&params, &mut nt, &commits)?,
+        "churn" => {
+            gate_shapes(&params, out)?;
+            churn(&params, &mut nt, &commits)?
+        }
         "ql-memberships" => ql_memberships(&params, &mut nt, &commits)?,
         "batches" => batches(&params, &mut nt, &commits)?,
         "geo" => geo(&params, &mut rng, &mut nt)?,
@@ -781,7 +784,8 @@ fn ql_memberships(p: &Params, nt: &mut Nt, commits: &str) -> std::io::Result<Exp
 /// holds what it held before, so the closure must too. `schema=N`: N more classes in a
 /// tree of fan 8 under `Person`, which no commit touches; `delete=0`: the adding commits
 /// only; `links=1`: each commit is one statement, a new person's membership of one of 50 clubs,
-/// each with a founder in the data, so that none is ever empty; no statement mentions club 50.
+/// each with a founder in the data, so that none is ever empty; no statement mentions club 50;
+/// `hubs=1`: three groups of 100, 10,000 and 150,000 of the students, none in two of them.
 fn churn(p: &Params, nt: &mut Nt, commits: &str) -> std::io::Result<Expect> {
     let (people, changes) = (p.get("people", 200_000), p.get("changes", 1000));
     let sub = rdfs("subClassOf");
@@ -825,6 +829,17 @@ fn churn(p: &Params, nt: &mut Nt, commits: &str) -> std::io::Result<Expect> {
         nt.t(&x, &rdf("type"), &ex("GraduateStudent"))?;
         nt.t(&x, &ex("advisor"), &ex(format!("prof{}", i % 500)))?;
         nt.t(&x, &ex("memberOf"), &ex(format!("dept{}", i % 50)))?;
+    }
+    if p.get("hubs", 0) == 1 {
+        if people < 200_000 {
+            return Err(std::io::Error::other("hubs=1 needs 200,000 people"));
+        }
+        for (size, first) in [(100, 0), (10_000, 1_000), (150_000, 50_000)] {
+            for i in first..first + size {
+                let hub = ex(format!("hub{size}"));
+                nt.t(&ex(format!("s{i}")), &ex("memberOf"), &hub)?;
+            }
+        }
     }
     let mut out = BufWriter::new(File::create(commits)?);
     let links = p.get("links", 0) == 1;
@@ -890,6 +905,42 @@ fn churn(p: &Params, nt: &mut Nt, commits: &str) -> std::io::Result<Expect> {
         json!(changes + deletes + p.get("existing", 0)),
     );
     Ok(e)
+}
+
+/// `churn active=N inactive=M`: shapes for the cases that commit to them. Each file has the shape
+/// S0 on the graduate students: one advisor, a membership, at most three nicknames. Beside it
+/// `OUT.active.ttl` has N - 1 more on classes without instances, `OUT.inactive.ttl` M more on the
+/// same students, switched off.
+fn gate_shapes(p: &Params, out: &str) -> std::io::Result<()> {
+    for (name, more) in [
+        ("active", p.get("active", 0).saturating_sub(1)),
+        ("inactive", p.get("inactive", 0)),
+    ] {
+        if more == 0 {
+            continue;
+        }
+        let mut file = BufWriter::new(File::create(format!("{out}.{name}.ttl"))?);
+        writeln!(
+            file,
+            "PREFIX sh: <http://www.w3.org/ns/shacl#>\nPREFIX e: <{EX}>"
+        )?;
+        for i in 0..=more {
+            let (class, off) = match (i, name) {
+                (0, _) => ("GraduateStudent".to_owned(), ""),
+                (_, "active") => (format!("Unused{i}"), ""),
+                _ => ("GraduateStudent".to_owned(), "sh:deactivated true ; "),
+            };
+            writeln!(
+                file,
+                "<{EX}shapes#S{i}> a sh:NodeShape ; sh:targetClass e:{class} ; {off}sh:property \
+                 [ sh:path e:advisor ; sh:minCount 1 ; sh:maxCount 1 ; sh:nodeKind sh:IRI ] , \
+                 [ sh:path e:memberOf ; sh:minCount 1 ; sh:nodeKind sh:IRI ] , \
+                 [ sh:path e:nick ; sh:maxCount 3 ; sh:datatype <{XSD}string> ] ."
+            )?;
+        }
+        file.flush()?;
+    }
+    Ok(())
 }
 
 /// Points with WKT geometries in [0, 100)², none on a query square's edge; the expected
@@ -1955,6 +2006,86 @@ mod churn_tests {
         let params = [("people", "60"), ("changes", "5"), ("links", "1")];
         let tail = [&params[..], &[("existing", "3")]].concat();
         assert!(made("tail", &tail).0.is_err());
+    }
+}
+
+/// `churn hubs=1`'s groups, counted in the file it writes.
+#[cfg(test)]
+mod hubs_tests {
+    /// Spec: the hubs have 100, 10,000 and 150,000 members and share none, and the students that
+    /// the cases' commits add to them are in none. Fewer people than the hubs need are refused.
+    #[test]
+    fn each_hub_has_its_members_and_the_joining_students_are_in_none() {
+        let path = std::env::temp_dir().join(format!("nrese-hubs-{}.nt", std::process::id()));
+        let path = path.to_string_lossy().into_owned();
+        let written = |people: &str| {
+            let args = ["churn", &path, people, "changes=0", "hubs=1"].map(str::to_owned);
+            let done = super::main(&args).is_ok();
+            let data = std::fs::read_to_string(&path).unwrap_or_default();
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(format!("{path}.commits.ru"));
+            done.then_some(data)
+        };
+        let data = written("people=200000").expect("written");
+        let mut members = std::collections::HashSet::new();
+        for hub in [100, 10_000, 150_000] {
+            let end = format!("memberOf> <{}hub{hub}> .", super::EX);
+            let joined = data.lines().filter(|line| line.ends_with(&end));
+            let joined: Vec<_> = joined.map(|line| line.split(' ').next()).collect();
+            assert_eq!(joined.len(), hub);
+            assert!(joined.into_iter().all(|student| members.insert(student)));
+        }
+        for i in 20_000..20_020 {
+            assert!(!members.contains(&Some(super::ex(format!("s{i}")).as_str())));
+        }
+        assert!(written("people=199999").is_none());
+    }
+}
+
+/// The shapes `churn` writes for the cases that commit to them.
+#[cfg(test)]
+mod gate_shapes_tests {
+    /// Spec: one active shape is on people of the data in either file. Beside it stand `active` - 1
+    /// active ones that check nothing, or `inactive` ones on the same people, switched off. Without
+    /// the parameters no such file is written, and the data is the same.
+    #[test]
+    fn one_shape_checks_people_and_the_others_are_idle_or_switched_off() {
+        let path =
+            std::env::temp_dir().join(format!("nrese-gate-shapes-{}.nt", std::process::id()));
+        let path = path.to_string_lossy().into_owned();
+        let written = |more: &[&str]| {
+            let args = ["churn", &path, "people=3", "changes=0"];
+            let args: Vec<String> = args.iter().chain(more).map(|&a| a.to_owned()).collect();
+            super::main(&args).expect("written");
+            ["", ".active.ttl", ".inactive.ttl", ".commits.ru"].map(|end| {
+                let text = std::fs::read_to_string(format!("{path}{end}")).ok();
+                let _ = std::fs::remove_file(format!("{path}{end}"));
+                text
+            })
+        };
+        let [plain, none, neither, _] = written(&[]);
+        assert_eq!((none, neither), (None, None));
+        let [data, active, inactive, _] = written(&["active=4", "inactive=5"]);
+        assert_eq!(data, plain);
+        let checks = |shapes: Option<String>| {
+            let shapes = shapes.expect("the shapes written");
+            let shapes = shapes
+                .lines()
+                .filter(|line| line.contains("a sh:NodeShape"));
+            let mut kinds = [0; 3];
+            for shape in shapes {
+                let on_people = shape.contains("sh:targetClass e:GraduateStudent ");
+                let kind = match (on_people, shape.contains("sh:deactivated true")) {
+                    (true, false) => 0,
+                    (false, false) => 1,
+                    (_, true) => 2,
+                };
+                kinds[kind] += 1;
+            }
+            kinds
+        };
+        assert_eq!(checks(active), [1, 3, 0]);
+        assert_eq!(checks(inactive), [1, 0, 5]);
     }
 }
 

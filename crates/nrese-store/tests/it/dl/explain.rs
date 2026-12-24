@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use nrese_rdf::{NamedNode, TermRef};
 use nrese_rdf_io::{RdfFormat, RdfParser};
-use nrese_sparql::GraphAccess;
+use nrese_sparql::{GraphAccess, GraphPatterns};
 use nrese_store::{DatasetBackupFormat, DlConfig, MutationError, ReadScope, StoreError};
 
 use super::{insert, pipeline, pipeline_with};
@@ -89,7 +89,10 @@ fn a_dl_answer_is_explained_by_a_minimal_set_of_axioms() {
     // DL answers, and so their explanations, are for readers of every graph only: the
     // others are refused.
     let restricted = ReadScope::Graphs(Arc::new(GraphAccess {
-        default_graph: true,
+        patterns: GraphPatterns {
+            default_graph: true,
+            ..GraphPatterns::default()
+        },
         inferred: true,
         ..GraphAccess::default()
     }));
@@ -155,7 +158,10 @@ fn graphs_explained(data: &str) -> Vec<Vec<(Option<String>, Vec<String>)>> {
     ];
     // Only a reader of every graph gets an explanation; a reader of some is refused.
     let some = ReadScope::Graphs(Arc::new(GraphAccess {
-        default_graph: true,
+        patterns: GraphPatterns {
+            default_graph: true,
+            ..GraphPatterns::default()
+        },
         inferred: true,
         ..GraphAccess::default()
     }));

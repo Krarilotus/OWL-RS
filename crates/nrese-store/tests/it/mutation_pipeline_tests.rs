@@ -208,7 +208,7 @@ fn owl2_rl_rejects_inconsistent_commits() {
 /// reads everything sees them all.
 #[test]
 fn an_rl_rejection_shows_no_premise_of_a_graph_the_committer_cannot_read() {
-    use nrese_sparql::GraphAccess;
+    use nrese_sparql::{GraphAccess, GraphPatterns};
     use nrese_store::{ReadScope, Requester, WriteScope};
     let setup = format!(
         "GRAPH <{EX}secret> {{ <{EX}A> <http://www.w3.org/2002/07/owl#disjointWith> <{EX}B> .
@@ -217,7 +217,10 @@ fn an_rl_rejection_shows_no_premise_of_a_graph_the_committer_cannot_read() {
     );
     let conflicting = format!("GRAPH <{EX}open> {{ <{EX}x> a <{EX}C> }}");
     let access = Arc::new(GraphAccess {
-        graphs: vec![format!("{EX}open")],
+        patterns: GraphPatterns {
+            graphs: vec![format!("{EX}open")],
+            ..GraphPatterns::default()
+        },
         ..GraphAccess::default()
     });
     let committers = [
@@ -2191,8 +2194,11 @@ fn aliased_cell() -> MutationPipeline {
 /// A reader of the default graph and `graphs`, inferences by support.
 fn by_support(graphs: Vec<String>) -> nrese_store::ReadScope {
     nrese_store::ReadScope::Graphs(Arc::new(nrese_sparql::GraphAccess {
-        graphs,
-        default_graph: true,
+        patterns: nrese_sparql::GraphPatterns {
+            graphs,
+            default_graph: true,
+            ..nrese_sparql::GraphPatterns::default()
+        },
         inferred: true,
         inferred_by_support: true,
         ..nrese_sparql::GraphAccess::default()
@@ -2267,7 +2273,10 @@ fn aliased_key_with_hidden_aliases(representatives: bool) -> MutationPipeline {
 /// own over any store with a named graph), printed.
 fn restricted_read(store: &StoreService, ask: &str) {
     let reader = nrese_store::ReadScope::Graphs(Arc::new(nrese_sparql::GraphAccess {
-        default_graph: true,
+        patterns: nrese_sparql::GraphPatterns {
+            default_graph: true,
+            ..nrese_sparql::GraphPatterns::default()
+        },
         inferred: true,
         inferred_by_support: true,
         ..nrese_sparql::GraphAccess::default()

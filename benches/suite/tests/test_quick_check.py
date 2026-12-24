@@ -24,7 +24,7 @@ import test_push_gate as fixture  # the push gate's scratch repository and fleet
 
 READS = (".githooks/pre-push", "benches/suite/suitekit/__init__.py", "benches/suite/suitekit/lock.py",
          "benches/suite/tests/test_push_gate.py", "rust-toolchain.toml", "scripts/cargo-guarded.sh",
-         "scripts/check.sh", "scripts/lib/*", "scripts/ratchet.py")
+         "scripts/check.sh", "scripts/lib/*", "scripts/ratchet.py", "scripts/tests-ran.sh")
 
 ROOT = fixture.ROOT
 BASH = fixture.BASH
@@ -145,14 +145,16 @@ class QuickOnTheFleet(fixture.Repo):
 # A workspace of alpha, beta depending on alpha, gamma nested under crates/rdf/, and nrese-server (the
 # generated views' crate); alpha and gamma have probes. HAS_NEXTEST says whether cargo-nextest is there;
 # TREE_FAILS makes cargo tree fail (1: for every crate, else for the one it names); a build admission call
-# holding FAIL fails, one holding EMPTY selects no test (nextest then fails, 4, unless told
-# --no-tests=pass; cargo test passes, 0 passed), as does one ending in EMPTY_AT_END. nextest's list: alpha's random_walk, ignored under
+# holding FAIL fails, one holding EMPTY selects no test (it fails, 4, unless told to pass:
+# scripts/tests-ran.sh), as does one ending in EMPTY_AT_END. nextest's list: alpha's random_walk, ignored under
 # IGNORED; beta's random_walk and explore::walk.
 CARGO = """#!/bin/sh
 echo "cargo $*" >> "$CALLS"
 case "$1" in
   metadata) echo '{"packages":[{"name":"alpha"},{"name":"beta"},{"name":"gamma"},{"name":"nrese-server"}]}' ;;
+  test) echo "test result: ok. ${RAN:-1} passed; 0 failed; 0 ignored; 0 measured; ${LEFT:-0} filtered out; finished in 0.00s" ;;
   nextest) [ -n "${HAS_NEXTEST:-}" ] || exit 1
+    [ "$2" != run ] || echo "     Summary [   0.001s] ${RAN:-1} tests run: ${RAN:-1} passed, ${LEFT:-0} skipped"
     # NEXTEST_SWITCH_AFTER_LIST: 1, the version is another once a list's inventory was taken; 0, never.
     if [ -n "${NEXTEST_SWITCH_AFTER_LIST:-}" ] && [ "$2" = --version ]; then
       if [ "$NEXTEST_SWITCH_AFTER_LIST" = 1 ] && grep -q '^guarded nextest list' "$CALLS"; then echo "cargo-nextest 0.0.1"
@@ -176,7 +178,7 @@ esac
 exit 0
 """
 GUARDED = """#!/bin/sh
-echo "guarded${NRESE_FUZZ_SEED:+ seed=$NRESE_FUZZ_SEED} $*" >> "$CALLS"
+echo "guarded${NRESE_FUZZ_SEED:+ seed=$NRESE_FUZZ_SEED}${NRESE_NO_TESTS:+ $NRESE_NO_TESTS} $*" >> "$CALLS"
 case "$*" in *"${FAIL:-no failure planted}"*) exit 1 ;; esac
 case "$*" in
   "nextest list"*)
@@ -187,8 +189,8 @@ case "$*" in
     printf '{"rust-suites":{"alpha":{"testcases":{"random_walk":%s}},"beta":{"testcases":{"random_walk":%s,"explore::walk":%s}}}}\\n' \\
       "$alpha" "$runs" "$runs" ;;
   *"${EMPTY:-no empty selection}"*|*"${EMPTY_AT_END:-no empty selection}")
-    case "$*" in nextest*--no-tests=pass*) ;; nextest*) exit 4 ;; *) echo "test result: ok. 0 passed; 0 failed" ;; esac ;;
-  test*) echo "test result: ok. 1 passed; 0 failed" ;;
+    case "$NRESE_NO_TESTS $*" in none-there*|*--no-tests=pass*) ;; *) exit 4 ;; esac ;;
+  test*|"nextest run"*) echo "TESTS RUN: 5 (2 left out)" ;;
 esac
 exit 0
 """
@@ -291,13 +293,13 @@ class QuickTier(unittest.TestCase):
         # alone, the W3C data, Miri, the other suite contracts (none reads it).
         alone = "guarded check --locked -p alpha --lib --bins --tests"
         fallback = ["guarded clippy --locked -p alpha --all-targets",
-                    "guarded test --locked --no-fail-fast -p alpha --lib",
+                    "guarded none-there test --locked --no-fail-fast -p alpha --lib",
                     "guarded test --locked --no-fail-fast -p alpha --test it -- probes::",
                     "guarded test --locked --no-fail-fast -p nrese-server --test it -- generated_views",
                     "guarded seed=SEED test --locked -q -p alpha --lib -- random",
                     "guarded test --locked -q -p beta --lib -- explore::", alone]
         nextest = ["guarded clippy --locked -p alpha --all-targets",
-                   "guarded nextest run --locked --no-fail-fast --no-tests=pass -p alpha --lib",
+                   "guarded none-there nextest run --locked --no-fail-fast --no-tests=pass -p alpha --lib",
                    "guarded nextest run --locked --no-fail-fast --no-tests=pass -p alpha -E (binary_id(alpha::it)) "
                    "& test(probes::)",
                    "guarded nextest run --locked --no-fail-fast --no-tests=fail -p nrese-server "
@@ -315,6 +317,7 @@ class QuickTier(unittest.TestCase):
                 self.assertEqual([re.sub(r"seed=\d+", "seed=SEED", c) for c in calls], want,
                                  f"SPEC quick-steps: the build admission's calls\n{out}")
                 self.assertEqual(set(got), steps, f"SPEC quick-steps: the summary\n{out}")
+                self.assertRegex(out, r"(?ms)^=== seeds$.*^NRESE_FUZZ_SEED=\d+ TESTS RUN: 5 \(2 left out\)$.*^=== explorer$\n^TESTS RUN: 5 \(2")
 
     def test_a_change_to_the_gates_own_files_gets_the_suite_contracts_as_in_push(self):
         # Spec (check.sh reached_contracts, one rule for both tiers): a change to the gate's own files
@@ -441,17 +444,30 @@ class QuickTier(unittest.TestCase):
 
     def test_no_unit_tests_or_probes_pass_and_no_drift_test_fails_under_both_runners(self):
         # Spec (review r1, 3): a changed crate with no unit tests, or a probes module with none, passes
-        # those steps; the generated views' test gone fails its step; the same under nextest and cargo test.
+        # those steps (the probes under nextest, which the tier's job requires); the generated views' test gone fails its step.
         # The unit tests' run ends in `-p alpha --lib`; the seeds step's fallback run of alpha's lib goes on
         # (`-- random`), and its own empty run fails that step (test_a_line_selecting_no_test_that_runs...).
-        cases = (({"EMPTY_AT_END": "-p alpha --lib"}, 0, "unit tests"), ({"EMPTY": "probes::"}, 0, "probes"),
+        cases = (({"EMPTY_AT_END": "-p alpha --lib"}, 0, "unit tests"), ({"EMPTY": "probes::"}, None, "probes"),
                  ({"EMPTY": "generated_views"}, 1, "generated views"))
         for has in ("", "1"):
             for empty, want, step in cases:
                 with self.subTest(nextest=bool(has), empty=empty):
+                    want = want if want is not None else int(not has)
                     code, steps, _, out = self.tier("quick", ALPHA, HAS_NEXTEST=has, **empty)
                     self.assertEqual((code, step in steps, steps.get(step) == 0), (want, True, want == 0),
                                      f"SPEC quick-empty\n{out}")
+
+    def test_push_with_the_real_guard_and_count_passes_without_a_test_only_where_there_is_none(self):
+        # Spec: check.sh, cargo-guarded.sh and tests-ran.sh together, cargo alone a stand-in that runs RAN tests and
+        # leaves LEFT out: a changed crate without tests passes and says so; tests a selection missed fail the step.
+        with tempfile.TemporaryDirectory(prefix="nrese-quick-real-") as temp:
+            self.repo = Path(shutil.copytree(self.repo, Path(temp) / "repo"))
+            for rel in ("cargo-guarded.sh", "tests-ran.sh", "lib/disk.sh", "lib/target-cpu.sh", "lib/memory-cap.ps1"):
+                shutil.copy(ROOT / "scripts" / rel, self.repo / "scripts" / rel)
+            env = {"HOME": temp, "CARGO_TARGET_DIR": f"{temp}/target", "FLEET_SLICE": "1", "NRESE_MEMORY_CAP_GB": "0", "NRESE_MIN_FREE_GB": "0"}
+            for has, ran, left, want in (("1", 0, 0, 0), ("1", 0, 9, 4), ("", 0, 9, 4), ("", 2, 9, 0)):
+                _, steps, _, out = self.tier("push", ALPHA, HAS_NEXTEST=has, RAN=str(ran), LEFT=str(left), **env)
+                self.assertEqual((steps["test"], f"TESTS RUN: {ran} ({left} left out)" in out), (want, True), f"SPEC joined\n{out}")
 
     def test_a_line_selecting_no_test_that_runs_fails_its_step_before_any_seed(self):
         # Spec (Sol's review of 2 Dec 2026, B2): a line on an ignored test (by nextest's inventory) or one
@@ -606,26 +622,6 @@ class QuickTier(unittest.TestCase):
                         ran = [c for c in calls if c.startswith("guarded nextest run") and "explore::walk" in c]
                         self.assertEqual((code, len(ran)), (want, 1 - int(switch)),
                                          f"SPEC the required version or no verdict\n{out}\n{calls}")
-        finally:
-            path.write_text(original, newline="\n")
-
-    def test_a_count_that_cannot_be_read_fails_as_none(self):
-        # Spec (review of 20 Dec 2026, round 3, W2): under cargo test each line passes only on a count of the
-        # tests it ran that was read and is above zero. Where the count can't be read (BASH_ENV breaks the
-        # runner's awk), every line fails as having run none, the second planted to run none as well.
-        path = self.repo / "scripts/lib/source-scans.txt"
-        original = path.read_text()
-        fault = self.root / "awk-breaks.sh"
-        fault.write_text('awk() {\n  [ "${FUNCNAME[1]}" != listed_targets ] || return 2\n  command awk "$@"\n}\n',
-                         newline="\n")
-        path.write_text("beta:lib:explore::walk\nbeta:lib:random_walk\n", newline="\n")
-        try:
-            for mode in ("push", "quick"):
-                for planted in ({}, {"BASH_ENV": fault.as_posix()}):
-                    with self.subTest(mode=mode, awk_breaks=bool(planted)):
-                        code, steps, calls, out = self.tier(mode, ["docs/a.md"], EMPTY_AT_END="random_walk", **planted)
-                        self.assertEqual((code, steps.get("source scans", 0) != 0), (1, True),
-                                         f"SPEC a line that ran none, or whose count is unread, fails\n{out}\n{calls}")
         finally:
             path.write_text(original, newline="\n")
 

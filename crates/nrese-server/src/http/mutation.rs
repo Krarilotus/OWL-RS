@@ -28,10 +28,10 @@ pub async fn run(
     let policy = state.policy();
     let requester = access.requester();
     let gate = pipeline.store().config().shacl_gate;
-    let reads_shapes = requester
-        .read
-        .access()
-        .is_none_or(|read| read.allows(&pipeline.store().config().shapes_graph));
+    let reads_shapes = requester.read.access().is_none_or(|read| {
+        read.patterns
+            .allows(&pipeline.store().config().shapes_graph)
+    });
     let ticket = MutationTicket::checking(access.rights.clone());
     let answer = super::effect::run(
         ticket.clone(),
