@@ -12,8 +12,9 @@ use nrese_engine::{
 };
 use nrese_rdf::{GraphName, Literal, Quad};
 use nrese_sparql::{
-    CachedOutput, GraphAccess, PinRequest, PinnedResult, QueryEvaluationError, QueryOptions,
-    ReadView, ResultCache, ResultCacheStats, cached_output, evaluate_query, explain_query,
+    CachedOutput, GraphAccess, GraphPatterns, PinRequest, PinnedResult, QueryEvaluationError,
+    QueryOptions, ReadView, ResultCache, ResultCacheStats, cached_output, evaluate_query,
+    explain_query,
 };
 use nrese_sparql_syntax::SparqlParser;
 
@@ -361,8 +362,11 @@ fn two_readers_access_over_one_snapshot_keep_their_own_answers_in_both_orders() 
     let snapshot = engine.snapshot();
     let restricted = |cache: Option<&Arc<ResultCache>>| QueryOptions {
         access: Some(Arc::new(GraphAccess {
-            prefixes: vec![format!("{EX}g/a/")],
-            default_graph: true,
+            patterns: GraphPatterns {
+                prefixes: vec![format!("{EX}g/a/")],
+                default_graph: true,
+                ..GraphPatterns::default()
+            },
             ..GraphAccess::default()
         })),
         result_cache: cache.map(Arc::clone),

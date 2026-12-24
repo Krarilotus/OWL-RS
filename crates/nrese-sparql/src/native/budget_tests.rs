@@ -950,6 +950,50 @@ fn a_limit_over_several_patterns_leaves_nothing_charged() {
     );
 }
 
+/// Spec: a query that has room for its evaluation answers, whatever room the key of its part in
+/// the result cache would take beside it: the request doesn't hold that key. Its pattern holds a
+/// literal of 200,000 bytes, and the scan takes 65,536 bytes for a chunk of its rows. So also as
+/// the first read of a transaction's pending state, which has a cache of its own.
+#[test]
+fn the_key_of_a_part_takes_no_room_from_its_evaluation() {
+    const LONG: usize = 200_000;
+    let engine = default_store((0..10).map(|i| (format!("s{i}"), "p".to_owned(), format!("o{i}"))));
+    let snapshot = engine.snapshot();
+    let filter = format!("?s <urn:p> ?o FILTER(?o != \"{}\")", "x".repeat(LONG));
+    let mut refused = Vec::new();
+    for form in [
+        format!("ASK {{ {filter} }}"),
+        format!("SELECT * {{ {filter} }} LIMIT 1"),
+    ] {
+        let query = SparqlParser::new().parse_query(&form).unwrap();
+        for (at, spare) in (0..64).step_by(8).chain((0..64).step_by(8)).enumerate() {
+            // Each second time over, a version nobody has read yet.
+            let pending = (at >= 8).then(|| {
+                let mut tx = engine.transaction();
+                let (s, p, o) = (node(&format!("t{at}")), node("p"), node("o"));
+                tx.insert(Quad::new(s, p, o, GraphName::DefaultGraph).as_ref());
+                tx.pending_snapshot()
+            });
+            let snapshot = pending.as_ref().unwrap_or(&snapshot);
+            let limit = own_bytes(snapshot) + 2 * LONG + (spare << 10);
+            let mut options = QueryOptions {
+                result_cache: Some(Arc::new(crate::ResultCache::new(1 << 26))),
+                ..QueryOptions::default()
+            };
+            options.resources.memory = Envelope::new(Some(limit), None);
+            if let Err(error) = crate::evaluate_query(snapshot, &query, &options) {
+                let state = if at < 8 { "published" } else { "pending" };
+                refused.push(format!(
+                    "{}, {state}, {spare} KiB spare: {error}",
+                    &form[..6]
+                ));
+            }
+            assert!(!options.resources.memory.refused(), "{spare} KiB spare");
+        }
+    }
+    assert!(refused.is_empty(), "{refused:#?}");
+}
+
 /// Spec: a cross product below a GROUP BY is grouped in chunks, within memory that has no room for
 /// the product. Two runs of BINDs that each compare a pre-bound variable's value share no variable
 /// by that, whether they label a blank node or not: 300 groups of 300, by chunks of 1,000 rows.
