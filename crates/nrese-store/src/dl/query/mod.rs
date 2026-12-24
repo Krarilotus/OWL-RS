@@ -671,8 +671,9 @@ const ONLY: &str = "OWL 2 DL may not entail what the OWL 2 RL rules found here, 
 /// Why L may hold what OWL 2 DL doesn't entail, where it may: theorem PR1 of OWL 2
 /// Profiles, by which L's statements are entailed, needs no annotation-property axioms (OWL
 /// 2 DL gives them no meaning for the terms annotated; the rules use them) and no punning,
-/// of which only an equality reaching a class or property name, or a blank node that
-/// describes one, reads otherwise (OWL 2 DL equates the individuals only). Off the RL route
+/// of which only an equality reaching the name of a class, a datatype or a property (OWL's
+/// own too), or a blank node that describes one, reads otherwise (OWL 2 DL equates the
+/// individuals only). Off the RL route
 /// only, which both leave (`routed_to_rules` needs neither): what the store's indexes
 /// decide ([`by_index`]), else one read of the ontology `at` ([`ontology_at`], a pending
 /// one's of its own), whose refusal leaves it unknown. First [`left_out`], as recorded
@@ -884,7 +885,7 @@ fn by_ontology_within(
     equal: bool,
     stop: &dyn Fn() -> bool,
 ) -> Option<Option<String>> {
-    use nrese_owl::{Vocabulary, vocab::DATA_IRIS};
+    use nrese_owl::{BUILTIN_ANNOTATIONS, Vocabulary, vocab::DATA_IRIS};
     if let Some(why) = left_out(ontology, &consistency::nameless) {
         return Some(Some(why));
     }
@@ -915,17 +916,20 @@ fn by_ontology_within(
         }
     }
     // Every name, an annotation's, the header's and OWL 2's own too: the rules alone may call
-    // one an individual, and copy what is said with it.
+    // one an individual, and copy what the data or the rules themselves say with it.
     let names = nrese_owl::profile::signature_within(ontology, &mut poll).ok()?;
     let own = (Vocabulary::IRIS.iter().map(|&(_, iri)| iri))
         .chain(DATA_IRIS.iter().copied())
+        .chain(BUILTIN_ANNOTATIONS)
         .chain(["http://www.w3.org/2002/07/owl#versionIRI"]);
     let own = own.filter_map(|iri| snapshot.lookup(NamedNodeRef::new_unchecked(iri).into()));
     let names = (names.names.into_iter().chain(names.datatypes))
+        .chain(ontology.data.iris.keys().copied())
         .chain(ontology.annotation_uses.iter().copied())
         .chain(own.map(TermId::raw));
     let mut names: Vec<u64> = poll.collect(names).ok()?;
     poll.sort(&mut names).ok()?;
+    names.dedup();
     for name in names {
         poll.tick(1).ok()?;
         if equated(TermId::from_raw(name)) {
