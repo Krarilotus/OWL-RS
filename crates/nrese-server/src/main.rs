@@ -275,6 +275,7 @@ async fn run() -> Result<()> {
     let config = ServerConfig::load_with(cli.config_path.as_deref(), &cli.overrides)?;
     if matches!(&cli.command, CliCommand::Load(_)) {
         config.store.check_bulk_load()?;
+        nrese_store::image_backup::check_marks(&config.store.data_dir)?;
     }
     config.install_process_memory_policy()?;
     config.install_process_settings()?;
@@ -362,6 +363,7 @@ async fn run() -> Result<()> {
             true => nrese_store::StoreFormat::AsFound,
             false => config.store.format,
         },
+        rules_name_untagged: default_reasoner.names_untagged() || config.reasoner.names_untagged(),
         ..config.store.clone()
     })?;
     if only_reads {
@@ -370,7 +372,7 @@ async fn run() -> Result<()> {
             eprintln!(
                 "this store has {held} literals of a form RDF doesn't have, language strings \
                  without a language: open it once for writing to convert them (a replica takes \
-                 that from its primary)"
+                 that from its primary, and a store whose rules name one keeps them)"
             );
         }
     }
@@ -586,7 +588,8 @@ fn rebuilding<T>(
         Ok(report) => Ok(report?),
         Err(_) => anyhow::bail!(
             "rebuilding the inferences of the store in {} failed on a defect; to start without \
-             reasoning, set reasoner.mode = \"disabled\" (or NRESE_REASONING_MODE=disabled)",
+             reasoning, set reasoner.mode = \"disabled\" (or NRESE_REASONING_MODE=disabled); if its \
+             rules name language strings without a language, such a start makes those plain strings",
             store.config().data_dir.display()
         ),
     }
@@ -815,6 +818,8 @@ fn bulk_load(store: &StoreService, load: LoadCommand, progress: &LoadProgress) -
         seconds,
         quads_per_second = (report.parsed as f64 / seconds) as u64,
         quarantined = report.quarantined,
+        quarantined_at_least = report.quarantined_at_least,
+        quarantined_records = report.quarantined_records,
         "bulk load complete"
     );
     if report.repaired.count > 0 {
@@ -826,12 +831,8 @@ fn bulk_load(store: &StoreService, load: LoadCommand, progress: &LoadProgress) -
             eprintln!("  {example}");
         }
     }
-    if report.quarantined > 0 {
-        eprintln!(
-            "warning: {} statements could not be read and are quarantined (load {}), the first:",
-            report.quarantined,
-            report.load.as_deref().unwrap_or_default()
-        );
+    if report.quarantined_records > 0 {
+        eprintln!("warning: {}, the first:", report.lost());
         for example in &report.examples {
             match example.line {
                 0 => eprintln!("  {}: {}", example.file, example.reason),

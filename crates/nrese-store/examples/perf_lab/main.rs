@@ -1399,7 +1399,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// that wasn't read is none. The lab loads as the store does by default (quarantine), and
 /// stops after such a load (D16-546: N-Quads named `.nt` "loaded 0 quads", no error).
 fn all_read(loaded: &nrese_store::BulkLoadReport) -> Result<(), Box<dyn std::error::Error>> {
-    if loaded.quarantined == 0 {
+    if loaded.quarantined_records == 0 {
         return Ok(());
     }
     let first: String = loaded
@@ -1407,12 +1407,7 @@ fn all_read(loaded: &nrese_store::BulkLoadReport) -> Result<(), Box<dyn std::err
         .iter()
         .map(|example| format!("\n  {}:{}: {}", example.file, example.line, example.reason))
         .collect();
-    Err(format!(
-        "the load quarantined {} statements it could not read (load {}), the first:{first}",
-        loaded.quarantined,
-        loaded.load.as_deref().unwrap_or_default()
-    )
-    .into())
+    Err(format!("{}, the first:{first}", loaded.lost()).into())
 }
 
 fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error>> {

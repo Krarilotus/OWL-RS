@@ -1317,17 +1317,14 @@ impl Rewriter<'_> {
             }
         }
         triples.extend(beside);
-        let mut pattern = GraphPattern::join_all(
-            std::iter::once(GraphPattern::Bgp { patterns: triples })
-                .chain(unions)
-                .collect(),
+        let mut pattern = super::one_filter(
+            GraphPattern::join_all(
+                std::iter::once(GraphPattern::Bgp { patterns: triples })
+                    .chain(unions)
+                    .collect(),
+            ),
+            individuals,
         );
-        for expr in individuals {
-            pattern = GraphPattern::Filter {
-                expr,
-                inner: Box::new(pattern),
-            };
-        }
         // The variables the context reads that this branch made one with another term.
         for &(v, to) in &branch.merged {
             if cq.existential[v as usize] {
@@ -1475,8 +1472,32 @@ impl Names<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::one_filter;
     use super::UNSEEN;
     use nrese_engine::{TermId, TermKind};
+    use nrese_rdf::Variable;
+    use nrese_sparql_syntax::algebra::{Expression, GraphPattern};
+
+    /// Spec: ADR-0012, decision 1: a rewritten branch adds a level or two, not a level per
+    /// element, so its conditions are one filter over their balanced conjunction: four over a
+    /// pattern give `FILTER((?a && ?b) && (?c && ?d))` around it, and none give the pattern.
+    #[test]
+    fn a_branchs_conditions_are_one_filter_over_their_balanced_conjunction() {
+        let var = |name: &str| Expression::Variable(Variable::new_unchecked(name));
+        let and = |a, b| Expression::And(Box::new(a), Box::new(b));
+        let inner = GraphPattern::Bgp {
+            patterns: Vec::new(),
+        };
+        let four = ["a", "b", "c", "d"].map(var).to_vec();
+        assert_eq!(
+            one_filter(inner.clone(), four),
+            GraphPattern::Filter {
+                expr: and(and(var("a"), var("b")), and(var("c"), var("d"))),
+                inner: Box::new(inner.clone()),
+            }
+        );
+        assert_eq!(one_filter(inner.clone(), Vec::new()), inner);
+    }
 
     /// An unseen constant's id ([`super::Rewriter::unseen`]) is no term's: its tag (15) is
     /// no [`TermKind`], which reads as the default graph's tag, and it isn't the default

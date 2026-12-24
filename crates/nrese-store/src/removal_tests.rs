@@ -729,3 +729,151 @@ fn a_linked_repository_is_held_and_its_delete_leaves_its_files() {
     assert!(!before.is_empty());
     assert_eq!(files(&target), before, "the linked-to directory's files");
 }
+
+/// Spec (`docs/ops/http-api.md`): a repository that was removed is gone, whatever still ran on it
+/// as its DELETE was answered: no directory of its name is left, also after the next start, which
+/// knows none. An image and an import fail and publish nothing; the planner's statistics aren't
+/// kept. On Windows the open store keeps the directory until the next start removes it, so there
+/// they may end as on a repository that stays.
+#[test]
+fn what_still_runs_on_a_removed_repository_makes_no_directory() {
+    type Late = fn(&crate::StoreService, &Path) -> bool;
+    /// Whether an import of a hundred statements and then `line` fails.
+    fn import(store: &crate::StoreService, files: &Path, line: &str) -> bool {
+        let file = files.join("late.nt");
+        let statements = (0..100).map(|n| format!("<urn:s{n}> <urn:p> <urn:o{n}> .\n"));
+        std::fs::write(&file, statements.collect::<String>() + line).unwrap();
+        let request = crate::BulkLoadRequest {
+            files: vec![file],
+            replace: true,
+            graph: crate::GraphTarget::DefaultGraph,
+            invalid: None,
+        };
+        store.bulk_load(&request).is_err()
+    }
+    // What each does, whether its load spills, and whether it fails.
+    let late: [(&str, u64, Late); 4] = [
+        ("an image", 0, |store, _| {
+            let backups = store.config().data_dir.join("backups");
+            store.backup_image(&backups.join("films-1")).is_err()
+        }),
+        ("an import with a bad statement", 0, |store, files| {
+            import(store, files, "<urn:s> <urn:p> .\n")
+        }),
+        ("an import that spills", 384, |store, files| {
+            import(store, files, "")
+        }),
+        ("the planner's statistics", 0, |store, _| {
+            store.prepare_statistics();
+            true
+        }),
+    ];
+    let mut wrong = Vec::new();
+    for (what, spills_from, run) in late {
+        let [dir, files] = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let place = dir.path().join("repositories").join("films");
+        {
+            let store = crate::StoreService::new(crate::StoreConfig {
+                bulk_load_memory_bytes: spills_from,
+                ..crate::StoreConfig::on_disk(dir.path())
+            })
+            .unwrap();
+            let reasoner = nrese_reasoner::ReasonerConfig::default();
+            let reasoner = nrese_reasoner::ReasonerService::new(reasoner);
+            let catalog = Catalog::open(store, reasoner).unwrap();
+            with_statement(&catalog, "films");
+            let films = Arc::clone(catalog.get("films").unwrap().pipeline.read().store());
+            let revision = films.current_revision();
+            catalog.delete("films").unwrap();
+            let failed = run(&films, files.path());
+            if !cfg!(windows) {
+                if !failed || films.current_revision() != revision {
+                    wrong.push(format!("{what}: ended as if the repository were there"));
+                }
+                if place.exists() {
+                    wrong.push(format!("{what}: its directory is there"));
+                }
+            }
+        }
+        let catalog = on_disk(dir.path());
+        if catalog.get("films").is_some() || catalog.unavailable("films").is_some() {
+            wrong.push(format!("{what}: the next start knows it"));
+        }
+        if place.exists() {
+            wrong.push(format!("{what}: its directory is there after the start"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec (`docs/ops/backups.md`): a restore into a repository's directory comes after the removal of
+/// its name is finished: beside a mark of it, this version's, an earlier one's or an entry that is
+/// none, either way of restoring is refused with the mark's path, and nothing is made. Only of this
+/// version's does the refusal say that a start helps, which finishes that removal alone. Once the
+/// mark is gone the restore goes through, and the next start serves what it holds.
+#[test]
+fn a_restore_comes_after_the_removal_of_its_name() {
+    type Restore = fn(&Path, &Path) -> crate::StoreResult<()>;
+    type Mark = fn(&Path, &str) -> std::path::PathBuf;
+    let restores: [(&str, Restore); 2] = [
+        ("an image", |backup, target| {
+            crate::restore_image(backup, target).map(drop)
+        }),
+        ("an image and its log", |backup, target| {
+            crate::restore_until(backup, target, &[], None, None).map(drop)
+        }),
+    ];
+    let marks: [(Mark, &str); 3] = [(mark_path, ""), (mark_path, "not empty"), (held_path, "")];
+    let backup = tempfile::tempdir().unwrap();
+    {
+        let source = tempfile::tempdir().unwrap();
+        let catalog = on_disk(source.path());
+        with_statement(&catalog, "films");
+        let films = Arc::clone(catalog.get("films").unwrap().pipeline.read().store());
+        films.backup_image(backup.path()).unwrap();
+    }
+    let mut wrong = Vec::new();
+    for (what, restore) in restores {
+        for (mark, held) in marks {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("repositories");
+            drop(on_disk(dir.path()));
+            std::fs::create_dir_all(&root).unwrap();
+            let (mark, target) = (mark(&root, "films"), root.join("films"));
+            std::fs::write(&mark, held).unwrap();
+            let case = format!("{what} beside {} of {held:?}", mark.display());
+            match restore(backup.path(), &target) {
+                Ok(()) => {
+                    wrong.push(format!("{case}: restored"));
+                    continue;
+                }
+                Err(error) => {
+                    let said = error.to_string();
+                    let decided = held.is_empty() && mark == mark_path(&root, "films");
+                    if !said.contains(&mark.display().to_string())
+                        || said.contains("start the server once") != decided
+                    {
+                        wrong.push(format!("{case}: {said}"));
+                    }
+                }
+            }
+            let left: Vec<_> = (std::fs::read_dir(&root).unwrap())
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            if left != [mark.clone()] || std::fs::read_to_string(&mark).unwrap() != held {
+                wrong.push(format!("{case}: changed: {left:?}"));
+            }
+            std::fs::remove_file(&mark).unwrap();
+            restore(backup.path(), &target).unwrap_or_else(|error| panic!("{case}: {error}"));
+            let catalog = on_disk(dir.path());
+            let served = catalog.get("films").map(|films| {
+                let store = Arc::clone(films.pipeline.read().store());
+                store.engine().stats().quads
+            });
+            if served != Some(1) {
+                wrong.push(format!("{case}: then served {served:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
