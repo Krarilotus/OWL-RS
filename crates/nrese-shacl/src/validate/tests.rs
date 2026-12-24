@@ -368,3 +368,43 @@ fn a_validation_s_charges_end_with_it() {
     drop(report);
     assert_eq!(server.used(), 0, "after the report is dropped");
 }
+
+/// Spec: a property shape that nests none is checked in place, not in a frame of the walk;
+/// either way a validation finds the same results in the same order, and stops alike. The
+/// shapes hold such a property beside nested ones, a deactivated one, one inside a shape
+/// `sh:node` probes, and a pair repeated on the active branch (`ex:a` and `ex:b` name each
+/// other through `ex:q`).
+#[test]
+fn a_property_checked_in_place_finds_what_its_frame_would() {
+    let data = "ex:a ex:p 1, \"x\" ; ex:q ex:b . ex:b ex:p 2 ; ex:q ex:a . ex:c ex:p \"y\" .";
+    let shapes = "ex:S a sh:NodeShape ; sh:targetSubjectsOf ex:p ;
+            sh:property [ sh:path ex:p ; sh:datatype xsd:integer ; sh:maxCount 1 ] ;
+            sh:property [ sh:path ex:p ; sh:deactivated true ; sh:minCount 5 ] ;
+            sh:property [ sh:path ex:q ; sh:node ex:S ] ;
+            sh:property [ sh:path ex:q ; sh:node ex:L ] .
+        ex:L a sh:NodeShape ; sh:property [ sh:path ex:p ; sh:minCount 2 ] .";
+    let store = engine(data, shapes);
+    let snapshot = store.snapshot();
+    let shapes = compiled(&snapshot);
+    let run = |in_place: bool, resources: &Resources| {
+        let mut validator = super::Validator::new(&snapshot, &shapes, DEFAULT, resources);
+        if !in_place {
+            validator.leaves.fill(false);
+        }
+        let results = super::validate_every_focus(&validator, &shapes);
+        (results, validator.has_stopped())
+    };
+    let open = Resources::default();
+    let (found, stopped) = run(true, &open);
+    assert!(!stopped && found.len() >= 4, "{found:?}");
+    assert_eq!(run(false, &open), (found, false));
+    let token = CancellationToken::new();
+    token.cancel();
+    let cancelled = Resources {
+        cancellation: Some(token),
+        ..Resources::default()
+    };
+    let stopped = run(true, &cancelled);
+    assert!(stopped.1, "{:?}", stopped.0);
+    assert_eq!(run(false, &cancelled), stopped);
+}

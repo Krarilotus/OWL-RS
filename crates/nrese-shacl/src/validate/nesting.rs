@@ -168,6 +168,16 @@ impl<V: ReadView> Validator<'_, V> {
                         conformed = probe.then_some(true);
                         continue;
                     }
+                    // A property shape that nests none reports its results in place, as its
+                    // frame would have: the usual node shape's sh:property needs no frame.
+                    if !probe && self.leaves[child.0] {
+                        let values = self.path_values(child);
+                        let values = values.as_deref().unwrap_or(std::slice::from_ref(&child.1));
+                        for constraint in &self.shapes.shapes[child.0].constraints {
+                            self.check_local(child.0, child.1, values, constraint, output);
+                        }
+                        continue;
+                    }
                     if probe {
                         frame.saved_results =
                             temporary.replace(TaskResults::new(&self.results_budget));

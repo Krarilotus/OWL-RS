@@ -417,6 +417,9 @@ pub(crate) struct Validator<'a, V: ReadView> {
     rdf_type: Option<TermId>,
     /// Each class the shapes name, with its subclasses (itself included).
     classes: HashMap<TermId, BTreeSet<TermId>>,
+    /// Whether each shape nests none: as a `sh:property` it is checked in place, without a
+    /// frame of the walk ([`nesting`]).
+    leaves: Vec<bool>,
 }
 
 /// A frontier view's lookup ([`ResultTerm`]): the id of a term it knows.
@@ -496,6 +499,14 @@ impl<'a, V: ReadView> Validator<'a, V> {
             frontier: None,
             compares: false,
             classes: HashMap::new(),
+            leaves: (shapes.shapes.iter())
+                .map(|shape| {
+                    !shape
+                        .constraints
+                        .iter()
+                        .any(|c| matches!(c, Constraint::Nested(_)))
+                })
+                .collect(),
         };
         let sub_class_of = graph.iri(RDFS_SUB_CLASS_OF);
         for shape in &shapes.shapes {
