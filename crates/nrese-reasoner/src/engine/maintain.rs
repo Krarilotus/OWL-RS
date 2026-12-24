@@ -486,7 +486,12 @@ pub fn maintain_with_report_budget(
                 inserted.push(fact);
             }
         }
-        if !(inserted.is_empty() && tx.deleted().next().is_none()) {
+        // Asked until a commit finds them all in the state `ground` describes: maintenance
+        // keeps them from then on.
+        if !(inserted.is_empty() && tx.deleted().next().is_none())
+            && !ground.is_some_and(GroundProgram::holds_axioms)
+        {
+            let mut held = true;
             for &axiom in &program.axioms {
                 if base
                     .known_before(ReadModel::Materialised, axiom, &prep)
@@ -494,9 +499,13 @@ pub fn maintain_with_report_budget(
                 {
                     continue;
                 }
+                held = false;
                 if !base.inserts.contains(axiom, &prep).map_err(interrupted)? {
                     missing_axioms.push(axiom);
                 }
+            }
+            if held && let Some(ground) = ground {
+                ground.found_axioms();
             }
             inserted.extend(missing_axioms.iter().copied());
         }
