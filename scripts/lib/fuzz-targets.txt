@@ -2,7 +2,8 @@
 # (target `lib` for the unit tests), the filter the test's whole path, so it selects that test
 # (libtest and nextest match a substring). An optional ` memory_mib=N` gives a seed sweep's cap for
 # the target (else its --memory-mib). The one list: scripts/fuzz-campaign.sh (many seeds, hours),
-# the push tier of scripts/check.sh (a few seeds, for the crates a push changes) and
+# scripts/check.sh (push and quick: a few fixed seeds, for the crates a change touches; the nightly:
+# those for every crate, and ten new ones) and
 # scripts/seed-sweep.py (a range of seeds) read it, each through its one parser, scripts/lib/target_list.py
 # (the grammar and its refusals), and each first checks that every line selects a test its binary runs.
 # Add a line with the test; the suite's contract (benches/suite/tests/test_fuzz_targets.py) refuses a test
