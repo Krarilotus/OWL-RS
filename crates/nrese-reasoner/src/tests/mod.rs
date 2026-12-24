@@ -17,6 +17,7 @@ mod denials;
 mod equality_shapes;
 mod list_tables;
 pub(crate) mod ontology_generator;
+mod rule_constants;
 mod sources;
 mod stops;
 mod support_refusal;
@@ -69,7 +70,6 @@ fn a_named_only_key_over_representatives_answers_as_over_the_classes() {
         let lists = ListVocabulary::new(&mut vocabulary).named_keys(Some(blank_nodes));
         let schema = Schema::owl(&mut vocabulary);
         let (rdf, owl) = (super::ir::RDF, super::ir::OWL);
-        let integer = format!("{}integer", super::ir::XSD);
         let mut iri = |name: String| vocabulary.iri(&name);
         let [ty, same_as, has_key, first, rest, nil, class] = [
             format!("{rdf}type"),
@@ -109,7 +109,7 @@ fn a_named_only_key_over_representatives_answers_as_over_the_classes() {
         }
         let cells: Vec<u64> = (0..width).map(|k| iri(format!("{EX}l{k}"))).collect();
         let literals: Vec<u64> = (0..2)
-            .map(|v| vocabulary.literal(&v.to_string(), &integer))
+            .map(|v| vocabulary.literal(&v.to_string(), nrese_rdf::vocab::xsd::INTEGER))
             .collect();
         input.push([class, has_key, cells[0]]);
         for (k, &(property, _)) in properties.iter().enumerate() {
@@ -4231,4 +4231,22 @@ fn owl2_ql_hierarchy_over_representatives_matches_every_copy() {
         expected.difference(&expanded).take(8).collect::<Vec<_>>(),
         expanded.difference(&expected).take(8).collect::<Vec<_>>()
     );
+}
+
+/// Spec (`Rule::fits`: a rule holds at most 256 atoms in its premises, and in its conclusion
+/// beside them): the built-in rulesets' text syntax refuses a rule past that where it is read,
+/// as Notation3 and PIE do; the executors number a rule's atoms by a byte.
+#[test]
+fn a_rule_text_past_256_atoms_is_a_parse_error() {
+    let atoms = |n: usize| vec!["(?x rdf:type ?y)"; n].join(", ");
+    for (premises, conclusions, reads) in [(256, 1, true), (257, 1, false), (1, 257, false)] {
+        let text = format!("r: {} -> {}", atoms(premises), atoms(conclusions));
+        match super::ir::parse_rules(&text, &mut LocalVocabulary::default()) {
+            Ok(rules) => assert!(
+                reads && rules[0].body.len() == premises,
+                "{premises} premises and {conclusions} conclusions are read"
+            ),
+            Err(error) => assert!(!reads && error.message.contains("atoms"), "{error}"),
+        }
+    }
 }

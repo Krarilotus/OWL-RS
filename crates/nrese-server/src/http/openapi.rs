@@ -31,7 +31,7 @@ pub(crate) struct Problem {
     /// `shacl-reject` or `commit-reject`): the rule or constraint and any statements shown. For
     /// `shacl-reject`, the first listed result's component and focus node, with an empty evidence list.
     reasoner_reject: Option<serde_json::Value>,
-    /// The request's id, as in the `x-request-id` header.
+    /// The request's id, as in the `x-request-id` header; a 500 is in the server's log under it.
     request_id: Option<String>,
     /// For `shacl-reject`, the refusing `results` in the validation report's JSON form, with
     /// sorted messages, the validation `failures`, and the counts `results_omitted` and
@@ -106,7 +106,7 @@ const SHARED: [(&str, &str, &str); 8] = [
     ("408", "Timeout", "Timed out; nothing committed"),
     ("413", "TooLarge", "Past a size or memory budget"),
     ("429", "TooManyRequests", "Rate limited"),
-    ("500", "ServerFault", "A fault of the server"),
+    ("500", "ServerFault", "The server's fault; see `detail`"),
     ("503", "Unavailable", "Not ready, or full; try again"),
 ];
 
@@ -939,7 +939,7 @@ protocol!(
         (
             status = 200,
             description = "Restored",
-            body = serde_json::Value,
+            body = super::responses::AdminRestoreResponse,
             headers(("NRESE-SHACL"))
         ),
         (

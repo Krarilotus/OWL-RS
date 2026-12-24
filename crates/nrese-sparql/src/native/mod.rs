@@ -52,6 +52,8 @@ pub(crate) use pushdown::{certain, per_solution};
 #[cfg(test)]
 mod budget_tests;
 #[cfg(test)]
+mod column_read_tests;
+#[cfg(test)]
 mod graph_scope_tests;
 #[cfg(test)]
 mod graph_tests;
@@ -77,7 +79,7 @@ pub(crate) mod ql;
 mod ranges;
 mod reads;
 mod scan_columns;
-mod search;
+pub(crate) mod search;
 #[cfg(test)]
 mod set_budget_tests;
 mod sets;
@@ -200,6 +202,15 @@ impl From<NativeError> for QueryEvaluationError {
             NativeError::Unsupported(what) => QueryEvaluationError::Unsupported(what),
             NativeError::Evaluation(error) => error,
         }
+    }
+}
+
+/// The error of a read or an operator's parts ended without their output.
+fn part_stopped(stop: PartStop) -> QueryEvaluationError {
+    match stop {
+        PartStop::Refused(refused) => QueryEvaluationError::MemoryLimit(refused),
+        PartStop::Cancelled => QueryEvaluationError::Cancelled,
+        PartStop::Other(never) => match never {},
     }
 }
 
@@ -543,26 +554,50 @@ pub(crate) fn write_results(
 /// envelope while they live (D16-039): their room ([`ChargedVec`]) before it grows, and their
 /// terms' text ([`Grant`], [`nrese_rdf::Term::heap_bytes`]) before each quad is kept, as
 /// CONSTRUCT and DESCRIBE charge theirs. Dropped, the quads are freed and then their charge.
-pub(crate) struct QuadChanges {
+///
+/// A graph outside `writable` refuses the update: the first a delete names, else the first an
+/// insert does. From then on nothing more is kept.
+pub(crate) struct QuadChanges<'w> {
     pub(crate) deletes: ChargedVec<nrese_rdf::Quad>,
     pub(crate) inserts: ChargedVec<nrese_rdf::Quad>,
+    writable: Option<&'w crate::GraphAccess>,
+    /// The first graph refused to an insert, and to a delete.
+    refused: [Option<nrese_rdf::GraphName>; 2],
     /// After the quads: fields drop in order, the terms freed before their charge goes.
     terms: Grant,
 }
 
-impl QuadChanges {
+impl<'w> QuadChanges<'w> {
     /// No changes yet, charged to `budget`. One thread fills them, with no sibling grant: the
     /// whole spare.
-    fn new(budget: &Arc<Budget>) -> Self {
+    fn new(budget: &Arc<Budget>, writable: Option<&'w crate::GraphAccess>) -> Self {
         Self {
             deletes: ChargedVec::new(Arc::clone(budget)),
             inserts: ChargedVec::new(Arc::clone(budget)),
+            writable,
+            refused: [None, None],
             terms: Grant::with_workers(Arc::clone(budget), 1),
         }
     }
 
-    /// Keeps `quad` among the deletes, or the inserts, its terms charged first.
+    /// The graph that refuses the update, if one does.
+    pub(crate) fn refused(&mut self) -> Option<nrese_rdf::GraphName> {
+        let [insert, delete] = &mut self.refused;
+        delete.take().or_else(|| insert.take())
+    }
+
+    /// Keeps `quad` among the deletes, or the inserts, its graph's right asked and its terms
+    /// charged first.
     fn keep(&mut self, quad: nrese_rdf::Quad, delete: bool) -> Result<(), BudgetExceeded> {
+        if let Some(writable) = self.writable {
+            if !writable.allows_graph(&quad.graph_name) {
+                self.refused[usize::from(delete)].get_or_insert(quad.graph_name);
+                return Ok(());
+            }
+            if self.refused.iter().any(Option::is_some) {
+                return Ok(());
+            }
+        }
         self.terms.take(
             quad.subject.heap_bytes()
                 + quad.predicate.heap_bytes()
@@ -583,9 +618,10 @@ impl QuadChanges {
 /// replaces it. Templates
 /// are filled as SPARQL 1.1 Update §3.1.3 says: a quad with an unbound or ill-placed term (a literal
 /// subject or graph, a non-IRI predicate) is skipped, and inserted blank nodes are fresh per
-/// solution. The changes are charged to `writes`, the `WHERE` to `options`' memory.
+/// solution. The changes are charged to `writes`, the `WHERE` to `options`' memory; `writable`
+/// says which graphs they may name ([`QuadChanges::refused`]).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn delete_insert(
+pub(crate) fn delete_insert<'w>(
     snapshot: &Snapshot,
     pattern: &GraphPattern,
     delete: &[nrese_sparql_syntax::term::GroundQuadPattern],
@@ -594,7 +630,8 @@ pub(crate) fn delete_insert(
     base: Option<&nrese_rdf::Iri<String>>,
     options: &QueryOptions,
     writes: &nrese_exec::Envelope,
-) -> Result<QuadChanges, QueryEvaluationError> {
+    writable: Option<&'w crate::GraphAccess>,
+) -> Result<QuadChanges<'w>, QueryEvaluationError> {
     use nrese_sparql_syntax::term::{GraphNamePattern, GroundTermPattern};
     // The WHERE is read where it stands, as a query's pattern is: copied only where a pass
     // changes it ([`optimised`]), a rewrite handed on as its own, so the tree it supersedes
@@ -607,16 +644,15 @@ pub(crate) fn delete_insert(
         return Err(QueryEvaluationError::Unsupported(what));
     }
     let as_written = search::as_written(&pattern, options);
-    let mut ctx = Context::in_mode(snapshot, options, using, base, as_written);
-    ctx.draws = pattern.find(&mut pushdown::draw);
-    ctx.calls_required = sideways::calls_required_service(&pattern, true);
+    let found = sideways::calls(&pattern);
+    let ctx = Context::in_mode(snapshot, options, using, base, as_written, found);
     let pattern = match as_written {
         true => pattern,
         false => optimised(pattern, &mut Vec::new(), &ctx)?,
     };
     ctx.check_scoped_operators(&pattern)?;
     let solutions = ctx.eval(&pattern)?;
-    let mut changes = QuadChanges::new(&Arc::new(writes.part()));
+    let mut changes = QuadChanges::new(&Arc::new(writes.part()), writable);
     let memory = QueryEvaluationError::MemoryLimit;
     let computed = std::mem::take(&mut *ctx.computed.borrow_mut());
     let table = &solutions.table;
@@ -678,9 +714,13 @@ pub(crate) fn delete_insert(
             let Some(s) = term(&quad.subject)?.and_then(subject) else {
                 continue;
             };
-            let Some(o) = term(&quad.object)? else {
+            let Some(mut o) = term(&quad.object)? else {
                 continue;
             };
+            // A stored language string without its tag is no literal to write anew.
+            if let Some(plain) = o.as_ref().untagged_as_plain() {
+                o = plain;
+            }
             changes
                 .keep(nrese_rdf::Quad::new(s, p, o, g), false)
                 .map_err(memory)?;
@@ -1634,13 +1674,15 @@ struct Context<'a> {
     depth: Cell<usize>,
     /// The seeks of the last index nested-loop join, for EXPLAIN ([`Probe`]).
     probed: Cell<nrese_engine::SeekStats>,
-    /// A LIMIT for the next basic graph pattern or BIND: any this many of its rows will do
+    /// A LIMIT for the next basic graph pattern, BIND or UNION: any this many of its rows will do
     /// ([`Context::eval_limited`]). Taken by the pattern, so nothing nested sees it.
     limit: Cell<Option<usize>>,
     /// The graph that triple patterns match in (`GRAPH`).
     graph: RefCell<GraphScope>,
     /// [`QueryOptions::as_written`].
     as_written: bool,
+    /// Whether the request asks for that itself, not the query by a search it may hold.
+    asked_as_written: bool,
     /// Whether the query's pattern draws a value anywhere ([`pushdown::draw`]), found by one
     /// walk where its mode is decided; `true` for a context made without a query, whose
     /// places then walk their part ([`Self::draws_in`]).
@@ -1651,6 +1693,11 @@ struct Context<'a> {
     calls_required: bool,
     /// Whether an `EXISTS` pattern is being evaluated ([`Context::exists_eval`]).
     in_exists: Cell<bool>,
+    /// Whether an OPTIONAL of the query holds a call beside other patterns
+    /// ([`sideways::calls`]): it gets its rows from them only where the rows before may lack
+    /// a variable they share, as a UNION's arms may, so a LIMIT leaves out none in such a query
+    /// ([`Context::few_of`]). Goes once such a call gets them always.
+    grouped_calls: bool,
     /// [`QueryOptions::cross_chunk_rows`].
     cross_chunk_rows: usize,
     /// [`QueryOptions::stream_rows`].
@@ -1784,10 +1831,8 @@ impl<'a> Context<'a> {
         let pattern = pattern_and_form(query).0;
         let as_written = search::as_written(pattern, options);
         let (dataset, base) = (query_dataset(query), query_base(query));
-        let mut ctx = Self::in_mode(snapshot, options, dataset, base, as_written);
-        ctx.draws = pattern.find(&mut pushdown::draw);
-        ctx.calls_required = sideways::calls_required_service(pattern, true);
-        ctx
+        let found = sideways::calls(pattern);
+        Self::in_mode(snapshot, options, dataset, base, as_written, found)
     }
 
     /// Whether `part` draws a value: a route that evaluates it more or less often than the
@@ -1805,17 +1850,20 @@ impl<'a> Context<'a> {
         dataset: Option<&nrese_sparql_syntax::algebra::QueryDataset>,
         base: Option<&nrese_rdf::Iri<String>>,
     ) -> Self {
-        Self::in_mode(snapshot, options, dataset, base, options.as_written)
+        let unread = (false, false, true);
+        Self::in_mode(snapshot, options, dataset, base, options.as_written, unread)
     }
 
     /// [`Self::new`], evaluating as written if `as_written`: decided before the result
     /// cache's scope is, which keys by it.
+    /// The answers of [`sideways::calls`] come with it: the context, a large one, is built in place.
     fn in_mode(
         snapshot: &'a Snapshot,
         options: &QueryOptions,
         dataset: Option<&nrese_sparql_syntax::algebra::QueryDataset>,
         base: Option<&nrese_rdf::Iri<String>>,
         as_written: bool,
+        (calls_required, grouped_calls, draws): (bool, bool, bool),
     ) -> Self {
         use crate::dataset::{DefaultGraph, ResolvedDataset};
         let resolved = ResolvedDataset::resolve(
@@ -1871,9 +1919,11 @@ impl<'a> Context<'a> {
             named,
             store_default,
             as_written,
-            draws: true,
-            calls_required: false,
+            asked_as_written: options.as_written,
+            draws,
+            calls_required,
             in_exists: Cell::new(false),
+            grouped_calls,
             spatial_rewrite: !options.geosparql_stated_only,
             cross_chunk_rows: options.cross_chunk_rows.unwrap_or(CROSS_CHUNK_ROWS).max(1),
             stream_rows: options.stream_rows,
@@ -2043,6 +2093,12 @@ impl<'a> Context<'a> {
             .cancellation
             .as_ref()
             .map_or(Ok(()), CancellationToken::check)?)
+    }
+
+    /// The query's cancellation, as a column read asks it.
+    fn read_stop(&self) -> impl Fn() -> bool + Sync + '_ {
+        let token = self.cancellation.as_ref();
+        move || token.is_some_and(CancellationToken::is_cancelled)
     }
 
     /// Fails a request that would build a triple term past the ceiling
@@ -2493,7 +2549,8 @@ impl<'a> Context<'a> {
     /// ([`Context::bgp`]), an OPTIONAL needs only `limit` rows of its left side (a left join
     /// keeps every left row; not of a vector search, which ranks them all), a projection
     /// passes it through, and an expression over one pattern is evaluated for the rows kept, if
-    /// they are few ([`Context::few_of`]). Anything else is evaluated whole: so is an OPTIONAL
+    /// they are few ([`Context::few_of`]); then a UNION is read arm by arm, and stops at the one
+    /// that brings enough. Anything else is evaluated whole: so is an OPTIONAL
     /// with an `EXISTS` that may hold a call, which a row cut off may be the one to need.
     fn eval_limited(&self, pattern: &GraphPattern, limit: usize) -> NativeResult<Solutions> {
         match pattern {
@@ -2539,7 +2596,10 @@ impl<'a> Context<'a> {
             {
                 self.eval(pattern)
             }
-            GraphPattern::Bgp { .. } | GraphPattern::Extend { .. } => {
+            GraphPattern::Union { .. } if self.as_written || !self.few_of(limit, pattern) => {
+                self.eval(pattern)
+            }
+            GraphPattern::Bgp { .. } | GraphPattern::Extend { .. } | GraphPattern::Union { .. } => {
                 self.limit.set(Some(limit));
                 let solutions = self.eval(pattern);
                 self.limit.set(None);
@@ -2562,7 +2622,9 @@ impl<'a> Context<'a> {
     }
 
     /// Whether `limit` rows, its OFFSET's included, are few of those of `pattern`, one triple
-    /// pattern or expressions over one: no more than the root of its count. What is evaluated
+    /// pattern, expressions over one, or a UNION such an arm starts: no more than the root of the
+    /// statements the pattern may match (counted before a variable that repeats, or the arms
+    /// after it, are looked at). What is evaluated
     /// whole is kept in the result cache for the next page, what stops is evaluated anew for
     /// each: up to there, pages of ten evaluate about a twentieth of the pattern's rows between
     /// them (550 of 10,000). That bounds the rows evaluated, not the scan: where a variable
@@ -2571,6 +2633,9 @@ impl<'a> Context<'a> {
     fn few_of(&self, limit: usize, pattern: &GraphPattern) -> bool {
         match pattern {
             GraphPattern::Extend { inner, .. } => self.few_of(limit, inner),
+            GraphPattern::Union { inputs } => {
+                !self.grouped_calls && (inputs.first()).is_some_and(|i| self.few_of(limit, i))
+            }
             GraphPattern::Bgp { patterns } if patterns.len() == 1 => {
                 (limit as f64).powi(2) <= self.estimate(pattern)
             }
@@ -2764,9 +2829,31 @@ impl<'a> Context<'a> {
                 }
             },
             GraphPattern::Union { inputs } => {
+                let limit = self.limit.take();
                 let mut united: Option<Solutions> = None;
                 for input in inputs {
-                    let rows = self.eval(input)?;
+                    let missing = limit.map(|limit| {
+                        limit.saturating_sub(united.as_ref().map_or(0, |u| u.table.len()))
+                    });
+                    let rows = match (missing, input) {
+                        (None, _) => self.eval(input)?,
+                        // Enough: the arm adds its columns alone, but a call to a named endpoint
+                        // in it is made, for its error.
+                        (Some(0), _) if !sideways::calls_required_service(input) => {
+                            let mut vars = Vec::new();
+                            bound_variables(input, &mut vars);
+                            let table = IdTable::new(vars.len());
+                            Solutions {
+                                vars,
+                                table,
+                                ordered: false,
+                            }
+                        }
+                        (Some(0), GraphPattern::Service { name, inner, .. }) => {
+                            self.service(name, &federation::one_row(inner), false)?
+                        }
+                        (Some(missing), _) => self.eval_limited(input, missing)?,
+                    };
                     united = Some(match united.take() {
                         Some(before) => self.union(before, rows)?,
                         None => rows,
@@ -2796,6 +2883,7 @@ impl<'a> Context<'a> {
                 };
                 let (lk, rk) = shared_columns(&left, &right);
                 if lk.is_empty() {
+                    self.consumed(right);
                     return Ok(left);
                 }
                 let mut table = left.table;
@@ -3364,6 +3452,11 @@ impl<'a> Context<'a> {
             if !rest.is_empty() {
                 result = if first.is_empty() {
                     self.bgp(&rest, hints, filters)?
+                } else if let Some(parts) = search::split(&rest) {
+                    if result.table.is_empty() {
+                        return Ok(self.empty_of(triples));
+                    }
+                    self.searched(parts, Some(result), filters)?
                 } else {
                     self.bgp_from(result, &rest, filters)?
                 };
@@ -3374,19 +3467,8 @@ impl<'a> Context<'a> {
             return self.filter_bound(result, filters);
         }
         // Full-text searches start the joins (`search`).
-        if let Some((searches, rest)) = search::split(triples) {
-            let mut result = self.unit()?;
-            for search in &searches {
-                let start = Instant::now();
-                let found = self.search(search)?;
-                if self.trace.is_some() {
-                    let rows = found.table.len();
-                    self.note("text search", format!("{search:?}"), None, rows, start);
-                }
-                result = self.join(result, found)?;
-            }
-            result = self.filter_bound(result, filters)?;
-            return self.bgp_from(result, &rest, filters);
+        if let Some(parts) = search::split(triples) {
+            return self.searched(parts, None, filters);
         }
         // Fast path for a single-triple BGP with no hints, filters, limit, trace, or cache:
         // scans directly without allocating join-planning vectors (`scans`, `ranged`, `counts`,
@@ -3698,7 +3780,9 @@ impl<'a> Context<'a> {
                 let read = list.is_some();
                 let result = match (ranged[first], list) {
                     (Some((permutation, ranges)), _) => {
-                        self.scan_ranges(&scans[first], permutation, ranges)?
+                        // One pattern has no count of its ranges.
+                        let counted = (scans.len() > 1).then(|| counts[first]);
+                        self.scan_ranges(&scans[first], permutation, ranges, counted)?
                     }
                     (None, Some(List { values, held, .. })) => {
                         self.read_solutions(&scans[first], values, held)?
@@ -3771,7 +3855,8 @@ impl<'a> Context<'a> {
                 } else {
                     let scanned = match (ranged[next], list) {
                         (Some((permutation, ranges)), _) => {
-                            self.scan_ranges(&scans[next], permutation, ranges)?
+                            let counted = Some(counts[next]);
+                            self.scan_ranges(&scans[next], permutation, ranges, counted)?
                         }
                         (None, Some(List { values, held, .. })) => {
                             self.read_solutions(&scans[next], values, held)?
@@ -3930,7 +4015,10 @@ impl<'a> Context<'a> {
     }
 
     /// Joins `triples` to `result`, a pattern connected to what is bound first, each by
-    /// probing the index where the running result is small.
+    /// probing the index where the running result is small. No text search is among them:
+    /// [`Self::bgp`] splits those off ([`Self::searched`]), and no other caller runs for a
+    /// query that may hold one, which is evaluated as written ([`search::as_written`]), or
+    /// for a part that may ([`search::may_hold`]).
     fn bgp_from(
         &self,
         mut result: Solutions,
@@ -3965,6 +4053,16 @@ impl<'a> Context<'a> {
                 .collect();
             return self.filter_among(result, filters, &bound);
         }
+        self.stated_from(result, triples, filters)
+    }
+
+    /// [`Self::bgp_from`] of stored statements, whatever the predicates.
+    fn stated_from(
+        &self,
+        mut result: Solutions,
+        triples: &[TriplePattern],
+        filters: &mut Vec<(&Expression, Vec<Variable>)>,
+    ) -> NativeResult<Solutions> {
         let mut scans = Vec::with_capacity(triples.len());
         for triple in triples {
             match self.scan_pattern(triple) {
@@ -4603,9 +4701,12 @@ impl<'a> Context<'a> {
             scan.permutation_for(Some(v)),
             &[position],
             optional,
+            &self.read_stop(),
         );
         let (mut columns, held) = match decoded {
             Ok(Some(columns)) => columns.into_parts(),
+            // Cancelled too: the orderer asks before it plans, and ends the query
+            // ([`Self::with_sets`]).
             Ok(None) | Err(_) => return None,
         };
         Some(List {
@@ -5102,7 +5203,7 @@ impl<'a> Context<'a> {
         let permutation = scan.permutation_for(sort_var);
         let vars = scan.vars();
         let merged = scan.merged();
-        // One run, no deletions, nothing to merge: whole columns, decoded a block at a time.
+        // Matches in one run, none deleted: whole columns, decoded a block at a time.
         if !merged && !scan.repeats_variable() {
             let mut components = [0usize; 4];
             let mut n_components = 0usize;
@@ -5122,8 +5223,9 @@ impl<'a> Context<'a> {
                     permutation,
                     &components[..n_components],
                     &self.budget,
+                    &self.read_stop(),
                 )
-                .map_err(QueryEvaluationError::MemoryLimit)?
+                .map_err(part_stopped)?
             {
                 #[cfg(test)]
                 SCAN_READS.set(SCAN_READS.get() + 1);
@@ -5267,12 +5369,14 @@ impl<'a> Context<'a> {
     }
 
     /// Scans `scan` over `ranges` of its object (the first free component of
-    /// `permutation`), in increasing order, so the output is sorted like a full scan.
+    /// `permutation`), in increasing order, so the output is sorted like a full scan. `counted`
+    /// are its rows, where planning counted them ([`Self::count_ranges`]).
     fn scan_ranges(
         &self,
         scan: &ScanPattern,
         permutation: Permutation,
         ranges: &[(TermId, TermId)],
+        counted: Option<u64>,
     ) -> NativeResult<Solutions> {
         let pattern = scan.quad_pattern();
         let vars = scan.vars();
@@ -5301,51 +5405,76 @@ impl<'a> Context<'a> {
                 solutions
             });
         }
-        // Each range a block and a column at a time where the index can, else quad by quad;
-        // what each range decodes and the table it goes into charged before they grow.
+        // Each range a block and a column at a time where the index can, else quad by quad; what
+        // each range decodes and the table it goes into charged before they grow. The table
+        // is held for `rows` first, where they are given; unless `by_column`, all quad by quad.
         let memory = QueryEvaluationError::MemoryLimit;
-        let mut out = scan_columns::Columns::new(&self.budget, vars.len());
-        let mut row = vec![0u64; vars.len()];
-        for &(low, high) in ranges {
-            self.check()?;
-            if let Some(decoded) = self
-                .snapshot
-                .scan_range_columns_in(
-                    self.model,
-                    &pattern,
-                    permutation,
-                    low,
-                    high,
-                    &columns,
-                    &self.budget,
-                )
-                .map_err(memory)?
-            {
-                out.extend(decoded.columns()).map_err(memory)?;
-                continue;
-            }
-            let Some(quads) =
-                self.snapshot
-                    .scan_range_in(self.model, &pattern, permutation, low, high)
-            else {
-                return self.scan(scan, None);
-            };
-            for (n, quad) in quads.enumerate() {
-                if n % (1 << 16) == 0 {
-                    self.check()?;
+        let read = |budget, rows: Option<u64>, by_column: bool| {
+            let mut out = scan_columns::Columns::new(budget, vars.len());
+            out.reserve(rows.unwrap_or(0) as usize).map_err(memory)?;
+            let mut row = vec![0u64; vars.len()];
+            for &(low, high) in ranges {
+                self.check()?;
+                if by_column
+                    && let Some(decoded) = self
+                        .snapshot
+                        .scan_range_columns_in(
+                            self.model,
+                            &pattern,
+                            permutation,
+                            low,
+                            high,
+                            &columns,
+                            budget,
+                            &self.read_stop(),
+                        )
+                        .map_err(part_stopped)?
+                {
+                    out.extend(decoded.columns()).map_err(memory)?;
+                    continue;
                 }
-                let components = quad.components();
-                for (slot, &c) in row.iter_mut().zip(&columns) {
-                    *slot = components[c];
+                let Some(quads) =
+                    self.snapshot
+                        .scan_range_in(self.model, &pattern, permutation, low, high)
+                else {
+                    return Ok(None);
+                };
+                for (n, quad) in quads.enumerate() {
+                    if n % (1 << 16) == 0 {
+                        self.check()?;
+                    }
+                    let components = quad.components();
+                    for (slot, &c) in row.iter_mut().zip(&columns) {
+                        *slot = components[c];
+                    }
+                    out.push_row(&row).map_err(memory)?;
                 }
-                out.push_row(&row).map_err(memory)?;
             }
-        }
+            Ok(Some(out.into_table().map_err(memory)?))
+        };
+        // First on an optional part, where a refusal marks nothing. Refused, once more with the
+        // table held for exactly the rows to come (fewer than [`MANY_RANGES`] are counted
+        // exactly) and nothing beside it: only a read near its limit pays for the count.
+        let beside = self.memory.optional_part();
+        let first = match read(&beside, counted, true) {
+            Ok(None) => return self.scan(scan, None),
+            Err(NativeError::Evaluation(QueryEvaluationError::MemoryLimit(_))) => None,
+            first => first?.map(|(table, part)| (table, part.moved_to(&*self.budget))),
+        };
+        let (table, held) = match first {
+            Some(read) => read,
+            None => {
+                self.check()?;
+                let count = || self.count_ranges(scan, permutation, ranges);
+                let rows = counted.unwrap_or_else(count);
+                self.check()?;
+                read(&self.budget, Some(rows), false)?.expect("ranges, as at first")
+            }
+        };
         let object = vars
             .iter()
             .position(|v| scan.slots[2].is_var(v))
             .expect("ranged object");
-        let (table, held) = out.into_table().map_err(memory)?;
         self.holding(
             held,
             Solutions {
@@ -5360,19 +5489,14 @@ impl<'a> Context<'a> {
     /// variable's sorted column (the table the scan on that variable makes), with their
     /// charge `held` on the optional part. The table's rows are released on the request's
     /// own part ([`Self::consumed`]): a charge is released on the part it was taken on, so
-    /// the bytes move there as the step's own scan would charge them. Charged on this part
-    /// first, then released on the optional one, so they are never allocated and charged
-    /// nowhere; refused, the step fails as its scan would, and `held` releases them.
+    /// the bytes move there, held by the request throughout ([`Reservation::moved_to`]).
     fn read_solutions(
         &self,
         scan: &ScanPattern,
         values: Vec<u64>,
         optional: Reservation<Arc<Budget>>,
     ) -> NativeResult<Solutions> {
-        let mut held = Reservation::new(&*self.budget);
-        held.charge(optional.bytes())
-            .map_err(QueryEvaluationError::MemoryLimit)?;
-        drop(optional);
+        let held = optional.moved_to(&*self.budget);
         let vars = scan.vars();
         let sorted = sorted_columns(scan, scan.permutation_for(vars.first()), &vars);
         self.holding(
@@ -5602,31 +5726,46 @@ impl<'a> Context<'a> {
     // --- joins ---------------------------------------------------------------------------
 
     fn join(&self, left: Solutions, right: Solutions) -> NativeResult<Solutions> {
-        let (lk, rk) = shared_columns(&left, &right);
-        let vars = joined_vars(&left, &right, &rk);
-        let hash_table = self.charge_hash_table(left.table.len().min(right.table.len()))?;
-        let max_rows = self.row_limit(vars.len());
-        let table = if has_undef(&left.table, &lk) || has_undef(&right.table, &rk) {
-            if left.ordered {
-                outer_join_with_undef(&left.table, &right.table, &lk, &rk, None, false, max_rows)
-            } else {
-                join_with_undef(&left.table, &right.table, &lk, &rk, max_rows)
-            }
-        } else if left.ordered {
-            join_keeping_left_order(&left.table, &right.table, &lk, &rk, max_rows)
-        } else {
-            join(&left.table, &right.table, &lk, &rk, max_rows)
-        }
-        .map_err(|e| self.join_stopped(e, vars.len()))?;
-        drop(hash_table);
-        let ordered = left.ordered;
+        let joined = self.joined(&left, &right, usize::MAX)?;
         self.consumed(left);
         self.consumed(right);
-        self.produced(Solutions {
+        self.produced(joined.expect("no limit but the budget's"))
+    }
+
+    /// The rows of [`Self::join`], not charged yet; `None`, both sides as they were, where
+    /// they are more than `most`, if that is a limit.
+    fn joined(
+        &self,
+        left: &Solutions,
+        right: &Solutions,
+        most: usize,
+    ) -> NativeResult<Option<Solutions>> {
+        let (lk, rk) = shared_columns(left, right);
+        let vars = joined_vars(left, right, &rk);
+        let _hash_table = self.charge_hash_table(left.table.len().min(right.table.len()))?;
+        let mut limit = self.row_limit(vars.len());
+        limit.max_rows = limit.max_rows.min(most);
+        let table = if has_undef(&left.table, &lk) || has_undef(&right.table, &rk) {
+            if left.ordered {
+                outer_join_with_undef(&left.table, &right.table, &lk, &rk, None, false, limit)
+            } else {
+                join_with_undef(&left.table, &right.table, &lk, &rk, limit)
+            }
+        } else if left.ordered {
+            join_keeping_left_order(&left.table, &right.table, &lk, &rk, limit)
+        } else {
+            join(&left.table, &right.table, &lk, &rk, limit)
+        };
+        if most < usize::MAX && matches!(table, Err(JoinStop::Rows(_))) {
+            self.check()?;
+            return Ok(None);
+        }
+        let table = table.map_err(|e| self.join_stopped(e, vars.len()))?;
+        Ok(Some(Solutions {
             vars,
             table,
-            ordered,
-        })
+            ordered: left.ordered,
+        }))
     }
 
     fn left_join(
@@ -6100,11 +6239,7 @@ impl<'a> Context<'a> {
             // Refused, the part's charge goes with `kept`.
             Ok((out?, kept.results()))
         });
-        let parts = parts.map_err(|stop: PartStop| match stop {
-            PartStop::Refused(refused) => QueryEvaluationError::MemoryLimit(refused),
-            PartStop::Cancelled => QueryEvaluationError::Cancelled,
-            PartStop::Other(never) => match never {},
-        })?;
+        let parts = parts.map_err(part_stopped)?;
         let (mut out, mut charges) = (
             Vec::with_capacity(members.len()),
             Vec::with_capacity(parts.len()),

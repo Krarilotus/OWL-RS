@@ -54,6 +54,9 @@ BEGIN {
     allow["threads.rs|let thread = std::thread::Builder::new()"] = "the commands thread, at process start"
     allow["main.rs|nrese_server::threads::on_thread(stack, start)"] = "the commands thread, at process start, every command but serve"
     allow["main.rs|let _ = std::thread::Builder::new().spawn(move || {"] = "shutdown deadline log"
+    allow["http/log_tests.rs|tokio::task::spawn_blocking(move || wait(end))"] = "log tests (the end of a producer)"
+    count["http/log_tests.rs|tokio::task::spawn_blocking(move || wait(end))"] = 2
+    allow["http/log_tests.rs|tokio::spawn(async move {"] = "log tests (an AI provider)"
     allow["replication.rs|let task = tokio::spawn(async move {"] = "replication client"
     allow["replication.rs|tokio::spawn(async move {"] = "replication tests"
     count["replication.rs|tokio::spawn(async move {"] = 3
@@ -91,19 +94,17 @@ BEGIN {
 END { exit failed }
 '
 
-methods='bulk_load(_with)?|rematerialise(_until|_recording)?|rebuild_registered|execute_update(_str)?|execute_graph_(write|delete)|execute_statements|apply_replication_log|patch_repository_settings|pin_query|unpin_query|clear_query_cache|clear_inferred|use_dl(_recording)?|use_reasoning_rules'
+methods='bulk_load(_with)?|rematerialise(_until|_recording)?|rebuild_registered|execute_update(_str)?|execute_graph_(write|delete)|execute_statements|apply_replication_log|patch_repository_settings|pin_query|unpin_query|clear_query_cache|clear_inferred|settle_inferences|use_dl(_recording)?|use_reasoning_rules'
 sites "(\.|\bStoreService${separator})[[:space:]]*(r#)?($methods)[[:space:]]*\(" -- "$server" "$effect" |
 awk '
 BEGIN {
-    allow["main.rs|store.use_dl("] = "CLI store startup"
-    allow["main.rs|store.use_dl(reasoner.mode().is_dl(), reasoner.rules.is_some());"] = "CLI import"
-    allow["main.rs|.clear_inferred()"] = "CLI store startup"
-    allow["main.rs|store.rematerialise(program)"] = "CLI rematerialisation"
+    allow["main.rs|let settled = rebuilding(store, || store.settle_inferences(reasoning));"] = "CLI store startup"
+    allow["main.rs|let report = rebuilding(store, || store.rematerialise(program))"] = "CLI import"
     allow["main.rs|let report = store.bulk_load_with(&request, progress).map_err(|error| match error {"] = "CLI import"
     allow["replication.rs|let applied = store.apply_replication_log(&frames, &expected, &stop);"] = "v1.6 replication apply"
-    allow["http/api_v1.rs|.bulk_load_with(request, progress)"] = "import worker"
+    allow["http/api_v1.rs|let loaded = store.bulk_load_with(request, progress);"] = "import worker"
     allow["http/api_v1.rs|.rebuild_registered(state.repository_id(), Some(publication))"] = "explicit rebuild"
-    allow["http/api_v1.rs|.rebuild_registered(state.repository_id(), None)"] = "import settle"
+    allow["http/api_v1.rs|.rebuild_registered(state.repository_id(), None);"] = "import settle"
     allow["http/api_v1.rs|let (settings, reasoning) = changing.patch_repository_settings(publication, edit)?;"] = "settings patch through effect::untracked"
     allow["http/api_v1.rs|changing.patch_repository_settings(publication, |current| {"] = "rules removal through effect::untracked"
     allow["http/cache_api.rs|state.store().clear_query_cache();"] = "v1.6 cache clear"

@@ -101,10 +101,10 @@ fn description() -> &'static Value {
     })
 }
 
-/// Whether `body`, a 200's JSON to `GET` on the described `path`, has the form the description
-/// gives it: every required member, none it doesn't name, each of its type.
-pub fn body_is_as_described(path: &str, body: &Value) -> bool {
-    let answer = &description()["paths"][path]["get"]["responses"]["200"];
+/// Whether `body`, a 200's JSON to `method` (`get`) on the described `path`, has the form the
+/// description gives it: every required member, none it doesn't name, each of its type.
+pub fn body_is_as_described(method: &str, path: &str, body: &Value) -> bool {
+    let answer = &description()["paths"][path][method]["responses"]["200"];
     fits(&answer["content"]["application/json"]["schema"], body)
 }
 

@@ -84,6 +84,10 @@ class Settings(unittest.TestCase):
         self.assertEqual(flags("off", DOCKER_MEMORY="28g"), ["8G", "16G", None])
         self.assertEqual(flags("on", DOCKER_MEMORY="32g", QLEVER_MEMORY="26G", QLEVER_CACHE_MAX_SIZE="6G"),
                          ["8G", "26G", "6G"])
+        # The cache is a part of -m, so it never gets more: uncapped, in a large container, or where a case sets -m alone.
+        self.assertEqual(flags("on", DOCKER_MEMORY="0"), ["8G", "16G", "16G"])
+        self.assertEqual(flags("on", DOCKER_MEMORY="96g"), ["8G", "16G", "16G"])
+        self.assertEqual(flags("on", DOCKER_MEMORY="32g", QLEVER_MEMORY="4G"), ["8G", "4G", "4G"])
 
     def virtuoso(self, clients=0, **settings):
         box = Box()

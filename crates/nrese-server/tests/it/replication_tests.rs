@@ -146,7 +146,38 @@ async fn a_replica_follows_its_primary() -> Result<(), Box<dyn std::error::Error
         "the primary's inference: {inferred}"
     );
 
-    // The replica takes no writes.
+    // So does a backup of an earlier version the primary restores: what is written is the
+    // plain string, and what is inferred is made of it.
+    let old = "<http://example.com/a> <http://example.com/p> \"x\"^^<http://www.w3.org/1999/02/22-rdf-syntax-ns#langString> .\n\
+         <http://example.com/p> <http://www.w3.org/2000/01/rdf-schema#subPropertyOf> <http://example.com/q> .\n";
+    let restore = "/api/v1/repositories/nrese/restore";
+    let restored = reqwest::Client::new()
+        .post(format!("{base}{restore}"))
+        .header("content-type", "application/n-quads")
+        .body(old)
+        .send()
+        .await?;
+    assert!(restored.status().is_success(), "{}", restored.text().await?);
+    let written = "SELECT ?p ?o WHERE { ?s ?p ?o FILTER(ISLITERAL(?o) && DATATYPE(?o) = \
+         <http://www.w3.org/2001/XMLSchema#string>) } ORDER BY ?p";
+    catch_up(&base, &replica_state).await;
+    let want = query_text(primary_app.clone(), written).await?;
+    assert_eq!(want.matches("\"x\"").count(), 2, "{want}");
+    assert_eq!(query_text(replica_app.clone(), written).await?, want);
+
+    // The replica takes no writes, such a backup neither.
+    let response = replica_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(restore)
+                .method(Method::POST)
+                .header("content-type", "application/n-quads")
+                .body(Body::from(old))?,
+        )
+        .await?;
+    assert!(!response.status().is_success(), "{}", response.status());
+    assert_eq!(query_text(replica_app.clone(), written).await?, want);
     let response = replica_app
         .clone()
         .oneshot(
@@ -397,5 +428,55 @@ async fn a_bootstrap_names_the_data_directory_it_makes() -> Result<(), Box<dyn s
         wrong.push(format!("guard: bootstrap into open/a: {taken:?}"));
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
+/// Spec (`docs/ops/replication.md`): a primary's image is a repository's, whatever it holds: a replica
+/// starts from one with the server's own graphs alone, and from one emptied of them, and starts
+/// again after that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replica_starts_from_whatever_its_primary_holds() -> Result<(), Box<dyn std::error::Error>>
+{
+    let primary_dir = tempfile::tempdir()?;
+    let primary_state = state(
+        StoreService::new(StoreConfig::on_disk(primary_dir.path()))?,
+        ReplicationConfig {
+            mode: ReplicationMode::Primary,
+            ..ReplicationConfig::default()
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let primary_app = build_app(primary_state.clone());
+    tokio::spawn(async move {
+        axum::serve(listener, primary_app).await.expect("primary");
+    });
+    let config = ReplicationConfig {
+        mode: ReplicationMode::Replica,
+        primary: Some(base.clone()),
+        ..ReplicationConfig::default()
+    };
+    let statement = "DATA { GRAPH <urn:nrese:system:access> { ex:a ex:b ex:c } }";
+    for (operation, held) in [("INSERT", 1), ("DELETE", 0)] {
+        update(&base, &format!("{operation} {statement}")).await;
+        let replica_dir = tempfile::tempdir()?;
+        // What a start that was stopped before its image was placed leaves.
+        std::fs::write(replica_dir.path().join("store.role"), "role repository\n")?;
+        replication::bootstrap(&config, replica_dir.path())
+            .await?
+            .expect("a directory without a store takes the image");
+        for start in 1..=2 {
+            let store = StoreService::new(StoreConfig {
+                replica: true,
+                ..StoreConfig::on_disk(replica_dir.path())
+            })
+            .map_err(|error| format!("{operation}, start {start}: {error}"))?;
+            assert_eq!(
+                store.stats()?.quad_count,
+                held,
+                "{operation}, start {start}"
+            );
+        }
+    }
     Ok(())
 }

@@ -21,12 +21,14 @@ use super::to_rdf::{BlankNames, Emitter, QuadArena};
 use super::{JsonLdError, JsonLdErrorCode, JsonLdOptions};
 use crate::blank::BlankNodes;
 use crate::error::{RdfParseError, RdfSyntaxError, SkippedStatement, TextPosition};
+use crate::repair::LanguageStrings;
 
 /// The settings of [`crate::RdfParser`] JSON-LD uses.
 pub(crate) struct JsonLdSettings {
     pub(crate) base: Option<Iri<String>>,
     pub(crate) blank_nodes: BlankNodes,
     pub(crate) unchecked: bool,
+    pub(crate) language_strings: LanguageStrings,
     pub(crate) max_depth: usize,
     pub(crate) options: JsonLdOptions,
     /// After an element of a streamed top-level array (or `@graph` array) fails to
@@ -42,8 +44,6 @@ enum State {
         parser: JsonParserState,
         active: Arc<Context>,
         property: Option<&'static str>,
-        /// Where the document's `@context` stands in the text (empty: it has none).
-        context: Range<usize>,
     },
     Done,
 }
@@ -57,10 +57,13 @@ pub(crate) struct JsonLdParser<'a> {
 /// Everything but the text, so that the text can be borrowed while the rest changes.
 struct Core {
     state: State,
+    /// Where the document's `@context` stands in the text (empty: it has none).
+    context: Range<usize>,
     processor: Processor,
     names: BlankNames,
     base: Option<Arc<Iri<String>>>,
     unchecked: bool,
+    language_strings: LanguageStrings,
     max_depth: usize,
     recover: bool,
     arena: QuadArena,
@@ -118,10 +121,12 @@ impl<'a> JsonLdParser<'a> {
             text: text.map_err(|e| Some(syntax(e))),
             core: Core {
                 state: State::Start,
+                context: 0..0,
                 processor: Processor::new(settings.options),
                 names: BlankNames::new(settings.blank_nodes),
                 base: settings.base.map(Arc::new),
                 unchecked: settings.unchecked,
+                language_strings: settings.language_strings,
                 max_depth: settings.max_depth,
                 recover: settings.recover,
                 arena: QuadArena::default(),
@@ -188,7 +193,6 @@ impl Core {
                             parser: parser.state(),
                             active,
                             property: None,
-                            context: 0..0,
                         };
                     }
                     JsonEvent::StartObject => {
@@ -205,7 +209,6 @@ impl Core {
                 parser,
                 active,
                 property,
-                context,
             } => {
                 let mut parser = SliceJsonParser::resume(text, parser);
                 let before = parser.offset();
@@ -217,31 +220,32 @@ impl Core {
                         let expanded = Expander::new(&mut self.processor)
                             .with_base_url(self.base.clone())
                             .expand(&active, property, &element, false)
-                            .map(|items| items.into_vec())
-                            .map_err(|error| {
-                                let after = parser.offset();
-                                let at = |offset: usize| TextPosition {
-                                    offset: offset as u64,
-                                    ..TextPosition::default()
-                                };
-                                let start = value_start(text, before, after, ',');
-                                processing(error).with_statement(SkippedStatement {
-                                    span: at(start)..at(after),
-                                    context: text[context.clone()].to_owned(),
-                                    graph: None,
-                                })
-                            });
+                            .map(|items| items.into_vec());
+                        let expanded = expanded.map_err(processing);
+                        let emitted = expanded.and_then(|items| self.emit(&items));
+                        let emitted = emitted.map_err(|error| {
+                            let after = parser.offset();
+                            let at = |offset: usize| TextPosition {
+                                offset: offset as u64,
+                                ..TextPosition::default()
+                            };
+                            let start = value_start(text, before, after, ',');
+                            error.with_statement(SkippedStatement {
+                                span: at(start)..at(after),
+                                context: text[self.context.clone()].to_owned(),
+                                graph: None,
+                            })
+                        });
                         // The element was read whole: a recovering parser skips it and
                         // goes on with the next.
-                        if expanded.is_ok() || self.recover {
+                        if emitted.is_ok() || self.recover {
                             self.state = State::Items {
                                 parser: parser.state(),
                                 active,
                                 property,
-                                context,
                             };
                         }
-                        self.emit(&expanded?);
+                        emitted?;
                     }
                 }
             }
@@ -257,7 +261,6 @@ impl Core {
         start: usize,
     ) -> Result<(), RdfParseError> {
         let mut context = None;
-        let mut context_at = 0..0;
         let mut others: Vec<(Cow<'_, str>, Range<usize>)> = Vec::new();
         loop {
             match parser.next_event().map_err(syntax)? {
@@ -265,7 +268,7 @@ impl Core {
                     let before = parser.offset();
                     context = parser.next_value().map_err(syntax)?;
                     let after = parser.offset();
-                    context_at = value_start(text, before, after, ':')..after;
+                    self.context = value_start(text, before, after, ':')..after;
                 }
                 JsonEvent::ObjectKey(key) => {
                     let range = parser
@@ -310,7 +313,6 @@ impl Core {
                     parser: graph.state(),
                     active,
                     property: Some("@graph"),
-                    context: context_at,
                 };
                 return Ok(());
             }
@@ -320,8 +322,7 @@ impl Core {
                 .expand(&active, Some("@graph"), &element, false)
                 .map_err(processing)?
                 .into_vec();
-            self.emit(&items);
-            return Ok(());
+            return self.emit(&items).map_err(RdfParseError::from);
         }
         let document = SliceJsonParser::value_at(text, start)
             .with_max_depth(self.max_depth)
@@ -332,18 +333,27 @@ impl Core {
             .with_base_url(self.base.clone())
             .expand_document(&initial, &document)
             .map_err(processing)?;
-        self.emit(&items);
-        Ok(())
+        self.emit(&items).map_err(RdfParseError::from)
     }
 
-    fn emit(&mut self, items: &[Item]) {
+    /// The items' quads into the arena, or none of them and why they are refused.
+    fn emit(&mut self, items: &[Item]) -> Result<(), RdfSyntaxError> {
         let mut emitter = Emitter {
             arena: &mut self.arena,
             names: &mut self.names,
             rdf_direction: self.processor.options.rdf_direction,
             unchecked: self.unchecked,
+            language_strings: &self.language_strings,
             scratch: String::new(),
+            refused: None,
         };
         emitter.document(items);
+        match emitter.refused {
+            None => Ok(()),
+            Some(refusal) => {
+                self.arena.clear();
+                Err(processing(refusal).untagged())
+            }
+        }
     }
 }

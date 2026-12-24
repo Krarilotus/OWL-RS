@@ -44,7 +44,8 @@ pub(crate) fn fmt_iri(iri: &nrese_rdf::NamedNode, f: &mut Formatter<'_>) -> fmt:
 
 pub(crate) fn fmt_variable(v: &Variable, f: &mut Formatter<'_>) -> fmt::Result {
     f.write_str("?")?;
-    f.write_str(v.as_str())
+    // A path's inner node by the name the parser generated for it: a variable read back.
+    f.write_str(crate::internal::path_spelling(v).unwrap_or(v.as_str()))
 }
 
 /// What `write` writes, at most `limit` bytes of it, cut on a character boundary and marked

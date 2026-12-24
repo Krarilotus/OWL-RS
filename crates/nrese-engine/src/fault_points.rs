@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::time::Duration;
 
@@ -15,15 +16,27 @@ use parking_lot::Mutex;
 /// message, in order. The events are read as a log subscriber sees them, so an event left
 /// out or written twice shows.
 pub fn below_floor_warnings<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
+    warnings_from(BELOW_FLOOR_WARNING, f)
+}
+
+/// What `f` returns, and the messages of its warning events on this thread that start with
+/// `words`, in order.
+pub fn warnings_from<R>(words: &'static str, f: impl FnOnce() -> R) -> (R, Vec<String>) {
+    LazyLock::force(&SECOND);
     let events = std::sync::Arc::new(Mutex::new(Vec::new()));
-    let subscriber = Warnings(std::sync::Arc::clone(&events));
+    let subscriber = Warnings(words, std::sync::Arc::clone(&events));
     let result = tracing::subscriber::with_default(subscriber, f);
     let events = events.lock().clone();
     (result, events)
 }
 
-/// The warning events' messages that start with the below-floor warning's first words.
-struct Warnings(std::sync::Arc<Mutex<Vec<String>>>);
+/// A second subscriber, as long as the process lives. With one alone, a message asks only the
+/// thread that reaches it first whether anyone listens, and keeps its "no" for every thread.
+static SECOND: LazyLock<tracing::Dispatch> =
+    LazyLock::new(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+
+/// The warning events' messages that start with these words.
+struct Warnings(&'static str, std::sync::Arc<Mutex<Vec<String>>>);
 
 const BELOW_FLOOR_WARNING: &str =
     "a compaction while the store was reopened or restored was below the floor";
@@ -60,8 +73,8 @@ impl tracing::Subscriber for Warnings {
     fn event(&self, event: &tracing::Event<'_>) {
         let mut message = Message(String::new());
         event.record(&mut message);
-        if message.0.starts_with(BELOW_FLOOR_WARNING) {
-            self.0.lock().push(message.0);
+        if message.0.starts_with(self.0) {
+            self.1.lock().push(message.0);
         }
     }
 
@@ -328,5 +341,20 @@ pub(crate) fn cut_step() -> std::io::Result<()> {
             STOP_IN_CUT_AFTER.set(Some(left - 1));
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Spec ([`super::warnings_from`]): a message on this thread is caught, also where another
+    /// thread, on which nobody listens, reached the same one first.
+    #[test]
+    fn a_message_another_thread_reached_first_is_caught() {
+        let warn = || tracing::warn!("reached by two threads");
+        let ((), caught) = super::warnings_from("reached", || {
+            std::thread::spawn(warn).join().unwrap();
+            warn();
+        });
+        assert_eq!(caught, ["reached by two threads"]);
     }
 }

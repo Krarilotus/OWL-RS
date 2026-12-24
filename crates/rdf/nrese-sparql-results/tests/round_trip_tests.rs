@@ -50,7 +50,11 @@ fn terms(format: QueryResultsFormat) -> Vec<Term> {
         Literal::new_typed_literal("4.2E1", xsd::DOUBLE).into(),
         Literal::new_typed_literal("true", xsd::BOOLEAN).into(),
         Literal::new_typed_literal("not a number", xsd::INTEGER).into(),
-        Literal::new_typed_literal("x", NamedNode::new_unchecked("http://example.com/dt")).into(),
+        Literal::new_typed_literal(
+            "x",
+            nrese_rdf::Datatype::new(NamedNode::new_unchecked("http://example.com/dt")).unwrap(),
+        )
+        .into(),
         Triple::new(
             BlankNode::new_unchecked("s"),
             iri.clone(),

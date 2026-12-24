@@ -107,11 +107,11 @@ impl Later {
             Self::Commit => commit(engine, 2),
             Self::UnchangedCommit => commit(engine, 1),
             Self::UnchangedLoad => {
-                let load = engine.bulk_load(BulkMode::Append);
+                let load = engine.try_bulk_load(BulkMode::Append)?;
                 load.add(&[quad(1)]);
                 load.finish()
             }
-            Self::UnchangedRematerialisation => engine.rematerialisation().finish(Vec::new()),
+            Self::UnchangedRematerialisation => engine.try_rematerialisation()?.finish(Vec::new()),
         }
     }
 
@@ -190,17 +190,17 @@ impl Publication {
     fn run(self, engine: &Engine) -> EngineResult<CommitSummary> {
         match self {
             Self::Load(mode) => {
-                let load = engine.bulk_load(mode);
+                let load = engine.try_bulk_load(mode)?;
                 load.add(&[quad(10), quad(11)]);
                 load.finish()
             }
             Self::Spilled => {
-                let load = engine.bulk_load(BulkMode::Replace);
+                let load = engine.try_bulk_load(BulkMode::Replace)?;
                 load.add(&(10..18).map(quad).collect::<Vec<_>>());
                 load.finish()
             }
             Self::Rematerialisation => {
-                let rematerialisation = engine.rematerialisation();
+                let rematerialisation = engine.try_rematerialisation()?;
                 let id = |node: &NamedNode| {
                     rematerialisation.intern(nrese_rdf::TermRef::NamedNode(node.as_ref()))
                 };
@@ -585,7 +585,7 @@ fn small_segments() -> EngineConfig {
 }
 
 pub(super) fn commit(engine: &Engine, n: u64) -> EngineResult<CommitSummary> {
-    let mut tx = engine.transaction();
+    let mut tx = engine.try_transaction()?;
     tx.insert(quad(n).as_ref());
     tx.commit()
 }
@@ -1858,6 +1858,7 @@ fn store_directories_are_made_through_the_placement_owner() {
         "nrese-engine/src/durability/checkpoint.rs",
         "nrese-store/src/image_backup.rs",
         "nrese-store/src/catalog.rs",
+        "nrese-store/src/removal.rs",
         "nrese-store/src/metadata.rs",
         "nrese-server/src/replication.rs",
         "nrese-server/src/http/admin_dataset.rs",
@@ -1866,9 +1867,6 @@ fn store_directories_are_made_through_the_placement_owner() {
         "nrese-store/src/quarantine.rs",
         "nrese-store/src/service.rs",
     ];
-    // A rename recovery doesn't read: the catalogue moves a removed repository aside to delete
-    // it (a lost move leaves it to its tombstone, which is synced).
-    let exempt = ["std::fs::rename(&dir, &trash)"];
     let mut found = Vec::new();
     for file in files {
         let text = std::fs::read_to_string(crates.join(file)).unwrap();
@@ -1894,7 +1892,7 @@ fn store_directories_are_made_through_the_placement_owner() {
                 && !["tmp", "temporary", "staged", "partial", "placing"]
                     .iter()
                     .any(|temporary| line.contains(temporary));
-            if (makes || writes) && !exempt.iter().any(|exempt| line.contains(exempt)) {
+            if makes || writes {
                 found.push(format!("{file}:{}: {}", n + 1, line.trim()));
             }
         }
@@ -2280,7 +2278,12 @@ fn a_failed_commit_never_publishes_its_asserted_identity() {
             assert!(commit(&engine, 2).is_err());
             point.set(false);
         }
-        let mut tx = engine.transaction();
+        let mut tx = match engine.try_transaction() {
+            Ok(tx) => tx,
+            // The poisoned log lets nobody write: no identity is made.
+            Err(EngineError::WalPoisoned) if poisoned_first => continue,
+            Err(error) => panic!("{step}: {error:?}"),
+        };
         tx.insert(quad(3).as_ref());
         let reserved = tx.asserted_identity_after();
         point.set(!poisoned_first);
@@ -2306,6 +2309,182 @@ fn a_failed_commit_never_publishes_its_asserted_identity() {
                 .filter(|(_, identity)| *identity == reserved)
                 .map(|(at, _)| format!("{step}: {at} has the failed commit's identity")),
         );
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The log's rotation fails before anything of the commit is written: that commit is refused
+/// as the I/O error it is, its outcome known, and the log takes no more writes.
+#[test]
+fn a_commit_whose_rotation_fails_is_refused_with_the_cause() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(dir.path(), small_segments()).unwrap();
+    commit(&engine, 1).unwrap();
+    fault::FAIL_SEGMENT_PLACED.set(true);
+    let rotated = commit(&engine, 2);
+    fault::FAIL_SEGMENT_PLACED.set(false);
+    assert!(matches!(rotated, Err(EngineError::Io(_))), "{rotated:?}");
+    let next = commit(&engine, 3);
+    assert!(matches!(next, Err(EngineError::WalPoisoned)), "{next:?}");
+}
+
+/// A record whose write is cut off, and one whose journal can't say what it holds, may be on
+/// disk: the commit is told as unsettled with its revision, not as an I/O error, which would
+/// read as nothing written.
+#[test]
+fn a_commit_that_may_be_on_disk_is_told_as_unsettled() {
+    let cut = |engine: &Engine| {
+        fault::FAIL_RECORD_WRITE.set(true);
+        let cut = commit(engine, 2);
+        fault::FAIL_RECORD_WRITE.set(false);
+        cut
+    };
+    let unknown_note = |engine: &Engine| {
+        let mut tx = engine.try_transaction()?;
+        tx.insert(quad(2).as_ref());
+        tx.note_commit(Box::new(|_| {
+            Err(crate::NoteError::Unknown(std::io::Error::other("a test's")))
+        }));
+        tx.commit()
+    };
+    type Step<'a> = &'a dyn Fn(&Engine) -> EngineResult<CommitSummary>;
+    let rows: [(&str, Step<'_>); 2] = [("the record", &cut), ("the journal", &unknown_note)];
+    for (what, step) in rows {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(dir.path(), config()).unwrap();
+        commit(&engine, 1).unwrap();
+        let told = step(&engine);
+        assert_eq!(engine.snapshot().revision(), 1, "{what}");
+        assert!(
+            matches!(told, Err(EngineError::CommitUnsettled { revision: 2 })),
+            "{what}: {told:?}"
+        );
+    }
+}
+
+/// Once a write's outcome is unknown nobody gets the writer slot before a reopen: a bulk load
+/// that waited for it while the write failed is refused before it reads anything, as is every
+/// other way to write.
+#[test]
+fn nobody_gets_the_writer_slot_after_an_unknown_outcome() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(dir.path(), config()).unwrap();
+    commit(&engine, 1).unwrap();
+    let mut tx = engine.transaction();
+    tx.insert(quad(2).as_ref());
+    let queued = std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| engine.try_bulk_load(BulkMode::Append).map(drop));
+        fault::FAIL_RECORD_WRITE.set(true);
+        let cut = tx.commit();
+        fault::FAIL_RECORD_WRITE.set(false);
+        assert!(cut.is_err(), "the setup: {cut:?}");
+        waiting.join().unwrap()
+    });
+    let refused = [
+        ("the queued load", queued),
+        ("a transaction", engine.try_transaction().map(drop)),
+        ("a rebuild", engine.try_rematerialisation().map(drop)),
+    ];
+    for (who, answer) in refused {
+        assert!(
+            matches!(answer, Err(EngineError::WalPoisoned)),
+            "{who}: {answer:?}"
+        );
+    }
+    assert!(engine.transaction_if_idle().is_none());
+}
+
+/// A replica still gets the records its primary served before a write that was cut off.
+#[test]
+fn the_log_before_a_cut_write_is_still_served() {
+    let dir = tempfile::tempdir().unwrap();
+    commit(&Engine::open(dir.path(), config()).unwrap(), 1).unwrap();
+    let engine = Engine::open(dir.path(), config()).unwrap();
+    fault::FAIL_RECORD_WRITE.set(true);
+    let cut = commit(&engine, 2);
+    fault::FAIL_RECORD_WRITE.set(false);
+    assert!(cut.is_err(), "the setup: {cut:?}");
+    let batch = engine.log_since(0, 1 << 20).unwrap();
+    assert_eq!((batch.records, batch.last, batch.latest), (1, 1, 1));
+}
+
+/// Spec: an open whose log has a record that deletes more statements than its stack holds is
+/// refused as corruption, not a panic: it names the revision and the ways out, and leaves the
+/// log as it is. A restore up to the revision before that record, the way out it names, opens
+/// there. For an inferred deletion with no inference held, and three stated deletions with two
+/// statements. Guard: a log whose last record deletes all there is opens, empty.
+#[test]
+fn a_logged_record_deleting_more_than_there_is_refuses_the_open() {
+    let mut wrong = Vec::new();
+    for row in ["inferred", "stated"] {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(dir.path(), config()).unwrap();
+        commit(&engine, 1).unwrap();
+        commit(&engine, 2).unwrap();
+        drop(engine);
+        let (_, path) = super::wal::list_segments(&super::wal::wal_dir(dir.path()))
+            .unwrap()
+            .remove(0);
+        // Revision 3, of the entries revision 2 has: none of what it deletes is held.
+        let mut record = super::wal::read_segment(&path).unwrap().records.remove(1);
+        let held = std::mem::take(&mut record.inserts)[0];
+        record.revision = 3;
+        record.dictionary_start += record.keys.len() as u64;
+        record.keys.clear();
+        let [s, p, o] = [held.subject, held.predicate, held.object];
+        match row {
+            "inferred" => record.inferred_deletes.push(held.into()),
+            _ => record.deletes.extend(
+                [[p, p, s], [o, p, s], [o, p, p]]
+                    .map(|[s, p, o]| crate::EncodedQuad::new(s, p, o, held.graph)),
+            ),
+        }
+        let mut log = std::fs::read(&path).unwrap();
+        super::codec::encode_record(&record, &mut log).unwrap();
+        std::fs::write(&path, &log).unwrap();
+        let open = |config: EngineConfig| {
+            catch_unwind(AssertUnwindSafe(|| Engine::open(dir.path(), config)))
+                .map_err(|panic| panic_text(panic.as_ref()))
+        };
+        match open(config()) {
+            Ok(Err(EngineError::Corruption(why)))
+                if ["record 3 ", "empty data directory", "--until-revision 2"]
+                    .iter()
+                    .all(|part| why.contains(part)) => {}
+            Ok(Ok(engine)) => wrong.push(format!("{row}: opens at {}", engine.stats().revision)),
+            Ok(Err(error)) => wrong.push(format!("{row}: {error}")),
+            Err(panic) => wrong.push(format!("{row}: panicked: {panic}")),
+        }
+        if std::fs::read(&path).unwrap() != log {
+            wrong.push(format!("{row}: the log isn't as it was"));
+        }
+        let mut until = config();
+        until.durability.recover_until = Some(2);
+        match open(until) {
+            Ok(Ok(engine))
+                if engine.stats().revision == 2
+                    && contents(&engine) == HashSet::from([quad(1), quad(2)]) => {}
+            Ok(Ok(engine)) => wrong.push(format!(
+                "{row}, restored: {}, {:?}",
+                engine.stats().revision,
+                contents(&engine)
+            )),
+            Ok(Err(error)) => wrong.push(format!("{row}, restored: {error}")),
+            Err(panic) => wrong.push(format!("{row}, restored: panicked: {panic}")),
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(dir.path(), config()).unwrap();
+    commit(&engine, 1).unwrap();
+    commit(&engine, 2).unwrap();
+    let mut tx = engine.transaction();
+    assert!(tx.remove(quad(1).as_ref()) && tx.remove(quad(2).as_ref()));
+    tx.commit().unwrap();
+    drop(engine);
+    let engine = Engine::open(dir.path(), config()).unwrap();
+    let after = (engine.stats().revision, contents(&engine).len());
+    if after != (3, 0) {
+        wrong.push(format!("all deleted: {after:?}"));
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
