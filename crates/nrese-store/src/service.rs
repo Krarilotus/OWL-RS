@@ -2992,8 +2992,10 @@ impl StoreService {
         };
         status.incomplete("rules", reason);
         if status.regime == Some(nrese_sparql::Regime::Owl2Rl)
-            && let Some(key) =
-                crate::dl::query::key_without_property(at.snapshot(), prepared.access())
+            && let Some(key) = crate::dl::query::key_without_property(
+                at.snapshot(),
+                prepared.access().map(|a| &**a),
+            )
         {
             status.incomplete("rules", key);
         }
