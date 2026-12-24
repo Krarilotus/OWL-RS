@@ -194,7 +194,8 @@ pub(crate) struct Wal {
     active: File,
     active_first_revision: u64,
     active_bytes: u64,
-    bytes_since_checkpoint: u64,
+    /// Set by the store's open to what it replayed.
+    pub(super) bytes_since_checkpoint: u64,
     segment_bytes: u64,
     sync: SyncPolicy,
     poisoned: bool,
