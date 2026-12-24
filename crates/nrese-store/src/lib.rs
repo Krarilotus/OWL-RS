@@ -78,6 +78,8 @@ pub mod update;
 mod view;
 #[cfg(test)]
 mod witness;
+#[cfg(test)]
+mod write_effect_tests;
 
 pub use backup::{
     DIGEST_PREFIX, DatasetBackupArtifact, DatasetBackupFormat, DatasetExport, DatasetRestoreReport,

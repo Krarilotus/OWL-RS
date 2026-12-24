@@ -547,7 +547,7 @@ fn shacl_receipt_rebuild_keeps_its_effect_after_marker_failure() {
     crate::metadata::tests::FAIL_DIR_SYNC.set(false);
     let error = result.unwrap_err();
     assert!(
-        matches!(error, crate::StoreError::InferencesNotRecorded(_)),
+        matches!(error, crate::StoreError::Installed { .. }),
         "{error}"
     );
     assert_eq!(store.current_revision(), load.revision + 1);

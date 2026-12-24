@@ -415,6 +415,11 @@ impl Wal {
         encode_record_at(record, logged, &mut self.buffer)?; // nothing written yet on error
         // Lifted by the caller's install ([`Self::installed`]), or by a refusal below.
         self.poisoned = true;
+        let unsettled = |error: std::io::Error| {
+            let revision = record.revision;
+            tracing::error!(%error, revision, "a commit's outcome is unknown until the engine is reopened");
+            EngineError::CommitUnsettled { revision }
+        };
         if let Some(note) = note {
             match note(record.revision) {
                 Ok(()) => {}
@@ -422,7 +427,7 @@ impl Wal {
                     self.poisoned = false;
                     return Err(EngineError::CommitNoteRefused(error));
                 }
-                Err(crate::engine::NoteError::Unknown(error)) => return Err(error.into()),
+                Err(crate::engine::NoteError::Unknown(error)) => return Err(unsettled(error)),
             }
         }
         #[cfg(test)]
@@ -440,7 +445,8 @@ impl Wal {
                 SyncPolicy::EveryCommit => self.active.sync_data(),
                 SyncPolicy::OsBuffered => Ok(()),
             })
-            .and_then(|()| self.pending_names.settle())?;
+            .and_then(|()| self.pending_names.settle())
+            .map_err(unsettled)?;
         self.active_bytes += self.buffer.len() as u64;
         self.bytes_since_checkpoint += self.buffer.len() as u64;
         Ok(committed)

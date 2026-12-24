@@ -614,16 +614,15 @@ impl Quarantine {
             self.open_statement(id)?;
         }
         let at = now();
-        for id in &ids {
-            self.record(Resolution {
-                id: String::clone(id),
-                outcome: Outcome::Discarded,
-                at,
-                repairs: Vec::new(),
-                text: None,
-                note: note.clone(),
-            })?;
-        }
+        let discarded = ids.iter().map(|id| Resolution {
+            id: String::clone(id),
+            outcome: Outcome::Discarded,
+            at,
+            repairs: Vec::new(),
+            text: None,
+            note: note.clone(),
+        });
+        self.record(discarded.collect())?;
         Ok(ids.len() as u64)
     }
 
@@ -649,27 +648,30 @@ impl Quarantine {
         }
     }
 
-    /// Records `resolution`: appended to the log, then in effect.
-    fn record(&self, resolution: Resolution) -> StoreResult<()> {
-        if let Some(dir) = &self.dir {
-            self.append_resolution(dir, &resolution)
-                .map_err(AppendError::into_io)?;
+    /// Records `resolutions`: appended to the log, then in effect. All of them on success and
+    /// none on a plain failure; after an unsettled one, the next open's list says for each.
+    fn record(&self, resolutions: Vec<Resolution>) -> StoreResult<()> {
+        if let Some(dir) = self.dir.as_ref().filter(|_| !resolutions.is_empty()) {
+            self.append_resolutions(dir, &resolutions)
+                .map_err(|error| match error {
+                    AppendError::Clean(error) => StoreError::Io(error),
+                    AppendError::Unknown(error) => StoreError::Unsettled(error),
+                })?;
         }
-        self.state()
-            .resolutions
-            .insert(resolution.id.clone(), resolution);
+        let of = |resolution: Resolution| (resolution.id.clone(), resolution);
+        (self.state().resolutions).extend(resolutions.into_iter().map(of));
         Ok(())
     }
 
-    /// Appends `resolution` to the resolutions log in `dir`: the one way any resolution is
+    /// Appends `resolutions` to the resolutions log in `dir`: the one way any resolution is
     /// written (a discard, a readmission's commit note, its record after a commit that
     /// published nothing). An append that fails takes back what it may have written, so that
     /// no later record joins it; where that fails too, the log is latched [`Self::unknown`]
     /// and refuses every append until the next open repairs it.
-    fn append_resolution(&self, dir: &Path, resolution: &Resolution) -> Result<(), AppendError> {
+    fn append_resolutions(&self, dir: &Path, new: &[Resolution]) -> Result<(), AppendError> {
         self.appendable().map_err(AppendError::Clean)?;
         let before = log_len(dir).map_err(AppendError::Clean)?;
-        let Err(error) = append(dir, resolution) else {
+        let Err(error) = append(dir, new) else {
             return Ok(());
         };
         match take_back(dir, before) {
@@ -840,7 +842,7 @@ impl Quarantine {
 }
 
 /// Why a resolution's append failed, as the log is afterwards
-/// ([`Quarantine::append_resolution`]).
+/// ([`Quarantine::append_resolutions`]).
 enum AppendError {
     /// The log is as it was before the append.
     Clean(io::Error),
@@ -848,17 +850,9 @@ enum AppendError {
     Unknown(io::Error),
 }
 
-impl AppendError {
-    fn into_io(self) -> io::Error {
-        match self {
-            Self::Clean(error) | Self::Unknown(error) => error,
-        }
-    }
-}
-
-/// Writes `resolution` to the resolutions log in `dir`. Only through
-/// [`Quarantine::append_resolution`], which takes back a failed write.
-fn append(dir: &Path, resolution: &Resolution) -> io::Result<()> {
+/// Writes `resolutions` to the resolutions log in `dir`. Only through
+/// [`Quarantine::append_resolutions`], which takes back a failed write.
+fn append(dir: &Path, resolutions: &[Resolution]) -> io::Result<()> {
     #[cfg(test)]
     if tests::FAIL_RESOLUTION_APPEND.get() {
         return Err(io::Error::other(
@@ -875,19 +869,23 @@ fn append(dir: &Path, resolution: &Resolution) -> io::Result<()> {
         .create(true)
         .append(true)
         .open(&path)?;
-    let line = serde_json::to_string(resolution).expect("a resolution serialises");
+    let line = |resolution| {
+        let json = serde_json::to_string(resolution).expect("a resolution serialises");
+        json + "\n"
+    };
+    let lines: String = resolutions.iter().map(line).collect();
     #[cfg(test)]
     if tests::TORN_RESOLUTION_APPEND.get() {
-        log.write_all(&line.as_bytes()[..line.len() / 2])?;
+        log.write_all(&lines.as_bytes()[..lines.len() / 2])?;
         return Err(io::Error::other("the resolution's append tore (a test's)"));
     }
-    log.write_all(format!("{line}\n").as_bytes())?;
+    log.write_all(lines.as_bytes())?;
     log.sync_data()?;
     // A log that is a link to a file elsewhere: its target's names are durable before the
     // resolution is acknowledged. After the append, which
     // makes a target not there yet; a failure refuses the resolution, written
     // but not known durable, as a failed sync below does, and every resolution's append, a
-    // commit note's included, takes it back through [`Quarantine::append_resolution`].
+    // commit note's included, takes it back through [`Quarantine::append_resolutions`].
     nrese_engine::place::name_existing_file(&path)?;
     #[cfg(test)]
     if tests::FAIL_LOG_DIR_SYNC.get() {
@@ -1070,6 +1068,7 @@ pub fn readmit(
     id: &str,
     request: &Readmission,
 ) -> Result<Resolution, MutationError> {
+    ticket.claim(MutationKind::Statements)?;
     let quarantine = pipeline.store().quarantine();
     let _one = quarantine
         .resolving
@@ -1094,7 +1093,7 @@ pub fn readmit(
         let noted = std::sync::Arc::clone(&noted);
         let note: nrese_engine::CommitNote<'_> = Box::new(move |revision| {
             resolution.outcome = Outcome::Readmitted { revision };
-            match quarantine.append_resolution(&dir, &resolution) {
+            match quarantine.append_resolutions(&dir, std::slice::from_ref(&resolution)) {
                 Ok(()) => {
                     let _ = noted.set(revision);
                     #[cfg(test)]
@@ -1109,10 +1108,12 @@ pub fn readmit(
         note
     });
     let applied = pipeline.apply_noted(command, requester, ticket, note);
-    let revision = match applied {
-        Ok(MutationCommitReport::Applied { revision }) => revision,
-        Ok(other) => unreachable!("statements produced {other:?}"),
-        Err(error) => {
+    let (revision, later) = match (applied, ticket.write_effect().revision()) {
+        (Ok(MutationCommitReport::Applied { revision }), _) => (revision, Ok(())),
+        (Ok(other), _) => unreachable!("statements produced {other:?}"),
+        // Admitted, and a later step failed: resolved, and told of both.
+        (Err(error), Some(revision)) => (revision, Err(error)),
+        (Err(error), None) => {
             if noted.get().is_some() {
                 quarantine.state().deciding.insert(id.to_owned());
             }
@@ -1130,9 +1131,9 @@ pub fn readmit(
                 .resolutions
                 .insert(resolution.id.clone(), resolution.clone());
         }
-        None => quarantine.record(resolution.clone()).map_err(store_error)?,
+        None => (quarantine.record(vec![resolution.clone()])).map_err(store_error)?,
     }
-    Ok(resolution)
+    later.map(|()| resolution)
 }
 
 /// A file of a load, as its quarantine records it.
@@ -1180,6 +1181,16 @@ impl QuarantineCommitError {
         };
         format!(
             "the load published nothing. The quarantine record couldn't be kept: {self}. {advice}"
+        )
+    }
+
+    /// Tells the caller what happened when the load published `revision`, and what failed
+    /// `then` (a sentence with a leading space, or nothing); `retry_action` as in
+    /// [`Self::unpublished_message`].
+    pub fn published_message(&self, revision: u64, then: &str, retry_action: &str) -> String {
+        format!(
+            "the load completed at published revision {revision}. Its quarantine record couldn't be kept: {self}.{}{then} Don't {retry_action} it again.",
+            self.published_note()
         )
     }
 
@@ -2198,6 +2209,11 @@ mod tests {
         }
     }
 
+    /// The revision of a load that published without its quarantine record, and why.
+    fn unkept<T>(result: &Result<T, StoreError>) -> Option<(u64, &QuarantineCommitError)> {
+        result.as_ref().err()?.unkept_quarantine()
+    }
+
     /// A load that published nothing, whose file's placement wasn't made durable, takes its
     /// file back: nothing of it is listed or counted, and sending it again is safe.
     #[test]
@@ -2283,7 +2299,7 @@ mod tests {
             quarantine.fail_next_placement_sync();
         });
 
-        let Err(StoreError::LoadPublished { revision, .. }) = &run.result else {
+        let Some((revision, _)) = unkept(&run.result) else {
             panic!("{:?}", run.result);
         };
         let listed = run.listed();
@@ -2324,10 +2340,8 @@ mod tests {
         let published = FailedCommit::run(MIXED_LOAD, |quarantine, _| {
             quarantine.fail_next_rename_after_moving();
         });
-        let Err(StoreError::LoadPublished {
-            reason: QuarantineCommitError::PossiblyListed { load, .. },
-            ..
-        }) = &published.result
+        let Some((_, QuarantineCommitError::PossiblyListed { load, .. })) =
+            unkept(&published.result)
         else {
             panic!("{:?}", published.result);
         };
@@ -2406,11 +2420,8 @@ mod tests {
             quarantine.fail_next_rename_and_existence_check();
         });
 
-        let Err(StoreError::LoadPublished {
-            revision,
-            reason: QuarantineCommitError::PossiblyListed { load, .. },
-            ..
-        }) = &run.result
+        let Some((revision, QuarantineCommitError::PossiblyListed { load, .. })) =
+            unkept(&run.result)
         else {
             panic!("{:?}", run.result);
         };
@@ -2446,10 +2457,8 @@ mod tests {
         quarantine.fail_next_rename_after_moving();
         quarantine.fail_next_existence_check();
         let uncounted = bulk_load();
-        let Err(StoreError::LoadPublished {
-            reason: QuarantineCommitError::PossiblyListed { load, seen, .. },
-            ..
-        }) = &uncounted
+        let Some((_, QuarantineCommitError::PossiblyListed { load, seen, .. })) =
+            unkept(&uncounted)
         else {
             panic!("{uncounted:?}");
         };
@@ -2772,6 +2781,65 @@ mod tests {
             ));
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// An on-disk store in `dir` whose quarantine holds two statements, and their ids.
+    fn two_open(dir: &Path) -> (crate::StoreService, Vec<String>) {
+        let store_dir = dir.join("store");
+        fs::create_dir_all(&store_dir).unwrap();
+        let ids = quarantined(&store_dir, dir).to_vec();
+        let store = crate::StoreService::new(crate::StoreConfig::on_disk(&store_dir)).unwrap();
+        (store, ids)
+    }
+
+    /// A discard whose record may or may not be in the log (its append failed, and taking it
+    /// back failed too) is told as unknown until the store opens again, not as an I/O error,
+    /// which would read as nothing recorded.
+    #[test]
+    fn a_discard_that_may_be_recorded_is_told_as_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, ids) = two_open(dir.path());
+        FAIL_LOG_DIR_SYNC.set(true);
+        FAIL_TAKE_BACK.set(true);
+        let told = store.quarantine().discard(&ids[..1], None);
+        FAIL_TAKE_BACK.set(false);
+        FAIL_LOG_DIR_SYNC.set(false);
+        let told = told.unwrap_err().to_string();
+        assert!(
+            told.contains("unknown until the store is opened again"),
+            "{told}"
+        );
+    }
+
+    /// A discard of several statements is recorded for all of them or for none, wherever a
+    /// sync of its log's directory fails.
+    #[test]
+    fn a_discard_that_fails_discards_none_of_its_statements() {
+        use nrese_engine::fault_points::fail_dir_sync_after;
+        let mut failed = 0;
+        for passes in 0..12 {
+            let dir = tempfile::tempdir().unwrap();
+            let (store, ids) = two_open(dir.path());
+            let log_dir = dir.path().join("store").join(DIR);
+            fail_dir_sync_after(Some((&log_dir, passes)));
+            let discarded = store.quarantine().discard(&ids, None);
+            fail_dir_sync_after(None);
+            let left = if discarded.is_ok() { 0 } else { 2 };
+            failed += usize::from(discarded.is_err());
+            assert_eq!(
+                store.quarantine().open_count(),
+                left,
+                "{passes}: {discarded:?}"
+            );
+            drop(store);
+            let store_dir = dir.path().join("store");
+            let store = crate::StoreService::new(crate::StoreConfig::on_disk(&store_dir)).unwrap();
+            assert_eq!(store.quarantine().open_count(), left, "{passes}, reopened");
+        }
+        assert!(
+            failed > 0,
+            "the setup: no sync of the log's directory failed"
+        );
     }
 
     /// A resolution appended through a log that is a link to a file elsewhere is acknowledged

@@ -70,10 +70,13 @@ pub enum StoreError {
     /// A materialisation was stopped; the previous inferred stack stands.
     #[error("materialisation cancelled")]
     MaterialisationCancelled,
-    /// A recomputation published its inferred statements, then couldn't record them (the
-    /// reasoning state file): the store holds the new inferences, unrecorded.
-    #[error("the inferences were recomputed and published, but not recorded: {0}")]
-    InferencesNotRecorded(#[source] Box<StoreError>),
+    /// A write installed `revision`, and a later step of it failed: the store holds the change.
+    /// Told from the route's install record, whatever the kind of `cause`.
+    #[error("{}", installed_message(*.revision, .cause))]
+    Installed {
+        revision: u64,
+        cause: Box<StoreError>,
+    },
     /// A long operation stopped because the process reached its memory limit
     /// ([`crate::StoreConfig::process_memory_bytes`]); nothing of it was applied.
     #[error(
@@ -98,16 +101,15 @@ pub enum StoreError {
         "the enforcing SHACL gate cannot check a bulk load. Load with gates.undecided = mark (NRESE_GATES_UNDECIDED=mark) to publish it as not validated."
     )]
     ShaclImportRefused,
-    #[error(
-        "the load completed at published revision {revision}. Its quarantine record couldn't be kept: {reason}.{} Don't send it again.",
-        .reason.published_note()
-    )]
-    LoadPublished {
-        revision: u64,
-        #[source]
-        reason: crate::quarantine::QuarantineCommitError,
-    },
-    /// The quarantine record could not be kept and the load published no changes.
+    /// A mutation ticket given to a second write.
+    #[error("the mutation ticket was used by an earlier write: make one for each")]
+    TicketUsed,
+    /// A file beside the data may not last as written: a discard's record cut off that couldn't
+    /// be taken back, or a file in place whose directory's sync failed.
+    #[error("whether it was recorded is unknown until the store is opened again: {0}")]
+    Unsettled(#[source] std::io::Error),
+    /// The quarantine record could not be kept and the load published no changes; for a load
+    /// that did, the cause in [`Self::Installed`].
     #[error("{}", .0.unpublished_message("send", None))]
     LoadQuarantineNotRecorded(#[source] crate::quarantine::QuarantineCommitError),
     /// A classification or realisation request gave up waiting for the computation under
@@ -222,6 +224,36 @@ impl From<nrese_engine::SearchRefused> for StoreError {
 }
 
 impl StoreError {
+    /// `cause`, met by a write that had installed `revision`; one install is told once.
+    pub(crate) fn installed(revision: u64, cause: Self) -> Self {
+        match cause {
+            Self::Installed { revision: told, .. } if told == revision => cause,
+            cause => Self::Installed {
+                revision,
+                cause: Box::new(cause),
+            },
+        }
+    }
+
+    /// Whether what met this may be stored unserved: only opening the store again tells.
+    pub fn is_unsettled(&self) -> bool {
+        matches!(
+            self,
+            Self::Engine(EngineError::CommitUnsettled { .. }) | Self::Unsettled(_)
+        )
+    }
+
+    /// The revision of an installed load whose quarantine record couldn't be kept, and why.
+    pub fn unkept_quarantine(&self) -> Option<(u64, &crate::quarantine::QuarantineCommitError)> {
+        match self {
+            Self::Installed { revision, cause } => match &**cause {
+                Self::LoadQuarantineNotRecorded(reason) => Some((*revision, reason)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// This error with a memory refusal's bytes held and asked for left out (for a reader
     /// of some graphs: a scan of graphs it may not read can size them); any other as it is.
     /// A refusal is told `told`, the request's limit from configuration and whether it is
@@ -382,6 +414,7 @@ impl StoreError {
             | Self::RdfParse(RdfParseError::Syntax(_))
             | Self::ShaclShapes(_)
             | Self::ShaclImportRefused
+            | Self::TicketUsed
             | Self::Forbidden(_)
             | Self::ExplanationNeedsEveryGraph
             | Self::Quarantine(_)
@@ -394,12 +427,12 @@ impl StoreError {
             | Self::Engine(_)
             | Self::OntologyFileNotFound { .. }
             | Self::MaterialisationCancelled
-            | Self::InferencesNotRecorded(_)
+            | Self::Installed { .. }
+            | Self::Unsettled(_)
             | Self::ProcessMemoryLimit { .. }
             | Self::MemoryUnreadable { .. }
             | Self::MemoryLimitWithoutAmounts { .. }
             | Self::LoadCancelled
-            | Self::LoadPublished { .. }
             | Self::LoadQuarantineNotRecorded(_)
             | Self::Undecided(_)
             | Self::ClassificationCancelled
@@ -413,6 +446,16 @@ impl StoreError {
             // can't be proven complete).
             | Self::Incomplete(_) => false,
         }
+    }
+}
+
+/// What an error after an install says: the revision, then what failed.
+fn installed_message(revision: u64, cause: &StoreError) -> String {
+    match cause {
+        StoreError::LoadQuarantineNotRecorded(reason) => {
+            reason.published_message(revision, "", "send")
+        }
+        cause => format!("published at revision {revision}, then failed: {cause}"),
     }
 }
 

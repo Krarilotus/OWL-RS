@@ -508,6 +508,7 @@ For a write answered with `500`, follow the response's `detail`.
 | `the load published nothing` with `It's safe to send it again once the cause is resolved` | Send the document again once the cause is resolved. |
 | `the load published nothing` with a quarantine that may have been kept as a file in the server's data directory (`quarantine/load-<id>.jsonl` for the default repository, `repositories/<repository>/quarantine/load-<id>.jsonl` for another) | If the file the detail names is there, don't send the document again. If it isn't, sending it again is safe. If the server restarts before you send it again, check again. |
 | `whether it was applied is unknown: read the data before sending it again` | Check the data first. Send the write again only if it still needs to be applied. |
+| `the write-ahead log failed earlier; reopen the engine to recover` | Nothing of this write was applied. The repository takes no writes until the server restarts, because an earlier write's outcome is unknown. Restart it, check the data, then send the write again. |
 
 If the detail names a published revision, do not send the upload again, even if quarantine recording or reasoning failed.
 If it also names a load ID, that load's quarantined statements are listed under it (or, where the detail says so, may be), and a power loss may lose them.

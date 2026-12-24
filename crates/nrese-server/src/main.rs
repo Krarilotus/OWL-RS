@@ -773,24 +773,24 @@ fn bulk_load(store: &StoreService, load: LoadCommand, progress: &LoadProgress) -
         invalid: load.invalid,
     };
     let report = store.bulk_load_with(&request, progress).map_err(|error| match error {
-        nrese_store::StoreError::LoadPublished { revision, reason, .. } => anyhow::anyhow!(
-            "the load completed at published revision {revision}. Its quarantine record couldn't be kept: {reason}.{} Don't load it again.{}",
-            reason.published_note(),
-            progress.repaired_note()
-        ),
         nrese_store::StoreError::LoadQuarantineNotRecorded(error) => {
             let data_dir = &store.config().data_dir;
             anyhow::Error::msg(error.unpublished_message("load", Some(data_dir)))
         }
         error @ nrese_store::StoreError::ShaclImportRefused => anyhow::Error::new(error),
-        error => match progress.load_effect().revision() {
-            Some(revision) => anyhow::Error::new(error).context(
+        error => match (error.unkept_quarantine(), progress.load_effect().revision()) {
+            (Some((revision, reason)), _) => anyhow::anyhow!(
+                "the load completed at published revision {revision}. Its quarantine record couldn't be kept: {reason}.{} Don't load it again.{}",
+                reason.published_note(),
+                progress.repaired_note()
+            ),
+            (None, Some(revision)) => anyhow::Error::new(error).context(
                 format!(
                     "the load was published at revision {revision}. Don't load it again.{}",
                     progress.repaired_note()
                 ),
             ),
-            None => anyhow::Error::new(error).context("bulk load failed"),
+            (None, None) => anyhow::Error::new(error).context("bulk load failed"),
         },
     })?;
     let seconds = report.elapsed.as_secs_f64();

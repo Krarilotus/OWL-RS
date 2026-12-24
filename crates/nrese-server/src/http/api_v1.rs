@@ -262,7 +262,7 @@ pub async fn namespace_delete(
         .store()
         .namespaces()
         .remove(&prefix)
-        .map_err(|error| ApiError::internal(error.to_string()))?
+        .map_err(super::rdf4j::store_error)?
     {
         true => Ok(StatusCode::NO_CONTENT),
         false => Err(ApiError::not_found(format!("no namespace '{prefix}'"))),
@@ -1004,7 +1004,7 @@ pub async fn import(
                         error.unpublished_message("send", Some(state.repositories().data_dir())),
                     )
                 }
-                ImportIssue::Load(error @ nrese_store::StoreError::LoadPublished { .. }) => {
+                ImportIssue::Load(error) if error.unkept_quarantine().is_some() => {
                     ApiError::internal(format!("{error}{}", progress.repaired_note()))
                 }
                 ImportIssue::Load(error) if error.is_term_too_deep() => {
@@ -1013,29 +1013,19 @@ pub async fn import(
                 ImportIssue::Load(error) if error.is_request_error() => {
                     ApiError::bad_request(error.to_string())
                 }
-                ImportIssue::Load(_) => after_load(&progress, "send", None)
-                    .map_or_else(super::effect::unknown, ApiError::internal),
-                ImportIssue::Settle {
-                    revision,
-                    quarantined,
-                    error,
-                } => {
-                    match (
-                        load.revision(),
-                        quarantined,
-                        error
-                            .stop()
-                            .as_ref()
-                            .and_then(super::sparql::memory_stopped),
-                    ) {
-                        // A load that published and quarantined nothing, whose reasoning the
-                        // process's memory stopped: answered as the stop; the import may be
-                        // sent again.
-                        (None, None, Some(stopped)) => stopped,
-                        _ => ApiError::internal(format!(
-                            "the load completed at published revision {revision}. Reasoning failed: {error}. Don't send it again.{}",
-                            progress.repaired_note()
-                        )),
+                ImportIssue::Load(error) => match after_load(&progress, "send", None) {
+                    Some(told) => ApiError::internal(told),
+                    None if error.is_unsettled() => crate::access::unsettled(&error.to_string()),
+                    // Nothing of it is in: why, as a job says it.
+                    None => ApiError::internal(error.to_string()),
+                },
+                ImportIssue::Both(failed, reasoning) => ApiError::internal(
+                    both_failed(failed, reasoning, "send") + &progress.repaired_note(),
+                ),
+                ImportIssue::Settle { quarantined, error } => {
+                    match rebuild_failed(load, quarantined.as_deref(), error, "send") {
+                        Some(told) => ApiError::internal(told + &progress.repaired_note()),
+                        None => ApiError::from(error.clone()).noted(&progress.repaired_note()),
                     }
                 }
             };
@@ -1054,17 +1044,57 @@ fn after_load(
     issue: Option<&nrese_store::StoreError>,
 ) -> Option<String> {
     let revision = progress.load_effect().revision()?;
-    let detail = issue.map_or_else(String::new, |issue| format!("{issue}. "));
+    let detail = match issue {
+        Some(nrese_store::StoreError::Installed { cause, .. }) => format!("{cause}. "),
+        _ => String::new(),
+    };
     Some(format!(
         "the load was published at revision {revision}, then the import stopped. {detail}Don't {retry} it again.{}",
         progress.repaired_note()
     ))
 }
 
+/// What a client is told of an installed `load` and of its `reasoning`, which both failed later.
+fn both_failed(
+    load: &nrese_store::StoreError,
+    reasoning: &crate::repositories::CatalogError,
+    retry: &str,
+) -> String {
+    let then = format!(" Reasoning failed: {reasoning}.");
+    match load.unkept_quarantine() {
+        Some((revision, reason)) => reason.published_message(revision, &then, retry),
+        None => format!("the load was {load}.{then} Don't {retry} it again."),
+    }
+}
+
+/// What a client is told of a `load` that is done and whose rebuild failed with `error`.
+/// `None`: it changed nothing and quarantined nothing, so the rebuild's error is all there is
+/// to tell, and the import may be sent again.
+fn rebuild_failed(
+    load: WriteEffect,
+    quarantined: Option<&str>,
+    error: &crate::repositories::CatalogError,
+    retry: &str,
+) -> Option<String> {
+    let done = match load.revision() {
+        Some(revision) => format!("the load completed at published revision {revision}."),
+        None => "the load changed no data.".to_owned(),
+    };
+    let listed = match quarantined {
+        Some(id) => format!(" The statements it couldn't read are listed under load ID {id}."),
+        None if load.revision().is_none() => return None,
+        None => String::new(),
+    };
+    Some(format!(
+        "{done}{listed} Reasoning failed: {error}. Don't {retry} it again."
+    ))
+}
+
 enum ImportIssue {
     Load(nrese_store::StoreError),
+    /// The load is installed and failed later, and so did the rebuild after it.
+    Both(nrese_store::StoreError, crate::repositories::CatalogError),
     Settle {
-        revision: u64,
         /// The load's quarantine, if it kept one.
         quarantined: Option<String>,
         error: crate::repositories::CatalogError,
@@ -1085,22 +1115,29 @@ fn import_worker(
     ImportIssue,
 > {
     let store = state.store();
-    let loaded = store
-        .bulk_load_with(request, progress)
-        .map_err(ImportIssue::Load)?;
+    let loaded = store.bulk_load_with(request, progress);
+    // A load that is installed needs its inferences, whatever failed after it.
+    if progress.load_effect().revision().is_none()
+        && let Err(error) = loaded
+    {
+        return Err(ImportIssue::Load(error));
+    }
     #[cfg(feature = "fault-points")]
     store.load_panic_point(nrese_store::LoadPanic::AfterReturn);
     drop(remove);
     settling();
     let reasoning = state
         .repositories()
-        .rebuild_registered(state.repository_id(), None)
-        .map_err(|error| ImportIssue::Settle {
-            revision: loaded.revision,
-            quarantined: loaded.load.clone(),
+        .rebuild_registered(state.repository_id(), None);
+    match (loaded, reasoning) {
+        (Ok(loaded), Ok(reasoning)) => Ok((loaded, reasoning)),
+        (Ok(loaded), Err(error)) => Err(ImportIssue::Settle {
+            quarantined: loaded.load,
             error,
-        })?;
-    Ok((loaded, reasoning))
+        }),
+        (Err(load), Ok(_)) => Err(ImportIssue::Load(load)),
+        (Err(load), Err(error)) => Err(ImportIssue::Both(load, error)),
+    }
 }
 
 fn import_report(
@@ -1176,31 +1213,30 @@ fn start_import(
                 serde_json::to_value(import_report(&loaded, reasoning.as_ref(), load))
                     .map_err(|error| JobFailure::Failed(error.to_string()))
             }
-            Err(ImportIssue::Load(nrese_store::StoreError::LoadPublished { revision, reason })) => {
-                let warning = format!(
-                    "the quarantine record couldn't be kept: {reason}.{} Don't {retry} it again.",
-                    reason.published_note()
-                );
-                Ok(
-                    serde_json::json!({ "revision": revision, "warning": warning, "load_effect": load, "repaired": { "count": progress.repaired() } }),
-                )
+            Err(ImportIssue::Load(error)) => match error.unkept_quarantine() {
+                Some((revision, reason)) => {
+                    let warning = format!(
+                        "the quarantine record couldn't be kept: {reason}.{} Don't {retry} it again.",
+                        reason.published_note()
+                    );
+                    Ok(
+                        serde_json::json!({ "revision": revision, "warning": warning, "load_effect": load, "repaired": { "count": progress.repaired() } }),
+                    )
+                }
+                None => Err(match after_load(progress, retry, Some(&error)) {
+                    Some(detail) => JobFailure::Failed(detail),
+                    None => {
+                        JobFailure::of_load(error, retry, Some(state.repositories().data_dir()))
+                    }
+                }),
+            },
+            Err(ImportIssue::Both(load, reasoning)) => {
+                Err(JobFailure::Failed(both_failed(&load, &reasoning, retry)))
             }
-            Err(ImportIssue::Load(error)) => Err(match after_load(progress, retry, Some(&error)) {
-                Some(detail) => JobFailure::Failed(detail),
-                None => JobFailure::of_load(error, retry, Some(state.repositories().data_dir())),
-            }),
-            // A load that published and quarantined nothing is told by its reasoning's error
-            // alone: there is nothing it must not be sent again for.
-            Err(ImportIssue::Settle {
-                revision,
-                quarantined,
-                error,
-            }) => Err(JobFailure::Failed(match (load.revision(), quarantined) {
-                (None, None) => error.to_string(),
-                _ => format!(
-                    "the load completed at published revision {revision}. Reasoning failed: {error}. Don't {retry} it again."
-                ),
-            })),
+            Err(ImportIssue::Settle { quarantined, error }) => Err(JobFailure::Failed(
+                rebuild_failed(load, quarantined.as_deref(), &error, retry)
+                    .unwrap_or_else(|| error.to_string()),
+            )),
         };
         job.finish(outcome);
     });

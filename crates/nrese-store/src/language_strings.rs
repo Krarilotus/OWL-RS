@@ -139,7 +139,7 @@ impl StoreService {
         &self,
         done: &mut LanguageStringConversion,
     ) -> Result<bool, (bool, StoreError)> {
-        let mut tx = self.engine().transaction();
+        let mut tx = (self.engine().try_transaction()).map_err(|why| (false, why.into()))?;
         let base = tx.base().clone();
         if base.untagged_language_strings().next().is_none() {
             return Ok(false);

@@ -276,7 +276,7 @@ impl Engine {
         stop: &nrese_exec::stop::StopSource,
         mut certificate: impl FnMut() -> Option<super::Certificate>,
     ) -> EngineResult<Applied> {
-        let _slot = super::admit(&self.inner.writer, "writer")?;
+        let _slot = self.admit_writer()?;
         let shared = &self.inner.shared;
         if shared.dictionary.raised() {
             // Nothing checks what a log brings against what a raised store promises.
@@ -284,9 +284,6 @@ impl Engine {
                 "a store in the new format takes no primary's log: open it as a replica".to_owned(),
             ));
         }
-        // Asked once for every answer: an empty or all-skipped one publishes no record, so no
-        // append asks the log.
-        shared.acknowledge_unchanged()?;
         let records = self.checked_batch(frames, expected)?;
         let keys: Vec<&[u8]> = records
             .iter()

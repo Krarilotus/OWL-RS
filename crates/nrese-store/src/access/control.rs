@@ -21,7 +21,7 @@ use nrese_rdf::{DatatypeRef, Literal, NamedNode, Quad, Term};
 use super::login::{LoginLimits, Logins, hash_password};
 use super::rdf::{self, iri, term};
 use super::{AccessError, AccessState, AccessView, Change, Principal};
-use crate::{SparqlUpdateRequest, StatementPattern, SystemStore};
+use crate::{SparqlUpdateRequest, StatementPattern, StoreError, SystemStore};
 
 /// The graph of the access state in the system store.
 pub const STATE_GRAPH: &str = "urn:nrese:system:access";
@@ -295,9 +295,7 @@ impl AccessControl {
             update.push_str(&format!("DELETE DATA {{\n{}\n}} ;\n", data(&removed)));
         }
         update.push_str(&format!("INSERT DATA {{\n{}\n}}", data(&inserts)));
-        self.store
-            .update_ungated(&SparqlUpdateRequest::new(update))
-            .map_err(|error| AccessError::Store(error.to_string()))?;
+        let later = self.write(update)?;
         // Committed: the names it leaves with a local login join those that had one.
         for (name, user) in &after.users {
             if user.password_hash.is_some() {
@@ -309,7 +307,18 @@ impl AccessControl {
         if let Some(user) = ends_sessions {
             self.logins.close_all(&user);
         }
-        Ok(record)
+        later.map(|()| record)
+    }
+
+    /// Commits `update`. After an error it isn't in what the store serves, so nothing changes
+    /// here either. `Ok`: it is, the caller serves it too, and answers with what a later step
+    /// of the write met.
+    pub(super) fn write(&self, update: String) -> Result<Result<(), AccessError>, AccessError> {
+        match self.store.update_ungated(&SparqlUpdateRequest::new(update)) {
+            Ok(_) => Ok(Ok(())),
+            Err(error @ StoreError::Installed { .. }) => Ok(Err(error.into())),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// The change by `by` that creates or changes user `name`, setting `password` if given

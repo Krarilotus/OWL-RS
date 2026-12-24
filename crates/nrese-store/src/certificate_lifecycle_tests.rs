@@ -1435,6 +1435,15 @@ fn a_repair_commit_in_quarantine_establishes_no_consistency_it_did_not_check() {
         false => "ready",
     };
     let seen = seen.lock().unwrap().take();
+    // The commit stands, and its caller is told that the revalidation after it stopped.
+    let repaired = match repaired {
+        Err(crate::MutationError::Store {
+            source: crate::StoreError::Installed { .. },
+            ..
+        }) => Ok(()),
+        Err(error) => Err(error.to_string()),
+        Ok(_) => Err("nothing told of the stopped revalidation".to_owned()),
+    };
     match (repaired, seen) {
         (Ok(_), Some((consistency, entailed, copied, committed, quarantined))) => {
             cells.check(
