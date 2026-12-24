@@ -270,7 +270,7 @@ def plant(rows: dict, found: dict) -> str | None:
     name = next(name for name, row in rows.items() if "planted" in row)
     (here, mine), (there, twin) = found[name], found[rows[name]["planted"]]
     if not (here and there):
-        return "the planted loss has no count"
+        return "the planted loss has no count, " + "; ".join(f"{x}: {y}" for x, y in ((name, mine), (rows[name]["planted"], twin)) for y in y["why"])
     beyond, spread = (1 + mine["change"]) / (1 + twin["change"]) - 1, mine["spread"] + twin["spread"]
     says, _ = verdict(beyond, spread, rows[name]["bound"])
     mine |= {"says": "planted", "why": [f"{100 * beyond:+.2f} % beyond {rows[name]['planted']}, {100 * (PLANTED - 1):.0f} % planted"]}
