@@ -498,6 +498,12 @@ impl Snapshot {
         }
     }
 
+    /// Whether it is a view of a version, with inferred statements of its own (a reader's, a
+    /// dataset's, the OWL 2 DL bounds'), or a private transaction's state: not a version itself.
+    pub fn is_view(&self) -> bool {
+        self.statistics.view
+    }
+
     /// This snapshot reading the default graph expanded over the `owl:sameAs` classes of
     /// its inferred stack (each identity other than its class's representative stored as
     /// `identity sameAs representative`), as snapshots read with equality by

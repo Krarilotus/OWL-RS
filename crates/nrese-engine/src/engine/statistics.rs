@@ -134,7 +134,7 @@ pub(crate) struct Statistics {
     distinct: Mutex<Option<ChargedVec<Slot>>>,
     /// A view's statistics ([`Self::for_view`]): they keep no distinct count, so a view's
     /// planning query walks for itself and nothing of it outlives the query.
-    view: bool,
+    pub(super) view: bool,
     /// Node counts (distinct subjects and objects) of versions, exact. An entry holds its
     /// version weakly: while it does, the allocation can't be reused, so a pointer match
     /// is the same version (a transaction's pending snapshot shares its base's revision

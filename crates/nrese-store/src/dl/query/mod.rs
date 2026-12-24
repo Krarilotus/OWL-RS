@@ -1109,15 +1109,16 @@ pub(crate) fn certify(
 }
 
 /// `ask(snapshot)`, a question about all a reader reads: for a reader of every graph (no
-/// `access`) worked out once a version, in its publication's `slot`; one of some graphs, whose
-/// answer is theirs alone, asks each time.
+/// `access`) worked out once a version, in its publication's `slot`. A reader of some graphs,
+/// whose answer is theirs alone, asks each time, as does a read of a view: read first, it would
+/// take the slot from the version.
 fn of_the_version<T: Clone>(
     snapshot: &Snapshot,
     access: Option<&nrese_sparql::GraphAccess>,
     slot: fn(&crate::service::PublicationBasis) -> &crate::service::Kept<T>,
     ask: impl FnOnce(&Snapshot) -> T,
 ) -> T {
-    if access.is_some() {
+    if access.is_some() || snapshot.is_view() {
         return ask(snapshot);
     }
     crate::service::PublicationBasis::kept(snapshot, slot, snapshot.identity(), ask)
