@@ -581,13 +581,16 @@ fn a_query_near_its_limit_is_planned_with_the_shared_values() {
     assert!(matches!(rows, Ok(0)), "{rows:?}");
 }
 
-/// Spec: a list planning read isn't held through a step that makes many rows before its own.
+/// Spec: a list planning read isn't held through a step that makes many rows before its own,
+/// but where the request has room to spare.
 ///
 /// - Input: `a r ?x` (50 values), `?x s ?z` (200 for each, 10,000 in all), `c r ?z` and `d r ?z`
 ///   (the same 500 each), half of each inferred, after a commit elsewhere, within 321,024 bytes:
 ///   the smallest limit at which release 1.5.0, which reads no list there, answers. The rows of
-///   `?x s ?z` take 320,000 of them, the two lists 8,000.
-/// - Expected: 500 rows.
+///   `?x s ?z` take 320,000 of them, the two lists 8,000. And within 16 MiB, over a thousand
+///   times the lists.
+/// - Expected: 500 rows each time; `c`'s and `d`'s patterns are scanned anew within the first
+///   limit and not within the second. `a`'s, which has no list, is scanned in both.
 #[test]
 fn a_step_of_many_rows_has_the_room_of_the_lists_after_it() {
     let engine = loaded(false);
@@ -607,10 +610,14 @@ fn a_step_of_many_rows_has_the_room_of_the_lists_after_it() {
     let query = nrese_sparql_syntax::SparqlParser::new()
         .parse_query(text)
         .unwrap();
-    let memory = nrese_exec::Envelope::new(Some(321_024), None);
-    let (rows, lists) = rows_and_lists(&engine, &query, memory);
-    assert!(matches!(rows, Ok(500)), "{rows:?}");
-    assert!(lists > 0, "planning read no list");
+    for (limit, scanned) in [(321_024, 3), (16 << 20, 1)] {
+        let memory = nrese_exec::Envelope::new(Some(limit), None);
+        let scans = SCAN_READS.get();
+        let (rows, lists) = rows_and_lists(&engine, &query, memory);
+        assert!(matches!(rows, Ok(500)), "{limit}: {rows:?}");
+        assert!(lists > 0, "{limit}: planning read no list");
+        assert_eq!(SCAN_READS.get() - scans, scanned, "{limit}");
+    }
 }
 
 /// Spec: a read over ranges holds its table once: with room to spare, its peak is what the table

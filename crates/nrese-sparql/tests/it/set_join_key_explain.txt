@@ -335,7 +335,7 @@ slice | offset 0 limit 10 | estimate Some(1) | rows 0
       scan | ?product <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/productFeature> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/ProductFeature8> (read at planning) | estimate Some(4) | rows 4
       join | ?product <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/productFeature> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/ProductFeature9> (read at planning) | estimate Some(0) | rows 0
       index join | ?product <http://www.w3.org/2000/01/rdf-schema#label> ?label | 0 seeks, 0 from the root | estimate Some(0) | rows 0
-      index join | ?product <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/ProductType6> | 0 seeks, 0 from the root | estimate Some(0) | rows 0
+      index join | ?product <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/ProductType6> (read at planning) | estimate Some(0) | rows 0
       index join | ?product <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/productPropertyNumeric1> ?value1 | 0 seeks, 0 from the root | estimate Some(0) | rows 0
       filter | (?value1 > 100) | estimate Some(0) | rows 0
 == bsbm/explore-q02 (2 rows)
@@ -346,9 +346,9 @@ project | ?label ?comment ?producer ?productFeature ?propertyTextual1 ?propertyT
         bgp | 12 patterns | estimate Some(2) | rows 2
           scan | <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromProducer1/Product1> <http://www.w3.org/2000/01/rdf-schema#label> ?label | estimate Some(1) | rows 1
           cross product | <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromProducer1/Product1> <http://www.w3.org/2000/01/rdf-schema#comment> ?comment | estimate Some(1) | rows 1
-          cross product | <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromProducer1/Product1> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/producer> ?p | estimate Some(1) | rows 1
+          cross product | <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromProducer1/Product1> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/producer> ?p (read at planning) | estimate Some(1) | rows 1
           index join | ?p <http://www.w3.org/2000/01/rdf-schema#label> ?producer | 1 seeks, 1 from the root | estimate Some(1) | rows 1
-          join | <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromProducer1/Product1> <http://purl.org/dc/elements/1.1/publisher> ?p | estimate Some(1) | rows 1
+          join | <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromProducer1/Product1> <http://purl.org/dc/elements/1.1/publisher> ?p (read at planning) | estimate Some(1) | rows 1
           cross product | <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromProducer1/Product1> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/productPropertyTextual1> ?propertyTextual1 | estimate Some(1) | rows 1
           cross product | <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromProducer1/Product1> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/productPropertyTextual2> ?propertyTextual2 | estimate Some(1) | rows 1
           cross product | <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromProducer1/Product1> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/productPropertyTextual3> ?propertyTextual3 | estimate Some(1) | rows 1
@@ -385,7 +385,7 @@ slice | offset 5 limit 10 | estimate Some(0) | rows 0
         scan | ?product <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/productFeature> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/ProductFeature8> (read at planning) | estimate Some(4) | rows 4
         join | ?product <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/productFeature> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/ProductFeature9> (read at planning) | estimate Some(0) | rows 0
         index join | ?product <http://www.w3.org/2000/01/rdf-schema#label> ?label | 0 seeks, 0 from the root | estimate Some(0) | rows 0
-        index join | ?product <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/ProductType6> | 0 seeks, 0 from the root | estimate Some(0) | rows 0
+        index join | ?product <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/ProductType6> (read at planning) | estimate Some(0) | rows 0
         index join | ?product <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/productPropertyTextual1> ?propertyTextual | 0 seeks, 0 from the root | estimate Some(0) | rows 0
         index join | ?product <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/productPropertyNumeric1> ?p1 | 0 seeks, 0 from the root | estimate Some(0) | rows 0
         filter | (?p1 > 100) | estimate Some(0) | rows 0
@@ -393,7 +393,7 @@ slice | offset 5 limit 10 | estimate Some(0) | rows 0
         scan | ?product <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/ProductType6> (read at planning) | estimate Some(2) | rows 2
         join | ?product <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/productFeature> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/ProductFeature8> (read at planning) | estimate Some(1) | rows 1
         index join | ?product <http://www.w3.org/2000/01/rdf-schema#label> ?label | 1 seeks, 1 from the root | estimate Some(1) | rows 1
-        join | ?product <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/productFeature> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/ProductFeature10> | estimate Some(1) | rows 1
+        join | ?product <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/productFeature> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/ProductFeature10> (read at planning) | estimate Some(1) | rows 1
         join | ?product <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/productPropertyTextual1> ?propertyTextual | estimate Some(1) | rows 1
         join | ?product <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/productPropertyNumeric2> ?p2 | estimate Some(1) | rows 0
         filter | (?p2 > 500) | estimate Some(0) | rows 0

@@ -3722,15 +3722,16 @@ impl<'a> Context<'a> {
                 reads.release(k);
             }
         }
-        // A list is held until its step, and a step before could miss its room. So only the
-        // lists of the first steps are kept, up to the first step without a list on the first's
-        // variable: they work on listed values alone, and none makes more rows than it is given.
-        // Near the request's memory limit those of the first two, which would hold as much
-        // scanned.
-        if reads.bytes() > 0 {
+        // A list is held until its step, and a step before could miss its room. So without
+        // plenty of room only the lists of the first steps are kept, up to the first step
+        // without a list on the first's variable: they work on listed values alone, and none
+        // makes more rows than it is given. Near the request's memory limit those of the first
+        // two, which would hold as much scanned.
+        let times_left = self.memory.remaining() / reads.bytes().max(1);
+        if times_left < reads::TIMES_PLENTY {
             let first = scans[order[0]].vars();
             let listed = |&&k: &&usize| reads.list(k).is_some() && scans[k].vars() == first;
-            let near = self.memory.remaining() < reads.bytes().saturating_mul(reads::TIMES_LEFT);
+            let near = times_left < reads::TIMES_LEFT;
             let most = if near { 2 } else { order.len() };
             let kept = order.iter().take_while(listed).take(most).count();
             for &k in &order[kept..] {
