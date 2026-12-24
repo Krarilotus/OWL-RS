@@ -3773,23 +3773,32 @@ impl<'a> Context<'a> {
         // Under a small LIMIT the first pattern's first rows may do: read alone, and the next only
         // where they don't. Only where the first morsel probes the other patterns:
         // its first rows then cost what they cost in it, and none is joined twice. (By three
-        // morsels, so that the patterns are large enough beside a head read for nothing.) Each
-        // shares a variable with one before it, or the head would read it whole once more.
+        // morsels, so that the patterns are large enough beside a head read for nothing. A third
+        // pattern meets the rows of the join before it: where these are many, it may be read whole
+        // once more.)
         let probes = |i: &usize| self.index_join(3 * MIN_MORSEL, counts[*i]);
-        let linked = |at: usize| {
-            let known = |v: &Variable| order[..at].iter().any(|&k| scans[k].vars().contains(v));
-            scans[order[at]].vars().iter().any(known)
+        let permutation = scans[first].permutation_for(join_var.as_ref());
+        let first_vars = scans[first].vars();
+        // And only where the pages of a query then still fit together: each is cut from the join of
+        // another number of first rows, so the joins have to keep their order. They do where each
+        // later pattern shares with those before it the one variable that the first is sorted by:
+        // a join sorts its rows by what it probes with.
+        let sorted = sorted_columns(&scans[first], permutation, &first_vars);
+        let by = (sorted.first().map(|&column| &first_vars[column]))
+            .filter(|&v| Some(v) == join_var.as_ref());
+        let in_order = |at: usize| {
+            let known = |v: &&Variable| order[..at].iter().any(|&k| scans[k].vars().contains(v));
+            by.is_some() && scans[order[at]].vars().iter().filter(known).eq(by)
         };
         let head = limit
             .and_then(|limit| limit.checked_mul(HEAD_ROWS))
             .filter(|&rows| rows <= MAX_HEAD && order.len() > 1 && order.iter().all(probes))
-            .filter(|_| !self.as_written && (1..order.len()).all(linked))
+            .filter(|_| !self.as_written && (1..order.len()).all(in_order))
             .map(|rows| rows.max(MIN_HEAD));
         // Whole too where equal names are expanded: an open read holds their merge.
         let classes = || self.snapshot.equality_classes().filter(|c| !c.is_empty());
         let expands = || !self.snapshot.reads_canonically() && classes().is_some();
         // And where a filter stands on it, which then runs on several threads.
-        let first_vars = scans[first].vars();
         let filtered = (given.iter()).any(|(_, vars)| vars.iter().all(|v| first_vars.contains(v)));
         let whole =
             limit.is_none() || order.len() == 1 || first_vars.is_empty() || filtered || expands();
@@ -3798,16 +3807,20 @@ impl<'a> Context<'a> {
             None if !whole && counts[first] >= MIN_STAGED => MIN_MORSEL,
             _ => usize::MAX,
         };
-        let permutation = scans[first].permutation_for(join_var.as_ref());
         let mut reading: (Read, Option<_>) = Default::default();
         // A stage is as long as all before it, however few rows are wanted: so there are never many.
+        // With its estimate: what is left of the pattern, or the rows asked for where it goes on.
         let mut next_rows = |most: usize| {
-            let most = most.max(reading.0.rows);
+            let read = reading.0.rows;
+            let most = most.max(read);
             let open = || self.quads(&scans[first], permutation);
             let rows = self.scan_stage(&scans[first], permutation, &mut reading, open, most)?;
-            Ok::<_, NativeError>((rows, reading.0.more))
+            let more = reading.0.more;
+            let left = estimate(0).map(|all| all.saturating_sub(read as u64));
+            let about = left.map(|left| if more { left.min(most as u64) } else { left });
+            Ok::<_, NativeError>((rows, more, about))
         };
-        let mut more = false;
+        let (mut more, mut about) = (false, estimate(0));
         // The buffer, if kept: the first two steps' result (their join on their one variable
         // is the intersection of their lists).
         let buffer = if reused.is_none() {
@@ -3844,8 +3857,8 @@ impl<'a> Context<'a> {
                         self.read_solutions(&scans[first], values, held)?
                     }
                     (None, None) => {
-                        let (rows, left) = next_rows(stage)?;
-                        more = left;
+                        let rows;
+                        (rows, more, about) = next_rows(stage)?;
                         rows
                     }
                 };
@@ -3858,8 +3871,10 @@ impl<'a> Context<'a> {
                     let mut detail = triples[first].to_string();
                     if read {
                         detail.push_str(" (read at planning)");
+                    } else if more {
+                        detail.push_str(" (first rows)");
                     }
-                    self.note(operator, detail, estimate(0), result.table.len(), start);
+                    self.note(operator, detail, about, result.table.len(), start);
                 }
                 (self.filter_bound(result, filters)?, 1)
             }
@@ -4017,10 +4032,10 @@ impl<'a> Context<'a> {
                     self.consumed(std::mem::take(&mut result));
                     at = from;
                     let start = Instant::now();
-                    (result, more) = next_rows(size - morsel.rows())?;
+                    (result, more, about) = next_rows(size - morsel.rows())?;
                     if self.trace.is_some() {
                         let detail = format!("{} (next rows)", triples[first]);
-                        self.note("scan", detail, estimate(0), result.table.len(), start);
+                        self.note("scan", detail, about, result.table.len(), start);
                     }
                 }
                 let (table, held) = morsel.into_table().map_err(memory)?;
@@ -5358,6 +5373,7 @@ impl<'a> Context<'a> {
             let part = block(read.rows..read.rows.saturating_add(most))?;
             // Two stacks give no part, but maybe the whole.
             let whole = part.is_none() && most < usize::MAX;
+            debug_assert!(part.is_some() || read.rows == 0, "the whole after a part");
             if let Some(columns) = if whole { block(0..usize::MAX)? } else { part } {
                 let rows = columns.columns().first().map_or(0, Vec::len);
                 read.rows += rows;
@@ -5398,6 +5414,7 @@ impl<'a> Context<'a> {
         // One count a quad, as a second one shows in a long scan: those `left` until all rows
         // wanted may be there, or until the query is asked whether to stop.
         let (mut left, mut unasked) = (0usize, 0usize);
+        debug_assert!(quads.is_some() || read.rows == 0, "opened after a part");
         let open = quads.get_or_insert_with(open);
         'quads: loop {
             if left == 0 {
