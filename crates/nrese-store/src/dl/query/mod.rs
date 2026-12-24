@@ -1181,7 +1181,7 @@ fn spelling_reason(
         let asked = compared.iter().find(|(_, by)| !by.is_empty());
         let named = || {
             let same_as = snapshot.lookup(NamedNodeRef::new_unchecked(OWL_SAME_AS).into())?;
-            holds_literals(snapshot, Some(same_as), Some(access)).then_some(first)
+            holds_literals(&snapshot.stored(), Some(same_as), Some(access)).then_some(first)
         };
         return asked.or_else(named).map(unchecked);
     }
