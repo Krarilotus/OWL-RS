@@ -69,7 +69,7 @@ build() {
   if [ "$side" = after ]; then
     CARGO_TARGET_DIR=$work/check cargo clippy --locked -p nrese-count --all-targets -- -D warnings \
       > "$out/logs/clippy.log" 2>&1 || echo "the runner's clippy" >> "$out/broken.txt"
-    CARGO_TARGET_DIR=$work/check cargo test --locked -p nrese-count > "$out/logs/test.log" 2>&1 \
+    CARGO_TARGET_DIR=$work/check bash "$here"/scripts/tests-ran.sh cargo test --locked -p nrese-count > "$out/logs/test.log" 2>&1 \
       || echo "the runner's tests" >> "$out/broken.txt"
     [ ! -s "$out/broken.txt" ] || finish
   fi
