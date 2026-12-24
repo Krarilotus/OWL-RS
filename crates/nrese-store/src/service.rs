@@ -762,6 +762,8 @@ impl StoreService {
         if claimed.as_ref().is_none_or(|(_, says)| *says) {
             crate::process_settings::apply_process_settings(&config);
         }
+        let kept = (config.rules_name_untagged).then_some(nrese_engine::StoreFormat::AsFound);
+        let format = kept.unwrap_or(config.format);
         // Read once; both constructors take the same limit.
         let defaults = EngineConfig {
             max_triple_term_depth: config.max_triple_term_depth,
@@ -775,7 +777,7 @@ impl StoreService {
             Some((lock, says)) => {
                 let engine_config = EngineConfig {
                     durability: nrese_engine::DurabilityConfig {
-                        format: config.format,
+                        format,
                         verify_on_open: config.verify_on_open,
                         map_checkpoints: config.map_checkpoints,
                         checkpoint_after_wal_bytes: config.checkpoint_after_wal_bytes,
@@ -832,7 +834,7 @@ impl StoreService {
             before,
             &config,
         )?;
-        let raises = config.format == nrese_engine::StoreFormat::Raised && !config.replica;
+        let raises = format == nrese_engine::StoreFormat::Raised && !config.replica;
         if raises && config.mode == StoreMode::OnDisk {
             crate::language_strings::settle_originals(&config.data_dir, before)?;
         }

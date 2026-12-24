@@ -92,6 +92,13 @@ impl MutationPipeline {
     /// time: opening another replaces its rules and mode.
     pub fn open(store: Arc<StoreService>, reasoner: Arc<ReasonerService>) -> StoreResult<Self> {
         store.settle_inferences(reasoner.config())?;
+        if !store.config().replica && reasoner.config().names_untagged() {
+            let held = store.untagged_language_strings();
+            let dir = store.config().data_dir.display();
+            tracing::warn!(
+                "{held} values of the store in {dir} are language strings without a language, which its rules name. They stay, and the rules match no plain string by that name. Change the rules: the next start then makes such values plain strings"
+            );
+        }
         Ok(Self::new(store, reasoner))
     }
 

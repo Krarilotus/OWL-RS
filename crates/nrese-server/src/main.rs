@@ -362,6 +362,7 @@ async fn run() -> Result<()> {
             true => nrese_store::StoreFormat::AsFound,
             false => config.store.format,
         },
+        rules_name_untagged: default_reasoner.names_untagged(),
         ..config.store.clone()
     })?;
     if only_reads {
@@ -370,7 +371,7 @@ async fn run() -> Result<()> {
             eprintln!(
                 "this store has {held} literals of a form RDF doesn't have, language strings \
                  without a language: open it once for writing to convert them (a replica takes \
-                 that from its primary)"
+                 that from its primary, and a store whose rules name one keeps them)"
             );
         }
     }

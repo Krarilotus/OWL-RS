@@ -169,6 +169,8 @@ pub struct StoreConfig {
     /// are derived again after such an open, as after the ontology's preload, by
     /// [`crate::MutationPipeline::open`]: until then reads see the old ones, not certified. A command that only reads takes `AsFound`; a replica always has `Earlier`.
     pub format: nrese_engine::StoreFormat,
+    /// The rules in effect name such a string: `AsFound` then, whatever `format` says.
+    pub rules_name_untagged: bool,
     /// On disk: keep the WAL segments checkpoints cover in `wal-archive/` of the data
     /// directory (point-in-time restore; see `nrese_engine::DurabilityConfig::wal_archive`).
     pub wal_archive: bool,
@@ -500,6 +502,7 @@ impl StoreConfig {
             quarantine_context_bytes: DEFAULT_QUARANTINE_CONTEXT_BYTES,
             quarantine_text_bytes: DEFAULT_QUARANTINE_TEXT_BYTES,
             format: nrese_engine::StoreFormat::Raised,
+            rules_name_untagged: false,
             wal_archive: false,
             wal_damage: nrese_engine::WalDamage::Refuse,
             index_encoding: nrese_engine::IndexEncoding::Fast,
