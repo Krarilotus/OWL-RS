@@ -543,6 +543,14 @@ pub fn order(a: Option<&Term>, b: Option<&Term>) -> Ordering {
         }
         (Some(Term::BlankNode(x)), Some(Term::BlankNode(y))) => x.as_str().cmp(y.as_str()),
         (Some(Term::NamedNode(x)), Some(Term::NamedNode(y))) => x.as_str().cmp(y.as_str()),
+        // Two texts, compared where they stand: a value would be a copy of each.
+        (Some(Term::Literal(x)), Some(Term::Literal(y)))
+            if [x, y]
+                .iter()
+                .all(|text| text.is_plain() && text.language().is_none()) =>
+        {
+            x.value().cmp(y.value())
+        }
         (Some(Term::Literal(x)), Some(Term::Literal(y))) => {
             order_literals(&Value::of_literal(x), x, &Value::of_literal(y), y)
         }
@@ -603,11 +611,12 @@ pub(crate) fn inline_integer_rank(id: TermId) -> Option<u64> {
     order_key(id).map(|key| key & 15)
 }
 
-/// Over a column's ids (`UNDEF` aside), in one pass over their raw bits: `None` unless each
-/// is an inline integer; then whether they hold several datatypes, as [`inline_integer_rank`]
-/// tells them apart, and whether one has no order key. Each id's datatype is its kind's tag
-/// above a derived integer's code (0 for `xsd:integer`), with every code no datatype has as
-/// one; it stops within 64 ids of one that isn't an inline integer.
+/// Over a column's ids (`UNDEF` aside): `None` unless each is an inline integer; then whether they
+/// hold several datatypes, as [`inline_integer_rank`] tells them apart, and whether one has no
+/// order key. Each id's datatype is its kind's tag above a derived integer's code (0 for
+/// `xsd:integer`), with every code no datatype has as one. Up to the first id of another datatype
+/// than the first's, only that is asked; from there on it stops within 64 ids of one that isn't
+/// an inline integer.
 pub(crate) fn inline_integer_datatypes(ids: &[u64]) -> Option<(bool, bool)> {
     const DERIVED: u64 = TermKind::DerivedInteger as u64;
     const INTEGER: u64 = (TermKind::Integer as u64) << CODE_BITS;
@@ -617,15 +626,19 @@ pub(crate) fn inline_integer_datatypes(ids: &[u64]) -> Option<(bool, bool)> {
         let code = (raw & ((1 << CODE_BITS) - 1)).min(DERIVED_RANK.len() as u64);
         (tag << CODE_BITS) | (code * u64::from(tag == DERIVED))
     };
-    // Mostly every id is an `xsd:integer`.
-    let integer = |raw: u64| raw >> PAYLOAD_BITS == TermKind::Integer as u64;
-    let Some(first) = ids.iter().find(|&&raw| raw != UNDEF && !integer(raw)) else {
+    let Some(&first) = ids.iter().find(|&&raw| raw != UNDEF) else {
         return Some((false, false));
     };
-    let first = ids.iter().find(|&&raw| raw != UNDEF).unwrap_or(first);
-    let first = datatype(*first);
-    let (mut several, mut keyless) = (false, false);
-    for chunk in ids.chunks(64) {
+    let code = u64::from(first >> PAYLOAD_BITS == DERIVED) * ((1 << CODE_BITS) - 1);
+    let as_first = |raw: u64| (raw ^ first) & (u64::MAX << PAYLOAD_BITS | code) == 0;
+    let same = ids.iter().take_while(|&&raw| as_first(raw) || raw == UNDEF);
+    let rest = &ids[same.count()..];
+    let first = datatype(first);
+    if first != INTEGER && first >> CODE_BITS != DERIVED {
+        return None;
+    }
+    let (mut several, mut keyless) = (false, first == KEYLESS);
+    for chunk in rest.chunks(64) {
         let mut other = false;
         for &raw in chunk {
             let (bound, datatype) = (raw != UNDEF, datatype(raw));
@@ -1067,6 +1080,8 @@ mod tests {
             Literal::new_simple_literal("10").into(),
             Literal::new_language_tagged_literal_unchecked("b", "en").into(),
             Literal::new_language_tagged_literal_unchecked("a", "de").into(),
+            Literal::new_language_tagged_literal_unchecked("c", "de").into(),
+            Literal::new_language_tagged_literal_unchecked("15", "en").into(),
         ];
         terms.push(NamedNode::new_unchecked("http://example.com/x").into());
         terms
@@ -1145,6 +1160,19 @@ mod tests {
                 assert_eq!(told, expected, "{filled:x} with {other:x} at {place}");
             }
         }
+        // Two others, the second far behind the first.
+        for (last, expected) in [
+            (id("true", "boolean"), None),
+            (reserved, Some((true, true))),
+            (integer, Some((true, false))),
+        ] {
+            let mut ids = [integer; 200];
+            (ids[1], ids[129]) = (byte, last);
+            assert_eq!(inline_integer_datatypes(&ids), expected, "{last:x} at 129");
+        }
+        // Two codes that no datatype has are one datatype.
+        let two = [reserved, reserved + 1];
+        assert_eq!(inline_integer_datatypes(&two), Some((false, true)));
     }
 
     /// [`order_key`] on canonical inline integers: each of the 13 datatypes at the bounds of
