@@ -14,11 +14,12 @@ use std::sync::Arc;
 use nrese_json::{JsonEvent, ReaderJsonParser, SliceJsonParser, escape};
 use nrese_rdf::vocab::xsd;
 use nrese_rdf::{
-    BlankNode, Datatype, Literal, MAX_TRIPLE_TERM_DEPTH, NamedNode, NamedOrBlankNode,
-    NamedOrBlankNodeRef, Term, TermRef, Triple, Variable,
+    BlankNode, Datatype, Literal, MAX_TRIPLE_TERM_DEPTH, NamedNode, NamedOrBlankNodeRef, Term,
+    TermRef, Variable,
 };
 
 use crate::error::{QueryResultsParseError, QueryResultsSyntaxError};
+use crate::triple::{OpenTriple, Part};
 
 // ---------------------------------------------------------------------------------------
 // Writing
@@ -362,7 +363,7 @@ fn read_binding(events: &mut impl Events) -> Result<Vec<(String, Term)>, QueryRe
         if !matches!(events.next()?, JsonEvent::StartObject) {
             return Err(syntax(format!("the value of {name} must be an object")));
         }
-        binding.push((name, read_term(events, 0)?));
+        binding.push((name, read_term(events)?));
     }
 }
 
@@ -394,7 +395,7 @@ fn read_row(
                 variables[i]
             )));
         }
-        let term = read_term(events, 0)?;
+        let term = read_term(events)?;
         if row[i].replace(term).is_some() {
             return Err(syntax(format!(
                 "the variable {} twice in a binding",
@@ -431,12 +432,107 @@ enum TermType {
     Unknown(String),
 }
 
-/// A term object after its `{`.
-fn read_term(events: &mut impl Events, depth: usize) -> Result<Term, QueryResultsParseError> {
-    enum Value {
-        Text(String),
-        Triple(Box<Triple>),
+/// The value of a term object.
+enum Value {
+    Text(String),
+    Triple(Term),
+}
+
+/// The members of a term object, as far as they are read.
+#[derive(Default)]
+struct Members {
+    kind: Option<TermType>,
+    value: Option<Value>,
+    datatype: Option<String>,
+    language: Option<String>,
+    direction: Option<String>,
+}
+
+/// How far a term object was read.
+enum Object {
+    /// To its `}`.
+    Term(Term),
+    /// Into the triple that is its value, after that one's `{`.
+    Triple(Members),
+}
+
+impl From<Term> for Object {
+    fn from(term: Term) -> Self {
+        Self::Term(term)
     }
+}
+
+/// A term object after its `{`.
+fn read_term(events: &mut impl Events) -> Result<Term, QueryResultsParseError> {
+    read_object(events, Members::default(), read_triple)
+}
+
+/// The rest of a term object whose value is a triple, after that one's `{`; `around` are the
+/// object's members before it.
+fn read_triple(
+    events: &mut impl Events,
+    mut around: Members,
+) -> Result<Term, QueryResultsParseError> {
+    let mut triple = OpenTriple::default();
+    // The triples around this one, each with the members around it.
+    let mut open: Vec<(OpenTriple, Members)> = Vec::new();
+    loop {
+        // The next part, or the rest of the object whose value ended.
+        let (members, ended) = match events.next()? {
+            JsonEvent::ObjectKey(key) => {
+                triple.next = match key.as_ref() {
+                    "subject" => Part::Subject,
+                    "predicate" => Part::Predicate,
+                    "object" => Part::Object,
+                    other => {
+                        return Err(syntax(format!("an unknown member '{other}' of a triple")));
+                    }
+                };
+                if !matches!(events.next()?, JsonEvent::StartObject) {
+                    return Err(syntax("a member of a triple must be a term"));
+                }
+                (Members::default(), false)
+            }
+            JsonEvent::EndObject => {
+                let term = std::mem::take(&mut triple).close().map_err(syntax)?;
+                around.value = Some(Value::Triple(term));
+                (std::mem::take(&mut around), true)
+            }
+            _ => return Err(syntax("expected a member of a triple")),
+        };
+        match read_object(events, members, |_, members| Ok(Object::Triple(members)))? {
+            Object::Term(term) => {
+                if ended {
+                    let Some(outer) = open.pop() else {
+                        return Ok(term);
+                    };
+                    (triple, around) = outer;
+                }
+                triple.put(term);
+            }
+            Object::Triple(members) => {
+                // An object that has a second value: that one counts.
+                if !ended {
+                    if open.len() + 1 >= MAX_TRIPLE_TERM_DEPTH {
+                        return Err(syntax("triple terms nested too deeply"));
+                    }
+                    open.push((std::mem::take(&mut triple), around));
+                }
+                around = members;
+            }
+        }
+    }
+}
+
+/// Reads on in a term object with these `members` so far: to its `}`, or to `triple` once a
+/// triple's `{` is read as its value. In place, so that a plain term's members never go through
+/// memory between two functions.
+#[inline(always)]
+fn read_object<E: Events, T: From<Term>>(
+    events: &mut E,
+    members: Members,
+    triple: impl FnOnce(&mut E, Members) -> Result<T, QueryResultsParseError>,
+) -> Result<T, QueryResultsParseError> {
     /// The members of a term object.
     enum Member {
         Type,
@@ -446,8 +542,13 @@ fn read_term(events: &mut impl Events, depth: usize) -> Result<Term, QueryResult
         Direction,
         Other,
     }
-    let (mut kind, mut value, mut datatype, mut language, mut direction) =
-        (None, None, None, None, None);
+    let Members {
+        mut kind,
+        mut value,
+        mut datatype,
+        mut language,
+        mut direction,
+    } = members;
     loop {
         let member = match events.next()? {
             JsonEvent::ObjectKey(key) => match key.as_ref() {
@@ -465,10 +566,14 @@ fn read_term(events: &mut impl Events, depth: usize) -> Result<Term, QueryResult
             value = Some(match events.next()? {
                 JsonEvent::String(text) => Value::Text(text.into_owned()),
                 JsonEvent::StartObject => {
-                    if depth >= MAX_TRIPLE_TERM_DEPTH {
-                        return Err(syntax("triple terms nested too deeply"));
-                    }
-                    Value::Triple(Box::new(read_triple(events, depth + 1)?))
+                    let members = Members {
+                        kind,
+                        value,
+                        datatype,
+                        language,
+                        direction,
+                    };
+                    return triple(events, members);
                 }
                 _ => return Err(syntax("a term's value must be a string or a triple")),
             });
@@ -501,73 +606,46 @@ fn read_term(events: &mut impl Events, depth: usize) -> Result<Term, QueryResult
             "an IRI, blank node or literal with a triple as value",
         )),
     };
-    match kind {
-        TermType::Uri => Ok(NamedNode::new(text(value)?)
+    let term: Term = match kind {
+        TermType::Uri => NamedNode::new(text(value)?)
             .map_err(|e| syntax(format!("an invalid IRI: {e}")))?
-            .into()),
-        TermType::Bnode => Ok(BlankNode::new(text(value)?)
+            .into(),
+        TermType::Bnode => BlankNode::new(text(value)?)
             .map_err(|e| syntax(format!("an invalid blank node: {e}")))?
-            .into()),
+            .into(),
         TermType::Literal => {
             let value = text(value)?;
             match (language, datatype, direction) {
                 (Some(language), _, None) => Literal::new_language_tagged_literal(value, language)
-                    .map(Term::from)
-                    .map_err(|e| syntax(e.to_string())),
+                    .map_err(|e| syntax(e.to_string()))?
+                    .into(),
                 (Some(language), _, Some(direction)) => {
                     let direction = direction
                         .parse()
                         .map_err(|e: nrese_rdf::TermParseError| syntax(e.to_string()))?;
                     Literal::new_directional_language_tagged_literal(value, language, direction)
-                        .map(Term::from)
-                        .map_err(|e| syntax(e.to_string()))
+                        .map_err(|e| syntax(e.to_string()))?
+                        .into()
                 }
                 (None, Some(datatype), _) => {
                     let datatype = NamedNode::new(datatype)
                         .map_err(|e| syntax(format!("an invalid datatype: {e}")))?;
                     let datatype = Datatype::new(datatype)
                         .map_err(|_| syntax("a language-string datatype without 'xml:lang'"))?;
-                    Ok(Literal::new_typed_literal(value, datatype).into())
+                    Literal::new_typed_literal(value, datatype).into()
                 }
-                (None, None, _) => Ok(Literal::new_simple_literal(value).into()),
+                (None, None, _) => Literal::new_simple_literal(value).into(),
             }
         }
         TermType::Triple => match value {
-            Value::Triple(triple) => Ok(Term::Triple(triple)),
-            Value::Text(_) => Err(syntax("a triple term's value must be an object")),
+            Value::Triple(term) => term,
+            Value::Text(_) => return Err(syntax("a triple term's value must be an object")),
         },
-        TermType::Unknown(other) => Err(syntax(format!("an unknown term type '{other}'"))),
-    }
-}
-
-/// `{"subject": …, "predicate": …, "object": …}` after its `{`.
-fn read_triple(events: &mut impl Events, depth: usize) -> Result<Triple, QueryResultsParseError> {
-    let (mut subject, mut predicate, mut object) = (None, None, None);
-    loop {
-        let key = match events.next()? {
-            JsonEvent::ObjectKey(key) => key.into_owned(),
-            JsonEvent::EndObject => break,
-            _ => return Err(syntax("expected a member of a triple")),
-        };
-        if !matches!(events.next()?, JsonEvent::StartObject) {
-            return Err(syntax(format!("the {key} of a triple must be a term")));
+        TermType::Unknown(other) => {
+            return Err(syntax(format!("an unknown term type '{other}'")));
         }
-        let term = read_term(events, depth)?;
-        match key.as_str() {
-            "subject" => subject = Some(term),
-            "predicate" => predicate = Some(term),
-            "object" => object = Some(term),
-            other => return Err(syntax(format!("an unknown member '{other}' of a triple"))),
-        }
-    }
-    let subject =
-        NamedOrBlankNode::try_from(subject.ok_or_else(|| syntax("a triple without subject"))?)
-            .map_err(|e| syntax(format!("a triple's subject: {e}")))?;
-    let Some(Term::NamedNode(predicate)) = predicate else {
-        return Err(syntax("a triple's predicate must be an IRI"));
     };
-    let object = object.ok_or_else(|| syntax("a triple without object"))?;
-    Ok(Triple::new(subject, predicate, object))
+    Ok(term.into())
 }
 
 /// Skips the next value (whatever its nesting).
