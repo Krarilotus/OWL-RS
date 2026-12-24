@@ -539,6 +539,24 @@ mod tests {
         }
     }
 
+    /// What stands before, between and after escapes is text as it is, a character of several
+    /// bytes too.
+    #[test]
+    fn the_text_around_escapes_stays() {
+        for (written, text) in [
+            (r"a\u0062c\U00000064e", "abcde"),
+            (r"\u0061b\tc", "ab\tc"),
+            (r"é\u00e9é\\é\U0001F600é", "ééé\\é😀é"),
+        ] {
+            let literal: Term = Literal::new_simple_literal(text).into();
+            let read = parse_row(&format!("\"{written}\""), 1, 1).unwrap();
+            assert_eq!(read, [Some(literal)], "{written}");
+        }
+        let iri: Term = NamedNode::new_unchecked("http://e/abcde").into();
+        let read = parse_row(r"<http://e/a\u0062c\U00000064e>", 1, 1).unwrap();
+        assert_eq!(read, [Some(iri)]);
+    }
+
     #[test]
     fn heads_rows_and_errors() {
         assert!(matches!(parse_head("?a\t$b").unwrap(), Head::Variables(v) if v.len() == 2));
