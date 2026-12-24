@@ -767,6 +767,9 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
     if args.runs == 0 || args.reason_runs == 0 || args.batch == 0 {
         return Err("--runs, --reason-runs and --batch must be > 0".into());
     }
+    if args.after_only && args.then_commits.is_empty() {
+        return Err("--after-only needs --then-commits".into());
+    }
     Ok(args)
 }
 
