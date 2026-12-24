@@ -182,7 +182,10 @@ fn a_variable_and_a_blank_node_of_one_name_share_nothing() {
             pattern.to_string().contains(&format!("{name} <urn:r>")),
             "the name is kept: {pattern}"
         );
-        let GraphPattern::Join { inputs } = super::rewrite(&pattern) else {
+        let GraphPattern::Project { inner, .. } = super::rewrite(&pattern) else {
+            unreachable!("a SELECT's variables: {text}")
+        };
+        let GraphPattern::Join { inputs } = *inner else {
             unreachable!("a join: {text}")
         };
         let triples = inputs.iter().filter_map(|input| match input {
