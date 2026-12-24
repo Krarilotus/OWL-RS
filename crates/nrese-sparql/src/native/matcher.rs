@@ -73,10 +73,14 @@ impl Fixed {
         // Each part is in every match: the longest is the rarest, the first of several.
         let runs = parts.windows(2).rev().filter_map(before_fixed);
         let (_, _, text) = runs.max_by_key(|(_, _, text)| text.0.len())?;
-        // For one that what stands before it can't be, the library looks first itself.
-        let hidden = |two: &[&Hir]| {
-            before_fixed(two).is_some() || !matches!(two[1].kind(), HirKind::Literal(_))
+        // For one that what stands before it can't be, the library may look first itself: always at the
+        // end of a pattern, and it is no loss to leave it the others.
+        let is_fixed = |part: &Hir| match part.kind() {
+            HirKind::Literal(_) => true,
+            HirKind::Repetition(of) => of.min > 0 && matches!(of.sub.kind(), HirKind::Literal(_)),
+            _ => false,
         };
+        let hidden = |two: &[&Hir]| before_fixed(two).is_some() || !is_fixed(two[1]);
         let start = all.get(..2).and_then(before_fixed);
         let start = start.filter(|(run, _, first)| {
             run.min <= 1 && *first == text && parts.windows(2).all(hidden)
@@ -383,6 +387,7 @@ mod tests {
             (r"\w+ed\s+by", Some(("ed", No))),
             (r"\w+s\s+\(", Some(("s", No))),
             (r"\w+s\s+\(\w+", Some(("s", No))),
+            (r"\w+ing\s*\.{3}", Some(("ing", No))),
             (r"\w{2,}ing", Some(("ing", No))),
             (r"\w+\bing\s", Some(("ing", No))),
             (r"(?m)^\w+ing\s", Some(("ing", No))),
