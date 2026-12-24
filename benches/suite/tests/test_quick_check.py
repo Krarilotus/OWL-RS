@@ -769,7 +769,7 @@ class GateHost(fixture.Repo):
             (self.repo / rel).parent.mkdir(parents=True, exist_ok=True)
             (self.repo / rel).write_text(body)
         self.empty = self.git(self.repo, "hash-object", "/dev/null")
-        for home in (self.cache, self.cache / "quick"):  # the suite's Python, made already in each mode's place
+        for home in (self.cache, self.cache / "quick", self.cache / "quick-2"):  # the suite's Python, made already in each place
             python = home / f"py-{self.empty[:12]}" / "bin"
             python.mkdir(parents=True)
             (python / "python").write_text('#!/bin/sh\nexec python3 "$@"\n')
