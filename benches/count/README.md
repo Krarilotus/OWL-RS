@@ -83,7 +83,7 @@ went, and is level only with a timed run beside it, unless the list says why not
 | **more**, fewer | by more than the spread and more than the bound (0.5 %; 1 % for the classifications) |
 | no more | the rest that was compared |
 | **gain shrank** | the row's bound is below 0, a gain that has to stay, and it no longer does |
-| unsteady | equal runs lie further apart than the bound: a change of that size wouldn't show |
+| unsteady | equal runs lie further apart than the bound: no verdict, however large the change |
 | fits, **no longer fits** | the query was answered within the row's memory limit, or no more on the head; it is not counted |
 | not comparable, not compared | the sides answer differently or one of them doesn't build; both are one program |
 | no count | a run failed or answered wrongly; every row, if the job didn't end well or a file is missing |

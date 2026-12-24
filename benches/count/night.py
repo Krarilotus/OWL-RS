@@ -35,9 +35,9 @@ WORSE = ("more", "gain shrank", "no longer fits")
 HEAD = """\
 Instruction counts of the catalogue's cases. They can't see time, memory, input and output, or
 waiting, so "no more" or "fewer" instructions is not level or faster: what threads share can cost far more
-time than instructions. A row marked "needs a time" is level only with a timed run beside it. A large copy
-counts byte by byte, though it takes next to no time: such a difference needs a time too. Both sides run the
-perf lab, the runner and the build settings (`.cargo/config.toml`) of {tool}."""
+time than instructions. A row marked "needs a time", here {marked}, is level only with a timed run beside it.
+A large copy counts byte by byte, though it takes next to no time: such a difference needs a time too. Both
+sides run the perf lab, the runner and the build settings (`.cargo/config.toml`) of {tool}."""
 
 
 def release() -> dict[str, str]:
@@ -203,10 +203,12 @@ def job(crates: str, work: Path, out: Path) -> None:
 
 def verdict(change: float, spread: float, bound: float) -> tuple[str, list[str]]:
     """What was seen of the instructions, never "level" or "faster", and by what measure."""
+    if spread > abs(bound):
+        return "unsteady", ["equal runs lie further apart than its bound"]
     if bound < 0:  # the row guards a gain
         return ("gain shrank", [f"it has to stay at {100 * bound:g} %"]) if change > bound else ("fewer", [])
     if abs(change) <= spread:
-        return ("no more", ["within the spread"]) if spread <= bound else ("unsteady", ["a change of its bound wouldn't show"])
+        return "no more", ["within the spread"]
     if abs(change) <= bound:
         return "no more", [f"within its bound of {100 * bound:g} %"]
     return "more" if change > 0 else "fewer", []
@@ -314,11 +316,11 @@ def night(job_id: str, given: object) -> dict:
 def table(said: dict) -> str:
     short = said["release"]["commit"][:9]
     pair = said["pair"].replace(short, f"{said['release']['name']} ({short})")
-    compared = sum(row["compared"] for row in said["rows"])
+    compared, marked = (sum(row[x] == y for row in said["rows"]) for x, y in (("compared", True), ("time", "needs a time")))
     text = [f"**{'A check of the tool, one commit against itself, no comparison: ' if said['itself'] else ''}{pair or 'No pair'}**, "
-            f"job {said['job']}: {compared} of {len(said['rows'])} rows compared, {sum(row['says'] == 'unsteady' for row in said['rows'])} unsteady, {sum(row['says'] in WORSE for row in said['rows'])} worse, {sum(row['time'] == 'needs a time' for row in said['rows'])} need a time, "
+            f"job {said['job']}: {compared} of {len(said['rows'])} rows compared, {sum(row['says'] == 'unsteady' for row in said['rows'])} unsteady, {sum(row['says'] in WORSE for row in said['rows'])} worse, {marked} need a time, "
             f"{sum('took another route' in ' '.join(row.get('why', [])) for row in said['rows'])} off their route. "
-            f"Planted loss: {said['planted'] or 'not looked for'}.", "", HEAD.format(tool=said["tool"] or "one commit"), "",
+            f"Planted loss: {said['planted'] or 'not looked for'}.", "", HEAD.format(tool=said["tool"] or "one commit", marked="every row" if marked == len(said["rows"]) else f"{marked} of {len(said['rows'])} rows"), "",
             "| row | instructions | change | spread | before, a call | after | time | |", "|---|---|---|---|---|---|---|---|"]
     for row in said["rows"]:
         figures = [f"{100 * row['change']:+.2f} %", f"{100 * row['spread']:.2f} %", f"{row['before']:,.0f}", f"{row['after']:,.0f}"] if "change" in row else ["-"] * 4
