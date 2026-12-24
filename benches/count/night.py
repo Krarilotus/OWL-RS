@@ -82,7 +82,7 @@ def command(name: str, row: dict, side: str, calls: int, files: dict, work: Path
     data = f"{files[row['twice'] if 'twice' in row and calls == row['sizes'][1] else row['data']]}{row.get('beside', '')}"
     if "read" in row:
         return [f"lab-{side}", row["read"], data, "--runs", str(calls)]
-    args = [f"lab-{side}", "--load", data, "--threads", str(row.get("threads", 1)), "--timeout-s", "800", *row.get("args", [])]
+    args = [f"lab-{side}", "--load", data, "--threads", "1", "--timeout-s", "800", *row.get("args", [])]
     if "commits" in row:
         lines = Path(f"{data}{row['commits']}").read_text(encoding="utf-8").splitlines()[:calls]
         if len(lines) != calls:
@@ -149,7 +149,7 @@ def ask(name: str, row: dict, side: str, argv: list[str], work: Path, out: Path)
     """The row once on SIDE, without the counter: its answer, a count's value, the plan's operators, the index's
     runs after its commits, and a digest of the whole answer."""
     results, log = work / "results" / side / name, out / "logs" / f"{side}-{name}-asked"
-    env = {"RAYON_NUM_THREADS": str(row.get("threads", 1))} | ({"NRESE_MAX_QUERY_MEMORY_BYTES": str(row["fits"])} if "fits" in row else {})
+    env = {"RAYON_NUM_THREADS": "1"} | ({"NRESE_MAX_QUERY_MEMORY_BYTES": str(row["fits"])} if "fits" in row else {})
     run([work / "bin" / argv[0], *argv[1:], "--routes", *(["--cache-hits"] if "cache" in row else []), "--results", str(results), "--json", f"{log}.json"], Path(f"{log}.log"), env)
     said = said_by(Path(f"{log}.json"))
     found = {"answer": answer(said)}
@@ -167,11 +167,11 @@ def ask(name: str, row: dict, side: str, argv: list[str], work: Path, out: Path)
     return found
 
 
-def count(key: tuple, argv: list[str], threads: int, hashes: dict, work: Path, out: Path) -> str:
+def count(key: tuple, argv: list[str], hashes: dict, work: Path, out: Path) -> str:
     """One counted process, of the program whose hash is on record: its line of counts.tsv."""
     log = out / "logs" / f"{'-'.join(map(str, key))}.log"
     program, lab, code = work / "bin" / argv[0], argv[0].startswith("lab-"), 99
-    env = {"RAYON_NUM_THREADS": str(threads), "VALGRIND_LIB": str(work / "valgrind/usr/libexec/valgrind")}
+    env = {"RAYON_NUM_THREADS": "1", "VALGRIND_LIB": str(work / "valgrind/usr/libexec/valgrind")}
     if hashlib.sha256(program.read_bytes()).hexdigest() == hashes[argv[0]]:
         code = run([work / "valgrind/usr/bin/valgrind", "--tool=callgrind", "--callgrind-out-file=/dev/null", program, *argv[1:],
                     *(["--json", f"{log}.json"] if lab else [])], log, env)
@@ -194,7 +194,7 @@ def job(crates: str, work: Path, out: Path) -> None:
         found = {name: {side: asked[name, side].result() for side in SIDES} for name, side in asked if side == "before"}
         (out / "asked.json").write_text(json.dumps(found, indent=1) + "\n", encoding="utf-8")
         # Both sides in turns; every command is ready before the first run, as some write its files.
-        planned = [((side, name, calls, run), command(name, row, side, calls, files, work), row.get("threads", 1))
+        planned = [((side, name, calls, run), command(name, row, side, calls, files, work))
                    for run in range(1, RUNS + 1) for name, row in rows.items() if "fits" not in row for calls in row["sizes"] for side in SIDES]
         lines = list(pool.map(lambda one: count(*one, hashes, work, out), planned))
     (out / "counts.tsv").write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -308,14 +308,14 @@ def night(job_id: str, given: object, last: dict | None = None) -> dict:
     else:
         try:
             out = Path(given["run_path"])
-            plan = json.loads((out / "plan.json").read_text(encoding="utf-8"))
+            # A refused job was asked nothing, and has no plan and no programs.
+            ended = (out / "refused.txt").exists() or (out / "broken.txt").exists()
+            plan = {"runs": RUNS, "release": release(), "rows": rows} if ended else json.loads((out / "plan.json").read_text(encoding="utf-8"))
             rows, said["release"], said["crates"] = plan["rows"], plan["release"], plan.get("crates", "all")
             said["of"] = plan.get("of", len(rows))
             said["tool"], said["labs"] = (out / "tool.txt").read_text(encoding="utf-8")[:9], labs(out)
             before, after = (out / "pair.txt").read_text(encoding="utf-8").split()
             said["itself"] = before == after
-            # A refused job was asked nothing, and has no programs.
-            ended = (out / "refused.txt").exists() or (out / "broken.txt").exists()
             asked = {} if ended else json.loads((out / "asked.json").read_text(encoding="utf-8"))
             # Both sides are one program where their runners are one and their labs too.
             other_labs = not ended and len({line.split()[0] for line in (out / "lab-sha256.txt").read_text(encoding="utf-8").splitlines()}) > 1

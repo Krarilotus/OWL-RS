@@ -101,7 +101,7 @@ night of the line, so that you see the package and not the whole line. "-" is a 
   submit from. So a head without this tool can be counted, if it is in your history.
 - **One commit against itself** (`COUNT_BEFORE=X night.sh X`) checks the tool and shows the spread.
 - **Hosts:** valgrind exactly as `job-parts.sh` pins it has to be in the host's package sources. Shown on Ubuntu
-  24.04, with 6 and with 16 cores; a job takes about an hour and a quarter.
+  24.04, with 6 and with 16 cores; a job takes an hour to an hour and a half.
 - **The perf labs' features:** the lab is an example, so it is built with its side's dev-dependencies. What they
   turn on and a server doesn't have is counted too; the report names where the sides differ.
 - **The result cache** keeps a part of a query only if it took 20 microseconds or more. Under the counter all
@@ -110,5 +110,5 @@ night of the line, so that you see the package and not the whole line. "-" is a 
 
 **What reads as no more here and may be slower,** besides time, memory, disk, waiting and HTTP: what a process
 does once (its start, the first execution, the first half of a load); parsing, in the rows of a repeated query;
-work on more threads than the row's one or its `threads`; a change of `.cargo/config.toml` or of a setting only
+work on more threads than one: equal runs lie too far apart there; a change of `.cargo/config.toml` or of a setting only
 the server has; a wrong answer with the right number of rows where a row compares only that.

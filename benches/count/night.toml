@@ -11,7 +11,7 @@
 #   landing   a case of the landing plan, by its own calls
 #   planted   the row whose query this one runs too, 2 % more often on the head than it says
 # and `data` (a perf_lab generator; below, people=5000), `rows` of the answer and `value` of a one-row answer,
-# `route` (the operators the plan must have), `args` for the perf lab, `threads`, `beside` (the ending of the file to
+# `route` (the operators the plan must have), `args` for the perf lab, `beside` (the ending of the file to
 # take beside the data's own), `bound` (else 0.005: more than that is worse; below 0, a gain that has to stay).
 # `compare` says what of a query's answer both sides must share:
 #   answers   all of it, in its order: its ORDER BY leaves no tie

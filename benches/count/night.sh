@@ -52,7 +52,7 @@ trap 'rm -f "$job"' EXIT
   if [ "$crates" = all ]; then echo 'purpose = "background"'; else echo 'purpose = "builder"'; fi
   echo 'priority = 500'
   echo 'priority_reason = "instruction counts of the catalogue against the release"'
-  echo 'est_min = 80'
+  echo 'est_min = 90'
   echo 'step_deadline_min = 200'
   echo 'start_deadline_min = 1440'
   echo 'notify = false'
