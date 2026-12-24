@@ -312,8 +312,8 @@ impl Patterns {
         if built > self.text {
             return Err(PatternError::Limit(PatternLimit::Text(self.text)));
         }
-        // Those nobody uses leave half of the memory to a sort that comes after them: from a quarter on
-        // they are looked for whenever the map is full, so not for each pattern.
+        // Those nobody uses leave half of the memory to a sort that comes after them, if they are of like
+        // size: from a quarter on they are looked for whenever the map is full, not for each pattern.
         let quarter = self.budget.remaining() / 3;
         if known.len() == known.capacity() && self.budget.used() > quarter {
             forget_unused(&mut known);

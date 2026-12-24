@@ -489,6 +489,7 @@ fn scattered(characters: usize, item: &str, times: usize) -> String {
 fn each_limit_refuses_by_its_name() {
     let (_, patterns) = patterns(1 << 30);
     let refused = |text: &str, flags: &str| patterns.get(text, flags, false).unwrap_err();
+    let nested = |inner: &str| format!("{}{inner}{}", "(?:".repeat(60), "|c)".repeat(60));
     for (text, flags, limit) in [
         (
             "a".repeat(Patterns::TEXT + 1),
@@ -520,8 +521,14 @@ fn each_limit_refuses_by_its_name() {
             "i",
             PatternLimit::Classes,
         ),
+        // What all begin with is taken off, and inner alternatives are joined again in each around them.
         (
-            scattered(16_000, "", 0) + &r"|(?:(?:){2}\s{1})".repeat(4_500),
+            format!("a{}{}", scattered(16_000, "", 0), r"|a\s".repeat(4_500)),
+            "",
+            PatternLimit::Classes,
+        ),
+        (
+            nested(&(scattered(16_000, "", 0) + &r"|\s".repeat(100) + "|ab")),
             "",
             PatternLimit::Classes,
         ),
@@ -598,6 +605,7 @@ fn many_small_classes_are_no_large_ones() {
         (vec!["[0-9]"; 4097].join("|"), "7".to_owned()),
         (vec!["[a-z]"; 4097].join("|"), "K".to_owned()),
         (vec!["[!-~]"; 1000].join("|"), "7".to_owned()),
+        (vec!["[a-cx-z0-9_-]"; 3200].join("|"), "7".to_owned()),
         ("[0&&0]".repeat(61), "0".repeat(61)),
     ] {
         let mut library = regex::RegexBuilder::new(&text);
