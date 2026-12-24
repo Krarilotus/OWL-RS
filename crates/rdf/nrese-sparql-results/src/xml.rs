@@ -11,14 +11,15 @@ use std::sync::Arc;
 
 use nrese_rdf::vocab::xsd;
 use nrese_rdf::{
-    BlankNode, Datatype, Literal, MAX_TRIPLE_TERM_DEPTH, NamedNode, NamedOrBlankNode,
-    NamedOrBlankNodeRef, Term, TermRef, Triple, Variable,
+    BlankNode, Datatype, Literal, MAX_TRIPLE_TERM_DEPTH, NamedNode, NamedOrBlankNodeRef, Term,
+    TermRef, Variable,
 };
 use quick_xml::NsReader;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::name::{Namespace, NamespaceResolver, ResolveResult};
 
 use crate::error::{QueryResultsParseError, QueryResultsSyntaxError, XmlUnrepresentable};
+use crate::triple::{OpenTriple, Part};
 
 const NAMESPACE: &str = "http://www.w3.org/2005/sparql-results#";
 const ITS: &str = "http://www.w3.org/2005/11/its";
@@ -456,7 +457,7 @@ impl<R: BufRead> XmlSolutions<R> {
                             })?,
                     };
                     next = i + 1;
-                    let term = self.term_element(0)?;
+                    let term = self.term_element()?;
                     match self.item()? {
                         Item::End => {}
                         _ => return Err(syntax("more than one term in a <binding>")),
@@ -476,10 +477,60 @@ impl<R: BufRead> XmlSolutions<R> {
     }
 
     /// The next term element and its content.
-    fn term_element(&mut self, depth: usize) -> Result<Term, QueryResultsParseError> {
-        let Item::Start(tag) = self.item()? else {
-            return Err(syntax("expected a term"));
-        };
+    fn term_element(&mut self) -> Result<Term, QueryResultsParseError> {
+        match self.item()? {
+            Item::Start(Tag::Triple) => self.triple(),
+            Item::Start(tag) => self.leaf(tag),
+            _ => Err(syntax("expected a term")),
+        }
+    }
+
+    /// The triple term whose `<triple>` was read, to its end.
+    fn triple(&mut self) -> Result<Term, QueryResultsParseError> {
+        let mut triple = OpenTriple::default();
+        // The triples around this one.
+        let mut open: Vec<OpenTriple> = Vec::new();
+        loop {
+            // A term, and with it the part it is of the triple at hand.
+            let term = match self.item()? {
+                Item::Start(part) => {
+                    triple.next = match part {
+                        Tag::Subject => Part::Subject,
+                        Tag::Predicate => Part::Predicate,
+                        Tag::Object => Part::Object,
+                        _ => return Err(syntax("an unknown part of a triple")),
+                    };
+                    match self.item()? {
+                        Item::Start(Tag::Triple) => {
+                            if open.len() + 1 >= MAX_TRIPLE_TERM_DEPTH {
+                                return Err(syntax("triple terms nested too deeply"));
+                            }
+                            open.push(std::mem::take(&mut triple));
+                            continue;
+                        }
+                        Item::Start(tag) => self.leaf(tag)?,
+                        _ => return Err(syntax("expected a term")),
+                    }
+                }
+                Item::End => {
+                    let term = triple.close().map_err(syntax)?;
+                    let Some(outer) = open.pop() else {
+                        return Ok(term);
+                    };
+                    triple = outer;
+                    term
+                }
+                Item::Eof => return Err(syntax("the document ends in <triple>")),
+            };
+            if !matches!(self.item()?, Item::End) {
+                return Err(syntax("more than one term in a part of a triple"));
+            }
+            triple.put(term);
+        }
+    }
+
+    /// The term of an element that holds no other, after its start.
+    fn leaf(&mut self, tag: Tag) -> Result<Term, QueryResultsParseError> {
         Ok(match tag {
             Tag::Uri => NamedNode::new(self.text()?)
                 .map_err(|e| syntax(format!("an invalid IRI: {e}")))?
@@ -516,39 +567,6 @@ impl<R: BufRead> XmlSolutions<R> {
                     }
                     (None, _, None) => Literal::new_simple_literal(value).into(),
                 }
-            }
-            Tag::Triple => {
-                if depth >= MAX_TRIPLE_TERM_DEPTH {
-                    return Err(syntax("triple terms nested too deeply"));
-                }
-                let (mut subject, mut predicate, mut object) = (None, None, None);
-                loop {
-                    match self.item()? {
-                        Item::Start(part) => {
-                            let term = self.term_element(depth + 1)?;
-                            if !matches!(self.item()?, Item::End) {
-                                return Err(syntax("more than one term in a part of a triple"));
-                            }
-                            match part {
-                                Tag::Subject => subject = Some(term),
-                                Tag::Predicate => predicate = Some(term),
-                                Tag::Object => object = Some(term),
-                                _ => return Err(syntax("an unknown part of a triple")),
-                            }
-                        }
-                        Item::End => break,
-                        Item::Eof => return Err(syntax("the document ends in <triple>")),
-                    }
-                }
-                let subject = NamedOrBlankNode::try_from(
-                    subject.ok_or_else(|| syntax("a triple without subject"))?,
-                )
-                .map_err(|e| syntax(format!("a triple's subject: {e}")))?;
-                let Some(Term::NamedNode(predicate)) = predicate else {
-                    return Err(syntax("a triple's predicate must be an IRI"));
-                };
-                let object = object.ok_or_else(|| syntax("a triple without object"))?;
-                Triple::new(subject, predicate, object).into()
             }
             _ => {
                 return Err(syntax(format!(
