@@ -513,17 +513,19 @@ fn rows_and_lists(
     (rows, LIST_READS.get() - lists)
 }
 
-/// Spec: near its memory limit a query keeps no list its planning read, whose room its steps may
-/// need, and is answered where release 1.5.0 answers it.
+/// Spec: near its memory limit a query keeps the lists its planning read for its first two steps
+/// alone, as its later ones may need the others' room, and is answered where release 1.5.0
+/// answers it.
 ///
 /// - Input: `a r ?x` to `d r ?x` over 2,500, 2,500, 700 and 700 values, the first 700 shared, half
 ///   of each inferred: lists of 51,200 bytes together. Within 59,328 bytes, the smallest limit at
 ///   which release 1.5.0 answers; within a byte less than the lists and eight times their
 ///   bytes; and within 8 KiB more, for the shared values and the lists' directory.
-/// - Expected: 700 rows each time, and lists read for the counts; a step scans its pattern anew
-///   where they and eight times their bytes don't fit, and none does where they do.
+/// - Expected: 700 rows each time, and lists read for the counts; the last two steps scan their
+///   patterns anew where the lists and eight times their bytes don't fit, and none does where
+///   they do.
 #[test]
-fn a_query_near_its_limit_keeps_no_list() {
+fn a_query_near_its_limit_keeps_the_lists_of_its_first_two_steps() {
     let engine = loaded(false);
     for (name, size) in [("a", 2_500), ("b", 2_500), ("c", 700), ("d", 700)] {
         for (inferred, from) in [(false, 0), (true, 1)] {
@@ -538,18 +540,80 @@ fn a_query_near_its_limit_keeps_no_list() {
         .parse_query(text)
         .unwrap();
     let nine_times = 9 * 51_200;
-    for (limit, kept) in [
-        (59_328, false),
-        (nine_times - 1, false),
-        (nine_times + (8 << 10), true),
+    for (limit, anew) in [
+        (59_328, 2),
+        (nine_times - 1, 2),
+        (nine_times + (8 << 10), 0),
     ] {
         let memory = nrese_exec::Envelope::new(Some(limit), None);
         let scans = SCAN_READS.get();
         let (rows, lists) = rows_and_lists(&engine, &query, memory);
         assert!(matches!(rows, Ok(700)), "{limit}: {rows:?}");
         assert!(lists > 0, "{limit}: planning read no list");
-        assert_eq!(SCAN_READS.get() == scans, kept, "{limit}");
+        assert_eq!(SCAN_READS.get() - scans, anew, "{limit}");
     }
+}
+
+/// Spec: near its memory limit a query is still planned with what its patterns share.
+///
+/// - Input: `a r ?x` (200 values), `?x s ?z` (250 for each of them, 1 for each of 10,000 others),
+///   `c r ?z` and `d r ?z` (300 each, none shared), within 7,808 bytes: the smallest limit at
+///   which release 1.5.0 answers, over a store of one commit. Started from `a`, as without the
+///   shared values, 50,000 rows are made.
+/// - Expected: no row, and no error.
+#[test]
+fn a_query_near_its_limit_is_planned_with_the_shared_values() {
+    let engine = loaded(false);
+    let r = |s: &'static str, o: &'static str, range: std::ops::Range<usize>| {
+        range.map(move |i| (s.to_owned(), "r", format!("{o}{i}")))
+    };
+    let many = (0..200).flat_map(|i| (0..250).map(move |k| (i, (i * 250 + k * 7) % 10_000)));
+    let one = (0..10_000).map(|i| (200 + i, i));
+    let s = many.chain(one);
+    let s = s.map(|(x, z)| (format!("x{x}"), "s", format!("z{z}")));
+    let lists = r("a", "x", 0..200).chain(r("c", "z", 0..300));
+    let lists = lists.chain(r("d", "z", 300..600));
+    commit(&engine, false, lists.chain(s), true);
+    let text = "SELECT * WHERE { <http://e/a> <http://e/r> ?x . ?x <http://e/s> ?z . \
+                <http://e/c> <http://e/r> ?z . <http://e/d> <http://e/r> ?z }";
+    let query = nrese_sparql_syntax::SparqlParser::new()
+        .parse_query(text)
+        .unwrap();
+    let memory = nrese_exec::Envelope::new(Some(7_808), None);
+    let (rows, _) = rows_and_lists(&engine, &query, memory);
+    assert!(matches!(rows, Ok(0)), "{rows:?}");
+}
+
+/// Spec: a list planning read isn't held through a step that makes many rows before its own.
+///
+/// - Input: `a r ?x` (50 values), `?x s ?z` (200 for each, 10,000 in all), `c r ?z` and `d r ?z`
+///   (the same 500 each), half of each inferred, after a commit elsewhere, within 321,024 bytes:
+///   the smallest limit at which release 1.5.0, which reads no list there, answers. The rows of
+///   `?x s ?z` take 320,000 of them, the two lists 8,000.
+/// - Expected: 500 rows.
+#[test]
+fn a_step_of_many_rows_has_the_room_of_the_lists_after_it() {
+    let engine = loaded(false);
+    for (inferred, from) in [(false, 0), (true, 1)] {
+        let list = |s: &'static str, o: &'static str, size: usize| {
+            let values = (from..size).step_by(2);
+            values.map(move |i| (s.to_owned(), "r", format!("{o}{i}")))
+        };
+        let s = (from..10_000).step_by(2);
+        let s = s.map(|i| (format!("x{}", i / 200), "s", format!("z{i}")));
+        let lists = list("a", "x", 50).chain(list("c", "z", 500));
+        let lists = lists.chain(list("d", "z", 500));
+        commit(&engine, inferred, lists.chain(s), true);
+    }
+    let text = "SELECT * WHERE { <http://e/a> <http://e/r> ?x . ?x <http://e/s> ?z . \
+                <http://e/c> <http://e/r> ?z . <http://e/d> <http://e/r> ?z }";
+    let query = nrese_sparql_syntax::SparqlParser::new()
+        .parse_query(text)
+        .unwrap();
+    let memory = nrese_exec::Envelope::new(Some(321_024), None);
+    let (rows, lists) = rows_and_lists(&engine, &query, memory);
+    assert!(matches!(rows, Ok(500)), "{rows:?}");
+    assert!(lists > 0, "planning read no list");
 }
 
 /// Spec: a read over ranges holds its table once: with room to spare, its peak is what the table
