@@ -248,7 +248,10 @@ class Report(unittest.TestCase):
         text = (self.out / "counts.tsv").read_text(encoding="utf-8")
         (self.out / "counts.tsv").write_text(text.partition("\n")[2], encoding="utf-8")
         self.assert_none("isn't complete", write=False)
+        # A side that doesn't build ends the job before it counts, plans or asks anything.
         self.write()
+        for name in ("plan.json", "asked.json", "counts.tsv", "sha256.txt", "lab-sha256.txt", "lab-features-before.txt"):
+            (self.out / name).unlink()
         (self.out / "refused.txt").write_text("before: the perf lab doesn't build\n", encoding="utf-8")
         self.assert_none("the perf lab doesn't build", write=False)
 
