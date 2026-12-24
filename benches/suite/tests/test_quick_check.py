@@ -762,7 +762,8 @@ class GateHost(fixture.Repo):
                  '  while [ ! -e "$HOLD.go" ] && [ $n -lt 600 ]; do sleep 0.05; n=$((n + 1)); done; fi\n'
                  'echo "nextest=$(cargo nextest --version | cut -d" " -f2)" >> "$s"\n'
                  'echo "deny=$(command -v cargo-deny)" >> "$s"\n'
-                 'printf "=== summary\\n  0  fmt (1 s)\\n"\n')
+                 'printf "=== summary\\n  0  fmt (1 s)\\n"\n'
+                 '[ -z "${CHECK_FAILS:-}" ] || exit 1\n')
         for rel, body in {"scripts/check.sh": check, "scripts/cargo-guarded.sh": 'echo "-C target-cpu=native"\n',
                           "rust-toolchain.toml": '[toolchain]\nchannel = "1.98.1"\n',
                           "benches/suite/requirements.txt": ""}.items():
