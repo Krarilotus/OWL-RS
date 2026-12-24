@@ -42,6 +42,15 @@ To restore, stop the server ([a repository that was deleted](#put-back) needs a 
 It checks the image against its manifest and places it in the data directory, which must hold no
 store. The server then opens at the image's revision.
 
+An image doesn't say whether it is a repository's or the server's own store's (a replica knows that
+its primary's is a repository's). The restore removes a
+`store.role` that says `role repository`, and the next open judges what was restored
+([data directories](server-setup.md#store-role)); it refuses a directory whose file says `role system`.
+An image that holds only the server's own three graphs is the server's own store's. It is restored,
+and then opens as that alone: to open it as a repository, write the line `role repository` into
+`store.role`. Restored into a directory with a `repository.json`, it opens as neither until
+`store.role` says which it is. A copy of a whole directory carries the file with it.
+
 ## N-Quads exports
 
 `GET /api/v1/repositories/{id}/backup` streams every asserted statement as
@@ -56,6 +65,25 @@ target that reasons or validates may refuse it with `400`, changing nothing. Ove
 parsed (the server's body limit: [`budgets.upload_size`](config-reference.md#budgets.upload_size)). A larger one restores offline
 with `nrese-server load --replace export.nq`, which doesn't check the checksum, so check it
 first, as in the drill's first step.
+
+<a id="older-exports"></a>An export of version 1.5.0 or earlier can hold `"x"^^rdf:langString`
+or `"x"^^rdf:dirLangString`, which RDF doesn't have: these datatypes need a language tag. The
+restore and `load --replace` read the plain string `"x"` instead. They say how many statements
+they read so (`repaired`) and show the first five: the byte of the file the reader had reached
+after each (JSON-LD has none), its subject, its predicate and the literal, each cut after 100
+characters, without its graph and the triple terms around the literal. A blank node has the label
+the file gives it, or in a restore the one the repository does. A literal in a reified statement
+counts for each statement it is read into. The log gets the count and the file, nothing of the
+data. If a later step of the load fails after it was published, the error or the job's report has
+the count. The originals stay in the file you sent, so keep it. Two statements can become the same
+one this way. The answer has all the counts:
+
+| `POST …/restore` | `load --replace` (its log line) | |
+|---|---|---|
+| `read` | `parsed` | The statements read from the file, as many as the backup's `x-nrese-quad-count` |
+| `merged` | `merged` | Of these, the ones that were the same as another one |
+| `quad_count` | `quad_count` | The statements the repository holds now: the first number less the second |
+| `repaired.count` | `repaired` | How many were read as plain strings |
 
 The older `/ops/api/admin/dataset/backup` and `/restore` still answer.
 
@@ -107,7 +135,7 @@ also refuses an image with no commit time, or a log record with none that comes 
 first record past `T` (restore by revision).
 These images have none:
 
-- images written before 7 November 2026 (checkpoint format 11);
+- images written before 7 November 2026 (checkpoint format 11 and earlier);
 - every image, a bulk replacement's included, of a store upgraded from such a checkpoint, or
   created before 2 October 2026;
 - images of a replica of one of these.
@@ -115,7 +143,14 @@ These images have none:
 To get restore by time for such a store, export it as N-Quads and `nrese-server load` the export
 into a new, empty data directory. That store's images have commit times.
 
-The target data directory must be empty apart from `LOCK` and an empty `wal/`. If the store
+An image is in the format of the store it was taken of. One from before an
+[upgrade](server-setup.md#upgrading) can be restored by the old version and by the new one, whose first
+start then brings the store over. One from after it can't be opened by the old version. The originals of
+the text values an upgrade changed (`quarantine/converted-*.jsonl`) are in no image: copy them too, and
+move those of another store out of a directory before an image is placed there.
+
+The target data directory must be empty apart from `LOCK`, an empty `wal/` and a `store.role` that
+says `role repository`, which is what a first start that was interrupted leaves. If the store
 reports an unfinished restore, empty the directory and restore again.
 
 `nrese-server prune-archive R` removes the archived segments whose records all come before
@@ -178,9 +213,12 @@ docker rm -f nrese-drill && docker volume rm nrese-drill
 The drill passes when:
 
 - the two checksums of step 1 are the same;
-- the restore answers `200` with `"checksum_verified":true` and a `quad_count` equal to
-  the backup's `x-nrese-quad-count`;
-- both counts of step 3 are that number too.
+- the restore answers `200` with `"checksum_verified":true` and a `read` equal to the backup's
+  `x-nrese-quad-count`;
+- the source's count in step 3 is the restore's `read`, and the restored server's count is its
+  `quad_count`, which is `read` less `merged`. `merged` is 0 unless the backup is of an [earlier
+  version](#older-exports): a source with both `"x"` and `"x"^^rdf:langString` as one property's
+  values counts 2, and its restore reads 2, merges 1 and holds 1.
 
 ## Scenarios to repeat
 

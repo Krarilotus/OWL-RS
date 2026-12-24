@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{StoreError, StoreResult};
 use crate::removal::{self, Mark};
+use crate::store_role::{ROLE_FILE, StoreRole};
 
 /// The manifest's file name in a backup directory.
 pub const MANIFEST: &str = "manifest.json";
@@ -211,10 +212,11 @@ pub fn restore_until_within(
     place::create_dir_all(data_dir).map_err(|e| io(e, data_dir))?;
     let lock = StoreLock::acquire(data_dir)?;
     check_unfinished_restore(data_dir)?;
+    check_target(data_dir)?;
     let wal = data_dir.join("wal");
     for entry in fs::read_dir(data_dir).map_err(|e| io(e, data_dir))? {
         let entry = entry.map_err(|e| io(e, data_dir))?;
-        if entry.file_name() == "LOCK" {
+        if entry.file_name() == "LOCK" || entry.file_name() == ROLE_FILE {
             continue;
         }
         if entry.file_name() != "wal"
@@ -230,6 +232,7 @@ pub fn restore_until_within(
             )));
         }
     }
+    forget_role(data_dir)?;
     let pending = format!(
         "image_revision={}\nuntil={until:?}\nuntil_micros={until_micros:?}\n",
         manifest.revision
@@ -299,26 +302,72 @@ fn one_segment(kept: &Path, other: &Path) -> StoreResult<PathBuf> {
     }
 }
 
+/// What a store that was removed can leave in its directory, and would say of another's data.
+const LEFT: [(&str, &str); 2] = [
+    (crate::service::REASONING_MARKER, "reasoning certificate"),
+    ("store.hold", "hold"),
+];
+
+/// Refuses `data_dir`, which holds no store, for a restore: where the next open would refuse it for
+/// what its file says it is, and where something of a removed store is left. The image isn't
+/// judged: one that holds only the server's own graphs is restored, though the next open refuses
+/// it as a repository, since what that open will ask for isn't known here.
+pub fn check_target(data_dir: &Path) -> StoreResult<()> {
+    crate::store_role::says(data_dir, StoreRole::Repository)?;
+    for (name, what) in LEFT {
+        let left = data_dir.join(name);
+        if left.exists() {
+            return Err(StoreError::Configuration(format!(
+                "{} is a removed store's {what}: remove it, or restore into an empty data directory",
+                left.display()
+            )));
+        }
+    }
+    let left = crate::language_strings::settle_originals(data_dir, u64::MAX);
+    if left.map_err(|e| io(e, data_dir))? {
+        return Err(StoreError::Configuration(format!(
+            "{} keeps the originals of a removed store's conversion (quarantine/converted-*): \
+             move them away, or restore into an empty data directory",
+            data_dir.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Removes the role an earlier store of `data_dir` had, or none did: the next open judges what is
+/// restored.
+fn forget_role(data_dir: &Path) -> StoreResult<()> {
+    let file = data_dir.join(ROLE_FILE);
+    crate::metadata::remove(&file).map_err(|e| io(e, &file))
+}
+
 /// Restores the backup in `backup` into `data_dir`, which must hold no store (no
 /// checkpoint, no log): the image is checked against its manifest, then copied there.
 /// The store opens from it as from any checkpoint.
 pub fn restore_image(backup: &Path, data_dir: &Path) -> StoreResult<ImageManifest> {
     let manifest = read_manifest(backup)?;
     let image = backup.join(manifest.image_name()?);
-    place_image(&image, manifest, data_dir)
+    place_image(&image, manifest, data_dir, None)
 }
 
 /// Places the image in file `image` (any name: a download is staged under its own),
 /// described by `manifest`, into `data_dir`, which must hold no store: checked against the
-/// manifest, then copied there under the manifest's checked file name.
+/// manifest, then copied there under the manifest's checked file name. `role` is what the
+/// directory is from then on, where the caller knows it: a replica's image is a repository's.
+/// Without it the next open judges what was placed.
 pub fn place_image(
     image: &Path,
     manifest: ImageManifest,
     data_dir: &Path,
+    role: Option<StoreRole>,
 ) -> StoreResult<ImageManifest> {
     let name = manifest.image_name()?;
     check_image(image, &manifest)?;
     check_marks(data_dir)?;
+    // Every new level durably named, as the placement owns it. Locked to the end: no store
+    // begins there meanwhile.
+    place::create_dir_all(data_dir).map_err(|e| io(e, data_dir))?;
+    let _lock = StoreLock::acquire(data_dir)?;
     check_unfinished_restore(data_dir)?;
     let holds_store = |dir: &Path| -> bool {
         fs::read_dir(dir).is_ok_and(|entries| {
@@ -337,18 +386,11 @@ pub fn place_image(
             data_dir.display()
         )));
     }
-    // A store removed but for its reasoning certificate: kept, a start would trust it for the
-    // image's data.
-    let marker = data_dir.join(crate::service::REASONING_MARKER);
-    if marker.exists() {
-        return Err(StoreError::Configuration(format!(
-            "{} is a removed store's reasoning certificate: \
-             remove it, or restore into an empty data directory",
-            marker.display()
-        )));
+    check_target(data_dir)?;
+    match role {
+        Some(role) => crate::store_role::record(data_dir, role)?,
+        None => forget_role(data_dir)?,
     }
-    // Every new level durably named, as the placement owns it.
-    place::create_dir_all(data_dir).map_err(|e| io(e, data_dir))?;
     let target = data_dir.join(name);
     // Synced and durably named (F3): a power loss after the restore returned must not
     // leave a short image, or one with regions that never landed, under the name.
@@ -397,7 +439,8 @@ fn check_image(image: &Path, manifest: &ImageManifest) -> StoreResult<()> {
             image.display()
         )));
     }
-    Ok(())
+    // Refused now, not by the store's next start.
+    Ok(nrese_engine::check_checkpoint_format(image)?)
 }
 
 /// Removes from `archive` (a store's `wal-archive/`) the segments whose records all come

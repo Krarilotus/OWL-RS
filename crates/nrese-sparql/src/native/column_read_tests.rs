@@ -473,7 +473,7 @@ fn a_range_read_hands_its_join_a_table_without_spare_room() {
     };
     let number = |tx: &Transaction<'_>, text: &str, kind: &str| {
         let kind = format!("http://www.w3.org/2001/XMLSchema#{kind}");
-        let kind = NamedNode::new_unchecked(kind);
+        let kind = nrese_rdf::Datatype::new(NamedNode::new_unchecked(kind)).unwrap();
         let number = nrese_rdf::Literal::new_typed_literal(text, kind);
         tx.intern(number.as_ref().into())
     };

@@ -35,6 +35,7 @@ use nrese_rdf::{
 
 use crate::blank::BlankNodes;
 use crate::error::{RdfParseError, RdfSyntaxError, TextPosition};
+use crate::repair::LanguageStrings;
 
 const MAGIC: &[u8; 4] = b"BRDF";
 const NAMESPACE_DECL: u8 = 0;
@@ -144,18 +145,24 @@ enum Charset {
 pub(crate) struct BinaryParser<R: Read> {
     reader: R,
     /// Bytes read so far, for error positions.
-    offset: u64,
+    pub(crate) offset: u64,
     version: Option<i32>,
     charset: Charset,
     declared: Declared,
     blank_nodes: BlankNodes,
     unchecked: bool,
+    language_strings: LanguageStrings,
     pub(crate) current: Option<Quad>,
     done: bool,
 }
 
 impl<R: Read> BinaryParser<R> {
-    pub(crate) fn new(reader: R, blank_nodes: BlankNodes, unchecked: bool) -> Self {
+    pub(crate) fn new(
+        reader: R,
+        blank_nodes: BlankNodes,
+        unchecked: bool,
+        language_strings: LanguageStrings,
+    ) -> Self {
         Self {
             reader,
             offset: 0,
@@ -164,6 +171,7 @@ impl<R: Read> BinaryParser<R> {
             declared: Declared::default(),
             blank_nodes,
             unchecked,
+            language_strings,
             current: None,
             done: false,
         }
@@ -362,7 +370,10 @@ impl<R: Read> BinaryParser<R> {
             DATATYPE_LITERAL_VALUE => {
                 let label = self.string()?;
                 let datatype = self.string()?;
-                Literal::new_typed_literal(label, self.iri(datatype)?).into()
+                let datatype = self.language_strings.datatype(self.iri(datatype)?);
+                let datatype =
+                    datatype.map_err(|error| self.error(error.to_string()).untagged())?;
+                Literal::new_typed_literal(label, datatype).into()
             }
             TRIPLE_VALUE => {
                 self.within(above + 1)?;
@@ -632,10 +643,7 @@ mod tests {
             Quad::new(
                 ex("a"),
                 ex("q"),
-                Literal::new_typed_literal(
-                    "7",
-                    NamedNode::new_unchecked("http://www.w3.org/2001/XMLSchema#integer"),
-                ),
+                Literal::new_typed_literal("7", nrese_rdf::vocab::xsd::INTEGER),
                 GraphName::BlankNode(BlankNode::new_unchecked("g2")),
             ),
             Quad::new(

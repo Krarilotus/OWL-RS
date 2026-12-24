@@ -126,8 +126,8 @@ impl nrese_reasoner::ir::Vocabulary for Table {
         self.iri_id(iri)
     }
 
-    fn literal(&mut self, lexical: &str, datatype: &str) -> u64 {
-        self.term(&format!("\"{lexical}\"^^<{datatype}>"))
+    fn literal(&mut self, lexical: &str, datatype: nrese_rdf::DatatypeRef<'_>) -> u64 {
+        self.term(&format!("\"{lexical}\"^^{datatype}"))
     }
 
     fn language_literal(&mut self, lexical: &str, language: &str) -> u64 {

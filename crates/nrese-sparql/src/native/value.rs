@@ -790,9 +790,7 @@ pub fn canonical(term: Term) -> Term {
     let Term::Literal(literal) = &term else {
         return term;
     };
-    let datatype = literal.datatype();
-    let canonical =
-        |lexical: String| Literal::new_typed_literal(lexical, datatype.into_owned()).into();
+    let canonical = |lexical: String| literal.with_value(lexical).into();
     match Value::of_literal(literal) {
         // Every integer type becomes xsd:integer.
         Value::Integer(i) => Literal::new_typed_literal(i.to_string(), xsd::INTEGER).into(),
@@ -833,11 +831,8 @@ mod tests {
     use super::*;
 
     fn typed(lexical: &str, datatype: &str) -> Term {
-        Literal::new_typed_literal(
-            lexical,
-            NamedNode::new_unchecked(format!("http://www.w3.org/2001/XMLSchema#{datatype}")),
-        )
-        .into()
+        let iri = NamedNode::new_unchecked(format!("{}{datatype}", xsd::NAMESPACE));
+        Literal::new_typed_literal(lexical, nrese_rdf::Datatype::new(iri).unwrap()).into()
     }
 
     /// An integer-derived literal outside its datatype's range is ill-typed: not a number

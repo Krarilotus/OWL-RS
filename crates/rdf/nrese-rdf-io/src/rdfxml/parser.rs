@@ -28,14 +28,15 @@ use std::sync::Arc;
 
 use nrese_rdf::vocab::rdf;
 use nrese_rdf::{
-    BaseDirection, BlankNode, GraphName, Iri, Literal, NamedNode, NamedOrBlankNode, Quad, Term,
-    Triple,
+    BaseDirection, BlankNode, Datatype, GraphName, Iri, Literal, NamedNode, NamedOrBlankNode, Quad,
+    Term, Triple,
 };
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 
 use crate::blank::BlankNodes;
 use crate::error::{RdfParseError, RdfSyntaxError, SkippedStatement, TextPosition};
+use crate::repair::LanguageStrings;
 
 const RDF: &str = rdf::NAMESPACE;
 const XML: &str = "http://www.w3.org/XML/1998/namespace";
@@ -49,6 +50,7 @@ pub(crate) struct RdfXmlSettings {
     pub(crate) base: Option<Iri<String>>,
     pub(crate) blank_nodes: BlankNodes,
     pub(crate) unchecked: bool,
+    pub(crate) language_strings: LanguageStrings,
     /// After a syntax error, go on after the outermost node element it is in
     /// ([`crate::RdfParser::recovering`]).
     pub(crate) recover: bool,
@@ -72,7 +74,7 @@ enum Frame {
         reified: Option<NamedNode>,
         /// `rdf:annotation` or `rdf:annotationNodeID`: the statement's reifier.
         annotation: Option<NamedOrBlankNode>,
-        datatype: Option<NamedNode>,
+        datatype: Option<Datatype>,
         /// The object its attributes give (`rdf:resource`, `rdf:nodeID`, or a blank node
         /// carrying property attributes); then the element must be empty.
         object: Option<NamedOrBlankNode>,
@@ -363,8 +365,13 @@ impl<R: BufRead> RdfXmlParser<R> {
         })
     }
 
+    /// The document's byte reached: past the element the current quad came from.
+    pub(crate) fn offset(&self) -> u64 {
+        self.reader.buffer_position() + self.mark.unwrap_or(0)
+    }
+
     fn error(&self, message: impl Into<String>) -> RdfParseError {
-        let offset = self.reader.buffer_position();
+        let offset = self.offset();
         let at = TextPosition {
             line: 0,
             column: 0,
@@ -1235,7 +1242,7 @@ impl<R: BufRead> RdfXmlParser<R> {
             // Each open `Triple` frame is a level of triple term: refused past the ceiling
             // before the term is held.
             let at = TextPosition {
-                offset: self.reader.buffer_position(),
+                offset: self.offset(),
                 ..TextPosition::default()
             };
             nrese_rdf::check_triple_depth(self.capturing + 1, nrese_rdf::MAX_TRIPLE_TERM_DEPTH)
@@ -1286,7 +1293,12 @@ impl<R: BufRead> RdfXmlParser<R> {
                 Some("parseType") => parse_type = Some(attribute.value.clone()),
                 Some("resource") => resource = Some(self.resolve(&attribute.value)?),
                 Some("nodeID") => node_id = Some(self.labelled(&attribute.value)?),
-                Some("datatype") => datatype = Some(self.resolve(&attribute.value)?),
+                Some("datatype") => {
+                    let iri = self.resolve(&attribute.value)?;
+                    let checked = self.settings.language_strings.datatype(iri);
+                    datatype =
+                        Some(checked.map_err(|error| self.error(error.to_string()).untagged())?);
+                }
                 Some("type") => properties.push((
                     rdf::TYPE.into_owned(),
                     Term::from(self.resolve(&attribute.value)?),
