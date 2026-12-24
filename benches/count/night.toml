@@ -81,6 +81,10 @@ inferred-whole = { case = "inferred-whole", crates = "query", query = "inferred-
 lookup-limit-again = { case = "lookup-limit", crates = "query", query = "lookup-limit/limit", calls = 60000, compare = "bag", cache = "all hits", rows = 1 }
 lookup-ask-again = { case = "lookup-ask", crates = "query", query = "lookup-ask/ask", calls = 60000, compare = "bag", cache = "all hits", rows = 1 }
 filter-regex = { case = "filter-regex", crates = "query", query = "filter-regex/ten", data = "labels rows=5000 bare=50", calls = 12, compare = "bag", rows = 1, value = "4950", route = ["key count"] }
+ten-patterns = { case = "ten-patterns", crates = "query", query = "ten-patterns/ten", data = "pages rows=100000 partners=1", calls = 30000, compare = "bag", cache = "all hits", rows = 1 }
+filter-ids = { case = "filter-ids", crates = "query", query = "filter-ids/or", data = "kinds rows=100000 keep=100", calls = 20, compare = "bag", rows = 1, value = "1000", route = ["filter"] }
+exists-ql = { case = "exists-ql", crates = "query", query = "exists-ql/exists", data = "outer rows=20 values=20 matches=20", args = ["--reason", "owl2-ql"], calls = 3000, compare = "bag", rows = 15, route = ["semi join"] }
+exists-ql-large = { case = "exists-ql-large", crates = "query", query = "exists-ql-large/not-exists", data = "outer rows=300 values=100 matches=100000 apart=1", args = ["--reason", "owl2-ql"], calls = 100, compare = "bag", rows = 147, route = ["group walk"] }
 replace-short = { case = "replace-short", crates = "query", query = "replace-short/replace", data = "labels rows=5000", calls = 1, compare = "bag", rows = 1, value = "272626", route = ["group"], bound = -0.95 }
 fits = { case = "fits", crates = "query", query = "fits/both", data = "pages rows=0 both=131072", args = ["--reason", "rdfs"], after = "one", fits = 2760000, compare = "bag", rows = 131072, route = ["scan"] }
 rules-commit = { crates = "reason", landing = "commit" }
