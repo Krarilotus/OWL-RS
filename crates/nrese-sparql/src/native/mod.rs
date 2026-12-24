@@ -5816,7 +5816,7 @@ impl<'a> Context<'a> {
             let scanned = self.scan(scan, shared.first())?;
             return self.join(result, scanned);
         }
-        if !result.ordered {
+        if !result.ordered && !result.table.is_sorted_on(&key_columns) {
             let mut scratch = Reservation::new(&*self.budget);
             scratch
                 .charge(sort_scratch_bytes(&result.table))
@@ -8056,6 +8056,7 @@ impl Probe<'_> {
         }
         finish(&cursor);
         grow(out.len() - counted)?;
+        fitted(&mut out, &mut held);
         Ok((out, held))
     }
 
@@ -8406,6 +8407,19 @@ fn reserve_rows<B: std::ops::Deref<Target = Budget>>(
         Ok(())
     };
     grow(doubled).or_else(|_| grow(needed))
+}
+
+/// `table` in no more room than it needs where it fills less than half of it and the budget
+/// has room for both while the columns move; `held` holds exactly its capacity.
+fn fitted<B: std::ops::Deref<Target = Budget>>(table: &mut IdTable, held: &mut Reservation<B>) {
+    let needed = table.bytes_for_rows(table.len());
+    if needed >= held.bytes() / 2 || held.charge(needed).is_err() {
+        return;
+    }
+    let mut columns = std::mem::take(table).into_columns();
+    columns.iter_mut().for_each(Vec::shrink_to_fit);
+    *table = IdTable::from_columns(columns);
+    held.release(held.bytes() - table.memory_bytes());
 }
 
 /// [`reserve_rows`] for `rows` more rows, then the rows `table` has room for: the index
