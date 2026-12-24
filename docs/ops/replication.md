@@ -117,7 +117,9 @@ the new format ([upgrading](server-setup.md#upgrading)).
   computed at its start), and their reasoned reads say `not-certified`.
 - A replica isn't promoted automatically. To promote one, stop it, set
   `replication.mode = "primary"` (or `"off"`), and point the writers and the other replicas
-  at it.
+  at it. No image carries `repository.json`: put the primary's in place before the first start as a
+  primary, which converts a store that its GraphDB ruleset [keeps as it
+  is](server-setup.md#upgrading) otherwise.
 - For `inferred = "supported"`, a replica computes support graph sets afresh after
   the records it applies, not incrementally.
 - A replica doesn't yet take a new image by itself when the log no longer

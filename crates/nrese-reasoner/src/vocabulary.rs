@@ -12,6 +12,8 @@ use super::ir::Vocabulary;
 pub struct LocalVocabulary {
     ids: HashMap<String, u64>,
     terms: Vec<String>,
+    /// Whether it was asked for a literal of a language datatype without its tag.
+    pub(crate) untagged: bool,
 }
 
 impl LocalVocabulary {
@@ -42,6 +44,7 @@ impl Vocabulary for LocalVocabulary {
     }
 
     fn literal(&mut self, lexical: &str, datatype: DatatypeRef<'_>) -> u64 {
+        self.untagged |= DatatypeRef::new(datatype.into()).is_err();
         self.term(&format!("\"{lexical}\"^^{datatype}"))
     }
 

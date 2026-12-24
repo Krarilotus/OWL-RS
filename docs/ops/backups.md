@@ -145,7 +145,9 @@ into a new, empty data directory. That store's images have commit times.
 
 An image is in the format of the store it was taken of. One from before an
 [upgrade](server-setup.md#upgrading) can be restored by the old version and by the new one, whose first
-start then brings the store over. One from after it can't be opened by the old version. The originals of
+start then brings the store over. Where a GraphDB ruleset [keeps its store as it
+is](server-setup.md#upgrading), put the settings back (`repository.json`, or the configured rules)
+after the restore and before that start. One from after it can't be opened by the old version. The originals of
 the text values an upgrade changed (`quarantine/converted-*.jsonl`) are in no image: copy them too, and
 move those of another store out of a directory before an image is placed there.
 

@@ -506,12 +506,11 @@ fn an_ontology_file_that_gives_the_plain_string_joins_the_stored_literal() {
     assert_eq!(observed(), first);
 }
 
-/// Spec: a stored ruleset that concludes such a literal keeps its meaning, so the inferences hold
-/// it again after the stated ones are converted. Only stated ones are converted: the next open
-/// publishes nothing, keeps the record and derives nothing anew (the inferences' marker isn't
-/// written again).
+/// Spec: a stored ruleset that concludes such a literal keeps its meaning, so the store isn't
+/// converted: it holds the stated one and the inferred one. The next open publishes nothing and
+/// derives nothing anew (the inferences' marker isn't written again).
 #[test]
-fn a_ruleset_that_derives_the_old_literal_converts_nothing_at_the_next_open() {
+fn a_store_whose_ruleset_derives_the_old_literal_stays_as_it_is() {
     let dir = tempfile::tempdir().expect("dir");
     let catalog = |open: fn(&Path) -> StoreService| {
         let reasoner = ReasonerService::new(ReasonerConfig::default());
@@ -553,8 +552,9 @@ fn a_ruleset_that_derives_the_old_literal_converts_nothing_at_the_next_open() {
         )
     };
     let first = observed();
-    assert_eq!(first.0, ["<urn:s> <urn:p> \"x\" ."]);
+    let stated = format!("<urn:s> <urn:p> \"x\"^^<{RDF}langString> .");
+    assert_eq!(first.0, [stated]);
     assert!(first.1, "the rule's conclusion is there");
-    assert_eq!(first.3.len(), 1);
+    assert_eq!(first.3, []);
     assert_eq!(observed(), first);
 }

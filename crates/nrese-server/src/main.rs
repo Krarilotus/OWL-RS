@@ -363,6 +363,7 @@ async fn run() -> Result<()> {
             true => nrese_store::StoreFormat::AsFound,
             false => config.store.format,
         },
+        rules_name_untagged: default_reasoner.names_untagged() || config.reasoner.names_untagged(),
         ..config.store.clone()
     })?;
     if only_reads {
@@ -371,7 +372,7 @@ async fn run() -> Result<()> {
             eprintln!(
                 "this store has {held} literals of a form RDF doesn't have, language strings \
                  without a language: open it once for writing to convert them (a replica takes \
-                 that from its primary)"
+                 that from its primary, and a store whose rules name one keeps them)"
             );
         }
     }
@@ -587,7 +588,8 @@ fn rebuilding<T>(
         Ok(report) => Ok(report?),
         Err(_) => anyhow::bail!(
             "rebuilding the inferences of the store in {} failed on a defect; to start without \
-             reasoning, set reasoner.mode = \"disabled\" (or NRESE_REASONING_MODE=disabled)",
+             reasoning, set reasoner.mode = \"disabled\" (or NRESE_REASONING_MODE=disabled); if its \
+             rules name language strings without a language, such a start makes those plain strings",
             store.config().data_dir.display()
         ),
     }
