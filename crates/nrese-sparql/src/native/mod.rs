@@ -3762,8 +3762,11 @@ impl<'a> Context<'a> {
         // Whole too where equal names are expanded: an open read holds their merge.
         let classes = || self.snapshot.equality_classes().filter(|c| !c.is_empty());
         let expands = || !self.snapshot.reads_canonically() && classes().is_some();
+        // And where a filter stands on it, which then runs on several threads.
+        let first_vars = scans[first].vars();
+        let filtered = (given.iter()).any(|(_, vars)| vars.iter().all(|v| first_vars.contains(v)));
         let whole =
-            limit.is_none() || order.len() == 1 || scans[first].vars().is_empty() || expands();
+            limit.is_none() || order.len() == 1 || first_vars.is_empty() || filtered || expands();
         let stage = match head {
             Some(head) if !whole => head,
             None if !whole && counts[first] >= MIN_STAGED => MIN_MORSEL,
@@ -3959,8 +3962,8 @@ impl<'a> Context<'a> {
         let mut failed = None;
         // At least one morsel, LIMIT 0 too: the parts' variables come from its joins.
         while parts.is_empty() || rows < limit {
-            // A stage may have too few rows left (none, behind a filter): the morsel goes on in the
-            // next, so the joins get the morsels that they'd get of the whole pattern.
+            // A stage may have too few rows left: the morsel goes on in the next, so the joins get
+            // the morsels that they'd get of the whole pattern.
             let mut fill = || {
                 let memory = QueryEvaluationError::MemoryLimit;
                 let mut morsel = scan_columns::Columns::new(&self.budget, names.len());
@@ -3985,13 +3988,11 @@ impl<'a> Context<'a> {
                     self.consumed(std::mem::take(&mut result));
                     at = from;
                     let start = Instant::now();
-                    let next;
-                    (next, more) = next_rows(size - morsel.rows())?;
+                    (result, more) = next_rows(size - morsel.rows())?;
                     if self.trace.is_some() {
                         let detail = format!("{} (next rows)", triples[first]);
-                        self.note("scan", detail, estimate(0), next.table.len(), start);
+                        self.note("scan", detail, estimate(0), result.table.len(), start);
                     }
-                    result = self.filter_bound(next, &mut given.clone())?;
                 }
                 let (table, held) = morsel.into_table().map_err(memory)?;
                 let morsel = Solutions {
