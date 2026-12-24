@@ -1250,12 +1250,12 @@ case "$mode" in
     stack_guard reported
     stack=()
     for name in "${stack_tests[@]}"; do stack+=("stack-$name=exact:nrese-server::it/query_threads_tests::$name"); done
+    step docs "$guarded" doc --locked --workspace --no-deps
     known=()
     if grep -q '^[^#]' scripts/lib/known-faults.tsv; then
       step "known open faults" reported known known_faults
       known=(known=known)
     fi
-    step docs "$guarded" doc --locked --workspace --no-deps
     suite_contracts
     # Every dependency check, the advisories too: the one tier that reads them regularly.
     deny_steps
