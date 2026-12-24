@@ -113,7 +113,9 @@ class Lanes(quick.GateHost):
         super().setUp()
         self.lanes = {"quick-2": self.cache / "quick-2", "quick": self.cache / "quick", "push": self.cache}
         (self.stubs / "df").write_text('#!/bin/sh\nprintf "head\\n/dev/x 1 1 %s 1%% /\\n" $((${FREE_GB:-500} * 1048576))\n')
-        (self.stubs / "df").chmod(0o755)
+        (self.stubs / "du").write_text('#!/bin/sh\ncase "$2" in */quick-2/target-quick-1.98.1) echo "$((${HELD_GB:-0} * 1048576)) $2" ;; esac\n')
+        for name in ("df", "du"):
+            (self.stubs / name).chmod(0o755)
         (self.stubs / "rustup").write_text(  # HOLD_SETUP: a gate held while it readies its tools, until killed
             '#!/bin/sh\n[ -n "${HOLD_SETUP:-}" ] || exit 0\n: > "$HOLD_SETUP"\nexec sleep 30\n')
         cargo = (self.stubs / "cargo").read_text()
@@ -201,10 +203,14 @@ class Lanes(quick.GateHost):
 
     def test_the_second_quick_lane_is_used_only_where_the_disk_has_room(self):
         # Spec (24 Dec 2026): its build grows to 40 GB and a build refuses to run with less than 20 GB free. With less
-        # than 60 a check waits for the first lane, a second there or not; with 60 it makes one where none is.
+        # than 60 a check waits for the first lane; with 60 it makes a second where none is. What this toolchain's build
+        # there holds already counts as room, or the build itself would shut the lane; never the 20.
         release, _ = self.locked(self.lanes["quick"] / "lock")
         waits = self.gate("low", "quick", FREE_GB="59")
         self.assertIsNone(self.ended(waits, 2), f"SPEC lane-room\n{self.log()}")
+        self.assertEqual(self.ended(self.gate("built", "quick", FREE_GB="25", HELD_GB="35")), 0, self.log())
+        self.assertEqual(self.ran("built", "quick")[0], "quick-2", "SPEC lane-room")
+        self.assertIsNone(self.ended(self.gate("full", "quick", FREE_GB="19", HELD_GB="45"), 2), f"SPEC lane-room\n{self.log()}")
         shutil.rmtree(self.lanes["quick-2"])
         self.gate("room", "quick", FREE_GB="60")
         self.assertTrue(self.appeared(self.lanes["quick-2"] / "lock"), f"SPEC lane-room\n{self.log()}")

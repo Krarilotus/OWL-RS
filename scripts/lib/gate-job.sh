@@ -67,10 +67,18 @@ quiet() {
 home=$cache tag=gate other=$cache/quick other_tag=quick lane=
 [ "$mode" = quick ] && home=$cache/quick tag=quick other=$cache other_tag=gate
 mkdir -p "$home"
+# Whether the disk has room for quick-2/: 40 GB for its build, less what this release's holds already, and the 20 that
+# builds leave free (cargo-guarded.sh).
+second_fits() {
+  local free held
+  free=$(df -Pk "$cache" | awk 'NR == 2 { print int($4 / 1048576) }')
+  held=$(du -sk "$cache/quick-2/target-quick-$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" 2> /dev/null \
+    | awk '{ gb = int($1 / 1048576); print gb < 40 ? gb : 40 }')
+  [ "$free" -ge $((60 - ${held:-0})) ]
+}
 exec 9> "$home/lock"
 if ! flock -n 9; then
-  # Room for its build and the 20 GB that builds leave free (cargo-guarded.sh).
-  if [ "$mode" = quick ] && [ "$(df -Pk "$cache" | awk 'NR == 2 { print int($4 / 1048576) }')" -ge 60 ] \
+  if [ "$mode" = quick ] && second_fits \
       && mkdir -p "$cache/quick-2" && exec 6> "$cache/quick-2/lock" && flock -n 6; then
     home=$cache/quick-2  # its lock held, on 6, until the job ends (7 is the tools' below)
     echo "another quick check runs on this host: this one runs in $home"
