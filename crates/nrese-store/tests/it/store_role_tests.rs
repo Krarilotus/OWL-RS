@@ -58,7 +58,11 @@ pub fn entries(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
     while let Some(next) = open.pop() {
         for entry in std::fs::read_dir(&next).unwrap() {
             let path = entry.unwrap().path();
-            let held = path.is_file().then(|| std::fs::read(&path).unwrap());
+            // A lock file isn't read: it is empty, and Windows lets nobody read a held one.
+            let held = path.is_file().then(|| match path.ends_with("LOCK") {
+                true => Vec::new(),
+                false => std::fs::read(&path).unwrap(),
+            });
             found.insert(path.strip_prefix(dir).unwrap().to_path_buf(), held);
             if path.is_dir() {
                 open.push(path);
