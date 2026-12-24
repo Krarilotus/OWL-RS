@@ -412,12 +412,12 @@ home_turf = "rdf4j"
 
 # A commit on a store on disk, and the same commits in memory. Every process makes the store it commits to, so no
 # build ever opens another's. `disk.proof` (perf_lab disk.rs): on disk each single commit synced its log, on a file
-# system that a disk keeps, and the files hold the store; in memory no commit synced anything. The disk's row is the
-# last: a sweep's headline is its last row's.
+# system that a disk keeps, and the files hold the store; in memory no commit made an `fdatasync`. The disk's row is
+# the last: a sweep's headline is its last row's.
 [[case]]
 name = "commits-disk"
 area = "maintenance"
-what = "4,000 commits of three statements, first added, then removed, by one writer: in memory, and on a store on disk, which syncs its log at each commit. A commit on disk can't be faster than the disk's own sync (disk.probe_p50_ms: as many bytes appended and synced), so the figure to read is what stands above it. The probe runs right after the commits, so the disk must be quiet, and only runs on the same one compare"
+what = "4,000 commits of three statements, first added, then removed, by one writer: in memory, and on a store on disk, which syncs its log at each commit. disk.probe_p50_ms, taken between the commits, is the disk's own share at the same time: as many bytes appended to a file and synced. Two versions are compared commit against commit, in turns, on one host with a quiet disk"
 semantics = "none"
 data = "churn people=200000 changes=2000"
 fresh_scratch = true
@@ -435,7 +435,7 @@ est_min = 2
 [[case]]
 name = "commits-disk-rdfs"
 area = "maintenance"
-what = "commits-disk with an RDFS closure that each commit maintains. Beside it, what a small file replaced durably at each commit would add (disk.marker_write_ms, and disk.marker_write_many_ms in a directory of 10,000 files): the lower bound of that price, the disk's part and not a real change's"
+what = "commits-disk with an RDFS closure that each commit maintains. Beside it, what a small file replaced durably at each commit would add (disk.marker_write_ms, and disk.marker_write_many_ms in a directory of 10,000 files), by the product's own steps, the syncs of the directories above included: the lower bound of that price, the disk's part and not a real change's. It moves with the disk, so only a range over several runs says something"
 semantics = "rdfs"
 data = "churn people=200000 changes=2000"
 fresh_scratch = true
@@ -2746,13 +2746,28 @@ est_min = 1
 [[case]]
 name = "inferred-whole"
 area = "query"
-what = "every row of one pattern read and counted, 100,000 stated and 2,000 inferred: the cost a row of merging both kinds. The filter compares the row's two terms, so that no index knows the count, and keeps every row"
+what = "every row of one pattern read, filtered and counted, 100,000 stated and 2,000 inferred. It holds three things: the scan, the merge of both kinds and the filter, which compares the row's two terms so that no index knows the count, and keeps every row. The filter is most of it; the merge is what stands above stated-whole"
 semantics = "rdfs"
 data = "pages rows=100000 partners=3 inferred=2000"
 args = ["--reason", "rdfs", "--runs", "100"]
 queries = "inferred-whole"
 metric = "sum_p50_ms"
 check = { "q.whole.value" = "expect.own_with_inferred" }
+route = { "q.whole.operators" = "has scan" }
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "stated-whole"
+area = "query"
+what = "inferred-whole's query without reasoning, over its 100,000 stated rows: the scan and the filter alone, with nothing to merge"
+semantics = "none"
+data = "pages rows=100000 partners=3 inferred=2000"
+args = ["--runs", "100"]
+queries = "inferred-whole"
+metric = "sum_p50_ms"
+check = { "q.whole.value" = "expect.own" }
 route = { "q.whole.operators" = "has scan" }
 cap_gb = 4
 systems = []
