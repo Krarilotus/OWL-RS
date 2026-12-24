@@ -79,11 +79,12 @@ class Report(unittest.TestCase):
         self.calls = {(side, name): 1000 for side in night.SIDES for name in self.rows if name != "fits"}
         self.calls["after", "planted"] = 1020
         self.asked = {name: {side: {"answer": "rows 7", "digest": "d", "operators": ["index scan", "limit"], "runs": 2} for side in night.SIDES} for name in self.rows}
-        self.runs = 5
+        # What a counted run answers, where it isn't "rows 7".
+        self.runs, self.said_by = 5, {}
         self.pair, self.sums = "a" * 40 + " " + "b" * 40, "1" * 64 + "  before\n" + "2" * 64 + "  after"
 
     def write(self):
-        counts = ["\t".join(map(str, (side, name, calls, run, 1_000_000 + calls * each, 0, "rows 7")))
+        counts = ["\t".join(map(str, (side, name, calls, run, 1_000_000 + calls * each, 0, self.said_by.get((side, name, calls), "rows 7"))))
                   for (side, name), each in self.calls.items() for calls in (100, 200) for run in range(1, self.runs + 1)]
         for name, text in {"pair.txt": self.pair, "sha256.txt": self.sums, "host.txt": "host h", "tools-after.txt": "release: 1", "tool.txt": "c" * 40,
                            "plan.json": json.dumps({"runs": self.runs, "release": {"name": "v0", "commit": "a" * 40}, "rows": self.rows}), "asked.json": json.dumps(self.asked), "counts.tsv": "\n".join(counts), "complete": ""}.items():
@@ -174,6 +175,22 @@ class Report(unittest.TestCase):
         for change, why in (({"rows": 8}, "8 rows"), ({"cache": "all hits"}, "all hits")):
             self.rows["other"] = {**self.rows["star"], **change}
             self.assertIn(f"answered rows 7, not {why}" if "cache" in change else "not  8 rows", self.report()["other"]["why"][0])
+
+    def test_sides_whose_counted_runs_answer_differently_are_not_comparable(self):
+        # A landing row expects no answer of its own, and no row knows the one of its larger size.
+        self.rows["other"] = {"case": "c", "crates": ["nrese-store"], "landing": "rebuild", "bound": 0.005, "sizes": [100, 200]}
+        self.asked.pop("other")
+        for name, calls in (("other", 100), ("other", 200), ("after", 200)):
+            with self.subTest(name, calls=calls):
+                self.said_by = {("after", name, calls): "inferred 8"}
+                row = self.report()[name]
+                self.assertEqual((row["compared"], row["says"]), (False, "not comparable"))
+                self.assertIn("rows 7", row["why"][0])
+                self.assertIn("inferred 8", row["why"][0])
+
+    def test_a_read_that_fits_with_other_rows_is_not_comparable(self):
+        self.asked["fits"]["after"] = {**self.asked["fits"]["before"], "digest": "e"}
+        self.assertEqual(self.report()["fits"]["says"], "not comparable")
 
     def test_another_route_stands_beside_the_figure(self):
         self.asked["other"]["after"]["operators"] = ["merge join"]
