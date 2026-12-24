@@ -67,8 +67,9 @@ only what is wrong in it. The count is exact only where that is certain; elsewhe
 
 What can't be read to its end counts as one at least, though it may hold none. So does what can't
 be read again because its file was removed: the load goes on if it has the file open for an earlier
-error in it, and stops at a file's first. How much of a text is kept (section 2) changes nothing of
-the count.
+error in it, and stops at a file's first. A load that quarantined anything reports one statement at
+least, also where its records count as none. How much of a text is kept (section 2) changes nothing
+of the count.
 
 ## 2. What is kept
 

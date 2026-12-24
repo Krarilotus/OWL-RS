@@ -1285,7 +1285,7 @@ pub struct Quarantined {
     pub load: Option<String>,
     /// Its records.
     pub count: u64,
-    /// The statements lost with them, and whether there may be more.
+    /// The statements lost with them, and whether there may be more: with a record, one at least.
     pub lost: (u64, bool),
     pub examples: Vec<QuarantinedStatement>,
 }
@@ -1472,7 +1472,8 @@ impl Collector<'_> {
         Ok(Quarantined {
             load: Some(self.load.clone()),
             count,
-            lost: inner.lost,
+            // Never none beside a record: who asks whether anything was lost is told so.
+            lost: (inner.lost.0.max(1), inner.lost.1 || inner.lost.0 == 0),
             examples: inner.examples.drain(..).map(|(_, s)| s).collect(),
         })
     }

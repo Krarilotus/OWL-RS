@@ -848,7 +848,8 @@ fn rdf_xml_broken_inside_a_bad_element_stops_the_load() {
 /// included. An element or statement skipped for one bad term takes its other statements with it.
 /// Where that isn't certain the report says that there may be more, and it is never too high. A
 /// table, a case a line: the file's name, the document around a statement, the statement with `@@`
-/// for what is wrong, the wrong text, the right one, and the count where it isn't certain.
+/// for what is wrong, the wrong text, the right one, and the count where it isn't certain. Each is
+/// loaded beside a file with one bad statement, since a load's report never says that none was lost.
 #[rustfmt::skip]
 #[test]
 fn a_load_reports_as_many_statements_as_it_lost() {
@@ -923,12 +924,14 @@ fn a_load_reports_as_many_statements_as_it_lost() {
             let dir = tempdir().unwrap();
             let file = dir.path().join(name);
             fs::write(&file, document(&statement.replace("@@", text))).unwrap();
+            let beside = dir.path().join("beside.nt");
+            fs::write(&beside, "<urn:s> <urn:p> <bad iri> .\n").unwrap();
             let store = StoreService::new(StoreConfig::in_memory()).unwrap();
-            load(&store, &[&file], GraphTarget::DefaultGraph)
+            load(&store, &[&file, &beside], GraphTarget::DefaultGraph)
         };
         let (report, corrected) = (loaded(bad), loaded(good));
-        assert_eq!((report.quarantined_records, corrected.quarantined_records), (1, 0), "{name} {statement:.120}");
-        let (lost, count) = (corrected.parsed - report.parsed, report.quarantined);
+        assert_eq!((report.quarantined_records, corrected.quarantined_records), (2, 1), "{name} {statement:.120}");
+        let (lost, count) = (corrected.parsed - report.parsed, report.quarantined - 1);
         let right = count == at_least.unwrap_or(lost) && count <= lost;
         if !right || report.quarantined_at_least != at_least.is_some() {
             wrong.push(format!("{name} {statement:.120}: {count} for {lost}, at least: {}", report.quarantined_at_least));
@@ -938,7 +941,8 @@ fn a_load_reports_as_many_statements_as_it_lost() {
 }
 
 /// What a load reports as lost doesn't depend on how much of a statement's text it keeps
-/// (`store.quarantine_text_bytes`): the first is about the load, the second about the record.
+/// (`store.quarantine_text_bytes`): the first is about the load, the second about the record. A load
+/// with a record reports one at least, also where the record counts as none.
 #[test]
 fn the_count_of_what_was_lost_is_the_same_however_much_text_is_kept() {
     let dir = tempdir().unwrap();
@@ -948,7 +952,8 @@ fn the_count_of_what_was_lost_is_the_same_however_much_text_is_kept() {
     let ttl = "<urn:s> <urn:p> 1, 1 ; <urn:q> <a%&b> .";
     // The file's name, its text, the records, and the count with whether there may be more.
     type Case<'t> = (&'t str, &'t [u8], u64, (u64, bool));
-    let cases: [Case<'_>; 9] = [
+    let rdf = r#"<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><r:Description r:about="bad iri"/></r:RDF>"#;
+    let cases: [Case<'_>; 12] = [
         ("a.nt", b"<urn:s> <urn:p> <bad iri> .", 1, (1, false)),
         ("a.nt", b"<urn:s> <urn:p> \"\xFF\" .", 1, (1, false)),
         (
@@ -965,7 +970,15 @@ fn the_count_of_what_was_lost_is_the_same_however_much_text_is_kept() {
         ),
         // One statement, broken into two lines.
         ("a.nt", b"<urn:s> <urn:p> \"a\nb\" .", 2, (1, true)),
-        ("a.nq", b"VERSION \"1.2\" .", 1, (0, true)),
+        ("a.nq", b"VERSION \"1.2\" .", 1, (1, true)),
+        ("a.nt", b"not rdf", 1, (1, true)),
+        (
+            "a.nt",
+            b"not rdf\n<urn:s> <urn:p> <bad iri> .",
+            2,
+            (1, true),
+        ),
+        ("a.rdf", rdf.as_bytes(), 1, (1, true)),
         ("a.nq", long.as_bytes(), 1, (1, true)),
         ("a.ttl", ttl.as_bytes(), 1, (3, false)),
         ("a.jsonld", b"[{\"@id\": 42, \"urn:p\": 1}]", 1, (1, true)),
