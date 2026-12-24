@@ -73,6 +73,7 @@ Initial loads and full restores bypass the per-commit path (`Engine::bulk_load`;
 - A commit is acknowledged only after its WAL record is synced (`SyncPolicy::EveryCommit`, the default).
 - Checkpoints run in the background once the WAL grows past a threshold. Writers keep committing while a checkpoint is written, and covered WAL segments are deleted afterwards.
 - Recovery loads the newest checkpoint and then replays later WAL records.
+  - A checkpoint whose header says another revision than its file name is a startup error that names the file and changes nothing.
   - A torn record at the end of the log (a crash mid-write: one incomplete last record, or zeros to the end, with no intact record after it) is cut; it was never acknowledged. Its bytes are kept in `wal-cut/`.
   - Other damage in the newest segment is a startup error that leaves the log as it is (`store.wal_damage = "refuse"`, the default), or, opted into, the log is kept up to the damage with the rest copied to `wal-cut/` (`"keep-prefix"`).
   - Invalid data in an older segment is a startup error, never silently skipped.
