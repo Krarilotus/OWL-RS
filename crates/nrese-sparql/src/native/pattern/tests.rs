@@ -661,6 +661,21 @@ fn a_long_list_of_codes_is_no_list_of_large_classes() {
     );
 }
 
+/// The library's pattern, `flags` written in it.
+fn library(pattern: &str, flags: &str) -> regex::Regex {
+    let flags: String = flags.chars().map(|flag| format!("(?{flag})")).collect();
+    regex::Regex::new(&(flags + pattern)).unwrap()
+}
+
+/// One that has its pattern without the run from the first search on.
+fn shortened(patterns: &Patterns, pattern: &str, flags: &str) -> Matcher {
+    let matcher = patterns.matcher(pattern, flags).unwrap();
+    if let Some(shortened) = &matcher.shortened {
+        shortened.build();
+    }
+    matcher
+}
+
 /// Spec: a pattern matches a text where the library says so, for drawn patterns whose fixed text
 /// stands at the end, in the middle or in a group, and texts that hold it or don't.
 #[test]
@@ -704,14 +719,20 @@ fn a_matcher_answers_as_the_library() {
         "$",
         r"(\w+ab)",
         r"(?:[a-c]+ab\s)",
+        ".*?",
+        r"(?:\s+?)??",
+        "(?:b{2})?",
+        "(?:(?:ab)+)*?",
+        r"(?-u:\w)+",
     ];
     let letters = ["a", "b", "c", "ab", "ca", "bc", "é", " ", "x", "abc"];
     let (mut with, mut missing, mut matched) = (0, 0, 0);
+    // Told by the pattern without its run: yes, no, and left open.
+    let mut told = [0; 3];
     for _ in 0..4_000 {
         let (pattern, flags) = (draw(&parts, 5), draw(&["", "", "i", "s", "m", "x"], 2));
-        let inline: String = flags.chars().map(|flag| format!("(?{flag})")).collect();
-        let library = regex::Regex::new(&format!("{inline}{pattern}")).unwrap();
-        let ours = patterns.matcher(&pattern, &flags).unwrap();
+        let library = library(&pattern, &flags);
+        let ours = shortened(&patterns, &pattern, &flags);
         for _ in 0..12 {
             let text = draw(&letters, 9);
             let expected = library.is_match(&text);
@@ -720,39 +741,156 @@ fn a_matcher_answers_as_the_library() {
                 expected,
                 "{pattern:?} with {flags:?} on {text:?}"
             );
-            if let Some(super::Literal::Fixed(fixed, _)) = ours.literal.as_deref() {
+            if let Some(super::Literal::Fixed(fixed)) = ours.literal.as_deref() {
                 with += 1;
-                missing += usize::from(fixed.find(text.as_bytes()).is_none());
+                missing += usize::from(fixed.text.find(text.as_bytes()).is_none());
                 matched += usize::from(expected);
+                if ours.shortened.as_ref().is_some_and(|s| s.is_built()) {
+                    let clear = ours.told(ours.literal.as_deref().unwrap(), &text);
+                    assert!(clear.is_none_or(|clear| clear == expected));
+                    told[clear.map_or(2, |clear| usize::from(!clear))] += 1;
+                }
             }
         }
     }
-    let enough = with > 4_000 && missing > 1_000 && matched > 1_000;
+    let enough = with > 4_000
+        && missing > 1_000
+        && matched > 1_000
+        && told[0].min(told[1]) > 200
+        && told[2] > 0;
     assert!(
         enough,
-        "{with} with a fixed text, {missing} without it, {matched} match"
+        "{with} with a fixed text, {missing} without it, {matched} match, told {told:?}"
     );
 }
 
+/// Spec: what a shortened pattern can't tell by itself is told as the library does: overlapping
+/// places, assertions that see the text before, least counts, and flags.
+#[test]
+fn a_shortened_pattern_answers_as_the_whole_one() {
+    let (_, patterns) = patterns(1 << 30);
+    for (pattern, flags, text, expected) in [
+        (r"\w+aa", "", "aaa", true),
+        (r"\w+aa\s", "", "aaa ", true),
+        (r"\w+ing\s", "", "ing sing ", true),
+        (r"\w+ing\s", "", " ing ing ", false),
+        (r"\w+ing\s[a-z]+", "", "ing a xing b", true),
+        (r"\w+ing\b", "", "singer", false),
+        (r"\w*ing\s", "", "ing ", true),
+        (r"(\w+ing)?x", "", "x", true),
+        (r"\w+ing(?:\sa+){2}", "", "sing aa a", true),
+        (r"\w+ing(?:\sa+){2}", "", "sing aa", false),
+        (r"\w+ing\s", "", "éing ", true),
+        (r"[a-z]+ing\s", "", "éing ", false),
+        (r"\w*\bing\s", "", "xing ", false),
+        (r"(?:\b\w)+ing\s", "", "xaing ", false),
+        (r"\d\w+ing\s", "", "xing ", false),
+        (r"\w+in\s\w+river", "", "xin ariver", true),
+        (r"\w+ing\ [a-z]+", "x", "xinga", false),
+        (r"\w+ing\ [a-z]+", "x", "xing a", true),
+        (r"\w+(?-i:ing)\s", "i", "xING ", false),
+        (r"\w+(?-i:ing)\sA", "i", "Xing a", true),
+        (r"\w+ing\s*\d*", "", "xing", true),
+        (r"\w+ing.*river", "", "xing a\nriver", false),
+        (r"\w+ing.*river", "s", "xing a\nriver", true),
+        (r"\w+ing.*?river", "", "xing a river river", true),
+        (r"\w+ing\s[a-z]+", "", "xinga ing b", false),
+        (r"\w+ing\s[a-z]+", "", "xing 7 ing a xing b", true),
+        (r"\w+ing\s[a-z]+", "", "xing 7 ing a xing 7", false),
+        (r"\w*ing\s[a-z]+", "", "ing 7 ing a", true),
+        (r"\w+ing(?R:$)\s", "m", "xing\r\n", true),
+        (r"\w+ing[a&&b]", "", "xinga", false),
+        (r"\w+ing(?:\s+?)??x", "", "singx", true),
+        (r"\w+ing(?:\d{2})??x", "", "singx", true),
+        (r"\w+ing(?:\s+?){0,1}?x", "", "singx", true),
+        (r"(?-U)\w+ing(?:\s+)?x", "", "singx", true),
+        (r"(?U)\w+ing\s+x", "", "sing  x", true),
+        (r"(?-u:\w)+ing\s", "", "éing ", false),
+    ] {
+        let library = library(pattern, flags);
+        assert_eq!(library.is_match(text), expected, "{pattern} on {text:?}");
+        let ours = shortened(&patterns, pattern, flags);
+        assert_eq!(ours.is_match(text), expected, "{pattern} on {text:?}");
+    }
+}
+
+/// Spec: a filter's pattern without its run is built once its searches have paid for it; then it tells by
+/// itself, and answers are alike before and after. A pattern that a row supplies has none, however often
+/// it is searched with, and neither has a long one.
+#[test]
+fn a_pattern_is_shortened_once_it_is_worth_it() {
+    let (_, patterns) = patterns(1 << 30);
+    let ours = patterns.matcher(r"\w+ing\s[a-z]+", "").unwrap();
+    let shortened = ours.shortened.as_ref().unwrap();
+    for i in 0..=fixed::WORTH_IT {
+        assert!(!shortened.is_built(), "after {i}");
+        assert!(ours.is_match("a painting of"));
+    }
+    assert!(shortened.is_built());
+    let tells = |text: &str| ours.told(ours.literal.as_deref().unwrap(), text);
+    assert_eq!(tells("a painting of"), Some(true));
+    assert_eq!(tells("a painting 7, a painting of"), Some(true));
+    assert_eq!(tells("a painting 7"), Some(false));
+    assert_eq!(tells("a painting 7, ing a"), None);
+    assert!(!ours.is_match("a painting 7, ing a"));
+    // A flag given many times is written once, and what is kept stays short.
+    let flagged = patterns
+        .matcher(r"\w+ing\s[a-z]+", &"sm".repeat(30_000))
+        .unwrap();
+    assert_eq!(
+        flagged.shortened.as_ref().unwrap().written(),
+        r"(?s)(?m)\w+ing\s[a-z]+"
+    );
+    assert!(flagged.is_match("a painting of"));
+    let flags = patterns.matcher("a", &"i".repeat(Patterns::TEXT + 1));
+    assert!(matches!(
+        flags,
+        Err(PatternError::Limit(PatternLimit::Text(_)))
+    ));
+    let long = r"\w+ing\s".to_owned() + &"[a-z]".repeat(50);
+    let long = patterns.matcher(&long, "").unwrap();
+    assert!(long.shortened.is_none() && !long.is_match("a painter"));
+}
+
+#[derive(Debug, PartialEq)]
+enum Kind {
+    /// Its text only says no.
+    No,
+    /// The character before its text decides.
+    Before,
+    /// That and what follows.
+    Short,
+}
+
 /// Spec: the fixed text is found wherever a run that could also be it stands before it, and only
-/// where the pattern is no more than the two does the character before it decide.
+/// where the pattern starts with the two do that place and what follows it decide.
 #[test]
 fn a_fixed_text_is_found_behind_a_run_that_could_be_it() {
+    use Kind::{Before, No, Short};
     let (_, patterns) = patterns(1 << 30);
-    for (written, expected) in [
-        (r"\w+ing", Some(("ing", true))),
-        (r"(\w*)(ing)", Some(("ing", true))),
-        (r"\w{2,}ing", Some(("ing", false))),
-        (r"\w+ing\b", Some(("ing", false))),
-        (r"(?m)^\w+ing\s", Some(("ing", false))),
-        (r"(?m)\w+ing$", Some(("ing", false))),
+    for (pattern, expected) in [
+        (r"\w+ing", Some(("ing", Before))),
+        (r"(\w*)(ing)", Some(("ing", Before))),
+        (r"\w+ing\s*", Some(("ing", Short))),
+        (r"\w+ing\s[a-z]+", Some(("ing", Short))),
+        (r"(\w+)ing\s", Some(("ing", Short))),
+        (r"\w+(ing)\s\d", Some(("ing", Short))),
+        (r"(\w+ing)\s", Some(("ing", Short))),
+        (r"\w+ing\b", Some(("ing", Short))),
+        (r"(?m)\w+ing$", Some(("ing", Short))),
+        (r"\w+ing\s\w+rth", Some(("ing", Short))),
+        (r"\w+in\s\w+river", Some(("river", No))),
+        (r"\w+ed\s+States", Some(("ed", No))),
+        (r"\w+ed\s+by", Some(("ed", No))),
+        (r"\w+s\s+\(", Some(("s", No))),
+        (r"\w+s\s+\(\w+", Some(("s", No))),
+        (r"\w+ing\s*\.{3}", Some(("ing", No))),
+        (r"\w{2,}ing", Some(("ing", No))),
+        (r"\w+\bing\s", Some(("ing", No))),
+        (r"(?m)^\w+ing\s", Some(("ing", No))),
+        (r"(a|b)*(\w+ing\s[a-z]+)", Some(("ing", No))),
+        (r"\s\w+er[a-z]+ing\s", Some(("ing", No))),
         (r"a\w+ing", None),
-        (r"\w+ing\s[a-z]+", Some(("ing", false))),
-        (r"(\w+)ing\s", Some(("ing", false))),
-        (r"\w+(ing)\s\d", Some(("ing", false))),
-        (r"(\w+ing)\s", Some(("ing", false))),
-        (r"(a|b)*(\w+ing\s[a-z]+)", Some(("ing", false))),
-        (r"\s\w+er[a-z]+ing\s", Some(("ing", false))),
         (r"\w+\s+Holmes", None),
         (r"\w+ing|x", None),
         (r"(\w+ing)?\s", None),
@@ -762,14 +900,62 @@ fn a_fixed_text_is_found_behind_a_run_that_could_be_it() {
         (r"(^\w+)ing\s", None),
         (r"\w+ing\s\z", None),
     ] {
-        let pattern = patterns.get(written, "", false).unwrap();
-        let found = match pattern.literal.as_deref() {
-            Some(super::Literal::Fixed(text, before)) => Some((text.needle(), *before != 0)),
+        let built = patterns.get(pattern, "", false).unwrap();
+        let found = match built.literal.as_deref() {
+            Some(super::Literal::Fixed(found)) => Some(found),
             _ => None,
         };
-        let expected = expected.map(|(text, decides)| (text.as_bytes(), decides));
-        assert_eq!(found, expected, "{written}");
+        let found = found.map(|found| {
+            let kind = match &found.start {
+                None => No,
+                Some(start) if start.ends => Before,
+                Some(_) => Short,
+            };
+            (found.text.needle(), kind)
+        });
+        let expected = expected.map(|(text, kind): (&str, _)| (text.as_bytes(), kind));
+        assert_eq!(found, expected, "{pattern}");
     }
+}
+
+/// Spec: a filter's pattern without its run is paid for by its request before it is built, as long as the
+/// filter lives, and built only where that is little of what is free; else the whole one tells, which is
+/// no refusal, and later it is tried again.
+#[test]
+fn a_shortened_pattern_is_charged_or_not_built() {
+    if !alone() {
+        return;
+    }
+    let (envelope, patterns) = patterns(128 << 20);
+    let ours = patterns.matcher(r"\w+ing\s[a-z]+", "").unwrap();
+    let shortened = ours.shortened.as_ref().unwrap();
+    let before = envelope.used();
+    let search = |times: u32| {
+        for _ in 0..times {
+            assert!(ours.is_match("a painting of") && !ours.is_match("a painting 7"));
+        }
+    };
+    let elsewhere = envelope.part();
+    elsewhere.charge(100 << 20).unwrap();
+    let peak = envelope.peak();
+    search(fixed::WORTH_IT);
+    assert!(!shortened.is_built());
+    assert_eq!(envelope.peak(), peak, "charged for a moment");
+    drop(elsewhere);
+    assert_eq!(envelope.used(), before);
+    // Nor beside others that take a sixteenth already.
+    let others = Arc::clone(patterns.beside.get().unwrap().as_ref().unwrap());
+    others.charge(8 << 20).unwrap();
+    shortened.build();
+    assert!(!shortened.is_built());
+    others.release(8 << 20);
+    let ((), uncharged) = measure_within(&envelope, || search(fixed::WORTH_IT));
+    assert!(shortened.is_built() && envelope.used() > before);
+    // Searches fill tables, which nobody counts.
+    assert!(uncharged < 1 << 20, "{uncharged} bytes");
+    assert!(!envelope.refused());
+    drop(ours);
+    assert_eq!(envelope.used(), before);
 }
 
 /// Spec: classes are counted before the library joins them, also in the count: many ways to write the name

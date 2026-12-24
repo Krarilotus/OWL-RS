@@ -90,6 +90,18 @@ pub(super) fn build(
         return Err(PatternError::Stopped);
     }
     let aided = text.len() <= AIDED || hir.properties().is_alternation_literal();
+    let regex = library(&hir, capture, program, aided)?;
+    Ok(Built { regex, hir })
+}
+
+/// The library's pattern of `hir`, to a program of at most `program` bytes in each direction; `aided`: it
+/// may look for fixed texts first.
+pub(super) fn library(
+    hir: &Hir,
+    capture: bool,
+    program: usize,
+    aided: bool,
+) -> Result<meta::Regex, PatternError> {
     let captures = match capture {
         true => WhichCaptures::All,
         false => WhichCaptures::Implicit,
@@ -100,16 +112,15 @@ pub(super) fn build(
         .hybrid_cache_capacity(LAZY)
         // Its stack grows with the text and the groups, past what the tables of the others take.
         .backtrack(false)
-        .auto_prefilter(aided && small_tables(&hir))
+        .auto_prefilter(aided && small_tables(hir))
         .which_captures(captures);
-    let regex = meta::Builder::new()
+    meta::Builder::new()
         .configure(config)
-        .build_from_hir(&hir)
+        .build_from_hir(hir)
         .map_err(|error| match error.size_limit() {
             Some(_) => PatternError::Limit(PatternLimit::Program),
             None => PatternError::Invalid,
-        })?;
-    Ok(Built { regex, hir })
+        })
 }
 
 /// The states of the program forwards, with every group, as [`build`] has the library make it.

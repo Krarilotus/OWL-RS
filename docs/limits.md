@@ -765,7 +765,8 @@ isn't `complete` is refused. A consistency named there is the DL check's (`dl.co
   a short text too, until the pattern is compiled.
 - The tables that the searches of a regular expression fill don't count against the memory of their request: some 20
   to 100 KiB for an ordinary pattern and at most about 9 MiB, for each place where a pattern stands in a query or in
-  shapes, and each thread that has searched there. A query can hold those of up to 16 patterns until it ends. A
+  shapes, and each thread that has searched there. One that starts with a run and a fixed text that the run could
+  also be (`\w+ing\s`) may keep twice the usual. A query can hold those of up to 16 patterns until it ends. A
   replacement that refers to groups (`$1`) can be charged for the places of its pattern's groups; such a pattern then
   serves one thread at a time.
 

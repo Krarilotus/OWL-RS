@@ -6,6 +6,7 @@
 //! for as long as anything holds it. The tables its searches fill aren't charged, but for the
 //! large ones that many groups make ([`Pattern::own`]).
 mod build;
+mod fixed;
 #[cfg(test)]
 mod tests;
 
@@ -19,8 +20,9 @@ use memchr::memmem::Finder;
 use nrese_exec::{Budget, BudgetExceeded, Reservation};
 use regex_automata::util::{iter::Searcher, pool::Pool};
 use regex_automata::{Input, meta};
-use regex_syntax::hir::{self, Class, ClassUnicode, Hir, HirKind, Look};
+use regex_syntax::hir::HirKind;
 
+use self::fixed::Told;
 use crate::{CancellationToken, Resources};
 
 /// A limit of this engine on one pattern: no error in the pattern.
@@ -65,6 +67,7 @@ type Tables =
 pub struct Matcher {
     regex: meta::Regex,
     literal: Option<Arc<Literal>>,
+    shortened: Option<fixed::Shortened>,
     /// What the rest is charged to.
     _pattern: Arc<Pattern>,
 }
@@ -72,8 +75,20 @@ pub struct Matcher {
 impl Matcher {
     #[inline]
     pub fn is_match(&self, text: &str) -> bool {
-        let known = self.literal.as_deref().and_then(|l| l.decides(text));
+        let known = self.literal.as_deref().and_then(|l| self.told(l, text));
         known.unwrap_or_else(|| self.regex.is_match(text))
+    }
+
+    /// What `literal` tells by itself, or with the pattern without its run.
+    fn told(&self, literal: &Literal, text: &str) -> Option<bool> {
+        let Literal::Fixed(fixed) = literal else {
+            return literal.decides(text);
+        };
+        match (fixed.tells(text), &self.shortened, &fixed.start) {
+            (Told::Known(known), ..) => Some(known),
+            (Told::From(at), Some(shortened), Some(start)) => shortened.tells(start, text, at),
+            _ => None,
+        }
     }
 }
 
@@ -82,24 +97,18 @@ impl Matcher {
 enum Literal {
     /// The whole pattern.
     Whole(Finder<'static>),
-    /// One in it where the characters before it could also be it (`\w+ing`, `\w+ing\s`): there the
-    /// library, which looks for the first start, reads all of a text. With the ASCII characters, as
-    /// bits, that directly before it make a match.
-    Fixed(Finder<'static>, u128),
+    /// One in it, with what it tells.
+    Fixed(fixed::Fixed),
 }
 
 impl Literal {
     #[inline]
     fn decides(&self, text: &str) -> Option<bool> {
-        let text = text.as_bytes();
         match self {
-            Self::Whole(fixed) => Some(fixed.find(text).is_some()),
-            Self::Fixed(fixed, before) => match fixed.find(text) {
-                None => Some(false),
-                Some(at) => {
-                    let last = text[..at].last();
-                    (last.is_some_and(|&b| b < 128 && (before >> b) & 1 == 1)).then_some(true)
-                }
+            Self::Whole(fixed) => Some(fixed.find(text.as_bytes()).is_some()),
+            Self::Fixed(fixed) => match fixed.tells(text) {
+                Told::Known(known) => Some(known),
+                _ => None,
             },
         }
     }
@@ -201,6 +210,8 @@ fn forget_unused(known: &mut KnownPatterns) {
 #[derive(Debug)]
 pub struct Patterns {
     budget: Arc<Budget>,
+    /// For what a search can do without: a refusal isn't the request's.
+    beside: OnceLock<Option<Arc<Budget>>>,
     cancellation: Option<CancellationToken>,
     /// The longest text, in bytes.
     text: usize,
@@ -236,6 +247,7 @@ impl Patterns {
     ) -> Self {
         Self {
             budget,
+            beside: OnceLock::new(),
             cancellation,
             text: match text {
                 Some(0) => usize::MAX,
@@ -264,9 +276,24 @@ impl Patterns {
     /// [`Self::get`], for many searches.
     pub fn matcher(&self, text: &str, flags: &str) -> Result<Matcher, PatternError> {
         let pattern = self.get(text, flags, false)?;
+        let starts = match pattern.literal.as_deref() {
+            Some(Literal::Fixed(fixed)) => fixed.start.as_ref().is_some_and(|start| !start.ends),
+            _ => false,
+        };
+        let shortened = (starts && text.len() <= fixed::Shortened::MOST)
+            .then(|| {
+                self.beside
+                    .get_or_init(|| self.budget.unrecorded_beside().map(Arc::new))
+            })
+            .and_then(Option::as_ref)
+            .map(|beside| {
+                let program = pattern.regex.memory_usage().min(build::PROGRAM);
+                fixed::Shortened::new(written(text, flags), program, Arc::clone(beside))
+            });
         Ok(Matcher {
             regex: pattern.regex.clone(),
             literal: pattern.literal.clone(),
+            shortened,
             _pattern: pattern,
         })
     }
@@ -309,7 +336,7 @@ impl Patterns {
         let literal = flags.contains('q');
         let escaped = |&c: &char| literal && regex_syntax::is_meta_character(c);
         let built = text.len() + 4 * applied(flags).count() + text.chars().filter(escaped).count();
-        if built > self.text {
+        if built.max(flags.len()) > self.text {
             return Err(PatternError::Limit(PatternLimit::Text(self.text)));
         }
         // Those nobody uses leave half of the memory to a sort that comes after them, if they are of like
@@ -388,15 +415,7 @@ impl Patterns {
         beside: usize,
         room: &mut dyn FnMut(&mut Reservation, usize) -> Result<(), PatternError>,
     ) -> Result<Pattern, (PatternError, Reservation)> {
-        let literal = flags.contains('q');
-        let mut written = String::new();
-        for flag in applied(flags) {
-            written.extend(["(?", flag.encode_utf8(&mut [0; 4]), ")"]);
-        }
-        match literal {
-            true => regex_syntax::escape_into(text, &mut written),
-            false => written.push_str(text),
-        }
+        let written = written(text, flags);
         let mut more = |bytes| {
             let bytes = held.bytes() + bytes;
             room(&mut held, bytes)
@@ -408,7 +427,11 @@ impl Patterns {
         };
         let literal = match hir.kind() {
             HirKind::Literal(text) => Some(Literal::Whole(Finder::new(&text.0).into_owned())),
-            _ => fixed(&hir),
+            _ => fixed::Fixed::of(&hir).map(Literal::Fixed),
+        };
+        let told = match &literal {
+            Some(Literal::Fixed(fixed)) => fixed.bytes(),
+            _ => 0,
         };
         let groups = hir.properties().explicit_captures_len();
         drop(written);
@@ -423,7 +446,10 @@ impl Patterns {
         let own = capture && rows > build::PROGRAM;
         drop(hir);
         let taken = if own { rows + TABLES } else { 0 };
-        if let Err(refused) = room(&mut held, program + taken + 8 * slots + beside + OUTSIDE) {
+        if let Err(refused) = room(
+            &mut held,
+            program + taken + 8 * slots + told + beside + OUTSIDE,
+        ) {
             return Err((refused, held));
         }
         Ok(Pattern {
@@ -437,10 +463,23 @@ impl Patterns {
     }
 }
 
-/// The flags of `flags` that a pattern is built with: under q only i applies.
+/// The pattern as it is built: each flag that applies as `(?i)` in front, and escaped under q.
+fn written(text: &str, flags: &str) -> String {
+    let mut written = String::new();
+    for flag in applied(flags) {
+        written.extend(["(?", flag.encode_utf8(&mut [0; 4]), ")"]);
+    }
+    match flags.contains('q') {
+        true => regex_syntax::escape_into(text, &mut written),
+        false => written.push_str(text),
+    }
+    written
+}
+
+/// The flags of `flags` that a pattern is built with, each once: under q only i applies.
 fn applied(flags: &str) -> impl Iterator<Item = char> {
-    let literal = flags.contains('q');
-    (flags.chars()).filter(move |&flag| flag == 'i' || (flag != 'q' && !literal))
+    let known = if flags.contains('q') { "i" } else { "ismx" };
+    known.chars().filter(move |&flag| flags.contains(flag))
 }
 
 /// What a pattern holds beside what the library reports: its settings, and the heads of its pool.
@@ -448,57 +487,6 @@ const OUTSIDE: usize = 16 << 10;
 /// The most that the tables of a pattern hold beside what its groups add: three tables, each held to
 /// 1 MiB of what is in use, and keeping more.
 const TABLES: usize = 9 << 20;
-
-/// [`Literal::Fixed`], of a pattern it can help.
-fn fixed(hir: &Hir) -> Option<Literal> {
-    let looks = hir.properties();
-    let start = looks.look_set_prefix().contains(Look::Start);
-    let mut parts = Vec::new();
-    parts_of(hir, &mut parts);
-    // Anchored, the library starts at one end of a text, and mostly stops there.
-    let anchored = start || looks.look_set_suffix().contains(Look::End);
-    if anchored || matches!(parts.first()?, HirKind::Literal(_)) {
-        return None;
-    }
-    // Each part is in every match: the longest is the rarest.
-    let runs = parts.windows(2).filter_map(before_fixed);
-    let (min, class, fixed) = runs.max_by_key(|(_, _, fixed)| fixed.0.len())?;
-    let whole = parts.len() == 2 && min <= 1 && looks.look_set().is_empty();
-    let ascii = class.iter().flat_map(|r| r.start()..=r.end().min('\x7f'));
-    let before = ascii.fold(0, |bits, c| bits | (u128::from(whole) << u32::from(c)));
-    Some(Literal::Fixed(Finder::new(&fixed.0).into_owned(), before))
-}
-
-/// What stands in every match, one after the other: the parts of `hir` and of its groups, but for
-/// assertions.
-fn parts_of<'a>(hir: &'a Hir, parts: &mut Vec<&'a HirKind>) {
-    match hir.kind() {
-        HirKind::Capture(group) => parts_of(&group.sub, parts),
-        HirKind::Concat(all) => all.iter().for_each(|hir| parts_of(hir, parts)),
-        HirKind::Look(_) => {}
-        part => parts.push(part),
-    }
-}
-
-/// A run of one class and the fixed text after it, if the class holds all of that; with the least
-/// that the run takes.
-fn before_fixed<'a>(two: &[&'a HirKind]) -> Option<(u32, &'a ClassUnicode, &'a hir::Literal)> {
-    let [HirKind::Repetition(run), HirKind::Literal(fixed)] = two else {
-        return None;
-    };
-    let mut repeated = Vec::new();
-    parts_of(&run.sub, &mut repeated);
-    let [HirKind::Class(Class::Unicode(class))] = repeated[..] else {
-        return None;
-    };
-    let ranges = class.ranges();
-    let holds = |c: char| {
-        let at = ranges.partition_point(|r| r.end() < c);
-        ranges.get(at).is_some_and(|r| r.start() <= c)
-    };
-    let covered = std::str::from_utf8(&fixed.0).is_ok_and(|text| text.chars().all(holds));
-    covered.then_some((run.min, class, fixed))
-}
 
 /// Whether a replacement names a group, as [`xpath_replacement`] reads it: `$1`, or `$01`. `$0` is
 /// the match itself, and an escaped `$` a character.
