@@ -12,8 +12,12 @@ use nrese_rdf_io::{
 
 use super::{LoadFile, percent_encode_iris, rdf_end_tag};
 
-/// The most of a skipped text that is read to count it, whatever the quarantine keeps of it.
+/// The most of a skipped line that is read to count it, whatever the quarantine keeps of it.
 pub(super) const MAX_TEXT: u64 = MAX_STATEMENT_TEXT as u64;
+
+/// The most of any other skipped text: its parser holds all that a list in it makes, up to 200
+/// times its bytes, and a file is read on several threads.
+const MAX_AGAIN: u64 = 64 << 10;
 
 /// What a line of N-Triples or N-Quads held, `line` being its first [`MAX_TEXT`] bytes or more:
 /// none where it doesn't start as a statement does, a byte order mark aside, else one. The one is
@@ -57,7 +61,7 @@ pub(super) fn count(source: &LoadFile, error: &RdfSyntaxError) -> (u64, bool) {
 }
 
 /// [`count`] of an RDF/XML element, or a Turtle or TriG statement. The skipped text, its first
-/// [`MAX_TEXT`] bytes, is read as it stands but for its IRIs and language tags, which aren't
+/// [`MAX_AGAIN`] bytes, is read as it stands but for its IRIs and language tags, which aren't
 /// checked: where that reads to its end, only such a term was wrong, and it gives what its
 /// corrected text would. Any other count is a lower bound.
 fn read_again(
@@ -69,14 +73,14 @@ fn read_again(
     let length = skipped.span.end.offset.saturating_sub(from);
     let mut file = File::open(&source.path)?;
     file.seek(SeekFrom::Start(from))?;
-    let mut start = file.take(length.min(MAX_TEXT));
+    let mut start = file.take(length.min(MAX_AGAIN));
     if source.format == RdfFormat::RdfXml {
         // The statements before the error were loaded.
         let before = (context.len() as u64 + error.location().start.offset).saturating_sub(from);
         let end = rdf_end_tag(context);
         let text = context.as_bytes().chain(start).chain(end.as_bytes());
         let (lost, more) = read(parser(source)?.for_reader(text), before)?;
-        return Ok((lost, more || length > MAX_TEXT));
+        return Ok((lost, more || length > MAX_AGAIN));
     }
     let mut kept = Vec::new();
     start.read_to_end(&mut kept)?;
@@ -90,7 +94,7 @@ fn read_again(
         read(parser(source)?.for_reader(text), 0)
     };
     match read(&text)? {
-        (lost, false) if length <= MAX_TEXT => Ok((lost, false)),
+        (lost, false) if length <= MAX_AGAIN => Ok((lost, false)),
         _ => Ok((read(&percent_encode_iris(&text))?.0, true)),
     }
 }
