@@ -2476,8 +2476,14 @@ mod tests {
                         0 => (gone, 1),
                         _ => ((Some(true), true), holds.0),
                     };
-                    if !matches!(loaded, Ok((1, told)) if told == (lost + 1, true))
-                        || kept != [first, gone]
+                    // On Windows a file that is open stays as it was once it is removed: what
+                    // is read there is of the file read. Only its path no longer leads to it.
+                    let (second, at_least) = match cfg!(windows) && *what == "removed" && at == 1 {
+                        true => ((Some(true), name != "a.nt"), name != "a.nt"),
+                        false => (gone, true),
+                    };
+                    if !matches!(loaded, Ok((1, told)) if told == (lost + 1, at_least))
+                        || kept != [first, second]
                     {
                         wrong.push((name, what, at, loaded, kept));
                     }
@@ -2518,14 +2524,65 @@ mod tests {
         assert_eq!(loaded.unwrap().quarantined_records, 64);
         // The parts' errors come in any order: some may have been read before the removal.
         let wrong: Vec<_> = (listed.iter())
-            .map(|s| (s.text.as_deref(), s.line))
-            .filter(|(text, line)| match text {
-                Some(text) => !text.contains(&format!("\"{line}\"")),
-                None => *line != 0,
-            })
+            .map(|s| (s.text.as_deref().unwrap_or_default(), s.line))
+            .filter(|(text, line)| *line != 0 && !text.contains(&format!("\"{line}\"")))
             .collect();
         assert!(wrong.is_empty(), "{wrong:#?}");
-        assert!(listed.iter().any(|s| s.text.is_none()));
+        assert!(listed.iter().any(|s| s.line == 0));
+    }
+
+    /// Spec: docs/design/quarantine.md section 2: where the path of a file of N-Triples leads to
+    /// another one by the time the lines before a part are counted, the part's records have their
+    /// text, which is of the file read, and no line. A directory's link moves no time of the file.
+    #[cfg(unix)]
+    #[test]
+    fn a_line_counted_in_another_file_of_the_path_is_unknown() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let (read, other) = (dir.path().join("v1"), dir.path().join("v2"));
+        let current = dir.path().join("current");
+        let lines = (1..=8).map(|n| format!("<urn:a b> <urn:p> \"{n}\" .\n"));
+        let document = lines.collect::<String>();
+        // As long, with more lines.
+        for (to, text) in [(&read, &document), (&other, &"\n".repeat(document.len()))] {
+            fs::create_dir(to).unwrap();
+            fs::write(to.join("a.nt"), text).unwrap();
+        }
+        symlink(&read, &current).unwrap();
+        let path = current.join("a.nt");
+        let parts = nrese_rdf_io::RdfParser::from_format(RdfFormat::NTriples)
+            .recovering()
+            .split_file_for_parallel_parsing(&path, 2)
+            .unwrap();
+        assert_eq!(parts.len(), 2);
+        let quarantine = Quarantine::open(None, 0, &crate::StoreConfig::in_memory()).unwrap();
+        let file = LoadFile {
+            path,
+            format: RdfFormat::NTriples,
+            base: None,
+        };
+        let collector = quarantine.begin(vec![file], &GraphName::DefaultGraph, String::new());
+        for mut part in parts {
+            let opened = part.reader().unwrap().get_ref().get_ref().metadata();
+            let version = FileVersion::of(opened);
+            let Some(Err(nrese_rdf_io::RdfParseError::Syntax(error))) = part.next() else {
+                panic!("each line is a syntax error")
+            };
+            collector.add(0, version, &error).unwrap();
+            // Before the next part's first error.
+            fs::remove_file(&current).unwrap();
+            symlink(&other, &current).unwrap();
+        }
+        let kept = collector.commit(true).unwrap().examples;
+        let kept: Vec<_> = (kept.iter())
+            .map(|s| (s.text.as_deref().unwrap(), s.line))
+            .collect();
+        let [first, second] = kept[..] else {
+            panic!("one record a part: {kept:?}")
+        };
+        assert_eq!(first, ("<urn:a b> <urn:p> \"1\" .", 1));
+        assert!(document.lines().any(|line| line == second.0), "{second:?}");
+        assert_eq!(second.1, 0, "{second:?}");
     }
 
     /// Spec: docs/design/quarantine.md section 5: a listing, and the look for one record, hold
