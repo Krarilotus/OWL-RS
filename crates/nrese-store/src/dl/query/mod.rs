@@ -1010,8 +1010,8 @@ pub(crate) fn certify_closure(
 /// the closure leaves out a list axiom (`store`'s `lists_left_out`, asked only of a report still
 /// `complete` after the composition's other steps, so an earlier reason keeps its place), whose
 /// conclusions an answer may miss, it isn't `complete` ([`LIST`]); then the store's conditions
-/// of the certificate `snapshot` carries ([`withhold`], as the answer's composition takes
-/// them, with its sources), and the operator rule, last.
+/// of the certificate `snapshot` carries ([`withhold`]'s, with its sources; the answer's
+/// composition doesn't take them again), and the operator rule, last.
 pub(crate) fn certify_report(
     completeness: Option<&mut Completeness>,
     query: (&Query, &Reads),
@@ -1377,10 +1377,10 @@ fn may_equate_literals(
 
 /// The conditions of the store under which a read that rests on reasoning isn't told
 /// `complete`, whatever its route (the closure, the QL rewriting, the bounds): one list,
-/// applied by [`certify_report`] to the QL rewriting's report, and by `StoreService::assess` elsewhere,
-/// to a status under an OWL 2 regime, then the operator rule ([`negation_rule`]) over what it
-/// took away. Each entry: the condition, the reads it touches, its reason. A reader of some
-/// graphs is told nothing of the graphs it can't read.
+/// applied to a status under an OWL 2 regime, by [`certify_report`] to the QL rewriting's
+/// report and by `StoreService::assess` to a read without one, then the operator rule
+/// ([`negation_rule`]) over what it took away. Each entry: the condition, the reads it touches,
+/// its reason. A reader of some graphs is told nothing of the graphs it can't read.
 /// - The rules equate a literal with another term (`state`): a read of a property that may
 ///   hold literals in `snapshot` ([`holds_literals`]; a variable predicate, any),
 ///   [`LITERAL_EQUALITY`]. That condition is the whole store's, so a reader by support is told
