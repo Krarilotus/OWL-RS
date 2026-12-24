@@ -370,7 +370,7 @@ fn a_validation_s_charges_end_with_it() {
 }
 
 /// Spec: a property shape that nests none is checked in place, not in a frame of the walk;
-/// either way a validation finds the same results in the same order, and stops alike. The
+/// either way a validation finds the same results in the same order. The
 /// shapes hold such a property beside nested ones, a deactivated one, one inside a shape
 /// `sh:node` probes, and a pair repeated on the active branch (`ex:a` and `ex:b` name each
 /// other through `ex:q`).
@@ -398,13 +398,33 @@ fn a_property_checked_in_place_finds_what_its_frame_would() {
     let (found, stopped) = run(true, &open);
     assert!(!stopped && found.len() >= 4, "{found:?}");
     assert_eq!(run(false, &open), (found, false));
-    let token = CancellationToken::new();
-    token.cancel();
-    let cancelled = Resources {
-        cancellation: Some(token),
-        ..Resources::default()
+}
+
+/// Spec: while a property shape's sh:property is checked, the shape's own path values are
+/// held and charged; under an envelope too small for them a validation stops, whether the
+/// sh:property is checked in place or in a frame of the walk. `ex:h` has 4,096 `ex:p`
+/// values: 32 KiB of ids, the envelope 24 KiB.
+#[test]
+fn a_property_below_a_property_stops_as_its_frame_would() {
+    let data: String = (0..4096).map(|i| format!("ex:h ex:p {i} .\n")).collect();
+    let shapes = "ex:P a sh:PropertyShape ; sh:targetNode ex:h ; sh:path ex:p ;
+            sh:property [ sh:path ex:q ; sh:maxCount 1 ] .";
+    let store = engine(&data, shapes);
+    let snapshot = store.snapshot();
+    let shapes = compiled(&snapshot);
+    let run = |in_place: bool| {
+        let resources = Resources {
+            memory: nrese_exec::Envelope::new(Some(24 << 10), None),
+            ..Resources::default()
+        };
+        let mut validator = super::Validator::new(&snapshot, &shapes, DEFAULT, &resources);
+        if !in_place {
+            validator.leaves.fill(false);
+        }
+        let results = super::validate_every_focus(&validator, &shapes);
+        (results, validator.has_stopped())
     };
-    let stopped = run(true, &cancelled);
-    assert!(stopped.1, "{:?}", stopped.0);
-    assert_eq!(run(false, &cancelled), stopped);
+    let walked = run(false);
+    assert!(walked.1, "the walk stops: {:?}", walked.0);
+    assert_eq!(run(true), walked);
 }
