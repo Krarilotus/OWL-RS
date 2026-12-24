@@ -218,6 +218,40 @@ class Lanes(quick.GateHost):
         self.assertEqual(self.ended(waits), 0)
         self.assertEqual(self.ran("low", "quick")[0], "quick", "SPEC lane-room")
 
+    def test_the_second_quick_lane_leaves_its_host_what_its_owner_keeps_free(self):
+        # Spec (24 Dec 2026: the lane took 33 GB of a host that has to keep 200 free): the cache's keep-free-gb takes the
+        # place of the 20, for the 40 of the build and what of it is there alike; a file that holds no number shuts the lane.
+        release, _ = self.locked(self.lanes["quick"] / "lock")
+        for keep, free, held, open_ in (("200\n", 239, 0, False), ("200\n", 240, 0, True), ("200\n", 206, 34, True),
+                                        ("200\n", 205, 34, False), ("200\n", 199, 45, False), ("5\n", 59, 0, False),
+                                        ("two hundred\n", 500, 0, False), ("", 500, 0, False)):
+            with self.subTest(keep=keep, free=free, held=held):
+                (self.cache / "keep-free-gb").write_text(keep)
+                job = self.gate("floor", "quick", FREE_GB=str(free), HELD_GB=str(held))
+                if open_:
+                    self.assertEqual((self.ended(job), self.ran("floor", "quick")[0]), (0, "quick-2"), f"SPEC host-floor\n{self.log()}")
+                else:
+                    self.assertIsNone(self.ended(job, 1), f"SPEC host-floor\n{self.log()}")
+                    os.killpg(job.pid, signal.SIGKILL)
+                    job.wait(timeout=30)
+        release()
+
+    def test_a_second_quick_lane_that_no_longer_fits_is_given_back(self):
+        # Spec (24 Dec 2026): only a check that runs there swept it, so a lane its disk has no more room for kept its build
+        # for good. The next quick check in the first lane removes its builds, of any toolchain, never under a check that
+        # works there; and leaves one that fits.
+        builds = [self.lanes["quick-2"] / name for name in ("target-quick-1.98.1", "target-quick-1.97.0")]
+        for free, busy, stays in (("60", False, True), ("19", True, True), ("19", False, False)):
+            with self.subTest(free=free, busy=busy):
+                for build in builds:
+                    build.mkdir(exist_ok=True)
+                    (build / ".last-used").write_text(str(int(time.time())))
+                release = self.locked(self.lanes["quick-2"] / "lock")[0] if busy else lambda: None
+                self.assertEqual(self.ended(self.gate("first", "quick", FREE_GB=free)), 0, self.log())
+                self.assertEqual([build.exists() for build in builds], [stays, stays], f"SPEC lane-given-back\n{self.log()}")
+                self.assertEqual(self.ran("first", "quick")[0], "quick")
+                release()
+
     def test_no_gate_changes_what_another_runs_with(self):
         # Spec (hole 1): a push that changes the console runs in the borrowed lane; meanwhile the push lane's
         # own gate, one not told of lanes as an older script isn't, pins other tools, changes no console and

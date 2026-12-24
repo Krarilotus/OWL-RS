@@ -67,14 +67,19 @@ quiet() {
 home=$cache tag=gate other=$cache/quick other_tag=quick lane=
 [ "$mode" = quick ] && home=$cache/quick tag=quick other=$cache other_tag=gate
 mkdir -p "$home"
-# Whether the disk has room for quick-2/: 40 GB for its build, less what this release's holds already, and the 20 that
-# builds leave free (cargo-guarded.sh).
+# Whether the disk has room for quick-2/: 40 GB for its build, less what this release's holds already, and what the host
+# keeps free: its owner's number in the cache's keep-free-gb, at least the 20 that builds leave (cargo-guarded.sh). A file
+# there that holds no number: no room.
 second_fits() {
-  local free held
+  local free held keep=20
+  if [ -e "$cache/keep-free-gb" ]; then
+    keep=$(cat "$cache/keep-free-gb") && [[ $keep =~ ^[1-9][0-9]*$ ]] || return 1
+    [ "$keep" -ge 20 ] || keep=20
+  fi
   free=$(df -Pk "$cache" | awk 'NR == 2 { print int($4 / 1048576) }')
   held=$(du -sk "$cache/quick-2/target-quick-$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" 2> /dev/null \
     | awk '{ gb = int($1 / 1048576); print gb < 40 ? gb : 40 }')
-  [ "$free" -ge $((60 - ${held:-0})) ]
+  [ "$free" -ge $((keep + 40 - ${held:-0})) ]
 }
 exec 9> "$home/lock"
 if ! flock -n 9; then
@@ -293,4 +298,11 @@ GATE_TIER=$mode GATE_TREE=$tree GATE_LIST=$list_hash GATE_IDENTITY=$identity GAT
   GATE_JOB=${FLEET_JOB:-} GATE_FLEET_HOST=${FLEET_HOST:-} GATE_ATTEMPT=$attempt GATE_LANE=$lane \
   python3 "$tool/scripts/lib/gate-record.py" "$out"
 sweep
+# A second lane the disk has no more room for is given back: only a check that runs there sweeps it, and none does now.
+if [ "$home" = "$cache/quick" ] && [ -d "$cache/quick-2" ] && ! second_fits && exec 6> "$cache/quick-2/lock" && flock -n 6; then
+  for build in "$cache/quick-2"/target-*; do
+    [ ! -d "$build" ] || { echo "removed $build (no room for a second quick check here)"; rm -rf -- "$build"; }
+  done
+  exec 6>&-
+fi
 exit $code
