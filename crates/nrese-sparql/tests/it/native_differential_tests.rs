@@ -1841,6 +1841,84 @@ fn pages_of_a_star_hold_each_row_once_however_many_rows_its_joins_make() {
     }
 }
 
+/// Spec: a page of a star needs no more memory than where its third pattern was scanned, however many
+/// partners the second one gives a subject: a probe holds no room for rows it doesn't make.
+///
+/// - Input: 2,048 subjects, the first of them with 102,000 partners in the second pattern, 150 or
+///   1,000 each; 40,000 statements in the third, of which the last ten of those subjects have one
+///   each. Over one graph and over a merge of graphs, where the second pattern is joined first.
+/// - Expected: the page is answered under each limit from the least that sufficed for the scan, by
+///   measurement, to half as much again, in steps of a fortieth.
+#[test]
+fn a_page_of_a_star_needs_no_more_memory_than_a_scan() {
+    const ROWS: usize = 40_000;
+    for (partners, one, merged) in [
+        (150, 152usize << 10, 5_473usize << 10),
+        (1_000, 683 << 10, 6_005 << 10),
+    ] {
+        let engine = Engine::new(EngineConfig {
+            background_maintenance: false,
+            ..EngineConfig::default()
+        })
+        .unwrap();
+        let mut tx = engine.transaction();
+        let terms = |name: &str, count: usize| -> Vec<nrese_engine::TermId> {
+            (0..count)
+                .map(|i| tx.intern(ex(&format!("{name}{i}")).as_ref().into()))
+                .collect()
+        };
+        let [a, s, o] = ["a", "s", "o"].map(|name| terms(name, ROWS));
+        let b = terms("b", 102_000);
+        let [p, q, r] = ["p", "q", "r"].map(|name| tx.intern(ex(name).as_ref().into()));
+        let triple = nrese_engine::EncodedTriple::new;
+        let subjects = b.len() / partners;
+        for i in 0..ROWS {
+            let last = i < subjects && i + 10 >= subjects;
+            tx.insert_encoded(triple(if last { s[i] } else { o[i] }, r, a[i]).in_default_graph());
+            if i < 2_048 {
+                tx.insert_encoded(triple(a[i], p, s[i]).in_default_graph());
+            }
+        }
+        for (i, &b) in b.iter().enumerate() {
+            tx.insert_encoded(triple(s[i / partners], q, b).in_default_graph());
+        }
+        tx.commit().unwrap();
+        engine.compact();
+        let snapshot = engine.snapshot();
+        let text = format!(
+            "PREFIX e: <{EX}> SELECT * WHERE {{ ?a e:p ?s . ?s e:q ?b . ?s e:r ?c }} LIMIT 10"
+        );
+        let query = SparqlParser::new().parse_query(&text).unwrap();
+        for (union_default_graph, least) in [(false, one), (true, merged)] {
+            let refused: Vec<usize> = (0..=20)
+                .map(|step| least + least * step / 40)
+                .filter(|&limit| {
+                    let options = QueryOptions {
+                        union_default_graph,
+                        resources: nrese_sparql::Resources {
+                            memory: nrese_exec::Envelope::new(Some(limit), None),
+                            ..Default::default()
+                        },
+                        ..QueryOptions::default()
+                    };
+                    match evaluate_query(&snapshot, &query, &options) {
+                        Ok(found) => {
+                            assert_eq!(rows(found, true).len(), 10);
+                            false
+                        }
+                        Err(nrese_sparql::QueryEvaluationError::MemoryLimit(_)) => true,
+                        Err(other) => panic!("{other}"),
+                    }
+                })
+                .collect();
+            assert!(
+                refused.is_empty(),
+                "{partners} partners, merged {union_default_graph}: refused at {refused:?}"
+            );
+        }
+    }
+}
+
 /// Spec: SPARQL 1.1 §18.5: a UNION holds the solutions of both arms, each as often as the arms
 /// do. A LIMIT that the first arm seems to fill, by the statements it may match, and doesn't, is
 /// filled from the next: of four statements one is a loop, once in each arm.
