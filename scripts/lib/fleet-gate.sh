@@ -60,7 +60,8 @@
 #
 # Exit: 0 passed (WHERE then names the job, its host and the CPU, and in a second line the commit it ran
 # on), 1 failed (its log is shown),
-# 75 no verdict: no FLEET_OWNER, the fleet refused or didn't answer, no host started it within
+# 75 no verdict (a job lost with its host: WHERE says where the next call can run it): no FLEET_OWNER,
+# the fleet refused or didn't answer, no host started it within
 # NRESE_GATE_START_S (default 180 s; again after a host stopped it; longer while the fleet expects it
 # to start in time for the tier's estimate to end within the limit), it ran past NRESE_GATE_MAX_S
 # (default 10800 s), or its result is missing or for something else. For push and quick without a terminal
@@ -205,6 +206,23 @@ take_up() {
   return 1
 }
 
+# elsewhere: where this call's job was lost with its host, WHERE says which others the fleet would run it on (its check
+# of the same job, under another id and held to no host).
+elsewhere() {
+  local others
+  [ "$(timeout --kill-after=10 60 "$fleet_bin" results "$fleet_id" --json 2> /dev/null | fleet_field result.cause)" = host-lost ] || return 0
+  sed -i 's/^id = "\(.*\)"$/id = "\1-again"/; /^hosts = /d' "$job"
+  others=$(timeout --kill-after=10 60 "$fleet_bin" check "$job" --json 2> /dev/null | python -c '
+import json, sys
+print(*[h["host"] for h in json.load(sys.stdin)["jobs"][0]["hosts"] if h["verdict"] != "never" and h["host"] != sys.argv[1]])' \
+    "$fleet_host" 2> /dev/null | tr -d '\r')
+  if [ -n "$others" ]; then
+    echo "$fleet_host was lost while it ran: call again with NRESE_GATE_HOSTS='$others'"
+  else
+    echo "$fleet_host was lost while it ran, and the fleet has no other host for it now"
+  fi > "$where"
+}
+
 # gate HOSTS: one gate job (on one of HOSTS, if any), followed to its end; sets verdict, log, host.
 gate() {
   take_up || submit "$1"
@@ -214,7 +232,7 @@ gate() {
   judge
   case $verdict in
     passed* | failed*) ;;
-    *) [ -n "$fleet_taken" ] || no_verdict "its result doesn't count: ${verdict#invalid }"
+    *) [ -n "$fleet_taken" ] || { elsewhere; no_verdict "its result doesn't count: ${verdict#invalid }"; }
        fleet_say "its result doesn't count: ${verdict#invalid }; a new job runs"
        fresh=1 rechecks=""
        gate "$1" ;;
@@ -297,7 +315,7 @@ submit() {
 judge() {
   host=$fleet_host
   local results out
-  results=$(fleet_results) || no_verdict "no results came"
+  results=$(fleet_results) || { elsewhere; no_verdict "no results came"; }
   out=$(find "$results" -name gate.json 2> /dev/null | head -1)
   [ -n "$out" ] || { verdict="invalid its result is missing (it ended $fleet_state)"; return; }
   log="$(dirname "$out")/gate.log"

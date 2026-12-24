@@ -1515,6 +1515,37 @@ class WindowsCheck(Repo):
             self.assertIn(line, text, "SPEC windows-job")
         self.assertNotIn("hosts =", text, "SPEC windows-job: the tool picked a host")
 
+    def test_a_check_whose_host_was_lost_says_last_where_the_same_call_runs_next(self):
+        """Spec (24 Dec 2026: a Windows host crashed under a merge check, and its caller had to find out where to go
+        on): the fleet says the job ended with its host, so the check's last line names the hosts the fleet would
+        run the same job on, never the lost one, as the next call takes them; or that there is none. A job that
+        ended otherwise gets no such line."""
+        tip = self.commit("a.txt", "a changed\n")
+        fleet = (self.fake / "fleet").read_text()
+        (self.fake / "fleet").write_text(fleet.replace('  results) ', '  check) cp "$2" "$FAKE/checked"; cat "$FAKE/check.json" ;;\n'
+                                                       '  results) [ "$3" != --json ] || { cat "$FAKE/ended.json"; exit; }; '),
+                                         newline="\n")
+        hosts = [{"host": "lost-host", "verdict": "later"}, {"host": "linux-host", "verdict": "never"}]
+        other = {"host": "other-host", "verdict": "later"}
+        self.env["NRESE_GATE_HOSTS"] = "lost-host"
+        for cause, offered, last in (
+                ("host-lost", [*hosts, other], "lost-host was lost while it ran: call again with NRESE_GATE_HOSTS='other-host'"),
+                ("host-lost", hosts, "lost-host was lost while it ran, and the fleet has no other host for it now"),
+                ("exit:1", [*hosts, other], "no fleet verdict for")):
+            with self.subTest(cause=cause, offered=len(offered)):
+                self.fleet("failed")
+                (self.fake / "status").write_text(json.dumps({"state": "failed", "host": "lost-host"}))
+                (self.fake / "ended.json").write_text(json.dumps(
+                    {"path": (self.fake / "results").as_posix(), "result": {"cause": cause, "state": "failed"}}))
+                (self.fake / "check.json").write_text(json.dumps({"jobs": [{"hosts": offered}]}))
+                done = self.check(tip)
+                self.assertEqual(done.returncode, 75, f"SPEC lost-host\n{done.stderr}")
+                self.assertIn(last, done.stderr.strip().splitlines()[-1], f"SPEC lost-host\n{done.stderr}")
+                if cause == "host-lost":
+                    asked = (self.fake / "checked").read_text()
+                    self.assertNotIn("hosts =", asked, "SPEC lost-host: asked only for the hosts the lost job was held to")
+                    self.assertNotIn(re.search(r'^id = .*$', self.submitted()[-1].read_text(), re.M).group(0) + "\n", asked)
+
     def test_only_the_merge_checks_windows_part_is_a_merge_gate(self):
         """PR #69: every Windows check got the merge-gate class, a package's own proof included.
         It is one only when its caller says the commit goes to refactor/engine-v2 (NRESE_PUSH_REF)."""
