@@ -31,7 +31,8 @@ store whose asserted data is inconsistent. This one holds statements that are no
    end recovery finds is quarantined however long it is, its text `truncated` as in §2.
 2. Quarantined statements are not data: queries, reasoning, exports and statistics don't
    see them. By construction: they never reach the engine.
-3. The load warns: its report carries the count, the load's id and the first examples
+3. The load warns: its report carries the number of statements it lost, the number of records
+   that hold them, the load's id and the first examples
    (file, line, reason; at most 5, in the files' order whatever the threads did); the CLI
    prints them, the import endpoints return them, the log names the first 20.
 4. Resolution later: list, export, fix, then re-admit through the commit pipeline, or
@@ -45,6 +46,30 @@ store whose asserted data is inconsistent. This one holds statements that are no
    language tag, which earlier versions exported, is the plain string `"x"` in a replacing load
    and in any load of RDF/XML, JSON-LD and Binary RDF ([older
    exports](../ops/backups.md#older-exports)). An adding load of the other formats quarantines it.
+
+The statements lost are the ones that the corrected file would add: what is skipped is counted, not
+only what is wrong in it. The count is exact only where that is certain; elsewhere the report says
+"at least":
+
+- **N-Triples, N-Quads:** a line is one statement. That is exact where the line reads as a single
+  one once what its IRIs can't hold is percent-encoded. If it doesn't, is longer than 1 MiB, or has
+  `%3C` or, in an IRI, `<`, it is "at least" one: there may be a second one on it, as where files are
+  joined without a line end. A line that doesn't start with `<` or `_`, a byte order mark aside,
+  counts as none, "at least": `VERSION`, or the rest of a statement with a line break in a string.
+- **RDF/XML, Turtle, TriG:** the skipped text is read once more, as it stands but with its IRIs and
+  language tags unchecked. If it reads to its end, only such a term was wrong and the count is
+  exact. If not, it is what that reading gave, or one; for Turtle and TriG the text is read again
+  with its IRIs percent-encoded, which finds more. A text longer than 64 KiB is counted by its
+  first 64 KiB, "at least". A Turtle or TriG statement that starts with a directive counts as none, "at
+  least", since it may have taken a statement with it. RDF/XML's statements before the error were
+  loaded and don't count.
+- **JSON-LD:** never exact. A skipped element counts as one.
+
+What can't be read to its end counts as one at least, though it may hold none. So does what can't
+be read again because its file was removed: the load goes on if it has the file open for an earlier
+error in it, and stops at a file's first. A load that quarantined anything reports one statement at
+least, also where its records count as none. How much of a text is kept (section 2) changes nothing
+of the count.
 
 ## 2. What is kept
 

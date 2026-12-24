@@ -763,6 +763,8 @@ async fn imports_load_documents_and_reason_over_them() {
     let report: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!(report["skipped"], 1, "{text}");
     assert_eq!(report["quarantined"], 1, "{text}");
+    assert_eq!(report["quarantined_at_least"], true, "{text}");
+    assert_eq!(report["quarantined_records"], 1, "{text}");
     assert_eq!(report["examples"][0]["line"], 2, "{text}");
     let all = "SELECT (COUNT(*) AS ?n) WHERE { { ?s ?p ?o } UNION { GRAPH ?g { ?s ?p ?o } } FILTER(?p != <http://www.w3.org/1999/02/22-rdf-syntax-ns#type>) }";
     let (_, text) = send(

@@ -81,8 +81,12 @@ pub struct BulkLoadReport {
     /// store, what it held.
     pub quad_count: u64,
     pub repaired: Repaired,
-    /// Statements quarantined for syntax errors ([`crate::quarantine`]).
+    /// Statements lost to syntax errors, all that an element or statement skipped for one held
+    /// ([`crate::quarantine`]); `quarantined_at_least`: there may be more.
     pub quarantined: u64,
+    pub quarantined_at_least: bool,
+    /// The quarantine's records that hold them.
+    pub quarantined_records: u64,
     /// The load's id in the quarantine, if it quarantined any.
     pub load: Option<String>,
     /// The first of them in the files' order (at most [`crate::quarantine::EXAMPLES`]).
@@ -341,7 +345,9 @@ pub(crate) fn bulk_load(
         .unwrap_or_default();
     if quarantined.count > 0 {
         tracing::warn!(
-            count = quarantined.count,
+            records = quarantined.count,
+            statements = quarantined.lost.0,
+            at_least = quarantined.lost.1,
             load = quarantined.load.as_deref().unwrap_or_default(),
             "the load quarantined statements it couldn't read"
         );
@@ -358,11 +364,30 @@ pub(crate) fn bulk_load(
         },
         quad_count,
         repaired,
-        quarantined: quarantined.count,
+        quarantined: quarantined.lost.0,
+        quarantined_at_least: quarantined.lost.1,
+        quarantined_records: quarantined.count,
         load: quarantined.load,
         examples: quarantined.examples,
         elapsed: started.elapsed(),
     })
+}
+
+impl BulkLoadReport {
+    /// What the load lost, in words.
+    pub fn lost(&self) -> String {
+        let at_least = if self.quarantined_at_least {
+            "at least "
+        } else {
+            ""
+        };
+        format!(
+            "{at_least}{} statements could not be read, in {} quarantined records (load {})",
+            self.quarantined,
+            self.quarantined_records,
+            self.load.as_deref().unwrap_or_default()
+        )
+    }
 }
 
 struct Source<'a> {

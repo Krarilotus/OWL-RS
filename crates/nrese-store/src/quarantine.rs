@@ -38,6 +38,8 @@ use crate::mutation::{
 use crate::query::GraphResultFormat;
 use crate::statements::{RdfPayload, StatementOp, StatementsRequest};
 
+mod lost;
+
 pub(crate) const DIR: &str = "quarantine";
 const RESOLUTIONS: &str = "resolutions.jsonl";
 /// A load's statements until it commits: a file with this extension at a start is from a
@@ -1271,6 +1273,8 @@ struct Collecting {
     sources: HashMap<usize, (File, TextPosition)>,
     /// The bytes of the contexts kept.
     contexts: u64,
+    /// The sum of [`lost::count`].
+    lost: (u64, bool),
     /// The first statements in the files' order, by file and offset.
     examples: Vec<((usize, u64), QuarantinedStatement)>,
 }
@@ -1279,7 +1283,10 @@ struct Collecting {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Quarantined {
     pub load: Option<String>,
+    /// Its records.
     pub count: u64,
+    /// The statements lost with them, and whether there may be more: with a record, one at least.
+    pub lost: (u64, bool),
     pub examples: Vec<QuarantinedStatement>,
 }
 
@@ -1296,6 +1303,8 @@ impl Collector<'_> {
         } else if n == LOGGED {
             tracing::warn!(file = %source.path.display(), "more statements quarantined; only counted from here");
         }
+        let mut lost = lost::count(source, error);
+        let line = matches!(source.format, RdfFormat::NTriples | RdfFormat::NQuads);
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let (text, mut truncated, not_utf8) = match skipped {
             None => (None, false, false),
@@ -1313,10 +1322,18 @@ impl Collector<'_> {
                 let length = skipped.span.end.offset.saturating_sub(start.offset);
                 let mut bytes = Vec::new();
                 reader.seek(SeekFrom::Start(start.offset))?;
+                // A line is counted by its start, however little is kept of it.
+                let counted = if line { lost::MAX_TEXT } else { 0 };
                 // With what a character that starts before the cut can have after it.
-                let read = length.min(longest.saturating_add(3));
+                let read = length.min(longest.max(counted).saturating_add(3));
                 reader.take(read).read_to_end(&mut bytes)?;
-                bytes.truncate(cut(&bytes, longest));
+                if line {
+                    lost = lost::of_line(source, &bytes);
+                }
+                if length > longest {
+                    bytes.truncate(cut(&bytes, longest));
+                    bytes.shrink_to_fit();
+                }
                 let (text, not_utf8) = match String::from_utf8(bytes) {
                     Ok(text) => (text, false),
                     Err(error) => (String::from_utf8_lossy(error.as_bytes()).into_owned(), true),
@@ -1324,6 +1341,7 @@ impl Collector<'_> {
                 (Some(text), length > longest, not_utf8)
             }
         };
+        inner.lost = (inner.lost.0 + lost.0, inner.lost.1 || lost.1);
         let mut context = skipped.map_or("", |s| s.context.as_str());
         let length = context.len() as u64;
         // Left out whole: part of an RDF/XML or JSON-LD one reads as nothing.
@@ -1454,6 +1472,8 @@ impl Collector<'_> {
         Ok(Quarantined {
             load: Some(self.load.clone()),
             count,
+            // Never none beside a record: who asks whether anything was lost is told so.
+            lost: (inner.lost.0.max(1), inner.lost.1 || inner.lost.0 == 0),
             examples: inner.examples.drain(..).map(|(_, s)| s).collect(),
         })
     }
@@ -2135,6 +2155,38 @@ mod tests {
                 (Some("e:s e:p ."), "", true),
             ]
         );
+    }
+
+    // Spec: docs/design/quarantine.md section 1: a load goes on where the count can't read its
+    // file again, which was removed meanwhile, and counts one at least.
+    #[test]
+    fn an_error_is_counted_though_its_file_was_removed_during_the_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.ttl");
+        let text = "<urn:s> <urn:p> 1, <urn:a b> .\n<urn:s> <urn:p> 1, <urn:c d> .\n";
+        fs::write(&path, text).unwrap();
+        let read = nrese_rdf_io::RdfParser::from_format(RdfFormat::Turtle)
+            .recovering()
+            .for_slice(text.as_bytes());
+        let errors: Vec<_> = read
+            .filter_map(|quad| match quad {
+                Err(nrese_rdf_io::RdfParseError::Syntax(error)) => Some(error),
+                _ => None,
+            })
+            .collect();
+        let quarantine = Quarantine::open(None, 0, &crate::StoreConfig::in_memory()).unwrap();
+        let file = LoadFile {
+            path: path.clone(),
+            format: RdfFormat::Turtle,
+            base: None,
+        };
+        let collector = quarantine.begin(vec![file], &GraphName::DefaultGraph, String::new());
+        collector.add(0, &errors[0]).unwrap();
+        fs::remove_file(&path).unwrap();
+        collector.add(0, &errors[1]).unwrap();
+        let quarantined = collector.commit(true).unwrap();
+        // Two of the first statement, one of the second.
+        assert_eq!((quarantined.count, quarantined.lost), (2, (3, true)));
     }
 
     // Spec: docs/design/quarantine.md section 2: a text longer than
