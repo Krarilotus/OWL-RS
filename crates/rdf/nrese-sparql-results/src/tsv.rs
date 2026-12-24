@@ -210,7 +210,7 @@ pub(crate) fn parse_row(
         } else {
             let mut cursor = Cursor { text: field, at: 0 };
             let term = cursor
-                .term(0)
+                .term()
                 .map_err(|message| error(line_number, format!("{message} in {field:?}")))?;
             cursor.skip_space();
             if cursor.at != field.len() {
@@ -257,27 +257,67 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    fn term(&mut self, depth: usize) -> Result<Term, String> {
+    fn term(&mut self) -> Result<Term, String> {
         self.skip_space();
         let rest = self.rest();
-        if rest.starts_with("<<(") {
-            if depth >= MAX_TRIPLE_TERM_DEPTH {
-                return Err("triple terms nested too deeply".to_owned());
-            }
+        match rest.starts_with("<<(") {
+            true => self.triple(),
+            false => self.leaf(rest),
+        }
+    }
+
+    /// The triple term that starts here. Its object may be one again, as deep as a store may
+    /// hold: the parts around it are kept in a vector, so the stack is the same at any depth.
+    fn triple(&mut self) -> Result<Term, String> {
+        let mut around: Vec<(NamedOrBlankNode, NamedNode)> = Vec::new();
+        loop {
             self.at += 3;
-            let subject = NamedOrBlankNode::try_from(self.term(depth + 1)?)
+            let subject = NamedOrBlankNode::try_from(self.part()?)
                 .map_err(|e| format!("a triple term's subject: {e}"))?;
-            let Term::NamedNode(predicate) = self.term(depth + 1)? else {
+            let Term::NamedNode(predicate) = self.part()? else {
                 return Err("a triple term's predicate must be an IRI".to_owned());
             };
-            let object = self.term(depth + 1)?;
             self.skip_space();
-            if !self.rest().starts_with(")>>") {
-                return Err("expected ')>>'".to_owned());
+            let rest = self.rest();
+            if rest.starts_with("<<(") {
+                around.push((subject, predicate));
+                if around.len() >= MAX_TRIPLE_TERM_DEPTH {
+                    return Err("triple terms nested too deeply".to_owned());
+                }
+                continue;
             }
-            self.at += 3;
-            return Ok(Triple::new(subject, predicate, object).into());
+            let object = self.leaf(rest)?;
+            let mut term = self.close(subject, predicate, object)?;
+            while let Some((subject, predicate)) = around.pop() {
+                term = self.close(subject, predicate, term)?;
+            }
+            return Ok(term);
         }
+    }
+
+    /// The triple term of these parts, at its end.
+    fn close(
+        &mut self,
+        subject: NamedOrBlankNode,
+        predicate: NamedNode,
+        object: Term,
+    ) -> Result<Term, String> {
+        self.skip_space();
+        if !self.rest().starts_with(")>>") {
+            return Err("expected ')>>'".to_owned());
+        }
+        self.at += 3;
+        Ok(Triple::new(subject, predicate, object).into())
+    }
+
+    /// The next term, which holds no other.
+    fn part(&mut self) -> Result<Term, String> {
+        self.skip_space();
+        self.leaf(self.rest())
+    }
+
+    /// The term `rest` starts with, which holds no other.
+    fn leaf(&mut self, rest: &'a str) -> Result<Term, String> {
         match rest.as_bytes().first() {
             Some(b'<') => Ok(self.iri()?.into()),
             Some(b'_') => {
