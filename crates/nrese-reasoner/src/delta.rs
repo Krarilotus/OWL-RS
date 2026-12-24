@@ -1027,6 +1027,11 @@ fn update_body<B: Base + ?Sized>(
                 if sources.is_empty() {
                     continue;
                 }
+                // Each end once: a round can lose many pairs from or to one node.
+                for ends in [&mut sources, &mut targets] {
+                    ends.sort_unstable();
+                    ends.dedup();
+                }
                 let newly = recloses.insert(p);
                 let mut before: HashSet<u64> = sources.iter().copied().collect();
                 for &a in &sources {
