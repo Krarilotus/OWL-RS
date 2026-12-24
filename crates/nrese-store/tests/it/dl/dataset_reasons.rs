@@ -204,8 +204,7 @@ fn a_mixed_read_by_a_variable_graph_keeps_the_omission_reason() {
 const PUN: &str = ":Dog a owl:Class , :Species ; owl:sameAs :Canis . :rex a :Dog , :Animal .";
 
 /// The mark's reason for [`PUN`]'s name.
-const PUNNED: &str =
-    "names a class, a property or a datatype and is an individual equal to another";
+const PUNNED: &str = "is a class, datatype or property name and an individual equal to another";
 
 /// [`store`] with [`PUN`].
 fn marked() -> MutationPipeline {

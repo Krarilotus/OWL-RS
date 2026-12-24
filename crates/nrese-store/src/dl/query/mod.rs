@@ -932,9 +932,9 @@ fn by_ontology_within(
             let term = snapshot.decode(TermId::from_raw(name));
             let name = term.map_or_else(|| format!("term {name}"), |term| term.to_string());
             return Some(Some(format!(
-                "{name} names a class, a property or a datatype and is an individual equal to \
-                 another, which \
-                 OWL 2 DL equates as individuals only: {ONLY}, or give the individual its own IRI"
+                "{name} is a class, datatype or property name and an individual equal to another, \
+                 which OWL 2 DL equates as individuals only: {ONLY}, or give the individual its \
+                 own IRI"
             )));
         }
     }
