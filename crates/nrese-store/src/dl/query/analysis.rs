@@ -676,8 +676,10 @@ pub(super) fn typed_constant(query: &Query) -> Option<String> {
 /// `"Rex"` to OWL 2). What it is, and the predicates it is read through: a pattern's, or a
 /// path's own (`None`, any: a variable predicate, a negated set, or a path that can match
 /// zero steps, whose ends are every term of the graph). The store compares terms, the regime
-/// values. Every compared end counts for equality and restricted reads. Only ends
-/// that can hold a stored literal carry predicates. A FILTER that compares values
+/// values. Every compared end counts for equality and restricted reads. Only where two values
+/// can meet does it carry predicates: at two places that can hold a literal (an object, a path's
+/// end, the literal a text or a vector search finds), or at one that is bound, returned under `DISTINCT` or
+/// grouped; no other subject, predicate or graph name is a literal. A FILTER that compares values
 /// does so by value and adds no spelling comparison. One walk per query ([`Reads`]).
 pub(super) type SpellingComparisons = Vec<(String, Vec<Option<String>>)>;
 
@@ -688,11 +690,12 @@ pub(super) fn compared_values(query: &Query) -> SpellingComparisons {
     let (mut distinct, mut all, mut marks) = (false, false, Vec::new());
     let mut deduped = HashSet::new();
     pattern_of(query).find(&mut |node| {
-        let mut end = |t: &TermPattern, p: Vec<Option<String>>| match t {
+        // `p`: what a literal there is read through; `None` where none can stand.
+        let mut end = |t: &TermPattern, p: Option<Vec<Option<String>>>| match t {
             TermPattern::Variable(v) => ends.entry(v.as_str().to_owned()).or_default().push(p),
             TermPattern::BlankNode(b) => ends.entry(b.to_string()).or_default().push(p),
-            TermPattern::Literal(l) if l.is_plain() && !p.is_empty() => {
-                marks.push((format!("the string {l}"), p))
+            TermPattern::Literal(l) if l.is_plain() => {
+                marks.extend(p.map(|p| (format!("the string {l}"), p)))
             }
             // A name, a typed constant ([`typed_constant`]'s) or a quoted triple: no value
             // compared here.
@@ -701,11 +704,13 @@ pub(super) fn compared_values(query: &Query) -> SpellingComparisons {
         match node {
             Node::Pattern(GraphPattern::Bgp { patterns }) => {
                 for t in patterns {
-                    end(&t.subject, Vec::new());
+                    let read = pattern_reads(t).0;
+                    let found = read.as_deref().is_some_and(nrese_sparql::finds_literal);
+                    end(&t.subject, found.then(Vec::new));
                     if let NamedNodePattern::Variable(v) = &t.predicate {
-                        end(&TermPattern::Variable(v.clone()), Vec::new());
+                        end(&TermPattern::Variable(v.clone()), None);
                     }
-                    end(&t.object, vec![pattern_reads(t).0]);
+                    end(&t.object, Some(vec![read]));
                 }
             }
             Node::Pattern(GraphPattern::Path {
@@ -723,13 +728,9 @@ pub(super) fn compared_values(query: &Query) -> SpellingComparisons {
                 }
                 end(
                     subject,
-                    if can_stop_at_start || can_step_back {
-                        through.clone()
-                    } else {
-                        Vec::new()
-                    },
+                    (can_stop_at_start || can_step_back).then(|| through.clone()),
                 );
-                end(object, through.clone());
+                end(object, Some(through.clone()));
                 if can_stop_at_start {
                     marks.push(("a path that can match zero steps".to_owned(), through));
                 } else if can_step_back {
@@ -740,7 +741,7 @@ pub(super) fn compared_values(query: &Query) -> SpellingComparisons {
             Node::Pattern(GraphPattern::Graph {
                 name: NamedNodePattern::Variable(v),
                 ..
-            }) => end(&TermPattern::Variable(v.clone()), Vec::new()),
+            }) => end(&TermPattern::Variable(v.clone()), None),
             Node::Pattern(GraphPattern::Values { variables, .. }) => {
                 bound.extend(variables.iter().map(|v| v.as_str().to_owned()));
             }
@@ -801,16 +802,23 @@ pub(super) fn compared_values(query: &Query) -> SpellingComparisons {
     });
     let mut compared: Vec<_> = ends
         .into_iter()
-        .filter_map(|(v, through)| {
-            let what = if through.len() > 1 || bound.contains(&v) {
+        .filter_map(|(v, places)| {
+            let bound = bound.contains(&v);
+            let returned = distinct || deduped.contains(&v);
+            let grouped = all || grouped.contains(&v);
+            let what = if places.len() > 1 || bound {
                 "a join on"
-            } else if distinct || deduped.contains(&v) {
+            } else if returned {
                 "DISTINCT over"
-            } else if all || grouped.contains(&v) {
+            } else if grouped {
                 "GROUP BY or DISTINCT over"
             } else {
                 return None;
             };
+            let mut through: Vec<_> = places.into_iter().flatten().collect();
+            if through.len() < 2 && !(bound || returned || grouped) {
+                through.clear();
+            }
             Some((format!("{what} ?{v}"), through.concat()))
         })
         .collect();

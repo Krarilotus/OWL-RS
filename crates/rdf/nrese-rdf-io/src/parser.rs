@@ -534,6 +534,22 @@ impl<R: Read> QuadParser<'_, R> {
             step => step,
         }
     }
+
+    /// The byte the reader had reached after the statement handed out last (JSON-LD: none). In
+    /// RDF/XML the end of the tag that completed it, so an error's own place tells which
+    /// statements stand before it.
+    pub fn reached(&self) -> Option<u64> {
+        self.inner.end()
+    }
+
+    /// What N-Triples, N-Quads, Turtle or TriG is read from (other formats and slices: none).
+    pub fn reader(&self) -> Option<&R> {
+        match &self.inner {
+            Inner::Lines { lines, .. } => lines.reader(),
+            Inner::Turtle(parser) => parser.reader(),
+            _ => None,
+        }
+    }
 }
 
 /// Reports the statement handed out last, which was repaired. Like [`as_plain`] it stays out of

@@ -2,7 +2,8 @@
 # (target `lib` for the unit tests), the filter the test's whole path, so it selects that test
 # (libtest and nextest match a substring). An optional ` memory_mib=N` gives a seed sweep's cap for
 # the target (else its --memory-mib). The one list: scripts/fuzz-campaign.sh (many seeds, hours),
-# the push tier of scripts/check.sh (a few seeds, for the crates a push changes) and
+# scripts/check.sh (push and quick: a few fixed seeds, for the crates a change touches; the nightly:
+# those for every crate, and ten new ones) and
 # scripts/seed-sweep.py (a range of seeds) read it, each through its one parser, scripts/lib/target_list.py
 # (the grammar and its refusals), and each first checks that every line selects a test its binary runs.
 # Add a line with the test; the suite's contract (benches/suite/tests/test_fuzz_targets.py) refuses a test
@@ -30,7 +31,7 @@ nrese-dl:tableau_fuzz:answers_agree_with_the_semantics memory_mib=8192
 nrese-dl:tableau_fuzz:ni_pattern_answers_agree_with_the_semantics memory_mib=8192
 nrese-engine:it:inferred_stack_tests::both_stacks_match_the_model_with_compaction
 nrese-engine:it:inferred_stack_tests::both_stacks_survive_checkpoints_and_reopening
-nrese-engine:it:inferred_stack_tests::columns_of_random_stacks_are_the_rows_of_the_scan
+nrese-engine:it:inferred_stack_tests::a_column_read_of_random_stacks_has_the_rows_of_the_scan
 nrese-engine:lib:engine::snapshot::point_tests::a_point_read_answers_the_quads_a_pattern_read_answers
 nrese-engine:lib:index::model_tests::a_range_one_run_alone_holds_is_read_by_column
 nrese-engine:lib:index::model_tests::arbitrary_compaction_windows_preserve_contents
@@ -46,6 +47,8 @@ nrese-reasoner:lib:graph_sets::tests::updates_equal_recomputation
 nrese-reasoner:lib:tests::a_merge_s_rewrites_answer_the_same_scanned_or_looked_up
 nrese-reasoner:lib:tests::a_named_only_key_over_representatives_answers_as_over_the_classes
 nrese-reasoner:lib:tests::batch_equals_naive_on_random_ontologies
+nrese-reasoner:lib:tests::commit_cost::a_declaration_lost_or_given_beside_changed_edges_keeps_a_transitive_property_closed
+nrese-reasoner:lib:tests::commit_cost::edges_deleted_and_inserted_at_once_keep_a_transitive_property_closed
 nrese-reasoner:lib:tests::delta_equality_equals_rematerialisation
 nrese-reasoner:lib:tests::delta_equals_rematerialisation_under_random_changes
 nrese-reasoner:lib:tests::every_profile_batch_equals_naive

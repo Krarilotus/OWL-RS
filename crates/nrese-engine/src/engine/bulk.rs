@@ -1268,7 +1268,7 @@ impl<'e> Rematerialisation<'e> {
     /// [`Self::finish`], keeping the writer slot until the returned [`super::Finished`] drops:
     /// what describes the published inferences (a store's reasoning certificate) is recorded
     /// before any other write can change the data they were computed over. The new stack is
-    /// installed with `reading` ([`VersionData::reading`]), in one install: a reader reads the old
+    /// installed with `reading` (`VersionData::reading`), in one install: a reader reads the old
     /// stack in its reading or the new one in this. A stack whose stored rows don't change
     /// still takes `reading`, without a new revision (`Shared::install`). The new stack
     /// carries `certificate` ([`super::Certificate`]). A failure installs nothing.

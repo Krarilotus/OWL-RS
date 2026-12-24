@@ -1415,6 +1415,12 @@ impl ColumnScan<'_> {
         self.end - self.start
     }
 
+    /// Only the rows `rows` of these.
+    pub(crate) fn narrow(&mut self, rows: std::ops::Range<usize>) {
+        let row = |row: usize| self.start.saturating_add(row).min(self.end);
+        (self.start, self.end) = (row(rows.start.min(rows.end)), row(rows.end));
+    }
+
     /// Appends each component's values from row `from` on to the matching column of `out`.
     /// `stop` is asked before each piece of `POLL_UNITS` rows; stopped, `out` is cut short and
     /// no answer.
