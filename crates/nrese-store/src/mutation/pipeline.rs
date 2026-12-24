@@ -89,9 +89,16 @@ impl MutationPipeline {
     /// them first ([`StoreService::settle_inferences`]): how a program that embeds the store
     /// opens it. After a write that didn't finish, or a change of rules, that is a rebuild, and
     /// its error (the process's memory limit, say) is returned. A store has one pipeline at a
-    /// time: opening another replaces its rules and mode.
+    /// time: opening another replaces its rules and mode. Where the rules name a language string
+    /// without its tag, the store is opened with [`crate::StoreConfig::rules_name_untagged`].
     pub fn open(store: Arc<StoreService>, reasoner: Arc<ReasonerService>) -> StoreResult<Self> {
         store.settle_inferences(reasoner.config())?;
+        if reasoner.config().names_untagged() && store.untagged_language_strings() == 0 {
+            let dir = store.config().data_dir.display();
+            tracing::warn!(
+                "the rules of the store in {dir} name a language string without a language, and the store holds none that is stated: one opened for writing without these rules has plain strings instead. Name the plain string in the rules"
+            );
+        }
         Ok(Self::new(store, reasoner))
     }
 

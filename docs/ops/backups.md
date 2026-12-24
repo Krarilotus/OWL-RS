@@ -16,6 +16,12 @@ An image restores without parsing, and with the archived log it restores to
 derives the inferences again. An export outlives versions and stores. For a whole server, with
 its users and every repository, copy the data directory.
 
+<a id="put-back"></a>**Before you put one repository back** into its folder in `repositories/`, from an image,
+an export (`nrese-server load`) or a copied folder: if this repository was deleted before, start the
+server once and stop it again. That finishes the removal and clears the folder. Only where a file
+`~deleted-<id>`, or an earlier version's `~removed-<id>`, is still in `repositories/` after that, do it by
+hand: with the server stopped, see that no folder of that name is left there, and take the file out.
+
 ## Image backups
 
 `POST /api/v1/repositories/{id}/image` (administrators) writes an image of the repository's
@@ -31,7 +37,8 @@ the data it protects, so copy it elsewhere.
 Offline, with `store.mode = "on-disk"`, `nrese-server backup DIR` writes the default
 repository's image into `DIR`.
 
-To restore, stop the server and run `nrese-server restore DIR` with the target's configuration.
+To restore, stop the server ([a repository that was deleted](#put-back) needs a step first) and run
+`nrese-server restore DIR` with the target's configuration.
 It checks the image against its manifest and places it in the data directory, which must hold no
 store. The server then opens at the image's revision.
 
@@ -138,7 +145,9 @@ into a new, empty data directory. That store's images have commit times.
 
 An image is in the format of the store it was taken of. One from before an
 [upgrade](server-setup.md#upgrading) can be restored by the old version and by the new one, whose first
-start then brings the store over. One from after it can't be opened by the old version. The originals of
+start then brings the store over. Where a GraphDB ruleset [keeps its store as it
+is](server-setup.md#upgrading), put the settings back (`repository.json`, or the configured rules)
+after the restore and before that start. One from after it can't be opened by the old version. The originals of
 the text values an upgrade changed (`quarantine/converted-*.jsonl`) are in no image: copy them too, and
 move those of another store out of a directory before an image is placed there.
 

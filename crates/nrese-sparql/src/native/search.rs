@@ -192,6 +192,13 @@ pub(super) fn names_call(iri: &str) -> bool {
     names_search(iri) && !option && iri.strip_prefix(LUC) != Some("score")
 }
 
+/// Whether a pattern with the predicate `iri` finds a literal as its subject: a text search's
+/// `bds:search`, or a vector search's `nrv:near`. (`text:query` and `luc:` find resources.)
+pub fn finds_literal(iri: &str) -> bool {
+    iri.strip_prefix(BDS) == Some("search")
+        || iri.strip_prefix(nrese_engine::vector::NAMESPACE) == Some("near")
+}
+
 /// Whether a query is evaluated as written: asked so in `options`, or its pattern may hold a
 /// search anywhere, in an `EXISTS` too. A search reads the group it is written in whole,
 /// which the rewrites and routes that move triple patterns between groups don't know.

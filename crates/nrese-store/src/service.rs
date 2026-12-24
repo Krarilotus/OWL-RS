@@ -762,6 +762,8 @@ impl StoreService {
         if claimed.as_ref().is_none_or(|(_, says)| *says) {
             crate::process_settings::apply_process_settings(&config);
         }
+        let as_found = (config.rules_name_untagged).then_some(nrese_engine::StoreFormat::AsFound);
+        let format = as_found.unwrap_or(config.format);
         // Read once; both constructors take the same limit.
         let defaults = EngineConfig {
             max_triple_term_depth: config.max_triple_term_depth,
@@ -775,7 +777,7 @@ impl StoreService {
             Some((lock, says)) => {
                 let engine_config = EngineConfig {
                     durability: nrese_engine::DurabilityConfig {
-                        format: config.format,
+                        format,
                         verify_on_open: config.verify_on_open,
                         map_checkpoints: config.map_checkpoints,
                         checkpoint_after_wal_bytes: config.checkpoint_after_wal_bytes,
@@ -832,7 +834,7 @@ impl StoreService {
             before,
             &config,
         )?;
-        let raises = config.format == nrese_engine::StoreFormat::Raised && !config.replica;
+        let raises = format == nrese_engine::StoreFormat::Raised && !config.replica;
         if raises && config.mode == StoreMode::OnDisk {
             crate::language_strings::settle_originals(&config.data_dir, before)?;
         }
@@ -941,6 +943,13 @@ impl StoreService {
                 hooks::run(&hooks::BETWEEN_OPENS);
                 return Self::open_as(config, runtime, role, true);
             }
+        }
+        let held = as_found.map_or(0, |_| service.untagged_language_strings());
+        if held > 0 && !service.config.replica {
+            let dir = service.config.data_dir.display();
+            tracing::warn!(
+                "{held} values of the store in {dir} are language strings without a language, which its rules or the server's name. They stay, and such rules match no plain string by that name. Once neither names one, the next start makes them plain strings"
+            );
         }
         // Under the writer slot, as every change of the certificate (Q06 remainder, invariant C).
         let tx = service.engine.transaction_for_marker()?;
@@ -3673,16 +3682,26 @@ impl StoreService {
         (context.scope).told(entry, || self.read_memory(context), whole)
     }
 
+    /// Makes the directory `dir` for a file of this store's; below the store's own directory without
+    /// that one ([`nrese_engine::place::create_last_levels`]).
+    pub fn make_dir(&self, dir: &Path) -> std::io::Result<()> {
+        let levels = match (self.config.mode, dir.strip_prefix(&self.config.data_dir)) {
+            (StoreMode::OnDisk, Ok(below)) => below.components().count(),
+            _ => usize::MAX,
+        };
+        nrese_engine::place::create_last_levels(dir, levels)
+    }
+
     /// Writes an image backup of the latest snapshot into `dir` ([`crate::image_backup`]).
     pub fn backup_image(&self, dir: &std::path::Path) -> StoreResult<crate::ImageManifest> {
-        crate::image_backup::backup_image(&self.engine, dir, false)
+        crate::image_backup::backup_image(self, dir, false)
     }
 
     /// A read replica's start: [`Self::backup_image`], refused
     /// ([`crate::StoreError::CompactPrimary`]) where the version written is stored over
     /// representatives, which the image doesn't say.
     pub fn replication_image(&self, dir: &std::path::Path) -> StoreResult<crate::ImageManifest> {
-        crate::image_backup::backup_image(&self.engine, dir, true)
+        crate::image_backup::backup_image(self, dir, true)
     }
 
     /// A read replica's feed: the committed records after revision `after`, at most about

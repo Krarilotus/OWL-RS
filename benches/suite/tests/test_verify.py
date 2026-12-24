@@ -499,7 +499,7 @@ class OwnTarget(unittest.TestCase):
         """Spec (23 Dec 2026): /verify holds the push lane's lock, so that lane's target is idle while it sweeps,
         and the tools beside it may be in use by a job without the lock. Over budget it removes none of them for
         that: a target has a budget of its own, a tool relieves nothing. A target and a Python go after 14 days
-        unused, a binary after 7. The host's budget is 100 GB."""
+        unused, a binary after 7. The host's budget is 140 GB."""
         repo, day = self.commit("a"), 86400
         for name, days in (("target-gate-1.98.1", 8), ("target-gate-1.97.0", 15), ("bin-0123456789ab", 1),
                            ("bin-ba9876543210", 8), ("py-0123456789ab", 8), ("py-ba9876543210", 15)):
@@ -513,7 +513,7 @@ class OwnTarget(unittest.TestCase):
         left = sorted(p.name for p in self.cache.glob("*-*") if p.name != f"bin-{self.sha(repo)[:12]}")
         self.assertEqual(left, ["bin-0123456789ab", "py-0123456789ab", "target-gate-1.98.1"], "SPEC sweep-by-age")
         del self.env["NRESE_HOST_CACHE_GB"]
-        self.assertEqual(self.build(repo, "default")["cache"]["budget_bytes"], 100 * 2**30, "SPEC host-budget")
+        self.assertEqual(self.build(repo, "default")["cache"]["budget_bytes"], 140 * 2**30, "SPEC host-budget")
 
 
 # How long a stand-in server may take to answer /readyz: a bound sized for a loaded host (four
