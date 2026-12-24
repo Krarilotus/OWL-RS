@@ -18,6 +18,9 @@
 # wt, files, target-quick-<release>, py-*), so it never waits behind a push gate, nor a push gate
 # behind it, and no sweep of push's, an older runner's or /verify's (bin-*, target-*, py-*, node-*,
 # wt/target at the cache's root) can match it: quick/ is swept by quick alone, under its lock.
+# A second quick check beside it runs in quick-2/, the same again (its build up to 40 GB): the fleet, which
+# knows no locks, sees one that waits use nothing, and so sent seven to one host, six to wait (24 Dec 2026). Where
+# the disk hasn't room to make it, or both run, a check waits for quick/.
 #
 # NRESE_GATE_BORROW (its submitter's, scripts/lib/fleet-gate.sh): a push gate or a quick check that finds
 # its own directory's lock taken runs in the other's if that is free, all it writes there, and its record
@@ -66,7 +69,12 @@ home=$cache tag=gate other=$cache/quick other_tag=quick lane=
 mkdir -p "$home"
 exec 9> "$home/lock"
 if ! flock -n 9; then
-  if [ -n "${NRESE_GATE_BORROW:-}" ] && [ "$mode" != nightly ] && mkdir -p "$other" \
+  # Room for its build and the 20 GB that builds leave free (cargo-guarded.sh); made once, it is only used again.
+  if [ "$mode" = quick ] && { [ -d "$cache/quick-2" ] || [ "$(df -Pk "$cache" | awk 'NR == 2 { print int($4 / 1048576) }')" -ge 60 ]; } \
+      && mkdir -p "$cache/quick-2" && exec 7> "$cache/quick-2/lock" && flock -n 7; then
+    home=$cache/quick-2  # its lock held, on 7, until the job ends
+    echo "another quick check runs on this host: this one runs in $home"
+  elif [ -n "${NRESE_GATE_BORROW:-}" ] && [ "$mode" != nightly ] && mkdir -p "$other" \
       && exec 8> "$other/lock" && flock -n 8; then
     echo "another gate runs on this host: this one runs in $other"
     home=$other tag=$other_tag lane=borrowed  # its lock held, on 8, until the job ends
