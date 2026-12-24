@@ -977,8 +977,11 @@ fn a_read_error_is_a_read_error_in_every_format() {
             writer.serialize_quad(&quad).unwrap();
         }
         let document: &'static [u8] = Box::leak(writer.finish().unwrap().into_boxed_slice());
-        let (before, after) = document.split_at(document.len() / 2);
-        for recovering in [false, true] {
+        for (at, recovering) in [1, document.len() / 2]
+            .into_iter()
+            .flat_map(|at| [(at, false), (at, true)])
+        {
+            let (before, after) = document.split_at(at);
             let parser = recovering_if(RdfParser::from_format(format), recovering);
             let pieces = Pieces(vec![Ok(before), Err(io::ErrorKind::Other), Ok(after)].into());
             let items: Vec<_> = parser.for_reader(pieces).take(9).collect();
@@ -986,8 +989,60 @@ fn a_read_error_is_a_read_error_in_every_format() {
                 Some((Err(RdfParseError::Io(_)), read)) if read.iter().all(Result::is_ok) => Ok(()),
                 _ => Err(format!("want quads, then one read error, got {items:?}")),
             };
-            table.row(format != RdfFormat::RdfXml, (format, recovering), outcome);
+            table.row(
+                format != RdfFormat::RdfXml,
+                (format, at, recovering),
+                outcome,
+            );
         }
+    }
+    table.done();
+}
+
+// --- A byte order mark ------------------------------------------------------------------
+
+/// A byte order mark is no part of the text (XML 1.0 §4.3.3, JSON: RFC 8259 §8.1), however few
+/// bytes the reader gives at a time: here one, each after an interrupted read.
+#[test]
+fn a_byte_order_mark_is_skipped_from_any_input() {
+    const STATEMENT: &str = "<urn:s> <urn:p> <urn:o> .";
+    let expected = [Ok(triple("urn:s", "urn:p", iri("urn:o")))];
+    let mut table = Table::default();
+    for (format, text) in [
+        (RdfFormat::Turtle, STATEMENT),
+        (RdfFormat::TriG, STATEMENT),
+        (RdfFormat::N3, STATEMENT),
+        (
+            RdfFormat::JsonLd,
+            r#"{"@id": "urn:s", "urn:p": {"@id": "urn:o"}}"#,
+        ),
+        (
+            RdfFormat::RdfXml,
+            r#"<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:u="urn:">
+               <r:Description r:about="urn:s"><u:p r:resource="urn:o"/></r:Description></r:RDF>"#,
+        ),
+    ] {
+        let document: &'static str = format!("\u{FEFF}{text}").leak();
+        let whole = drain(RdfParser::from_format(format).for_slice(document.as_bytes()));
+        table.row(true, (format, "whole"), same(&whole[..], &expected[..]));
+        let bytes = (document.as_bytes().chunks(1))
+            .flat_map(|byte| [Err(io::ErrorKind::Interrupted), Ok(byte)]);
+        let pieces = Pieces(bytes.collect());
+        let read = drain(RdfParser::from_format(format).for_reader(pieces));
+        let guard = format != RdfFormat::RdfXml;
+        table.row(guard, (format, "in pieces"), same(&read[..], &expected[..]));
+    }
+    // Only one is, and only whole: anything else before the root element is text.
+    let root = br#"<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#"/>"#;
+    for pieces in [
+        [&b"\xEF\xBB\xBF"[..], b"\xEF\xBB\xBF", root],
+        [b"\xEF", b"\xBB", root],
+    ] {
+        let parser = RdfParser::from_format(RdfFormat::RdfXml);
+        let whole = drain(parser.clone().for_slice(&pieces.concat()));
+        table.row(true, ("whole", pieces), shaped(&whole, &[false]));
+        let read = drain(parser.for_reader(Pieces(pieces.map(Ok).into())));
+        table.row(true, ("in pieces", pieces), shaped(&read, &[false]));
     }
     table.done();
 }

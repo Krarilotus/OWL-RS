@@ -234,7 +234,7 @@ fn a_split_class_is_recomputed_not_copied_through() {
     let mut asserted = Vec::new();
     for j in 0..size {
         let x = member(&mut vocabulary, j);
-        let value = vocabulary.literal(&format!("g{j}"), "http://www.w3.org/2001/XMLSchema#string");
+        let value = vocabulary.literal(&format!("g{j}"), nrese_rdf::vocab::xsd::STRING);
         asserted.push([x, val, value]);
         if j + 1 < size {
             asserted.push([x, same_as, member(&mut vocabulary, j + 1)]);

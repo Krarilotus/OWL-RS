@@ -157,8 +157,9 @@ impl<'e> BulkLoad<'e> {
     /// from several threads at once. Past the memory budget, it waits while the last
     /// chunk is spilled.
     ///
-    /// Invariant: every quad's object is one [`Self::check_term`] takes; another is the
-    /// caller's error, a panic before anything of the batch is interned.
+    /// Invariant: every quad's object is one [`Self::check_term`] takes, and holds no literal of
+    /// `rdf:langString` or `rdf:dirLangString` without a language tag; another is the caller's
+    /// error, a panic before anything of the batch is interned.
     pub fn add_at(&self, chunk: u32, batch: u32, quads: &[Quad]) {
         self.assert_within_bound(quads);
         self.add_checked_at(chunk, batch, quads);
@@ -170,6 +171,11 @@ impl<'e> BulkLoad<'e> {
     /// they hand its batch over). Only a triple term can nest too deep, and one the check
     /// didn't take is the caller's error, a panic as that term is interned
     /// ([`crate::Dictionary::intern`]).
+    ///
+    /// Nor is a literal of `rdf:langString` or `rdf:dirLangString` without its language tag
+    /// looked for: one would be stored. The caller brings the guarantee that there is none, as
+    /// the store's bulk readers do, whose literals have a checked datatype
+    /// ([`nrese_rdf::Datatype::new`]); a caller that can't uses [`Self::add_at`].
     pub fn add_checked_at(&self, chunk: u32, batch: u32, quads: &[Quad]) {
         let mut scratch = self.scratch.lock().pop().unwrap_or_default();
         let encoded = self.engine.shared.dictionary.intern_quads_pending(
@@ -190,12 +196,14 @@ impl<'e> BulkLoad<'e> {
         }
     }
 
-    /// Every quad's object within the bound, or a panic before anything of them is interned:
-    /// the checked functions' callers hand in terms within it.
+    /// Every quad's object within the bound and without an untagged language string, or a panic
+    /// before anything of them is interned: the checked functions' callers hand in such terms.
     fn assert_within_bound(&self, quads: &[Quad]) {
         let dictionary = &self.engine.shared.dictionary;
         for quad in quads {
-            dictionary.assert_within_bound(quad.object.as_ref());
+            let object = quad.object.as_ref();
+            dictionary.assert_within_bound(object);
+            crate::error::assert_tagged(object);
         }
     }
 

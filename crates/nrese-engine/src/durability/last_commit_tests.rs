@@ -117,3 +117,25 @@ fn reading_the_last_commit_changes_no_byte() {
     after.sort();
     assert_eq!(before, after);
 }
+
+/// Spec: of a raised store the last change is read as of any other: its revision and its time,
+/// from the log while that holds the commit, then from the checkpoint alone.
+#[test]
+fn a_raised_stores_last_commit_is_read_from_its_log_and_from_its_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut raised = config();
+    raised.durability.format = crate::StoreFormat::Raised;
+    let engine = Engine::open(dir.path(), raised).unwrap();
+    fault::CLOCK.set(Some(1000));
+    commit(&engine, 0).unwrap();
+    fault::CLOCK.set(None);
+    let newest = segments(dir.path()).pop().unwrap();
+    assert!(std::fs::read(newest).unwrap().starts_with(b"NRESEWL7"));
+    assert_eq!(last_commit(dir.path()).unwrap(), Some((1, Some(1000))));
+    engine.checkpoint().unwrap();
+    drop(engine);
+    std::fs::remove_dir_all(super::wal::wal_dir(dir.path())).unwrap();
+    let image = std::fs::read(dir.path().join(format!("checkpoint-{:020}.nck", 1))).unwrap();
+    assert!(image.starts_with(b"NRESECKD"));
+    assert_eq!(last_commit(dir.path()).unwrap(), Some((1, Some(1000))));
+}

@@ -196,6 +196,11 @@ impl Engine {
             // The active segment may grow while it is read: its complete records count,
             // up to `latest`.
             let contents = wal::read_open_segment(&mut file, &path)?;
+            // A raised store's log from before it was raised isn't served: a replica could stop
+            // within a conversion. It starts again from an image.
+            if shared.dictionary.raised() && contents.raised != Some(true) {
+                continue;
+            }
             for record in contents.records {
                 oldest.get_or_insert(record.revision);
                 if record.revision < expected {
@@ -271,11 +276,14 @@ impl Engine {
         stop: &nrese_exec::stop::StopSource,
         mut certificate: impl FnMut() -> Option<super::Certificate>,
     ) -> EngineResult<Applied> {
-        let _slot = super::admit(&self.inner.writer, "writer")?;
+        let _slot = self.admit_writer()?;
         let shared = &self.inner.shared;
-        // Asked once for every answer: an empty or all-skipped one publishes no record, so no
-        // append asks the log.
-        shared.acknowledge_unchanged()?;
+        if shared.dictionary.raised() {
+            // Nothing checks what a log brings against what a raised store promises.
+            return Err(EngineError::Configuration(
+                "a store in the new format takes no primary's log: open it as a replica".to_owned(),
+            ));
+        }
         let records = self.checked_batch(frames, expected)?;
         let keys: Vec<&[u8]> = records
             .iter()
@@ -1688,13 +1696,13 @@ mod tests {
     }
 
     /// Spec: a read replica's engine (`EngineConfig::replica`) refuses local content
-    /// (`EngineError::ReplicaWrite`): a commit with no change and one with a change, a bulk
+    /// (`EngineError::ReplicaWrite`): a writer, a bulk
     /// load adding or replacing, a rematerialisation, and new system vocabulary. After each
     /// refusal the same engine holds its revision, statements and dictionary entries as
     /// before, and then applies its primary's next records.
     #[test]
     fn a_replica_refuses_local_content_and_applies_its_primarys_next_records() {
-        use crate::{BulkMode, QuadPattern, ReadModel};
+        use crate::BulkMode;
         let (primary, image) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let batch = primary_and_image(primary.path(), image.path());
         let config = EngineConfig {
@@ -1724,19 +1732,7 @@ mod tests {
             );
             assert_eq!(held(&replica), before, "{what}: the replica as it was");
         };
-        refused(
-            "a commit with no change",
-            replica.transaction().commit().map(drop),
-        );
-        // A change: the replica's own statement removed.
-        let statement = replica
-            .snapshot()
-            .quads_for_pattern_in(ReadModel::Asserted, &QuadPattern::all())
-            .next()
-            .expect("the image's statement");
-        let mut tx = replica.transaction();
-        assert!(tx.remove_encoded(statement));
-        refused("a commit", tx.commit().map(drop));
+        refused("a writer", replica.try_transaction().map(drop));
         for mode in [BulkMode::Append, BulkMode::Replace] {
             refused(
                 &format!("a bulk load, {mode:?}"),
@@ -1760,5 +1756,67 @@ mod tests {
         assert_eq!(applied.unwrap().revision, 4, "the primary's records");
         let after = held(&replica);
         assert_eq!((after.0, after.1), (4, 4), "revision and statements");
+    }
+
+    /// Spec: a read replica's engine gives no writer, and says so before anything enters its
+    /// dictionary: a transaction is refused (`EngineError::ReplicaWrite`), one taken only if
+    /// the slot is free isn't there, and the forms that can't refuse panic with the refusal's
+    /// sentence. The primary's next records, which bring terms, then apply. Whoever is given a
+    /// writer uses it here: a term of its own would take the place of the primary's next one.
+    #[test]
+    fn a_replica_gives_no_writer_and_takes_its_primarys_next_terms() {
+        use crate::Transaction;
+        type Take = for<'e> fn(&'e Engine) -> Result<Transaction<'e>, String>;
+        let (primary, image) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let batch = primary_and_image(primary.path(), image.path());
+        fn caught<'e>(take: impl FnOnce() -> Transaction<'e>) -> Result<Transaction<'e>, String> {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(take)).map_err(|panic| {
+                let text = panic.downcast_ref::<String>();
+                text.cloned().unwrap_or_default()
+            })
+        }
+        #[allow(clippy::disallowed_methods)] // asked for its refusal
+        let rows: [(&str, Take); 4] = [
+            ("try_transaction", |engine| {
+                engine.try_transaction().map_err(|error| error.to_string())
+            }),
+            ("transaction_if_idle", |engine| {
+                let none = || EngineError::ReplicaWrite.to_string();
+                engine.transaction_if_idle().ok_or_else(none)
+            }),
+            ("transaction", |engine| caught(|| engine.transaction())),
+            ("speculative_shared", |engine| {
+                caught(|| engine.speculative_shared())
+            }),
+        ];
+        let stop = nrese_exec::stop::StopSource::none();
+        let mut wrong = Vec::new();
+        for (row, take) in rows {
+            let dir = tempfile::tempdir().unwrap();
+            copy_dir(image.path(), dir.path());
+            let config = EngineConfig {
+                replica: true,
+                ..durable()
+            };
+            let replica = Engine::open(dir.path(), config).unwrap();
+            let before = replica.stats().dictionary.terms;
+            match take(&replica) {
+                Ok(tx) => {
+                    let own = nrese_rdf::NamedNode::new_unchecked("http://example.com/own");
+                    tx.intern(own.as_ref().into());
+                    wrong.push(format!("{row}: a writer"));
+                }
+                Err(why) if why.starts_with(&EngineError::ReplicaWrite.to_string()) => {}
+                Err(why) => wrong.push(format!("{row}: {why:?}")),
+            }
+            if replica.stats().dictionary.terms != before {
+                wrong.push(format!("{row}: a term of its own in the dictionary"));
+            }
+            let next = replica.apply_log(&batch.frames, &batch.expectation(1), &stop);
+            if next.is_err() || replica.stats().revision != 4 {
+                wrong.push(format!("{row}, the primary's next records: {next:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }

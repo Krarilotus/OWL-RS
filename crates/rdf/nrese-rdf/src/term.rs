@@ -9,7 +9,11 @@ use crate::iri::{Iri, IriParseError};
 use crate::triple::Triple;
 use crate::vocab::{rdf, xsd};
 
-/// Why a text isn't a blank node identifier or a language tag.
+mod datatype;
+
+pub use datatype::{Datatype, DatatypeRef};
+
+/// Why a text isn't a blank node identifier, a language tag or a datatype.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("invalid {what} {text:?}")]
 pub struct TermParseError {
@@ -344,11 +348,11 @@ impl Literal {
     }
 
     /// A literal of `datatype`; of `xsd:string`, a simple literal.
-    pub fn new_typed_literal(value: impl Into<String>, datatype: impl Into<NamedNode>) -> Self {
-        let datatype = datatype.into();
+    pub fn new_typed_literal(value: impl Into<String>, datatype: impl Into<Datatype>) -> Self {
+        let datatype = datatype.into().iri;
         Self {
             value: value.into(),
-            kind: if datatype == xsd::STRING {
+            kind: if datatype.as_ref() == xsd::STRING {
                 Kind::Simple
             } else {
                 Kind::Typed(datatype)
@@ -404,6 +408,15 @@ impl Literal {
         }
     }
 
+    /// A literal of this one's datatype, or language tag and base direction, with another
+    /// lexical form.
+    pub fn with_value(&self, value: impl Into<String>) -> Self {
+        Self {
+            value: value.into(),
+            kind: self.kind.clone(),
+        }
+    }
+
     pub fn value(&self) -> &str {
         &self.value
     }
@@ -432,6 +445,7 @@ impl Literal {
         self.as_ref().is_plain()
     }
 
+    #[inline]
     pub fn as_ref(&self) -> LiteralRef<'_> {
         LiteralRef {
             value: &self.value,
@@ -488,8 +502,8 @@ impl<'a> LiteralRef<'a> {
         }
     }
 
-    pub fn new_typed_literal(value: &'a str, datatype: impl Into<NamedNodeRef<'a>>) -> Self {
-        let datatype = datatype.into();
+    pub fn new_typed_literal(value: &'a str, datatype: impl Into<DatatypeRef<'a>>) -> Self {
+        let datatype = datatype.into().iri;
         Self {
             value,
             kind: if datatype == xsd::STRING {
@@ -538,7 +552,7 @@ impl<'a> LiteralRef<'a> {
 
     pub fn datatype(self) -> NamedNodeRef<'a> {
         match self.kind {
-            KindRef::Simple => xsd::STRING,
+            KindRef::Simple => xsd::STRING.into(),
             KindRef::Language(_) => rdf::LANG_STRING,
             KindRef::DirectionalLanguage(..) => rdf::DIR_LANG_STRING,
             KindRef::Typed(datatype) => datatype,
@@ -798,6 +812,7 @@ pub enum TermRef<'a> {
 }
 
 impl Term {
+    #[inline]
     pub fn as_ref(&self) -> TermRef<'_> {
         match self {
             Self::NamedNode(n) => TermRef::NamedNode(n.as_ref()),
@@ -1410,6 +1425,27 @@ mod tests {
         assert_eq!(tagged.datatype(), rdf::LANG_STRING);
     }
 
+    /// Spec ([`Literal::with_value`]): only the lexical form changes, for every kind of
+    /// literal.
+    #[test]
+    fn another_value_keeps_the_datatype_and_the_tag() {
+        let tagged = |value| Literal::new_language_tagged_literal(value, "en").unwrap();
+        let directed = |value| {
+            Literal::new_directional_language_tagged_literal(value, "ar", BaseDirection::Rtl)
+                .unwrap()
+        };
+        let typed = |value| Literal::new_typed_literal(value, xsd::INTEGER);
+        let simple = |value| Literal::new_simple_literal(value);
+        for (from, to) in [
+            (tagged("1"), tagged("2")),
+            (directed("1"), directed("2")),
+            (typed("1"), typed("2")),
+            (simple("1"), simple("2")),
+        ] {
+            assert_eq!(from.with_value("2"), to);
+        }
+    }
+
     #[test]
     fn identifiers_and_tags_are_checked() {
         assert!(BlankNode::new("a1").is_ok());
@@ -1446,7 +1482,7 @@ mod tests {
         let node = || NamedNode::new(iri).unwrap();
         let tagged = Term::from(Literal::new_language_tagged_literal("hello", "en").unwrap());
         assert!(tagged.heap_bytes() >= "hello".len() + "en".len());
-        let typed = Literal::new_typed_literal("1", node());
+        let typed = Literal::new_typed_literal("1", Datatype::new(node()).unwrap());
         assert!(typed.heap_bytes() >= "1".len() + iri.len());
         let triple = Term::Triple(Box::new(Triple::new(node(), node(), tagged.clone())));
         let parts = std::mem::size_of::<Triple>() + 2 * iri.len() + tagged.heap_bytes();
