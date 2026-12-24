@@ -2591,7 +2591,7 @@ fn path_compares_literal_subjects(query: &str) {
 /// the entire assessment (status and every reason), of the run, its header, its QL report and the
 /// plan, a prepared query run twice included. The run's rows and claim are the first two.
 fn told_a_reader_of_some_graphs(
-    (ruleset, ql): (Ruleset, QlRewritingMode),
+    (ruleset, ql_rewriting, equality_compact): Reading,
     readable: &str,
     secret: &str,
     read: &str,
@@ -2611,7 +2611,8 @@ fn told_a_reader_of_some_graphs(
         })
     };
     let store = StoreService::new(StoreConfig {
-        ql_rewriting: ql,
+        ql_rewriting,
+        equality_compact,
         ..StoreConfig::in_memory()
     })
     .unwrap();
@@ -2659,10 +2660,20 @@ fn told_a_reader_of_some_graphs(
     seen
 }
 
+/// A ruleset, the rewriting's mode, and whether equality is read by representatives.
+type Reading = (Ruleset, QlRewritingMode, bool);
+
 /// The regimes under which a reader of some graphs is told a status of the rewriting.
-const READERS: [(&str, Ruleset, QlRewritingMode); 2] = [
-    ("owl2-ql", Ruleset::Owl2Ql, QlRewritingMode::Auto),
-    ("owl2-rl rewriting on", Ruleset::Owl2Rl, QlRewritingMode::On),
+const READERS: [(&str, Reading); 3] = [
+    ("owl2-ql", (Ruleset::Owl2Ql, QlRewritingMode::Auto, false)),
+    (
+        "owl2-rl rewriting on",
+        (Ruleset::Owl2Rl, QlRewritingMode::On, false),
+    ),
+    (
+        "owl2-rl rewriting on, equality by representatives",
+        (Ruleset::Owl2Rl, QlRewritingMode::On, true),
+    ),
 ];
 
 /// Whether `:p` holds a number in `:secret` is hidden from the reader of
@@ -2673,8 +2684,8 @@ fn a_readers_status_doesnt_follow_what_they_cant_read() {
     let readable = ":p a owl:DatatypeProperty . GRAPH :open { :a :p \"Rex\" }";
     let read = "SELECT DISTINCT ?n { GRAPH :open { ?s :p ?n } }";
     let mut wrong = Vec::new();
-    for (regime, ruleset, ql) in READERS {
-        let seen = |secret| told_a_reader_of_some_graphs((ruleset, ql), readable, secret, read);
+    for (regime, reading) in READERS {
+        let seen = |secret| told_a_reader_of_some_graphs(reading, readable, secret, read);
         let (hidden, without) = (seen("; :p \"Max\" . :z :p 7"), seen("; :p \"Max\""));
         eprintln!("{regime}, without: {without:#?}\n{regime}, with: {hidden:#?}");
         if hidden != without {
@@ -2695,9 +2706,9 @@ const NODE_JOINS: [&str; 2] = [CHAIN, "SELECT ?b { ?b :next ?c . ?b :next ?d }"]
 fn a_reader_of_some_graphs_is_told_complete_of_a_join_of_nodes() {
     let readable = ":a1 :link :b1 . :b1 :next :c1 .";
     let mut wrong = Vec::new();
-    for (regime, ruleset, ql) in READERS {
+    for (regime, reading) in READERS {
         for read in NODE_JOINS {
-            let told = told_a_reader_of_some_graphs((ruleset, ql), readable, "", read);
+            let told = told_a_reader_of_some_graphs(reading, readable, "", read);
             eprintln!("{regime}, {read}: {told:#?}");
             let complete = told[1].starts_with("complete;") || regime == "owl2-ql";
             let unchecked = told.iter().any(|t| t.contains("could not be checked"));
@@ -2726,9 +2737,9 @@ fn a_reader_of_some_graphs_learns_nothing_of_a_join_from_what_they_cant_read() {
         "SELECT DISTINCT ?b { ?a :link ?b . ?b :next ?c }",
     ];
     let mut wrong = Vec::new();
-    for (regime, ruleset, ql) in READERS {
+    for (regime, reading) in READERS {
         for read in NODE_JOINS.into_iter().chain(values) {
-            let told = |secret| told_a_reader_of_some_graphs((ruleset, ql), readable, secret, read);
+            let told = |secret| told_a_reader_of_some_graphs(reading, readable, secret, read);
             let without = told("");
             for secret in secrets {
                 let with = told(secret);
