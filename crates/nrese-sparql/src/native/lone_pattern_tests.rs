@@ -444,6 +444,64 @@ fn a_stage_ends_where_its_rows_do() {
     }
 }
 
+/// Spec: SPARQL 1.1 §13.2: a query's default graph is the merge of the graphs `FROM` lists, so a
+/// statement of another graph is none of its, and one that several list is there once. Under a LIMIT
+/// it holds also where a scan asks its query's stop, after 65,536 quads it dropped, and goes on.
+///
+/// - Input: one predicate's statements by their subjects in this order, `:out` not listed: 65,535 of
+///   `:out`; `:both`, in `:a`, `:out` and `:b`, whose copy in `:out` is the 65,536th dropped; `:next`;
+///   65,534 of `:out`; `:before`; the 131,072nd dropped; `:after`; 5,000 of `:out`; `:last`.
+/// - Expected: the five subjects with a listed graph, each once, in that order.
+#[test]
+fn a_limited_scan_that_goes_on_gives_each_listed_statement_once() {
+    use nrese_engine::EncodedQuad;
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let mut tx = engine.transaction();
+    let mut id = |name: &str| {
+        let iri = nrese_rdf::NamedNode::new_unchecked(format!("http://e/{name}"));
+        tx.intern(iri.as_ref().into())
+    };
+    // A statement's copies are read by their graphs' ids, the statements by their subjects'.
+    let [p, o, a, out, b] = ["p", "o", "a", "out", "b"].map(&mut id);
+    let mut quads: Vec<EncodedQuad> = Vec::new();
+    let mut expected = Vec::new();
+    for (others, listed, graphs) in [
+        (65_535, "both", vec![a, out, b]),
+        (0, "next", vec![b]),
+        (65_534, "before", vec![a]),
+        (1, "after", vec![a]),
+        (5_000, "last", vec![b]),
+    ] {
+        for i in 0..others {
+            quads.push(EncodedQuad::new(
+                id(&format!("not-{listed}-{i}")),
+                p,
+                o,
+                out,
+            ));
+        }
+        let subject = id(listed);
+        quads.extend(graphs.iter().map(|&g| EncodedQuad::new(subject, p, o, g)));
+        expected.push(subject.raw());
+    }
+    assert!(quads.is_sorted_by_key(|quad| (quad.subject.raw(), quad.graph.raw())));
+    for &quad in &quads {
+        tx.insert_encoded(quad);
+    }
+    tx.commit().unwrap();
+    let snapshot = engine.snapshot();
+    let text = "PREFIX : <http://e/> SELECT ?s FROM :a FROM :b WHERE { ?s :p :o }";
+    let query = Query::parse(text, None).unwrap();
+    let options = QueryOptions::default();
+    let ctx = Context::new(&snapshot, &options, query_dataset(&query), None);
+    let (pattern, ..) = native_pattern(&query, &options, &ctx, false).unwrap();
+    let found = ctx
+        .limited_scan(&pattern, 100)
+        .map_err(QueryEvaluationError::from);
+    let found = found.unwrap().expect("one pattern under a LIMIT");
+    assert_eq!(found.table.column(0), expected);
+}
+
 /// Whether `a` is `b` itself, not a copy.
 fn same(a: &GraphPattern, b: &GraphPattern) -> bool {
     std::ptr::eq(a, b)
