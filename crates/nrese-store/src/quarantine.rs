@@ -1303,7 +1303,8 @@ impl Collector<'_> {
         } else if n == LOGGED {
             tracing::warn!(file = %source.path.display(), "more statements quarantined; only counted from here");
         }
-        let counted = lost::count(source, error)?;
+        let mut lost = lost::count(source, error)?;
+        let line = matches!(source.format, RdfFormat::NTriples | RdfFormat::NQuads);
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let (text, mut truncated, not_utf8) = match skipped {
             None => (None, false, false),
@@ -1321,10 +1322,19 @@ impl Collector<'_> {
                 let length = skipped.span.end.offset.saturating_sub(start.offset);
                 let mut bytes = Vec::new();
                 reader.seek(SeekFrom::Start(start.offset))?;
+                // A line is counted by its start, however little is kept of it.
+                let counted = if line { lost::MAX_TEXT } else { 0 };
                 // With what a character that starts before the cut can have after it.
-                let read = length.min(longest.saturating_add(3));
+                let read = length.min(longest.max(counted).saturating_add(3));
                 reader.take(read).read_to_end(&mut bytes)?;
-                bytes.truncate(cut(&bytes, longest));
+                if line {
+                    let at = error.location().start.offset;
+                    lost = lost::of_line(&bytes, at.saturating_sub(start.offset));
+                }
+                if length > longest {
+                    bytes.truncate(cut(&bytes, longest));
+                    bytes.shrink_to_fit();
+                }
                 let (text, not_utf8) = match String::from_utf8(bytes) {
                     Ok(text) => (text, false),
                     Err(error) => (String::from_utf8_lossy(error.as_bytes()).into_owned(), true),
@@ -1332,14 +1342,7 @@ impl Collector<'_> {
                 (Some(text), length > longest, not_utf8)
             }
         };
-        let counted = match (source.format, &text) {
-            (RdfFormat::NTriples | RdfFormat::NQuads, Some(line)) => {
-                let at = error.location().start.offset;
-                lost::of_line(line, at.saturating_sub(start.offset))
-            }
-            _ => counted,
-        };
-        inner.lost = (inner.lost.0 + counted.0, inner.lost.1 || counted.1);
+        inner.lost = (inner.lost.0 + lost.0, inner.lost.1 || lost.1);
         let mut context = skipped.map_or("", |s| s.context.as_str());
         let length = context.len() as u64;
         // Left out whole: part of an RDF/XML or JSON-LD one reads as nothing.

@@ -53,7 +53,7 @@ only what is wrong in it. The count is exact only where that is certain; elsewhe
 
 - **N-Triples, N-Quads:** a line is one statement, exact unless the error is behind a finished one
   (two on one line, as where files are joined without a line end). A line that starts with
-  `VERSION` counts as none, "at least".
+  `VERSION` counts as none, one whose error is past its first 1 MiB as one, both "at least".
 - **RDF/XML, Turtle, TriG:** the skipped text is read once more, as it stands but with its IRIs and
   language tags unchecked. If it reads to its end, only such a term was wrong and the count is
   exact. If not, it is what that reading gave, or one; for Turtle and TriG the text is read again
@@ -62,7 +62,8 @@ only what is wrong in it. The count is exact only where that is certain; elsewhe
   taken a statement with it. RDF/XML's statements before the error were loaded and don't count.
 - **JSON-LD:** never exact. A skipped element counts as one.
 
-What can't be read to its end counts as one at least, though it may hold none.
+What can't be read to its end counts as one at least, though it may hold none. How much of a text
+is kept (section 2) changes nothing of the count.
 
 ## 2. What is kept
 

@@ -914,6 +914,48 @@ fn a_load_reports_as_many_statements_as_it_lost() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// What a load reports as lost doesn't depend on how much of a statement's text it keeps
+/// (`store.quarantine_text_bytes`): the first is about the load, the second about the record.
+#[test]
+fn the_count_of_what_was_lost_is_the_same_however_much_text_is_kept() {
+    let dir = tempdir().unwrap();
+    // Refused past the first MiB of the line, so there may be more than the one.
+    let long = format!("<urn:s> <urn:p> \"{}\" <bad iri> .", "x".repeat(1 << 20));
+    let mut wrong = Vec::new();
+    for (name, text, lost) in [
+        ("a.nt", "<urn:s> <urn:p> <bad iri> .", (1, false)),
+        (
+            "a.nt",
+            "<urn:s> <urn:p> <urn:a> . <urn:s> <urn:p> 1 .",
+            (1, true),
+        ),
+        ("a.nq", r#"VERSION "1.2" ."#, (0, true)),
+        ("a.nq", long.as_str(), (1, true)),
+        (
+            "a.ttl",
+            "<urn:s> <urn:p> 1, 1 ; <urn:q> <a%&b> .",
+            (3, false),
+        ),
+        ("a.jsonld", r#"[{"@id": 42, "urn:p": 1}]"#, (1, true)),
+    ] {
+        let file = dir.path().join(name);
+        fs::write(&file, format!("{text}\n")).unwrap();
+        for kept in [0, 8, 1 << 20, 4 << 20] {
+            let store = StoreService::new(StoreConfig {
+                quarantine_text_bytes: kept,
+                ..StoreConfig::in_memory()
+            })
+            .unwrap();
+            let report = load(&store, &[&file], GraphTarget::DefaultGraph);
+            let got = (report.quarantined, report.quarantined_at_least);
+            if got != lost || report.quarantined_records != 1 {
+                wrong.push(format!("{text:.60}, {kept} bytes kept: {got:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Counting what was lost changes nothing of what is loaded: a node without an `@id` after a
 /// skipped element keeps its own name, and isn't taken for the next file's.
 #[test]

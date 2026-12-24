@@ -11,16 +11,18 @@ use super::{LoadFile, percent_encode_iris, rdf_end_tag};
 use crate::error::StoreResult;
 
 /// The most of a skipped text that is read to count it, whatever the quarantine keeps of it.
-const MAX_TEXT: u64 = MAX_STATEMENT_TEXT as u64;
+pub(super) const MAX_TEXT: u64 = MAX_STATEMENT_TEXT as u64;
 
-/// What `text`, a line of N-Triples or N-Quads refused at its byte `at`, held: one statement. There
-/// may be more if one ended before that byte, as where files are joined without a line end. A line
-/// that starts with `VERSION`, a directive, holds none itself: no statement starts with a letter.
-pub(super) fn of_line(text: &str, at: u64) -> (u64, bool) {
-    let word = text.trim_start().get(..7);
-    let directive = word.is_some_and(|word| word.eq_ignore_ascii_case("version"));
-    let before = usize::try_from(at).ok().and_then(|at| text.get(..at));
-    let ended = before.is_none_or(|before| before.trim_end().ends_with('.'));
+/// What a line of N-Triples or N-Quads refused at its byte `at` held: one statement. There may be
+/// more if one ended before that byte, as where files are joined without a line end. A line that
+/// starts with `VERSION`, a directive, holds none itself: no statement starts with a letter. `line`
+/// is its first [`MAX_TEXT`] bytes or more, which aren't read.
+pub(super) fn of_line(line: &[u8], at: u64) -> (u64, bool) {
+    let line = &line[..line.len().min(MAX_STATEMENT_TEXT)];
+    let word = line.trim_ascii_start().get(..7);
+    let directive = word.is_some_and(|word| word.eq_ignore_ascii_case(b"version"));
+    let before = usize::try_from(at).ok().and_then(|at| line.get(..at));
+    let ended = before.is_none_or(|before| before.trim_ascii_end().ends_with(b"."));
     (u64::from(!directive), directive || ended)
 }
 
