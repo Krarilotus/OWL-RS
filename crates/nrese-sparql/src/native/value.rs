@@ -180,6 +180,14 @@ pub(crate) fn parse_integer(lexical: &str, min: Option<i128>, max: Option<i128>)
     Some(Value::BigInteger(BigInteger { negative, digits }))
 }
 
+/// The value of a literal whose `datatype` is derived from `xsd:integer`; `None` of any other.
+/// Apart from [`Value::of_literal`], as the bounds would lie in its frame for every literal.
+#[inline(never)]
+fn derived_integer(lexical: &str, datatype: &str) -> Option<Value> {
+    let (min, max) = Datatype::from_iri(datatype).and_then(Datatype::integer_bounds)?;
+    parse_integer(lexical, min, max)
+}
+
 impl Value {
     pub fn of(term: &Term) -> Self {
         match term {
@@ -239,13 +247,12 @@ impl Value {
         } else if datatype == xsd::G_DAY {
             GDay::from_str(value).ok().map(Self::GDay)
         } else if datatype == xsd::INTEGER {
-            parse_integer(value, None, None)
-        } else if let Some((min, max)) =
-            Datatype::from_iri(datatype.as_str()).and_then(Datatype::integer_bounds)
-        {
-            parse_integer(value, min, max)
+            match Integer::from_str(value) {
+                Ok(integer) => Some(Self::Integer(integer)),
+                Err(_) => parse_integer(value, None, None),
+            }
         } else {
-            None
+            derived_integer(value, datatype.as_str())
         };
         parsed.unwrap_or_else(|| Self::Other(literal.clone()))
     }
@@ -848,10 +855,17 @@ mod tests {
             ("-1", "unsignedInt", false),
             ("0", "positiveInteger", false),
             ("0", "nonNegativeInteger", true),
+            ("-0", "nonNegativeInteger", true),
+            ("-1", "nonNegativeInteger", false),
             ("1", "negativeInteger", false),
             ("2147483648", "int", false),
             ("2147483647", "int", true),
             ("123456789012", "integer", true),
+            ("+7", "integer", true),
+            ("007", "integer", true),
+            (" 7", "integer", false),
+            ("7 ", "byte", false),
+            ("7.0", "integer", false),
         ] {
             let value = Value::of(&typed(lexical, datatype));
             assert_eq!(

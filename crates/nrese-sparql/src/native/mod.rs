@@ -611,7 +611,7 @@ impl<'w> QuadChanges<'w> {
     /// charged first.
     fn keep(&mut self, quad: nrese_rdf::Quad, delete: bool) -> Result<(), BudgetExceeded> {
         if let Some(writable) = self.writable {
-            if !writable.allows_graph(&quad.graph_name) {
+            if !writable.patterns.allows_graph(&quad.graph_name) {
                 self.refused[usize::from(delete)].get_or_insert(quad.graph_name);
                 return Ok(());
             }
@@ -1908,7 +1908,7 @@ impl<'a> Context<'a> {
             dataset,
         );
         let resolved = match &options.access {
-            Some(access) => resolved.restricted(snapshot, access),
+            Some(access) => resolved.restricted(snapshot, &access.patterns),
             None => resolved,
         };
         let store_default = resolved.store_default;
