@@ -1,9 +1,8 @@
-# shacl-pattern: every label of the `labels` data has an @. The second shape fails at its one node, so a
-# report without that result validated nothing.
+# shacl-pattern: every label of the `labels` data has an @ but the first `bare` ones, and each of those is a
+# result.
 @prefix sh: <http://www.w3.org/ns/shacl#> .
 @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
 @prefix e: <http://example.org/fast/> .
 @prefix s: <http://example.org/fast/shapes#> .
 
 s:Labels a sh:NodeShape ; sh:targetSubjectsOf rdfs:label ; sh:property [ sh:path rdfs:label ; sh:pattern "@" ] .
-s:Fails a sh:NodeShape ; sh:targetNode e:l0 ; sh:property [ sh:path rdfs:label ; sh:pattern "no such text" ] .

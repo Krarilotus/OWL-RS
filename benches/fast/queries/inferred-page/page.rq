@@ -1,2 +1,0 @@
-PREFIX e: <http://example.org/fast/>
-SELECT * WHERE { ?s e:own ?o . ?s e:pair ?w } LIMIT 10

@@ -2610,14 +2610,14 @@ systems = []
 [[case]]
 name = "read-brf"
 area = "parse"
-what = "the Binary RDF reader alone, one thread, as a bulk load calls it (recovering, from a reader), nothing stored: 20,000 typed literals"
+what = "the Binary RDF reader alone, one thread, as a bulk load reads it (recovering, from a reader, each statement its own copy), nothing stored: 20,000 typed literals"
 semantics = "none"
 data = "documents literals=20000 nodes=5000"
 tool_loads = false
 args = ["--read", "{data}.brf", "--runs", "50"]
 queries = ""
 metric = "read.p50_ms"
-check = { "read.quads" = 20000 }
+check = { "read.quads" = "expect.statements" }
 route = {}
 cap_gb = 4
 systems = []
@@ -2658,13 +2658,14 @@ est_min = 1
 [[case]]
 name = "limit-join-deep"
 area = "query"
-what = "a page of ten rows behind OFFSET 110 over a join of two patterns of 100,000 and 106,000 rows, where every third row has a partner: what a page costs that doesn't fill from the join's first rows"
+what = "a page of ten rows behind OFFSET 110 over a join of two patterns of 100,000 and 106,000 rows, where every third row has a partner: the page ends at row 120 and is filled from the first rows of the first pattern, whose scan is most of the cost"
 semantics = "none"
 data = "pages rows=100000 partners=3 inferred=2000"
 args = ["--runs", "100"]
 queries = "limit-join-deep"
 metric = "sum_p50_ms"
 check = { "q.page.rows" = 10, "loaded" = "expect.statements" }
+pinned = "q.page.rows: the query's own LIMIT"
 route = { "q.page.operators" = "has index join" }
 cap_gb = 4
 systems = []
@@ -2673,13 +2674,14 @@ est_min = 1
 [[case]]
 name = "lookup-limit"
 area = "query"
-what = "one subject's name with a LIMIT: so short that a query's set-up shows, which longer queries hide. lookup-ask shows the set-up more clearly"
+what = "one subject's name with a LIMIT: so short that a query's set-up shows, its rewriting and planning, which longer queries hide. lookup-ask shows the set-up more clearly"
 semantics = "none"
 data = "social people=5000"
 args = ["--runs", "50", "--batch", "1000"]
 queries = "lookup-limit"
 metric = "sum_p50_ms"
-check = { "q.limit.rows" = 1 }
+check = { "q.limit.rows" = 1, "q.limit.value" = "has user 1234 " }
+pinned = "q.limit.rows: a person has one name, and the generator writes the person's number into it"
 route = { "q.limit.operators" = "has limit pushdown" }
 cap_gb = 4
 systems = []
@@ -2695,22 +2697,23 @@ args = ["--runs", "50", "--batch", "1000"]
 queries = "lookup-ask"
 metric = "sum_p50_ms"
 check = { "bag.ask" = "4f2d9aecdf335b07" }
+pinned = "the digest of true: the generator gives every person a name"
 route = { "q.ask.operators" = "has limit pushdown" }
 cap_gb = 4
 systems = []
 est_min = 1
 
 [[case]]
-name = "inferred-page"
+name = "inferred-whole"
 area = "query"
-what = "ten rows of a join whose first pattern, 100,000 stated and 2,000 inferred rows, is read whole: the cost a row of merging both kinds"
+what = "every row of one pattern read and counted, 100,000 stated and 2,000 inferred: the cost a row of merging both kinds. The filter compares the row's two terms, so that no index knows the count, and keeps every row"
 semantics = "rdfs"
 data = "pages rows=100000 partners=3 inferred=2000"
 args = ["--reason", "rdfs", "--runs", "100"]
-queries = "inferred-page"
+queries = "inferred-whole"
 metric = "sum_p50_ms"
-check = { "q.page.rows" = 10, "reason.inferred" = 2000 }
-route = { "q.page.operators" = "has index join" }
+check = { "q.whole.value" = "expect.own_with_inferred" }
+route = { "q.whole.operators" = "has scan" }
 cap_gb = 4
 systems = []
 est_min = 1
@@ -2718,13 +2721,13 @@ est_min = 1
 [[case]]
 name = "filter-regex"
 area = "operator"
-what = "a FILTER of ten regular expressions, none of which ever matches, over 5,000 short texts: the cost of a search"
+what = "a FILTER of ten regular expressions, negated, over 5,000 short texts, of which 50 match, five each expression: the cost of a search that finds nothing"
 semantics = "none"
-data = "labels rows=5000"
+data = "labels rows=5000 bare=50"
 args = ["--runs", "20"]
 queries = "filter-regex"
 metric = "sum_p50_ms"
-check = { "q.ten.value" = "0", "loaded" = "expect.statements" }
+check = { "q.ten.value" = "expect.with_address", "loaded" = "expect.statements" }
 route = { "q.ten.operators" = "has key count" }
 cap_gb = 4
 systems = []
@@ -2733,7 +2736,7 @@ est_min = 1
 [[case]]
 name = "replace-short"
 area = "operator"
-what = "REPLACE with a short pattern over 5,000 short texts. It guards a gain: v1.5.0 took some seventy times the instructions, and more than a twentieth of them again is a loss"
+what = "REPLACE with a short pattern over 5,000 short texts. It guards a large gain over v1.5.0"
 semantics = "none"
 data = "labels rows=5000"
 args = ["--runs", "20"]
@@ -2755,7 +2758,7 @@ args = ["--reason", "rdfs", "--runs", "5", "--threads", "1", "--then-commits", "
 env = { NRESE_MAX_QUERY_MEMORY_BYTES = "2760000" }
 queries = "fits"
 metric = "sum_p50_ms"
-check = { "q.both@one.rows" = 131072, "states.one.runs" = ">= 2" }
+check = { "q.both@one.rows" = "expect.both", "states.one.runs" = ">= 2" }
 route = {}
 cap_gb = 4
 systems = []
@@ -2764,13 +2767,14 @@ est_min = 1
 [[case]]
 name = "ten-patterns"
 area = "query"
-what = "one query of ten triple patterns around one subject, one row, repeated with the result cache on: it watches what a larger query costs before it runs"
+what = "one query of ten triple patterns around one subject, one row, repeated with the result cache on. What is timed is the key of a query of ten patterns and its lookup, without parsing and planning. A watch"
 semantics = "none"
 data = "pages rows=100000 partners=1"
 args = ["--runs", "50", "--batch", "1000", "--cache-bytes", "default", "--cache-hits"]
 queries = "ten-patterns"
 metric = "sum_p50_ms"
-check = { "q.ten.rows" = 1, "q.ten.cache_hits" = ">= 1" }
+check = { "q.ten.rows" = 1, "q.ten.cache_hits" = ">= 50000" }
+pinned = "q.ten.rows: the subject has one row in each pattern; the hits: every timed run is one, 50 of 1,000"
 route = {}
 cap_gb = 4
 systems = []
@@ -2794,13 +2798,13 @@ est_min = 1
 [[case]]
 name = "exists-ql"
 area = "query"
-what = "FILTER EXISTS over 20 outer rows, every second one without a value, and 20 rows inside, under OWL 2 QL: what preparing a tiny one costs"
+what = "FILTER EXISTS over 20 outer rows, half of them without a value, and 20 rows inside, under OWL 2 QL: what preparing a tiny one costs. Five rows have a value that isn't inside, and fail"
 semantics = "owl2-ql"
 data = "outer rows=20 values=20 matches=20"
 args = ["--reason", "owl2-ql", "--runs", "50", "--batch", "100"]
 queries = "exists-ql"
 metric = "sum_p50_ms"
-check = { "q.exists.rows" = 20 }
+check = { "q.exists.rows" = "expect.in_p" }
 route = { "q.exists.operators" = "has semi join" }
 cap_gb = 4
 systems = []
@@ -2809,13 +2813,13 @@ est_min = 1
 [[case]]
 name = "exists-ql-large"
 area = "query"
-what = "FILTER NOT EXISTS over 300 outer rows and two patterns of 100,000 rows each that don't join, under OWL 2 QL: the walk over the inner patterns' groups"
+what = "FILTER NOT EXISTS over 300 outer rows and two patterns of 100,000 rows each, of which three join, under OWL 2 QL: the walk over the inner patterns' groups. The rows without a value and three others fail"
 semantics = "owl2-ql"
 data = "outer rows=300 values=100 matches=100000 apart=1"
 args = ["--reason", "owl2-ql", "--runs", "50"]
 queries = "exists-ql-large"
 metric = "sum_p50_ms"
-check = { "q.not-exists.rows" = 300 }
+check = { "q.not-exists.rows" = "expect.not_in_both" }
 route = { "q.not-exists.operators" = "has group walk" }
 cap_gb = 4
 systems = []
@@ -2839,13 +2843,13 @@ est_min = 1
 [[case]]
 name = "shacl-pattern"
 area = "service"
-what = "the validation of sh:pattern \"@\" on 65,536 short texts, one thread, the shape compiled each time. Read by time, not by count: what a search costs here lies in memory and shared tables, which instructions don't show. The one result is that of a second shape, which must fail"
+what = "the validation of sh:pattern \"@\" on 65,536 short texts, of which one has no @ and is the one result, one thread, the shape compiled each time. Read by time, not by count: what a search costs here lies in memory and shared tables, which instructions don't show"
 semantics = "none"
-data = "labels rows=65536"
+data = "labels rows=65536 bare=1"
 args = ["--threads", "1", "--runs", "30", "--shapes", "/src/benches/fast/shapes/pattern.ttl"]
 queries = ""
 metric = "shacl.p50_ms"
-check = { "shacl.results" = 1, "loaded" = "expect.statements" }
+check = { "shacl.results" = "expect.bare", "loaded" = "expect.statements" }
 route = {}
 cap_gb = 4
 systems = []
