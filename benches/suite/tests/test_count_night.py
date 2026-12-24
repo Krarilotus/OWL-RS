@@ -176,6 +176,9 @@ class Report(unittest.TestCase):
             with self.subTest(planted):
                 self.calls["after", "planted"] = planted
                 self.assert_none("the planted loss came out as")
+        # Its twin has no count: every row says why.
+        self.asked["star"]["after"] = {"answer": "", "error": "refused"}
+        self.assert_none("star: after: refused")
 
     def test_the_planted_loss_is_found_where_the_head_made_its_query_cheaper(self):
         # 15 % cheaper, and 2 % planted on that.
