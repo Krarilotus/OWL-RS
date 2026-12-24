@@ -351,11 +351,12 @@ pub(crate) type IllTyped = Option<Option<nrese_engine::TermId>>;
 /// typed values aren't `complete` unless it is `Clear` (`dl::query::withhold`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Literal {
-    /// A rebuild or the matching registered rules establish that none were equated.
+    /// A rebuild, the matching registered rules or, under those, the marker establish that none
+    /// were equated.
     Clear,
     /// A rebuild or a commit derived one.
     Set,
-    /// Opened from a marker, under rules that may equate literals.
+    /// Opened from a marker that doesn't say, under rules that may equate literals.
     Unknown,
 }
 
@@ -948,8 +949,8 @@ impl StoreService {
             service.forget_marker(writer)?;
         }
         // The marker, read once, here: the open's record. The reading isn't on disk: the
-        // certified stack's is installed before the store is anyone's, with its record. The
-        // marker doesn't record whether the rules equated two literals.
+        // certified stack's is installed before the store is anyone's, with its record. What
+        // the marker says of literals counts once the rules that made the stack are registered.
         let generation = service.supports.generation();
         let receipt = Self::OPEN_RECEIPT;
         match service.marker_state() {
@@ -1005,8 +1006,9 @@ impl StoreService {
     }
 
     /// Installs the state and reading under the writer slot. Recertification carries the
-    /// hold and assessment. Marker-only literal certainty requires
-    /// matching registered rules that cannot equate literals.
+    /// hold and assessment. Without a rebuild in this process literal certainty requires
+    /// matching registered rules, and that these cannot equate literals or the marker says that
+    /// they didn't.
     fn certify(
         &self,
         tx: &nrese_engine::RecordWriter<'_>,
@@ -1022,14 +1024,15 @@ impl StoreService {
         let registered = generation.rules.as_ref();
         let rebuilt_here = base.is_some_and(|c| c.rebuilt_here);
         let checked = registered.map_or(rebuilt_here, |p| state.made_by(p, hide));
-        let cannot_equate = checked
+        let none_equated = checked
             && registered.is_some_and(|program| {
-                !program.may_equate_literals() && state.ruleset == program.name()
+                state.literals_clear
+                    || !program.may_equate_literals() && state.ruleset == program.name()
             });
         let facts = Facts {
             literal: match literal {
-                Literal::Unknown if cannot_equate => Literal::Clear,
-                Literal::Clear if !rebuilt_here && !cannot_equate => Literal::Unknown,
+                Literal::Unknown if none_equated => Literal::Clear,
+                Literal::Clear if !rebuilt_here && !none_equated => Literal::Unknown,
                 literal => literal,
             },
             held: base.map_or(state.violations > 0, |c| c.held),
@@ -1251,8 +1254,10 @@ impl StoreService {
             });
             std::sync::Mutex::new(next)
         });
+        let mut state = base.state.clone();
+        state.literals_clear &= !literal_equality;
         let certificate = Certificate {
-            state: base.state.clone(),
+            state,
             ql: base.ql.clone(),
             equality_closed: base.equality_closed,
             dl: base.dl,
@@ -1982,6 +1987,24 @@ impl StoreService {
         }
         self.marker.store(false, Ordering::Release);
         Ok(())
+    }
+
+    /// Takes back what the marker says of literals, before a commit over `base` that equates two is
+    /// logged: a failure fails the commit. A marker removed because the inferences are to change
+    /// isn't made again; one that couldn't be written after a rebuild can be, and is true then.
+    pub(crate) fn literals_equated(
+        &self,
+        writer: nrese_engine::WriterHeld<'_>,
+        base: &Snapshot,
+    ) -> StoreResult<()> {
+        let marked = self.marker.load(std::sync::atomic::Ordering::Acquire);
+        let record = Certificate::record(base).filter(|c| c.exact && c.state.literals_clear);
+        let Some(record) = record.filter(|_| marked) else {
+            return Ok(());
+        };
+        let mut state = record.state.clone();
+        state.literals_clear = false;
+        self.record_reasoning(writer, &state)
     }
 
     /// Writes the marker for the inferred stack just published with `state`'s record, still
@@ -4507,6 +4530,7 @@ impl StoreService {
         // publication that fails installs nothing, so there is nothing to put back.
         let state = crate::ReasoningState {
             undecided,
+            literals_clear: !closure.literal_equality,
             ..crate::ReasoningState::of_with(
                 rules,
                 self.config.hide_unnamed_classes,
@@ -5695,11 +5719,13 @@ mod marker_tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
-    /// A reopened OWL 2 RL store knows its closure but cannot certify that its rules
-    /// derived no literal equality. A literal read is complete after a rebuild and
-    /// sound-only after a reopen, including after the rules register.
+    /// Spec (docs/spec/reasoning-semantics.md, freshness): a reopened OWL 2 RL store knows from its
+    /// marker that its rules derived no literal equality, once the rules that made the closure
+    /// are registered, and under those alone. A literal read is complete after a rebuild and
+    /// after a reopen. A marker that doesn't say so, as an earlier version wrote it, leaves it
+    /// unknown: the read is sound-only.
     #[test]
-    fn a_marker_read_from_disk_counts_a_literal_equality_as_unknown() {
+    fn a_marker_says_that_no_literals_were_equated_under_its_own_rules() {
         use nrese_reasoner::rulesets::Ruleset;
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data.nt");
@@ -5735,12 +5761,29 @@ mod marker_tests {
         let (rebuilt, reasons) = word(&store);
         assert_eq!(rebuilt, "complete", "the setup, rebuilt: {reasons:?}");
         drop(store);
-        let store = StoreService::new(config).unwrap();
+        let literal = |store: &StoreService| {
+            super::Certificate::of(&store.engine().snapshot()).map(|c| c.literal)
+        };
+        let rules = nrese_reasoner::RuleProgram::builtin(Ruleset::Owl2Rl);
+        let store = StoreService::new(config.clone()).unwrap();
         assert_eq!(
-            super::Certificate::of(&store.engine().snapshot()).map(|c| c.literal),
-            Some(super::Literal::Unknown)
+            literal(&store),
+            Some(super::Literal::Unknown),
+            "no rules yet"
         );
-        store.use_reasoning_rules(Some(Ruleset::Owl2Rl.into()));
+        store.use_reasoning_rules(Some(rules.clone().with_named_keys(true)));
+        assert_eq!(literal(&store), None, "other rules");
+        store.use_reasoning_rules(Some(rules.clone()));
+        let (kept, reasons) = word(&store);
+        assert_eq!(kept, "complete", "after the reopen: {reasons:?}");
+        assert_eq!(literal(&store), Some(super::Literal::Clear));
+        drop(store);
+        let marker = config.data_dir.join(super::REASONING_MARKER);
+        let text = std::fs::read_to_string(&marker).unwrap();
+        assert_eq!(text.matches(" literals-clear\n").count(), 1, "{text}");
+        std::fs::write(&marker, text.replace(" literals-clear", "")).unwrap();
+        let store = StoreService::new(config).unwrap();
+        store.use_reasoning_rules(Some(rules));
         // Certified, so `sound-only` (the closure alone), not `not-certified` or none.
         let (certified, reasons) = word(&store);
         assert_eq!(
