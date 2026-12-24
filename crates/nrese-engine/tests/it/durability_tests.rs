@@ -3,7 +3,7 @@
 //! Crashes are simulated at the file level: the engine is dropped (as a killed process
 //! would leave its files) and the files are then cut or damaged the way a crash would.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -1080,6 +1080,62 @@ fn verify_on_open_refuses_a_damaged_checkpoint() {
         Err(EngineError::Corruption(_)) => {}
         other => panic!("expected corruption, got {other:?}"),
     }
+}
+
+/// Every file under `dir` with its bytes.
+fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut found = BTreeMap::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        match path.is_dir() {
+            true => found.extend(files(&path)),
+            false => drop(found.insert(path.clone(), fs::read(&path).unwrap())),
+        }
+    }
+    found
+}
+
+/// Spec (docs/spec/02-storage-and-transactions.md, recovery): a checkpoint whose header says
+/// another revision than its name is refused as damaged, the file named and nothing in the
+/// directory changed. Here the checkpoint is of revision 10 and the log holds 11 and 12. Taken
+/// at its word, a header that says 14 covers both of those commits, one that says 11 the first.
+#[test]
+fn an_open_refuses_a_checkpoint_of_another_revision_than_its_name_says() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let engine = Engine::open(dir.path(), config()).unwrap();
+        commit_all(&engine, &batches(0..10));
+        engine.checkpoint().unwrap();
+        commit_all(&engine, &batches(10..12));
+    }
+    let name = "checkpoint-00000000000000000010.nck";
+    let checkpoint = dir.path().join(name);
+    let sound = fs::read(&checkpoint).unwrap();
+    assert_eq!(sound[8..16], 10u64.to_le_bytes(), "the header's revision");
+    let mut wrong = Vec::new();
+    for (bit, said) in [(4, 14u64), (1, 11)] {
+        let mut damaged = sound.clone();
+        damaged[8] ^= bit;
+        assert_eq!(damaged[8..16], said.to_le_bytes());
+        fs::write(&checkpoint, damaged).unwrap();
+        let before = files(dir.path());
+        match Engine::open(dir.path(), config()) {
+            Err(EngineError::Corruption(why)) if why.contains(name) => {}
+            Err(other) => wrong.push(format!("{said}: refused with {other}")),
+            Ok(engine) => wrong.push(format!(
+                "{said}: opened at revision {} with {} quads",
+                engine.stats().revision,
+                engine.stats().quads
+            )),
+        }
+        if files(dir.path()) != before {
+            wrong.push(format!("{said}: the open changed the directory"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    fs::write(&checkpoint, sound).unwrap();
+    let engine = Engine::open(dir.path(), config()).unwrap();
+    assert_eq!(engine.stats().revision, 12);
 }
 
 /// A running engine serves what it has checkpointed from the file, as after a restart: no
