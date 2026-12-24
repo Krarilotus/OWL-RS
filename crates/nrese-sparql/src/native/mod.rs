@@ -1591,6 +1591,17 @@ fn bound_variables(pattern: &GraphPattern, out: &mut Vec<Variable>) {
     });
 }
 
+/// `pattern` under its `conditions`: one filter over their balanced conjunction (ADR-0012).
+fn one_filter(pattern: GraphPattern, conditions: Vec<Expression>) -> GraphPattern {
+    match Expression::balanced(conditions, Expression::And) {
+        Some(expr) => GraphPattern::Filter {
+            expr,
+            inner: Box::new(pattern),
+        },
+        None => pattern,
+    }
+}
+
 fn expression_variables(expression: &Expression) -> Vec<Variable> {
     let mut out = Vec::new();
     fn walk(e: &Expression, out: &mut Vec<Variable>) {
