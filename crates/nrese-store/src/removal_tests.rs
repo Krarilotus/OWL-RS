@@ -808,7 +808,8 @@ fn what_still_runs_on_a_removed_repository_makes_no_directory() {
 
 /// Spec (`docs/ops/backups.md`): a restore into a repository's directory comes after the removal of
 /// its name is finished: beside a mark of it, this version's, an earlier one's or an entry that is
-/// none, either way of restoring is refused with the mark's path, and nothing is made. Once the
+/// none, either way of restoring is refused with the mark's path, and nothing is made. Only of this
+/// version's does the refusal say that a start helps, which finishes that removal alone. Once the
 /// mark is gone the restore goes through, and the next start serves what it holds.
 #[test]
 fn a_restore_comes_after_the_removal_of_its_name() {
@@ -846,10 +847,15 @@ fn a_restore_comes_after_the_removal_of_its_name() {
                     wrong.push(format!("{case}: restored"));
                     continue;
                 }
-                Err(error) if !error.to_string().contains(&mark.display().to_string()) => {
-                    wrong.push(format!("{case}: {error}"));
+                Err(error) => {
+                    let said = error.to_string();
+                    let decided = held.is_empty() && mark == mark_path(&root, "films");
+                    if !said.contains(&mark.display().to_string())
+                        || said.contains("start the server once") != decided
+                    {
+                        wrong.push(format!("{case}: {said}"));
+                    }
                 }
-                Err(_) => {}
             }
             let left: Vec<_> = (std::fs::read_dir(&root).unwrap())
                 .map(|entry| entry.unwrap().path())

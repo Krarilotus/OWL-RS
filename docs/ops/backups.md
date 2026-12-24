@@ -18,8 +18,8 @@ its users and every repository, copy the data directory.
 
 <a id="put-back"></a>**Before you put one repository back** into its folder in `repositories/`, from an image
 or from a copy: if this repository was deleted before, start the server once, or, with the server
-stopped, take its `~deleted-<id>` file out of `repositories/` (an earlier version's is called
-`~removed-<id>`).
+stopped, take its `~deleted-<id>` file out of `repositories/`. An earlier version's file,
+`~removed-<id>`, is always the one to take out by hand.
 
 ## Image backups
 

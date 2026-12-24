@@ -364,14 +364,20 @@ fn check_marks(data_dir: &Path) -> StoreResult<()> {
     let (Some(root), Some(id)) = (dir.parent(), name) else {
         return Ok(());
     };
-    let mark = match removal::mark(root, id).map_err(|e| io(e, &removal::mark_path(root, id)))? {
-        Mark::None => return Ok(()),
-        Mark::Decided | Mark::Foreign => removal::mark_path(root, id),
-        Mark::Held => removal::held_path(root, id),
-    };
+    // A start finishes only a removal of this version's.
+    let (mark, once) =
+        match removal::mark(root, id).map_err(|e| io(e, &removal::mark_path(root, id)))? {
+            Mark::None => return Ok(()),
+            Mark::Decided => (
+                removal::mark_path(root, id),
+                "start the server once, so that it finishes the removal, or ",
+            ),
+            Mark::Foreign => (removal::mark_path(root, id), ""),
+            Mark::Held => (removal::held_path(root, id), ""),
+        };
     Err(StoreError::Configuration(format!(
-        "{} is there from a removal of this name: start the server once, so that it finishes the \
-         removal, or move that file out of the folder, and then restore",
+        "{} lies beside the directory to restore into: before the restore, {once}move it out of the \
+         folder with the server stopped",
         mark.display()
     )))
 }
