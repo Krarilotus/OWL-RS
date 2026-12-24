@@ -7444,24 +7444,22 @@ impl<'a> Context<'a> {
             .map(|plan| match plan {
                 Plan::Total { expr, column, .. } => {
                     let key = ((*expr).clone(), solutions.vars[*column].clone());
-                    remembered(&numbers, &since, &key).collect()
+                    let mut maps: Vec<_> = remembered(&numbers, &since, &key).collect();
+                    // Most rows of a chunk ([`Self::group_crossed`]) have their numbers in one
+                    // of several maps: the one with the middle row's is looked in first.
+                    let middle = table.column(*column).get(table.len() / 2);
+                    maps.sort_by_key(|map| !middle.is_some_and(|id| map.contains_key(id)));
+                    maps
                 }
                 _ => Vec::new(),
             })
             .collect();
-        // One map per total, as where no point is open: one lookup per row. A chunk of a
-        // cross product with numbers in several ([`Self::group_crossed`]) looks in each.
-        let states = if layers.iter().all(|maps| maps.len() <= 1) {
-            let known: Vec<Option<&nrese_exec::IdMap<Number>>> =
-                layers.iter().map(|maps| maps.first().copied()).collect();
-            states(&plans, table, group_of, groups, |a, id| {
-                known[a].and_then(|known| known.get(&id))
-            })
-        } else {
-            states(&plans, table, group_of, groups, |a, id| {
-                layers[a].iter().find_map(|known| known.get(&id))
-            })
-        };
+        let first: Vec<Option<&nrese_exec::IdMap<Number>>> =
+            layers.iter().map(|maps| maps.first().copied()).collect();
+        let states = states(&plans, table, group_of, groups, |a, id| {
+            let others = || layers[a].iter().skip(1).find_map(|map| map.get(&id));
+            first[a].and_then(|map| map.get(&id)).or_else(others)
+        });
         let Some(states) = states else {
             return Ok(None);
         };
