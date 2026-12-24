@@ -391,3 +391,51 @@ fn the_reader_accepts_exactly_the_facets_the_theory_reads() {
         assert!(DATA_IRIS.contains(&iri), "{iri} not among the data IRIs");
     }
 }
+
+/// Unequal values in sets of texts that mention more patterns together than one set holds, by
+/// hand:
+/// - `x` in `a|…|g` and `y` in `h|…|m` take "a" and "h".
+/// - Over seven and six spellings of the one text "a" (`a`, `(a)`, `((a))`, …) they have one value
+///   for two: a clash.
+#[test]
+fn unequal_values_past_the_patterns_of_one_set_are_searched() {
+    let mut f = Fixture::new();
+    f.data.iris.insert(6, format!("{XSD}pattern"));
+    let mut any_of = |patterns: Vec<String>| {
+        let each = patterns.iter().map(|pattern| {
+            let pattern = f.literal(pattern, "string");
+            f.r(DataRange::Restriction(f.string, vec![(6, pattern)]))
+        });
+        let each = sorted(each.collect());
+        f.r(DataRange::Or(each))
+    };
+    let letters = |of: &str| of.chars().map(String::from).collect();
+    let spellings = |depths: std::ops::Range<usize>| {
+        let spelt = |n| format!("{}a{}", "(".repeat(n), ")".repeat(n));
+        depths.map(spelt).collect()
+    };
+    let (seven, six) = (any_of(letters("abcdefg")), any_of(letters("hijklm")));
+    let (seven_same, six_same) = (any_of(spellings(0..7)), any_of(spellings(7..13)));
+    let mut ranges = Ranges::from_parts(f.table.clone(), f.data.clone(), HashMap::new());
+    ranges.finish();
+    let sat = Verdict::Sat {
+        approximate: None,
+        limited: None,
+    };
+    for (of, want) in [
+        ([seven, six], &sat),
+        ([seven_same, six_same], &Verdict::Clash(DepSetId::EMPTY)),
+    ] {
+        let mut deps = DepSets::default();
+        let mut theory = DatatypeTheory::default();
+        let path: Vec<DataVar> = of.iter().map(|_| theory.var()).collect();
+        for (&v, &range) in path.iter().zip(&of) {
+            theory.add_range(v, range, true, DepSetId::EMPTY);
+        }
+        for ends in path.windows(2) {
+            theory.add_not_equal(ends[0], ends[1], DepSetId::EMPTY);
+        }
+        let verdict = theory.check_until(&path, &ranges, &mut deps, &|| false);
+        assert_eq!(verdict, *want, "{of:?}");
+    }
+}

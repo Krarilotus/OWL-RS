@@ -76,6 +76,84 @@ fn join_readers(
     Ok(all)
 }
 
+/// The store a query set was measured on (`--then-commits`): as loaded, or as a file's commits
+/// left it.
+pub struct State {
+    pub name: String,
+    commits: usize,
+    /// The statements the commits took away: by how many the visible ones fell, summed over the
+    /// commits. A commit that adds as many as it deletes hides them, so a file deletes in a
+    /// commit of its own. Where the last commit deleted loaded statements and more than one run
+    /// is left, their deletions lie in the index: only a merge with the loaded run, which
+    /// leaves one, drops them.
+    removed: u64,
+    /// Merges of runs during the commits.
+    merges: u64,
+    /// The index's runs, the fewer of those after the commits and after the measurement: 1 is a
+    /// store without a trace of its commits.
+    runs: usize,
+}
+
+impl State {
+    pub fn loaded(store: &StoreService) -> Self {
+        Self {
+            name: "loaded".into(),
+            commits: 0,
+            removed: 0,
+            merges: 0,
+            runs: store.engine_stats().runs,
+        }
+    }
+
+    /// Applies every line of `file`, one SPARQL update each, as a commit. A refused one is an
+    /// error: the state would not be the one named.
+    pub fn after(
+        pipeline: &MutationPipeline,
+        file: &Path,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let store = pipeline.store();
+        let before = store.engine_stats();
+        let (mut commits, mut removed, mut quads) = (0, 0, before.quads);
+        let updates = std::fs::read_to_string(file)?;
+        for update in updates.lines().filter(|l| !l.trim().is_empty()) {
+            pipeline.apply(
+                MutationCommand::Update(SparqlUpdateRequest::new(update.to_owned())),
+                &Requester::all(),
+                &MutationTicket::new(),
+            )?;
+            commits += 1;
+            let now = store.engine_stats().quads;
+            removed += quads.saturating_sub(now);
+            quads = now;
+        }
+        let stats = store.engine_stats();
+        Ok(Self {
+            name: file
+                .file_stem()
+                .ok_or("--then-commits needs a file")?
+                .to_string_lossy()
+                .into_owned(),
+            commits,
+            removed,
+            merges: stats.compactions - before.compactions,
+            runs: stats.runs,
+        })
+    }
+
+    /// The queries ran: a merge meanwhile counts.
+    pub fn measured(&mut self, store: &StoreService) {
+        self.runs = self.runs.min(store.engine_stats().runs);
+    }
+
+    /// A member of the report's `states`.
+    pub fn json(&self) -> String {
+        format!(
+            "\"{}\": {{\"commits\": {}, \"runs\": {}, \"removed\": {}, \"merges\": {}}}",
+            self.name, self.commits, self.runs, self.removed, self.merges
+        )
+    }
+}
+
 /// Applies every line of `file` (one SPARQL update each) as a commit through `pipeline`,
 /// with `readers` threads running `queries` meanwhile. The `commits` section: commit and read
 /// latencies, whether every commit was maintained incrementally (no full rematerialisation

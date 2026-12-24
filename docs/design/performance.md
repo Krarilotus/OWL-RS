@@ -119,24 +119,28 @@ Every operator EXPLAIN reports carries the planner's estimate beside its actual 
 ## 1. Where NRESE stands (host A, batches A and B, 3-5 October 2026)
 
 Ryzen 9 5950X, 31 GiB, Docker; 3 runs, 3 measured repetitions each, cache off and on,
-shuffled order, 300 s per query, 3,600 s per load.
+shuffled order, 300 s per query, 3,600 s per load. NRESE was the version of 3 October 2026.
+The five datasets and materialised LUBM 100 were measured again on 15 and 16 November: NRESE
+had the lowest median on all 69 queries. Both were development versions from before v1.5.0.
 
 - **Queries without reasoning** (five datasets of 1.8 M to 67 M statements, materialised
-  LUBM 1 to 100; QLever, Oxigraph, Virtuoso, Jena, RDF4J): NRESE has the lowest median on
-  all 133 queries that it and at least one other free system answered (repeated executions, cache off). Two examples:
-  - DBpedia core (67 M statements, 13 queries): 148 ms summed, against QLever's 1.5 s;
-  - YAGO tiny (16.5 M, 10 queries): 229 ms, against QLever's 28.8 s.
-- **OWL 2 RL materialisation** against Nemo (the same closure, plus 32 axiomatic triples):
+  LUBM 1 to 100; QLever, Oxigraph, Virtuoso, Jena, RDF4J): NRESE had the lowest median on
+  all 97 queries (repeated executions, cache off). Two examples:
+  - DBpedia core (67 M statements, the 12 queries both answered): 111 ms summed, against
+    QLever's 1.5 s;
+  - YAGO tiny (16.5 M, 10 queries): 230 ms, against QLever's 28.8 s.
+- **OWL 2 RL materialisation** against Nemo (the same closure but for 32 more facts in NRESE's):
   - LUBM 100 (13.4 M asserted, 8.7 M inferred): 6.5 s for load and reasoning, against
-    Nemo's 411 s, and 127 s for nemo-sparq's LUBM-tailored rules;
+    Nemo's 411 s, and 127 s for nemo-sparq's LUBM-tailored rules, which infer 6.5 M;
   - OWL2Bench RL-1 (1.4 M inferred, mostly a symmetric-transitive clique):
     0.9 s, against Nemo's 31 min;
-  - LUBM 1000 (133.6 M asserted, 87.0 M inferred): NRESE is the only system that
-    completed (82 s, 14 of 14 queries). nemo-sparq ran out of memory at 28.6 GiB.
-- **Where others are ahead:** store size and resident memory.
-  - QLever's store is smaller (DBpedia core 2.7 GB against 3.6 GB; materialised LUBM 100
-    251 MB against 536 MB), and it serves with less memory (294 MB against 498 MB).
-  - NRESE's LUBM 1000 materialisation peaked at 21.7 GiB of the 31 GiB machine.
+  - LUBM 1000 (133.6 M asserted, 87.0 M inferred): NRESE completed its 3 runs (82 s, 14 of
+    14 queries). nemo-sparq, the one other free system tried, ran out of memory at 27.9 GiB
+    in its one run.
+- **Where others were ahead:** store size and resident memory.
+  - QLever's store was smaller (DBpedia core 2.6 GiB against 3.5 GiB; materialised LUBM 100
+    251 MiB against 536 MiB), and it served with less memory (294 MiB against 498 MiB).
+  - NRESE's LUBM 1000 materialisation peaked at 21.2 GiB of the 31 GiB machine.
 
 ## 2. Storage and loading
 
@@ -209,8 +213,8 @@ inputs' identities, every sample and the run's limits.
 
 | # | Target | At the start | Goal |
 |---|---|---|---|
-| P1 | Materialisation memory at scale | LUBM 1000 peak 21.7 GiB (about 100 B per final statement) | half, at no more than 10 % more time |
-| P2 | Serving memory and store size | QLever smaller (DBpedia 2.7 against 3.6 GB; LUBM-mat 100 251 against 536 MB); OWL2Bench RL-1 serves at 1.0 GiB on a 16 MiB store | the store within 1.2× of QLever's; serving memory explained and bounded |
+| P1 | Materialisation memory at scale | LUBM 1000 peak 21.2 GiB (about 100 B per final statement) | half, at no more than 10 % more time |
+| P2 | Serving memory and store size | QLever smaller (DBpedia 2.6 against 3.5 GiB; LUBM-mat 100 251 against 536 MiB); OWL2Bench RL-1 serves at 1.0 GiB on a 16 MiB store | the store within 1.2× of QLever's; serving memory explained and bounded |
 | P3 | The DL pipeline outside the engine | ore_ont_1066: 982 ms whole, 258 ms engine; the Horn context core 9× slower than the EL classifier | the pipeline below the engine's time; the context core within 2× of EL |
 | P4 | The heaviest queries | LUBM 1000 q06 1.7 s, q14 1.4 s, q09 0.6 s; OWL2Bench RL-1 q20 0.39 s | each cost explained by a profile; serialisation at memory bandwidth |
 | P5 | Load throughput | 3.3 M quads/s overall at LUBM 1000 | parse and index build each scaling with cores |
@@ -300,7 +304,7 @@ medians), and kept or rejected.
 | 10 Oct | **HNSW adjacency buffer reused per search routine** | 81.2–81.4 % fewer preparation allocations, 44.6–44.7 % less allocation traffic; no latency or peak change | kept |
 | 11 Oct | **Horn context accounting by sampled local capacity** instead of per-message shared reservations (K) | against `0f46563`: 16 threads 790.2 → 841.5 ms (+6.5 %), serial 4921.6 → 5217.4 (+6.0 %), store 1351.7 → 1318.5 (−2.5 %); `dc2114a`'s store 9315.0 ms recovered | kept; the +6 % is open |
 | 11 Oct | **Horn E, I, L, M**: borrowed reservations, batched destinations, successor deltas, activation load before exchange | M +12.78 % against K at 16 threads, store +7.38 % | rejected |
-| 12 Oct | **A filtered vector search that goes first tells the index the joined pattern's share.** `vector_join`'s probe-first route searched the graph without the filter (`accepted: None`), so the beam stayed max(64, k) while 9 of 10 hits were probed away; the candidate route widens it by 1/share. Now the route passes the planner's estimate of the pattern, and the engine widens the beam as for its own filter | Counts (crates/nrese-vector/examples/filtered_recall.rs, 50 queries, k = 10, one kind in ten, uniform vectors): 200,000 x 64 as built 0.504, widened 0.980, candidate-first 1.000, unfiltered at ef 64 0.438 (the data is hard for any HNSW); 20,000 x 64 as built 0.833, widened 0.993. Guard `a_filtered_search_that_goes_first_finds_the_true_nearest` (24,000 x 64, gate 0.95): 0.860 without the change. The case on host B (same data, queries and harness as 2026-10-12-vector-recall-phuoc): recall 0.56 → 0.98, sum of p50s 10.49 ms against the exact scan's 10.37 (correct, not faster on this data) | kept |
+| 12 Oct | **A filtered vector search that goes first tells the index the joined pattern's share.** `vector_join`'s probe-first route searched the graph without the filter (`accepted: None`), so the beam stayed max(64, k) while 9 of 10 hits were probed away; the candidate route widens it by 1/share. Now the route passes the planner's estimate of the pattern, and the engine widens the beam as for its own filter | Counts (crates/nrese-vector/examples/filtered_recall.rs, 50 queries, k = 10, one kind in ten, uniform vectors): 200,000 x 64 as built 0.504, widened 0.980, candidate-first 1.000, unfiltered at ef 64 0.438 (the data is hard for any HNSW); 20,000 x 64 as built 0.833, widened 0.993. Guard `a_filtered_search_that_goes_first_finds_the_true_nearest` (24,000 x 64, gate 0.95): 0.860 without the change. The case on host B (same data, queries and harness as the run records of 12 Oct 2026): recall 0.56 → 0.98, sum of p50s 10.49 ms against the exact scan's 10.37 (correct, not faster on this data) | kept |
 | 12 Oct | **B3a finished: the maintenance policy with three plans, in both store modes** (the 7 Oct work above, carried over the consolidation). `delta::policy` estimates, in facts touched, DRed over the classes a deleted or overdeleted equality touches (2 × their facts × their size), recomputing them (3 × their facts), and rebuilding the state (its stored facts), and takes the cheapest. The store's maintenance offers the rebuild only to a change that inserts nothing (deletions introduce no violations, and the list diagnostics are compared with the cached ground program's); a rebuild stops the delta executor before any work, materialises the state after the change in the commit and applies only the difference to the stack. Found by a new differential test (random commits through `maintain`, each plan forced and the cheapest, both modes, 6 cases × 12 commits a seed): the 7 Oct compact translation of a split was wrong on about a third of 60 seeds wherever a commit splits and merges at once (the delta executor reads the old classes through the expanded view; first the merged class's displaced representative went unreported, then stale copies remained), so over a compact stack every split rebuilds, as before the consolidation, but without running the delta first; and an older G5 bug, 7 of 60 seeds: a merging commit rewrote the displaced representative's asserted statements from the snapshot before the commit, so a statement the same commit deleted came back over the new representative, with what the delta had removed | Counts: the S10 guard's `stop` polls at 20 / 40 / 80 members 2,442 / 10,205 / 38,997 → 8 / 8 / 8 (no delta). Host B, release (x86-64-v3, built on host A from this tree), quiet slot, 3 interleaved runs, the 500-member split beside 5,000 classes of 10: replicated commit 335–372 ms (median 341) against 119–132 ms for the store's rematerialisation (plan rebuild: 1.50 M against 2.25 M to recompute, 750 M by DRed; 249,999 removals); compact 99–101 ms against 256 ms (rebuild; 999 changes to the stack); closures equal to a fresh one. In memory, the recompute plan's delta alone: 223 ms (overdelete 89, rederive 99, consistency 19). Differential: the new test and the delta executor's random tests under each plan, the compact store against replication; 200 seeds each, none failing | kept; target met in compact mode, not in replicated mode (341 against 120 ms; the row below) |
 | 12 Oct | **B3a: where a rebuilding commit goes, and two fixes** (the row above: the replicated commit 341 against 120 ms). A flat profile could not separate the commit from the perf lab's own check (dwarf unwinding failed for user frames), so the rebuild's steps were timed with a scratch build (host A, release, quiet slot, 3 runs). Replicated, 392–403 ms: the policy's estimate 25 ms, materialisation 66–73, reading and sorting the stored stack (1.40 M) 40–43, the difference found by a binary search per fact with the 249,999 removals 168–172, the 1.15 M searches of the insertion pass alone 60, grounding 18. Compact, 111–118 ms: the estimate 52 ms (the class walked through the expanded view), materialisation 33–37. Fixed: the difference by one merge walk over both sorted lists (the searches' 130 ms gone), and no estimate where a split always rebuilds (compact) | host A, 3 interleaved runs each, closures equal to a fresh one: replicated 392–403 → 272–292 ms against the store's rematerialisation 147–160 ms; compact 111–118 → 54–61 ms against a fresh materialisation 49–51 ms (302–318 ms when a stack is replaced). Where the replicated commit's 280 ms go now: the estimate 25, materialisation 68–76, reading and sorting the stored stack 37–42, the walk with the engine's removals 102–112 (the walk itself about 6 ns a fact, from the compact case's 1.2 ms over 197 k: about 15 ms), grounding 17–22, the pipeline 19 | kept; the gap in replicated mode (about 125 ms): the engine removing 249,999 facts one at a time (about 90 ms; bulk removal is the engine's, performance phase), reading the stored stack back (40 ms) and the estimate (25 ms) |
 | 12 Oct | **B3a, the merge gate's A/B**: `v2/b3a` (with the route check on `eq-giant-split`: the 300-member split recomputes, `commits.work.recomputed` 1, `rebuilt` 0) against `refactor/engine-v2` (16c3bfb), the fast suite's 30 maintenance and reasoning cases, A-B-B-A, `fast.py compare` on the pooled passes | host A, two rounds. The first under other agents' load (load average 18–23; compilers, a data unpack, a server load and DL runs outside the quiet slot): 5 cases flagged slower, among them full materialisations B3a doesn't touch (`rl-fed-chain` 2.09×), spread up to 111 %; discarded. The second (spread median 15 %): 0 regressions, every case `same`; peaks within A's own spread between passes except `eq-giant-split` 2,693–2,847 → 336–405 MiB; answers identical in all 8 passes (the one difference the hypertableau's time inside `dlmode-reject-dl`'s rejection message). | kept |

@@ -181,3 +181,72 @@ fn prepared_algebra_runs_ql_once_even_with_warm_probe_caches() {
         assert!(report.is_none());
     }
 }
+
+/// Spec: a value is drawn wherever the query draws one, in what an endpoint is sent too (a call
+/// repeated for more rows would draw anew). The query must make a call its own pattern asks for
+/// without `SILENT`, to an endpoint named or a variable's; a call inside a `SERVICE`'s body is
+/// that endpoint's to make, and a vector search calls none. An OPTIONAL groups a call where the
+/// call isn't its whole right side.
+#[test]
+fn a_service_body_draws_but_its_calls_are_the_endpoints() {
+    let found = |body: &str| {
+        let text = format!("PREFIX e: <urn:e:> SELECT * {{ {body} }}");
+        let query = nrese_sparql_syntax::SparqlParser::new().parse_query(&text);
+        crate::native::sideways::calls(pattern_and_form(&query.unwrap()).0)
+    };
+    let search = "SERVICE <urn:nrese:vector:search> { ?v <urn:nrese:vector:near> \"[1]\" }";
+    for (body, draws, calls_required, grouped_calls) in [
+        ("?s e:p ?o", false, false, false),
+        ("?s e:p ?o BIND(RAND() AS ?r)", true, false, false),
+        (
+            "SERVICE SILENT e:a { ?s e:p ?o BIND(RAND() AS ?r) }",
+            true,
+            false,
+            false,
+        ),
+        (
+            "SERVICE e:a { ?s e:p ?o BIND(RAND() AS ?r) }",
+            true,
+            true,
+            false,
+        ),
+        (
+            "SERVICE e:a { ?s e:p ?o } BIND(RAND() AS ?r)",
+            true,
+            true,
+            false,
+        ),
+        (
+            "SERVICE SILENT e:a { SERVICE e:b { ?s e:p ?o } }",
+            false,
+            false,
+            false,
+        ),
+        ("SERVICE ?a { ?s e:p ?o }", false, true, false),
+        (
+            "?s e:p ?o FILTER EXISTS { SERVICE e:a { ?s e:q ?o } }",
+            false,
+            true,
+            false,
+        ),
+        (
+            "?s e:p ?o OPTIONAL { SERVICE e:a { ?s e:q ?t } }",
+            false,
+            true,
+            false,
+        ),
+        (
+            "?s e:p ?o OPTIONAL { ?s e:r ?u SERVICE SILENT e:a { ?s e:q ?t } }",
+            false,
+            false,
+            true,
+        ),
+        (search, false, false, false),
+    ] {
+        assert_eq!(
+            found(body),
+            (calls_required, grouped_calls, draws),
+            "{body}"
+        );
+    }
+}

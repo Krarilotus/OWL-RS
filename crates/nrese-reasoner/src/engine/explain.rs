@@ -374,7 +374,7 @@ pub struct JustificationAnswer {
 
 /// The justifications of the fact `[s, p, o]` in `snapshot` under `program`: minimal sets
 /// of asserted statements it follows from, computed on its proof graph
-/// ([`crate::explain::proof_graph`], the proof IR of `nrese-owl`). `None` if it
+/// (`explain::proof_graph`, the proof IR of `nrese-owl`). `None` if it
 /// doesn't hold. `readable` as for [`explain_fact`].
 pub fn justify_fact(
     program: &Program,

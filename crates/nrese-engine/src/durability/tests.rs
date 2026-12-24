@@ -1858,6 +1858,7 @@ fn store_directories_are_made_through_the_placement_owner() {
         "nrese-engine/src/durability/checkpoint.rs",
         "nrese-store/src/image_backup.rs",
         "nrese-store/src/catalog.rs",
+        "nrese-store/src/removal.rs",
         "nrese-store/src/metadata.rs",
         "nrese-server/src/replication.rs",
         "nrese-server/src/http/admin_dataset.rs",
@@ -1866,9 +1867,6 @@ fn store_directories_are_made_through_the_placement_owner() {
         "nrese-store/src/quarantine.rs",
         "nrese-store/src/service.rs",
     ];
-    // A rename recovery doesn't read: the catalogue moves a removed repository aside to delete
-    // it (a lost move leaves it to its tombstone, which is synced).
-    let exempt = ["std::fs::rename(&dir, &trash)"];
     let mut found = Vec::new();
     for file in files {
         let text = std::fs::read_to_string(crates.join(file)).unwrap();
@@ -1894,7 +1892,7 @@ fn store_directories_are_made_through_the_placement_owner() {
                 && !["tmp", "temporary", "staged", "partial", "placing"]
                     .iter()
                     .any(|temporary| line.contains(temporary));
-            if (makes || writes) && !exempt.iter().any(|exempt| line.contains(exempt)) {
+            if makes || writes {
                 found.push(format!("{file}:{}: {}", n + 1, line.trim()));
             }
         }
@@ -2306,6 +2304,87 @@ fn a_failed_commit_never_publishes_its_asserted_identity() {
                 .filter(|(_, identity)| *identity == reserved)
                 .map(|(at, _)| format!("{step}: {at} has the failed commit's identity")),
         );
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec: an open whose log has a record that deletes more statements than its stack holds is
+/// refused as corruption, not a panic: it names the revision and the ways out, and leaves the
+/// log as it is. A restore up to the revision before that record, the way out it names, opens
+/// there. For an inferred deletion with no inference held, and three stated deletions with two
+/// statements. Guard: a log whose last record deletes all there is opens, empty.
+#[test]
+fn a_logged_record_deleting_more_than_there_is_refuses_the_open() {
+    let mut wrong = Vec::new();
+    for row in ["inferred", "stated"] {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(dir.path(), config()).unwrap();
+        commit(&engine, 1).unwrap();
+        commit(&engine, 2).unwrap();
+        drop(engine);
+        let (_, path) = super::wal::list_segments(&super::wal::wal_dir(dir.path()))
+            .unwrap()
+            .remove(0);
+        // Revision 3, of the entries revision 2 has: none of what it deletes is held.
+        let mut record = super::wal::read_segment(&path).unwrap().records.remove(1);
+        let held = std::mem::take(&mut record.inserts)[0];
+        record.revision = 3;
+        record.dictionary_start += record.keys.len() as u64;
+        record.keys.clear();
+        let [s, p, o] = [held.subject, held.predicate, held.object];
+        match row {
+            "inferred" => record.inferred_deletes.push(held.into()),
+            _ => record.deletes.extend(
+                [[p, p, s], [o, p, s], [o, p, p]]
+                    .map(|[s, p, o]| crate::EncodedQuad::new(s, p, o, held.graph)),
+            ),
+        }
+        let mut log = std::fs::read(&path).unwrap();
+        super::codec::encode_record(&record, &mut log).unwrap();
+        std::fs::write(&path, &log).unwrap();
+        let open = |config: EngineConfig| {
+            catch_unwind(AssertUnwindSafe(|| Engine::open(dir.path(), config)))
+                .map_err(|panic| panic_text(panic.as_ref()))
+        };
+        match open(config()) {
+            Ok(Err(EngineError::Corruption(why)))
+                if ["record 3 ", "empty data directory", "--until-revision 2"]
+                    .iter()
+                    .all(|part| why.contains(part)) => {}
+            Ok(Ok(engine)) => wrong.push(format!("{row}: opens at {}", engine.stats().revision)),
+            Ok(Err(error)) => wrong.push(format!("{row}: {error}")),
+            Err(panic) => wrong.push(format!("{row}: panicked: {panic}")),
+        }
+        if std::fs::read(&path).unwrap() != log {
+            wrong.push(format!("{row}: the log isn't as it was"));
+        }
+        let mut until = config();
+        until.durability.recover_until = Some(2);
+        match open(until) {
+            Ok(Ok(engine))
+                if engine.stats().revision == 2
+                    && contents(&engine) == HashSet::from([quad(1), quad(2)]) => {}
+            Ok(Ok(engine)) => wrong.push(format!(
+                "{row}, restored: {}, {:?}",
+                engine.stats().revision,
+                contents(&engine)
+            )),
+            Ok(Err(error)) => wrong.push(format!("{row}, restored: {error}")),
+            Err(panic) => wrong.push(format!("{row}, restored: panicked: {panic}")),
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(dir.path(), config()).unwrap();
+    commit(&engine, 1).unwrap();
+    commit(&engine, 2).unwrap();
+    let mut tx = engine.transaction();
+    assert!(tx.remove(quad(1).as_ref()) && tx.remove(quad(2).as_ref()));
+    tx.commit().unwrap();
+    drop(engine);
+    let engine = Engine::open(dir.path(), config()).unwrap();
+    let after = (engine.stats().revision, contents(&engine).len());
+    if after != (3, 0) {
+        wrong.push(format!("all deleted: {after:?}"));
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
