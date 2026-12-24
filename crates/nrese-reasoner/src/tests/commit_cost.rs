@@ -379,8 +379,11 @@ fn edges_deleted_and_inserted_at_once_keep_a_transitive_property_closed() {
 /// The same under OWL 2 RL where the commit changes the property's declaration too: `ex:p` is
 /// declared transitive itself, through a class below `owl:TransitiveProperty`, both ways or
 /// not at all, before the commit and after it, each drawn. So a commit takes the declaration
-/// away, gives it, or takes away one way while the other gives it back, always beside a
-/// deleted and an inserted edge; half the deleted edges come back through the other property.
+/// away, gives it, takes it away while the class gives it back, or leaves it, always beside a
+/// deleted and an inserted edge; many deleted edges are inserted again as the other property's.
+///
+/// A quarter of the cases are led to the third: the declaration comes back in the first round,
+/// and the edge that closes a new pair, from a node that lost none, only in the second.
 #[test]
 fn a_declaration_lost_or_given_beside_changed_edges_keeps_a_transitive_property_closed() {
     const WAYS: [&str; 2] = ["ex:p rdf:type owl:TransitiveProperty", "ex:p rdf:type ex:S"];
@@ -399,21 +402,31 @@ fn a_declaration_lost_or_given_beside_changed_edges_keeps_a_transitive_property_
             .collect();
         deleted.sort();
         deleted.dedup();
+        let regains = next(4) == 0;
         let mut inserted = vec![edge(&mut next)];
         while edges.contains(&inserted[0]) {
             inserted[0] = edge(&mut next);
+        }
+        if regains {
+            // From a node with no other edge to the start of a deleted one.
+            let start = deleted[0].split(' ').next().unwrap();
+            inserted[0] = format!("ex:n6 ex:p {start}");
         }
         for gone in &deleted {
             let other = match gone.contains(" ex:p ") {
                 true => gone.replace(" ex:p ", " ex:q "),
                 false => gone.replace(" ex:q ", " ex:p "),
             };
-            if next(2) == 0 && !edges.contains(&other) && !inserted.contains(&other) {
+            let again = regains || next(2) == 0;
+            if again && !edges.contains(&other) && !inserted.contains(&other) {
                 inserted.push(other);
             }
         }
         // Which ways declare it, by bit.
-        let (before, after) = (next(4), next(4));
+        let (before, after) = match regains {
+            true => (3, 2),
+            false => (next(4), next(4)),
+        };
         for (bit, way) in WAYS.into_iter().enumerate() {
             let [was, is] = [before, after].map(|ways| ways & (1 << bit) != 0);
             if was {
@@ -427,7 +440,7 @@ fn a_declaration_lost_or_given_beside_changed_edges_keeps_a_transitive_property_
         }
         lost += usize::from(before != 0 && after == 0);
         given += usize::from(before == 0 && after != 0);
-        regained += usize::from(before & !after != 0 && after != 0);
+        regained += usize::from(before & 1 != 0 && after == 2);
         edges.push("ex:S rdfs:subClassOf owl:TransitiveProperty".to_owned());
         edges.push("ex:q rdfs:subPropertyOf ex:p".to_owned());
         let mut vocabulary = LocalVocabulary::default();
