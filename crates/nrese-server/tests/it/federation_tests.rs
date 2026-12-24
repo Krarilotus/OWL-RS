@@ -199,6 +199,8 @@ async fn a_failed_service_call_is_told_by_whose_fault_it_is()
     };
     let row = r#"{"o":{"type":"literal","value":"1"}}"#;
     let two = format!(r#"{{"head":{{"vars":["o"]}},"results":{{"bindings":[{row},{row}]}}}}"#);
+    // The second row, past the one allowed, holds no term.
+    let bad = two.replace(&format!(",{row}"), r#",{"o":7}"#);
     let held = HeldEndpoint::bind().await?;
     let broken = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\nno size\r\n".to_vec();
     let begun = canned(b"HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\n{".to_vec())?;
@@ -239,6 +241,12 @@ async fn a_failed_service_call_is_told_by_whose_fault_it_is()
             502,
         ),
         ("a boolean", answering("200 OK", boolean)?, hour(), 502),
+        (
+            "a row that breaks off",
+            answering("200 OK", &bad)?,
+            hour(),
+            502,
+        ),
         ("no answer", held.url().to_owned(), short(), 504),
         ("half an answer", begun, short(), 504),
         (
@@ -253,10 +261,10 @@ async fn a_failed_service_call_is_told_by_whose_fault_it_is()
     let mut wrong = Vec::new();
     for (what, endpoint, federation, expected) in cases {
         let app = app_calling(federation, PolicyConfig::default())?;
-        let kind = match expected {
-            502 => "problems/bad-gateway\"",
-            504 => "problems/gateway-timeout\"",
-            _ => "problems/bad-request\"",
+        let (kind, setting) = match expected {
+            502 => ("problems/bad-gateway\"", ""),
+            504 => ("problems/gateway-timeout\"", "(federation.timeout)"),
+            _ => ("problems/bad-request\"", ""),
         };
         let ask = async |service: &str| {
             let text = format!("SELECT * WHERE {{ {service} <{endpoint}> {{ ?s ?p ?o }} }}");
@@ -272,7 +280,8 @@ async fn a_failed_service_call_is_told_by_whose_fault_it_is()
         };
         let (status, told) = ask("SERVICE").await;
         let (silent, _) = ask("SERVICE SILENT").await;
-        let named = told.contains(&format!("SERVICE <{endpoint}>")) && told.contains(kind);
+        let call = format!("SERVICE <{endpoint}>");
+        let named = told.contains(&call) && told.contains(kind) && told.contains(setting);
         if status.as_u16() != expected || !named || silent != StatusCode::OK {
             wrong.push((what, status, told, silent));
         }
