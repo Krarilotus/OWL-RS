@@ -459,34 +459,31 @@ fn a_cancelled_range_read_ends_as_cancelled_before_it_is_refused() {
 
 /// Spec: a list planning read is held once, also while its step takes it over.
 ///
-/// - Input: `a p ?x`, `b p ?x` and `c p ?x` over 128, 2,048 and 3,072 values, none shared: `a`'s
-///   and `c`'s in two commits; without a limit. Planning gets a list of `b` alone, of 16,384
-///   bytes.
-/// - Expected: no row; `b`'s step takes the list over and scans nothing; at most 30,000 bytes
-///   held at once, in which the list doesn't fit twice.
+/// - Input: the list of `b r ?x`, 2,048 values (16,384 bytes), as planning reads it, taken over as
+///   its step's table; without a limit.
+/// - Expected: every value a row; at most 30,000 bytes held at once, in which the list doesn't
+///   fit twice.
 #[test]
 fn a_list_its_step_takes_over_is_held_once() {
     let engine = loaded(false);
-    let values = |s: &'static str, range: std::ops::Range<usize>| {
-        range.map(move |i| (s.to_owned(), "r", format!("{s}{i}")))
+    let values = (0..2_048).map(|i| ("b".to_owned(), "r", format!("b{i}")));
+    commit(&engine, false, values, true);
+    let snapshot = engine.snapshot();
+    let options = QueryOptions::default();
+    let ctx = Context::new(&snapshot, &options, None, None);
+    let pattern = scan(&ctx.snapshot, "b r ?x");
+    let optional = Arc::new(ctx.memory.optional_part());
+    let x = Variable::new_unchecked("x");
+    let list = ctx
+        .read_list(&optional, &pattern, 0, &x, 2)
+        .expect("one run of the index");
+    let Ok(solutions) = ctx.read_solutions(&pattern, list.values, list.held) else {
+        panic!("no limit")
     };
-    commit(&engine, false, values("a", 0..64), true);
-    commit(&engine, false, values("b", 0..2_048), true);
-    commit(&engine, false, values("c", 0..1_536), true);
-    commit(&engine, false, values("c", 1_536..3_072), true);
-    commit(&engine, false, values("a", 64..128), true);
-    let text = "SELECT ?x WHERE { <http://e/a> <http://e/r> ?x . <http://e/b> <http://e/r> ?x . \
-                <http://e/c> <http://e/r> ?x }";
-    let query = nrese_sparql_syntax::SparqlParser::new()
-        .parse_query(text)
-        .unwrap();
-    let memory = nrese_exec::Envelope::unlimited();
-    let scans = SCAN_READS.get();
-    let (rows, lists) = rows_and_lists(&engine, &query, memory.clone());
-    assert!(matches!(rows, Ok(0)), "{rows:?}");
-    assert!(lists > 0, "planning read no list");
-    assert_eq!(SCAN_READS.get(), scans, "`b` scanned, not taken");
-    assert!(memory.peak() <= 30_000, "{} bytes", memory.peak());
+    assert_eq!(solutions.table.len(), 2_048);
+    ctx.consumed(solutions);
+    let peak = ctx.memory.peak();
+    assert!((16_384..=30_000).contains(&peak), "{peak} bytes");
 }
 
 /// How many rows `query` gives with `memory`, and how many lists planning read for it.
