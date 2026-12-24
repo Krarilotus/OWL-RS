@@ -261,11 +261,11 @@ lint() {
 # Tests of `all` crates, with the slow binaries of `fast_only` left out. Python's output is
 # read without carriage returns: Windows writes them, and cargo rejects names with them.
 # The quick tier's options, named first: `--in TARGET
-# FILTER`, the tests of their test binary TARGET whose names hold FILTER; `--empty pass|fail`, what
-# a run that selects no test is, the same under nextest (--no-tests) and cargo test.
+# FILTER`, the tests of their test binary TARGET whose names hold FILTER. A run of no test
+# fails, but with `--empty none-there` where the crates hold none, and with `--empty pass` under nextest.
 run_tests() {
   local -a all=() fast_only=()
-  local into=all arg target="" name="" empty=""
+  local into=all arg target="" name="" empty="" none=""
   while :; do
     case ${1:-} in
       --in) target=$2 name=$3; shift 3 ;;
@@ -278,6 +278,7 @@ run_tests() {
     if [ $into = all ]; then all+=("$arg"); else fast_only+=("$arg"); fi
   done
   [ ${#all[@]} -eq 0 ] && return 0
+  [ "$empty" != none-there ] || none=none-there empty=pass
   if nextest; then
     local filter=""
     [ ${#fast_only[@]} -gt 0 ] && filter=$(python scripts/lib/test-targets.py exclude "${fast_only[@]}" | tr -d '\r')
@@ -287,7 +288,7 @@ run_tests() {
       filter="($(IFS='|'; echo "${binaries[*]}")) & test($name)"
     fi
     # shellcheck disable=SC2046
-    "$guarded" nextest run --locked --no-fail-fast ${empty:+--no-tests=$empty} $(package_args "${all[@]}") \
+    NRESE_NO_TESTS=$none "$guarded" nextest run --locked --no-fail-fast ${empty:+--no-tests=$empty} $(package_args "${all[@]}") \
       ${filter:+-E "$filter"}
   else
     local code=0 line
@@ -295,15 +296,15 @@ run_tests() {
     for arg in "${fast_only[@]}"; do fast[$arg]=1; done
     for arg in "${all[@]}"; do
       if [ -n "$target" ]; then
-        cargo_test "$empty" --locked --no-fail-fast -p "$arg" --test "$target" -- "$name" || code=$?
+        "$guarded" test --locked --no-fail-fast -p "$arg" --test "$target" -- "$name" || code=$?
       elif [ -n "${fast[$arg]:-}" ]; then
         line=$(python scripts/lib/test-targets.py fast "$arg") || return 2
         line=$(printf '%s' "$line" | tr -d '\r')
         [ -n "$line" ] || continue
         # shellcheck disable=SC2086
-        "$guarded" test --locked --no-fail-fast $line || code=$?
+        NRESE_NO_TESTS=$none "$guarded" test --locked --no-fail-fast $line || code=$?
       else
-        "$guarded" test --locked --no-fail-fast -p "$arg" --lib --bins --tests || code=$?
+        NRESE_NO_TESTS=$none "$guarded" test --locked --no-fail-fast -p "$arg" --lib --bins --tests || code=$?
       fi
     done
     return $code
@@ -453,18 +454,6 @@ receipt() {
     python scripts/lib/nightly-receipt.py "$receipts" "$@"
 }
 
-# EMPTY ARGS...: cargo test ARGS; with EMPTY fail, a run in which no test ran fails (4, as nextest's).
-cargo_test() {
-  local empty=$1 out code=0
-  shift
-  [ "$empty" = fail ] || { "$guarded" test "$@"; return; }
-  out=$("$guarded" test "$@" 2>&1) || code=$?
-  printf '%s\n' "$out"
-  [ $code -ne 0 ] || grep -qE '^test result: [A-Za-z]+\. [1-9]' <<< "$out" \
-    || { echo "no test ran: cargo test $*" >&2; code=4; }
-  return $code
-}
-
 # The random tests of the given crates (scripts/lib/fuzz-targets.txt) with a few more seeds
 # than the one they run with otherwise: COUNT of them (push 3; quick 1, the first of push's), drawn
 # from the commit, so each push tries new ones and a failure replays (NRESE_FUZZ_SEED=<seed>). The
@@ -512,7 +501,7 @@ listed_targets() {
   local what=$1 list=$2 copy=$3 seeds=$4
   shift 4
   local -a crates=() targets=() filters=() exprs=()
-  local crate target filter memory seed binary code=0 expr out i how lines inventory ran
+  local crate target filter memory seed binary code=0 expr out i how lines inventory
   lines=$(python scripts/lib/target_list.py lines "$copy" "$@") || { echo "$what: the list $list is refused" >&2; return 2; }
   # The parser's checked output, read here in the shell, then an end mark no list line can be: a read that
   # failed (the loop ends early, or never starts) never reaches the mark, and the step fails having run
@@ -560,6 +549,7 @@ listed_targets() {
         printf '%s\n' "$out" | grep -E '^ +FAIL|panicked at' -A1 | grep -v '^--' | sort -u | head -20
         code=1
       fi
+      printf '%s\n' "$out" | sed -n "s/^TESTS RUN:/$how&/p"
       continue
     fi
     for i in "${!crates[@]}"; do
@@ -567,18 +557,10 @@ listed_targets() {
       [ "${targets[i]}" = lib ] && kind=(--lib)
       # shellcheck disable=SC2086
       if ! out=$(env "${with[@]}" "$guarded" test --locked -q -p "${crates[i]}" "${kind[@]}" -- ${filters[i]} 2>&1); then
-        echo "$what fail: ${how}cargo test -p ${crates[i]} ${kind[*]} -- ${filters[i]}"
-        code=1
-        continue
-      fi
-      # libtest's count of the tests it ran (passed and failed; an ignored one didn't run). Only a count
-      # that was read and is above zero passes: a count that couldn't be read fails as none.
-      ran=$(printf '%s\n' "$out" | sed -n 's/^test result: [a-zA-Z]*\. \([0-9]*\) passed; \([0-9]*\) failed.*/\1 \2/p' \
-        | awk '{ n += $1 + $2 } END { print n + 0 }') || ran=""
-      if ! [[ "$ran" =~ ^[0-9]+$ ]] || [ "$ran" -eq 0 ]; then
-        echo "$what fail: ${list}: ${crates[i]}:${targets[i]}:${filters[i]} ran no test, or its count couldn't be read (${how}none listed, or each ignored or left out of the build)"
+        echo "$what fail: ${list}: ${crates[i]}:${targets[i]}:${filters[i]}: ${how}cargo test -p ${crates[i]} ${kind[*]} -- ${filters[i]}"
         code=1
       fi
+      printf '%s\n' "$out" | sed -n "s/^TESTS RUN:/$how&/p"
     done
   done
   return $code
@@ -1121,7 +1103,7 @@ case "$mode" in
       # which checks every target of theirs.
       step clippy lint "${changed[@]}"
       w3c_data
-      step test run_tests "${changed[@]}" "${dependents[@]}" -- "${dependents[@]}"
+      step test run_tests --empty none-there "${changed[@]}" "${dependents[@]}" -- "${dependents[@]}"
       step seeds run_seeds 3 "${changed[@]}"
       step locks bash scripts/check-locks.sh
       step features bash scripts/check-features.sh
@@ -1151,11 +1133,11 @@ case "$mode" in
     echo "=== changed: ${changed[*]:-none}"
     step fmt cargo fmt --all --check
     step "message strings" message_strings
-    # A crate without tests passes that step (nothing selected); a build or test failure fails it.
+    # Changed crates that hold no test pass that step; a build or test failure fails it.
     if [ ${#changed[@]} -gt 0 ]; then
       step clippy "$guarded" clippy --locked --workspace --all-targets
       w3c_data
-      step test run_tests --empty pass "${changed[@]}"
+      step test run_tests --empty none-there "${changed[@]}"
     fi
     # The committed generated views against the code that generates them (nrese-server's
     # generated_views_tests.rs): always, as a changed document can drift as well as the code; and
