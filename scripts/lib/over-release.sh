@@ -3,7 +3,7 @@
 # compiled over the crates of the release that benches/count/night.toml names, checked and not built, as
 # benches/count/night-job.sh builds them. Without it only a count finds that one no longer fits the release's
 # crates (24 Dec 2026). check.sh runs it, in push and quick, where one of the programs changed. Both are tried.
-# The runner's own tests and lints are its count's (benches/count/job-parts.sh).
+# The runner's own tests and lints, and whether its features are the server's, are its count's (benches/count/job-parts.sh).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 root=$PWD lab=crates/nrese-store/examples/perf_lab
