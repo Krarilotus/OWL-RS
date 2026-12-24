@@ -832,6 +832,164 @@ fn background_checkpoints_bound_the_wal() {
     assert_eq!(contents(&engine), states[199]);
 }
 
+/// What the engine says a restart would replay.
+fn logged(engine: &Engine) -> u64 {
+    engine.stats().wal_bytes_since_checkpoint
+}
+
+/// [`config`] with log files of about `bytes`.
+fn with_segments_of(bytes: u64) -> EngineConfig {
+    EngineConfig {
+        durability: DurabilityConfig {
+            wal_segment_bytes: bytes,
+            ..config().durability
+        },
+        ..config()
+    }
+}
+
+/// Spec (`DurabilityConfig::checkpoint_after_wal_bytes`): a checkpoint is due once the log has grown
+/// by the limit since the last one, whatever starts lie between, and a commit brings it, no open. Two
+/// starts log more than half of the limit each, and less than all: the second's commit brings the
+/// checkpoint, and the start after that has nothing to replay. A start whose log is at its limit
+/// already gets one with its first commit.
+#[test]
+fn a_checkpoint_comes_once_two_starts_have_logged_the_limit() {
+    let commit = |engine: &Engine, first: u64| {
+        let labels = (first..first + 20).map(label).collect();
+        commit_all(engine, &[(labels, Vec::new())]);
+    };
+    // A start with this limit, and its commit: the log and the checkpoints after each.
+    let start = |dir: &Path, limit: u64, first: Option<u64>| {
+        let config = EngineConfig {
+            background_maintenance: true,
+            durability: DurabilityConfig {
+                checkpoint_after_wal_bytes: limit,
+                ..config().durability
+            },
+            ..config()
+        };
+        let engine = Engine::open(dir, config).unwrap();
+        let now = || {
+            engine.settle().unwrap();
+            (logged(&engine), engine.stats().checkpoints)
+        };
+        let opened = now();
+        let committed = first.map(|first| {
+            commit(&engine, first);
+            now()
+        });
+        (opened, committed)
+    };
+    let sizes = tempfile::tempdir().unwrap();
+    let engine = Engine::open(sizes.path(), config()).unwrap();
+    commit(&engine, 100);
+    let one = logged(&engine);
+    commit(&engine, 200);
+    let both = logged(&engine);
+    drop(engine);
+    let limit = (one + both) / 2;
+    assert!(one > limit / 2 && both - one > limit / 2 && one < limit);
+
+    let dir = tempfile::tempdir().unwrap();
+    let seen = [Some(100), Some(200), None].map(|first| start(dir.path(), limit, first));
+    let expected = [
+        ((0, 0), Some((one, 0))),
+        ((one, 0), Some((0, 1))),
+        ((0, 0), None),
+    ];
+    assert_eq!(seen, expected);
+
+    let at_the_limit = start(sizes.path(), both, Some(300));
+    assert_eq!(at_the_limit, ((both, 0), Some((0, 1))), "at the limit");
+}
+
+/// Spec (`EngineStats::wal_bytes_since_checkpoint`): after a start it is what it was before the close,
+/// the records after the checkpoint, over several log files. Files the checkpoint covers, which a
+/// release that failed leaves, don't count.
+#[test]
+fn after_a_start_the_log_counts_as_before_the_close() {
+    let [dir, aside] = [(); 2].map(|()| tempfile::tempdir().unwrap());
+    let engine = Engine::open(dir.path(), with_segments_of(512)).unwrap();
+    commit_all(&engine, &batches(0..30));
+    copy_dir(&dir.path().join("wal"), aside.path());
+    engine.checkpoint().unwrap();
+    assert_eq!(logged(&engine), 0);
+    commit_all(&engine, &batches(30..60));
+    assert!(segments(dir.path()).len() > 2, "several log files");
+    let before = logged(&engine);
+    drop(engine);
+    for start in 0..2 {
+        let engine = Engine::open(dir.path(), with_segments_of(512)).unwrap();
+        assert_eq!(logged(&engine), before, "start {start}");
+    }
+    let kept = segments(dir.path()).len();
+    for file in fs::read_dir(aside.path()).unwrap() {
+        let file = file.unwrap();
+        let target = dir.path().join("wal").join(file.file_name());
+        if !target.exists() {
+            fs::copy(file.path(), target).unwrap();
+        }
+    }
+    assert!(segments(dir.path()).len() > kept, "covered files are back");
+    let engine = Engine::open(dir.path(), with_segments_of(512)).unwrap();
+    assert_eq!(logged(&engine), before, "beside covered files");
+}
+
+/// Spec: of a log file that starts before the checkpoint and goes on after it, as beside a restored
+/// image, only the records after it count.
+#[test]
+fn records_the_checkpoint_covers_do_not_count_after_a_start() {
+    for bytes in [512, 1 << 20] {
+        let [dir, image] = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let engine = Engine::open(dir.path(), with_segments_of(bytes)).unwrap();
+        commit_all(&engine, &batches(0..15));
+        let covered = logged(&engine);
+        let file = engine.write_image(image.path()).unwrap().path;
+        commit_all(&engine, &batches(15..30));
+        let all = logged(&engine);
+        drop(engine);
+        fs::copy(&file, dir.path().join(file.file_name().unwrap())).unwrap();
+        let engine = Engine::open(dir.path(), with_segments_of(bytes)).unwrap();
+        assert_eq!(engine.stats().revision, 30);
+        assert_eq!(logged(&engine), all - covered, "files of {bytes} bytes");
+    }
+}
+
+/// Spec: a torn tail and what a restore to an earlier revision leaves out are cut from the log, and
+/// don't count.
+#[test]
+fn what_an_open_cuts_from_the_log_does_not_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(dir.path(), with_segments_of(512)).unwrap();
+    let after: Vec<u64> = (0..20)
+        .map(|n| {
+            commit_all(&engine, &batches(n..n + 1));
+            logged(&engine)
+        })
+        .collect();
+    drop(engine);
+    let [torn, restored] = [(); 2].map(|()| tempfile::tempdir().unwrap());
+    for copy in [&torn, &restored] {
+        copy_dir(dir.path(), copy.path());
+    }
+
+    let newest = segments(torn.path()).pop().unwrap();
+    let file = fs::OpenOptions::new().write(true).open(&newest).unwrap();
+    file.set_len(file.metadata().unwrap().len() - 3).unwrap();
+    drop(file);
+    let engine = Engine::open(torn.path(), with_segments_of(512)).unwrap();
+    assert_eq!((engine.stats().revision, logged(&engine)), (19, after[18]));
+
+    for until in [12, 7] {
+        let mut config = with_segments_of(512);
+        config.durability.recover_until = Some(until);
+        let engine = Engine::open(restored.path(), config).unwrap();
+        let counted = after[until as usize - 1];
+        assert_eq!((engine.stats().revision, logged(&engine)), (until, counted));
+    }
+}
+
 fn copy_dir(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
     for entry in fs::read_dir(from).unwrap() {
