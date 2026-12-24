@@ -68,7 +68,8 @@ home=$cache tag=gate other=$cache/quick other_tag=quick lane=
 [ "$mode" = quick ] && home=$cache/quick tag=quick other=$cache other_tag=gate
 mkdir -p "$home"
 # Whether the disk has room for quick-2/: 40 GB for its build, less what this release's holds already, and what the host
-# keeps free: its owner's number in the cache's keep-free-gb, at least the 20 that builds leave (cargo-guarded.sh). A file
+# keeps free: its owner's number in the cache's keep-free-gb, in GiB of what `df` calls available (not the fleet's
+# disk_free_gb, which counts the file system's reserve), at least the 20 that builds leave (cargo-guarded.sh). A file
 # there that holds no number: no room.
 second_fits() {
   local free held keep=20
