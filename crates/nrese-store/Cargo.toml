@@ -62,5 +62,10 @@ tempfile = { workspace = true }
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 rustix = { version = "1.1", features = ["process"] }
 
+# Its tests run with the crate's: cargo builds an example's only where the manifest says so, and no gate ran them.
+[[example]]
+name = "perf_lab"
+test = true
+
 [lints]
 workspace = true
