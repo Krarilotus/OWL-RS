@@ -166,3 +166,29 @@ fn groups_joined_to_each_other_become_one_basic_graph_pattern() {
     let ordered = "SELECT * WHERE { { SELECT ?x WHERE { ?x <urn:k> ?y } ORDER BY ?y LIMIT 2 } ?x <urn:a> ?a }";
     assert_eq!(super::rewrite(&pattern(ordered)), pattern(ordered));
 }
+
+/// Spec: triples that share no variable and no blank node are not put into one basic graph pattern,
+/// their cross product, where a path links them. A variable and a blank node of one name are two.
+#[test]
+fn a_variable_and_a_blank_node_of_one_name_share_nothing() {
+    use nrese_sparql_syntax::algebra::GraphPattern;
+    for (name, expected) in [("_:x", vec![1, 1]), ("?x", vec![2])] {
+        let text =
+            format!("SELECT * WHERE {{ ?a <urn:q> ?x . {name} <urn:r> ?c . ?x <urn:p>+ ?c }}");
+        let Query::Select { pattern, .. } = SparqlParser::new().parse_query(&text).unwrap() else {
+            unreachable!("selects")
+        };
+        assert!(
+            pattern.to_string().contains(&format!("{name} <urn:r>")),
+            "the name is kept: {pattern}"
+        );
+        let GraphPattern::Join { inputs } = super::rewrite(&pattern) else {
+            unreachable!("a join: {text}")
+        };
+        let triples = inputs.iter().filter_map(|input| match input {
+            GraphPattern::Bgp { patterns } => Some(patterns.len()),
+            _ => None,
+        });
+        assert_eq!(triples.collect::<Vec<_>>(), expected, "{text}");
+    }
+}

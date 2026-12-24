@@ -62,7 +62,8 @@ fn a_query_no_rewrite_can_change_runs_no_pass() {
 }
 
 /// Spec: every pass copies the whole pattern, for a cached query too. A join takes one of them where
-/// nothing is grouped over it, and a second one, which may group its parts early, where a group is.
+/// nothing is grouped by a key over it, and a second one, which may group its parts early, where a
+/// group with a key is.
 #[test]
 fn a_join_takes_one_pass_and_a_group_over_it_two() {
     let engine = engine();
@@ -74,6 +75,7 @@ fn a_join_takes_one_pass_and_a_group_over_it_two() {
             format!("SELECT * WHERE {{ ?a <http://e/r> ?d OPTIONAL {{ {join} }} }}"),
             1,
         ),
+        (format!("SELECT (COUNT(*) AS ?n) WHERE {{ {join} }}"), 1),
         (
             format!("SELECT ?c (COUNT(*) AS ?n) WHERE {{ {join} }} GROUP BY ?c"),
             2,
