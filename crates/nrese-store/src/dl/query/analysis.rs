@@ -678,13 +678,10 @@ pub(super) fn typed_constant(query: &Query) -> Option<String> {
 /// zero steps, whose ends are every term of the graph). The store compares terms, the regime
 /// values. Every compared end counts for equality and restricted reads. Only where two values
 /// can meet does it carry predicates: at two places that can hold a literal (an object, a path's
-/// end, the subject of a text search), or at one that is bound, returned under `DISTINCT` or
+/// end, the literal a text or a vector search finds), or at one that is bound, returned under `DISTINCT` or
 /// grouped; no other subject, predicate or graph name is a literal. A FILTER that compares values
 /// does so by value and adds no spelling comparison. One walk per query ([`Reads`]).
 pub(super) type SpellingComparisons = Vec<(String, Vec<Option<String>>)>;
-
-/// The predicate whose subject is the literal a text search finds.
-const TEXT_SEARCH: &str = "http://www.bigdata.com/rdf/search#search";
 
 pub(super) fn compared_values(query: &Query) -> SpellingComparisons {
     use nrese_sparql_syntax::algebra::{AggregateExpression::*, Expression};
@@ -708,10 +705,8 @@ pub(super) fn compared_values(query: &Query) -> SpellingComparisons {
             Node::Pattern(GraphPattern::Bgp { patterns }) => {
                 for t in patterns {
                     let read = pattern_reads(t).0;
-                    end(
-                        &t.subject,
-                        (read.as_deref() == Some(TEXT_SEARCH)).then(Vec::new),
-                    );
+                    let found = read.as_deref().is_some_and(nrese_sparql::finds_literal);
+                    end(&t.subject, found.then(Vec::new));
                     if let NamedNodePattern::Variable(v) = &t.predicate {
                         end(&TermPattern::Variable(v.clone()), None);
                     }
