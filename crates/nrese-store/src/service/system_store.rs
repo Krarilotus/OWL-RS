@@ -64,7 +64,18 @@ impl SystemStore {
     /// `runtime`: in memory beside a repository in memory, else in the directory reserved
     /// for it, `system` in the repository's data directory.
     pub fn beside(repository: &StoreConfig, runtime: Arc<Runtime>) -> StoreResult<Self> {
-        StoreService::open_as(config_beside(repository), runtime, StoreRole::System).map(Self)
+        StoreService::open_as(config_beside(repository), runtime, StoreRole::System, false)
+            .map(Self)
+    }
+
+    /// Refuses, as [`Self::beside`] would, a directory beside `repository` that isn't the system
+    /// store's, and writes nothing: a server asks before it opens and raises the repository.
+    pub fn check_beside(repository: &StoreConfig) -> StoreResult<()> {
+        let config = config_beside(repository);
+        if config.mode == StoreMode::OnDisk {
+            crate::store_role::check(&config.data_dir, StoreRole::System)?;
+        }
+        Ok(())
     }
 
     /// Applies an update with no gate, every graph.

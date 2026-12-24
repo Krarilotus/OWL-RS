@@ -737,14 +737,16 @@ impl StoreService {
         config: StoreConfig,
         runtime: std::sync::Arc<crate::Runtime>,
     ) -> StoreResult<Self> {
-        Self::open_as(config, runtime, crate::StoreRole::Repository)
+        Self::open_as(config, runtime, crate::StoreRole::Repository, false)
     }
 
-    /// [`Self::with_runtime`], a store on disk in the directory of a store of `role`.
+    /// [`Self::with_runtime`], a store on disk in the directory of a store of `role`; `again`
+    /// after a conversion, which one open makes once.
     fn open_as(
         config: StoreConfig,
         runtime: std::sync::Arc<crate::Runtime>,
         role: crate::StoreRole,
+        again: bool,
     ) -> StoreResult<Self> {
         config.validate()?;
         let process_memory = config.process_memory_bytes;
@@ -769,6 +771,7 @@ impl StoreService {
             Some(lock) => {
                 let engine_config = EngineConfig {
                     durability: nrese_engine::DurabilityConfig {
+                        format: config.format,
                         verify_on_open: config.verify_on_open,
                         map_checkpoints: config.map_checkpoints,
                         checkpoint_after_wal_bytes: config.checkpoint_after_wal_bytes,
@@ -807,7 +810,12 @@ impl StoreService {
         let quarantine = crate::quarantine::Quarantine::open(
             (config.mode == StoreMode::OnDisk).then_some(config.data_dir.as_path()),
             before,
+            &config,
         )?;
+        let raises = config.format == nrese_engine::StoreFormat::Raised && !config.replica;
+        if raises && config.mode == StoreMode::OnDisk {
+            crate::language_strings::settle_originals(&config.data_dir, before)?;
+        }
         let preloaded_ontology = preload_ontology(&engine, &config)?;
         let ql_mode = config.ql_rewriting;
         let outside_profile = config.dl.outside_profile;
@@ -892,8 +900,30 @@ impl StoreService {
         }
         // So are the owl2-dl bounds' U1 and read views (SYN-61), the same way.
         service.dl.bounds.set_kept(dl_kept);
+        if service.engine.needs_conversion() && again {
+            // That program may have begun a conversion of its own: half of one isn't served.
+            return Err(StoreError::Configuration(format!(
+                "the store in {} holds language strings without a language again, after they were made plain strings: another program wrote it meanwhile, and the next start converts it",
+                service.config.data_dir.display()
+            )));
+        } else if service.engine.needs_conversion() {
+            // Its shapes parse as deep as the kept ones, below.
+            let width = rayon::current_num_threads();
+            let done = on_stack(width, || service.make_plain())??;
+            tracing::warn!("{done}");
+            if done.converted > 0 {
+                // Closed and opened again, which raises it. The new open asks for itself: between
+                // the two the directory is anyone's.
+                let config = service.config.clone();
+                let runtime = std::sync::Arc::clone(service.runtime());
+                drop(service);
+                #[cfg(test)]
+                hooks::run(&hooks::BETWEEN_OPENS);
+                return Self::open_as(config, runtime, role, true);
+            }
+        }
         // Under the writer slot, as every change of the certificate (Q06 remainder, invariant C).
-        let tx = service.engine.transaction();
+        let tx = service.engine.try_transaction()?;
         let writer = tx.writer().expect("a transaction holds the writer slot");
         if service.engine.snapshot().revision() != before {
             service.forget_marker(writer)?;
@@ -1559,11 +1589,15 @@ impl StoreService {
         mode: crate::QlRewritingMode,
         publication: Option<&RecordPublication>,
     ) {
-        let tx = self.engine.transaction();
+        #[allow(clippy::disallowed_methods)] // the record alone
+        let tx = self.engine.transaction_for_record();
         *self.ql_mode.write().unwrap_or_else(|p| p.into_inner()) = mode;
         #[cfg(test)]
         hooks::run(&hooks::AFTER_QL_READ);
         self.recertify(&tx, self.supports.generation(), |_| {}, publication);
+        if let Some(record) = publication {
+            let _ = record.told(Ok(()));
+        }
     }
 
     /// The store's namespace prefixes ([`crate::namespaces`]).
@@ -1881,7 +1915,7 @@ impl StoreService {
     /// rematerialisation certifies it meanwhile. Never call it under the slot (it isn't
     /// reentrant): a holder calls `Self::invalidate_held`.
     pub fn invalidate_reasoning(&self) -> StoreResult<()> {
-        let tx = self.engine.transaction();
+        let tx = self.engine.try_transaction()?;
         let writer = tx.writer().expect("a transaction holds the writer slot");
         // The stack stays, read as it was; the version vouches for nothing, its hold kept.
         let reading = Certificate::record(tx.base())
@@ -1966,10 +2000,12 @@ impl StoreService {
         publication: Option<&RecordPublication>,
     ) -> StoreResult<u64> {
         self.refuse_on_replica()?;
-        let mut rematerialisation = self.engine.rematerialisation();
+        let mut rematerialisation = self.engine.try_rematerialisation()?;
         self.forget_marker(rematerialisation.writer())?;
         #[cfg(test)]
         hooks::run(&hooks::BEFORE_CLEAR_PUBLICATION);
+        let own = RecordPublication::default();
+        let record = publication.unwrap_or(&own);
         let base = rematerialisation.base();
         let bare = Certificate::bare(base, false) && !self.dl.active();
         let basis: Option<nrese_engine::Certificate> =
@@ -1977,15 +2013,14 @@ impl StoreService {
                 base.certificate().cloned()
             } else {
                 let receipt = self.rebuild_receipt();
-                if let Some(record) = publication {
-                    rematerialisation.note_publication(record.note(receipt));
-                }
+                rematerialisation.note_publication(record.note(receipt));
                 let generation = self.supports.generation();
                 let basis = self.read_basis(None, generation, None, None, receipt);
                 Some(basis.under((false, false)))
             };
-        let prepared = rematerialisation.prepare(Vec::new(), None, basis.clone())?;
-        let finished = prepared.adopt(basis)?;
+        let finished = (rematerialisation.prepare(Vec::new(), None, basis.clone()))
+            .and_then(|prepared| prepared.adopt(basis));
+        let finished = record.told(finished.map_err(StoreError::from))?;
         self.dl.set_active(false, false);
         Ok(finished.summary().inferred_deleted)
     }
@@ -2280,7 +2315,8 @@ impl StoreService {
     /// slot, as every change of the certificate: it waits for a write, a bulk load or a
     /// rematerialisation running meanwhile, and must not be called by a holder of the slot.
     pub fn use_reasoning_rules(&self, rules: Option<nrese_reasoner::RuleProgram>) {
-        let tx = self.engine.transaction();
+        #[allow(clippy::disallowed_methods)] // the record alone
+        let tx = self.engine.transaction_for_record();
         // The record made under the new rules is installed before the slot goes back; a
         // reader judges each version by its own record.
         let generation = self
@@ -2310,7 +2346,8 @@ impl StoreService {
     /// [`Self::use_dl`] where the inferences `fit` it, else nothing; which it was.
     fn use_dl_where(&self, active: bool, user_rules: bool, fit: impl FnOnce() -> bool) -> bool {
         // The writer slot covers the question, the mode change and installation of its record.
-        let tx = self.engine.transaction();
+        #[allow(clippy::disallowed_methods)] // the record alone
+        let tx = self.engine.transaction_for_record();
         if !fit() {
             return false;
         }
@@ -3642,7 +3679,8 @@ impl StoreService {
     ///
     /// The answer says what it carries (`expected`): one that doesn't hold exactly that is
     /// refused with nothing applied. `stop` ends it between records; what was published
-    /// before stays ([`nrese_engine::Applied`]). On a store that isn't a read replica
+    /// before stays ([`nrese_engine::Applied`]). Records before an error may be applied too:
+    /// [`Self::current_revision`] says how far. On a store that isn't a read replica
     /// ([`crate::StoreConfig::replica`]) it is refused before anything changes, its marker
     /// included ([`crate::StoreError::NotAReplica`]).
     pub fn apply_replication_log(
@@ -3735,8 +3773,18 @@ impl StoreService {
         command: &MutationCommand,
         requester: &crate::Requester,
     ) -> StoreResult<MutationCommitReport> {
+        let publication = RecordPublication::default();
+        publication.told(self.apply_ungated_noted(command, requester, &publication))
+    }
+
+    fn apply_ungated_noted(
+        &self,
+        command: &MutationCommand,
+        requester: &crate::Requester,
+        publication: &RecordPublication,
+    ) -> StoreResult<MutationCommitReport> {
         self.refuse_on_replica()?;
-        let mut tx = self.engine.transaction();
+        let mut tx = self.engine.try_transaction()?;
         let receipt = self.ungated_receipt();
         let withheld = self.invalidate_held(
             tx.writer().expect("a transaction holds the writer slot"),
@@ -3748,6 +3796,7 @@ impl StoreService {
         if let Some(withheld) = withheld {
             tx.vouch(withheld);
         }
+        tx.note_publication(publication.note(receipt));
         let summary = tx.commit()?;
         #[cfg(test)]
         hooks::run(&hooks::AFTER_WRITE_PUBLICATION);
@@ -3837,7 +3886,7 @@ impl StoreService {
         let receipt = self.import_receipt();
         let invalidate =
             |writer: nrese_engine::WriterHeld<'_>, receipt| self.invalidate_held(writer, receipt);
-        let loaded = bulk_load(
+        let loaded = run.told(bulk_load(
             &self.engine,
             request,
             &run,
@@ -3845,7 +3894,7 @@ impl StoreService {
             &self.quarantine,
             receipt,
             &invalidate,
-        );
+        ));
         #[cfg(test)]
         hooks::run(&hooks::AFTER_WRITE_PUBLICATION);
         // A quarantine error can follow a publication. Count the shapes that are served.
@@ -4218,7 +4267,10 @@ impl StoreService {
         let memory = self.memory_stop();
         let (stop, room) = (|| memory.exceeded(), || memory.room());
         let operation = nrese_reasoner::eval::OperationStop::new(&stop).within(&room);
-        let tx = self.engine.transaction();
+        let tx = match self.engine.try_transaction() {
+            Ok(tx) => tx,
+            Err(error) => return format!("equality: {error}"),
+        };
         let program = crate::reasoning::Program::compile(&self.program(program.into()), &|term| {
             tx.intern(term)
         });
@@ -4242,7 +4294,7 @@ impl StoreService {
     ///
     /// An error before the new inferences are published changes nothing: the old ones, their
     /// mode, their record and the store's hold stay, and the next call tries again.
-    /// [`InferencesNotRecorded`](crate::StoreError::InferencesNotRecorded) says that they are
+    /// [`Installed`](crate::StoreError::Installed) says that they are
     /// published, and right; the next open makes them again.
     pub fn settle_inferences(
         &self,
@@ -4313,7 +4365,7 @@ impl StoreService {
         self.refuse_on_replica()?;
         let rules = &self.program(program.into());
         let started = std::time::Instant::now();
-        let mut rematerialisation = self.engine.rematerialisation();
+        let mut rematerialisation = self.engine.try_rematerialisation()?;
         let asserted = rematerialisation
             .base()
             .len_in(nrese_engine::ReadModel::Asserted);
@@ -4467,12 +4519,12 @@ impl StoreService {
         let receipt = self.rebuild_receipt();
         let record = self.read_basis(Some(certificate), generation, ql, None, receipt);
         let record = record.under(mode);
-        if let Some(record) = publication {
-            rematerialisation.note_publication(record.note(receipt));
-        }
-        let prepared =
-            rematerialisation.prepare(closure.inferred, reading, Some(record.clone()))?;
-        let finished = prepared.adopt(Some(record))?;
+        let own = RecordPublication::default();
+        let publication = publication.unwrap_or(&own);
+        rematerialisation.note_publication(publication.note(receipt));
+        let finished = (rematerialisation.prepare(closure.inferred, reading, Some(record.clone())))
+            .and_then(|prepared| prepared.adopt(Some(record)));
+        let finished = publication.told(finished.map_err(StoreError::from))?;
         self.dl.set_active(mode.0, mode.1);
         let summary = finished.summary();
         let published = self.engine.snapshot();
@@ -4485,7 +4537,10 @@ impl StoreService {
         hooks::run(&hooks::AFTER_PUBLICATION);
         // From here the new inferences are published: a failure says so.
         self.record_reasoning(finished.writer(), &state)
-            .map_err(|source| crate::StoreError::InferencesNotRecorded(Box::new(source)))?;
+            .map_err(|error| {
+                let why = format!("the inferences couldn't be recorded: {error}");
+                StoreError::installed(summary.revision, std::io::Error::other(why).into())
+            })?;
         self.engine.notify_publication();
         drop(finished);
         #[cfg(test)]
@@ -4837,6 +4892,8 @@ pub(crate) mod hooks {
         pub(crate) static OPEN_POOL_WIDTH: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
         /// Supply a withheld view for a test after the committed base has been pinned.
         pub(crate) static QUERY_VIEW: RefCell<Option<QueryView>> = const { RefCell::new(None) };
+        /// An open has converted the store and closed it, and is about to open it again.
+        pub(crate) static BETWEEN_OPENS: Hook = const { RefCell::new(None) };
         /// A bulk load holds the writer slot and is about to read its files.
         pub(crate) static BEFORE_LOAD_READS: Hook = const { RefCell::new(None) };
         /// A bulk load has cleared the reasoning certificate and is about to publish.
@@ -5560,7 +5617,7 @@ mod marker_tests {
     /// A reasoning marker whose publication failed after its rename is still cleared by the
     /// next clear of the inferences. A rematerialisation under RDFS
     /// of `a a C . C subClassOf D` publishes its inferences, renames its marker into place, and
-    /// the marker's directory sync then fails: `InferencesNotRecorded`. The inferences are
+    /// the marker's directory sync then fails: `Installed`. The inferences are
     /// cleared; the store must no longer claim them current, then or after a reopen, and a later
     /// RDFS rematerialisation derives `a a D`. Before the fix the marker stayed while the store
     /// took it for gone, so the clear left it: after it, the store claimed RDFS current with no
@@ -5594,7 +5651,7 @@ mod marker_tests {
         let refused = store.rematerialise(&program);
         FAIL_MARKER_SYNC.set(false);
         assert!(
-            matches!(refused, Err(crate::StoreError::InferencesNotRecorded(_))),
+            matches!(refused, Err(crate::StoreError::Installed { .. })),
             "{refused:?}"
         );
         store.clear_inferred().unwrap();

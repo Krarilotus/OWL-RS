@@ -98,7 +98,7 @@ fn a_store_whose_open_failed_to_record_its_inferences_gives_no_answer_on_an_unde
     std::fs::create_dir(dir.path().join("reasoning.state.tmp")).unwrap();
     let opened = MutationPipeline::open(Arc::clone(&store), dl_reasoner());
     assert!(
-        matches!(opened, Err(StoreError::InferencesNotRecorded(_))),
+        matches!(opened, Err(StoreError::Installed { .. })),
         "{opened:?}"
     );
     let answer = store.entails(rules(), &conclusion(":x a :E ."));

@@ -397,8 +397,30 @@ one's slope.
 ## Upgrading
 
 A data directory written by an earlier NRESE, [the earlier `main`](../releases/v1.5.md) included, opens as it is, with no
-migration step. Checkpoints of formats 4 to 11 are read, and the log is replayed (also after a
-crash or a kill). The repositories, their settings and rules, the namespaces, the access state
+step of yours. Checkpoints of formats 4 to 12 are read, and the log is replayed (also after a
+crash or a kill). **The first start of v1.5.2 brings the store to a new format, once, and earlier
+versions can't open it after that:** take the copy in step 1 before it.
+
+- Text values stored as `rdf:langString` or `rdf:dirLangString` without a language, which RDF
+  doesn't have, become plain strings. The log says how many, how many
+  statements became the same as another one, so that the count of statements can fall, and
+  what the shapes say against it. The originals are kept in
+  `quarantine/converted-<revision>-<time>.jsonl` of the store's directory; image backups and
+  replicas don't carry these files ([limits](../limits.md#language-datatypes)).
+- With reasoning on, the inferences are derived again once.
+- Each repository is brought over when it opens, `load` and `query` do it too, and `backup` and
+  `print-query` leave a store in the format it has.
+- If the memory doesn't hold the change, or the disk its originals, the store opens as it was and
+  the log says why; the next start tries again. A conversion too large for one commit is made in
+  several. Once one of them is made, the store opens only when the rest is too: until then the
+  server doesn't start, or, for a repository other than the default one, runs on without it. The log
+  names the cause, and the next start goes on from there.
+- A store with a checkpoint of a format before 9, which only development builds wrote, opens as it
+  is and is brought over by the first start after its next checkpoint.
+
+With read replicas, upgrade the replicas first ([replication](replication.md#upgrading)).
+
+The repositories, their settings and rules, the namespaces, the access state
 (users, local logins, roles, workspaces, saved queries) and the image backups carry over. Sessions
 and the result cache start empty, as at every start.
 
@@ -442,13 +464,14 @@ What changes on purpose:
 Both versions lock a data directory the same way, so an old and a new process never have it
 open at once.
 
-To roll back: the earlier binary opens the directory again until the new one writes its first
-checkpoint (a bulk load, a background or an explicit checkpoint). From then on checkpoints are
-format 12, which earlier binaries refuse: the earlier binary stops with "… uses an unsupported storage format; reload the data into a new directory".
-Its advice to reload isn't the way back: open the copy of the data directory taken before the
-upgrade with the earlier binary, or restore the image backup taken then. Before that point the earlier binary opens the
-directory, deriving again where the rules differ. It doesn't open a repository switched to a mode
-it lacks (`owl2-dl`), so switch that back first. It ignores settings it doesn't know
+To roll back: earlier versions don't open a store in the new format. They stop with "… uses an
+unsupported storage format; reload the data into a new directory" and change no data. The way
+back is the copy of the data directory, or the image backup, taken before the first start of the
+new version; one taken later is in the new format too. An N-Quads export can be loaded into any
+version at any time, but it holds only the stated statements of one repository: not its settings,
+rules, namespaces and quarantine, nor the users, rights and other repositories. An older version
+doesn't open a repository switched to a mode it lacks (`owl2-dl`), so switch that back first.
+It ignores settings it doesn't know
 (`ql_rewriting`, `query_timeout_ms`), and reads `inferred = "supported"` as `hidden`.
 
 The upgrade is tested: `crates/nrese-server/tests/it/upgrade_tests.rs` opens a data directory

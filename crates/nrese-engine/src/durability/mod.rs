@@ -99,8 +99,29 @@ impl WalDamage {
     }
 }
 
+/// The format an open writes a store's log and checkpoints in from then on. The raised one says
+/// that the store holds no language string without a language that could be made a plain one
+/// ([`crate::Snapshot::untagged_language_strings`]), and that its ways of writing have refused
+/// them since; versions before 1.5.2 can't open it. The newest log file kept says whether a store
+/// is raised, else its checkpoint.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StoreFormat {
+    /// The one the store has; a new store gets the earlier one.
+    #[default]
+    AsFound,
+    /// The earlier one, also after files of the raised one: a replica's, whose primary may be of
+    /// a version that still stores what a raised store doesn't hold.
+    Earlier,
+    /// The raised one for a new store, and for one that is raised or holds nothing to convert.
+    /// One that does keeps the earlier until it is converted and opened again
+    /// ([`crate::Engine::needs_conversion`]); so does one with a checkpoint of a format before 9,
+    /// until it has written another.
+    Raised,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DurabilityConfig {
+    pub format: StoreFormat,
     pub sync: SyncPolicy,
     /// A new WAL segment is started once the active one reaches this size.
     pub wal_segment_bytes: u64,
@@ -205,6 +226,7 @@ pub struct RestoreReport {
 impl Default for DurabilityConfig {
     fn default() -> Self {
         Self {
+            format: StoreFormat::AsFound,
             sync: SyncPolicy::EveryCommit,
             wal_segment_bytes: 64 << 20,
             checkpoint_after_wal_bytes: 256 << 20,
@@ -276,6 +298,8 @@ pub(crate) struct Durable {
     pub(crate) wal: Mutex<Wal>,
     pub(crate) checkpoint_slot: Mutex<()>,
     pub(crate) config: DurabilityConfig,
+    /// What kept the open from raising the store ([`StoreFormat::Raised`]).
+    pub(crate) needs_conversion: bool,
     /// Set once the names a reopen left pending are synced ([`Self::settle_names`]): read
     /// without the WAL's lock, so the log is served without taking it after that.
     names_settled: std::sync::atomic::AtomicBool,
@@ -298,7 +322,7 @@ impl Durable {
     /// refuses a log with revisions missing.
     pub(crate) fn open(
         root: &Path,
-        dictionary: &Dictionary,
+        dictionary: &std::sync::Arc<Dictionary>,
         policy: &CompactionPolicy,
         compaction_memory: Option<u64>,
         config: DurabilityConfig,
@@ -340,6 +364,9 @@ impl Durable {
         // The store's encoding of integer-derived literals: its checkpoint's, else its
         // first WAL segment's, else (a new store) inline.
         let mut integers_in_dictionary = loaded.as_ref().map(|l| l.integers_in_dictionary);
+        // Whether the store is raised: what its checkpoint says, then each segment kept.
+        let mut raised = loaded.as_ref().map(|l| l.raised);
+        let before_9 = loaded.as_ref().is_some_and(|l| l.before_9);
         // The store's commit clock: the checkpoint's, then every logged time, covered or not.
         let mut store_clock = loaded.as_ref().map_or(0, |l| l.clock_micros);
         let mut version = match loaded {
@@ -487,6 +514,7 @@ impl Durable {
                 tracing::debug!(segment = %path.display(), "skipped a WAL segment the checkpoint covers");
                 let damaged = match wal::read_segment(path) {
                     Ok(contents) => {
+                        raised = contents.raised.or(raised);
                         let mut damaged = contents.torn;
                         // A time past what a store keeps is damage here too: not taken.
                         for record in &contents.records {
@@ -651,6 +679,7 @@ impl Durable {
             if kept {
                 newest = Some(path);
                 let empty = contents.records.is_empty();
+                raised = contents.raised.or(raised);
                 let next = version.revision.max(follows).saturating_add(1);
                 late = (empty && *first > next).then_some(*first);
                 follows = if empty { 0 } else { *first };
@@ -689,6 +718,23 @@ impl Durable {
                 tracing::warn!("{why}");
             }
         }
+        // The format from here on, chosen before a commit or a checkpoint is written.
+        version.dictionary_len = dictionary.len();
+        let mut needs_conversion = false;
+        let raise = match (config.format, raised) {
+            (StoreFormat::Earlier, _) | (StoreFormat::AsFound, None | Some(false)) => false,
+            // A restore always looks: its log may be another copy's, or a replica's.
+            (_, None | Some(true)) if !restoring => true,
+            _ if before_9 => {
+                tracing::warn!(dir = %root.display(), "the store has a checkpoint of a format before 9: it is opened as it is, and brought to the new format by the first open after its next checkpoint");
+                false
+            }
+            _ => {
+                (version, needs_conversion) = holds_convertible(version, dictionary)?;
+                !needs_conversion
+            }
+        };
+        dictionary.set_raised(raise);
         // What was recovered is durable before a new commit is acknowledged (F5): replayed
         // records may be in the page cache only (written under `OsBuffered`, or not synced yet
         // when the process died), and new commits may go to a segment after them. A
@@ -737,16 +783,23 @@ impl Durable {
             version.revision + 1,
             config.wal_segment_bytes,
             config.sync,
-            integers_in_dictionary,
+            wal::segment_magic(integers_in_dictionary, raise),
             archive,
             pending,
         )?;
+        if raise && raised == Some(false) {
+            tracing::warn!(
+                "The store in {} is now in the format of v1.5.2. Earlier versions can't open it. The way back is a copy of its directory or a backup from before.",
+                root.display()
+            );
+        }
         Ok(Recovered {
             durable: Self {
                 root: root.to_path_buf(),
                 wal: Mutex::new(wal),
                 checkpoint_slot: Mutex::new(()),
                 config,
+                needs_conversion,
                 names_settled: std::sync::atomic::AtomicBool::new(false),
                 _lock: lock,
             },
@@ -776,6 +829,36 @@ impl Durable {
         self.names_settled.store(true, Ordering::Release);
         Ok(())
     }
+}
+
+/// Whether the recovered `version`, given back, holds a language string without a language that
+/// can be made a plain string. One in a triple term nested too deep to be written again can't:
+/// it stays, and is told here.
+fn holds_convertible(
+    version: Version,
+    dictionary: &std::sync::Arc<Dictionary>,
+) -> EngineResult<(Version, bool)> {
+    let version = std::sync::Arc::new(version);
+    let snapshot = crate::engine::recovered_snapshot(&version, dictionary);
+    let (mut convertible, mut too_deep) = (false, 0);
+    for id in snapshot.untagged_language_strings() {
+        match snapshot.decode_as_written(id) {
+            Err(EngineError::TermTooDeep(_)) => too_deep += 1,
+            term => convertible = term?.is_some(),
+        }
+        if convertible {
+            break;
+        }
+    }
+    if !convertible && too_deep > 0 {
+        tracing::warn!(
+            too_deep,
+            "language strings without a language stay in triple terms nested too deep to be written again"
+        );
+    }
+    drop(snapshot);
+    let version = std::sync::Arc::into_inner(version).expect("its one snapshot is gone");
+    Ok((version, convertible))
 }
 
 /// Applies one logged commit to both stacks. Compacts per policy as it goes, within

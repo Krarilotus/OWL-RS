@@ -794,6 +794,7 @@ fn background_checkpoints_bound_the_wal() {
     let config = EngineConfig {
         background_maintenance: true,
         durability: DurabilityConfig {
+            format: nrese_engine::StoreFormat::AsFound,
             wal_segment_bytes: 512,
             checkpoint_after_wal_bytes: 2048,
             sync: SyncPolicy::OsBuffered,
@@ -1533,4 +1534,69 @@ fn the_asserted_identity_after_a_transaction_is_what_its_commit_publishes() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec (docs/spec/02-storage-and-transactions.md, recovery): a checkpoint of format 13 can have a
+/// section before its commit time, `bytes | their count u64`, said by bit 2 of its flags. An open
+/// skips it, whether it checks the file or not, and the next checkpoint has none. One longer than
+/// the file is damage. A flag this version doesn't know is one of a later format; in format 12, bit
+/// 2 is such a flag.
+#[test]
+fn a_section_of_a_later_version_is_skipped_and_an_unknown_flag_refused() {
+    const SECTION: u64 = 4;
+    let config = |verify_on_open: bool| {
+        let mut config = config();
+        config.durability.format = nrese_engine::StoreFormat::Raised;
+        config.durability.verify_on_open = verify_on_open;
+        config
+    };
+    let name = |revision: u64| format!("checkpoint-{revision:020}.nck");
+    let flags = |file: &[u8]| u64::from_le_bytes(file[16..24].try_into().unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(dir.path(), config(false)).unwrap();
+    commit_all(&engine, &batches(0..3));
+    let (revision, before) = (engine.checkpoint().unwrap(), contents(&engine));
+    let written = fs::read(dir.path().join(name(revision))).unwrap();
+    assert!(written.starts_with(b"NRESECKD") && !before.is_empty());
+    assert_eq!(flags(&written) & SECTION, 0);
+    let (body, time) = written[..written.len() - 4].split_at(written.len() - 12);
+    // The file with `flag` set and `section` put in with the count said.
+    let made = |magic: &[u8; 8], flag: u64, section: &[u8], count: u64| {
+        let mut file = [body, section, &count.to_le_bytes(), time].concat();
+        file[..8].copy_from_slice(magic);
+        file[16..24].copy_from_slice(&(flags(&written) | flag).to_le_bytes());
+        file.extend_from_slice(&crc32(&file).to_le_bytes());
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(name(revision)), file).unwrap();
+        dir
+    };
+    for verify in [false, true] {
+        for section in [&b""[..], b"a later section"] {
+            let dir = made(b"NRESECKD", SECTION, section, section.len() as u64);
+            let engine = Engine::open(dir.path(), config(verify)).unwrap();
+            assert_eq!(engine.stats().revision, revision);
+            assert!(contents(&engine) == before, "{verify}, {section:?}");
+            commit_all(&engine, &batches(3..4));
+            let next = engine.checkpoint().unwrap();
+            assert!(next > revision);
+            let next = fs::read(dir.path().join(name(next))).unwrap();
+            assert_eq!(flags(&next), flags(&written));
+        }
+        for count in [16, written.len() as u64, u64::MAX] {
+            let dir = made(b"NRESECKD", SECTION, b"a later section", count);
+            let error = Engine::open(dir.path(), config(verify)).unwrap_err();
+            assert!(
+                matches!(error, EngineError::Corruption(_)),
+                "{count}: {error}"
+            );
+        }
+        for (magic, flag) in [(b"NRESECKD", 8), (b"NRESECKC", SECTION)] {
+            let dir = made(magic, flag, b"", 0);
+            let error = Engine::open(dir.path(), config(verify)).unwrap_err();
+            assert!(
+                matches!(error, EngineError::UnsupportedFormat(_)),
+                "{flag}: {error}"
+            );
+        }
+    }
 }
