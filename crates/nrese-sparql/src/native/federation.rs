@@ -543,26 +543,30 @@ impl Scope {
     }
 
     fn of<'t>(&self, term: &'t Term) -> Cow<'t, Term> {
-        match term {
-            Term::BlankNode(b) => Cow::Owned(self.blank(b).into()),
-            Term::Triple(t) => Cow::Owned(Term::Triple(Box::new(self.triple(t)))),
-            Term::NamedNode(_) | Term::Literal(_) => Cow::Borrowed(term),
+        // The triples around the innermost term, outermost first.
+        let mut around = Vec::new();
+        let mut inner = term;
+        while let Term::Triple(triple) = inner {
+            around.push(&**triple);
+            inner = &triple.object;
         }
+        let mut renamed = match inner {
+            Term::BlankNode(b) => Cow::Owned(self.blank(b).into()),
+            inner => Cow::Borrowed(inner),
+        };
+        for triple in around.into_iter().rev() {
+            let subject = match &triple.subject {
+                NamedOrBlankNode::BlankNode(b) => self.blank(b).into(),
+                named @ NamedOrBlankNode::NamedNode(_) => named.clone(),
+            };
+            let object = renamed.into_owned();
+            renamed = Cow::Owned(Triple::new(subject, triple.predicate.clone(), object).into());
+        }
+        renamed
     }
 
     fn blank(&self, b: &BlankNode) -> BlankNode {
         BlankNode::new_unchecked(format!("r{:x}x{}", self.0, b.as_str()))
-    }
-
-    fn triple(&self, t: &Triple) -> Triple {
-        Triple {
-            subject: match &t.subject {
-                NamedOrBlankNode::BlankNode(b) => self.blank(b).into(),
-                named @ NamedOrBlankNode::NamedNode(_) => named.clone(),
-            },
-            predicate: t.predicate.clone(),
-            object: self.of(&t.object).into_owned(),
-        }
     }
 }
 
