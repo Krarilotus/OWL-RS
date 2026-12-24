@@ -2415,30 +2415,76 @@ mod tests {
         assert_eq!(kept, lines.map(|(_, text, bad)| (text, true, bad)));
     }
 
-    /// Loads `path` into a new store in memory on `threads` threads, `before` running before each
-    /// of its bad statements is read again.
-    fn load_on(
-        threads: usize,
-        path: &Path,
-        before: BeforeReading,
-    ) -> (
+    type Loaded = (
         StoreResult<crate::BulkLoadReport>,
         Vec<QuarantinedStatement>,
-    ) {
+    );
+
+    /// [`load_here`] on `threads` threads, its bad statements quarantined.
+    fn load_on(threads: usize, path: &Path, before: BeforeReading) -> Loaded {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(threads);
-        pool.build().unwrap().install(|| {
-            BEFORE_READING.set(Some(before));
-            let store = crate::StoreService::new(crate::StoreConfig::in_memory()).unwrap();
-            let loaded = store.bulk_load(&crate::BulkLoadRequest {
-                files: vec![path.to_owned()],
-                replace: false,
-                graph: crate::GraphTarget::DefaultGraph,
-                invalid: None,
-            });
-            let listed = store.quarantine().list(&QuarantineFilter::default());
-            let listed = listed.unwrap().into_iter().map(|item| item.statement);
-            (loaded, listed.collect())
-        })
+        let quarantine = InvalidStatements::Quarantine;
+        (pool.build().unwrap()).install(|| load_here(path, quarantine, before))
+    }
+
+    /// Loads `path` into a new store in memory, `before` running before each of its bad
+    /// statements is read again.
+    fn load_here(path: &Path, invalid: InvalidStatements, before: BeforeReading) -> Loaded {
+        BEFORE_READING.set(Some(before));
+        let store = crate::StoreService::new(crate::StoreConfig::in_memory()).unwrap();
+        let loaded = store.bulk_load(&crate::BulkLoadRequest {
+            files: vec![path.to_owned()],
+            replace: false,
+            graph: crate::GraphTarget::DefaultGraph,
+            invalid: Some(invalid),
+        });
+        let listed = store.quarantine().list(&QuarantineFilter::default());
+        let listed = listed.unwrap().into_iter().map(|item| item.statement);
+        (loaded, listed.collect())
+    }
+
+    /// Spec: docs/design/quarantine.md section 2: `line` is where the statement starts in the
+    /// document, whose lines end in `\n`, `\r` or `\r\n`. The message of a load that stops there, a
+    /// load's report and the quarantine's record name the same one, read whole and in parts.
+    #[test]
+    fn a_bad_line_has_one_number_however_lines_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wrong = Vec::new();
+        for (name, end) in [
+            ("a.nt", "\n"),
+            ("a.nt", "\r\n"),
+            ("a.nq", "\r\n"),
+            ("a.nt", "\r"),
+        ] {
+            let path = dir.path().join(name);
+            // On four threads the parts begin at the lines 1, 12, 22 and 32.
+            for bad in [1, 12, 13, 22, 40] {
+                let subject = |n| if n == bad { "<urn:a b>" } else { "<urn:a_b>" };
+                let document: String = (1..=40)
+                    .map(|n| format!("{} <urn:p> <urn:o> .{end}", subject(n)))
+                    .collect();
+                fs::write(&path, document).unwrap();
+                for threads in [1, 4] {
+                    let (loaded, listed) = load_on(threads, &path, Box::new(|_| ()));
+                    let reported = loaded.unwrap().examples[0].line;
+                    let pool = rayon::ThreadPoolBuilder::new().num_threads(threads);
+                    let strict = || load_here(&path, InvalidStatements::Strict, Box::new(|_| ()));
+                    let message = pool
+                        .build()
+                        .unwrap()
+                        .install(strict)
+                        .0
+                        .unwrap_err()
+                        .to_string();
+                    if (reported, listed[0].line) != (bad, bad)
+                        || !message.contains(&format!("line {bad}, "))
+                    {
+                        wrong.push((name, end, bad, threads, reported, listed[0].line, message));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// Overwrites `path` with another text of `document`'s length.

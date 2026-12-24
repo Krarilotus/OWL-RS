@@ -186,12 +186,12 @@ fn chunks_of_any_size_cover_the_document_once() {
 fn chunks_name_the_documents_line() {
     let good = "<http://e/s> <http://e/p> <http://e/o> .\n";
     let mut text = good.repeat(40);
-    // \r and \n each end a line, as the reader counts them: three lines here.
+    // \r\n ends one line: two lines here.
     text.push_str("# a comment\r\n\n");
     text.push_str(&good.repeat(40));
     text.push_str("<http://e/s> <http://e/p> <http://e/a%&b> .\n");
     text.push_str(&good.repeat(5));
-    // 40 lines, three, 40 more: the bad one is line 84, from 1.
+    // 40 lines, two, 40 more: the bad one is line 83, from 1.
     fn error_line<R: std::io::Read>(chunks: Vec<nrese_rdf_io::QuadParser<'_, R>>) -> u64 {
         let error = chunks
             .into_iter()
@@ -207,7 +207,7 @@ fn chunks_name_the_documents_line() {
         let chunks = RdfParser::from_format(RdfFormat::NTriples)
             .split_slice_for_parallel_parsing(text.as_bytes(), parts)
             .unwrap();
-        assert_eq!(error_line(chunks), 84, "{parts} parts");
+        assert_eq!(error_line(chunks), 83, "{parts} parts");
     }
     let path = std::env::temp_dir().join(format!("nrese-rdf-io-lines-{}.nt", std::process::id()));
     std::fs::write(&path, &text).unwrap();
@@ -215,7 +215,7 @@ fn chunks_name_the_documents_line() {
         let chunks = RdfParser::from_format(RdfFormat::NTriples)
             .split_file_for_parallel_parsing(&path, parts)
             .unwrap();
-        assert_eq!(error_line(chunks), 84, "{parts} file parts");
+        assert_eq!(error_line(chunks), 83, "{parts} file parts");
     }
     std::fs::remove_file(&path).unwrap();
 }
@@ -233,7 +233,7 @@ fn recovering_chunks_name_each_errors_line() {
         quad.repeat(2),
         good.repeat(10),
         iri.to_owned(),
-        // \r and \n each end a line: three lines here.
+        // \r\n ends one line: two lines here.
         "# a comment\r\n\n".to_owned(),
         good.repeat(20),
         quad.repeat(25),
@@ -243,8 +243,8 @@ fn recovering_chunks_name_each_errors_line() {
     .concat();
     // The document's lines (from 1) of the bad ones.
     let mut expected = vec![31, 32, 43];
-    expected.extend(67..=91);
-    expected.push(97);
+    expected.extend(66..=90);
+    expected.push(96);
     fn error_lines<R: std::io::Read>(chunks: Vec<nrese_rdf_io::QuadParser<'_, R>>) -> Vec<u64> {
         let errors = chunks
             .into_iter()
@@ -277,6 +277,87 @@ fn recovering_chunks_name_each_errors_line() {
         assert_eq!(error_lines(chunks), expected, "{parts} file parts");
     }
     std::fs::remove_file(&path).unwrap();
+}
+
+/// `\n`, `\r` and `\r\n` each end one line. An error's line, and that of the statement skipped for
+/// it, is the document's: read whole, in parts, and where a part begins between `\r` and `\n`.
+#[test]
+fn a_line_has_one_number_however_lines_end() {
+    /// The lines of the errors, from 1.
+    fn lines<'a, R: std::io::Read>(
+        parts: impl IntoIterator<Item = nrese_rdf_io::QuadParser<'a, R>>,
+    ) -> Vec<usize> {
+        let errors = parts
+            .into_iter()
+            .flat_map(|part| part.filter_map(Result::err));
+        errors
+            .map(|error| match error {
+                nrese_rdf_io::RdfParseError::Syntax(syntax) => {
+                    let line = syntax.location().start.line;
+                    assert_eq!(syntax.statement().unwrap().span.start.line, line);
+                    line as usize + 1
+                }
+                other => panic!("a syntax error, not {other}"),
+            })
+            .collect()
+    }
+    let good = "<urn:s> <urn:p> <urn:o> .";
+    let bad = "<urn:s> <urn:p> <urn:a b> .";
+    let document = [
+        bad,
+        good,
+        "",
+        bad,
+        bad,
+        "# a comment",
+        "",
+        "",
+        good,
+        bad,
+        "",
+        bad,
+    ];
+    let path = std::env::temp_dir().join(format!("nrese-rdf-io-ends-{}.nt", std::process::id()));
+    let mut wrong = Vec::new();
+    // Each line's end, taken in turn.
+    let ends: [&[&str]; 5] = [
+        &["\n"],
+        &["\r\n"],
+        &["\r"],
+        &["\r\n", "\n", "\r"],
+        &["\n", "\r"],
+    ];
+    for ends in ends {
+        let text: String = (document.iter().zip(ends.iter().cycle()))
+            .flat_map(|(line, end)| [*line, *end])
+            .collect();
+        let before = |at: usize| text[..at].replace("\r\n", "\n").replace('\r', "\n");
+        let right: Vec<usize> = (text.match_indices(bad))
+            .map(|(at, _)| before(at).matches('\n').count() + 1)
+            .collect();
+        std::fs::write(&path, &text).unwrap();
+        for format in [RdfFormat::NTriples, RdfFormat::NQuads] {
+            let parser = || RdfParser::from_format(format).recovering();
+            let mut told = vec![
+                ("a slice", 1, lines([parser().for_slice(text.as_bytes())])),
+                ("a reader", 1, lines([parser().for_reader(text.as_bytes())])),
+            ];
+            // With a part for each byte asked for, one begins after every `\r`.
+            for parts in [2, 3, 7, text.len()] {
+                let slices = parser().split_slice_for_parallel_parsing(text.as_bytes(), parts);
+                told.push(("slices", parts, lines(slices.unwrap())));
+                let files = parser().split_file_for_parallel_parsing(&path, parts);
+                told.push(("parts of a file", parts, lines(files.unwrap())));
+            }
+            told.retain(|(_, _, told)| *told != right);
+            wrong.extend(
+                told.into_iter()
+                    .map(|told| (ends, format, told, right.clone())),
+            );
+        }
+    }
+    std::fs::remove_file(&path).unwrap();
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// A part of a file counts the document's lines before it in the file, at its first error. Where
