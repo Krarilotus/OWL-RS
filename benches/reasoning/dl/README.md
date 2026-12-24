@@ -142,8 +142,8 @@ exact for 20. Jobs `dl-beyond-runs-1` to `-3` (release binaries of
 
 ### The rule campaigns
 
-The campaigns ran `rules_campaign`, 1,000 cases each, 20 s per decision, with HermiT and
-Openllet by `nrese.dl.Scope`:
+The campaigns of 13 October 2026 ran `rules_campaign`, 1,000 cases each, 20 s per decision,
+with HermiT and Openllet by `nrese.dl.Scope`:
 
 | Campaign | NRESE decided | agree with every answering reference | disagreements | none answered |
 |---|---|---|---|---|
@@ -155,7 +155,7 @@ Openllet by `nrese.dl.Scope`:
 
 `beyond/probes.py` holds a minimal probe for each kind of disagreement with its answer
 under SWRL's semantics; the records that settle disagreements are kept locally. NRESE's
-undecided cases (80 of 5,000): 66 models
+undecided cases on 13 October (80 of 5,000): 66 models
 the certificate builder can't fold into a model (counting cases, §10), 14 time budgets.
 
 ## Adjudication

@@ -22,7 +22,7 @@ use nrese_dl::verdict::Verdict;
 use nrese_engine::{ReadModel, Snapshot, TermId, TermKind};
 use nrese_exec::cell::{BuildCell, Claim, End, Ended, Joined, Kind};
 use nrese_owl::{Axiom, Characteristic, Ontology, Term};
-use nrese_rdf::{LiteralRef, NamedNodeRef, TermRef};
+use nrese_rdf::{DatatypeRef, LiteralRef, NamedNodeRef, TermRef};
 use nrese_reasoner::classify::Classification;
 use nrese_reasoner::eval::Stop;
 
@@ -333,10 +333,8 @@ impl nrese_reasoner::ir::Vocabulary for Lookup<'_> {
         self.id(NamedNodeRef::new_unchecked(iri).into())
     }
 
-    fn literal(&mut self, lexical: &str, datatype: &str) -> u64 {
-        self.id(
-            LiteralRef::new_typed_literal(lexical, NamedNodeRef::new_unchecked(datatype)).into(),
-        )
+    fn literal(&mut self, lexical: &str, datatype: DatatypeRef<'_>) -> u64 {
+        self.id(LiteralRef::new_typed_literal(lexical, datatype).into())
     }
 
     fn language_literal(&mut self, lexical: &str, language: &str) -> u64 {

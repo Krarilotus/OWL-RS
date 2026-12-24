@@ -524,7 +524,7 @@ fn quad(n: u64) -> nrese_rdf::Quad {
 
 /// Commits `quad(n)`.
 fn commit(engine: &Engine, n: u64) -> crate::EngineResult<crate::CommitSummary> {
-    let mut tx = engine.transaction();
+    let mut tx = engine.try_transaction()?;
     tx.insert(quad(n).as_ref());
     tx.commit()
 }

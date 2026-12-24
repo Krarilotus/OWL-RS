@@ -39,10 +39,10 @@ pub mod visit;
 #[cfg(any(test, all(feature = "witness", debug_assertions)))]
 pub mod witness;
 
-pub use durability::checkpoint::image_revision;
+pub use durability::checkpoint::{check_checkpoint_format, image_revision};
 pub use durability::{
-    DurabilityConfig, RESTORE_PENDING, RestoreReport, RestoreStop, StoreLock, SyncPolicy,
-    WalDamage, check_unfinished_restore, last_commit, place,
+    DurabilityConfig, Judge, RESTORE_PENDING, RestoreReport, RestoreStop, StoreFormat, StoreLock,
+    SyncPolicy, WalDamage, check_unfinished_restore, last_commit, place,
 };
 pub use engine::Certificate;
 pub use engine::{
@@ -51,8 +51,8 @@ pub use engine::{
     Engine, EngineConfig, EngineStats, EqualityClasses, Finished, GroupCounts, HeavyGroups,
     ImageInfo, InferredMask, InferredSubset, LogBatch, LogCounts, LogExpectation, NoteError,
     OwnState, PendingView, PendingWrite, Prepared, PrivateTransaction, ProbeCursor, ReadModel,
-    Rematerialisation, ScanColumns, SearchRefused, Seek, SharedState, Snapshot, SnapshotIdentity,
-    TextCorpusStats, TextScope, Transaction, WatchedRef, WriterHeld,
+    RecordWriter, Rematerialisation, ScanColumns, SearchRefused, Seek, SharedState, Snapshot,
+    SnapshotIdentity, TextCorpusStats, TextScope, Transaction, WatchedRef, WriterHeld,
 };
 pub use error::{EngineError, EngineResult};
 pub use index::cursor::SeekStats;

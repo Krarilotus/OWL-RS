@@ -31,7 +31,7 @@ fn d066_gml_uses_gml32_namespace() {
 fn engine() -> Engine {
     let engine = Engine::new(EngineConfig::default()).unwrap();
     let mut tx = engine.transaction();
-    let wkt = NamedNode::new_unchecked("http://www.opengis.net/ont/geosparql#wktLiteral");
+    let wkt = nrese_rdf::vocab::geosparql::WKT_LITERAL;
     let as_wkt = NamedNode::new_unchecked("http://www.opengis.net/ont/geosparql#asWKT");
     for (name, text) in [
         ("square", "POLYGON((0 0, 10 0, 10 10, 0 10, 0 0))"),
@@ -47,7 +47,7 @@ fn engine() -> Engine {
             Quad::new(
                 NamedNode::new_unchecked(format!("http://example.com/{name}")),
                 as_wkt.clone(),
-                Literal::new_typed_literal(text, wkt.clone()),
+                Literal::new_typed_literal(text, wkt),
                 GraphName::DefaultGraph,
             )
             .as_ref(),
@@ -559,7 +559,7 @@ fn stated_only_reads_the_asserted_relations() {
 fn relations_as_triple_patterns() {
     let engine = Engine::new(EngineConfig::default()).unwrap();
     let mut tx = engine.transaction();
-    let wkt = NamedNode::new_unchecked("http://www.opengis.net/ont/geosparql#wktLiteral");
+    let wkt = nrese_rdf::vocab::geosparql::WKT_LITERAL;
     let geo = |local: &str| {
         NamedNode::new_unchecked(format!("http://www.opengis.net/ont/geosparql#{local}"))
     };
@@ -592,7 +592,7 @@ fn relations_as_triple_patterns() {
             Quad::new(
                 g.clone(),
                 geo("asWKT"),
-                Literal::new_typed_literal(text, wkt.clone()),
+                Literal::new_typed_literal(text, wkt),
                 GraphName::DefaultGraph,
             )
             .as_ref(),
@@ -614,7 +614,7 @@ fn relations_as_triple_patterns() {
         ("empty", "GEOMETRYCOLLECTION EMPTY"),
         ("nowhere", "POINT EMPTY"),
     ] {
-        let literal = Literal::new_typed_literal(text, wkt.clone());
+        let literal = Literal::new_typed_literal(text, wkt);
         let quad = Quad::new(ex(name), geo("asWKT"), literal, GraphName::DefaultGraph);
         tx.insert(quad.as_ref());
     }
@@ -699,7 +699,7 @@ fn relations_as_triple_patterns() {
 fn filter_functions_use_the_index() {
     let engine = Engine::new(EngineConfig::default()).unwrap();
     let mut tx = engine.transaction();
-    let wkt = NamedNode::new_unchecked("http://www.opengis.net/ont/geosparql#wktLiteral");
+    let wkt = nrese_rdf::vocab::geosparql::WKT_LITERAL;
     let as_wkt = NamedNode::new_unchecked("http://www.opengis.net/ont/geosparql#asWKT");
     for i in 0..400u32 {
         let (x, y) = (i % 20, i / 20);
@@ -707,7 +707,7 @@ fn filter_functions_use_the_index() {
             Quad::new(
                 NamedNode::new_unchecked(format!("http://example.com/g{i}")),
                 as_wkt.clone(),
-                Literal::new_typed_literal(format!("POINT({x} {y})"), wkt.clone()),
+                Literal::new_typed_literal(format!("POINT({x} {y})"), wkt),
                 GraphName::DefaultGraph,
             )
             .as_ref(),
@@ -793,7 +793,7 @@ fn geojson_and_gml_literals() {
             Quad::new(
                 NamedNode::new_unchecked(format!("http://example.com/{name}")),
                 geo(property),
-                Literal::new_typed_literal(text, geo(datatype)),
+                Literal::new_typed_literal(text, nrese_rdf::Datatype::new(geo(datatype)).unwrap()),
                 GraphName::DefaultGraph,
             )
             .as_ref(),

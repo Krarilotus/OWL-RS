@@ -8,12 +8,12 @@ use nrese_reasoner::{ReasonerConfig, ReasonerService};
 use nrese_server::ai::AiSuggestionService;
 use nrese_server::policy::PolicyConfig;
 use nrese_server::replication::{self, ReplicationConfig, ReplicationMode};
-use nrese_server::{AppState, DeploymentPosture, build_app};
+use nrese_server::{AppState, DeploymentPosture};
 use nrese_store::{StoreConfig, StoreService};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use crate::support::query_text;
+use crate::support::{build_app, query_text};
 
 const Q: &str = "<http://e/q> <http://e/p> <http://e/o>";
 const P: &str = "<http://e/p> <http://e/p> <http://e/o>";

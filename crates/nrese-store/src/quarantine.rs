@@ -38,18 +38,13 @@ use crate::mutation::{
 use crate::query::GraphResultFormat;
 use crate::statements::{RdfPayload, StatementOp, StatementsRequest};
 
-const DIR: &str = "quarantine";
+pub(crate) const DIR: &str = "quarantine";
 const RESOLUTIONS: &str = "resolutions.jsonl";
 /// A load's statements until it commits: a file with this extension at a start is from a
 /// load that didn't.
 const PARTIAL: &str = "partial";
 /// Quarantined statements a load report names (the first in its files' order).
 pub const EXAMPLES: usize = 5;
-/// The longest text kept of one statement; a longer one is kept truncated, and marked so.
-const MAX_TEXT: u64 = nrese_rdf_io::MAX_STATEMENT_TEXT as u64;
-/// The most the contexts of one load's records take together: each record has its own copy,
-/// so a file's errors would otherwise multiply its `@context` or prefixes without end.
-const MAX_CONTEXTS: u64 = 256 << 20;
 /// Quarantined statements logged one by one (the rest are only counted).
 const LOGGED: u64 = 20;
 
@@ -99,8 +94,10 @@ pub struct QuarantinedStatement {
     /// and JSON-LD written before their text was kept have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
-    /// The text is the first `MAX_TEXT` bytes of a longer statement, or its `context` was left
-    /// out: an RDF/XML or JSON-LD one longer than that, or any past `MAX_CONTEXTS`.
+    /// The text is the first [`crate::StoreConfig::quarantine_text_bytes`] of a longer
+    /// statement, or its `context` was left out: an RDF/XML or JSON-LD one longer than that, or
+    /// any past
+    /// [`crate::StoreConfig::quarantine_context_bytes`].
     #[serde(default, skip_serializing_if = "is_false")]
     pub truncated: bool,
     /// The statement's bytes aren't UTF-8: `text` has replacement characters for them.
@@ -237,6 +234,10 @@ pub struct Readmission {
 pub struct Quarantine {
     /// `quarantine/` of the data directory; `None` in memory.
     dir: Option<PathBuf>,
+    /// [`crate::StoreConfig::quarantine_context_bytes`].
+    contexts_bound: u64,
+    /// [`crate::StoreConfig::quarantine_text_bytes`].
+    text_bound: u64,
     state: Mutex<State>,
     /// Held by a resolution from its check to its record: one per statement.
     resolving: Mutex<()>,
@@ -290,7 +291,11 @@ impl Quarantine {
     /// commit's record never made durable, lost under `OsBuffered`, or an older image under
     /// this quarantine) is open again, and taken out of the log before this returns, so that no
     /// later commit at that revision brings it back.
-    pub(crate) fn open(dir: Option<&Path>, recovered: u64) -> StoreResult<Self> {
+    pub(crate) fn open(
+        dir: Option<&Path>,
+        recovered: u64,
+        config: &crate::StoreConfig,
+    ) -> StoreResult<Self> {
         let dir = dir.map(|dir| dir.join(DIR));
         let mut state = State::default();
         if let Some(dir) = dir.as_ref().filter(|dir| dir.exists()) {
@@ -385,6 +390,8 @@ impl Quarantine {
         }
         Ok(Self {
             dir,
+            contexts_bound: config.quarantine_context_bytes,
+            text_bound: config.quarantine_text_bytes,
             state: Mutex::new(state),
             resolving: Mutex::new(()),
             unknown: std::sync::atomic::AtomicBool::new(false),
@@ -614,16 +621,15 @@ impl Quarantine {
             self.open_statement(id)?;
         }
         let at = now();
-        for id in &ids {
-            self.record(Resolution {
-                id: String::clone(id),
-                outcome: Outcome::Discarded,
-                at,
-                repairs: Vec::new(),
-                text: None,
-                note: note.clone(),
-            })?;
-        }
+        let discarded = ids.iter().map(|id| Resolution {
+            id: String::clone(id),
+            outcome: Outcome::Discarded,
+            at,
+            repairs: Vec::new(),
+            text: None,
+            note: note.clone(),
+        });
+        self.record(discarded.collect())?;
         Ok(ids.len() as u64)
     }
 
@@ -649,27 +655,30 @@ impl Quarantine {
         }
     }
 
-    /// Records `resolution`: appended to the log, then in effect.
-    fn record(&self, resolution: Resolution) -> StoreResult<()> {
-        if let Some(dir) = &self.dir {
-            self.append_resolution(dir, &resolution)
-                .map_err(AppendError::into_io)?;
+    /// Records `resolutions`: appended to the log, then in effect. All of them on success and
+    /// none on a plain failure; after an unsettled one, the next open's list says for each.
+    fn record(&self, resolutions: Vec<Resolution>) -> StoreResult<()> {
+        if let Some(dir) = self.dir.as_ref().filter(|_| !resolutions.is_empty()) {
+            self.append_resolutions(dir, &resolutions)
+                .map_err(|error| match error {
+                    AppendError::Clean(error) => StoreError::Io(error),
+                    AppendError::Unknown(error) => StoreError::Unsettled(error),
+                })?;
         }
-        self.state()
-            .resolutions
-            .insert(resolution.id.clone(), resolution);
+        let of = |resolution: Resolution| (resolution.id.clone(), resolution);
+        (self.state().resolutions).extend(resolutions.into_iter().map(of));
         Ok(())
     }
 
-    /// Appends `resolution` to the resolutions log in `dir`: the one way any resolution is
+    /// Appends `resolutions` to the resolutions log in `dir`: the one way any resolution is
     /// written (a discard, a readmission's commit note, its record after a commit that
     /// published nothing). An append that fails takes back what it may have written, so that
     /// no later record joins it; where that fails too, the log is latched [`Self::unknown`]
     /// and refuses every append until the next open repairs it.
-    fn append_resolution(&self, dir: &Path, resolution: &Resolution) -> Result<(), AppendError> {
+    fn append_resolutions(&self, dir: &Path, new: &[Resolution]) -> Result<(), AppendError> {
         self.appendable().map_err(AppendError::Clean)?;
         let before = log_len(dir).map_err(AppendError::Clean)?;
-        let Err(error) = append(dir, resolution) else {
+        let Err(error) = append(dir, new) else {
             return Ok(());
         };
         match take_back(dir, before) {
@@ -807,9 +816,6 @@ impl Quarantine {
         let (millis, sequence) = tests::CLOCK_AND_SEQUENCE
             .take()
             .unwrap_or((millis, sequence));
-        let contexts_bound = MAX_CONTEXTS;
-        #[cfg(test)]
-        let contexts_bound = tests::CONTEXTS_BOUND.take().unwrap_or(contexts_bound);
         let mut load = format!("{millis}-{sequence}");
         if self.dir.is_some() {
             // Opening the store inventories all surviving load files. The process-wide
@@ -833,14 +839,13 @@ impl Quarantine {
             },
             blank_nodes,
             count: AtomicU64::new(0),
-            contexts_bound,
             inner: Mutex::default(),
         }
     }
 }
 
 /// Why a resolution's append failed, as the log is afterwards
-/// ([`Quarantine::append_resolution`]).
+/// ([`Quarantine::append_resolutions`]).
 enum AppendError {
     /// The log is as it was before the append.
     Clean(io::Error),
@@ -848,17 +853,9 @@ enum AppendError {
     Unknown(io::Error),
 }
 
-impl AppendError {
-    fn into_io(self) -> io::Error {
-        match self {
-            Self::Clean(error) | Self::Unknown(error) => error,
-        }
-    }
-}
-
-/// Writes `resolution` to the resolutions log in `dir`. Only through
-/// [`Quarantine::append_resolution`], which takes back a failed write.
-fn append(dir: &Path, resolution: &Resolution) -> io::Result<()> {
+/// Writes `resolutions` to the resolutions log in `dir`. Only through
+/// [`Quarantine::append_resolutions`], which takes back a failed write.
+fn append(dir: &Path, resolutions: &[Resolution]) -> io::Result<()> {
     #[cfg(test)]
     if tests::FAIL_RESOLUTION_APPEND.get() {
         return Err(io::Error::other(
@@ -875,19 +872,23 @@ fn append(dir: &Path, resolution: &Resolution) -> io::Result<()> {
         .create(true)
         .append(true)
         .open(&path)?;
-    let line = serde_json::to_string(resolution).expect("a resolution serialises");
+    let line = |resolution| {
+        let json = serde_json::to_string(resolution).expect("a resolution serialises");
+        json + "\n"
+    };
+    let lines: String = resolutions.iter().map(line).collect();
     #[cfg(test)]
     if tests::TORN_RESOLUTION_APPEND.get() {
-        log.write_all(&line.as_bytes()[..line.len() / 2])?;
+        log.write_all(&lines.as_bytes()[..lines.len() / 2])?;
         return Err(io::Error::other("the resolution's append tore (a test's)"));
     }
-    log.write_all(format!("{line}\n").as_bytes())?;
+    log.write_all(lines.as_bytes())?;
     log.sync_data()?;
     // A log that is a link to a file elsewhere: its target's names are durable before the
     // resolution is acknowledged. After the append, which
     // makes a target not there yet; a failure refuses the resolution, written
     // but not known durable, as a failed sync below does, and every resolution's append, a
-    // commit note's included, takes it back through [`Quarantine::append_resolution`].
+    // commit note's included, takes it back through [`Quarantine::append_resolutions`].
     nrese_engine::place::name_existing_file(&path)?;
     #[cfg(test)]
     if tests::FAIL_LOG_DIR_SYNC.get() {
@@ -1037,6 +1038,18 @@ fn move_to(file: &mut File, at: &mut TextPosition, offset: u64) -> io::Result<()
     Ok(())
 }
 
+/// Where a text of at most `longest` of `bytes` ends: there, or before the character that
+/// starts before it and ends past it. Bytes that aren't UTF-8 are no character.
+fn cut(bytes: &[u8], longest: u64) -> usize {
+    let end = longest.min(bytes.len() as u64) as usize;
+    let crosses = |&at: &usize| {
+        let valid = bytes[at..].utf8_chunks().next().map(|chunk| chunk.valid());
+        let first = valid.and_then(|valid| valid.chars().next());
+        first.is_some_and(|first| at + first.len_utf8() > end)
+    };
+    (end.saturating_sub(3)..end).find(crosses).unwrap_or(end)
+}
+
 /// The payload format a statement of `format` is admitted in.
 fn payload_format(format: RdfFormat) -> Option<GraphResultFormat> {
     Some(match format {
@@ -1070,6 +1083,7 @@ pub fn readmit(
     id: &str,
     request: &Readmission,
 ) -> Result<Resolution, MutationError> {
+    ticket.claim(MutationKind::Statements)?;
     let quarantine = pipeline.store().quarantine();
     let _one = quarantine
         .resolving
@@ -1094,7 +1108,7 @@ pub fn readmit(
         let noted = std::sync::Arc::clone(&noted);
         let note: nrese_engine::CommitNote<'_> = Box::new(move |revision| {
             resolution.outcome = Outcome::Readmitted { revision };
-            match quarantine.append_resolution(&dir, &resolution) {
+            match quarantine.append_resolutions(&dir, std::slice::from_ref(&resolution)) {
                 Ok(()) => {
                     let _ = noted.set(revision);
                     #[cfg(test)]
@@ -1109,10 +1123,12 @@ pub fn readmit(
         note
     });
     let applied = pipeline.apply_noted(command, requester, ticket, note);
-    let revision = match applied {
-        Ok(MutationCommitReport::Applied { revision }) => revision,
-        Ok(other) => unreachable!("statements produced {other:?}"),
-        Err(error) => {
+    let (revision, later) = match (applied, ticket.write_effect().revision()) {
+        (Ok(MutationCommitReport::Applied { revision }), _) => (revision, Ok(())),
+        (Ok(other), _) => unreachable!("statements produced {other:?}"),
+        // Admitted, and a later step failed: resolved, and told of both.
+        (Err(error), Some(revision)) => (revision, Err(error)),
+        (Err(error), None) => {
             if noted.get().is_some() {
                 quarantine.state().deciding.insert(id.to_owned());
             }
@@ -1130,9 +1146,9 @@ pub fn readmit(
                 .resolutions
                 .insert(resolution.id.clone(), resolution.clone());
         }
-        None => quarantine.record(resolution.clone()).map_err(store_error)?,
+        None => (quarantine.record(vec![resolution.clone()])).map_err(store_error)?,
     }
-    Ok(resolution)
+    later.map(|()| resolution)
 }
 
 /// A file of a load, as its quarantine records it.
@@ -1180,6 +1196,16 @@ impl QuarantineCommitError {
         };
         format!(
             "the load published nothing. The quarantine record couldn't be kept: {self}. {advice}"
+        )
+    }
+
+    /// Tells the caller what happened when the load published `revision`, and what failed
+    /// `then` (a sentence with a leading space, or nothing); `retry_action` as in
+    /// [`Self::unpublished_message`].
+    pub fn published_message(&self, revision: u64, then: &str, retry_action: &str) -> String {
+        format!(
+            "the load completed at published revision {revision}. Its quarantine record couldn't be kept: {self}.{}{then} Don't {retry_action} it again.",
+            self.published_note()
         )
     }
 
@@ -1231,8 +1257,6 @@ pub(crate) struct Collector<'q> {
     target: Option<String>,
     blank_nodes: String,
     count: AtomicU64,
-    /// [`MAX_CONTEXTS`].
-    contexts_bound: u64,
     inner: Mutex<Collecting>,
 }
 
@@ -1264,6 +1288,7 @@ impl Collector<'_> {
     pub(crate) fn add(&self, file: usize, error: &RdfSyntaxError) -> StoreResult<()> {
         let source = &self.files[file];
         let skipped = error.statement();
+        let longest = self.quarantine.text_bound;
         let mut start = skipped.map_or(error.location().start, |s| s.span.start);
         let n = self.count.fetch_add(1, Ordering::Relaxed);
         if n < LOGGED {
@@ -1288,19 +1313,22 @@ impl Collector<'_> {
                 let length = skipped.span.end.offset.saturating_sub(start.offset);
                 let mut bytes = Vec::new();
                 reader.seek(SeekFrom::Start(start.offset))?;
-                reader.take(length.min(MAX_TEXT)).read_to_end(&mut bytes)?;
+                // With what a character that starts before the cut can have after it.
+                let read = length.min(longest.saturating_add(3));
+                reader.take(read).read_to_end(&mut bytes)?;
+                bytes.truncate(cut(&bytes, longest));
                 let (text, not_utf8) = match String::from_utf8(bytes) {
                     Ok(text) => (text, false),
                     Err(error) => (String::from_utf8_lossy(error.as_bytes()).into_owned(), true),
                 };
-                (Some(text), length > MAX_TEXT, not_utf8)
+                (Some(text), length > longest, not_utf8)
             }
         };
         let mut context = skipped.map_or("", |s| s.context.as_str());
         let length = context.len() as u64;
         // Left out whole: part of an RDF/XML or JSON-LD one reads as nothing.
-        if length > MAX_TEXT && matches!(source.format, RdfFormat::RdfXml | RdfFormat::JsonLd)
-            || inner.contexts + length > self.contexts_bound
+        if length > longest && matches!(source.format, RdfFormat::RdfXml | RdfFormat::JsonLd)
+            || inner.contexts + length > self.quarantine.contexts_bound
         {
             (context, truncated) = ("", true);
         }
@@ -1674,9 +1702,6 @@ mod tests {
     thread_local! {
         /// Repeat a candidate load ID across simulated process restarts.
         pub(super) static CLOCK_AND_SEQUENCE: std::cell::Cell<Option<(u128, u64)>> =
-            const { std::cell::Cell::new(None) };
-        /// The next load's bound on its records' contexts, in place of `MAX_CONTEXTS`.
-        pub(super) static CONTEXTS_BOUND: std::cell::Cell<Option<u64>> =
             const { std::cell::Cell::new(None) };
         /// The quarantine directory's sync after a resolution's append fails.
         pub(super) static FAIL_LOG_DIR_SYNC: std::cell::Cell<bool> =
@@ -2081,8 +2106,11 @@ mod tests {
         .unwrap();
         let turtle = dir.path().join("b.ttl");
         fs::write(&turtle, "@prefix e: <urn:e:> .\ne:s e:p .\n").unwrap();
-        CONTEXTS_BOUND.set(Some(2 * context.len() as u64));
-        let store = crate::StoreService::new(crate::StoreConfig::in_memory()).unwrap();
+        let store = crate::StoreService::new(crate::StoreConfig {
+            quarantine_context_bytes: 2 * context.len() as u64,
+            ..crate::StoreConfig::in_memory()
+        })
+        .unwrap();
         store
             .bulk_load(&crate::BulkLoadRequest {
                 files: vec![json, turtle],
@@ -2107,6 +2135,106 @@ mod tests {
                 (Some("e:s e:p ."), "", true),
             ]
         );
+    }
+
+    // Spec: docs/design/quarantine.md section 2: a text longer than
+    // `store.quarantine_text_bytes` keeps its start, and an RDF/XML or JSON-LD context longer
+    // than it is left out; both are marked. A Turtle context isn't bounded by it.
+    #[test]
+    fn a_statements_text_and_document_context_are_kept_up_to_the_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad = r#"{"@id": 42}"#;
+        let json = |name: &str, context: &str| {
+            let path = dir.path().join(name);
+            let document =
+                format!(r#"{{"@context": {context}, "@graph": [{bad}, {{"@id": 422}}]}}"#);
+            fs::write(&path, document).unwrap();
+            path
+        };
+        let fits = json("a.jsonld", r#"{"p":"u:p"}"#);
+        let longer = json("b.jsonld", r#"{"p":"u:pp"}"#);
+        let turtle = dir.path().join("c.ttl");
+        fs::write(&turtle, "@prefix e: <urn:e:> .\ne:ss e:pp .\n").unwrap();
+        let store = crate::StoreService::new(crate::StoreConfig {
+            quarantine_text_bytes: bad.len() as u64,
+            ..crate::StoreConfig::in_memory()
+        })
+        .unwrap();
+        store
+            .bulk_load(&crate::BulkLoadRequest {
+                files: vec![fits, longer, turtle],
+                replace: false,
+                graph: crate::GraphTarget::DefaultGraph,
+                invalid: None,
+            })
+            .unwrap();
+        let listed = store.quarantine().list(&QuarantineFilter::default());
+        let listed = listed.unwrap();
+        let kept: Vec<_> = listed
+            .iter()
+            .map(|item| &item.statement)
+            .map(|s| {
+                // Without the line of the file's own base IRI, which a Turtle context starts with.
+                let context = &s.context[s.context.find("@prefix").unwrap_or(0)..];
+                (s.text.as_deref().unwrap(), context, s.truncated)
+            })
+            .collect();
+        let (context, prefix) = (r#"{"p":"u:p"}"#, "@prefix e: <urn:e:> .\n");
+        assert_eq!(
+            kept,
+            [
+                (bad, context, false),
+                (r#"{"@id": 422"#, context, true),
+                (bad, "", true),
+                (r#"{"@id": 422"#, "", true),
+                ("e:ss e:pp .", prefix, false),
+            ]
+        );
+    }
+
+    // Spec: docs/design/quarantine.md section 2: a text is cut before a character that would
+    // pass the setting; only bytes that aren't UTF-8 in the file make it `not_utf8`.
+    #[test]
+    fn a_text_cut_inside_a_character_ends_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        // The text kept is cut after the seventh byte.
+        let lines: [(&[u8], &str, bool); 5] = [
+            // The first of two bytes of `é`; the second; the third of four.
+            ("<urn:aé> bad .\n".as_bytes(), "<urn:a", false),
+            ("<ur:aé> bad .\n".as_bytes(), "<ur:aé", false),
+            ("<u:a😀> bad .\n".as_bytes(), "<u:a", false),
+            // Inside `é`, after a byte that isn't UTF-8.
+            (b"<ur\xff:a\xc3\xa9> bad .\n", "<ur\u{fffd}:a", true),
+            // The start of a character that doesn't go on: a byte that isn't UTF-8.
+            (b"<urn:a\xc3(> bad .\n", "<urn:a\u{fffd}", true),
+        ];
+        let mut files = Vec::new();
+        for (n, (line, ..)) in lines.iter().enumerate() {
+            let path = dir.path().join(format!("{n}.nt"));
+            fs::write(&path, line).unwrap();
+            files.push(path);
+        }
+        let store = crate::StoreService::new(crate::StoreConfig {
+            quarantine_text_bytes: 7,
+            ..crate::StoreConfig::in_memory()
+        })
+        .unwrap();
+        store
+            .bulk_load(&crate::BulkLoadRequest {
+                files,
+                replace: false,
+                graph: crate::GraphTarget::DefaultGraph,
+                invalid: None,
+            })
+            .unwrap();
+        let listed = store.quarantine().list(&QuarantineFilter::default());
+        let listed = listed.unwrap();
+        let kept: Vec<_> = listed
+            .iter()
+            .map(|item| &item.statement)
+            .map(|s| (s.text.as_deref().unwrap(), s.truncated, s.not_utf8))
+            .collect();
+        assert_eq!(kept, lines.map(|(_, text, bad)| (text, true, bad)));
     }
 
     /// A load of one invalid statement: it publishes nothing.
@@ -2198,6 +2326,11 @@ mod tests {
         }
     }
 
+    /// The revision of a load that published without its quarantine record, and why.
+    fn unkept<T>(result: &Result<T, StoreError>) -> Option<(u64, &QuarantineCommitError)> {
+        result.as_ref().err()?.unkept_quarantine()
+    }
+
     /// A load that published nothing, whose file's placement wasn't made durable, takes its
     /// file back: nothing of it is listed or counted, and sending it again is safe.
     #[test]
@@ -2283,7 +2416,7 @@ mod tests {
             quarantine.fail_next_placement_sync();
         });
 
-        let Err(StoreError::LoadPublished { revision, .. }) = &run.result else {
+        let Some((revision, _)) = unkept(&run.result) else {
             panic!("{:?}", run.result);
         };
         let listed = run.listed();
@@ -2324,10 +2457,8 @@ mod tests {
         let published = FailedCommit::run(MIXED_LOAD, |quarantine, _| {
             quarantine.fail_next_rename_after_moving();
         });
-        let Err(StoreError::LoadPublished {
-            reason: QuarantineCommitError::PossiblyListed { load, .. },
-            ..
-        }) = &published.result
+        let Some((_, QuarantineCommitError::PossiblyListed { load, .. })) =
+            unkept(&published.result)
         else {
             panic!("{:?}", published.result);
         };
@@ -2406,11 +2537,8 @@ mod tests {
             quarantine.fail_next_rename_and_existence_check();
         });
 
-        let Err(StoreError::LoadPublished {
-            revision,
-            reason: QuarantineCommitError::PossiblyListed { load, .. },
-            ..
-        }) = &run.result
+        let Some((revision, QuarantineCommitError::PossiblyListed { load, .. })) =
+            unkept(&run.result)
         else {
             panic!("{:?}", run.result);
         };
@@ -2446,10 +2574,8 @@ mod tests {
         quarantine.fail_next_rename_after_moving();
         quarantine.fail_next_existence_check();
         let uncounted = bulk_load();
-        let Err(StoreError::LoadPublished {
-            reason: QuarantineCommitError::PossiblyListed { load, seen, .. },
-            ..
-        }) = &uncounted
+        let Some((_, QuarantineCommitError::PossiblyListed { load, seen, .. })) =
+            unkept(&uncounted)
         else {
             panic!("{uncounted:?}");
         };
@@ -2772,6 +2898,65 @@ mod tests {
             ));
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// An on-disk store in `dir` whose quarantine holds two statements, and their ids.
+    fn two_open(dir: &Path) -> (crate::StoreService, Vec<String>) {
+        let store_dir = dir.join("store");
+        fs::create_dir_all(&store_dir).unwrap();
+        let ids = quarantined(&store_dir, dir).to_vec();
+        let store = crate::StoreService::new(crate::StoreConfig::on_disk(&store_dir)).unwrap();
+        (store, ids)
+    }
+
+    /// A discard whose record may or may not be in the log (its append failed, and taking it
+    /// back failed too) is told as unknown until the store opens again, not as an I/O error,
+    /// which would read as nothing recorded.
+    #[test]
+    fn a_discard_that_may_be_recorded_is_told_as_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, ids) = two_open(dir.path());
+        FAIL_LOG_DIR_SYNC.set(true);
+        FAIL_TAKE_BACK.set(true);
+        let told = store.quarantine().discard(&ids[..1], None);
+        FAIL_TAKE_BACK.set(false);
+        FAIL_LOG_DIR_SYNC.set(false);
+        let told = told.unwrap_err().to_string();
+        assert!(
+            told.contains("unknown until the store is opened again"),
+            "{told}"
+        );
+    }
+
+    /// A discard of several statements is recorded for all of them or for none, wherever a
+    /// sync of its log's directory fails.
+    #[test]
+    fn a_discard_that_fails_discards_none_of_its_statements() {
+        use nrese_engine::fault_points::fail_dir_sync_after;
+        let mut failed = 0;
+        for passes in 0..12 {
+            let dir = tempfile::tempdir().unwrap();
+            let (store, ids) = two_open(dir.path());
+            let log_dir = dir.path().join("store").join(DIR);
+            fail_dir_sync_after(Some((&log_dir, passes)));
+            let discarded = store.quarantine().discard(&ids, None);
+            fail_dir_sync_after(None);
+            let left = if discarded.is_ok() { 0 } else { 2 };
+            failed += usize::from(discarded.is_err());
+            assert_eq!(
+                store.quarantine().open_count(),
+                left,
+                "{passes}: {discarded:?}"
+            );
+            drop(store);
+            let store_dir = dir.path().join("store");
+            let store = crate::StoreService::new(crate::StoreConfig::on_disk(&store_dir)).unwrap();
+            assert_eq!(store.quarantine().open_count(), left, "{passes}, reopened");
+        }
+        assert!(
+            failed > 0,
+            "the setup: no sync of the log's directory failed"
+        );
     }
 
     /// A resolution appended through a log that is a link to a file elsewhere is acknowledged

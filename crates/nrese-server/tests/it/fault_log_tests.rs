@@ -110,7 +110,7 @@ async fn a_500_is_one_line_with_the_id_its_answer_carries() -> TestResult {
         PolicyConfig::default(),
         ReasonerConfig::default(),
     )?;
-    let app = nrese_server::build_app(state.clone());
+    let app = crate::support::build_app(state.clone());
     let (log, _guard) = Log::start();
     let long = "0123456789".repeat(500);
     // The id sent, and how it is logged; `None`: as the answer carries it.
@@ -157,7 +157,7 @@ async fn a_quarantined_servers_probes_leave_a_fault_alone_in_the_log() -> TestRe
     unreasoned(state.store(), CLASH);
     let rules = nrese_reasoner::rulesets::Ruleset::Owl2Rl;
     state.store().rematerialise(rules)?;
-    let app = nrese_server::build_app(state.clone());
+    let app = crate::support::build_app(state.clone());
     let (log, _guard) = Log::start();
     for n in 0..10 {
         let path = ["/readyz", "/api/v1/health"][n % 2];

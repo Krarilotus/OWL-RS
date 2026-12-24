@@ -64,7 +64,10 @@ impl Intern for Table {
             Some(tag) => Literal::new_language_tagged_literal(lexical, tag).unwrap_or_else(|_| {
                 Literal::new_language_tagged_literal_unchecked(lexical, tag.to_lowercase())
             }),
-            None => Literal::new_typed_literal(lexical, NamedNode::new_unchecked(datatype)),
+            None => {
+                let datatype = nrese_rdf::Datatype::new(NamedNode::new_unchecked(datatype));
+                Literal::new_typed_literal(lexical, datatype.expect("a datatype without a tag"))
+            }
         };
         self.id(literal.into())
     }
