@@ -168,6 +168,8 @@ pub struct StoreConfig {
     /// first, once in a store's life; earlier versions can't open it after that. The inferences
     /// are derived again after such an open, as after the ontology's preload, by
     /// [`crate::MutationPipeline::open`]: until then reads see the old ones, not certified. A command that only reads takes `AsFound`; a replica always has `Earlier`.
+    /// The open can't know rules that are registered later: a program that embeds the store takes
+    /// `AsFound` if its rules name such a string, which they wouldn't match after the conversion.
     pub format: nrese_engine::StoreFormat,
     /// The rules in effect name such a string: `AsFound` then, whatever `format` says.
     pub rules_name_untagged: bool,
