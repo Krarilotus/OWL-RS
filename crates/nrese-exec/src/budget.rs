@@ -1323,9 +1323,10 @@ impl<B: Deref<Target = Budget>> Reservation<B> {
     }
 
     /// [`Self::charge`] with no refusal recorded, on the budget or above: for a charge of work
-    /// that runs again where it is refused ([`crate::Finish::charge`]). Its own method, so the
-    /// ordinary charge carries no choice of whether to record.
-    pub(crate) fn charge_unrecorded(&mut self, bytes: usize) -> Result<(), BudgetExceeded> {
+    /// that runs again where it is refused ([`crate::Finish::charge`]), or that its caller then
+    /// does another way in less room. Its own method, so the ordinary charge carries no choice
+    /// of whether to record.
+    pub fn charge_unrecorded(&mut self, bytes: usize) -> Result<(), BudgetExceeded> {
         if bytes == 0 {
             return Ok(());
         }
@@ -1407,6 +1408,38 @@ impl<B: Deref<Target = Budget>> Reservation<B> {
             }
         }
         self.bytes += bytes;
+    }
+
+    /// The bytes, held on `part` from now on: another part of the same envelope, without a limit
+    /// of its own. The envelope and the levels above it hold them throughout, so no use or peak
+    /// there changes and nothing can refuse the move.
+    ///
+    /// # Panics
+    /// If the two aren't parts of one envelope, or `part` has a limit.
+    pub fn moved_to<C: Deref<Target = Budget>>(mut self, part: C) -> Reservation<C> {
+        let siblings = match (&self.budget.parent, &part.parent) {
+            (Some(Parent::Envelope(from)), Some(Parent::Envelope(to))) => {
+                Arc::ptr_eq(&from.0, &to.0)
+            }
+            _ => false,
+        };
+        assert!(
+            siblings && part.limit == usize::MAX,
+            "moved_to: not a sibling part"
+        );
+        let mut moved = Reservation::new(part);
+        moved.bytes = std::mem::take(&mut self.bytes);
+        let taken = moved.budget.take_own(moved.bytes, false);
+        taken.expect("a part without a limit");
+        self.budget.give_own(moved.bytes);
+        // Covered throughout, as in [`Self::absorb`].
+        #[cfg(any(test, feature = "measure"))]
+        {
+            moved.tag = self.tag;
+            crate::measure::reserved(&moved.budget, moved.tag, moved.bytes);
+            crate::measure::unreserved(&self.budget, self.tag, moved.bytes);
+        }
+        moved
     }
 
     /// Hands the bytes to a holder that releases them itself (with [`Budget::release`]);
@@ -3256,6 +3289,31 @@ mod tests {
         drop(held);
         assert_eq!((request.used(), server.used()), (0, 0));
         assert_eq!(request.peak(), 55);
+    }
+
+    /// Spec: bytes moved from one part of a request to another are held by the request
+    /// throughout: neither its use nor its peak changes, nor the server's, also where neither has
+    /// room for them twice; and nothing is recorded as refused.
+    ///
+    /// - Input: 60 bytes on an optional part, all that the request and the server allow, moved to
+    ///   an ordinary part, then dropped.
+    /// - Expected: 60 used on the new part and none on the old, 60 above before and after, the peak
+    ///   60; nothing used once dropped.
+    #[test]
+    fn bytes_moved_between_parts_are_held_above_once() {
+        let server = SharedBudget::new(60);
+        let request = Envelope::new(Some(60), Some(Arc::clone(&server)));
+        let (optional, part) = (request.optional_part(), request.part());
+        let mut held = Reservation::new(&optional);
+        held.charge(60).unwrap();
+        let above = || (request.used(), request.peak(), server.used(), server.peak());
+        assert_eq!(above(), (60, 60, 60, 60));
+        let moved = held.moved_to(&part);
+        assert_eq!((moved.bytes(), part.used(), optional.used()), (60, 60, 0));
+        assert_eq!(above(), (60, 60, 60, 60));
+        assert!(!request.refused() && !part.refused() && !optional.refused());
+        drop(moved);
+        assert_eq!((part.used(), request.used(), server.used()), (0, 0, 0));
     }
 
     /// An optional part's bytes are the request's and the server's like any part's. A

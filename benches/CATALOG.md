@@ -42,7 +42,7 @@ reasoning work where known.
 
 Reasoning (same runs): LUBM 100 load and OWL 2 RL closure, NRESE 6.5 s, Nemo 411 s,
 nemo-sparq 127 s; OWL2Bench RL-1, NRESE 0.9 s, Nemo 31 min, owlrl past its limit; LUBM 1000,
-NRESE 82 s at a 21.7 GiB peak, nemo-sparq out of memory.
+NRESE 82 s at a 21.2 GiB peak, nemo-sparq out of memory.
 
 Rules of thumb from these: N-Triples take 100-190 B per statement on disk; NRESE's store
 about 56 B, its load about 100 B at peak (less under a bulk-load budget), its OWL 2 RL
@@ -178,7 +178,7 @@ Later goals, from QLever's other strengths (catalogue rows only; no work now):
 
 | Benchmark | Licence, redistribution | Data: disk / NRESE RAM | Setup | Runtime | Systems |
 |---|---|---|---|---|---|
-| LUBM | generator GPL-2.0; data generated | 1000: 24.7 GB N-Triples, 21.7 GiB peak, 5.3 GB store (measured) | 0 | 100: NRESE 6.5 s, Nemo 411 s; 1000: NRESE 82 s (measured) | NRESE, Nemo, owlrl, Jena, GraphDB, RDFox, RDF4J (RDFS) |
+| LUBM | generator GPL-2.0; data generated | 1000: 24.7 GB N-Triples, 21.2 GiB peak, 5.2 GiB store (measured) | 0 | 100: NRESE 6.5 s, Nemo 411 s; 1000: NRESE 82 s (measured) | NRESE, Nemo, owlrl, Jena, GraphDB, RDFox, RDF4J (RDFS) |
 | OWL2Bench | generator Apache-2.0, queries CC-BY-4.0 | RL-1: 7.7 MB, 1.0 GiB serving (measured, an anomaly, P2) | 0 | RL-1: NRESE 0.9 s, Nemo 31 min (measured) | as LUBM |
 | Real ontologies | as the basics mix | DBpedia core + ontology: 9.2 GB; closure est. 100-150 M statements, 15 GB peak | 1 | NRESE minutes; Nemo hours (est. from LUBM) | NRESE, Nemo, Jena, GraphDB, RDFox |
 | Claros, Reactome, UniProt | Claros: research data from RDFox's test sets, licence unstated (ask Oxford); Reactome CC-BY 4.0; UniProt CC-BY 4.0 | Claros: about 19 M facts in (reported); LE's closure is many times that: size it on a cluster first | 2 | Claros-L minutes; LE hours | NRESE, Nemo, VLog, RDFox, GraphDB |
@@ -658,6 +658,16 @@ the tableau). Pairs that hang are recorded in their case (`hangs`) and not run a
 | `deletes-tail` | maintenance | owl2-rl | graphdb: owl2-rl |  | 3,000 people of the data deleted one per commit under OWL 2 RL: the tail of deletion latency (p99) |
 | `dl-pipeline` | dl | dl | hermit: dl, openllet: dl, konclude: dl |  | a 60,000-class Horn ontology through the DL pipeline: reading, normalisation and the tableau's phases timed apart |
 | `parse-large` | parse | none | none: NRESE's own column |  | parsing and planning without running: 5,000 VALUES, a 1,000-pattern BGP, 500 UNIONs, 120 nested OPTIONALs, 50 nested subqueries, 2,000 ORs, 300 path alternatives, an expression 120 deep (the parser stops at 128 levels); and one text per parser check: 40 nested groups each with a BIND and a LATERAL, VALUES over 500 names, a projection and GROUP BY over 300 names, one aggregate used 300 times, 300 variables with leading underscores, 60 nested OPTIONALs with three BINDs after each |
+| `read-brf` | parse | none | none: NRESE's own column |  | the Binary RDF reader alone, one thread, as a bulk load calls it (recovering, from a reader), nothing stored: 20,000 typed literals |
+| `read-rdfxml` | parse | none | none: NRESE's own column |  | the RDF/XML reader alone, as read-brf: 5,000 nodes of ten statements each, with languages, an entity, relative IRIs and nested nodes |
+| `load-brf` | load | none | none: NRESE's own column |  | 150,000 typed literals loaded from Binary RDF, which a bulk load reads on one thread and interns on the pool; read-brf is the reader's part |
+| `limit-join-deep` | query | none | none: NRESE's own column |  | a page of ten rows behind OFFSET 110 over a join of two patterns of 100,000 and 106,000 rows, where every third row has a partner: what a page costs that doesn't fill from the join's first rows |
+| `lookup-limit` | query | none | none: NRESE's own column |  | one subject's name with a LIMIT: so short that a query's set-up shows, which longer queries hide |
+| `lookup-ask` | query | none | none: NRESE's own column |  | lookup-limit's question as an ASK, the shortest query there is |
+| `inferred-page` | query | rdfs | none: NRESE's own column |  | ten rows of a join whose first pattern, 100,000 stated and 2,000 inferred rows, is read whole: the cost a row of merging both kinds |
+| `filter-regex` | operator | none | none: NRESE's own column |  | a FILTER of ten regular expressions, none of which ever matches, over 5,000 short texts: the cost of a search |
+| `replace-short` | operator | none | none: NRESE's own column |  | REPLACE with a short pattern over 5,000 short texts. It guards a gain: v1.5.0 took some seventy times the instructions, and more than a twentieth of them again is a loss |
+| `fits` | memory | rdfs | none: NRESE's own column |  | 131,072 rows of one pattern, half stated and half inferred, read after a commit elsewhere under a memory limit of 2.76 MB: the least that v1.5.0 answers under, and 5 %. The case passes where the query is answered; its time says little. The loaded store isn't asked, as it needs 4.2 MB |
 | `parse-turtle-flat` | parse | none | none: NRESE's own column |  | the Turtle parser alone, one thread, from memory: 1 M flat IRI triples (250,000 subjects, four each, no brackets), the parser's per-token cost |
 | `split-turtle-flat` | parse | none | none: NRESE's own column |  | the Turtle splitter alone (bulk load's skim before its parallel parse), one thread, from memory: the parse-turtle-flat file cut into 16 chunks, recovering, nothing parsed |
 | `split-turtle-nested` | parse | none | none: NRESE's own column |  | the Turtle splitter alone, one thread, from memory: the parse-turtle-nested file (every bracket) cut into 16 chunks, recovering, nothing parsed |

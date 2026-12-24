@@ -28,7 +28,7 @@ pub async fn execute_tell(
     let request = TellRequest {
         target,
         format: parse_tell_content_format(header_value_str(headers.get(header::CONTENT_TYPE)))?,
-        base_iri: parse_rdf_base_iri(&headers),
+        base_iri: parse_rdf_base_iri(&headers)?,
         payload: body.to_vec(),
     };
 
