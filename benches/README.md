@@ -178,6 +178,7 @@ benches/
 | [probes](probes/README.md) | one property at a time | one script each | stdout | — |
 | [term-reads-count](term-reads-count/src/lib.rs) | instructions and allocations per row of the engine's committed term reads and a transaction's pending deltas, A against B (a count case pending its registry kind; Linux, under `perf stat`) | `term-reads-count --shape … --op …`, `--count allocs` | the job's directory | — |
 | [count](count/README.md) | instructions of seven store cases, two commits against each other; it reports and decides nothing (callgrind, one fleet job) | `count.sh BEFORE AFTER`, `count.sh report JOB` | the fleet job's results | — |
+| [count, night plan](count/README.md#the-night-plan) | instructions of the catalogue's cases on the last release and on one head, by row and crate | `night.sh [HEAD] [--crates A,B]`, `night.sh report JOB` | the fleet job's results | — |
 | [cluster](cluster/README.md) | the suite on a SLURM cluster | `suite.sbatch` | the job's directory | record in `runs/` |
 
 A case without an answer check times only that it ran: consult its checks before reading

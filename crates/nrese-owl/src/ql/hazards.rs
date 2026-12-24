@@ -90,7 +90,7 @@ pub enum Hazard {
 /// (cls-hv2), a someValuesFrom (cls-svf1) or a qualified maximum (`owl:onDataRange`, which
 /// cls-maxqc1-4 don't read: [`Ontology::qualified_data_max`]) on it. `None`: the closure's
 /// answers don't rest on these. The property a QL reason names: of several, the least by
-/// value ([`ReadView::least`]).
+/// value (`ReadView::least`).
 pub fn reads_data_values(ontology: &Ontology) -> Option<Term> {
     data_values(ontology, &mut Poll::unstopped(), true).expect("never stops")
 }

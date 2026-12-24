@@ -1683,3 +1683,24 @@ fn a_language_tagged_value_keeps_its_builtin_datatype() {
     );
     assert!(result.omissions.causes.contains(&Cause::GlobalRestriction));
 }
+
+/// Spec: a ruleset is OWL 2 QL by its base, all that stands before the first `+custom:`, and has
+/// rules of the user's own where one follows.
+#[test]
+fn a_ruleset_is_ql_by_its_base() {
+    for (ruleset, ql) in [
+        ("owl2-ql", Some(false)),
+        ("owl2-ql+custom:x", Some(true)),
+        ("owl2-ql+custom:", Some(true)),
+        ("owl2-ql+custom:a+custom:b", Some(true)),
+        ("owl2-qlx", None),
+        ("owl2-qlx+custom:x", None),
+        ("owl2-ql+customx", None),
+        ("owl2-rl+custom:owl2-ql", None),
+        ("custom:owl2-ql", None),
+        ("+custom:owl2-ql", None),
+        ("", None),
+    ] {
+        assert_eq!(QlAssessment::ruleset(ruleset), ql, "{ruleset:?}");
+    }
+}
