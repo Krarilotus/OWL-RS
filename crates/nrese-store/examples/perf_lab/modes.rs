@@ -639,8 +639,8 @@ pub fn parse_turtle(file: &Path, runs: usize) -> Result<String, Box<dyn std::err
 }
 
 /// The file read `runs` times on this thread as a bulk load reads a format that it doesn't split
-/// (its format by its ending, from a reader, recovering), nothing stored: the reader's own cost.
-/// A statement that can't be read fails the run.
+/// (its format by its ending, from a reader, recovering, each statement its own copy), nothing
+/// stored: the reader's own cost. A statement that can't be read fails the run.
 pub fn read(file: &Path, runs: usize) -> Result<String, Box<dyn std::error::Error>> {
     use nrese_rdf_io::{RdfFormat, RdfParser};
     let ending = file
@@ -651,13 +651,13 @@ pub fn read(file: &Path, runs: usize) -> Result<String, Box<dyn std::error::Erro
     let (mut times, mut quads) = (Vec::new(), 0u64);
     for _ in 0..runs {
         let at = Instant::now();
-        let mut parser = RdfParser::from_format(format)
+        let parser = RdfParser::from_format(format)
             .with_base_iri("file:///data")?
             .recovering()
             .for_reader(std::io::BufReader::new(std::fs::File::open(file)?));
         quads = 0;
-        while let Some(quad) = parser.next_ref() {
-            quad?;
+        for quad in parser {
+            std::hint::black_box(quad?);
             quads += 1;
         }
         times.push(at.elapsed());
