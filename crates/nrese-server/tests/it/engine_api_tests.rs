@@ -756,13 +756,15 @@ async fn imports_load_documents_and_reason_over_them() {
         Method::POST,
         &format!("{base}/import?replace=true&skip_errors=true"),
         Some("application/n-triples"),
-        "<http://example.com/y> <http://example.com/p> \"2\" .\nthis is not a statement\n",
+        "<http://example.com/y> <http://example.com/p> \"2\" .\n<http://example.com/y> <a b> \"3\" .\n",
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{text}");
     let report: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!(report["skipped"], 1, "{text}");
     assert_eq!(report["quarantined"], 1, "{text}");
+    assert_eq!(report["quarantined_at_least"], false, "{text}");
+    assert_eq!(report["quarantined_records"], 1, "{text}");
     assert_eq!(report["examples"][0]["line"], 2, "{text}");
     let all = "SELECT (COUNT(*) AS ?n) WHERE { { ?s ?p ?o } UNION { GRAPH ?g { ?s ?p ?o } } FILTER(?p != <http://www.w3.org/1999/02/22-rdf-syntax-ns#type>) }";
     let (_, text) = send(
@@ -799,7 +801,10 @@ async fn imports_load_documents_and_reason_over_them() {
     .await;
     assert_eq!(status, StatusCode::OK, "{text}");
     let report: serde_json::Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(report["quarantined"], 1, "{text}");
+    // One record; what doesn't start as a statement does counts as none, at least.
+    assert_eq!(report["quarantined"], 0, "{text}");
+    assert_eq!(report["quarantined_at_least"], true, "{text}");
+    assert_eq!(report["quarantined_records"], 1, "{text}");
     assert!(report["load"].is_string(), "{text}");
     for strict in ["invalid=strict", "strict=true"] {
         let (status, _) = send(

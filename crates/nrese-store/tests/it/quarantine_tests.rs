@@ -946,7 +946,9 @@ fn the_count_of_what_was_lost_is_the_same_however_much_text_is_kept() {
     let long = format!("<urn:s> <urn:p> \"{}\" <bad iri> .", "x".repeat(1 << 20));
     let mut wrong = Vec::new();
     let ttl = "<urn:s> <urn:p> 1, 1 ; <urn:q> <a%&b> .";
-    let cases: [(&str, &[u8], u64, (u64, bool)); 9] = [
+    // The file's name, its text, the records, and the count with whether there may be more.
+    type Case<'t> = (&'t str, &'t [u8], u64, (u64, bool));
+    let cases: [Case<'_>; 9] = [
         ("a.nt", b"<urn:s> <urn:p> <bad iri> .", 1, (1, false)),
         ("a.nt", b"<urn:s> <urn:p> \"\xFF\" .", 1, (1, false)),
         (
