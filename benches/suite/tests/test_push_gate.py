@@ -1534,7 +1534,8 @@ class WindowsCheck(Repo):
         """Spec (24 Dec 2026: a Windows host crashed under a merge check, and its caller had to find out where to go
         on): the fleet says the job ended with its host, so the check's last line names the hosts the fleet would
         run the same job on, as the next call takes them: never the lost one, one that can't run it, or one that is closed now
-        (by a rule of the fleet, or unreachable), which is named apart. Without such a host, or without the fleet's answer, it says that.
+        (by a rule of the fleet, or unreachable), which is named apart. One that can't take it yet is named with the
+        fleet's reason: a pause the fleet doesn't mark as one is seen there. Without such a host, or without the fleet's answer, it says that.
         A job that ended otherwise gets no such line, results or none."""
         tip = self.commit("a.txt", "a changed\n")
         fleet = (self.fake / "fleet").read_text()
@@ -1542,7 +1543,9 @@ class WindowsCheck(Repo):
             '  results) ', '  check) cp "$2" "$FAKE/checked"; [ -s "$FAKE/check.json" ] || exit 1; cat "$FAKE/check.json" ;;\n'
             '  results) [ "$3" != --json ] || { cat "$FAKE/ended.json"; exit; }; [ ! -e "$FAKE/none" ] || exit 1; '), newline="\n")
         lost, linux = {"host": "lost-host", "verdict": "later"}, {"host": "linux-host", "verdict": "never"}
-        other = {"host": "other-host", "verdict": "later", "reason_typed": {"code": "policy"}}
+        other = {"host": "other-host", "verdict": "open"}
+        paused = {"host": "paused-host", "verdict": "later", "reason": "MANUAL-PAUSE by its owner:\n" + "x" * 90,
+                  "reason_typed": {"code": "policy"}}
         ruled = {"host": "ruled-host", "verdict": "later", "reason_typed": {"code": "policy", "rule": "r1"}}
         down = {"host": "down-host", "verdict": "later", "reason_typed": {"code": "unreachable"}}
         self.env.update(NRESE_GATE_HOSTS="lost-host", NRESE_FLEET_SILENT_S="1")
@@ -1551,6 +1554,8 @@ class WindowsCheck(Repo):
                 ("host-lost", [lost, linux, other], True, f"{was}: {call}"),
                 ("host-lost", [lost, linux, other], False, f"{was}: {call}"),
                 ("host-lost", [lost, ruled, other, down], True, f"{was}: {call} (closed now: ruled-host down-host)"),
+                ("host-lost", [lost, paused, ruled], True, f"{was}: call again with NRESE_GATE_HOSTS='paused-host' (paused-host not "
+                 f"yet: MANUAL-PAUSE by its owner: {'x' * 63}; closed now: ruled-host)"),
                 ("host-lost", [lost, ruled], True, f"{was}; closed now: ruled-host, and no other can run it"),
                 ("host-lost", [lost, linux], True, f"{was}, and no other host of the fleet can run it"),
                 ("host-lost", None, True, f"{was}; the fleet didn't say where else it can run"),

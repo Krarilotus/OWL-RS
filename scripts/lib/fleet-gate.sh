@@ -207,8 +207,9 @@ take_up() {
 }
 
 # elsewhere: where this call's Windows job was lost with its host, WHERE says which others the fleet would run it on (its
-# check of the same job, under another id and held to no host). A lost Linux job the fleet queues again itself, and a
-# confirming run (rechecks) is no first call's to repeat.
+# check of the same job, under another id and held to no host), each that can't take it now with the fleet's reason. Not for
+# a Linux job: on a landing push the variable would bind the Windows part too. Nor for a confirming run (rechecks), whose
+# pass on a first call would hide the failure.
 elsewhere() {
   [ "$os" = windows ] && [ -z "$rechecks" ] || return 0
   [ "$(timeout --kill-after=10 60 "$fleet_bin" results "$fleet_id" --json 2> /dev/null | fleet_field result.cause)" = host-lost ] || return 0
@@ -224,10 +225,13 @@ except (ValueError, LookupError, TypeError):
     sys.exit(print(said + "; the fleet didn\x27t say where else it can run"))
 why = lambda h: h.get("reason_typed") or {}
 closed = [h["host"] for h in hosts if why(h).get("rule") or why(h).get("code") == "unreachable"]
-free = " ".join(h["host"] for h in hosts if h["host"] not in closed)
+free = [h for h in hosts if h["host"] not in closed]
 held = "closed now: " + " ".join(closed)
 if free:
-    print(said + ": call again with NRESE_GATE_HOSTS=\x27" + free + "\x27" + (" (" + held + ")" if closed else ""))
+    notes = [h["host"] + " not yet: " + " ".join(str(h.get("reason")).split())[:90] for h in free if h["verdict"] == "later"]
+    notes += [held] * bool(closed)
+    print(said + ": call again with NRESE_GATE_HOSTS=\x27" + " ".join(h["host"] for h in free) + "\x27"
+          + (" (" + "; ".join(notes) + ")" if notes else ""))
 else:
     print(said + ("; " + held + ", and no other can run it" if closed else ", and no other host of the fleet can run it"))' \
     "$fleet_host" 2> /dev/null | tr -d '\r' > "$where"
