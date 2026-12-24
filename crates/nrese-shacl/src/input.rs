@@ -2,12 +2,14 @@
 
 use std::borrow::Borrow;
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use nrese_engine::{EncodedQuad, QuadPattern, ReadModel, Snapshot, TermId};
 use nrese_rdf::{Quad, Term, TermRef};
-use nrese_sparql::{CancellationToken, QueryEvaluationError, ReadView};
+use nrese_sparql::{QueryEvaluationError, ReadView, Resources};
 
-use crate::{Selection, ShapeError, Shapes, compile_until};
+use crate::compile::compile_with;
+use crate::{Selection, ShapeError, Shapes, compile_within};
 
 /// Compiled shapes without SHACL-SPARQL constraints, including in nested shapes.
 pub struct SparqlFreeShapes(Shapes);
@@ -165,11 +167,25 @@ pub(crate) fn reader(view: &impl ValidationView) -> &(impl ReadView + Sync) {
     view.reader(Access(()))
 }
 
-/// Compiles shapes from a change input, returning `None` if cancelled.
-pub fn compile_change_shapes_until(
+/// Compiles shapes from a change input ([`compile_within`]).
+pub fn compile_change_shapes_within(
     view: &impl ValidationView,
     shapes_graph: Selection,
-    cancellation: Option<&CancellationToken>,
-) -> Option<Result<Shapes, Vec<ShapeError>>> {
-    compile_until(reader(view), shapes_graph, cancellation)
+    resources: &Resources,
+) -> Result<Result<Shapes, Vec<ShapeError>>, QueryEvaluationError> {
+    compile_within(reader(view), shapes_graph, resources)
+}
+
+/// Compiles shapes from a change input on the resources `shapes` were compiled on, and shares
+/// their patterns. Shapes that don't compile leave nothing charged.
+pub fn compile_change_shapes_beside(
+    view: &impl ValidationView,
+    shapes_graph: Selection,
+    shapes: &Shapes,
+) -> Result<Result<Shapes, Vec<ShapeError>>, QueryEvaluationError> {
+    let compiled = compile_with(reader(view), shapes_graph, Arc::clone(&shapes.patterns));
+    if !matches!(compiled, Ok(Ok(_))) {
+        shapes.patterns.forget_unused();
+    }
+    compiled
 }

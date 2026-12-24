@@ -221,6 +221,7 @@ impl ServerConfig {
                 format!("{:?}", timeouts.graph_write),
             ),
             ("budgets.query_text", size(limits.max_query_bytes)),
+            ("budgets.pattern_text", size(store.pattern_text_bytes)),
             ("budgets.update_size", size(limits.max_update_bytes)),
             ("budgets.upload_size", size(limits.max_rdf_upload_bytes)),
             ("budgets.result_cache", size(store.query_cache_bytes)),

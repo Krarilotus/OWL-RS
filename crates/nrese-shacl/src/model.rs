@@ -4,9 +4,10 @@
 //! an id (regular expressions, bounds, language ranges) are prepared here, once.
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 
 use nrese_engine::TermId;
-use nrese_sparql::value::{Matcher, Value};
+use nrese_sparql::value::{Matcher, Patterns, Value};
 
 /// The namespace of the SHACL vocabulary.
 pub const SH: &str = "http://www.w3.org/ns/shacl#";
@@ -23,6 +24,8 @@ pub struct Shapes {
     pub(crate) entailments: Vec<TermId>,
     /// A cycle reachable from an active target through active shape references.
     pub(crate) has_cycles: bool,
+    /// What its patterns are of: other shapes of the request share them.
+    pub(crate) patterns: Arc<Patterns>,
 }
 
 impl Shapes {

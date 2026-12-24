@@ -4,10 +4,13 @@
 //! from a newer one's parts; EXPLAIN shows the parts that came from the cache.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use nrese_engine::{EncodedTriple, Engine, EngineConfig, ReadModel};
 use nrese_rdf::{GraphName, Quad};
-use nrese_sparql::{QueryOptions, QueryResults, ResultCache, evaluate_query, runs_natively};
+use nrese_sparql::{
+    QueryEvaluationError, QueryOptions, QueryResults, ResultCache, evaluate_query, runs_natively,
+};
 use nrese_sparql_syntax::SparqlParser;
 
 use crate::native_differential_tests::{
@@ -113,6 +116,127 @@ fn a_part_whose_key_has_no_room_is_answered_as_without_the_cache() {
     assert_eq!(answer(Some(cache), limit), without, "within {limit} bytes");
     let (rows, refused) = without;
     assert_eq!((rows.map(|rows| rows.len()), refused), (Some(1), false));
+}
+
+/// Spec: a query stopped in the middle of a filter leaves no short result behind: who asks the
+/// same next gets every row; and its own error is the stop. Each row has a pattern of its own, so
+/// the stop finds the operator between two of them.
+#[test]
+fn a_query_stopped_between_two_patterns_publishes_no_short_result() {
+    const ROWS: usize = 4000;
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let mut tx = engine.transaction();
+    for i in 0..ROWS {
+        let value = nrese_rdf::Literal::new_simple_literal(format!("v{i}"));
+        let subject = ex(&format!("s{i}"));
+        tx.insert(Quad::new(subject, ex("p"), value, GraphName::DefaultGraph).as_ref());
+    }
+    tx.commit().unwrap();
+    let query = parse(&format!(
+        "SELECT ?s WHERE {{ ?s <{EX}p> ?v FILTER REGEX(?v, CONCAT(\"^\", ?v, \"$\")) }}"
+    ));
+    let snapshot = engine.snapshot();
+    let cache = Arc::new(ResultCache::new(64 << 20).admitting_all());
+    let options = with_cache(&cache, ReadModel::default());
+    let ask = |options: &QueryOptions| answered(&snapshot, &query, options);
+    let stopped = stopped_at_its_patterns(None, &options, ask);
+    assert!(
+        matches!(stopped, Err(QueryEvaluationError::Cancelled)),
+        "{stopped:?}"
+    );
+    let again = answered(&snapshot, &query, &options);
+    assert!(matches!(again, Ok(ROWS)), "{again:?}");
+
+    // Nor is an error that a missing value led to: without the stop each row has a match, and
+    // none needs what there is no room for.
+    let query = parse(&format!(
+        "SELECT ?x WHERE {{ ?s <{EX}p> ?v VALUES ?b {{ \"{}\" }}
+         BIND(COALESCE(REGEX(?v, CONCAT(\"^\", ?v, \"$\")), CONCAT({}?b)) AS ?x) }}",
+        "b".repeat(64 << 10),
+        "?b, ".repeat(1500)
+    ));
+    let ask = |options: &QueryOptions| answered(&snapshot, &query, options);
+    let stopped = stopped_at_its_patterns(Some(128 << 20), &options, ask);
+    assert!(
+        matches!(stopped, Err(QueryEvaluationError::Cancelled)),
+        "{stopped:?}"
+    );
+}
+
+/// Spec: a query stopped in an aggregate ends as stopped, answered or explained, not with the error
+/// that the missing value led to: what stands in for it has no room.
+#[test]
+fn a_query_stopped_in_an_aggregate_ends_as_stopped() {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let mut tx = engine.transaction();
+    for i in 0..4000 {
+        let value = nrese_rdf::Literal::new_simple_literal(format!("v{i}"));
+        let subject = ex(&format!("s{i}"));
+        tx.insert(Quad::new(subject, ex("p"), value, GraphName::DefaultGraph).as_ref());
+    }
+    tx.commit().unwrap();
+    let query = parse(&format!(
+        "SELECT (COUNT(COALESCE(REGEX(?v, CONCAT(\"^\", ?v, \"$\")), CONCAT({}?b))) AS ?n)
+         WHERE {{ ?s <{EX}p> ?v VALUES ?b {{ \"{}\" }} }}",
+        "?b, ".repeat(2048),
+        "b".repeat(64 << 10)
+    ));
+    let snapshot = engine.snapshot();
+    for explained in [false, true] {
+        let limit = Some(128 << 20);
+        let ended =
+            stopped_at_its_patterns(limit, &QueryOptions::default(), |options| match explained {
+                true => nrese_sparql::explain_query(&snapshot, &query, options).map(drop),
+                false => answered(&snapshot, &query, options).map(drop),
+            });
+        assert!(
+            matches!(ended, Err(QueryEvaluationError::Cancelled)),
+            "explained {explained}: {ended:?}"
+        );
+    }
+}
+
+/// How many rows `query` gives.
+fn answered(
+    snapshot: &nrese_engine::Snapshot,
+    query: &nrese_sparql_syntax::Query,
+    options: &QueryOptions,
+) -> Result<usize, QueryEvaluationError> {
+    match evaluate_query(snapshot, query, options)? {
+        QueryResults::Solutions(rows) => rows.collect::<Result<Vec<_>, _>>().map(|r| r.len()),
+        _ => panic!("a SELECT"),
+    }
+}
+
+/// What `ask` gives within `limit` bytes, stopped once its query holds more than its rows take: it
+/// builds patterns then.
+fn stopped_at_its_patterns<T>(
+    limit: Option<usize>,
+    options: &QueryOptions,
+    ask: impl FnOnce(&QueryOptions) -> T,
+) -> T {
+    let token = nrese_sparql::CancellationToken::new();
+    let memory = nrese_exec::Envelope::new(limit, None);
+    let ended = AtomicBool::new(false);
+    let options = QueryOptions {
+        resources: nrese_sparql::Resources {
+            memory: memory.clone(),
+            cancellation: Some(token.clone()),
+            ..nrese_sparql::Resources::default()
+        },
+        ..options.clone()
+    };
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            while memory.peak() < 2 << 20 && !ended.load(Ordering::Relaxed) {
+                std::thread::yield_now();
+            }
+            token.cancel();
+        });
+        let answer = ask(&options);
+        ended.store(true, Ordering::Relaxed);
+        answer
+    })
 }
 
 #[test]

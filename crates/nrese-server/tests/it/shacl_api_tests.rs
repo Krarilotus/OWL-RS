@@ -822,10 +822,9 @@ fn name_result(person: &str, messages: &[(&str, Option<&str>)]) -> serde_json::V
     })
 }
 
-/// Spec (docs/ops/http-api.md, docs/design/shacl.md): report mode accepts the write and
-/// logs its results, with the first result chosen by the same term order as a refusal.
-#[test]
-fn the_reporting_gate_logs_its_first_result_in_term_order() -> TestResult {
+/// What a store whose gate only reports logs for the write of `data`, which it accepts, with
+/// `shapes` stored.
+fn reporting_gate_log(shapes: &str, data: &str) -> Result<String, Box<dyn std::error::Error>> {
     use std::io::{Read, Seek};
     use std::sync::Arc;
 
@@ -853,7 +852,7 @@ fn the_reporting_gate_logs_its_first_result_in_term_order() -> TestResult {
     };
     apply("INSERT DATA { ex:z ex:seed ex:z }")?;
     apply(&format!(
-        "INSERT DATA {{ GRAPH <{SHAPES_GRAPH}> {{ {NAMED_SHAPE} }} }}"
+        "INSERT DATA {{ GRAPH <{SHAPES_GRAPH}> {{ {shapes} }} }}"
     ))?;
     let mut log = tempfile::tempfile()?;
     let subscriber = tracing_subscriber::fmt()
@@ -861,11 +860,20 @@ fn the_reporting_gate_logs_its_first_result_in_term_order() -> TestResult {
         .with_writer(log.try_clone()?)
         .finish();
     let write = tracing::subscriber::with_default(subscriber, || {
-        apply("INSERT DATA { ex:z a ex:Person . ex:a a ex:Person }")
+        apply(&format!("INSERT DATA {{ {data} }}"))
     });
     log.rewind()?;
     let mut output = String::new();
     log.read_to_string(&mut output)?;
+    write?;
+    Ok(output)
+}
+
+/// Spec (docs/ops/http-api.md, docs/design/shacl.md): report mode accepts the write and
+/// logs its results, with the first result chosen by the same term order as a refusal.
+#[test]
+fn the_reporting_gate_logs_its_first_result_in_term_order() -> TestResult {
+    let output = reporting_gate_log(NAMED_SHAPE, "ex:z a ex:Person . ex:a a ex:Person")?;
     assert!(
         output.lines().any(|line| {
             line.contains("first: focus node <http://example.com/a>")
@@ -873,7 +881,25 @@ fn the_reporting_gate_logs_its_first_result_in_term_order() -> TestResult {
         }),
         "{output}"
     );
-    write?;
+    Ok(())
+}
+
+/// Spec (docs/design/shacl.md): report mode accepts the write and logs how many results and
+/// failures it introduces. A constraint past the pattern size limit is one failure, one within it
+/// gives its result.
+#[test]
+fn the_reporting_gate_logs_a_pattern_past_the_size_limit_as_a_failure() -> TestResult {
+    for (pattern, logged) in [
+        (PAST_THE_LIMIT, "0 SHACL result(s) and 1 failure(s)"),
+        (WITHIN_THE_LIMIT, "1 SHACL result(s) and 0 failure(s)"),
+    ] {
+        let [_, (ask, _)] = pattern_constraints(pattern);
+        let output = reporting_gate_log(&ask, "ex:a ex:p \"a\"")?;
+        assert!(
+            output.lines().any(|line| line.contains(logged)),
+            "{pattern}: {output}"
+        );
+    }
     Ok(())
 }
 
@@ -1363,6 +1389,121 @@ async fn posted_shapes_validate_without_being_stored() -> TestResult {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let response = post("{}".to_owned(), "application/json").await?;
     assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    Ok(())
+}
+
+/// A pattern past the size limit of a compiled regular expression, and one within it. The value
+/// "a" matches neither.
+const PAST_THE_LIMIT: &str = "^([a-z]{1000}){1000}$";
+const WITHIN_THE_LIMIT: &str = "^b$";
+
+/// A SELECT constraint that the values of `ex:p` on `ex:a` violate by matching `pattern`, and an
+/// ASK validator that they violate by not matching it, each with whether the value "a" conforms.
+fn pattern_constraints(pattern: &str) -> [(String, bool); 2] {
+    let select = format!(
+        "ex:Select a sh:NodeShape ; sh:targetNode ex:a ; sh:sparql ex:Q .
+         ex:Q sh:select '''SELECT $this WHERE {{
+             $this <http://example.com/p> ?v FILTER REGEX(?v, \"{pattern}\") }}''' ."
+    );
+    let ask = format!(
+        "ex:C a sh:ConstraintComponent ; sh:parameter [ sh:path ex:checked ] ;
+           sh:validator [ a sh:SPARQLAskValidator ;
+             sh:ask '''ASK {{ FILTER REGEX($value, \"{pattern}\") }}''' ] .
+         ex:Ask a sh:PropertyShape ; sh:targetNode ex:a ; sh:path ex:p ; ex:checked true ."
+    );
+    [(select, true), (ask, false)]
+}
+
+/// The answer of the ASK query `query`, which succeeds.
+async fn ask(app: &axum::Router, query: String) -> Result<bool, Box<dyn std::error::Error>> {
+    let headers = [
+        ("content-type", "application/sparql-query"),
+        ("accept", "application/sparql-results+json"),
+    ];
+    let response = send(app, Method::POST, "/dataset/query", &headers, query).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let answer: serde_json::Value = serde_json::from_str(&body_text(response).await?)?;
+    Ok(answer["boolean"].as_bool().ok_or("an ASK's answer")?)
+}
+
+/// Spec: a validation that needs a regular expression past this engine's size limit has no
+/// verdict: 400 with the limit named, whichever report format is asked for, and no
+/// `sh:conforms` in either. A constraint within the limit gives its verdict in both.
+#[tokio::test]
+async fn a_validation_past_the_pattern_size_limit_answers_no_verdict_in_any_format() -> TestResult {
+    let app = test_app()?;
+    put(&app, "http://example.com/g", "ex:a ex:p \"a\" .").await?;
+    for accept in ["application/json", "text/turtle"] {
+        let validate = |shape: String| {
+            let headers = [("content-type", "text/turtle"), ("accept", accept)];
+            let (app, body) = (app.clone(), format!("{PREFIXES}{shape}"));
+            async move { send(&app, Method::POST, "/dataset/shacl", &headers, body).await }
+        };
+        for (shape, _) in pattern_constraints(PAST_THE_LIMIT) {
+            let response = validate(shape.clone()).await?;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{shape}");
+            let answer = body_text(response).await?;
+            assert!(answer.contains("1 MiB"), "{accept}, {shape}: {answer}");
+            assert!(!answer.contains("conforms"), "{accept}, {shape}: {answer}");
+        }
+        for (shape, conforms) in pattern_constraints(WITHIN_THE_LIMIT) {
+            let response = validate(shape.clone()).await?;
+            assert_eq!(response.status(), StatusCode::OK, "{accept}, {shape}");
+            let answer = body_text(response).await?;
+            let told = if accept == "application/json" {
+                let report: serde_json::Value = serde_json::from_str(&answer)?;
+                report["conforms"] == conforms
+            } else {
+                put(&app, "http://example.com/report", &answer).await?;
+                let verdict = format!(
+                    "ASK {{ GRAPH <http://example.com/report> {{
+                       ?report <http://www.w3.org/ns/shacl#conforms> {conforms} }} }}"
+                );
+                ask(&app, verdict).await?
+            };
+            assert!(told, "{accept}, {shape}, conforms {conforms}: {answer}");
+        }
+    }
+    Ok(())
+}
+
+/// Spec: a write that the enforcing gate refuses because a constraint needs a regular expression
+/// past this engine's size limit is answered 400 with the limit named, and nothing of it is
+/// stored. A constraint within the limit lets a conforming write through.
+#[tokio::test]
+async fn a_write_refused_for_a_pattern_past_the_size_limit_is_answered_with_the_limit() -> TestResult
+{
+    for (pattern, status) in [
+        (PAST_THE_LIMIT, StatusCode::BAD_REQUEST),
+        (WITHIN_THE_LIMIT, StatusCode::NO_CONTENT),
+    ] {
+        let config = StoreConfig {
+            shacl_gate: ShaclGate::Enforce(GateSeverity::Violation),
+            ..StoreConfig::default()
+        };
+        let app =
+            test_app_with_store_config(config, PolicyConfig::default(), ReasonerConfig::default())?;
+        let [(select, _), _] = pattern_constraints(pattern);
+        put(&app, SHAPES_GRAPH, &select).await?;
+        let triple = "<http://example.com/a> <http://example.com/p> \"a\"";
+        let response = send(
+            &app,
+            Method::POST,
+            "/dataset/update",
+            &[("content-type", "application/sparql-update")],
+            format!("INSERT DATA {{ {triple} }}"),
+        )
+        .await?;
+        assert_eq!(response.status(), status, "{pattern}");
+        let answer = body_text(response).await?;
+        assert_eq!(
+            answer.contains("1 MiB"),
+            status == StatusCode::BAD_REQUEST,
+            "{pattern}: {answer}"
+        );
+        let stored = ask(&app, format!("ASK {{ {triple} }}")).await?;
+        assert_eq!(stored, status == StatusCode::NO_CONTENT, "{pattern}");
+    }
     Ok(())
 }
 

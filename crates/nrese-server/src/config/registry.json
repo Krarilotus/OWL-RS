@@ -1709,6 +1709,27 @@
       },
       "choices": null,
       "delimiter": null,
+      "doc": "The text of a regular expression in a query, an update or a shape (0 or unlimited: none).",
+      "env": "NRESE_PATTERN_TEXT",
+      "fallback_env": null,
+      "key": "budgets.pattern_text",
+      "kind": "limit",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": "bytes",
+      "unset": {
+        "kind": "default",
+        "value": "256KiB"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
       "doc": "A SPARQL update request.",
       "env": "NRESE_MAX_UPDATE_BYTES",
       "fallback_env": null,

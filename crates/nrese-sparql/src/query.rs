@@ -23,6 +23,9 @@ pub struct Resources {
     /// parallel kernels use the whole current pool: nested Rayon work doesn't inherit a
     /// narrower handle.
     pub workers: nrese_exec::workers::Workers,
+    /// The longest text of a regular expression, in bytes, 0 for any length; `None`:
+    /// [`Patterns::TEXT`](crate::value::Patterns::TEXT).
+    pub pattern_text: Option<usize>,
 }
 
 impl Resources {

@@ -845,6 +845,57 @@ fn a_stopped_validation_returns_the_stop_not_a_report() {
     );
 }
 
+/// A pattern past the size limit of a compiled regular expression, and one within it. The value
+/// "a" matches neither.
+const PAST_THE_LIMIT: &str = "^([a-z]{1000}){1000}$";
+const WITHIN_THE_LIMIT: &str = "^b$";
+
+/// A SELECT constraint that the values of `ex:p` on `ex:a` violate by matching `pattern`, and an
+/// ASK validator that they violate by not matching it, each with whether the value "a" conforms.
+fn pattern_constraints(pattern: &str) -> [(String, bool); 2] {
+    let select = format!(
+        "ex:Select a sh:NodeShape ; sh:targetNode ex:a ; sh:sparql ex:Q .
+         ex:Q sh:select '''SELECT $this WHERE {{
+             $this <http://example.com/p> ?v FILTER REGEX(?v, \"{pattern}\") }}''' ."
+    );
+    let ask = format!(
+        "ex:C a sh:ConstraintComponent ; sh:parameter [ sh:path ex:checked ] ;
+           sh:validator [ a sh:SPARQLAskValidator ;
+             sh:ask '''ASK {{ FILTER REGEX($value, \"{pattern}\") }}''' ] .
+         ex:Ask a sh:PropertyShape ; sh:targetNode ex:a ; sh:path ex:p ; ex:checked true ."
+    );
+    [(select, true), (ask, false)]
+}
+
+/// Spec: a SHACL-SPARQL constraint whose query needs a regular expression past this engine's
+/// size limit has no verdict, so the validation has no report: it ends with an error that names
+/// the limit. A constraint within the limit gives its verdict.
+#[test]
+fn a_constraint_past_the_pattern_size_limit_ends_the_validation_with_no_report() {
+    let outcome = |shape: &str| {
+        let engine = engine("ex:a ex:p \"a\" .", shape);
+        let snapshot = engine.snapshot();
+        nrese_shacl::validate(
+            &snapshot,
+            &compiled(&snapshot),
+            DEFAULT,
+            &Resources::default(),
+        )
+    };
+    for (shape, _) in pattern_constraints(PAST_THE_LIMIT) {
+        let outcome = outcome(&shape);
+        assert!(
+            matches!(&outcome, Err(error) if error.to_string().contains("1 MiB")),
+            "{shape}: {outcome:?}"
+        );
+    }
+    for (shape, conforms) in pattern_constraints(WITHIN_THE_LIMIT) {
+        let report = outcome(&shape).expect("a report");
+        assert_eq!(report.conforms(), conforms, "{shape}");
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+    }
+}
+
 /// SHACL §1.5: a shapes graph with `sh:entailment E`, where the processor doesn't support E,
 /// makes the processor signal a failure: the report is no verdict (SYN-56, B-1401). The data
 /// conforms to the shape, so only the failure can make the report not conform.
@@ -959,6 +1010,41 @@ fn shapes_removed(store: &Engine, removed: &str) -> (Snapshot, Shapes, Snapshot,
     let after = tx.pending_snapshot();
     let shapes_after = compile(&after, selection).expect("shapes");
     (before, shapes_before, after, shapes_after)
+}
+
+/// Spec: shapes that don't compile beside others leave nothing charged for the validation after
+/// them, whether they are ill-formed or one of their patterns has no room.
+#[test]
+fn shapes_that_do_not_compile_beside_others_leave_nothing_charged() {
+    let store = engine(
+        "ex:a ex:p ex:b .",
+        "ex:S sh:targetNode ex:a ; sh:pattern \"^a\" .",
+    );
+    let view = store.snapshot();
+    let many: Vec<String> = (0..20).map(|i| format!("\"^b{i}\"")).collect();
+    let many = format!("ex:S sh:targetNode ex:a ; sh:pattern {}", many.join(", "));
+    for (old, for_memory) in [
+        (format!("{many} ; sh:nodeKind ex:Thing ."), false),
+        (format!("{many}, \"{}\" .", "b".repeat(20 << 10)), true),
+    ] {
+        let resources = Resources {
+            memory: nrese_exec::Envelope::new(Some(16 << 20), None),
+            ..Resources::default()
+        };
+        let shapes = nrese_shacl::compile_within(&view, shapes_selection(&view), &resources);
+        let shapes = shapes.expect("has room").expect("shapes");
+        let charged = resources.memory.used();
+        let store = engine("ex:a ex:p ex:b .", &old);
+        let old = store.snapshot();
+        let selection = shapes_selection(&old);
+        let refused = match nrese_shacl::compile_change_shapes_beside(&old, selection, &shapes) {
+            Err(QueryEvaluationError::MemoryLimit(_)) => Some(true),
+            Ok(Err(_)) => Some(false),
+            _ => None,
+        };
+        assert_eq!(refused, Some(for_memory));
+        assert_eq!(resources.memory.used(), charged, "{for_memory}");
+    }
 }
 
 fn small_envelope() -> Resources {
@@ -2347,4 +2433,37 @@ fn keyed_on_a_stack_of(stack: usize) {
         .expect("a thread")
         .join()
         .unwrap_or_else(|_| panic!("the validation on {stack} bytes of stack ends"));
+}
+
+/// Spec: SHACL §4.4.3: the values of `sh:pattern` are valid patterns of SPARQL's REGEX, and
+/// one that isn't makes the shape ill-formed. A valid pattern past this engine's size limit is
+/// another matter: its shape is refused, and the error names the limit. One within it is
+/// matched.
+#[test]
+fn a_pattern_is_called_invalid_only_where_it_is() {
+    for (pattern, invalid, named) in [
+        ("(", true, "isn't a valid regular expression"),
+        (r"^\\w{1,30}$", false, "1 MiB"),
+        (r"^(\\w{100}){100}$", false, "1 MiB"),
+    ] {
+        let shape = format!("ex:S sh:targetNode ex:a ; sh:pattern \"{pattern}\" .");
+        let engine = engine("ex:a ex:p ex:b .", &shape);
+        let snapshot = engine.snapshot();
+        let errors = compile(&snapshot, shapes_selection(&snapshot)).expect_err(&shape);
+        let [error] = &errors[..] else {
+            panic!("one error: {errors:?}")
+        };
+        assert_eq!(
+            error.message.contains("isn't a valid"),
+            invalid,
+            "{pattern}: {error}"
+        );
+        assert!(error.message.contains("sh:pattern"), "{pattern}: {error}");
+        assert!(error.message.contains(named), "{pattern}: {error}");
+    }
+    let shape = "ex:S sh:targetObjectsOf ex:p ; sh:pattern \"^[A-Za-z0-9_]{1,255}$\" .";
+    let engine = engine("ex:a ex:p \"word\" , \"two words\" .", shape);
+    let snapshot = engine.snapshot();
+    let shapes = compile(&snapshot, shapes_selection(&snapshot)).expect(shape);
+    assert_eq!(validate(&snapshot, &shapes, DEFAULT).results.len(), 1);
 }

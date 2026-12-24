@@ -17,7 +17,7 @@ hashbrown = { workspace = true }
 # OWL 2 QL: the schema read from RDF and the tree-witness rewriting.
 nrese-owl = { path = "../nrese-owl" }
 nrese-xsd = { path = "../rdf/nrese-xsd" }
-regex = { workspace = true }
+parking_lot = { workspace = true }
 regex-automata = { workspace = true }
 memchr = { workspace = true }
 regex-syntax = { workspace = true }
@@ -55,6 +55,7 @@ nrese-reasoner = { path = "../nrese-reasoner" }
 nrese-sparql-reference = { path = "../nrese-sparql-reference" }
 # W3C suite runner: manifests, data files and expected results.
 nrese-rdf-io = { path = "../rdf/nrese-rdf-io" }
+regex = { workspace = true }
 # Replicas (a primary's image and log) in the GeoSPARQL scope tests.
 tempfile = { workspace = true }
 

@@ -593,6 +593,231 @@ fn a_validation_past_the_writes_memory_fails_the_write_under_any_gate() {
     assert!(!holds(&pipeline, "ex:s0 ex:p ex:o"));
 }
 
+/// A pattern past the size limit of a compiled regular expression, and one within it. The value
+/// "a" matches neither.
+const PAST_THE_LIMIT: &str = "^([a-z]{1000}){1000}$";
+const WITHIN_THE_LIMIT: &str = "^b$";
+
+/// A SELECT constraint that the values of `ex:p` on `ex:a` violate by matching `pattern`, and an
+/// ASK validator that they violate by not matching it, each with whether the value "a" conforms.
+fn pattern_constraints(pattern: &str) -> [(String, bool); 2] {
+    let select = format!(
+        "ex:Select a sh:NodeShape ; sh:targetNode ex:a ; sh:sparql ex:Q .
+         ex:Q sh:select '''SELECT $this WHERE {{
+             $this <http://example.com/p> ?v FILTER REGEX(?v, \"{pattern}\") }}''' ."
+    );
+    let ask = format!(
+        "ex:C a sh:ConstraintComponent ; sh:parameter [ sh:path ex:checked ] ;
+           sh:validator [ a sh:SPARQLAskValidator ;
+             sh:ask '''ASK {{ FILTER REGEX($value, \"{pattern}\") }}''' ] .
+         ex:Ask a sh:PropertyShape ; sh:targetNode ex:a ; sh:path ex:p ; ex:checked true ."
+    );
+    [(select, true), (ask, false)]
+}
+
+/// Spec: a constraint that needs a regular expression past this engine's size limit is a
+/// validation failure for a gate. The enforcing gate refuses the write with the failure, which
+/// names the limit, and nothing is committed; the reporting gate commits it. Within the limit
+/// the verdict decides.
+#[test]
+fn a_constraint_past_the_pattern_size_limit_is_a_failure_for_the_gate() {
+    let insert = "INSERT DATA { ex:a ex:p \"a\" }";
+    for gate in [
+        ShaclGate::Enforce(GateSeverity::Violation),
+        ShaclGate::Report,
+    ] {
+        for (pattern, fails) in [(PAST_THE_LIMIT, true), (WITHIN_THE_LIMIT, false)] {
+            for (shape, conforms) in pattern_constraints(pattern) {
+                let pipeline = pipeline(gate);
+                install_shape(&pipeline, &shape);
+                let written = update(&pipeline, insert);
+                let commits = gate == ShaclGate::Report || (conforms && !fails);
+                assert_eq!(written.is_ok(), commits, "{gate:?}, {shape}: {written:?}");
+                assert_eq!(
+                    holds(&pipeline, "ex:a ex:p \"a\""),
+                    commits,
+                    "{gate:?}, {shape}"
+                );
+                if let Err(error) = written {
+                    let MutationError::Rejected(reject) = error else {
+                        panic!("a rejection: {error:?}")
+                    };
+                    let report = reject.shacl.as_ref().expect("SHACL refusal report");
+                    let named = report.failures.iter().any(|text| text.contains("1 MiB"));
+                    assert_eq!(named, fails, "{shape}: {report:?}");
+                }
+            }
+        }
+    }
+}
+
+/// Spec (`nrese_shacl::validate_shapes_change`): a commit can't be refused by what it removes.
+/// The stored data has a value that a constraint past the pattern size limit applies to, and
+/// violates the same shape's `sh:minCount`. A write that brings the constraint's query within the
+/// limit is accepted, and so is one that removes the value.
+#[test]
+fn a_write_that_removes_the_need_of_a_pattern_past_the_size_limit_is_accepted() {
+    // Both the shapes and the data are loaded without passing the gate.
+    let shapes = format!(
+        r#"<http://example.com/Select> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/ns/shacl#NodeShape> .
+<http://example.com/Select> <http://www.w3.org/ns/shacl#targetNode> <http://example.com/a> .
+<http://example.com/Select> <http://www.w3.org/ns/shacl#sparql> <http://example.com/Q> .
+<http://example.com/Q> <http://www.w3.org/ns/shacl#select> "SELECT $this WHERE {{ $this <http://example.com/p> ?v FILTER REGEX(?v, \"{PAST_THE_LIMIT}\") }}" .
+<http://example.com/Select> <http://www.w3.org/ns/shacl#property> <http://example.com/Named> .
+<http://example.com/Named> <http://www.w3.org/ns/shacl#path> <http://example.com/name> .
+<http://example.com/Named> <http://www.w3.org/ns/shacl#minCount> "1"^^<http://www.w3.org/2001/XMLSchema#integer> ."#
+    );
+    let replace = format!(
+        "DELETE {{ GRAPH <{DEFAULT_SHAPES_GRAPH}> {{ ex:Q sh:select ?query }} }}
+         INSERT {{ GRAPH <{DEFAULT_SHAPES_GRAPH}> {{ ex:Q sh:select ?within }} }}
+         WHERE {{ GRAPH <{DEFAULT_SHAPES_GRAPH}> {{ ex:Q sh:select ?query }}
+                  BIND(REPLACE(?query, \"1000\", \"2\") AS ?within) }}"
+    );
+    let enforce = ShaclGate::Enforce(GateSeverity::Violation);
+    let remove = "DELETE DATA { ex:a ex:p \"a\" }";
+    for (gate, write) in [
+        (enforce, replace.as_str()),
+        (enforce, remove),
+        (ShaclGate::Report, replace.as_str()),
+        (ShaclGate::Report, remove),
+    ] {
+        let pipeline = pipeline(gate);
+        load_shapes(&pipeline, &shapes);
+        load_ntriples(
+            pipeline.store(),
+            GraphTarget::DefaultGraph,
+            "<http://example.com/a> <http://example.com/p> \"a\" .",
+        );
+        let written = update(&pipeline, write);
+        assert!(written.is_ok(), "{gate:?}, {write}: {written:?}");
+    }
+}
+
+/// Spec: a write that takes a pattern away is accepted where the shapes it leaves have room, even
+/// if those before it have none beside them.
+#[test]
+fn a_write_that_leaves_shapes_with_room_is_accepted() {
+    let shape = |i: usize| {
+        format!(
+            r#"<http://example.com/S{i}> <http://www.w3.org/ns/shacl#targetNode> "a" .
+<http://example.com/S{i}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/ns/shacl#NodeShape> .
+<http://example.com/S{i}> <http://www.w3.org/ns/shacl#pattern> "^(\\w{{1,15}}|{i})$" ."#
+        )
+    };
+    let shapes: Vec<String> = (0..10).map(shape).collect();
+    let pipeline = pipeline_with(StoreConfig {
+        shacl_gate: ShaclGate::Enforce(GateSeverity::Violation),
+        total_query_memory_bytes: 32 << 20,
+        ..StoreConfig::in_memory()
+    });
+    load_shapes(&pipeline, &shapes.join("\n"));
+    let written = update(
+        &pipeline,
+        &format!("DELETE WHERE {{ GRAPH <{DEFAULT_SHAPES_GRAPH}> {{ ex:S9 sh:pattern ?p }} }}"),
+    );
+    assert!(written.is_ok(), "{written:?}");
+}
+
+/// Spec: a write that changes shapes answers only for the violations it introduces, however little
+/// memory there is: one that takes a pattern away is accepted beside an old violation. Where the
+/// patterns before and after don't fit together, an old violation can't be told from a new one:
+/// the write fails for its memory, never with a verdict; without a violation there is nothing to
+/// tell apart, and it is accepted.
+#[test]
+fn old_violations_are_not_the_shapes_writes_where_memory_is_short() {
+    let sh = "http://www.w3.org/ns/shacl#";
+    let patterns: String = (0..20)
+        .map(|i| {
+            format!(
+                "<http://example.com/S{i}> <{sh}targetNode> \"a\" .\n\
+                 <http://example.com/S{i}> <{sh}pattern> \"^(\\\\w{{1,15}}|{i})$\" .\n"
+            )
+        })
+        .collect();
+    let violated = format!(
+        "<http://example.com/V> <{sh}targetNode> <http://example.com/x> .\n\
+         <http://example.com/V> <{sh}nodeKind> <{sh}Literal> .\n"
+    );
+    let graph = DEFAULT_SHAPES_GRAPH;
+    let take_one = format!("DELETE WHERE {{ GRAPH <{graph}> {{ ex:S9 sh:pattern ?p }} }}");
+    let change_all = format!(
+        "DELETE {{ GRAPH <{graph}> {{ ?s sh:pattern ?p }} }}
+         INSERT {{ GRAPH <{graph}> {{ ?s sh:pattern ?q }} }}
+         WHERE {{ GRAPH <{graph}> {{ ?s sh:pattern ?p }}
+                  BIND(CONCAT(STRBEFORE(?p, \"15\"), \"14\", STRAFTER(?p, \"15\")) AS ?q) }}"
+    );
+    for (write, old, accepted) in [
+        (&take_one, violated.as_str(), true),
+        (&change_all, violated.as_str(), false),
+        (&change_all, "", true),
+    ] {
+        let pipeline = pipeline_with(StoreConfig {
+            shacl_gate: ShaclGate::Enforce(GateSeverity::Violation),
+            // For twenty of the patterns while one more is built, not for forty.
+            total_query_memory_bytes: 36 << 20,
+            ..StoreConfig::in_memory()
+        });
+        load_shapes(&pipeline, &format!("{patterns}{old}"));
+        let written = update(&pipeline, write);
+        let for_memory = matches!(&written, Err(MutationError::Store { source, .. }) if source.is_memory_limit());
+        assert_eq!(
+            (written.is_ok(), for_memory),
+            (accepted, !accepted),
+            "{write}, {old}: {written:?}"
+        );
+    }
+}
+
+/// Spec (`budgets.pattern_text`): a pattern longer than the store's limit is refused by the
+/// setting's name in an update and in a shape; one at the limit is accepted, and without a limit any.
+#[test]
+fn a_pattern_past_the_stores_limit_is_refused_in_updates_and_shapes() {
+    let pattern = "a".repeat(40);
+    let filtered =
+        format!("INSERT {{ ex:s ex:p 1 }} WHERE {{ FILTER REGEX(\"b\", \"{pattern}|b\") }}");
+    let shaped = format!(
+        "INSERT DATA {{ GRAPH <{DEFAULT_SHAPES_GRAPH}> {{
+            ex:S sh:targetNode ex:a ; sh:pattern \"{pattern}|b\" }} }}"
+    );
+    for (limit, accepted) in [(41, false), (42, true), (0, true)] {
+        let pipeline = pipeline_with(StoreConfig {
+            pattern_text_bytes: limit,
+            ..StoreConfig::in_memory()
+        });
+        for write in [&filtered, &shaped] {
+            let written = update(&pipeline, write);
+            assert_eq!(written.is_ok(), accepted, "{limit}, {write}: {written:?}");
+            let mut told = String::new();
+            let mut error = written.as_ref().err().map(|e| e as &dyn std::error::Error);
+            while let Some(e) = error {
+                told.push_str(&e.to_string());
+                error = e.source();
+            }
+            let named = told.contains("budgets.pattern_text");
+            assert_eq!(named, !accepted, "{write}: {told}");
+        }
+    }
+}
+
+/// Spec (`budgets.pattern_text`): 0 is no limit, not the default. Under the flag `x` the spaces are no
+/// part of the pattern.
+#[test]
+fn a_store_without_a_limit_takes_a_pattern_past_the_default() {
+    let long = format!("a{}", " ".repeat(1 << 18));
+    let write =
+        format!("INSERT {{ ex:s ex:p 1 }} WHERE {{ FILTER REGEX(\"a\", \"{long}\", \"x\") }}");
+    let default = StoreConfig::in_memory().pattern_text_bytes;
+    for (limit, accepted) in [(default, false), (0, true)] {
+        let pipeline = pipeline_with(StoreConfig {
+            pattern_text_bytes: limit,
+            ..StoreConfig::in_memory()
+        });
+        let written = update(&pipeline, &write);
+        assert_eq!(written.is_ok(), accepted, "{limit}");
+        assert_eq!(holds(&pipeline, "ex:s ex:p 1"), accepted, "{limit}");
+    }
+}
+
 /// Spec: a report that fits the write's envelope can still have
 /// results omitted if their refusal text cannot fit alongside it.
 #[test]
