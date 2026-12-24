@@ -1225,6 +1225,8 @@ case "$mode" in
     # - receipt: one outcome per test of the inventory, each step's selection whole: no test it
     #   selected without an outcome, none with two, none outside the inventory; a known open fault
     #   that fails counted and named apart, one that passes red.
+    # - docs: the workspace's, without a warning, as in quick: two packages that each pass there can break a
+    #   link together, which would stop the next one.
     # - crate scan and suite contracts: every contract of the suite, unselected (suite_contracts with no
     #   names). Push, quick and the Windows gate run only those a change reaches, so this is where every
     #   tree the nightly runs gets them whole (a tree it passed before is carried, as for its other
@@ -1248,6 +1250,7 @@ case "$mode" in
     stack_guard reported
     stack=()
     for name in "${stack_tests[@]}"; do stack+=("stack-$name=exact:nrese-server::it/query_threads_tests::$name"); done
+    step docs "$guarded" doc --locked --workspace --no-deps
     known=()
     if grep -q '^[^#]' scripts/lib/known-faults.tsv; then
       step "known open faults" reported known known_faults
