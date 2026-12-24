@@ -181,9 +181,9 @@ fn mounted(mounts: &str, path: &str) -> Option<String> {
 }
 
 /// What a store holds: its revision, its statements and the inferred ones.
-type Held = (u64, u64, u64);
+pub type Held = (u64, u64, u64);
 
-fn held(store: &StoreService) -> Held {
+pub fn held(store: &StoreService) -> Held {
     let stats = store.engine_stats();
     (store.current_revision(), stats.quads, stats.inferred)
 }
@@ -228,7 +228,7 @@ fn failed(commits: &[Synced], store: Held, files: Option<&Files>) -> Vec<String>
 }
 
 /// The length of the newest file of the log of the store in `dir`.
-fn log_length(dir: &Path) -> io::Result<u64> {
+pub fn log_length(dir: &Path) -> io::Result<u64> {
     let mut newest = None;
     for entry in fs::read_dir(dir.join("wal"))? {
         // Named by their first revision, in as many digits each.
@@ -237,7 +237,7 @@ fn log_length(dir: &Path) -> io::Result<u64> {
     newest.map_or(Ok(0), |file| Ok(fs::metadata(file)?.len()))
 }
 
-fn copy(from: &Path, to: &Path) -> io::Result<()> {
+pub fn copy(from: &Path, to: &Path) -> io::Result<()> {
     fs::create_dir_all(to)?;
     for entry in fs::read_dir(from)? {
         let entry = entry?;
