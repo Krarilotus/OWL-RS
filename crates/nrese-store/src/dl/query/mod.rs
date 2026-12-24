@@ -1108,6 +1108,21 @@ pub(crate) fn certify(
     }
 }
 
+/// `ask(snapshot)`, a question about all a reader reads: for a reader of every graph (no
+/// `access`) worked out once a version, in its publication's `slot`; one of some graphs, whose
+/// answer is theirs alone, asks each time.
+fn of_the_version<T: Clone>(
+    snapshot: &Snapshot,
+    access: Option<&nrese_sparql::GraphAccess>,
+    slot: fn(&crate::service::PublicationBasis) -> &crate::service::Kept<T>,
+    ask: impl FnOnce(&Snapshot) -> T,
+) -> T {
+    if access.is_some() {
+        return ask(snapshot);
+    }
+    crate::service::PublicationBasis::kept(snapshot, slot, snapshot.identity(), ask)
+}
+
 /// [`certify`]'s steps before the operator rule; `false` (none taken) where the regime isn't
 /// one of OWL 2's.
 fn lowerings(
@@ -1135,12 +1150,13 @@ fn lowerings(
     // The graphs the reader reads: the test the evaluation restricts their dataset by. The
     // inferred statements live in the default graph.
     let access = reads.access.as_deref();
-    if snapshot.is_none_or(|s| {
+    let holds = |s: &Snapshot| {
         let read = |g| access.is_none_or(|a| a.patterns.allows_id(s, g));
         s.holds_triple_terms(ReadModel::Asserted, read)
             || (access.is_none_or(|a| a.inferred)
                 && s.holds_triple_terms(ReadModel::Inferred, read))
-    }) {
+    };
+    if snapshot.is_none_or(|s| of_the_version(s, access, |kept| &kept.triple_terms, holds)) {
         let why = "the data read holds a triple term, which OWL 2 doesn't define";
         completeness.incomplete(source, why.to_owned());
     }
@@ -1663,13 +1679,12 @@ fn unread_import(
     snapshot: &Snapshot,
     access: Option<&nrese_sparql::GraphAccess>,
 ) -> Option<String> {
-    unread_imports(snapshot, access, &|| false)
-        .next()
-        .map(|target| {
-            snapshot
-                .decode(target)
-                .map_or_else(|| format!("term {}", target.raw()), |t| t.to_string())
-        })
+    let first = |snapshot: &Snapshot| {
+        let target = unread_imports(snapshot, access, &|| false).next()?;
+        let name = snapshot.decode(target).map(|term| term.to_string());
+        Some(name.unwrap_or_else(|| format!("term {}", target.raw())))
+    };
+    of_the_version(snapshot, access, |kept| &kept.unread_import, first)
 }
 
 pub(crate) fn unread_imports<'a>(
@@ -1768,7 +1783,8 @@ fn copied<'a>(
     let id = |iri: &str| snapshot.lookup(NamedNodeRef::new_unchecked(iri).into());
     let asserted = |pattern| snapshot.quads_for_pattern_in(ReadModel::Asserted, &pattern);
     let equal = std::cell::OnceCell::new();
-    let equal = || *equal.get_or_init(|| equal_terms(snapshot));
+    let asked = || of_the_version(snapshot, access, |kept| &kept.equal_terms, equal_terms);
+    let equal = || *equal.get_or_init(asked);
     // A reader by support sees the copy of a statement in its own graphs, or of an inferred one.
     let copies = |p| {
         let equal = equal();
