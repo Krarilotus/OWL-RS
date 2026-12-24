@@ -27,7 +27,7 @@ type Open = fn(&Path, EngineConfig) -> EngineResult<Engine>;
 const OPENS: [(&str, Open); 2] = [
     ("open", |dir, config| Engine::open(dir, config)),
     ("open_locked", |dir, config| {
-        Engine::open_locked(dir, StoreLock::acquire(dir)?, config)
+        Engine::open_locked(dir, StoreLock::acquire(dir)?, config, None)
     }),
 ];
 

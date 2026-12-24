@@ -32,7 +32,7 @@ async fn import_panicking_at(at: LoadPanic, again: bool) -> (Router, u64, Value)
     )
     .unwrap();
     let store = state.store();
-    let app = nrese_server::build_app(state);
+    let app = crate::support::build_app(state);
     if again {
         let (status, body) = send(&app, Method::POST, IMPORT, Some("text/turtle"), STATEMENT).await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -77,7 +77,7 @@ async fn shacl_receipt_import_keeps_the_load_after_an_engine_install_error() {
         .unwrap();
         let store = state.store();
         let revision = store.current_revision() + 1;
-        let app = nrese_server::build_app(state);
+        let app = crate::support::build_app(state);
         let _fault = BulkInstallFailure::arm(dir.path());
         let uri = format!("{IMPORT}?async={asynchronous}");
         let (status, body) = send(&app, Method::POST, &uri, Some("text/turtle"), STATEMENT).await;
@@ -120,7 +120,7 @@ async fn shacl_receipt_import_keeps_its_load_after_a_marker_error() {
         .unwrap();
         let store = state.store();
         let load_revision = store.current_revision() + 1;
-        let app = nrese_server::build_app(state);
+        let app = crate::support::build_app(state);
         std::fs::create_dir(dir.path().join("reasoning.state.tmp")).unwrap();
         let uri = format!("{IMPORT}?async={asynchronous}");
         let (status, body) = send(
@@ -179,7 +179,7 @@ async fn shacl_receipt_rebuild_answer_keeps_the_install_on_engine_error() {
                 .unwrap();
         }
         let revision = store.current_revision() + u64::from(change);
-        let app = nrese_server::build_app(state);
+        let app = crate::support::build_app(state);
         let _fault = BulkInstallFailure::arm(dir.path());
         let (status, body) = send(
             &app,
@@ -214,7 +214,7 @@ async fn shacl_receipt_rolled_back_settings_have_no_receipt_in_the_answer() {
     )
     .unwrap();
     let store = state.store();
-    let app = nrese_server::build_app(state);
+    let app = crate::support::build_app(state);
     let (status, body) = send(
         &app,
         Method::POST,
@@ -274,7 +274,7 @@ async fn shacl_receipt_refused_candidate_only_reports_the_conflict() {
             invalid: None,
         })
         .unwrap();
-    let app = nrese_server::build_app(state);
+    let app = crate::support::build_app(state);
     let (status, body) = send(
         &app,
         Method::POST,
@@ -373,4 +373,52 @@ async fn a_panic_inside_the_load_ends_the_job_with_its_effect_unknown() {
         "{job}"
     );
     assert!(job.get("report").is_none(), "{job}");
+}
+
+/// Spec (docs/ops/backups.md): a repair that was published is told whatever fails after it, the
+/// quarantine's record or the reasoning, by the answer or by the job's report; the store holds
+/// the plain string.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_published_repair_is_told_when_a_later_step_fails() {
+    let datatype = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString";
+    let repaired = format!("<urn:s> <urn:p> \"x\"^^<{datatype}> .\n");
+    for (quarantine, asynchronous) in [(true, false), (true, true), (false, false), (false, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state_with_store_config(
+            StoreConfig::on_disk(dir.path()),
+            PolicyConfig::default(),
+            ReasonerConfig::for_mode(ReasoningMode::Rdfs),
+        )
+        .unwrap();
+        let store = state.store();
+        let app = crate::support::build_app(state);
+        let document = if quarantine {
+            store.quarantine().fail_next_commit();
+            format!("{repaired}this is not a statement\n")
+        } else {
+            std::fs::create_dir(dir.path().join("reasoning.state.tmp")).unwrap();
+            repaired.clone()
+        };
+        let uri = format!("{IMPORT}?replace=true&async={asynchronous}");
+        let media = Some("application/n-triples");
+        let (status, body) = send(&app, Method::POST, &uri, media, &document).await;
+        let answer: Value = serde_json::from_str(&body).unwrap();
+        if asynchronous {
+            let job = wait_for_job(&app, &answer).await;
+            let state = if quarantine { "done" } else { "failed" };
+            assert_eq!(job["state"], state, "{job}");
+            assert_eq!(job["report"]["repaired"], json!({"count": 1}), "{job}");
+        } else {
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{answer}");
+            let told = "Language strings without a language tag read as plain strings: 1.";
+            assert!(
+                answer["detail"].as_str().unwrap().contains(told),
+                "{answer}"
+            );
+        }
+        let scope = nrese_store::ReadScope::All;
+        let export = store.export_dataset(&scope, nrese_store::DatasetBackupFormat::NQuads);
+        let held = String::from_utf8(export.unwrap().payload).unwrap();
+        assert!(held.contains("<urn:s> <urn:p> \"x\" ."), "{held}");
+    }
 }

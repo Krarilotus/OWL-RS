@@ -16,7 +16,7 @@ use std::io::Write;
 
 use nrese_engine::{Snapshot, TermId, TermView};
 use nrese_exec::{IdMap, IdTable, UNDEF, computed_index};
-use nrese_rdf::{BlankNodeRef, LiteralRef, NamedNodeRef, Term, TermRef, Variable};
+use nrese_rdf::{BlankNodeRef, DatatypeRef, LiteralRef, NamedNodeRef, Term, TermRef, Variable};
 use nrese_sparql_results::QueryResultsFormat;
 
 /// Serialised terms kept per query.
@@ -197,7 +197,9 @@ fn view_term(view: TermView<'_>) -> Option<TermRef<'_>> {
         )
         .into(),
         TermView::Typed { value, datatype } => {
-            LiteralRef::new_typed_literal(value, NamedNodeRef::new_unchecked(datatype)).into()
+            #[allow(clippy::disallowed_methods)] // a stored literal is written as it was stored
+            let datatype = DatatypeRef::stored(NamedNodeRef::new_unchecked(datatype));
+            LiteralRef::new_typed_literal(value, datatype).into()
         }
         TermView::Triple => return None,
     })
@@ -619,7 +621,11 @@ mod tests {
                     },
                 )
                 .into(),
-                5 => Literal::new_typed_literal(format!("c{n}"), iri("dt".into())).into(),
+                5 => Literal::new_typed_literal(
+                    format!("c{n}"),
+                    nrese_rdf::Datatype::new(iri("dt".into())).unwrap(),
+                )
+                .into(),
                 6 => Triple::new(
                     iri(format!("s{n}")),
                     iri("p".into()),
@@ -825,7 +831,8 @@ mod tests {
                 BaseDirection::Ltr,
             )
             .into(),
-            Literal::new_typed_literal("custom", iri("dt")).into(),
+            Literal::new_typed_literal("custom", nrese_rdf::Datatype::new(iri("dt")).unwrap())
+                .into(),
             Triple::new(
                 iri("s"),
                 iri("p"),

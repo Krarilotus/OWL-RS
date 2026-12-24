@@ -1310,8 +1310,7 @@ const LITERAL_EQUALITY_UNTOLD: &str = "the rules may equate two literals as one 
                                        so a statement of one may lack its copy with the other: \
                                        a reader of some graphs isn't told whether they do";
 
-/// [`LITERAL_EQUALITY`] where it is unknown ([`crate::service::Literal::Unknown`]),
-/// told every reader alike.
+/// [`LITERAL_EQUALITY`] where it is unknown ([`crate::service::Literal::Unknown`]).
 const LITERAL_EQUALITY_UNKNOWN: &str = "the store was opened without a rebuild of its \
                                         inferences, so its rules may have equated two literals \
                                         as one value (an owl:sameAs between literals, which no \
@@ -1380,9 +1379,9 @@ fn may_equate_literals(
 ///   every inference, never `complete` here (a rewriting's
 ///   assessment is withheld from it, the closure alone is `sound-only`, and `owl2-dl` is
 ///   `not-certified` to every reader of some graphs: `status_for_its_reader`), is told nothing
-///   of it. Where it is unknown since an open without a rebuild, every reader is told
-///   [`LITERAL_EQUALITY_UNKNOWN`], with no view consulted: every such open sets it, so it
-///   tells nothing of the data.
+///   of it. Where it is unknown since an open without a rebuild, a reader of every graph is told
+///   [`LITERAL_EQUALITY_UNKNOWN`]; one of some graphs is told what it is told otherwise, since
+///   a graph it can't read may be why it is unknown.
 /// - An import no loaded ontology answers ([`unread_import`]; for a reader of some graphs, in
 ///   the graphs it reads): every read.
 /// - A reader by support under `owl2-ql`: its view holds only the inferences its own graphs
@@ -1429,8 +1428,11 @@ fn conditions(
     // The cheap test first: a reader by support's own view is read for an equality of two
     // literals only for a read of a property that holds literals.
     let told = certificate.and_then(|c| match access {
-        _ if c.literal == Literal::Unknown => Some((LITERAL_EQUALITY_UNKNOWN, None)),
-        None => (c.literal == Literal::Set).then_some((LITERAL_EQUALITY, None)),
+        None => match c.literal {
+            Literal::Clear => None,
+            Literal::Set => Some((LITERAL_EQUALITY, None)),
+            Literal::Unknown => Some((LITERAL_EQUALITY_UNKNOWN, None)),
+        },
         Some(access) if access.inferred_by_support => {
             Some((LITERAL_EQUALITY_UNTOLD, Some((access, &c.state))))
         }

@@ -326,10 +326,12 @@ mod verdict_tests {
 // The primary's side ---------------------------------------------------------------------
 
 #[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 pub struct LogQuery {
     /// The last revision the replica has.
     pub after: u64,
-    /// About how many bytes to send at most (at least one record); default 8 MiB.
+    /// About how many bytes to send at most (at least one record): 8 MiB
+    /// by default, 1 KiB to 256 MiB.
     pub max_bytes: Option<usize>,
 }
 
@@ -352,7 +354,9 @@ fn answered(error: nrese_store::StoreError) -> ApiError {
 }
 
 #[utoipa::path(get, path = "/api/v1/replication/log", tag = "replication", params(LogQuery),
-    responses((status = 200, description = "The committed records after `after`, back to back (`application/vnd.nrese.log`); headers `x-nrese-records`, `x-nrese-last-revision`, `x-nrese-latest-revision`, and what the latest revision holds: `x-nrese-latest-quads`, `x-nrese-latest-inferred`, `x-nrese-latest-terms`"),
+    responses((status = 200, description = "The committed records after `after`, back to back", content(("application/vnd.nrese.log")),
+            headers(("x-nrese-records"), ("x-nrese-last-revision"), ("x-nrese-latest-revision"), ("x-nrese-latest-quads"), ("x-nrese-latest-inferred"), ("x-nrese-latest-terms"))),
+        (status = 400, description = "`after` missing, or a parameter that isn't a number", body = crate::http::openapi::Problem),
         (status = 404, description = "This server isn't a primary", body = crate::http::openapi::Problem),
         (status = 409, description = "A compact primary serves no replica", body = crate::http::openapi::Problem),
         (status = 410, description = "The log no longer holds the records after `after`: start from an image", body = crate::http::openapi::Problem)))]
@@ -398,8 +402,8 @@ pub async fn log(
     Ok(response)
 }
 
-#[utoipa::path(get, path = "/api/v1/replication/image", tag = "replication",
-    responses((status = 200, description = "An image of the latest revision (a checkpoint file); its manifest, as JSON, in `x-nrese-image-manifest`"),
+#[utoipa::path(get, path = "/api/v1/replication/image", operation_id = "replication_image", tag = "replication",
+    responses((status = 200, description = "An image of the latest revision (a checkpoint file)", content(("application/octet-stream")), headers(("x-nrese-image-manifest"))),
         (status = 404, description = "This server isn't a primary", body = crate::http::openapi::Problem),
         (status = 409, description = "A compact primary serves no replica", body = crate::http::openapi::Problem)))]
 /// A replica's start: an image of the latest revision, streamed. Administrators only; a
@@ -475,7 +479,8 @@ pub async fn image(
 }
 
 #[utoipa::path(get, path = "/api/v1/replication/status", tag = "replication",
-    responses((status = 200, description = "This server's part in replication and, on a replica, how far behind it is", body = ReplicationStatus)))]
+    responses((status = 200, description = "This server's part in replication and, on a replica, how far behind it is", body = ReplicationStatus),
+        (status = 404, description = crate::http::openapi::OPERATOR_OFF, body = crate::http::openapi::Problem)))]
 /// This server's replication: its mode, its revision and, on a replica, the primary's
 /// revision when last asked, the lag, and the last error.
 pub async fn status(
@@ -592,6 +597,7 @@ pub async fn bootstrap(config: &ReplicationConfig, data_dir: &Path) -> anyhow::R
     if holds_store {
         return Ok(None);
     }
+    nrese_store::image_backup::check_target(data_dir)?;
     let (client, primary) = client(config)?;
     // The primary writes and checks the image before its answer begins.
     let response = begin(
@@ -637,7 +643,8 @@ pub async fn bootstrap(config: &ReplicationConfig, data_dir: &Path) -> anyhow::R
         file.sync_all()?;
     }
     // Checks the image against its manifest and places it.
-    let placed = nrese_store::image_backup::place_image(&staged, manifest, data_dir)
+    let role = Some(nrese_store::StoreRole::Repository);
+    let placed = nrese_store::image_backup::place_image(&staged, manifest, data_dir, role)
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     Ok(Some(placed.revision))
 }

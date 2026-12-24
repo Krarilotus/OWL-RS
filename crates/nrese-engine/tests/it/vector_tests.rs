@@ -20,7 +20,7 @@ fn store_circle(engine: &Engine, n: usize, from: usize) {
         let angle = (i as f32).to_radians();
         let literal = Literal::new_typed_literal(
             lexical(&[angle.cos(), angle.sin()]),
-            NamedNode::new_unchecked(DATATYPE),
+            nrese_rdf::Datatype::new(NamedNode::new_unchecked(DATATYPE)).unwrap(),
         );
         let quad = Quad::new(
             NamedNode::new_unchecked(format!("http://example.com/item/{i}")),
@@ -97,7 +97,7 @@ fn the_nearest_vector_literals_are_found() {
     let mut tx = engine.transaction();
     let near = Literal::new_typed_literal(
         lexical(&[angle.cos(), angle.sin()]),
-        NamedNode::new_unchecked(DATATYPE),
+        nrese_rdf::Datatype::new(NamedNode::new_unchecked(DATATYPE)).unwrap(),
     );
     tx.insert(QuadRef::new(
         NamedNode::new_unchecked("http://example.com/new").as_ref(),

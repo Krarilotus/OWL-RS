@@ -312,7 +312,7 @@ async fn published_omissions_group_constructs_and_explain_affected_reads() -> Te
             PolicyConfig::default(),
             ReasonerConfig::for_mode(ReasoningMode::Owl2Ql),
         )?;
-        Ok::<_, Box<dyn std::error::Error>>(nrese_server::build_app(state))
+        Ok::<_, Box<dyn std::error::Error>>(crate::support::build_app(state))
     };
     let marked = open()?;
     let write = post(&marked, DATA, TURTLE, FIXTURE).await?;

@@ -179,7 +179,10 @@ With `refuse`, writes with an `undecided` verdict get HTTP 400 `undecided-reject
 The reasoning state (`reasoning.state` in the data directory) records:
 - the ruleset;
 - its semantic fingerprint (the rule text, the base `SEMANTICS_VERSION`, the relations a GraphDB ruleset's `[Context]` statements compile to, and the version of each semantic part the rules use, such as guards over `owl:sameAs` classes in user rules);
-- the violation count.
+- the violation count;
+- whether the rules have equated no two literals since the last rebuild (`literals-clear`, beside the fingerprint, so that a version that doesn't know it rebuilds). A commit that equates two takes this back before it is logged, and is refused where it can't.
+
+Under the rules that made the inferences, a store that says `literals-clear` tells a read of literals after a restart what it told it before. Where the state doesn't say so, as where an earlier version wrote it, and the rules may equate literals, such a read by a reader of every graph is at best `sound-only` after a restart until the next rebuild. Under rules that can't equate literals nothing depends on it, and a reader of only some graphs is told the same in either case.
 
 Startup skips rematerialisation only if the ruleset and the fingerprint match. A new build that changes what a ruleset derives rebuilds once: a change of the base rebuilds every store, a change of a semantic part only the stores whose rules use it (`crates/nrese-reasoner/src/rulesets.rs`). `nrese-server check-config` prints the fingerprint. Writes that don't maintain the inferred stack (bulk load, ungated tools, commits with reasoning off, a store changed while opening) drop the state, and the next reasoning write or startup rematerialises.
 
