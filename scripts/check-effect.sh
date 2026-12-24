@@ -99,7 +99,7 @@ sites "(\.|\bStoreService${separator})[[:space:]]*(r#)?($methods)[[:space:]]*\("
 awk '
 BEGIN {
     allow["main.rs|let settled = rebuilding(store, || store.settle_inferences(reasoning));"] = "CLI store startup"
-    allow["main.rs|let report = rebuilding(store, || store.rematerialise(program))"] = "CLI import"
+    allow["main.rs|let report = rebuilding(store, || store.rematerialise(program)).with_context(|| {"] = "CLI import"
     allow["main.rs|let report = store.bulk_load_with(&request, progress).map_err(|error| match error {"] = "CLI import"
     allow["replication.rs|let applied = store.apply_replication_log(&frames, &expected, &stop);"] = "v1.6 replication apply"
     allow["http/api_v1.rs|let loaded = store.bulk_load_with(request, progress);"] = "import worker"
