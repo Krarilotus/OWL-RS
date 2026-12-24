@@ -28,6 +28,8 @@ pub struct UserRules {
     parts: Vec<SemanticPart>,
     /// User rules that could conclude an equality, independently of the built-in rules.
     may_equate_literals: bool,
+    /// [`crate::ReasonerConfig::names_untagged`]
+    pub(crate) untagged: bool,
 }
 
 /// The languages user rules are read in.
@@ -76,9 +78,11 @@ impl UserRules {
             context_relations: Vec::new(),
             parts: Vec::new(),
             may_equate_literals: false,
+            untagged: false,
         };
         let mut vocabulary = LocalVocabulary::default();
         let compiled = rules.compile(stored, &mut vocabulary)?;
+        rules.untagged = vocabulary.untagged;
         super::ir::refuse_reserved_names(&compiled.rules)?;
         if format == RuleFormat::Pie {
             rules.context_relations = super::pie::context_relations(&compiled, &vocabulary);

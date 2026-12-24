@@ -86,6 +86,7 @@ fn every_default_is_pinned() {
         invalid_statements: nrese_store::InvalidStatements::Quarantine,
         quarantine_context_bytes: 256 * MIB as u64,
         quarantine_text_bytes: MIB as u64,
+        rules_name_untagged: false,
         format: nrese_store::StoreFormat::Raised,
         wal_archive: false,
         wal_damage: nrese_store::WalDamage::Refuse,

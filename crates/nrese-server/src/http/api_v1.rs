@@ -824,9 +824,15 @@ struct ImportReport {
     /// All the repository asserts after the load, what it held before included.
     quad_count: u64,
     repaired: nrese_store::Repaired,
-    /// Statements quarantined for syntax errors (the repository's quarantine).
+    /// Statements lost to syntax errors, with all that an element or statement skipped for one
+    /// held; they are in the repository's quarantine.
     quarantined: u64,
-    /// The same count, by its older name.
+    /// Whether there may be more: a count is exact only where it is certain, which it never is for
+    /// JSON-LD, where a skipped element counts as one.
+    quarantined_at_least: bool,
+    /// The quarantine's records that hold them.
+    quarantined_records: u64,
+    /// `quarantined`, by its older name.
     skipped: u64,
     /// The load's id in the quarantine, if it quarantined any.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1172,6 +1178,8 @@ fn import_report(
         quad_count: loaded.quad_count,
         repaired: loaded.repaired.clone(),
         quarantined: loaded.quarantined,
+        quarantined_at_least: loaded.quarantined_at_least,
+        quarantined_records: loaded.quarantined_records,
         skipped: loaded.quarantined,
         load: loaded.load.clone(),
         examples: loaded

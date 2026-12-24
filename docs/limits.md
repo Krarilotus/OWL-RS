@@ -133,7 +133,9 @@ come with. What is in is on
   start: correct the rule. A store written by an earlier version can hold such a literal. The open
   that [upgrades such a store](ops/server-setup.md#upgrading) makes each the plain string `"x"`,
   inside triple terms too, once, and keeps the originals
-  ([the quarantine's directory](design/quarantine.md#3-where-it-is-kept)). A shape that asks for
+  ([the quarantine's directory](design/quarantine.md#3-where-it-is-kept)). A store whose GraphDB
+  ruleset, its own or the server's configured one, names such a literal isn't converted, so that its
+  rules match as before ([upgrading](ops/server-setup.md#upgrading)). A shape that asks for
   `rdf:langString` stops nothing: the log names the violation. One in a triple term nested more than
   128 levels deep stays. A replica gets
   the change with a new image of its primary, and `print-query` and `backup` don't convert and give the

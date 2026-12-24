@@ -170,6 +170,27 @@ const NOT_COUNTED: u64 = u64::MAX;
 /// under LIMIT.
 const MIN_MORSEL: usize = 1024;
 
+/// Under a small LIMIT the first morsel's first rows are read alone ([`Context::scan_stage`]) and
+/// joined first: this many for each one wanted, at least [`MIN_HEAD`], and none where that is
+/// more than [`MAX_HEAD`].
+const HEAD_ROWS: usize = 2;
+const MIN_HEAD: usize = 64;
+const MAX_HEAD: usize = 256;
+
+/// Under a LIMIT, a first pattern of so many statements is read in stages, as far as it is joined.
+const MIN_STAGED: u64 = 8 * MIN_MORSEL as u64;
+
+/// How far a pattern is read ([`Context::scan_stage`]).
+#[derive(Default)]
+struct Read {
+    /// The rows given.
+    rows: usize,
+    /// Read quad by quad, the last statement: its copies in other graphs are dropped.
+    previous: Option<[u64; 3]>,
+    /// Whether rows may be left.
+    more: bool,
+}
+
 /// Rows a streamed LIMIT of one pattern reads at a time ([`Context::limited_scan`]).
 const LIMIT_CHUNK: usize = 4096;
 
@@ -1570,6 +1591,17 @@ fn bound_variables(pattern: &GraphPattern, out: &mut Vec<Variable>) {
     });
 }
 
+/// `pattern` under its `conditions`: one filter over their balanced conjunction (ADR-0012).
+fn one_filter(pattern: GraphPattern, conditions: Vec<Expression>) -> GraphPattern {
+    match Expression::balanced(conditions, Expression::And) {
+        Some(expr) => GraphPattern::Filter {
+            expr,
+            inner: Box::new(pattern),
+        },
+        None => pattern,
+    }
+}
+
 fn expression_variables(expression: &Expression) -> Vec<Variable> {
     let mut out = Vec::new();
     fn walk(e: &Expression, out: &mut Vec<Variable>) {
@@ -1615,6 +1647,7 @@ fn expression_variables(expression: &Expression) -> Vec<Variable> {
 /// Solutions: a table whose column `i` binds variable `vars[i]`. `ordered` marks a row
 /// order that matters (from ORDER BY): operators then keep it, so a
 /// sorted subquery stays sorted through the joins above it.
+#[derive(Default)]
 struct Solutions {
     vars: Vec<Variable>,
     table: IdTable,
@@ -1664,7 +1697,7 @@ struct Context<'a> {
     /// ([`Context::numeric_pass`]), kept for the whole evaluation. Keyed by the expression
     /// itself, not its address: patterns made during the evaluation (substituted
     /// subqueries) come and go, and a freed address may hold another expression next.
-    numbers: RefCell<HashMap<(Expression, Variable), nrese_exec::IdMap<Number>>>,
+    numbers: RefCell<Numbers>,
     /// The numbers remembered since each open save point, innermost last ([`Self::save`]).
     since: RefCell<Vec<Remembered>>,
     /// Table charges detached from reservations while an attempt can be retried.
@@ -2390,7 +2423,7 @@ impl<'a> Context<'a> {
     fn save(&self) -> SavePoint {
         let mut since = self.since.borrow_mut();
         since.push(Remembered {
-            numbers: HashMap::new(),
+            numbers: Numbers::new(),
             held: Reservation::new(Arc::clone(&self.budget)),
         });
         let tables = self.table_charges.get();
@@ -3829,6 +3862,60 @@ impl<'a> Context<'a> {
                 .into_iter()
                 .find(|v| scans[i].vars().contains(v))
         });
+        // Under a small LIMIT the first pattern's first rows may do: read alone, and the next only
+        // where they don't. Only where the first morsel probes the other patterns:
+        // its first rows then cost what they cost in it, and none is joined twice. (By three
+        // morsels, so that the patterns are large enough beside a head read for nothing.)
+        let probes = |i: &usize| self.index_join(3 * MIN_MORSEL, counts[*i]);
+        let permutation = scans[first].permutation_for(join_var.as_ref());
+        let first_vars = scans[first].vars();
+        // And only where the pages of a query then still fit together: each is cut from the join of
+        // another number of first rows, so the joins have to keep their order. They do where each
+        // later pattern shares with those before it the one variable that the first is sorted by:
+        // a probe sorts its rows by what it asks for. And each has to be probed for every page, as
+        // a scan may come in another order (`join_rest`).
+        let sorted = sorted_columns(&scans[first], permutation, &first_vars);
+        let by = (sorted.first().map(|&column| &first_vars[column]))
+            .filter(|&v| Some(v) == join_var.as_ref());
+        let in_order = |at: usize| {
+            let known = |v: &&Variable| order[..at].iter().any(|&k| scans[k].vars().contains(v));
+            by.is_some() && scans[order[at]].vars().iter().filter(known).eq(by)
+        };
+        let in_order: Vec<bool> = match limit {
+            Some(_) => (0..order.len()).map(|at| at > 0 && in_order(at)).collect(),
+            None => Vec::new(),
+        };
+        let head = limit
+            .and_then(|limit| limit.checked_mul(HEAD_ROWS))
+            .filter(|&rows| rows <= MAX_HEAD && order.len() > 1 && order.iter().all(probes))
+            .filter(|_| !self.as_written && in_order[1..].iter().all(|&kept| kept))
+            .map(|rows| rows.max(MIN_HEAD));
+        // Whole too where equal names are expanded: an open read holds their merge.
+        let classes = || self.snapshot.equality_classes().filter(|c| !c.is_empty());
+        let expands = || !self.snapshot.reads_canonically() && classes().is_some();
+        // And where a filter stands on it, which then runs on several threads.
+        let filtered = (given.iter()).any(|(_, vars)| vars.iter().all(|v| first_vars.contains(v)));
+        let whole =
+            limit.is_none() || order.len() == 1 || first_vars.is_empty() || filtered || expands();
+        let stage = match head {
+            Some(head) if !whole => head,
+            None if !whole && counts[first] >= MIN_STAGED => MIN_MORSEL,
+            _ => usize::MAX,
+        };
+        let mut reading: (Read, Option<_>) = Default::default();
+        // A stage is as long as all before it, however few rows are wanted: so there are never many.
+        // With its estimate: what is left of the pattern, or the rows asked for where it goes on.
+        let mut next_rows = |most: usize| {
+            let read = reading.0.rows;
+            let most = most.max(read);
+            let open = || self.quads(&scans[first], permutation);
+            let rows = self.scan_stage(&scans[first], permutation, &mut reading, open, most)?;
+            let more = reading.0.more;
+            let left = estimate(0).map(|all| all.saturating_sub(read as u64));
+            let about = left.map(|left| if more { left.min(most as u64) } else { left });
+            Ok::<_, NativeError>((rows, more, about))
+        };
+        let (mut more, mut about) = (false, estimate(0));
         // The buffer, if kept: the first two steps' result (their join on their one variable
         // is the intersection of their lists).
         let buffer = if reused.is_none() {
@@ -3864,7 +3951,11 @@ impl<'a> Context<'a> {
                     (None, Some(List { values, held, .. })) => {
                         self.read_solutions(&scans[first], values, held)?
                     }
-                    (None, None) => self.scan(&scans[first], join_var.as_ref())?,
+                    (None, None) => {
+                        let rows;
+                        (rows, more, about) = next_rows(stage)?;
+                        rows
+                    }
                 };
                 if self.trace.is_some() {
                     let operator = if ranged[first].is_some() {
@@ -3875,8 +3966,10 @@ impl<'a> Context<'a> {
                     let mut detail = triples[first].to_string();
                     if read {
                         detail.push_str(" (read at planning)");
+                    } else if more {
+                        detail.push_str(" (first rows)");
                     }
-                    self.note(operator, detail, estimate(0), result.table.len(), start);
+                    self.note(operator, detail, about, result.table.len(), start);
                 }
                 (self.filter_bound(result, filters)?, 1)
             }
@@ -3892,6 +3985,9 @@ impl<'a> Context<'a> {
                          from: usize,
                          offer: bool|
          -> NativeResult<Solutions> {
+            // Where each step shares the one variable of the first pattern, it has no more keys
+            // than that one gave rows, however many rows the joins before it made of them.
+            let first_rows = result.table.len();
             for (step, &next) in order.iter().enumerate().skip(from) {
                 let start = Instant::now();
                 let shared: Vec<Variable> = scans[next]
@@ -3899,7 +3995,12 @@ impl<'a> Context<'a> {
                     .into_iter()
                     .filter(|v| result.column(v).is_some())
                     .collect();
-                let probe = !shared.is_empty() && self.index_join(result.table.len(), counts[next]);
+                let rows = result.table.len();
+                let keys = match in_order.get(step) {
+                    Some(true) => rows.min(first_rows),
+                    _ => rows,
+                };
+                let probe = !shared.is_empty() && self.index_join(keys, counts[next]);
                 // A triple term between them: composed from the bound parts or taken apart
                 // into the pattern's (`triple_joins`).
                 let through = (!self.as_written && ranged[next].is_none())
@@ -3990,34 +4091,68 @@ impl<'a> Context<'a> {
             limited(detail, result.table.len(), start);
             return Ok(result);
         }
-        if result.table.len() <= MIN_MORSEL {
+        if result.table.len() <= MIN_MORSEL && !more {
             return join_rest(result, filters, joined, false);
         }
         // Caller-side steps (D16-579): each morsel is charged before it is copied, and the
         // first table and every part are released on each way out; a table that carries its
         // own charge (the ownership change after the cut) makes these steps go.
         let sorted = result.table.sorted_by().to_vec();
+        let names = result.vars.clone();
         let mut parts: Vec<Solutions> = Vec::new();
-        let (mut rows, mut from, mut size) = (0, 0, MIN_MORSEL);
+        // `at`: where the stage in hand starts among the first pattern's rows.
+        let (mut rows, mut from, mut at) = (0, 0usize, 0);
+        // The head's rows are joined alone.
+        let few = head.filter(|_| more && !result.table.is_empty());
+        let mut size = few.map_or(MIN_MORSEL, |_| result.table.len());
         let mut applied = None;
         let mut failed = None;
         // At least one morsel, LIMIT 0 too: the parts' variables come from its joins.
-        while from < result.table.len() && (parts.is_empty() || rows < limit) {
-            let to = (from + size).min(result.table.len());
-            // The copy lives beside the first table: charged before it is made.
-            let morsel = self.made(result.table.bytes_for_rows(to - from), || {
-                let columns = result
-                    .table
-                    .columns()
-                    .iter()
-                    .map(|column| column[from..to].to_vec())
-                    .collect();
-                Ok(Solutions {
-                    vars: result.vars.clone(),
-                    table: IdTable::from_columns(columns).assume_sorted_by(sorted.clone()),
+        while parts.is_empty() || rows < limit {
+            // A stage may have too few rows left: the morsel goes on in the next, so the joins get
+            // the morsels that they'd get of the whole pattern.
+            let mut fill = || {
+                let memory = QueryEvaluationError::MemoryLimit;
+                let mut morsel = scan_columns::Columns::new(&self.budget, names.len());
+                loop {
+                    let begin = from - at;
+                    let left = size - morsel.rows();
+                    let end = result.table.len().min(begin.saturating_add(left));
+                    from += end - begin;
+                    // A stage that is the whole morsel goes into the joins itself, not a copy.
+                    let alone = begin == 0 && end == result.table.len() && left == size;
+                    if alone && end > 0 && (end == size || !more) {
+                        at = from;
+                        return Ok(std::mem::take(&mut result));
+                    }
+                    if end > begin {
+                        let columns = result.table.columns().iter().map(|c| &c[begin..end]);
+                        morsel.extend(columns).map_err(memory)?;
+                    }
+                    if !more || morsel.rows() == size {
+                        break;
+                    }
+                    self.consumed(std::mem::take(&mut result));
+                    at = from;
+                    let start = Instant::now();
+                    (result, more, about) = next_rows(size - morsel.rows())?;
+                    if self.trace.is_some() {
+                        let detail = format!("{} (next rows)", triples[first]);
+                        self.note("scan", detail, about, result.table.len(), start);
+                    }
+                }
+                let (table, held) = morsel.into_table().map_err(memory)?;
+                let morsel = Solutions {
+                    vars: names.clone(),
+                    table: table.assume_sorted_by(sorted.clone()),
                     ordered: false,
-                })
-            });
+                };
+                self.holding(held, morsel)
+            };
+            let morsel = fill();
+            if !parts.is_empty() && matches!(&morsel, Ok(morsel) if morsel.table.is_empty()) {
+                break;
+            }
             // Each morsel applies the same conjuncts at the same steps.
             let mut left = filters.clone();
             let part = match morsel.and_then(|morsel| join_rest(morsel, &mut left, joined, false)) {
@@ -4028,18 +4163,24 @@ impl<'a> Context<'a> {
                 }
             };
             applied = Some(left);
-            rows += part.table.len();
+            // Any `limit` rows will do: no more are kept, nor copied into one table below.
+            let (brought, mut part) = (part.table.len(), part);
+            part.table.slice(0, Some(limit.saturating_sub(rows)));
+            rows += brought;
             parts.push(part);
-            from = to;
             // Rows still needed over the fan-out so far, with a quarter to spare.
             let wanted = match rows {
                 0 => usize::MAX,
                 rows => (limit.saturating_sub(rows) as f64 * from as f64 / rows as f64 * 1.25)
                     .ceil() as usize,
             };
-            size = wanted.clamp(MIN_MORSEL, size.saturating_mul(8));
+            // After a head, the rest of the first morsel.
+            size = match MIN_MORSEL.checked_sub(from) {
+                Some(rest) if rest > 0 => rest,
+                _ => wanted.clamp(MIN_MORSEL, size.max(MIN_MORSEL).saturating_mul(8)),
+            };
         }
-        let first_rows = result.table.len();
+        let first_rows = at + result.table.len();
         // Its rows are in the morsels or not wanted: the first table goes, and its charge.
         self.consumed(result);
         if let Some(error) = failed {
@@ -4051,11 +4192,17 @@ impl<'a> Context<'a> {
         if let Some(applied) = applied {
             *filters = applied;
         }
-        let detail = format!(
-            "{limit} wanted: {} morsel(s), {from} of {first_rows} rows of the first pattern joined",
-            parts.len(),
-        );
-        limited(detail, rows, start);
+        if self.trace.is_some() {
+            let of = match more {
+                true => format!("about {}", counts[first]),
+                false => first_rows.to_string(),
+            };
+            let detail = format!(
+                "{limit} wanted: {} morsel(s), {from} of {of} rows of the first pattern joined",
+                parts.len(),
+            );
+            limited(detail, rows, start);
+        }
         let vars = parts[0].vars.clone();
         let mut same = Vec::with_capacity(parts.len());
         let mut failed = None;
@@ -4777,6 +4924,7 @@ impl<'a> Context<'a> {
             &scan.quad_pattern(),
             scan.permutation_for(Some(v)),
             &[position],
+            0..usize::MAX,
             optional,
             &self.read_stop(),
         );
@@ -5276,12 +5424,38 @@ impl<'a> Context<'a> {
 
     /// Scans one pattern into a table, sorted on `sort_var` first when some permutation can.
     fn scan(&self, scan: &ScanPattern, sort_var: Option<&Variable>) -> NativeResult<Solutions> {
-        let pattern = scan.quad_pattern();
         let permutation = scan.permutation_for(sort_var);
+        let open = || self.quads(scan, permutation);
+        self.scan_stage(scan, permutation, &mut Default::default(), open, usize::MAX)
+    }
+
+    /// The quads `scan` matches, in `permutation`'s order.
+    fn quads(
+        &self,
+        scan: &ScanPattern,
+        permutation: Permutation,
+    ) -> impl Iterator<Item = nrese_engine::EncodedQuad> + use<'_, 'a> {
+        self.snapshot
+            .scan_sorted_in(self.model, &scan.quad_pattern(), permutation)
+            .expect("permutation_for returns a usable permutation")
+    }
+
+    /// The next `most` rows of [`Self::scan`], behind those `read`: as a block where one run holds
+    /// them, else from the quads that `open` gives, kept for the next stage. Asserted and inferred
+    /// blocks are merged whole.
+    fn scan_stage<I: Iterator<Item = nrese_engine::EncodedQuad>>(
+        &self,
+        scan: &ScanPattern,
+        permutation: Permutation,
+        (read, quads): &mut (Read, Option<I>),
+        open: impl FnOnce() -> I,
+        most: usize,
+    ) -> NativeResult<Solutions> {
+        let pattern = scan.quad_pattern();
         let vars = scan.vars();
         let merged = scan.merged();
         // Matches in one run, none deleted: whole columns, decoded a block at a time.
-        if !merged && !scan.repeats_variable() {
+        if quads.is_none() && !merged && !scan.repeats_variable() {
             let mut components = [0usize; 4];
             let mut n_components = 0usize;
             for i in 0..4 {
@@ -5292,18 +5466,39 @@ impl<'a> Context<'a> {
             }
             // Charged before they are decoded ([`Snapshot::scan_columns_in`]): the table
             // takes over their charge.
-            if let Some(columns) = self
-                .snapshot
-                .scan_columns_in(
-                    self.model,
+            let beside;
+            let block = |rows, budget| {
+                let (components, stop) = (&components[..n_components], &self.read_stop());
+                let model = self.model;
+                self.snapshot.scan_columns_in(
+                    model,
                     &pattern,
                     permutation,
-                    &components[..n_components],
-                    &self.budget,
-                    &self.read_stop(),
+                    components,
+                    rows,
+                    budget,
+                    stop,
                 )
-                .map_err(part_stopped)?
-            {
+            };
+            let rows = read.rows..read.rows.saturating_add(most);
+            let part = block(rows, &*self.budget).map_err(part_stopped)?;
+            // Two stacks give no part, but maybe the whole: on an optional part, as without room
+            // for it the rows are read one by one below, a stage at a time.
+            let whole = part.is_none() && most < usize::MAX;
+            debug_assert!(part.is_some() || read.rows == 0, "the whole after a part");
+            let decoded = if whole {
+                beside = self.memory.optional_part();
+                match block(0..usize::MAX, &beside) {
+                    Err(PartStop::Refused(_)) => None,
+                    decoded => decoded.map_err(part_stopped)?,
+                }
+            } else {
+                part
+            };
+            if let Some(columns) = decoded {
+                let rows = columns.columns().first().map_or(0, Vec::len);
+                read.rows += rows;
+                read.more = !whole && rows == most;
                 #[cfg(test)]
                 SCAN_READS.set(SCAN_READS.get() + 1);
                 let sorted = sorted_columns(scan, permutation, &vars);
@@ -5317,6 +5512,10 @@ impl<'a> Context<'a> {
                     });
                 }
                 let (columns, held) = columns.into_parts();
+                let held = match whole {
+                    true => held.moved_to(&*self.budget),
+                    false => held,
+                };
                 return self.holding(
                     held,
                     Solutions {
@@ -5337,15 +5536,27 @@ impl<'a> Context<'a> {
         // Rows known only as they are read: each column charged before it grows.
         let mut columns = scan_columns::Columns::new(&self.budget, vars.len());
         let mut row = vec![0u64; vars.len()];
-        let quads = self
-            .snapshot
-            .scan_sorted_in(self.model, &pattern, permutation)
-            .expect("permutation_for returns a usable permutation");
-        let mut previous: Option<[u64; 3]> = None;
-        'quads: for (n, quad) in quads.enumerate() {
-            if n % (1 << 16) == 0 {
-                self.check()?;
+        // One count a quad, as a second one shows in a long scan: those `left` until all rows
+        // wanted may be there, or until the query is asked whether to stop.
+        let (mut left, mut unasked) = (0usize, 0usize);
+        debug_assert!(quads.is_some() || read.rows == 0, "opened after a part");
+        let open = quads.get_or_insert_with(open);
+        'quads: loop {
+            if left == 0 {
+                let wanted = most - columns.rows();
+                read.more = wanted == 0;
+                if read.more {
+                    break;
+                }
+                if unasked == 0 {
+                    self.check()?;
+                    unasked = 1 << 16;
+                }
+                left = wanted.min(unasked);
+                unasked -= left;
             }
+            let Some(quad) = open.next() else { break };
+            left -= 1;
             let components = quad.components();
             if merged {
                 if let Some(graphs) = &self.merge_set
@@ -5356,10 +5567,10 @@ impl<'a> Context<'a> {
                 // Graph-last order: the copies of a statement follow each other.
                 // Blank nodes keep their identity: not §13.2's RDF merge (dataset.rs).
                 let statement = [components[0], components[1], components[2]];
-                if previous == Some(statement) {
+                if read.previous == Some(statement) {
                     continue;
                 }
-                previous = Some(statement);
+                read.previous = Some(statement);
             }
             for (slot, positions) in row.iter_mut().zip(&columns_of) {
                 let value = components[positions[0]];
@@ -5373,6 +5584,9 @@ impl<'a> Context<'a> {
                 .push_row(&row)
                 .map_err(QueryEvaluationError::MemoryLimit)?;
         }
+        read.rows += columns.rows();
+        // At its end it goes: it may hold more than its rows.
+        *quads = quads.take().filter(|_| read.more);
         let (table, held) = columns
             .into_table()
             .map_err(QueryEvaluationError::MemoryLimit)?;
@@ -5664,7 +5878,7 @@ impl<'a> Context<'a> {
             let scanned = self.scan(scan, shared.first())?;
             return self.join(result, scanned);
         }
-        if !result.ordered {
+        if !result.ordered && !result.table.is_sorted_on(&key_columns) {
             let mut scratch = Reservation::new(&*self.budget);
             scratch
                 .charge(sort_scratch_bytes(&result.table))
@@ -7458,22 +7672,25 @@ impl<'a> Context<'a> {
             .map(|plan| match plan {
                 Plan::Total { expr, column, .. } => {
                     let key = ((*expr).clone(), solutions.vars[*column].clone());
-                    remembered(&numbers, &since, &key).collect()
+                    let mut maps: Vec<_> = remembered(&numbers, &since, &key).collect();
+                    // Most rows of a chunk ([`Self::group_crossed`]) have their numbers in one
+                    // of several maps: the one with the middle row's is looked in first.
+                    let middle = table.column(*column).get(table.len() / 2);
+                    maps.sort_by_key(|map| !middle.is_some_and(|id| map.contains_key(id)));
+                    maps
                 }
                 _ => Vec::new(),
             })
             .collect();
-        // One map per total, as where no point is open: one lookup per row. A chunk of a
-        // cross product with numbers in several ([`Self::group_crossed`]) looks in each.
-        let states = if layers.iter().all(|maps| maps.len() <= 1) {
-            let known: Vec<Option<&nrese_exec::IdMap<Number>>> =
-                layers.iter().map(|maps| maps.first().copied()).collect();
-            states(&plans, table, group_of, groups, |a, id| {
-                known[a].and_then(|known| known.get(&id))
-            })
+        let first: Vec<Option<&nrese_exec::IdMap<Number>>> =
+            layers.iter().map(|maps| maps.first().copied()).collect();
+        let in_first = |a: usize, id: u64| first[a].and_then(|map| map.get(&id));
+        let states = if layers.iter().all(|maps| maps.len() < 2) {
+            states(&plans, table, group_of, groups, in_first)
         } else {
             states(&plans, table, group_of, groups, |a, id| {
-                layers[a].iter().find_map(|known| known.get(&id))
+                let others = || layers[a].iter().skip(1).find_map(|map| map.get(&id));
+                in_first(a, id).or_else(others)
             })
         };
         let Some(states) = states else {
@@ -7492,7 +7709,7 @@ impl<'a> Context<'a> {
             drop(std::mem::replace(
                 found,
                 Remembered {
-                    numbers: HashMap::new(),
+                    numbers: Numbers::new(),
                     held: Reservation::new(Arc::clone(&self.budget)),
                 },
             ));
@@ -7904,6 +8121,7 @@ impl Probe<'_> {
         }
         finish(&cursor);
         grow(out.len() - counted)?;
+        fitted(&mut out, &mut held);
         Ok((out, held))
     }
 
@@ -8062,16 +8280,20 @@ fn alias_bytes(alias: &str, term: &Term) -> usize {
         .saturating_add(heap(term))
 }
 
+/// The numbers of an expression by the variable it reads. An expression is looked up some five times
+/// a grouping and may list hundreds of values: so not with the standard library's slower hash.
+type Numbers = hashbrown::HashMap<(Expression, Variable), nrese_exec::IdMap<Number>>;
+
 /// The numbers [`Context::numeric_pass`] remembered since a save point, by expression and
 /// the variable it reads, and their charge: the maps go before it.
 struct Remembered {
-    numbers: HashMap<(Expression, Variable), nrese_exec::IdMap<Number>>,
+    numbers: Numbers,
     held: Reservation,
 }
 
 /// The numbers remembered for `key`: the query's, then those since each open save point.
 fn remembered<'m>(
-    numbers: &'m HashMap<(Expression, Variable), nrese_exec::IdMap<Number>>,
+    numbers: &'m Numbers,
     since: &'m [Remembered],
     key: &(Expression, Variable),
 ) -> impl Iterator<Item = &'m nrese_exec::IdMap<Number>> + Clone {
@@ -8081,14 +8303,15 @@ fn remembered<'m>(
 }
 
 /// `added` into `into`: an expression's map moved where `into` has none for it.
-fn merge_numbers(
-    into: &mut HashMap<(Expression, Variable), nrese_exec::IdMap<Number>>,
-    added: HashMap<(Expression, Variable), nrese_exec::IdMap<Number>>,
-) {
+fn merge_numbers(into: &mut Numbers, added: Numbers) {
+    if into.is_empty() {
+        *into = added;
+        return;
+    }
     for (key, new) in added {
         match into.entry(key) {
-            std::collections::hash_map::Entry::Occupied(mut known) => known.get_mut().extend(new),
-            std::collections::hash_map::Entry::Vacant(place) => {
+            hashbrown::hash_map::Entry::Occupied(mut known) => known.get_mut().extend(new),
+            hashbrown::hash_map::Entry::Vacant(place) => {
                 place.insert(new);
             }
         }
@@ -8098,10 +8321,7 @@ fn merge_numbers(
 /// Lets go of the numbers of each expression in `numbers` that, with the `held` elsewhere
 /// for it, are more than [`NUMBER_MEMO_ENTRIES`]: a GROUP BY over many distinct values
 /// would hold all their numbers to the end of the query. How many were let go.
-fn past_limit(
-    numbers: &mut HashMap<(Expression, Variable), nrese_exec::IdMap<Number>>,
-    held: impl Fn(&(Expression, Variable)) -> usize,
-) -> usize {
+fn past_limit(numbers: &mut Numbers, held: impl Fn(&(Expression, Variable)) -> usize) -> usize {
     let mut let_go = 0usize;
     numbers.retain(|key, known| {
         let keep = held(key).saturating_add(known.len()) <= NUMBER_MEMO_ENTRIES;
@@ -8254,6 +8474,19 @@ fn reserve_rows<B: std::ops::Deref<Target = Budget>>(
         Ok(())
     };
     grow(doubled).or_else(|_| grow(needed))
+}
+
+/// `table` in no more room than it needs where it fills less than half of it and the budget
+/// has room for both while the columns move; `held` holds exactly its capacity.
+fn fitted<B: std::ops::Deref<Target = Budget>>(table: &mut IdTable, held: &mut Reservation<B>) {
+    let needed = table.bytes_for_rows(table.len());
+    if table.width() == 0 || needed >= held.bytes() / 2 || held.charge_unrecorded(needed).is_err() {
+        return;
+    }
+    let mut columns = std::mem::take(table).into_columns();
+    columns.iter_mut().for_each(Vec::shrink_to_fit);
+    *table = IdTable::from_columns(columns);
+    held.release(held.bytes() - table.memory_bytes());
 }
 
 /// [`reserve_rows`] for `rows` more rows, then the rows `table` has room for: the index

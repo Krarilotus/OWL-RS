@@ -124,6 +124,11 @@ impl ReasonerConfig {
         Ok(self)
     }
 
+    /// Whether the rules name a language string without its tag, as only stored ones can.
+    pub fn names_untagged(&self) -> bool {
+        self.rules.as_ref().is_some_and(|rules| rules.untagged)
+    }
+
     pub const fn mode(&self) -> ReasoningMode {
         self.mode
     }

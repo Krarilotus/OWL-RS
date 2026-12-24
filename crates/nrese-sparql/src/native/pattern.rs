@@ -19,7 +19,7 @@ use memchr::memmem::Finder;
 use nrese_exec::{Budget, BudgetExceeded, Reservation};
 use regex_automata::util::{iter::Searcher, pool::Pool};
 use regex_automata::{Input, meta};
-use regex_syntax::hir::{Class, Hir, HirKind, Look};
+use regex_syntax::hir::{self, Class, ClassUnicode, Hir, HirKind, Look};
 
 use crate::{CancellationToken, Resources};
 
@@ -82,10 +82,10 @@ impl Matcher {
 enum Literal {
     /// The whole pattern.
     Whole(Finder<'static>),
-    /// Its ending where the characters before it could also be it (`\w+ing`): there the library,
-    /// which looks for the first start, reads all of a text. With the ASCII characters, as bits,
-    /// that directly before it make a match.
-    Ending(Finder<'static>, u128),
+    /// One in it where the characters before it could also be it (`\w+ing`, `\w+ing\s`): there the
+    /// library, which looks for the first start, reads all of a text. With the ASCII characters, as
+    /// bits, that directly before it make a match.
+    Fixed(Finder<'static>, u128),
 }
 
 impl Literal {
@@ -94,7 +94,7 @@ impl Literal {
         let text = text.as_bytes();
         match self {
             Self::Whole(fixed) => Some(fixed.find(text).is_some()),
-            Self::Ending(ending, before) => match ending.find(text) {
+            Self::Fixed(fixed, before) => match fixed.find(text) {
                 None => Some(false),
                 Some(at) => {
                     let last = text[..at].last();
@@ -408,7 +408,7 @@ impl Patterns {
         };
         let literal = match hir.kind() {
             HirKind::Literal(text) => Some(Literal::Whole(Finder::new(&text.0).into_owned())),
-            _ => ending(&hir),
+            _ => fixed(&hir),
         };
         let groups = hir.properties().explicit_captures_len();
         drop(written);
@@ -449,30 +449,51 @@ const OUTSIDE: usize = 16 << 10;
 /// 1 MiB of what is in use, and keeping more.
 const TABLES: usize = 9 << 20;
 
-/// [`Literal::Ending`], of a pattern it can help.
-fn ending(hir: &Hir) -> Option<Literal> {
-    let HirKind::Concat(parts) = hir.kind() else {
+/// [`Literal::Fixed`], of a pattern it can help.
+fn fixed(hir: &Hir) -> Option<Literal> {
+    let looks = hir.properties();
+    let start = looks.look_set_prefix().contains(Look::Start);
+    let mut parts = Vec::new();
+    parts_of(hir, &mut parts);
+    // Anchored, the library starts at one end of a text, and mostly stops there.
+    let anchored = start || looks.look_set_suffix().contains(Look::End);
+    if anchored || matches!(parts.first()?, HirKind::Literal(_)) {
+        return None;
+    }
+    // Each part is in every match: the longest is the rarest.
+    let runs = parts.windows(2).filter_map(before_fixed);
+    let (min, class, fixed) = runs.max_by_key(|(_, _, fixed)| fixed.0.len())?;
+    let whole = parts.len() == 2 && min <= 1 && looks.look_set().is_empty();
+    let ascii = class.iter().flat_map(|r| r.start()..=r.end().min('\x7f'));
+    let before = ascii.fold(0, |bits, c| bits | (u128::from(whole) << u32::from(c)));
+    Some(Literal::Fixed(Finder::new(&fixed.0).into_owned(), before))
+}
+
+/// What stands in every match, one after the other: the parts of `hir` and of its groups, but for
+/// assertions.
+fn parts_of<'a>(hir: &'a Hir, parts: &mut Vec<&'a HirKind>) {
+    match hir.kind() {
+        HirKind::Capture(group) => parts_of(&group.sub, parts),
+        HirKind::Concat(all) => all.iter().for_each(|hir| parts_of(hir, parts)),
+        HirKind::Look(_) => {}
+        part => parts.push(part),
+    }
+}
+
+/// A run of one class and the fixed text after it, if the class holds all of that; with the least
+/// that the run takes.
+fn before_fixed<'a>(two: &[&'a HirKind]) -> Option<(u32, &'a ClassUnicode, &'a hir::Literal)> {
+    let [HirKind::Repetition(run), HirKind::Literal(fixed)] = two else {
         return None;
     };
-    let (first, last) = (parts.first()?.kind(), parts.last()?.kind());
-    // Anchored, it reads one end of a text only.
-    if matches!(first, HirKind::Look(Look::Start)) || matches!(last, HirKind::Look(Look::End)) {
+    let mut repeated = Vec::new();
+    parts_of(&run.sub, &mut repeated);
+    let [HirKind::Class(Class::Unicode(class))] = repeated[..] else {
         return None;
-    }
-    let parts = parts.iter().map(Hir::kind);
-    let parts = Vec::from_iter(parts.filter(|p| !matches!(p, HirKind::Look(_))));
-    if let [.., HirKind::Repetition(run), HirKind::Literal(ending)] = &parts[..]
-        && let HirKind::Class(Class::Unicode(class)) = run.sub.kind()
-        && !matches!(parts[0], HirKind::Literal(_))
-    {
-        let holds = |c: char| class.iter().any(|r| r.start() <= c && c <= r.end());
-        let covered = std::str::from_utf8(&ending.0).is_ok_and(|e| e.chars().all(holds));
-        let whole = parts.len() == 2 && run.min <= 1 && hir.properties().look_set().is_empty();
-        let ascii = class.iter().flat_map(|r| r.start()..=r.end().min('\x7f'));
-        let before = ascii.fold(0, |bits, c| bits | (u128::from(whole) << u32::from(c)));
-        return covered.then(|| Literal::Ending(Finder::new(&ending.0).into_owned(), before));
-    }
-    None
+    };
+    let holds = |c: char| class.iter().any(|r| r.start() <= c && c <= r.end());
+    let covered = std::str::from_utf8(&fixed.0).is_ok_and(|text| text.chars().all(holds));
+    covered.then_some((run.min, class, fixed))
 }
 
 /// Whether a replacement names a group, as [`xpath_replacement`] reads it: `$1`, or `$01`. `$0` is

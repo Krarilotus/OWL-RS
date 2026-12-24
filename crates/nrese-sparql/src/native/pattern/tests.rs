@@ -660,3 +660,114 @@ fn a_long_list_of_codes_is_no_list_of_large_classes() {
         "{built:?}"
     );
 }
+
+/// Spec: a pattern matches a text where the library says so, for drawn patterns whose fixed text
+/// stands at the end, in the middle or in a group, and texts that hold it or don't.
+#[test]
+fn a_matcher_answers_as_the_library() {
+    let (_, patterns) = patterns(1 << 30);
+    let seed = std::env::var("NRESE_FUZZ_SEED").ok();
+    let mut x = seed.and_then(|s| s.trim().parse().ok()).unwrap_or(0_u64) | 1 << 40;
+    let mut draw = |from: &[&str], most: usize| {
+        let mut text = String::new();
+        x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        for i in 0..=(x >> 33) as usize % most {
+            x = x
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(i as u64 | 1);
+            text += from[(x >> 33) as usize % from.len()];
+        }
+        text
+    };
+    let parts = [
+        r"\w+",
+        r"\w*",
+        "[a-c]+",
+        "[a-c]{2,3}",
+        "(b|c)+",
+        r"(\w+)",
+        "ab",
+        "ca",
+        "(ab)",
+        "é",
+        r"\w?",
+        r"\s",
+        r"\b",
+        ".*",
+        "(?:ab|c)",
+        "[^a]",
+        "a",
+        "((bc))",
+        r"\w+?",
+        "(?i:a)",
+        "^",
+        "$",
+        r"(\w+ab)",
+        r"(?:[a-c]+ab\s)",
+    ];
+    let letters = ["a", "b", "c", "ab", "ca", "bc", "é", " ", "x", "abc"];
+    let (mut with, mut missing, mut matched) = (0, 0, 0);
+    for _ in 0..4_000 {
+        let (pattern, flags) = (draw(&parts, 5), draw(&["", "", "i", "s", "m", "x"], 2));
+        let inline: String = flags.chars().map(|flag| format!("(?{flag})")).collect();
+        let library = regex::Regex::new(&format!("{inline}{pattern}")).unwrap();
+        let ours = patterns.matcher(&pattern, &flags).unwrap();
+        for _ in 0..12 {
+            let text = draw(&letters, 9);
+            let expected = library.is_match(&text);
+            assert_eq!(
+                ours.is_match(&text),
+                expected,
+                "{pattern:?} with {flags:?} on {text:?}"
+            );
+            if let Some(super::Literal::Fixed(fixed, _)) = ours.literal.as_deref() {
+                with += 1;
+                missing += usize::from(fixed.find(text.as_bytes()).is_none());
+                matched += usize::from(expected);
+            }
+        }
+    }
+    let enough = with > 4_000 && missing > 1_000 && matched > 1_000;
+    assert!(
+        enough,
+        "{with} with a fixed text, {missing} without it, {matched} match"
+    );
+}
+
+/// Spec: the fixed text is found wherever a run that could also be it stands before it, and only
+/// where the pattern is no more than the two does the character before it decide.
+#[test]
+fn a_fixed_text_is_found_behind_a_run_that_could_be_it() {
+    let (_, patterns) = patterns(1 << 30);
+    for (written, expected) in [
+        (r"\w+ing", Some(("ing", true))),
+        (r"(\w*)(ing)", Some(("ing", true))),
+        (r"\w{2,}ing", Some(("ing", false))),
+        (r"\w+ing\b", Some(("ing", false))),
+        (r"(?m)^\w+ing\s", Some(("ing", false))),
+        (r"(?m)\w+ing$", Some(("ing", false))),
+        (r"a\w+ing", None),
+        (r"\w+ing\s[a-z]+", Some(("ing", false))),
+        (r"(\w+)ing\s", Some(("ing", false))),
+        (r"\w+(ing)\s\d", Some(("ing", false))),
+        (r"(\w+ing)\s", Some(("ing", false))),
+        (r"(a|b)*(\w+ing\s[a-z]+)", Some(("ing", false))),
+        (r"\s\w+er[a-z]+ing\s", Some(("ing", false))),
+        (r"\w+\s+Holmes", None),
+        (r"\w+ing|x", None),
+        (r"(\w+ing)?\s", None),
+        (r"^\w+ing\s", None),
+        (r"(?s)^\w+ing\s", None),
+        (r"\A\w+ing\s", None),
+        (r"(^\w+)ing\s", None),
+        (r"\w+ing\s\z", None),
+    ] {
+        let pattern = patterns.get(written, "", false).unwrap();
+        let found = match pattern.literal.as_deref() {
+            Some(super::Literal::Fixed(text, before)) => Some((text.needle(), *before != 0)),
+            _ => None,
+        };
+        let expected = expected.map(|(text, decides)| (text.as_bytes(), decides));
+        assert_eq!(found, expected, "{written}");
+    }
+}
