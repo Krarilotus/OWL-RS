@@ -1,0 +1,1 @@
+large-file-lines	+34	An ASK is evaluated on the pattern of the query itself: its mark stands on the context beside the LIMIT it stands for (native/mod.rs), and the result cache asks for it where a part is evaluated and keyed (native/cached.rs). The branch under it reserves the buffer of a key once, by the weight charged for it, in the same two places.

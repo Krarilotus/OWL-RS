@@ -374,8 +374,8 @@ impl<'e> PrivateTransaction<'e> {
         self.pending.contains_named_graph(graph)
     }
 
-    pub fn named_graphs(&self) -> Vec<TermId> {
-        self.pending.named_graphs()
+    pub fn named_graphs(&self, asked: impl Fn(TermId) -> bool) -> Vec<TermId> {
+        self.pending.named_graphs(asked)
     }
 
     /// Asserts an encoded quad, its ids from this transaction's vocabulary ([`Self::try_intern`]
