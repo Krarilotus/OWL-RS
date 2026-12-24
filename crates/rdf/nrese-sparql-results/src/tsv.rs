@@ -310,10 +310,14 @@ impl<'a> Cursor<'a> {
         Ok(Triple::new(subject, predicate, object).into())
     }
 
-    /// The next term, which holds no other.
+    /// The next term, a subject or a predicate.
     fn part(&mut self) -> Result<Term, String> {
         self.skip_space();
-        self.leaf(self.rest())
+        let rest = self.rest();
+        match rest.starts_with("<<(") {
+            true => Err("a triple term can only be a triple's object".to_owned()),
+            false => self.leaf(rest),
+        }
     }
 
     /// The term `rest` starts with, which holds no other.

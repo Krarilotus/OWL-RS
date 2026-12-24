@@ -30,8 +30,12 @@ impl OpenTriple {
     /// The triple term, at its end.
     pub(crate) fn close(self) -> Result<Term, String> {
         let [subject, predicate, object] = self.parts;
-        let subject = NamedOrBlankNode::try_from(subject.ok_or("a triple without subject")?)
-            .map_err(|e| format!("a triple's subject: {e}"))?;
+        // Not by writing the term out: that nests as the term does.
+        let subject: NamedOrBlankNode = match subject.ok_or("a triple without subject")? {
+            Term::NamedNode(node) => node.into(),
+            Term::BlankNode(node) => node.into(),
+            _ => return Err("a triple's subject must be an IRI or a blank node".to_owned()),
+        };
         let Some(Term::NamedNode(predicate)) = predicate else {
             return Err("a triple's predicate must be an IRI".to_owned());
         };
