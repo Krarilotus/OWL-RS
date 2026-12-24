@@ -175,14 +175,17 @@ pub(crate) fn store_error(error: nrese_store::StoreError) -> ApiError {
     if error.is_request_error() {
         return ApiError::bad_request(error.to_string());
     }
+    if error.is_unsettled() {
+        return crate::access::unsettled(&error.to_string());
+    }
     crate::http::sparql::memory_stopped(&error)
         .unwrap_or_else(|| ApiError::internal(error.to_string()))
 }
 
 /// A store error of a read: 403 for a forbidden one, 503 for one refused until the store is
 /// rematerialised, 400 for the client's own (a transaction's staged write it replays, one
-/// nesting a triple term too deep among them).
-fn read_error(error: nrese_store::StoreError) -> ApiError {
+/// nesting a triple term too deep among them; a graph the asked format can't hold).
+pub(crate) fn read_error(error: nrese_store::StoreError) -> ApiError {
     match error {
         error @ nrese_store::StoreError::Forbidden(_) => ApiError::forbidden(error.to_string()),
         error if error.is_term_too_deep() => {
@@ -992,10 +995,7 @@ mod tests {
         );
         assert_eq!(
             term("\"1\"^^<http://www.w3.org/2001/XMLSchema#int>").unwrap(),
-            Term::from(Literal::new_typed_literal(
-                "1",
-                NamedNode::new("http://www.w3.org/2001/XMLSchema#int").unwrap()
-            ))
+            Term::from(Literal::new_typed_literal("1", nrese_rdf::vocab::xsd::INT))
         );
         assert_eq!(
             term("\"caf\\u00E9\"").unwrap(),

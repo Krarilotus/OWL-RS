@@ -657,13 +657,16 @@ pub(super) fn aggregate_in_one_pass(
             &mut rows,
         );
     } else {
+        // Each column once, at the first aggregate that reads it.
+        let reads: Vec<(usize, usize)> = (0..plan.len())
+            .filter(|&a| first[a] == a)
+            .filter_map(|a| Some((a, plan[a].0?)))
+            .collect();
         for (row, &group) in group_of.iter().enumerate() {
             let group = group as usize;
             rows[group] += 1;
-            for (a, (column, _)) in plan.iter().enumerate() {
-                if let Some(column) = column.filter(|_| first[a] == a) {
-                    running[group * plan.len() + a].add(solutions.table.get(row, column));
-                }
+            for &(a, column) in &reads {
+                running[group * plan.len() + a].add(solutions.table.get(row, column));
             }
         }
     }

@@ -257,13 +257,7 @@ fn canned(answer: impl Fn(&str) -> ServiceResults + Send + Sync + 'static) -> Qu
 }
 
 fn count(n: u64) -> Vec<String> {
-    vec![
-        Literal::new_typed_literal(
-            n.to_string(),
-            NamedNode::new_unchecked("http://www.w3.org/2001/XMLSchema#integer"),
-        )
-        .to_string(),
-    ]
+    vec![Literal::new_typed_literal(n.to_string(), nrese_rdf::vocab::xsd::INTEGER).to_string()]
 }
 
 /// A blank node label in an endpoint's answer names a node of that answer only (SPARQL 1.1
@@ -338,6 +332,29 @@ fn remote_blank_nodes_are_local_to_their_answer() {
             "{body}"
         );
     }
+}
+
+/// A nested triple term of an answer stays as it is but for its blank nodes' names: each
+/// level's subject and predicate with its own object.
+#[test]
+fn a_remote_triple_term_keeps_its_levels() {
+    let deep = (0..4).fold(
+        Term::from(BlankNode::new_unchecked("b")),
+        |object, level| {
+            let part = |name| ex(&format!("{name}{level}"));
+            Triple::new(part("s"), part("p"), object).into()
+        },
+    );
+    let answer = deep.clone();
+    let options = canned(move |_| ServiceResults {
+        variables: vec![Variable::new_unchecked("t")],
+        rows: vec![vec![Some(answer.clone())]],
+    });
+    let query = format!("SELECT ?t WHERE {{ SERVICE <{REMOTE}> {{ ?t <{EX}p> <{EX}o> }} }}");
+    let row = rows(&engine(&[]), &query, &options).unwrap().remove(0);
+    let label = row.split(' ').find(|word| word.starts_with("_:")).unwrap();
+    assert_ne!(label, "_:b");
+    assert_eq!(row.replace(label, "_:b"), deep.to_string());
 }
 
 /// `SERVICE SILENT ?e`: a row whose ?e is no IRI (a literal, or unbound) can't be sent

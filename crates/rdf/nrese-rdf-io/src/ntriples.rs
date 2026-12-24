@@ -17,6 +17,7 @@ use nrese_rdf::{
 
 use crate::blank::BlankNodes;
 use crate::error::{RdfSyntaxError, SkippedStatement, TextPosition};
+use crate::repair::{LanguageStrings, UNTAGGED, read_datatype};
 use crate::text::{NOT_IN_IRI, unicode_escape};
 
 /// Text of a term: a range of the line, or one of the parser's scratch strings.
@@ -76,17 +77,24 @@ pub(crate) struct LineParser {
     /// Accept IRIs without checking they are absolute and well formed.
     pub(crate) unchecked: bool,
     pub(crate) blank_nodes: BlankNodes,
+    language_strings: LanguageStrings,
     scratch: [String; 7],
     /// The object of the last line, if it is a triple term.
     triple_term: Option<Triple>,
 }
 
 impl LineParser {
-    pub(crate) fn new(quads: bool, unchecked: bool, blank_nodes: BlankNodes) -> Self {
+    pub(crate) fn new(
+        quads: bool,
+        unchecked: bool,
+        blank_nodes: BlankNodes,
+        language_strings: LanguageStrings,
+    ) -> Self {
         Self {
             quads,
             unchecked,
             blank_nodes,
+            language_strings,
             scratch: Default::default(),
             triple_term: None,
         }
@@ -247,11 +255,9 @@ impl LineParser {
                     )
                     .into()
                 }
-                LiteralKind::Typed(datatype) => LiteralRef::new_typed_literal(
-                    text(value),
-                    NamedNodeRef::new_unchecked(text(datatype)),
-                )
-                .into(),
+                LiteralKind::Typed(datatype) => {
+                    LiteralRef::new_typed_literal(text(value), read_datatype(text(datatype))).into()
+                }
             },
             Object::Triple => unreachable!("triple terms are owned"),
         }
@@ -334,11 +340,9 @@ impl LineParser {
                         }
                         let start = *i;
                         let datatype = self.iri(line, i, DATATYPE)?;
-                        if is_language_string(self.text(line, &datatype)) {
-                            return Err((
-                                start..*i,
-                                "a language-string datatype without a language tag",
-                            ));
+                        let iri = self.text(line, &datatype);
+                        if self.language_strings.check(iri).is_err() {
+                            return Err((start..*i, UNTAGGED));
                         }
                         LiteralKind::Typed(datatype)
                     }
@@ -643,12 +647,6 @@ fn lang_dir(bytes: &[u8], at: usize) -> Result<LangDir, Failure> {
     })
 }
 
-/// `rdf:langString` or `rdf:dirLangString`: a literal gets them from a language tag only.
-pub(crate) fn is_language_string(datatype: &str) -> bool {
-    datatype == nrese_rdf::vocab::rdf::LANG_STRING.as_str()
-        || datatype == nrese_rdf::vocab::rdf::DIR_LANG_STRING.as_str()
-}
-
 fn skip_space(bytes: &[u8], mut i: usize) -> usize {
     while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
         i += 1;
@@ -682,7 +680,8 @@ pub(crate) fn is_pn_chars(c: char) -> bool {
 /// node labels as written, IRIs checked. For protocols that pass terms one at a time (the
 /// RDF4J REST API's `subj`, `pred`, `obj` and `context`).
 pub fn parse_term(text: &str) -> Result<Term, RdfSyntaxError> {
-    LineParser::new(false, false, BlankNodes::AsWritten).term(text)
+    let refused = LanguageStrings::default();
+    LineParser::new(false, false, BlankNodes::AsWritten, refused).term(text)
 }
 
 /// A syntax error at bytes `range` of a line.
@@ -709,7 +708,11 @@ fn syntax(
         };
         return RdfSyntaxError::too_deep(refused, location);
     }
-    RdfSyntaxError::new(message, location)
+    let error = RdfSyntaxError::new(message, location);
+    if message == UNTAGGED {
+        return error.untagged();
+    }
+    error
 }
 
 // ---------------------------------------------------------------------------------------
@@ -897,7 +900,7 @@ mod tests {
             ),
             (
                 "\"1\"^^<http://www.w3.org/2001/XMLSchema#int>",
-                Literal::new_typed_literal("1", iri("http://www.w3.org/2001/XMLSchema#int")).into(),
+                Literal::new_typed_literal("1", nrese_rdf::vocab::xsd::INT).into(),
             ),
             ("<<( <http://e/s> <http://e/p> \"o\" )>>", triple.into()),
             (" <http://e/a>\t", iri("http://e/a").into()),
@@ -933,8 +936,11 @@ mod tests {
         let objects: Vec<nrese_rdf::Term> = vec![
             Literal::new_simple_literal(text.clone()).into(),
             Literal::new_language_tagged_literal_unchecked(text.clone(), "en-gb").into(),
-            Literal::new_typed_literal(text.clone(), NamedNode::new_unchecked("http://e/dt"))
-                .into(),
+            Literal::new_typed_literal(
+                text.clone(),
+                nrese_rdf::Datatype::new(NamedNode::new_unchecked("http://e/dt")).unwrap(),
+            )
+            .into(),
             BlankNode::new_unchecked("b1").into(),
             s.clone().into(),
             Literal::new_directional_language_tagged_literal_unchecked(

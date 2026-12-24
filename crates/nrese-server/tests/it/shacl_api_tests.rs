@@ -274,7 +274,7 @@ async fn shacl_receipt_refusals_have_one_response_for_unreadable_causes() -> Tes
                 nrese_store::ReceiptKind::Marked(nrese_store::ShaclCause::Import)
             );
         }
-        let app = nrese_server::build_app(state);
+        let app = crate::support::build_app(state);
         let response = receipt_update(&app, &writer, "ex:a ex:p ex:o").await?;
         let status = response.status();
         let headers = response.headers().clone();

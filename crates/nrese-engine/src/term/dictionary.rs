@@ -360,6 +360,8 @@ pub struct Dictionary {
     /// Integer-derived literals (`xsd:int`, ...) are dictionary entries, not inline
     /// ([`TermKind::DerivedInteger`]): stores created before that kind keep them so.
     integers_in_dictionary: std::sync::atomic::AtomicBool,
+    /// Checkpoints say that the store is raised ([`crate::StoreFormat`]).
+    raised: std::sync::atomic::AtomicBool,
     /// Where the derived indexes are kept, and what of them was loaded and saved
     /// ([`super::derived`]).
     derived: Derived,
@@ -699,6 +701,16 @@ impl Dictionary {
     pub(crate) fn set_integers_in_dictionary(&self, yes: bool) {
         self.integers_in_dictionary
             .store(yes, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether the store is raised ([`crate::StoreFormat`]), which its checkpoints say.
+    pub(crate) fn raised(&self) -> bool {
+        self.raised.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Sets it: when a store is opened, before anything is written.
+    pub(crate) fn set_raised(&self, yes: bool) {
+        self.raised.store(yes, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The inline id of `term`, if it has one in this dictionary's encoding.
@@ -2553,7 +2565,9 @@ pub(super) fn decode_key(key: &[u8]) -> Term {
         TAG_TRIPLE => super::text_triple::decode(std::str::from_utf8(rest).unwrap_or_default()),
         _ => {
             let (datatype, lexical) = split_sep(rest);
-            Literal::new_typed_literal(lexical, NamedNode::new_unchecked(datatype)).into()
+            #[allow(clippy::disallowed_methods)] // a stored literal comes back as it was stored
+            let datatype = nrese_rdf::Datatype::stored(NamedNode::new_unchecked(datatype));
+            Literal::new_typed_literal(lexical, datatype).into()
         }
     }
 }
@@ -2783,6 +2797,7 @@ fn validate_key(key: &[u8]) -> EngineResult<()> {
 }
 
 mod reader_search;
+mod untagged;
 
 #[cfg(test)]
 #[path = "dictionary_lock_tests.rs"]
@@ -3468,6 +3483,7 @@ mod tests {
         let intern = |dictionary: &Dictionary, range: std::ops::Range<usize>| {
             for lexical in &lexicals[range] {
                 let datatype = NamedNodeRef::new_unchecked(nrese_vector::DATATYPE);
+                let datatype = nrese_rdf::DatatypeRef::new(datatype).unwrap();
                 dictionary.intern(LiteralRef::new_typed_literal(lexical, datatype).into());
             }
         };
@@ -3632,7 +3648,10 @@ mod tests {
                 Triple::new(
                     iri("s"),
                     iri("p"),
-                    Literal::new_typed_literal("x".repeat(65_536), long(1024)),
+                    Literal::new_typed_literal(
+                        "x".repeat(65_536),
+                        nrese_rdf::Datatype::new(long(1024)).unwrap(),
+                    ),
                 )
                 .into(),
             ),
