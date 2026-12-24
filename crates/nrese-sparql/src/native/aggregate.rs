@@ -286,6 +286,7 @@ impl Aggregator<'_> {
     }
 
     /// Charges `term` as `kind` of [`Self::kept`]; false once the budget refused anything.
+    #[inline]
     fn hold(&self, kind: Held, term: &Option<Term>) -> bool {
         match (self.kept, term) {
             (Some(kept), Some(term)) => kept.hold(kind, kept_bytes(term)),
