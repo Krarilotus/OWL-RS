@@ -1202,7 +1202,7 @@ impl Rewriter<'_> {
         let merged = |v: u32| branch.merged.iter().find(|(m, _)| *m == v).map(|(_, t)| *t);
         let (free, own) = names.places;
         let mut triples = Vec::new();
-        let mut unions = Vec::new();
+        let (mut beside, mut unions) = (Vec::new(), Vec::new());
         // Terms that must be individuals: no literal (`Part::Top`); and the predicates kept
         // as variables bound to a search vocabulary's IRI ([`stored`]).
         let mut individuals: Vec<Expression> = Vec::new();
@@ -1307,10 +1307,16 @@ impl Rewriter<'_> {
                             })
                             .collect(),
                     );
-                    unions.push(union);
+                    // One atom is joined to the others: written beside them, no plan is made only
+                    // to put it there. Not where a search reads the pattern it is written in.
+                    match union {
+                        GraphPattern::Bgp { patterns } if !self.searches => beside.extend(patterns),
+                        union => unions.push(union),
+                    }
                 }
             }
         }
+        triples.extend(beside);
         let mut pattern = GraphPattern::join_all(
             std::iter::once(GraphPattern::Bgp { patterns: triples })
                 .chain(unions)
