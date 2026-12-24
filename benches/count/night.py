@@ -86,11 +86,11 @@ def command(name: str, row: dict, side: str, calls: int, files: dict, work: Path
         lines = Path(f"{data}{row['commits']}").read_text(encoding="utf-8").splitlines()[:calls]
         if len(lines) != calls:
             raise ValueError(f"{name}: {len(lines)} commits, not {calls}")
-        cut = work / f"{name}-{calls}.ru"
+        cut = work / f"{side}-{name}-{calls}.ru"
         cut.write_text("\n".join(lines) + "\n", encoding="utf-8")
         args += ["--commits", str(cut)]
     if "query" in row:
-        folder, texts = work / "queries" / f"{name}-{calls}", [(FAST / "queries" / f"{row['query']}.rq").read_text(encoding="utf-8")]
+        folder, texts = work / "queries" / side / f"{name}-{calls}", [(FAST / "queries" / f"{row['query']}.rq").read_text(encoding="utf-8")]
         folder.mkdir(parents=True, exist_ok=True)
         often = round(calls * PLANTED) if "planted" in row and side == "after" and calls > 1 else calls
         runs = ["--batch", str(often)]
