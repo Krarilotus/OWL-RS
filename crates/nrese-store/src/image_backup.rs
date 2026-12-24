@@ -59,11 +59,11 @@ fn sha256(path: &Path) -> StoreResult<(String, u64)> {
     Ok((digest.iter().map(|b| format!("{b:02x}")).collect(), bytes))
 }
 
-/// Writes an image of `engine`'s latest snapshot and its manifest into `dir`, which must
+/// Writes an image of `store`'s latest snapshot and its manifest into `dir`, which must
 /// not hold a backup yet. `for_replica`: refused, the image removed, where the version
 /// written is stored over representatives ([`StoreError::CompactPrimary`]).
 pub(crate) fn backup_image(
-    engine: &nrese_engine::Engine,
+    store: &crate::StoreService,
     dir: &Path,
     for_replica: bool,
 ) -> StoreResult<ImageManifest> {
@@ -73,8 +73,8 @@ pub(crate) fn backup_image(
             dir.display()
         )));
     }
-    nrese_engine::place::create_dir_all(dir).map_err(|e| io(e, dir))?;
-    let image = engine.write_image(dir)?;
+    store.make_dir(dir).map_err(|e| io(e, dir))?;
+    let image = store.engine().write_image(dir)?;
     if for_replica && image.equality.is_some() {
         let _ = fs::remove_file(&image.path);
         return Err(StoreError::CompactPrimary);

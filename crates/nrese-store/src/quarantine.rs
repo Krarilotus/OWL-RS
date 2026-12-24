@@ -869,7 +869,7 @@ fn append(dir: &Path, resolution: &Resolution) -> io::Result<()> {
     // directory is synced after every append, not only when the log is made: a log made by a
     // call whose sync then failed is in place but not known durable, and the next call must not
     // take it for so.
-    nrese_engine::place::create_dir_all(dir)?;
+    nrese_engine::place::create_last_levels(dir, 1)?;
     let path = dir.join(RESOLUTIONS);
     let mut log = fs::OpenOptions::new()
         .create(true)
@@ -1338,8 +1338,9 @@ impl Collector<'_> {
         match &self.partial {
             Some(partial) => {
                 if inner.out.is_none() {
-                    nrese_engine::place::create_dir_all(
+                    nrese_engine::place::create_last_levels(
                         partial.parent().expect("in the quarantine directory"),
+                        1,
                     )?;
                     inner.out = Some(BufWriter::new(File::create(partial)?));
                 }

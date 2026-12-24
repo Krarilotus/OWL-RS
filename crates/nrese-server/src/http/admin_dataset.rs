@@ -136,10 +136,12 @@ pub async fn restore(
 
 /// An image backup of repository `repository`'s latest snapshot into `backups/` of the
 /// default repository's data directory (`<seconds since 1970>`, or `<id>-<seconds>` for
-/// another repository), while writers go on; answers its manifest and directory.
+/// another repository), while writers go on; answers its manifest and directory, or that there is no
+/// such repository where it is removed meanwhile.
 pub async fn image_backup(state: AppState, repository: &str) -> Result<Response, ApiError> {
     state.ensure_serving()?;
-    let backups = state.store().config().data_dir.join("backups");
+    let holder = state.store();
+    let backups = holder.config().data_dir.join("backups");
     let store = state.for_repository(repository)?.store();
     let seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -154,7 +156,8 @@ pub async fn image_backup(state: AppState, repository: &str) -> Result<Response,
     let written = tokio::task::spawn_blocking(move || {
         #[cfg(test)]
         before_claim();
-        let dir = claim_backup_dir(&backups, &name)
+        let dir = (holder.make_dir(&backups))
+            .and_then(|()| claim_backup_dir(&backups, &name))
             .map_err(|error| ApiError::internal(format!("{}: {error}", backups.display())))?;
         #[cfg(test)]
         claimed();
@@ -163,7 +166,8 @@ pub async fn image_backup(state: AppState, repository: &str) -> Result<Response,
     })
     .await
     .map_err(|error| ApiError::internal(error.to_string()))
-    .and_then(|result| result);
+    .and_then(|result| result)
+    .map_err(|error| state.for_repository(repository).err().unwrap_or(error));
     let (dir, manifest) = match written {
         Ok((dir, manifest)) => (Some(dir), Ok(manifest)),
         Err(error) => (None, Err(error)),
@@ -195,7 +199,7 @@ fn claim_backup_dir(backups: &std::path::Path, name: &str) -> std::io::Result<st
         } else {
             backups.join(format!("{name}-{n}"))
         };
-        // Durably named, `backups` too (DUR-3): made elsewhere, the image backup's placement
+        // Durably named, as `backups` is (DUR-3): made elsewhere, the image backup's placement
         // would take it for one provisioned beforehand.
         match nrese_store::place::create_dir(&dir) {
             Ok(()) => return Ok(dir),
@@ -394,6 +398,7 @@ mod tests {
         }
         std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o755)).unwrap();
         let open = base.path().join("open");
+        std::fs::create_dir(&open).unwrap();
         let first = super::claim_backup_dir(&open, "image");
         let second = super::claim_backup_dir(&open, "image");
         let ok = first.as_ref().is_ok_and(|dir| dir == &open.join("image"))
