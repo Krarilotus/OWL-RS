@@ -93,6 +93,11 @@ impl UserRules {
         if named || equality_rules::of(&compiled.rules, same_as).is_some() {
             rules.parts.push(SemanticPart::EqualityRules);
         }
+        let mut names = std::collections::HashSet::new();
+        let mut denials = (compiled.rules.iter()).filter(|r| r.head == Head::Inconsistent);
+        if denials.any(|r| !names.insert(&r.name)) {
+            rules.parts.push(SemanticPart::DenialsOfOneName);
+        }
         Ok(rules)
     }
 
@@ -124,6 +129,9 @@ pub struct RuleProgram {
     closure_denials: bool,
     /// Keys bind named individuals only, as under the Direct Semantics (`owl2-dl`).
     pub(crate) named_keys: bool,
+    /// Whether its closure is read under `owl2-dl`, where the reasoner's configuration made it;
+    /// no part of its name or fingerprint.
+    pub dl: Option<bool>,
 }
 
 impl RuleProgram {
@@ -134,6 +142,7 @@ impl RuleProgram {
             user,
             closure_denials: false,
             named_keys: false,
+            dl: None,
         })
     }
 
@@ -143,6 +152,7 @@ impl RuleProgram {
             user: None,
             closure_denials: false,
             named_keys: false,
+            dl: None,
         }
     }
 
@@ -250,6 +260,9 @@ impl RuleProgram {
         let built_in = rules.len();
         if let Some(user) = &self.user {
             rules.extend(user.compile(vocabulary)?.rules);
+        }
+        for (place, rule) in (0..).zip(&mut rules) {
+            rule.source = Some(place);
         }
         Ok((rules, built_in))
     }
@@ -407,6 +420,44 @@ Id: r
             let program = RuleProgram::new(None, Some(user)).unwrap();
             let stored = stored_before(text);
             assert_eq!(program.fingerprint() != stored, rebuilds, "{text}");
+        }
+    }
+
+    /// A user ruleset with two consistency rules of one name no longer matches the state a build
+    /// stored that counted one binding of both as one clash, so the store rebuilds and counts
+    /// again; one whose consistency rules have a name each keeps its state, a derivation of the
+    /// same name beside them too.
+    #[test]
+    fn consistency_rules_of_one_name_make_older_counts_stale() {
+        let rules = |first: &str, second: &str| {
+            format!(
+                "Prefices {{ e : http://e/ }}
+Rules
+{{
+Id: other
+  x <e:p> y
+  ---
+  y <e:r> x
+Consistency: {first}
+  x <e:p> x
+  ---
+Consistency: {second}
+  x <e:q> x
+  ---
+}}
+"
+            )
+        };
+        for (first, second, rebuilds) in [
+            ("denied", "denied", true),
+            ("denied", "refused", false),
+            ("denied", "other", false),
+        ] {
+            let text = rules(first, second);
+            let user = Arc::new(UserRules::pie("rules.pie", text.as_str()).unwrap());
+            let program = RuleProgram::new(None, Some(user)).unwrap();
+            let stale = program.fingerprint() != stored_before(&text);
+            assert_eq!(stale, rebuilds, "{first}, {second}");
         }
     }
 

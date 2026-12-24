@@ -30,7 +30,9 @@ pub fn build_app(state: AppState) -> Router {
         // its response carries.
         .layer(axum::middleware::map_response(problems))
         .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
-        .layer(TraceLayer::new_for_http())
+        // A 500 is logged with its cause and its request's id (`problems`); any other 5xx is
+        // an answer that was expected.
+        .layer(TraceLayer::new_for_http().on_failure(()))
 }
 
 /// Whether a request for `path` is the default repository's: not another repository's

@@ -589,7 +589,7 @@ impl Schema {
         self.rdf_type
     }
 
-    /// The id of `owl:sameAs`: what the equality rules are over ([`super::equality_rules`]).
+    /// The id of `owl:sameAs`: what the equality rules are over (`equality_rules`).
     pub fn same_as(&self) -> u64 {
         self.same_as
     }
@@ -1054,6 +1054,7 @@ fn instance(
                 .collect(),
             guards,
             head,
+            source: None,
         },
         substitution: substitution.to_vec(),
     })
@@ -2147,6 +2148,8 @@ pub fn closed_family(schema: &Schema, rule: &Rule) -> Option<u64> {
 
 /// Identity of a ground rule, for deduplication (the name doesn't matter).
 pub type RuleKey = (Vec<Atom>, Vec<Guard>, Head);
+/// A ground consistency rule: its source's name and place, its substitution, and itself.
+type ConsistencyKey = ((String, Option<u32>), Vec<Option<u64>>, RuleKey);
 
 pub fn rule_key(rule: &Rule) -> RuleKey {
     (rule.body.clone(), rule.guards.clone(), rule.head.clone())
@@ -2415,7 +2418,7 @@ pub struct GroundProgram {
     /// Per rule: the closed family it is an instance of, if any ([`closed_family`]).
     families: Vec<Option<u64>>,
     /// Per rule: the built-in equality rule it is over `owl:sameAs`, if any, asked once as
-    /// it is filed ([`super::equality_rules`]); one filed by [`Self::add`] is none.
+    /// it is filed (`equality_rules`); one filed by [`Self::add`] is none.
     pub equality: Vec<Option<&'static str>>,
     /// The relations closed families read and produce by name (`cax-sco`'s `rdf:type`),
     /// each with its family: the family claims the relation's closed part.
@@ -2444,7 +2447,7 @@ pub struct GroundProgram {
     heads: Dispatch,
     /// Ground consistency rules, each with the rule it came from.
     pub consistency: Vec<(Rule, Grounded)>,
-    consistency_known: HashSet<(String, Vec<Option<u64>>, RuleKey)>,
+    consistency_known: HashSet<ConsistencyKey>,
     consistency_dispatch: Dispatch,
     /// The list axioms of the program's state that weren't instantiated.
     pub list_diagnostics: Vec<super::lists::ListDiagnostic>,
@@ -2655,7 +2658,7 @@ impl GroundProgram {
     /// Files one ground consistency rule (from `source`); returns its index if new.
     fn add_consistency(&mut self, source: &Rule, grounded: Grounded) -> Option<usize> {
         let key = (
-            source.name.clone(),
+            (source.name.clone(), source.source),
             grounded.substitution.clone(),
             rule_key(&grounded.rule),
         );
@@ -2671,7 +2674,7 @@ impl GroundProgram {
     /// Whether this program already contains the exact same ground consistency rule.
     pub(crate) fn has_consistency(&self, source: &Rule, grounded: &Grounded) -> bool {
         let key = (
-            source.name.clone(),
+            (source.name.clone(), source.source),
             grounded.substitution.clone(),
             rule_key(&grounded.rule),
         );
@@ -3147,6 +3150,7 @@ pub fn transitivity(p: u64) -> Rule {
         body: vec![Atom([x, Term::Const(p), y]), Atom([y, Term::Const(p), z])],
         guards: Vec::new(),
         head: Head::Facts(vec![Atom([x, Term::Const(p), z])]),
+        source: None,
     }
 }
 
@@ -3236,6 +3240,7 @@ mod tests {
             body: vec![Atom([Term::Var(0), Term::Const(11), Term::Var(1)])],
             guards: vec![],
             head: Head::Facts(vec![Atom([Term::Var(0), Term::Const(12), Term::Var(1)])]),
+            source: None,
         };
         let jobs: Vec<Job<'_>> = Job::full(&source, &rule, &Poller::never())
             .expect("never stopped")
@@ -3281,6 +3286,7 @@ mod tests {
             ],
             guards: vec![],
             head: Head::Facts(vec![Atom([1, 13, 2].map(Term::Const))]),
+            source: None,
         };
         let mut emitted = 0;
         let poll = Poller::never();
@@ -3333,6 +3339,7 @@ mod tests {
             body: vec![Atom([x, Term::Const(12), y]), Atom([y, Term::Const(12), z])],
             guards: vec![],
             head: Head::Facts(vec![Atom([x, Term::Const(13), z])]),
+            source: None,
         };
         // Not at the poller's start; at its first poll in the walk.
         let asks = AtomicUsize::new(0);
@@ -3379,6 +3386,7 @@ mod tests {
             body: vec![Atom([Term::Var(0), Term::Const(11), Term::Var(1)])],
             guards: vec![],
             head: Head::Facts(vec![Atom([Term::Var(0), Term::Const(12), Term::Var(1)])]),
+            source: None,
         };
         let jobs: Vec<Job<'_>> = Job::full(&source, &rule, &Poller::never())
             .expect("never stopped")
@@ -3431,6 +3439,7 @@ mod tests {
                         Term::Const(200 + r),
                         Term::Var(1),
                     ])]),
+                    source: None,
                 })
                 .collect();
             let facts: Vec<Triple> = (0..4u64)
@@ -3505,6 +3514,7 @@ mod tests {
                 body: vec![Atom([Term::Var(0), Term::Const(11), Term::Var(1)])],
                 guards: vec![],
                 head: Head::Facts(vec![Atom([Term::Var(0), Term::Const(12), Term::Var(1)])]),
+                source: None,
             };
             let jobs: Vec<Job<'_>> = Job::full(&source, &rule, &Poller::never())
                 .expect("never stopped")

@@ -1072,6 +1072,72 @@ fn a_binary_value_id_beyond_32_bits_is_an_error() {
     table.done();
 }
 
+/// A Binary RDF document that ends early is an error where the field it ends in, or before,
+/// begins: from a slice, a reader, and a reader that gives one byte at a time and is interrupted
+/// before each.
+#[test]
+fn a_binary_document_cut_short_is_an_error_at_the_field_it_ends_in() {
+    // The header, then a statement: a type byte before each value, a length before each text.
+    let fields: [&[u8]; 18] = [
+        b"BRDF",
+        &[0, 0, 0, 2],
+        &[5],
+        b"UTF-8",
+        &[1],
+        &[1],
+        &[5],
+        b"urn:s",
+        &[1],
+        &[5],
+        b"urn:p",
+        &[5],
+        &[1],
+        b"7",
+        &[5],
+        b"urn:d",
+        &[0],
+        &[127],
+    ];
+    let document: &'static [u8] = fields.concat().leak();
+    let mut table = Table::default();
+    for end in 0..document.len() {
+        let mut begins = 0;
+        for field in fields {
+            if begins + field.len() > end {
+                break;
+            }
+            begins += field.len();
+        }
+        let cut = &document[..end];
+        let bytes = cut
+            .chunks(1)
+            .flat_map(|b| [Err(io::ErrorKind::Interrupted), Ok(b)]);
+        let parser = || RdfParser::from_format(RdfFormat::BinaryRdf);
+        let errors = [
+            parser().for_slice(cut).filter_map(Result::err).collect(),
+            parser().for_reader(cut).filter_map(Result::err).collect(),
+            parser()
+                .for_reader(Pieces(bytes.collect()))
+                .filter_map(Result::err)
+                .collect(),
+        ];
+        for (way, errors) in ["slice", "reader", "byte reader"].iter().zip(errors) {
+            let errors: Vec<RdfParseError> = errors;
+            let got = errors.iter().map(|error| match error {
+                RdfParseError::Syntax(e) => (e.message().to_owned(), e.location().start.offset),
+                RdfParseError::Io(error) => (error.to_string(), u64::MAX),
+            });
+            let ended = "the document ends in the middle of a record".to_owned();
+            table.row(
+                true,
+                (way, end),
+                same(got.collect(), vec![(ended, begins as u64)]),
+            );
+        }
+    }
+    table.done();
+}
+
 // --- RDF/XML: references in attribute values and text -------------------------------------
 
 /// A document whose `http://e/s` has the property attribute `e:p="{value}"`, after the

@@ -14,6 +14,8 @@ mod graph_store;
 pub(crate) mod guard;
 mod handlers;
 mod json_walk;
+#[cfg(test)]
+mod log_tests;
 mod media;
 mod metrics;
 mod mutation;

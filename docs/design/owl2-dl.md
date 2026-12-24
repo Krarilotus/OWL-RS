@@ -406,13 +406,15 @@ A component with its own interface, called by the tableau (D):
 
 ```text
 DatatypeTheory
-    add_literal(var, canonical_literal, dep)
     add_range(var, range, polarity, dep)
     add_not_equal(a, b, dep)
-    merge(a, b, dep)
-    min_cardinality(component)
-    check(component) -> Sat | Clash(DepSetId)
+    check_until(component, stop) -> Sat | Clash(DepSetId) | Stopped
+    assign(component, stop) -> a value for each variable, or none
 ```
+
+The tableau merges equal data values and walks the components; a literal is a range of one value.
+`assign` gives a model's values, and none where a sample of a variable's values misses or the
+search is stopped; the model then leaves the component out.
 
 - **Per connected component:** constraints are solved per component of data variables, not over the whole state at each literal.
 - **Value spaces** per the OWL 2 datatype map (W3C *OWL 2 Structural Specification*, §4):
@@ -686,7 +688,7 @@ recomputes, and the test that holds each maintained path to a cold rebuild:
 | L: the RL closure | maintained by the reasoner's delta executor (B/F, DRed) | the same | the reasoner's maintenance tests against rematerialisation |
 | L: the taxonomy's memberships | recomputed per revision from L (one scan per class of a subsumption); the taxonomy kept per schema | taxonomy recomputed on its next read | – (no maintained state) |
 | U1 | maintained by the delta executor; afresh where it has equality classes | recompiled, evaluated afresh | `the_maintained_upper_bound_is_the_one_evaluated_afresh`, `…_with_equality_classes_…` (store) |
-| consistency, base revision consistent | U1 where it proves it; else **only removals: consistent, no check** (monotone); **additions: the ABox islands with an individual the commit mentions** (`nrese_dl::islands::after_assertions`), the whole where the ABox doesn't split | checked whole | `incremental_consistency_on_commit_is_the_cold_check` (store: every commit of random sequences accepted exactly when a fresh store given the same data accepts it; 200 seeds swept, 3,200 commits, 707 decided on islands, 220 by monotonicity), `touched_islands_decide_as_a_cold_check_does` (dl: 2,000 cases swept) |
+| consistency, base revision consistent | U1 where it proves it; else **only removals: consistent, no check** (monotone); **additions: the ABox islands with an individual the commit mentions** (`nrese_dl::islands::after_assertions`), the whole where the ABox doesn't split | checked whole | `incremental_consistency_on_commit_is_the_cold_check` (store: every commit of random sequences accepted exactly when a fresh store given the same data accepts it; 8 fixed sequences of 16 commits, by default and in the nightly form), `touched_islands_decide_as_a_cold_check_does` (dl: at least 240 random cases from a fixed seed, by default and in the nightly form, and as many from each of three new seeds in the push tier when `nrese-dl` changed) |
 | consistency, base inconsistent or unknown | checked whole (quarantine) | checked whole | `inconsistent_data_loaded_past_the_gate_is_quarantined_not_locked` |
 | classification, realisation | cached per revision, recomputed on a new one | the same | – (no maintained state) |
 
@@ -838,7 +840,7 @@ The campaigns and their adjudications are in `benches/reasoning/dl/README.md`.
 | Corpus | Use |
 |---|---|
 | the W3C suite | the first gate |
-| ORE 2015 (Zenodo, by hash, never committed) | the second gate; development subsets on the main PC, the full 1,920 × 3 tasks on the Draco cluster |
+| ORE 2015 (Zenodo, by hash, never committed) | the second gate; development subsets on the main PC, the full 1,920 × 3 tasks on the SLURM cluster |
 | the Oxford corpus (Bate and Sequoia evaluations) | the context core |
 | UOBM 1/5/10, OWL2Bench, LUBM | ABox and query bounds |
 | BioPortal snapshots (SNOMED only with a licence) | large ontologies |
@@ -1005,7 +1007,7 @@ performance gate for each package are in [owl2-dl-performance.md](owl2-dl-perfor
 | 3.4 | Classification and realisation driver (known/possible subsumers, parallel tests, model merging) | taxonomies equal to the references'; total time at most Konclude's ([performance plan](owl2-dl-performance.md) row 5) |
 | 3.5 | The datatype theory | the W3C DL suite green |
 | 3.6 | Context core, SRIQ and SROIQ stages; dynamic fallback, racing, telemetry | §5's gates; the Oxford sample: every task Konclude solves and more |
-| 3.7 | Caches with footprints, completion-graph reuse, saturation coupling; profiled SIMD | metamorphic on/off tests; first in every category of the full ORE run (Draco) |
+| 3.7 | Caches with footprints, completion-graph reuse, saturation coupling; profiled SIMD | metamorphic on/off tests; first in every category of the full ORE run (on the SLURM cluster) |
 | 3.8 | Black-box justifications over the hypertableau; glass-box certificates | equal to the glass-box results where both apply |
 | 3.9 | Conflict-driven hypertableau (research): learned nogoods, activity order, restarts ([performance plan](owl2-dl-performance.md) §6) | no answer changes on or off; a robust gain on the holdout or the switch stays off |
 
@@ -1029,7 +1031,7 @@ versions run anew (A, F). It is not a first milestone.
 - **Incremental SROIQ deletion:** open research. NRESE claims only bounded cones, and module re-saturation otherwise.
 - **Certain answers to arbitrary conjunctive queries over SROIQ(D):** open. NRESE reports completeness and offers only the exact services it can prove.
 - **Datatype coverage:** reported apart in every benchmark. Unsupported never counts as success (A).
-- **Benchmark compute:** ORE's full corpus doesn't fit on one PC. The full runs go to the Draco cluster (review §3 item 7).
+- **Benchmark compute:** ORE's full corpus doesn't fit on one PC. The full runs go to the SLURM cluster (review §3 item 7).
 
 ## 16. Inputs outside OWL 2 DL (as built, 13 October)
 
@@ -1038,7 +1040,8 @@ decide what can be decided soundly, and say exactly why where it can't. `nrese_d
 answers consistency
 (`beyond::consistency`) and classification (`beyond::classify`); every answer is certified by
 a model the independent checker verifies, or follows by monotonicity from part of the
-input, never assumed.
+input, never assumed. `beyond` works in the library and its examples; the server doesn't
+reach it.
 
 **What is outside OWL 2 DL, and what is done with it:**
 

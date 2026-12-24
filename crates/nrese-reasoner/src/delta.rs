@@ -210,7 +210,7 @@ pub struct Rules<'a> {
     pub lists: Option<&'a ListVocabulary>,
     pub schema: &'a Schema,
     /// The `owl:sameAs` id the rules hold the equality rules over, if they do, asked once
-    /// as they are compiled ([`super::equality_rules::of`]).
+    /// as they are compiled (`equality_rules::of`).
     pub equality: Option<u64>,
 }
 
@@ -2212,6 +2212,7 @@ mod budget_tests {
             body,
             guards: Vec::new(),
             head: Head::Facts(vec![head]),
+            source: None,
         }
     }
 

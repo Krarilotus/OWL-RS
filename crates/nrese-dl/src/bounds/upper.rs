@@ -136,7 +136,6 @@ pub fn compile_within<A>(
         fresh: (0..normalised.fresh.len())
             .map(|q| iri(&u1(format_args!("fresh{q}"))))
             .collect(),
-        skolems: Vec::new(),
         projections: Vec::new(),
     };
     let named_individual = iri(&format!("{OWL}NamedIndividual"));
@@ -269,7 +268,7 @@ impl<A> Compiler<'_, A> {
         Atom([at, clash, clash])
     }
 
-    /// A term of U1's own (a predicate of its machinery), internal.
+    /// A term of U1's own (a predicate of its machinery, a Skolem constant), internal.
     fn own(&mut self, iri: &str) -> Term {
         let id = (self.iri)(iri);
         self.program.add_internal(id);
@@ -277,9 +276,7 @@ impl<A> Compiler<'_, A> {
     }
 
     pub(super) fn skolem(&mut self, iri: &str) -> Term {
-        let id = (self.iri)(iri);
-        self.program.add_skolem(id);
-        id
+        self.own(iri)
     }
 
     pub(super) fn push(

@@ -13,6 +13,7 @@ use super::vocabulary::LocalVocabulary;
 mod attempted;
 mod boundaries;
 mod commit_cost;
+mod denials;
 mod equality_shapes;
 mod list_tables;
 pub(crate) mod ontology_generator;
@@ -4230,4 +4231,22 @@ fn owl2_ql_hierarchy_over_representatives_matches_every_copy() {
         expected.difference(&expanded).take(8).collect::<Vec<_>>(),
         expanded.difference(&expected).take(8).collect::<Vec<_>>()
     );
+}
+
+/// Spec (`Rule::fits`: a rule holds at most 256 atoms in its premises, and in its conclusion
+/// beside them): the built-in rulesets' text syntax refuses a rule past that where it is read,
+/// as Notation3 and PIE do; the executors number a rule's atoms by a byte.
+#[test]
+fn a_rule_text_past_256_atoms_is_a_parse_error() {
+    let atoms = |n: usize| vec!["(?x rdf:type ?y)"; n].join(", ");
+    for (premises, conclusions, reads) in [(256, 1, true), (257, 1, false), (1, 257, false)] {
+        let text = format!("r: {} -> {}", atoms(premises), atoms(conclusions));
+        match super::ir::parse_rules(&text, &mut LocalVocabulary::default()) {
+            Ok(rules) => assert!(
+                reads && rules[0].body.len() == premises,
+                "{premises} premises and {conclusions} conclusions are read"
+            ),
+            Err(error) => assert!(!reads && error.message.contains("atoms"), "{error}"),
+        }
+    }
 }

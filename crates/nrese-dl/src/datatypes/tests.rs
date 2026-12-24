@@ -6,11 +6,14 @@
 
 use std::collections::HashMap;
 
-use nrese_owl::{DataRange, DataTerms, Interner, Literal, RangeId, Term};
+use nrese_owl::{
+    Axiom, ClassExpr, DataRange, DataTerms, ExprId, Interner, Literal, Ontology, RangeId, Term,
+};
 use nrese_xsd::owl::{Rational, Value};
 
 use super::{DataVar, DatatypeTheory, Ranges, Verdict};
 use crate::tableau::depset::{DepSetId, DepSets};
+use crate::tableau::{Answer, Config, consistency};
 
 const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
 
@@ -193,8 +196,54 @@ fn brute_force(f: &Fixture, case: &Case, allowed: Option<&[u32]>) -> bool {
     }
 }
 
+/// The tableau's answer to `case` as an ontology: one individual with a value of a data
+/// property of its own per variable, in the variable's ranges; unequal variables' properties
+/// are disjoint, merged ones' are below one functional property.
+fn tableau_answer(f: &mut Fixture, case: &Case) -> Answer {
+    const VALUES: Term = 1_000;
+    const MERGED: Term = 2_000;
+    const INDIVIDUAL: Term = 3_000;
+    let property = |v: usize| VALUES + v as Term;
+    let mut o = Ontology::default();
+    for v in 0..case.vars {
+        let mut ranges = Vec::new();
+        for &(of, r, positive, _) in &case.constraints {
+            if of == v {
+                ranges.push(if positive { r } else { f.r(DataRange::Not(r)) });
+            }
+        }
+        let range = f.r(DataRange::And(sorted(ranges)));
+        let some = ExprId(o.classes.intern(ClassExpr::DataSome(property(v), range)));
+        o.axioms.push(Axiom::ClassAssertion(some, INDIVIDUAL));
+    }
+    for &(a, b, _) in &case.unequal {
+        let pair = vec![property(a.min(b)), property(a.max(b))];
+        o.axioms.push(Axiom::DisjointDataProperties(pair));
+    }
+    for (i, &(a, b, _)) in case.merges.iter().enumerate() {
+        let one = MERGED + i as Term;
+        o.axioms.push(Axiom::FunctionalDataProperty(one));
+        for v in [a, b] {
+            o.axioms.push(Axiom::SubDataPropertyOf(property(v), one));
+        }
+    }
+    o.sources = vec![Vec::new(); o.axioms.len()];
+    o.ranges = f.table.clone();
+    o.data = f.data.clone();
+    let config = Config {
+        portfolio: false,
+        ..Config::default()
+    };
+    consistency(&o, &config).answer
+}
+
+/// Spec (*Direct Semantics* §2.2, §2.3: data values are elements of one domain, a range a set
+/// of them): data values with ranges, some different and some the same, exist exactly where an
+/// assignment over the finite universe does; the tableau answers so, merges included. The
+/// theory, asked of the values no merge joins, says the same, and its clash's dependencies are
+/// a set of constraints without an assignment.
 #[test]
-fn the_theory_agrees_with_brute_force_and_its_clashes_suffice() {
+fn data_values_agree_with_brute_force_and_the_theorys_clashes_suffice() {
     let mut seed = 0x2545_f491_4f6c_dd1d_u64;
     let mut rng = move |n: u64| {
         seed ^= seed << 13;
@@ -202,7 +251,7 @@ fn the_theory_agrees_with_brute_force_and_its_clashes_suffice() {
         seed ^= seed << 17;
         seed % n
     };
-    let (mut sat, mut clash) = (0, 0);
+    let (mut sat, mut clash, mut merged) = (0, 0, [0, 0]);
     for round in 0..3000 {
         let mut f = Fixture::new();
         let all: Vec<Term> = f.universe.iter().map(|(t, _)| *t).collect();
@@ -235,6 +284,16 @@ fn the_theory_agrees_with_brute_force_and_its_clashes_suffice() {
             point += 1;
             case.merges.push((0, 1, point));
         }
+        let expected = brute_force(&f, &case, None);
+        let answer = match expected {
+            true => Answer::Consistent,
+            false => Answer::Inconsistent,
+        };
+        assert_eq!(tableau_answer(&mut f, &case), answer, "round {round}");
+        if !case.merges.is_empty() {
+            merged[usize::from(expected)] += 1;
+            continue;
+        }
         let mut ranges = Ranges::from_parts(f.table.clone(), f.data.clone(), HashMap::new());
         ranges.finish();
         let mut deps = DepSets::default();
@@ -255,36 +314,17 @@ fn the_theory_agrees_with_brute_force_and_its_clashes_suffice() {
             let d = dep(p, &mut deps);
             theory.add_not_equal(vs[a], vs[b], d);
         }
-        for &(a, b, p) in &case.merges {
-            let d = dep(p, &mut deps);
-            theory.merge(vs[a], vs[b], d, &mut deps);
-        }
-        let mut verdict = Verdict::Sat {
-            approximate: None,
-            limited: None,
-        };
-        for component in theory.components(&mut deps) {
-            let v = theory.check(&component, &ranges, &mut deps);
-            if matches!(v, Verdict::Clash(_)) {
-                verdict = v;
-                break;
-            }
-            if let Verdict::Sat {
+        let verdict = theory.check_until(&vs, &ranges, &mut deps, &|| false);
+        match verdict {
+            Verdict::Sat {
                 approximate,
                 limited,
-            } = &v
-                && let Some(why) = approximate.as_ref().or(limited.as_ref())
-            {
-                panic!("round {round}: approximate on exact ranges: {why}");
-            }
-        }
-        let expected = brute_force(&f, &case, None);
-        match verdict {
-            Verdict::Sat { .. } => {
+            } => {
                 assert!(
                     expected,
                     "round {round}: the theory says sat, brute force not"
                 );
+                assert_eq!((approximate, limited), (None, None), "exact ranges");
                 sat += 1;
             }
             Verdict::Stopped => unreachable!("never stopped"),
@@ -303,38 +343,9 @@ fn the_theory_agrees_with_brute_force_and_its_clashes_suffice() {
         }
     }
     assert!(
-        sat > 300 && clash > 300,
-        "both kinds occur: {sat} sat, {clash} clash"
+        sat > 300 && clash > 300 && merged.iter().all(|&n| n > 100),
+        "each kind occurs: {sat} sat, {clash} clash, {merged:?} merged"
     );
-}
-
-#[test]
-fn counting_clashes_need_every_unequal_variable() {
-    // 257 pairwise unequal bytes have no values; 256 do.
-    let mut table = Interner::default();
-    let mut data = DataTerms::default();
-    data.iris.insert(1, format!("{XSD}byte"));
-    let byte = RangeId(table.intern(DataRange::Datatype(1)));
-    let mut ranges = Ranges::from_parts(table, data, HashMap::new());
-    ranges.finish();
-    for (n, sat) in [(256, true), (257, false)] {
-        let mut deps = DepSets::default();
-        let mut theory = DatatypeTheory::default();
-        let vs: Vec<DataVar> = (0..n).map(|_| theory.var()).collect();
-        for &v in &vs {
-            theory.add_range(v, byte, true, DepSetId::EMPTY);
-        }
-        for (i, &a) in vs.iter().enumerate() {
-            for &b in &vs[i + 1..] {
-                theory.add_not_equal(a, b, DepSetId::EMPTY);
-            }
-        }
-        let components = theory.components(&mut deps);
-        assert_eq!(components.len(), 1);
-        assert_eq!(theory.min_cardinality(&components[0], &mut deps), n as u64);
-        let verdict = theory.check(&components[0], &ranges, &mut deps);
-        assert_eq!(matches!(verdict, Verdict::Sat { .. }), sat, "{n}");
-    }
 }
 
 /// Spec (*Structural Specification* §4: the facets are the datatype map's): the facets the
@@ -378,5 +389,53 @@ fn the_reader_accepts_exactly_the_facets_the_theory_reads() {
     }
     for iri in FACETS {
         assert!(DATA_IRIS.contains(&iri), "{iri} not among the data IRIs");
+    }
+}
+
+/// Unequal values in sets of texts that mention more patterns together than one set holds, by
+/// hand:
+/// - `x` in `a|…|g` and `y` in `h|…|m` take "a" and "h".
+/// - Over seven and six spellings of the one text "a" (`a`, `(a)`, `((a))`, …) they have one value
+///   for two: a clash.
+#[test]
+fn unequal_values_past_the_patterns_of_one_set_are_searched() {
+    let mut f = Fixture::new();
+    f.data.iris.insert(6, format!("{XSD}pattern"));
+    let mut any_of = |patterns: Vec<String>| {
+        let each = patterns.iter().map(|pattern| {
+            let pattern = f.literal(pattern, "string");
+            f.r(DataRange::Restriction(f.string, vec![(6, pattern)]))
+        });
+        let each = sorted(each.collect());
+        f.r(DataRange::Or(each))
+    };
+    let letters = |of: &str| of.chars().map(String::from).collect();
+    let spellings = |depths: std::ops::Range<usize>| {
+        let spelt = |n| format!("{}a{}", "(".repeat(n), ")".repeat(n));
+        depths.map(spelt).collect()
+    };
+    let (seven, six) = (any_of(letters("abcdefg")), any_of(letters("hijklm")));
+    let (seven_same, six_same) = (any_of(spellings(0..7)), any_of(spellings(7..13)));
+    let mut ranges = Ranges::from_parts(f.table.clone(), f.data.clone(), HashMap::new());
+    ranges.finish();
+    let sat = Verdict::Sat {
+        approximate: None,
+        limited: None,
+    };
+    for (of, want) in [
+        ([seven, six], &sat),
+        ([seven_same, six_same], &Verdict::Clash(DepSetId::EMPTY)),
+    ] {
+        let mut deps = DepSets::default();
+        let mut theory = DatatypeTheory::default();
+        let path: Vec<DataVar> = of.iter().map(|_| theory.var()).collect();
+        for (&v, &range) in path.iter().zip(&of) {
+            theory.add_range(v, range, true, DepSetId::EMPTY);
+        }
+        for ends in path.windows(2) {
+            theory.add_not_equal(ends[0], ends[1], DepSetId::EMPTY);
+        }
+        let verdict = theory.check_until(&path, &ranges, &mut deps, &|| false);
+        assert_eq!(verdict, *want, "{of:?}");
     }
 }

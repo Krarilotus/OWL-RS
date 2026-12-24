@@ -17,7 +17,7 @@
 //! binary searches run on the compressed data: first over the blocks' first keys, then
 //! inside one block.
 //!
-//! Palettes are a trade-off ([`IndexEncoding`]): on the office PC, DBpedia core's store is
+//! Palettes are a trade-off ([`IndexEncoding`]): on one benchmark host, DBpedia core's store is
 //! 3.3 % smaller (the index 8 %) and its queries 7 % slower (a dependent load per value in
 //! scans); Wikidata lexemes' store 8.6 % smaller, queries even. Off by default.
 //!
