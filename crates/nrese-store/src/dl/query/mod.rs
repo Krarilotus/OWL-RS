@@ -1410,9 +1410,9 @@ fn may_equate_literals(
 ///   a graph it can't read may be why it is unknown.
 /// - An import no loaded ontology answers ([`unread_import`]; for a reader of some graphs, in
 ///   the graphs it reads): every read.
-/// - A reader by support under `owl2-ql`: its view holds only the inferences its own graphs
-///   support, so it may miss conclusions that rest on graphs it can't read. Its grant alone
-///   decides the cap on every read.
+/// - A reader by support under `owl2-ql`: every read. It isn't told whether the data it reads is
+///   consistent (`StoreService::assess`), and inconsistent data entails every answer, so rows
+///   may be missing. Its grant alone decides this.
 /// - Under `owl2-dl` and `owl2-ql`, an ill-typed literal the version holds, as `certificate`
 ///   finds it on its first need under `store`'s memory stop (`Certificate::ill_typed`): every
 ///   read, [`ILL_TYPED`], naming the literal where the reader's graphs hold it; [`UNCHECKED`]
