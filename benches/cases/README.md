@@ -61,7 +61,7 @@ est_min = 20
 | `data` | `KIND key=value ...` for `perf_lab generate` (seeded, with its own answers in `.expect.json`), `volume:FILE` (the datasets: a full-level case's file is frozen in [../datasets.toml](../datasets.toml)), `ore:ID` (an ORE 2015 ontology), `concat:A+B`, or `none`. Required |
 | `extra`, `data_alt` | more data specs loaded with it; a second file the DL tools check |
 | `queries` | a directory of `.rq` files: `NAME` (benches/fast/queries/NAME), `@FAMILY` (benches/competitors/queries/FAMILY), `lubm` or `owl2bench` (benches/reasoning/queries), or a generated set (`@vectors`, `@parse`, `@cache-log`) |
-| `tool`, `args`, `env`, `setup`, `repeat`, `sweep`, `tool_loads` | how NRESE measures it: `perf_lab` (default), `tableau`, `classify-el`, `classify-horn`, `endpoint-classify` (a fresh server per process: the data loaded by `PUT /dataset/data?default`, one `GET /dataset/classification` timed, its answer checked against `reference`; marked incomplete or not 200 fails as not answered); their arguments (`{data}`, `{scratch}` substituted), environment, a one-time setup, fresh-process repetitions, argument sweeps |
+| `tool`, `args`, `env`, `setup`, `repeat`, `sweep`, `tool_loads` | how NRESE measures it: `perf_lab` (default), `tableau`, `classify-el`, `classify-horn`, `endpoint-classify` (a fresh server per process: the data loaded by `PUT /dataset/data?default`, one `GET /dataset/classification` timed, its answer checked against `reference`; marked incomplete or not 200 fails as not answered); their arguments (`{data}`, `{scratch}` substituted), environment, a one-time setup, fresh-process repetitions, argument sweeps (substituted too) |
 | `fresh_scratch` | `true`: every fresh process starts with an empty `{scratch}`, removed after the case: a load into a new store (`--store {scratch}/store`) each repetition, never into the one an earlier process filled. Not with `setup` |
 | `page_cache` | `["warm"]` (default), or with `"cold"` and/or `"store-cold"`: fresh processes alternate, the page cache emptied before each cold and store-cold one by the host's `cold_cache` command; store-cold then reads the binary and its libraries back in (store cold, code warm; native runtime only); a host without the command runs warm and says so |
 | `timeout_s`, `cap_gb` | the time limit of a DL tool; the memory cap without swap (required) |
@@ -112,6 +112,12 @@ Paths in a perf-lab result: `reason.inferred`, `reason.rounds`, `reason.p50_ms`,
   query's timed runs, whole results and parts. 0 where a case says that its queries never repeat.
 - `recall`, `recall_worst`: of a vector case, the share of the true nearest its five queries found, and
   the worst query's own. Read from the answers each side's perf lab writes.
+- `gate.proof`: with `--shacl-gate`, `held` where the SHACL commit gate did what the setting says:
+  every commit changed the store and was checked or, with it off, none was; the violating update of
+  `--gate-probe` refused at its node or, with it off, let through, and that of `--gate-passes`,
+  which the commits' changed shapes allow, let through; and a validation of the whole store finding
+  the same before and after the commits (`shacl.results`: how many). Else it names the points that
+  failed. Over a store without receipts, as v1.5.0's, it says `no receipts` and never `held`.
 - `log.answers`: a digest of a replayed log (`@cache-log`): every entry's rows and, of a one-row
   answer, its value. Both are reported anyway, so the check runs nothing more; the content of the
   longer answers is not in it.
