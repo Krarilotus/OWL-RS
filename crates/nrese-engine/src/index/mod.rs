@@ -1421,22 +1421,20 @@ impl ColumnScan<'_> {
         (self.start, self.end) = (row(rows.start.min(rows.end)), row(rows.end));
     }
 
-    /// Appends each component's values to the matching vector of `out`, which grows by
-    /// exactly [`Self::rows`]: the capacity a caller charged for them. `stop` is asked before
-    /// each piece of `POLL_UNITS` rows; stopped, `out` is cut short and no answer.
+    /// Appends each component's values from row `from` on to the matching column of `out`.
+    /// `stop` is asked before each piece of `POLL_UNITS` rows; stopped, `out` is cut short and
+    /// no answer.
     pub(crate) fn decode(
         &self,
-        out: &mut [Vec<u64>],
+        from: usize,
+        out: &mut [impl keys::Column],
         stop: &(dyn Fn() -> bool + Sync),
     ) -> Result<(), PartStop> {
         let Some(keys) = self.keys else {
             return Ok(());
         };
-        for column in out.iter_mut() {
-            column.reserve_exact(self.rows());
-        }
         let piece = nrese_exec::POLL_UNITS as usize;
-        for start in (self.start..self.end).step_by(piece) {
+        for start in (self.start + from..self.end).step_by(piece) {
             if stop() {
                 return Err(PartStop::Cancelled);
             }
@@ -1446,6 +1444,19 @@ impl ColumnScan<'_> {
             crate::witness::add(crate::witness::Site::ColumnRows, (end - start) as u64);
         }
         Ok(())
+    }
+
+    /// [`Self::decode`] of the rows from `from` to the end of their block of the index alone:
+    /// how many there are.
+    pub(crate) fn decode_block(&self, from: usize, out: &mut [Vec<u64>]) -> usize {
+        let start = self.start + from;
+        let end = self.end.min((start / keys::BLOCK + 1) * keys::BLOCK);
+        if let Some(keys) = self.keys {
+            keys.decode_columns(start, end, &self.positions, out);
+        }
+        #[cfg(any(test, all(feature = "witness", debug_assertions)))]
+        crate::witness::add(crate::witness::Site::ColumnRows, (end - start) as u64);
+        end - start
     }
 }
 

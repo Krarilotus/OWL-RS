@@ -18,7 +18,7 @@ use std::cmp::Ordering::{self, Equal, Greater, Less};
 
 use nrese_engine::{Engine, EngineConfig, Snapshot};
 use nrese_rdf::vocab::xsd;
-use nrese_rdf::{GraphName, Literal, NamedNode, NamedNodeRef, Quad, Term};
+use nrese_rdf::{DatatypeRef, GraphName, Literal, NamedNode, Quad, Term};
 use nrese_sparql::{QueryOptions, QueryResults, evaluate_query, explain_query};
 use nrese_sparql_syntax::SparqlParser;
 
@@ -311,7 +311,7 @@ fn zoned_values_more_than_a_day_past_a_zoned_bound_pass() {
 }
 
 /// Typed literals the dictionary holds: dateTimes in no canonical form, and a gYear.
-const TYPED: [(&str, NamedNodeRef<'static>); 3] = [
+const TYPED: [(&str, DatatypeRef<'static>); 3] = [
     ("2023-05-05T24:00:00", xsd::DATE_TIME),
     ("2023-05-05T10:00:00.100", xsd::DATE_TIME),
     ("2023", xsd::G_YEAR),

@@ -2192,8 +2192,13 @@ impl<T, H: Hold> Charged<T, H> {
         bound: usize,
         fill: impl FnOnce(&mut Room<'_, T>) -> R,
     ) -> Result<R, BudgetExceeded> {
+        Ok(fill(&mut self.room(bound)?))
+    }
+
+    /// The room [`Self::fill`] lends, for a writer of several vectors at once.
+    pub fn room(&mut self, bound: usize) -> Result<Room<'_, T>, BudgetExceeded> {
         self.reserve(bound)?;
-        Ok(fill(&mut Room(&mut self.items)))
+        Ok(Room(&mut self.items))
     }
 
     pub fn truncate(&mut self, len: usize) {

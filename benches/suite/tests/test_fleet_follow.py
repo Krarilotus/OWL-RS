@@ -29,6 +29,7 @@ case "$1" in
           cp "$2" "$FAKE/job-$n.toml"; echo gate-$n ;;
   cancel) echo "$2" >> "$FAKE/cancelled" ;;
   status | results)
+    [ -e "$FAKE/$1-$2.seq" ] || { echo "no job $2" >&2; exit 1; }
     seq="$FAKE/$1-$2.seq" calls="$FAKE/$1-$2.n"
     n=$(( $(cat "$calls" 2> /dev/null || echo 0) + 1 )); echo $n > "$calls"
     last=$(wc -l < "$seq"); [ "$n" -le "$last" ] || n=$last

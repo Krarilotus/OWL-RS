@@ -16,10 +16,7 @@ fn sample() -> Vec<Quad> {
         Literal::new_simple_literal("plain"),
         Literal::new_simple_literal("tab\tnew\nline \"quoted\" back\\slash \u{1} é 🦀"),
         Literal::new_language_tagged_literal("hallo", "de-AT").unwrap(),
-        Literal::new_typed_literal(
-            "42",
-            NamedNode::new_unchecked("http://www.w3.org/2001/XMLSchema#integer"),
-        ),
+        Literal::new_typed_literal("42", nrese_rdf::vocab::xsd::INTEGER),
     ];
     let mut quads = Vec::new();
     for (i, literal) in literals.into_iter().enumerate() {

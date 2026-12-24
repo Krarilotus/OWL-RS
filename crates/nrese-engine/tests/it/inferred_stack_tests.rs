@@ -1080,16 +1080,7 @@ fn merged_columns_keep_the_scan_order_or_are_refused() {
         all_columns.as_ref().is_none_or(|c| c[0] == scanned),
         "columns {all_columns:?}, scan {scanned:?}"
     );
-    let ranged = columns(snapshot.scan_range_columns_in(
-        model,
-        &all,
-        Permutation::Spog,
-        s1,
-        s2,
-        &[2],
-        &budget,
-        NEVER_CANCELLED,
-    ));
+    let ranged = range_columns(&snapshot, model, &all, Permutation::Spog, (s1, s2), &[2]);
     assert!(
         ranged.as_ref().is_none_or(|c| c[0] == scanned),
         "range columns {ranged:?}, scan {scanned:?}"
@@ -1114,18 +1105,50 @@ fn merged_columns_keep_the_scan_order_or_are_refused() {
         assert_eq!(columns(read), expected);
     }
     assert_eq!(
-        columns(snapshot.scan_range_columns_in(
+        range_columns(
+            &snapshot,
             model,
             &by_predicate,
             Permutation::Posg,
-            o1,
-            o100,
-            &[2],
-            &budget,
-            NEVER_CANCELLED,
-        )),
+            (o1, o100),
+            &[2]
+        ),
         Some(in_order)
     );
+}
+
+/// `components` of `pattern`'s matches in the range, by column; `None` where that can't answer,
+/// and then nothing was written.
+fn range_columns(
+    snapshot: &Snapshot,
+    model: ReadModel,
+    pattern: &QuadPattern,
+    order: Permutation,
+    (low, high): (TermId, TermId),
+    components: &[usize],
+) -> Option<Vec<Vec<u64>>> {
+    let budget = nrese_exec::Budget::unlimited();
+    let mut columns: Vec<nrese_exec::ChargedVec<u64, &nrese_exec::Budget>> = components
+        .iter()
+        .map(|_| nrese_exec::ChargedVec::new(&budget))
+        .collect();
+    let stop = nrese_exec::NEVER_CANCELLED;
+    let table = &mut columns;
+    let written = snapshot
+        .scan_range_columns_into(
+            model,
+            pattern,
+            order,
+            low,
+            high,
+            components,
+            move |rows| table.iter_mut().map(|column| column.room(rows)).collect(),
+            stop,
+        )
+        .expect("an unlimited budget");
+    let columns: Vec<Vec<u64>> = columns.iter().map(|column| column.to_vec()).collect();
+    assert!(written || columns.iter().all(Vec::is_empty));
+    written.then_some(columns)
 }
 
 /// Reads `components` of `pattern` by column and asserts that they are the sorted scan's, row by
@@ -1256,8 +1279,9 @@ fn a_column_read_of_random_stacks_has_the_rows_of_the_scan() {
 /// - Input: 9,000 statements, two a subject, each in one stack: in turn row by row; in turns of
 ///   1,023, 1,024 and 1,025; the first half in one, the rest in the other; every thousandth
 ///   alone in one. And each with the stacks exchanged.
-/// - Expected: the scan's rows, read by column: whole in two orders, and the objects alone, of
-///   which there are two, each 4,500 times.
+/// - Expected: the scan's rows, read by column: whole in two orders; the objects alone, of
+///   which there are two, each 4,500 times; and the subjects from the 51st to the 4,000th, a
+///   range that starts and ends inside a block of the index.
 #[test]
 fn columns_of_two_large_stacks_come_in_the_order_of_the_scan() {
     const ROWS: usize = 9_000;
@@ -1299,6 +1323,17 @@ fn columns_of_two_large_stacks_come_in_the_order_of_the_scan() {
                 let rows = columns_as_scanned(&snapshot, model, &pattern, order, components);
                 assert_eq!(rows, Some(ROWS), "turn {turn}, exchanged {exchanged}");
             }
+            let (model, order) = (ReadModel::Materialised, Permutation::Spog);
+            let (low, high) = (ids[50], ids[3_999]);
+            let scan = snapshot.scan_range_in(model, &all, order, low, high);
+            let rows: Vec<_> = scan.expect("a range").map(|q| q.components()).collect();
+            assert_eq!(rows.len(), 2 * 3_950);
+            let columns = range_columns(&snapshot, model, &all, order, (low, high), whole);
+            let columns = columns.expect("one run a stack");
+            for &c in whole {
+                let scanned: Vec<u64> = rows.iter().map(|row| row[c]).collect();
+                assert!(columns[c] == scanned, "turn {turn}, component {c}");
+            }
         }
     }
 }
@@ -1335,7 +1370,6 @@ fn a_range_of_named_graphs_leaves_the_default_graph_out() {
         graph: GraphSelector::AnyNamed,
         ..QuadPattern::all()
     };
-    let budget = nrese_exec::Budget::unlimited();
     for (high, expected) in [(default, vec![]), (named, vec![in_named])] {
         let rows: Vec<EncodedQuad> = snapshot
             .scan_range_in(model, &pattern, order, default, high)
@@ -1347,25 +1381,14 @@ fn a_range_of_named_graphs_leaves_the_default_graph_out() {
             Some(expected.len() as u64),
             "count up to {high:?}"
         );
-        let stop = nrese_exec::NEVER_CANCELLED;
-        let columns = snapshot
-            .scan_range_columns_in(
-                model,
-                &pattern,
-                order,
-                default,
-                high,
-                &[0, 3],
-                &budget,
-                stop,
-            )
-            .expect("an unlimited budget")
+        let range = (default, high);
+        let columns = range_columns(&snapshot, model, &pattern, order, range, &[0, 3])
             .expect("one run at most in the range");
         let of = |value: fn(&EncodedQuad) -> TermId| -> Vec<u64> {
             expected.iter().map(|quad| value(quad).raw()).collect()
         };
         assert_eq!(
-            columns.columns(),
+            columns,
             [of(|quad| quad.subject), of(|quad| quad.graph)],
             "columns up to {high:?}"
         );

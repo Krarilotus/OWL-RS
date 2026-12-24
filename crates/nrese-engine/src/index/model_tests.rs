@@ -145,7 +145,7 @@ fn by_column(
     let mut scan = version.column_scan(plan, &[0, 1, 2, 3])?;
     scan.narrow(rows);
     let mut columns = vec![Vec::new(); 4];
-    scan.decode(&mut columns, nrese_exec::NEVER_CANCELLED)
+    scan.decode(0, &mut columns, nrese_exec::NEVER_CANCELLED)
         .expect("never stopped");
     let lengths = columns.iter().map(Vec::len);
     assert!(lengths.eq([scan.rows(); 4]), "other rows than announced");

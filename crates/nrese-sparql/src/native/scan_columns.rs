@@ -5,7 +5,7 @@
 //! growth, none a row, and near the limit it grows to what fits rather than by a row at a
 //! time.
 
-use nrese_exec::{Budget, BudgetExceeded, ChargedVec, IdTable, Reservation};
+use nrese_exec::{Budget, BudgetExceeded, ChargedVec, IdTable, Reservation, Room};
 
 /// The columns of a table being built, each charged before it grows.
 pub(super) struct Columns<'b> {
@@ -55,6 +55,14 @@ impl<'b> Columns<'b> {
             column.extend_from_slice(values)?;
         }
         Ok(())
+    }
+
+    /// The room of each column for `rows` more rows, to be written by the index.
+    pub(super) fn rooms(&mut self, rows: usize) -> Result<Vec<Room<'_, u64>>, BudgetExceeded> {
+        self.columns
+            .iter_mut()
+            .map(|column| column.room(rows))
+            .collect()
     }
 
     /// The table, and the charge of exactly its bytes, which its holder hands on with it.

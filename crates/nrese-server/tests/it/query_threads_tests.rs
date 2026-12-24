@@ -49,6 +49,24 @@ const NESTED: [&str; 16] = [
 /// way than through one.
 const UNCACHED: &str = "limit-nested-uncached";
 
+/// The nested shapes a `SERVICE` is asked in the innermost level of (see [`query`]).
+const FEDERATED: [&str; 11] = [
+    "service in optional",
+    "service in minus",
+    "service in lateral",
+    "service in groups-nested",
+    "service in optional-nested",
+    "service in union-nested",
+    "service in exists-nested",
+    "service in graph-nested",
+    "service in subquery-nested",
+    "service in limit-nested",
+    "service in lateral-nested",
+];
+
+/// The endpoint those shapes name; the probe puts its own in its place.
+const ENDPOINT: &str = "http://service.invalid/sparql";
+
 fn p(i: usize) -> String {
     format!("<http://e/p{}>", i % 7)
 }
@@ -66,8 +84,22 @@ const LONG: [&str; 9] = [
     "select",
 ];
 
-/// A query of `shape`, `n` deep or long; a nested one is a `SELECT *` of a pattern.
+/// A query of `shape`, `n` deep or long; a nested one is a `SELECT *` of a pattern. `service in`
+/// a nested shape: that one with a `SERVICE` in its innermost level, the innermost braces or,
+/// of parts one after the other, the first of them.
 fn query(shape: &str, n: usize) -> String {
+    if let Some(shape) = shape.strip_prefix("service in ") {
+        let text = query(shape, n);
+        let innermost = match shape.ends_with("-nested") {
+            true => {
+                let opened = text.rfind('{').expect("the innermost braces");
+                opened + text[opened..].find('}').expect("their end")
+            }
+            false => text.find("?s ?q ?o").expect("the first part"),
+        };
+        let (before, after) = text.split_at(innermost);
+        return format!("{before} SERVICE <{ENDPOINT}> {{ ?s ?q ?deep }} {after}");
+    }
     let repeat = |f: &dyn Fn(usize) -> String| (0..n).map(f).collect::<String>();
     let joined = |f: &dyn Fn(usize) -> String, by: &str| (0..n).map(f).collect::<Vec<_>>().join(by);
     match shape {
@@ -233,6 +265,24 @@ fn data() -> String {
         }
     }
     text
+}
+
+/// An endpoint whose every answer holds one value: a triple term as deep as a store may hold.
+fn deep_endpoint() -> std::io::Result<String> {
+    let iri = |name: &str| format!(r#"{{"type":"uri","value":"http://e/{name}"}}"#);
+    let levels = nrese_rdf::MAX_TRIPLE_TERM_DEPTH;
+    let (subject, predicate) = (iri("s"), iri("p"));
+    let term = format!(
+        r#"{{"type":"triple","value":{{"subject":{subject},"predicate":{predicate},"object":"#
+    )
+    .repeat(levels)
+        + &iri("o")
+        + &"}}".repeat(levels);
+    let answer =
+        format!(r#"{{"head":{{"vars":["deep"]}},"results":{{"bindings":[{{"deep":{term}}}]}}}}"#);
+    let head =
+        "HTTP/1.1 200 OK\r\ncontent-type: application/sparql-results+json\r\ncontent-length: ";
+    super::federation_tests::canned(format!("{head}{}\r\n\r\n{answer}", answer.len()).into())
 }
 
 /// An on-disk store in `dir` holding [`data`]: its configuration.
@@ -600,7 +650,7 @@ const STEP: usize = if cfg!(windows) { 64 << 10 } else { 4 << 10 };
 /// The probe's child: with [`PROBE`] set, its workload on the product's runtime and parallel
 /// pool with `BYTES` of stack a thread. For a shape, its query (and its update, at the
 /// deepest) through the server's routes, then as the command line runs and prints it, on a
-/// thread of `BYTES`. For [`SHACL`], the fixture's shape stored, then its commit refused with
+/// thread of `BYTES`, a `SERVICE` in it answered by [`deep_endpoint`]. For [`SHACL`], the fixture's shape stored, then its commit refused with
 /// the shape's report. It runs the workload to its end and prints [`DONE`].
 #[test]
 #[ignore = "run by the_stack_figures_hold"]
@@ -637,7 +687,7 @@ fn stack_probe() -> Outcome {
         PolicyConfig::default(),
         ReasonerConfig::default(),
     )?;
-    let app = nrese_server::build_app(state.clone());
+    let app = crate::support::build_app(state.clone());
     // On a worker of the runtime, as the server takes a request: its status and its answer,
     // read whole.
     let answer = |uri: &str, kind: &str, body: String| -> Result<(StatusCode, String), String> {
@@ -679,6 +729,22 @@ fn stack_probe() -> Outcome {
             (text, Some(update))
         }
         n => (query(shape, n.parse()?), None),
+    };
+    let (text, deepest) = if FEDERATED.contains(&shape) {
+        let endpoint = deep_endpoint()?;
+        let federation = nrese_store::FederationConfig {
+            allow: vec![endpoint.clone()],
+            ..Default::default()
+        };
+        let client =
+            nrese_server::federation::HttpServiceClient::new(federation, runtime.handle().clone())?;
+        state
+            .store()
+            .set_service_client(std::sync::Arc::new(client));
+        let named = |text: String| text.replace(ENDPOINT, &endpoint);
+        (named(text), deepest.map(named))
+    } else {
+        (text, deepest)
     };
     let form = |how: &str| serde_urlencoded::to_string([("query", &*text), ("explain", how)]);
     send(
@@ -805,7 +871,8 @@ const ALLOWANCE: (usize, usize) = (96 << 10, 18_720);
 /// nested shape at the deepest the parser accepts, and the SHACL fixture's commit, within the
 /// base and a level's figure for each level; a long one at 2,000 within the base, and no more
 /// at 2,000 than at 500 but for a step. One figure a level serves every shape: the guard fails
-/// when any shape's need passes its allowance.
+/// when any shape's need passes its allowance. A shape with a `SERVICE` innermost, answered with
+/// the deepest term a store may hold, fits a thread as the product sizes it.
 #[test]
 #[cfg_attr(debug_assertions, ignore = "the release build's frames")]
 fn the_stack_figures_hold() -> Outcome {
@@ -836,6 +903,26 @@ fn the_stack_figures_hold() -> Outcome {
                 "{shape}: {} KiB, over {} KiB",
                 kib(taken),
                 kib(figure)
+            ));
+        }
+    }
+    for shape in FEDERATED {
+        let levels = deepest_of(shape).2;
+        assert!(levels > 50, "{shape}: {levels} levels, so not nested");
+        let (taken, thread) = (
+            smallest(shape, "deepest")?,
+            nrese_server::threads::QUERY_STACK,
+        );
+        eprintln!(
+            "{shape}: {levels} levels, {} KiB of {} KiB",
+            kib(taken),
+            kib(thread)
+        );
+        if taken > thread {
+            over.push(format!(
+                "{shape}: {} KiB, over {} KiB",
+                kib(taken),
+                kib(thread)
             ));
         }
     }

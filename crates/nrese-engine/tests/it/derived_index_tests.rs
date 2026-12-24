@@ -52,7 +52,10 @@ fn search(engine: &Engine, text: &str) -> Vec<String> {
 }
 
 fn vector(values: &[f32]) -> Literal {
-    Literal::new_typed_literal(lexical(values), NamedNode::new_unchecked(DATATYPE))
+    Literal::new_typed_literal(
+        lexical(values),
+        nrese_rdf::Datatype::new(NamedNode::new_unchecked(DATATYPE)).unwrap(),
+    )
 }
 
 #[test]

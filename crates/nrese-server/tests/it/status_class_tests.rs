@@ -23,11 +23,11 @@ use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
 use nrese_server::ai::AiSuggestionService;
 use nrese_server::policy::PolicyConfig;
 use nrese_server::replication::{self, ReplicationConfig, ReplicationMode};
-use nrese_server::{AppState, DeploymentPosture, build_app};
+use nrese_server::{AppState, DeploymentPosture};
 use nrese_store::{QlRewritingMode, StoreConfig, StoreService};
 use tower::util::ServiceExt;
 
-use crate::support::body_text;
+use crate::support::{body_text, build_app};
 
 type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
 
