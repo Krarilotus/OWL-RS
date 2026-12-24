@@ -349,7 +349,7 @@ impl StoreError {
     }
 
     /// The evaluation error, of a query or of an update's pattern: both are classified
-    /// alike (the review of 3 October 2026, A6).
+    /// alike.
     pub fn evaluation(&self) -> Option<&QueryEvaluationError> {
         match self {
             Self::SparqlEvaluation(error)

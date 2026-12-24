@@ -56,12 +56,12 @@ fn failed(kind: Kind, endpoint: &str, what: impl std::fmt::Display) -> QueryEval
 
 /// The failure of a request without a whole answer; it can't be sent where the IRI is no URL.
 fn unanswered(endpoint: &str, error: reqwest::Error) -> QueryEvaluationError {
-    let kind: Kind = match (error.is_builder(), error.is_timeout()) {
-        (true, _) => ServiceRefused,
-        (_, true) => ServiceTimedOut,
-        _ => Service,
+    let (kind, why): (Kind, _) = match (error.is_builder(), error.is_timeout()) {
+        (true, _) => (ServiceRefused, ""),
+        (_, true) => (ServiceTimedOut, ": too late (federation.timeout)"),
+        _ => (Service, ""),
     };
-    failed(kind, endpoint, error)
+    failed(kind, endpoint, format_args!("{error}{why}"))
 }
 
 impl ServiceClient for HttpServiceClient {
@@ -191,11 +191,11 @@ fn parse(
             let variables = solutions.variables().to_vec();
             let mut rows = Vec::new();
             for solution in solutions {
+                let solution = solution.map_err(unparsed)?;
                 if rows.len() == max_rows {
                     let refused = format!("more than {max_rows} rows (federation.max_rows)");
                     return Err(ServiceRefused(refused.into()));
                 }
-                let solution = solution.map_err(unparsed)?;
                 answer.charge(row_bytes(solution.values()))?;
                 rows.push(solution.into_values());
             }
