@@ -2371,6 +2371,22 @@ systems = ["qlever:text", "jena:text", "virtuoso:text"]
 home_turf = "qlever"
 args = ["--runs", "45"]
 [[case]]
+name = "search-in-transaction"
+area = "text"
+what = "a full-text search inside an open transaction, for a word and for a phrase, over 200,000 short documents: the first search after the transaction changed a few of them, or 10,000. transaction.again_p50_ms: the next searches in the unchanged transaction; q.word and q.phrase: the same on the published data. Every answer is checked document by document: the ones added are found, the ones removed aren't, and the rollback leaves the published answer as it was"
+semantics = "none"
+data = "text docs=200000 vocabulary=20000 transaction=1"
+args = ["--runs", "20"]
+sweep = [["--transaction", "{data}.small.ru"], ["--transaction", "{data}.large.ru"]]
+queries = "search-in-transaction"
+metric = "transaction.first_p50_ms"
+check = { "transaction.proof" = "held", "q.word.rows" = "expect.docs_with_w77" }
+route = { "transaction.walks_again" = "== 0" }
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
 name = "vector-knn-exact"
 absent = { main = "vector search" }
 area = "service"

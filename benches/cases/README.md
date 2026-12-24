@@ -132,6 +132,10 @@ Paths in a perf-lab result: `reason.inferred`, `reason.rounds`, `reason.p50_ms`,
   `reopen.replayed`: the commits that came from the log. `reopen.without_log_ms`: a copy without the
   log, opened later in the same process: what the open takes without a replay. The first process also
   makes that copy's log directory, so its figure is higher.
+- `transaction.proof`: with `--transaction`, `held` where every search in the transaction found exactly
+  the documents the generator names, the published one after the rollbacks its own, and no commit came
+  beside a transaction. `transaction.walks_first`, `transaction.walks_again`: walks over all documents at
+  the first and at the next searches of a transaction, counted by the engine.
 - `log.answers`: a digest of a replayed log (`@cache-log`): every entry's rows and, of a one-row
   answer, its value. Both are reported anyway, so the check runs nothing more; the content of the
   longer answers is not in it.

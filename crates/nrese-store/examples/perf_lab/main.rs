@@ -12,7 +12,7 @@
 //!     [--export FILE]
 //!     [--canonicalize FILE]... [--prepare-vector-graph DIM:METRIC] [--read-graphs IRI,...]
 //!     [--replication COMMITS:QUADS [--store DIR] [--replication-probe swap-one]]
-//!     [--disk-proof] [--killed | --reopened] [--held-views N,...] [--staggered-views VIEWS:ROWS]
+//!     [--transaction FILE] [--disk-proof] [--killed | --reopened] [--held-views N,...] [--staggered-views VIEWS:ROWS]
 //!     [--recovery-prepare COMMITS:QUADS] [--recovery COMMITS:QUADS --store DIR --load FILE]
 //!     [--support-sets K|off] [--support-reader FILE [--support-commits FILE] [--support-updates FILE]]
 //! cargo run --release -p nrese-store --example perf_lab -- generate KIND OUT [key=value]...
@@ -82,6 +82,8 @@
 //!   `--killed`, with `--store`, `--load` and `--commits`, does that in a child of this program and kills
 //!   it; `--reopened`, with `--store`, opens what it left, times the open and the queries after it, and
 //!   proves that the log was replayed (the report's `reopen`, `crash.rs`).
+//!   `--transaction FILE` asks the queries again inside a transaction that holds FILE's updates
+//!   and is never committed (the report's `transaction`, `pending.rs`).
 //!   `--cache-bytes N` gives the store a result cache (0, the lab's default: none; `default`: the
 //!   one a store has that sets none). `--cache-hits` reports what it answered in each query's
 //!   measured runs (`cache_hits`). The reading walks the whole cache just before them, outside
@@ -133,6 +135,7 @@ mod crash;
 mod disk;
 mod generate;
 mod modes;
+mod pending;
 mod recovery;
 mod support;
 #[allow(dead_code)]
@@ -496,6 +499,7 @@ struct Args {
     killed: bool,
     to_be_killed: bool,
     reopened: bool,
+    transaction: Option<PathBuf>,
     readers: usize,
     clients: Vec<usize>,
     cache_bytes: usize,
@@ -567,6 +571,7 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
         killed: false,
         to_be_killed: false,
         reopened: false,
+        transaction: None,
         readers: 0,
         clients: Vec::new(),
         cache_bytes: 0,
@@ -658,6 +663,7 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
             crash::KILLED => args.killed = true,
             crash::TO_BE_KILLED => args.to_be_killed = true,
             "--reopened" => args.reopened = true,
+            "--transaction" => args.transaction = Some(value()?.into()),
             "--readers" => {
                 args.readers = value()?.parse().map_err(|e| format!("--readers: {e}"))?
             }
@@ -2154,6 +2160,16 @@ fn run(args: &Args, report: &mut Report) -> Result<(), Box<dyn std::error::Error
     }
     if !files.is_empty() {
         println!("sum of p50: {:.1} ms", report.sum_p50);
+    }
+    if let Some(file) = &args.transaction {
+        let stem = |file: &PathBuf| {
+            file.file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+        };
+        let named = files.iter().filter_map(stem).zip(texts.iter().cloned());
+        let queries: Vec<_> = named.collect();
+        let section = pending::measure(&store, file, &queries, args.runs, || Ok(()))?;
+        report.sections.push(("transaction", section));
     }
     if let (Some(settled), Some(config)) = (&settled, &proved) {
         let proof = crash::proof(&store, config, settled)?;

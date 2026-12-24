@@ -197,7 +197,7 @@ fn receipt(store: &StoreService) -> String {
 }
 
 /// The proof's word: the points that failed; else `held`, but only over a store with receipts.
-fn verdict(failed: &[String], kept: bool) -> String {
+pub fn verdict(failed: &[String], kept: bool) -> String {
     match (failed.is_empty(), kept) {
         (true, true) => "held".to_owned(),
         (true, false) => "no receipts: this store doesn't say which commits its gate checked; the \

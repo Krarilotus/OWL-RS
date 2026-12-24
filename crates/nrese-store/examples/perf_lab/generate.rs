@@ -157,7 +157,7 @@ pub fn main(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "ql-memberships" => ql_memberships(&params, &mut nt, &commits)?,
         "batches" => batches(&params, &mut nt, &commits)?,
         "geo" => geo(&params, &mut rng, &mut nt)?,
-        "text" => text(&params, &mut rng, &mut nt)?,
+        "text" => text(&params, &mut rng, &mut nt, out)?,
         "vectors" => vectors(&params, &mut rng, &mut nt)?,
         "rdf12" => rdf12(&params, &mut rng, &mut nt)?,
         "turtle" => turtle(&params, &mut nt)?,
@@ -1262,12 +1262,13 @@ fn geo4(p: &Params, rng: &mut Rng, nt: &mut Nt) -> std::io::Result<Expect> {
 }
 
 /// Documents of 5 to 12 words from a skewed vocabulary; how many contain given words, and
-/// words with a given prefix.
-fn text(p: &Params, rng: &mut Rng, nt: &mut Nt) -> std::io::Result<Expect> {
+/// words with a given prefix. `transaction=1` adds [`transaction`]'s files.
+fn text(p: &Params, rng: &mut Rng, nt: &mut Nt, out: &str) -> std::io::Result<Expect> {
     let (docs, vocabulary) = (p.get("docs", 1_000_000), p.get("vocabulary", 20_000));
     let probes = ["w3", "w77", "w1234", "w19999"];
     let mut found = [0u64; 4];
     let mut prefixed = 0u64;
+    let mut texts = Vec::new();
     for i in 0..docs {
         let words: Vec<String> = (0..5 + rng.below(8))
             .map(|_| format!("w{}", rng.skewed(vocabulary)))
@@ -1281,13 +1282,68 @@ fn text(p: &Params, rng: &mut Rng, nt: &mut Nt) -> std::io::Result<Expect> {
             &rdfs("label"),
             &format!("\"{}\"", words.join(" ")),
         )?;
+        texts.push(words.join(" "));
     }
     let mut e = Expect::new();
+    if p.get("transaction", 0) == 1 {
+        transaction(&texts, out)?;
+    }
     for (k, probe) in probes.iter().enumerate() {
         e.insert(format!("docs_with_{probe}"), json!(found[k]));
     }
     e.insert("docs_with_prefix_w12".into(), json!(prefixed));
     Ok(e)
+}
+
+/// What a transaction changes in `texts`, the documents `d0` on: `OUT.small.ru` adds 7 documents with
+/// the word and the phrase and removes 3 with only the one and 3 with only the other; `OUT.large.ru`
+/// does that too, with 10,000 documents in all, the others with neither. So a query's hits, in
+/// `OUT.hits.json` as published and within the transaction, are the same for both.
+fn transaction(texts: &[String], out: &str) -> std::io::Result<()> {
+    let (word, phrase) = ("w77", "w3 w5");
+    let has = |i: usize, what: &str| format!(" {} ", texts[i]).contains(&format!(" {what} "));
+    let find = |with: bool, and: bool| {
+        (0..texts.len()).filter(move |&i| has(i, word) == with && has(i, phrase) == and)
+    };
+    let mut removed: Vec<usize> = find(true, false).take(3).collect();
+    removed.extend(
+        find(false, true)
+            .take(3)
+            .chain(find(false, false).take(2_994)),
+    );
+    let added = (0..7_000).map(|i| match i < 7 {
+        true => format!("new{i} {phrase} {word}"),
+        false => format!("new{i} w1"),
+    });
+    let label = |i: usize, text: &str| format!("<{EX}d{i}> <{RDFS}label> \"{text}\"");
+    let removals: Vec<_> = removed.iter().map(|&i| label(i, &texts[i])).collect();
+    let additions = added.enumerate();
+    let additions: Vec<_> = additions
+        .map(|(i, text)| label(texts.len() + i, &text))
+        .collect();
+    for (name, gone, new) in [("small", 6, 7), ("large", removals.len(), additions.len())] {
+        let mut file = BufWriter::new(File::create(format!("{out}.{name}.ru"))?);
+        for (verb, lines) in [("DELETE", &removals[..gone]), ("INSERT", &additions[..new])] {
+            for some in lines.chunks(100) {
+                writeln!(file, "{verb} DATA {{ {} }}", some.join(" . "))?;
+            }
+        }
+        file.flush()?;
+    }
+    let mut hits = Map::new();
+    for (name, what) in [("word", word), ("phrase", phrase)] {
+        let row = |i: usize| ex(format!("d{i}"));
+        let published: Vec<usize> = (0..texts.len()).filter(|&i| has(i, what)).collect();
+        let kept = published
+            .iter()
+            .filter(|i| !removed[..6].contains(i))
+            .copied();
+        let pending: Vec<_> = kept.chain(texts.len()..texts.len() + 7).map(row).collect();
+        let published: Vec<_> = published.into_iter().map(row).collect();
+        let both = json!({"published": published, "pending": pending});
+        hits.insert(name.into(), both);
+    }
+    std::fs::write(format!("{out}.hits.json"), Value::from(hits).to_string())
 }
 
 /// Embeddings of `dim` dimensions with a kind each, and the exact cosine 10 nearest of
