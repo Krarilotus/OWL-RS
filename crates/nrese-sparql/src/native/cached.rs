@@ -446,6 +446,7 @@ pub(crate) fn output_key(
         super::query_dataset(query),
         super::query_base(query),
         options.as_written,
+        (false, false, true),
     );
     // A canonical view the budgets refused: the answer is that refusal, never a cached one
     // (the context reads the snapshot as given meanwhile).

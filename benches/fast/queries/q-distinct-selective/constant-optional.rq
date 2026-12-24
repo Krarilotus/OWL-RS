@@ -1,0 +1,2 @@
+PREFIX e: <http://example.org/fast/>
+SELECT ?f ?n ?c WHERE { e:u7 e:follows ?f . ?f e:name ?n OPTIONAL { ?f e:city ?c } }

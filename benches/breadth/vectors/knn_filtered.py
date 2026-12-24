@@ -42,6 +42,7 @@ def main() -> int:
         queries.mkdir(parents=True, exist_ok=True)
         results.mkdir(parents=True, exist_ok=True)
         for q in range(5):
+            (results / f"knn-{q}.out").unlink(missing_ok=True)  # an earlier run's answer is never this one's
             (queries / f"knn-{q}.rq").write_text(
                 PREFIX + f"SELECT ?item WHERE {{ {pattern}\n  SERVICE nrv:search {{ ?v nrv:near "
                 f"\"{expect[f'query_{q}']}\"^^nrv:vector ; nrv:k 10{options} ; nrv:rank ?r }} }}\nORDER BY ?r\n",

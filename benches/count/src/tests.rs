@@ -10,8 +10,29 @@ fn the_ring_s_triangles_are_the_ones_worked_by_hand() {
     let hand = [
         "012", "120", "201", "345", "453", "534", "678", "786", "867",
     ];
-    let row = |r: &str| [0, 1, 2].map(|i| inputs::iri(format!("n{}", &r[i..=i])));
-    assert_eq!(inputs::triangles(9), hand.map(row));
+    assert_eq!(sorted(inputs::triangles(9)), hand);
+}
+
+/// Rows of a ring of nine, a digit a node.
+fn sorted(rows: Vec<Vec<usize>>) -> Vec<String> {
+    let digits = |row: Vec<usize>| row.iter().map(usize::to_string).collect();
+    let mut rows: Vec<String> = rows.into_iter().map(digits).collect();
+    rows.sort();
+    rows
+}
+
+/// Spec: in the ring of nine, 0 is known by 2, 7, 8 and knows 1, 2; 1 is known by 0, 8 and knows 2, 3;
+/// 2 is known by 0, 1 and knows 0, 3, 4. Worked by hand, and three times as many rows in all.
+#[test]
+fn the_ring_s_two_steps_are_the_ones_worked_by_hand() {
+    let hand = [
+        "012", "013", "020", "023", "024", "120", "123", "124", "201", "202", "701", "702", "801",
+        "802", "812", "813",
+    ];
+    let all = sorted(inputs::two_steps(9));
+    let through_the_first_three: Vec<_> = all.iter().filter(|row| &row[1..2] < "3").collect();
+    assert_eq!(through_the_first_three, hand);
+    assert_eq!(all.len(), 48);
 }
 
 /// Spec: a request is counted only if its whole answer is right, not its first row or its number of
@@ -19,13 +40,12 @@ fn the_ring_s_triangles_are_the_ones_worked_by_hand() {
 #[test]
 fn a_request_s_answer_short_of_a_row_or_with_one_twice_is_refused() {
     let opened = Opened::new(ReasoningMode::Disabled, &inputs::ring(9)).expect("loads");
-    let knows = inputs::iri("knows");
-    let text = format!("SELECT * WHERE {{ ?a {knows} ?b . ?b {knows} ?c . ?c {knows} ?a }}");
-    let answer = opened.query(&text).expect("answers");
+    let question = question("request", 9);
+    let answer = opened.query(&question.text).expect("answers");
     let check = |change: fn(&mut Vec<Value>)| {
         let mut changed = answer.clone();
         change(changed["results"]["bindings"].as_array_mut().expect("rows"));
-        check_rows(changed.to_string().as_bytes(), 9)
+        check_rows(changed.to_string().as_bytes(), &question)
     };
     assert!(
         check(|rows| drop(rows.pop())).is_err(),

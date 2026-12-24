@@ -1100,6 +1100,154 @@ fn merged_columns_keep_the_scan_order_or_are_refused() {
     );
 }
 
+/// Reads `components` of `pattern` by column and asserts that they are the sorted scan's, row by
+/// row; the rows read, or `None` where the read declines.
+fn columns_as_scanned(
+    snapshot: &Snapshot,
+    model: ReadModel,
+    pattern: &QuadPattern,
+    order: Permutation,
+    components: &[usize],
+) -> Option<usize> {
+    let budget = nrese_exec::Budget::unlimited();
+    let stop = nrese_exec::NEVER_CANCELLED;
+    let columns = snapshot
+        .scan_columns_in(model, pattern, order, components, &budget, stop)
+        .expect("an unlimited budget")?;
+    let scan = snapshot.scan_sorted_in(model, pattern, order);
+    let rows: Vec<_> = scan.expect("sorted").map(|q| q.components()).collect();
+    assert_eq!(columns.columns().len(), components.len(), "columns read");
+    for (column, &c) in columns.columns().iter().zip(components) {
+        let scanned: Vec<u64> = rows.iter().map(|row| row[c]).collect();
+        assert!(
+            *column == scanned,
+            "component {c} of {model:?} {pattern:?} in {order:?}"
+        );
+    }
+    Some(rows.len())
+}
+
+/// Spec: a read of whole columns gives the rows of the sorted scan, in its order, or declines;
+/// over stacks of any deltas, one emptied by its deletions among them.
+///
+/// - Input: per seed, five commits to both stacks, their runs never merged: inserts and
+///   deletions of single statements, now and then of all of a predicate's.
+/// - Expected: the scan's rows, in every model, of every pattern by predicate, in two orders;
+///   and read by column, among others, patterns with matches in both stacks.
+#[test]
+fn columns_of_random_stacks_are_the_rows_of_the_scan() {
+    let (mut both, mut declined) = (0, 0);
+    for seed in 0..60 {
+        let mut rng = Rng(fuzz(seed));
+        let engine = Engine::new(EngineConfig {
+            background_maintenance: false,
+            compaction: nrese_engine::CompactionPolicy {
+                fanout: 0,
+                ..nrese_engine::CompactionPolicy::default()
+            },
+            ..EngineConfig::default()
+        })
+        .expect("engine");
+        intern_terms(&engine);
+        for commit in 0..5 {
+            let mut tx = engine.transaction();
+            if commit > 0 && rng.below(3) == 0 {
+                let p = 1 + rng.below(2);
+                for (s, o) in (0..6).flat_map(|s| (0..6).map(move |o| (s, o))) {
+                    tx.remove_encoded(triple(s, p, 6 + o).in_default_graph());
+                    if rng.below(2) == 0 {
+                        tx.remove_inferred(triple(s, p, 6 + o));
+                    }
+                }
+            }
+            for _ in 0..rng.below(12) {
+                let one = triple(rng.below(6), 1 + rng.below(2), 6 + rng.below(6));
+                match rng.below(4) {
+                    0 | 1 => tx.insert_encoded(one.in_default_graph()),
+                    2 => tx.insert_inferred(one),
+                    _ => tx.remove_encoded(one.in_default_graph()),
+                };
+            }
+            tx.commit().expect("commit");
+            let snapshot = engine.snapshot();
+            for model in MODELS {
+                for predicate in [None, Some(id(1)), Some(id(2)), Some(id(3))] {
+                    let pattern = QuadPattern {
+                        predicate,
+                        ..QuadPattern::all()
+                    };
+                    let holds = |model| snapshot.count_in(model, &pattern).at_least() > 0;
+                    let in_both = model == ReadModel::Materialised
+                        && holds(ReadModel::Asserted)
+                        && holds(ReadModel::Inferred);
+                    for order in [Permutation::Spog, Permutation::Posg] {
+                        let all = [0, 1, 2, 3];
+                        match columns_as_scanned(&snapshot, model, &pattern, order, &all) {
+                            Some(_) => both += u32::from(in_both),
+                            None => declined += 1,
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(both > 20 && declined > 100, "{both} of both, {declined}");
+}
+
+/// Spec: two stacks read by column come in the order of the sorted scan, however many rows in
+/// turn one of them gives; where rows of both share their first component, by the next; and
+/// where they are equal in all that is read, every one of them is there.
+///
+/// - Input: 9,000 statements, two a subject, each in one stack: in turn row by row; in turns of
+///   1,023, 1,024 and 1,025; the first half in one, the rest in the other; every thousandth
+///   alone in one. And each with the stacks exchanged.
+/// - Expected: the scan's rows, read by column: whole in two orders, and the objects alone, of
+///   which there are two, each 4,500 times.
+#[test]
+fn columns_of_two_large_stacks_come_in_the_order_of_the_scan() {
+    const ROWS: usize = 9_000;
+    let turns: [fn(usize) -> bool; 6] = [
+        |n| n.is_multiple_of(2),
+        |n| (n / 1_023).is_multiple_of(2),
+        |n| (n / 1_024).is_multiple_of(2),
+        |n| (n / 1_025).is_multiple_of(2),
+        |n| n < ROWS / 2,
+        |n| n.is_multiple_of(1_000),
+    ];
+    for (turn, asserted) in turns.into_iter().enumerate() {
+        for exchanged in [false, true] {
+            let engine = new_engine();
+            let mut tx = engine.transaction();
+            let ids: Vec<TermId> = (0..ROWS / 2)
+                .map(|n| tx.intern(NamedNode::new_unchecked(format!("urn:{n}")).as_ref().into()))
+                .collect();
+            for n in 0..ROWS {
+                let one = EncodedTriple::new(ids[n / 2], ids[0], ids[n % 2]);
+                assert!(match asserted(n) != exchanged {
+                    true => tx.insert_encoded(one.in_default_graph()),
+                    false => tx.insert_inferred(one),
+                });
+            }
+            tx.commit().expect("commit");
+            let snapshot = engine.snapshot();
+            let by_predicate = QuadPattern {
+                predicate: Some(ids[0]),
+                ..QuadPattern::all()
+            };
+            let (all, whole) = (QuadPattern::all(), &[0, 1, 2, 3][..]);
+            for (pattern, order, components) in [
+                (all, Permutation::Spog, whole),
+                (all, Permutation::Posg, whole),
+                (by_predicate, Permutation::Posg, &[2][..]),
+            ] {
+                let model = ReadModel::Materialised;
+                let rows = columns_as_scanned(&snapshot, model, &pattern, order, components);
+                assert_eq!(rows, Some(ROWS), "turn {turn}, exchanged {exchanged}");
+            }
+        }
+    }
+}
+
 /// Spec: a range read gives the pattern's matches whose first unbound component lies in the
 /// range. Of `AnyNamed` in a graph-first order that is a range of graphs, and the default graph
 /// is none of the pattern's, also where the range names it.
@@ -1312,7 +1460,7 @@ fn a_transaction_reads_its_own_graphs_and_pending_inferences() {
     );
     assert!(id(8) < id(9), "the fixture's ids are in order");
     assert_eq!(
-        tx.named_graphs(),
+        tx.named_graphs(|_| true),
         vec![id(8), id(9), id(11)],
         "the non-empty named graphs, in id order, each once"
     );
