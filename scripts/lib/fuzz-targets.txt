@@ -31,7 +31,7 @@ nrese-dl:tableau_fuzz:answers_agree_with_the_semantics memory_mib=8192
 nrese-dl:tableau_fuzz:ni_pattern_answers_agree_with_the_semantics memory_mib=8192
 nrese-engine:it:inferred_stack_tests::both_stacks_match_the_model_with_compaction
 nrese-engine:it:inferred_stack_tests::both_stacks_survive_checkpoints_and_reopening
-nrese-engine:it:inferred_stack_tests::columns_of_random_stacks_are_the_rows_of_the_scan
+nrese-engine:it:inferred_stack_tests::a_column_read_of_random_stacks_has_the_rows_of_the_scan
 nrese-engine:lib:engine::snapshot::point_tests::a_point_read_answers_the_quads_a_pattern_read_answers
 nrese-engine:lib:index::model_tests::a_range_one_run_alone_holds_is_read_by_column
 nrese-engine:lib:index::model_tests::arbitrary_compaction_windows_preserve_contents
@@ -47,6 +47,8 @@ nrese-reasoner:lib:graph_sets::tests::updates_equal_recomputation
 nrese-reasoner:lib:tests::a_merge_s_rewrites_answer_the_same_scanned_or_looked_up
 nrese-reasoner:lib:tests::a_named_only_key_over_representatives_answers_as_over_the_classes
 nrese-reasoner:lib:tests::batch_equals_naive_on_random_ontologies
+nrese-reasoner:lib:tests::commit_cost::a_declaration_lost_or_given_beside_changed_edges_keeps_a_transitive_property_closed
+nrese-reasoner:lib:tests::commit_cost::edges_deleted_and_inserted_at_once_keep_a_transitive_property_closed
 nrese-reasoner:lib:tests::delta_equality_equals_rematerialisation
 nrese-reasoner:lib:tests::delta_equals_rematerialisation_under_random_changes
 nrese-reasoner:lib:tests::every_profile_batch_equals_naive
@@ -99,6 +101,7 @@ nrese-sparql:it:native_differential_tests::updates_with_a_dataset_equal_the_refe
 nrese-sparql:it:result_cache_tests::answers_with_the_cache_equal_answers_without_it_over_random_commits
 nrese-sparql:it:result_cache_tests::serialised_answers_equal_fresh_ones_over_random_commits
 nrese-sparql:it:text_search_tests::searches_need_memory_in_proportion_to_their_matches_and_answers
+nrese-sparql:lib:native::matcher::tests::a_matcher_answers_as_the_library
 nrese-store:it:dl_oracle_tests::generated_cases_answer_as_the_dl_oracle
 nrese-store:it:equality_compact_tests::compact_equality_answers_as_replication_on_random_data
 nrese-store:it:equality_compact_tests::late_expansion_answers_as_early_expansion_and_replication

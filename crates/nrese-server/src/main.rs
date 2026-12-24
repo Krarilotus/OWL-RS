@@ -275,6 +275,7 @@ async fn run() -> Result<()> {
     let config = ServerConfig::load_with(cli.config_path.as_deref(), &cli.overrides)?;
     if matches!(&cli.command, CliCommand::Load(_)) {
         config.store.check_bulk_load()?;
+        nrese_store::image_backup::check_marks(&config.store.data_dir)?;
     }
     config.install_process_memory_policy()?;
     config.install_process_settings()?;
@@ -336,6 +337,11 @@ async fn run() -> Result<()> {
         );
         return Ok(());
     }
+    if cli.command == CliCommand::Serve {
+        // First of all: the repository isn't changed before the server's own store is known to
+        // be that, which its directory then says.
+        nrese_store::SystemStore::check_beside(&config.store)?;
+    }
     let replica = config.store.replica;
     if replica && cli.command == CliCommand::Serve {
         // A replica's start: the primary's image, if the data directory holds no store.
@@ -348,7 +354,28 @@ async fn run() -> Result<()> {
         }
     }
     // The role is the store's before it opens: a replica takes no certificate at its open.
-    let store = StoreService::new(config.store.clone())?;
+    let only_reads = matches!(
+        &cli.command,
+        CliCommand::Backup(_) | CliCommand::PrintQuery(_)
+    );
+    let store = StoreService::new(nrese_store::StoreConfig {
+        format: match only_reads {
+            true => nrese_store::StoreFormat::AsFound,
+            false => config.store.format,
+        },
+        rules_name_untagged: default_reasoner.names_untagged() || config.reasoner.names_untagged(),
+        ..config.store.clone()
+    })?;
+    if only_reads {
+        let held = store.untagged_language_strings();
+        if held > 0 {
+            eprintln!(
+                "this store has {held} literals of a form RDF doesn't have, language strings \
+                 without a language: open it once for writing to convert them (a replica takes \
+                 that from its primary, and a store whose rules name one keeps them)"
+            );
+        }
+    }
     default.apply(&store);
     if let CliCommand::Backup(dir) = &cli.command {
         let manifest = store
@@ -561,7 +588,8 @@ fn rebuilding<T>(
         Ok(report) => Ok(report?),
         Err(_) => anyhow::bail!(
             "rebuilding the inferences of the store in {} failed on a defect; to start without \
-             reasoning, set reasoner.mode = \"disabled\" (or NRESE_REASONING_MODE=disabled)",
+             reasoning, set reasoner.mode = \"disabled\" (or NRESE_REASONING_MODE=disabled); if its \
+             rules name language strings without a language, such a start makes those plain strings",
             store.config().data_dir.display()
         ),
     }
@@ -662,7 +690,8 @@ fn load_and_settle(
     let load_effect = progress.load_effect();
     let load = loaded.unwrap_or_else(|_| match load_effect.revision() {
         Some(revision) => Err(anyhow::anyhow!(
-            "the bulk load stopped on a defect after publishing revision {revision}. Don't load it again."
+            "the bulk load stopped on a defect after publishing revision {revision}. Don't load it again.{}",
+            progress.repaired_note()
         )),
         None => Err(anyhow::anyhow!("the bulk load stopped on a defect")),
     });
@@ -671,8 +700,15 @@ fn load_and_settle(
         let Some(program) = program else {
             return Ok(());
         };
-        let report = rebuilding(store, || store.rematerialise(program))
-            .context("reasoning after the bulk load failed")?;
+        let report = rebuilding(store, || store.rematerialise(program)).with_context(|| {
+            match load_effect.revision() {
+                Some(revision) => format!(
+                    "the load completed at published revision {revision}. Don't load it again.{} The rebuild of the inferences didn't complete",
+                    progress.repaired_note()
+                ),
+                None => "reasoning after the bulk load failed".to_owned(),
+            }
+        })?;
         let publication = store.publication_report();
         use nrese_store::ConsistencyStatus::{Inconsistent, NotAssessed, Undecided};
         if let Inconsistent { violations } = publication.claim.consistency() {
@@ -747,20 +783,27 @@ fn bulk_load(store: &StoreService, load: LoadCommand, progress: &LoadProgress) -
         invalid: load.invalid,
     };
     let report = store.bulk_load_with(&request, progress).map_err(|error| match error {
-        nrese_store::StoreError::LoadPublished { revision, reason, .. } => anyhow::anyhow!(
-            "the load completed at published revision {revision}. Its quarantine record couldn't be kept: {reason}.{} Don't load it again.",
-            reason.published_note()
-        ),
         nrese_store::StoreError::LoadQuarantineNotRecorded(error) => {
             let data_dir = &store.config().data_dir;
             anyhow::Error::msg(error.unpublished_message("load", Some(data_dir)))
         }
         error @ nrese_store::StoreError::ShaclImportRefused => anyhow::Error::new(error),
-        error => match progress.load_effect().revision() {
-            Some(revision) => anyhow::Error::new(error).context(
-                format!("the load was published at revision {revision}. Don't load it again."),
+        error => match (error.unkept_quarantine(), progress.load_effect().revision()) {
+            (Some((revision, reason)), _) => anyhow::anyhow!(
+                "the load completed at published revision {revision}. Its quarantine record couldn't be kept: {reason}.{} Don't load it again.{}",
+                reason.published_note(),
+                progress.repaired_note()
             ),
-            None => anyhow::Error::new(error).context("bulk load failed"),
+            (None, Some(revision)) => anyhow::Error::new(error).context(
+                format!(
+                    "the load was published at revision {revision}. Don't load it again.{}",
+                    progress.repaired_note()
+                ),
+            ),
+            (None, None) if error.is_unsettled() => anyhow::Error::new(error).context(
+                "whether the load was applied is unknown: read the data before loading it again",
+            ),
+            (None, None) => anyhow::Error::new(error).context("bulk load failed"),
         },
     })?;
     let seconds = report.elapsed.as_secs_f64();
@@ -769,17 +812,27 @@ fn bulk_load(store: &StoreService, load: LoadCommand, progress: &LoadProgress) -
         parsed = report.parsed,
         inserted = report.inserted,
         deleted = report.deleted,
+        merged = report.merged,
+        quad_count = report.quad_count,
+        repaired = report.repaired.count,
         seconds,
         quads_per_second = (report.parsed as f64 / seconds) as u64,
         quarantined = report.quarantined,
+        quarantined_at_least = report.quarantined_at_least,
+        quarantined_records = report.quarantined_records,
         "bulk load complete"
     );
-    if report.quarantined > 0 {
+    if report.repaired.count > 0 {
         eprintln!(
-            "warning: {} statements could not be read and are quarantined (load {}), the first:",
-            report.quarantined,
-            report.load.as_deref().unwrap_or_default()
+            "warning: {} statements had a language string without a language tag, read as the plain string, the first:",
+            report.repaired.count
         );
+        for example in &report.repaired.examples {
+            eprintln!("  {example}");
+        }
+    }
+    if report.quarantined_records > 0 {
+        eprintln!("warning: {}, the first:", report.lost());
         for example in &report.examples {
             match example.line {
                 0 => eprintln!("  {}: {}", example.file, example.reason),
@@ -787,6 +840,39 @@ fn bulk_load(store: &StoreService, load: LoadCommand, progress: &LoadProgress) -
             }
         }
     }
+    Ok(())
+}
+
+/// A load whose checkpoint is in place and may not last (its directory's sync fails) is told as
+/// unknown, not as failed. Here the store opened again holds it.
+#[test]
+fn a_load_of_unknown_outcome_is_told_as_unknown() -> Result<()> {
+    use nrese_engine::fault_points::fail_dir_sync_of;
+    let dir = tempfile::tempdir()?;
+    let data = dir.path().join("data");
+    let file = dir.path().join("one.nt");
+    std::fs::write(&file, "_:a <urn:p> <urn:b> .\n")?;
+    let load = LoadCommand {
+        files: vec![file],
+        ..LoadCommand::default()
+    };
+    let store = StoreService::new(nrese_store::StoreConfig::on_disk(&data))?;
+    // The first write after an open syncs the directory before it places anything: not this one.
+    load_and_settle(&store, load.clone(), None)?;
+    fail_dir_sync_of(Some((&data, std::io::ErrorKind::Other)));
+    let told = load_and_settle(&store, load, None);
+    fail_dir_sync_of(None);
+    let told = format!("{:?}", told.expect_err("the load's sync failed"));
+    assert!(told.contains("revision 2 may be committed"), "{told}");
+    assert_eq!(
+        told.lines().next(),
+        Some("whether the load was applied is unknown: read the data before loading it again"),
+        "{told}"
+    );
+    drop(store);
+    let store = StoreService::new(nrese_store::StoreConfig::on_disk(&data))?;
+    assert_eq!(store.current_revision(), 2);
+    assert_eq!(store.stats()?.quad_count, 2);
     Ok(())
 }
 

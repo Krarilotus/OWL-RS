@@ -18,6 +18,9 @@
 # wt, files, target-quick-<release>, py-*), so it never waits behind a push gate, nor a push gate
 # behind it, and no sweep of push's, an older runner's or /verify's (bin-*, target-*, py-*, node-*,
 # wt/target at the cache's root) can match it: quick/ is swept by quick alone, under its lock.
+# A second quick check beside it runs in quick-2/, the same again (its build up to 40 GB): the fleet, which
+# knows no locks, sees one that waits use nothing, and so sent seven to one host, six to wait (24 Dec 2026). Where
+# the disk hasn't room for it, or both run, a check waits for quick/.
 #
 # NRESE_GATE_BORROW (its submitter's, scripts/lib/fleet-gate.sh): a push gate or a quick check that finds
 # its own directory's lock taken runs in the other's if that is free, all it writes there, and its record
@@ -64,9 +67,22 @@ quiet() {
 home=$cache tag=gate other=$cache/quick other_tag=quick lane=
 [ "$mode" = quick ] && home=$cache/quick tag=quick other=$cache other_tag=gate
 mkdir -p "$home"
+# Whether the disk has room for quick-2/: 40 GB for its build, less what this release's holds already, and the 20 that
+# builds leave free (cargo-guarded.sh).
+second_fits() {
+  local free held
+  free=$(df -Pk "$cache" | awk 'NR == 2 { print int($4 / 1048576) }')
+  held=$(du -sk "$cache/quick-2/target-quick-$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" 2> /dev/null \
+    | awk '{ gb = int($1 / 1048576); print gb < 40 ? gb : 40 }')
+  [ "$free" -ge $((60 - ${held:-0})) ]
+}
 exec 9> "$home/lock"
 if ! flock -n 9; then
-  if [ -n "${NRESE_GATE_BORROW:-}" ] && [ "$mode" != nightly ] && mkdir -p "$other" \
+  if [ "$mode" = quick ] && second_fits \
+      && mkdir -p "$cache/quick-2" && exec 6> "$cache/quick-2/lock" && flock -n 6; then
+    home=$cache/quick-2  # its lock held, on 6, until the job ends (7 is the tools' below)
+    echo "another quick check runs on this host: this one runs in $home"
+  elif [ -n "${NRESE_GATE_BORROW:-}" ] && [ "$mode" != nightly ] && mkdir -p "$other" \
       && exec 8> "$other/lock" && flock -n 8; then
     echo "another gate runs on this host: this one runs in $other"
     home=$other tag=$other_tag lane=borrowed  # its lock held, on 8, until the job ends
@@ -214,7 +230,7 @@ mkdir -p "$CARGO_TARGET_DIR" && echo "$EPOCHSECONDS" > "$CARGO_TARGET_DIR/.last-
 # (wt/target) is a target too. This mode's entries only (push's at the root,
 # quick's in quick/), under its lock; the whole cache counts against the budget.
 sweep() {
-  python3 - "$cache" "$home" "${NRESE_HOST_CACHE_GB:-100}" "$CARGO_TARGET_DIR" << 'EOF'
+  python3 - "$cache" "$home" "${NRESE_HOST_CACHE_GB:-140}" "$CARGO_TARGET_DIR" << 'EOF'
 import glob, os, shutil, sys, time
 cache, home, budget, now = sys.argv[1], sys.argv[2], float(sys.argv[3]) * 2**30, time.time()
 def size(path):

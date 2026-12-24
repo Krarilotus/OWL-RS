@@ -5,7 +5,7 @@
 //! growth, none a row, and near the limit it grows to what fits rather than by a row at a
 //! time.
 
-use nrese_exec::{Budget, BudgetExceeded, ChargedVec, IdTable, Reservation};
+use nrese_exec::{Budget, BudgetExceeded, ChargedVec, IdTable, Reservation, Room};
 
 /// The columns of a table being built, each charged before it grows.
 pub(super) struct Columns<'b> {
@@ -25,6 +25,10 @@ impl<'b> Columns<'b> {
         }
     }
 
+    pub(super) fn rows(&self) -> usize {
+        self.columns[0].len()
+    }
+
     /// Room for exactly `rows` more rows.
     pub(super) fn reserve(&mut self, rows: usize) -> Result<(), BudgetExceeded> {
         self.columns
@@ -42,12 +46,23 @@ impl<'b> Columns<'b> {
     }
 
     /// The rows of `columns` (one per column of this table, of equal lengths) appended.
-    pub(super) fn extend(&mut self, columns: &[Vec<u64>]) -> Result<(), BudgetExceeded> {
+    pub(super) fn extend<'c>(
+        &mut self,
+        columns: impl ExactSizeIterator<Item = &'c [u64]>,
+    ) -> Result<(), BudgetExceeded> {
         debug_assert_eq!(columns.len(), self.columns.len());
         for (column, values) in self.columns.iter_mut().zip(columns) {
             column.extend_from_slice(values)?;
         }
         Ok(())
+    }
+
+    /// The room of each column for `rows` more rows, to be written by the index.
+    pub(super) fn rooms(&mut self, rows: usize) -> Result<Vec<Room<'_, u64>>, BudgetExceeded> {
+        self.columns
+            .iter_mut()
+            .map(|column| column.room(rows))
+            .collect()
     }
 
     /// The table, and the charge of exactly its bytes, which its holder hands on with it.

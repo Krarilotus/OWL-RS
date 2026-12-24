@@ -171,10 +171,11 @@ fn spelling_evidence_for_a_subject_join_depends_on_literal_aliases() {
         }),
     );
     let (query_ast, reads) = restricted.reads();
+    assert!(spelling_reason(query_ast, reads, Some(&before_alias), false).is_none());
     assert!(
-        spelling_reason(query_ast, reads, Some(&before_alias), false)
+        spelling_reason(query_ast, reads, Some(&after_alias), false)
             .is_some_and(|reason| reason.contains("literal evidence could not be checked")),
-        "restricted readers get the same reason for any subject join"
+        "a literal alias a restricted reader sees must mark their subject join"
     );
 }
 

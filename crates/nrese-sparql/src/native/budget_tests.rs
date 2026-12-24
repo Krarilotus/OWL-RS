@@ -930,24 +930,289 @@ fn a_limit_over_several_patterns_leaves_nothing_charged() {
         ]
     }));
     let snapshot = engine.snapshot();
-    let options = QueryOptions::default();
-    let text = "SELECT * WHERE { ?s <urn:p> ?o . ?s <urn:q> ?x } LIMIT 10";
+    // By probes too, where the first morsel's first rows are read alone: enough of them, and
+    // (no `?o` has an `?x`) none, so that the whole pattern is read after them.
+    for (index_joins, joined, given) in [
+        (None, "?s", 10),
+        (Some(true), "?s", 10),
+        (Some(true), "?o", 0),
+    ] {
+        let options = QueryOptions {
+            index_joins,
+            ..QueryOptions::default()
+        };
+        let text = format!("SELECT * WHERE {{ ?s <urn:p> ?o . {joined} <urn:q> ?x }} LIMIT 10");
+        let Query::Select { pattern, .. } = SparqlParser::new().parse_query(&text).unwrap() else {
+            panic!("a SELECT")
+        };
+        let ctx = Context::new(&snapshot, &options, None, None);
+        let before = ctx.budget.used();
+        let answer = ctx.eval(&pattern).ok().expect("room");
+        assert_eq!(answer.table.len(), given, "{text}: the limit's rows");
+        ctx.consumed(answer);
+        let held = ctx.budget.used() as i64 - before as i64;
+        assert_eq!(
+            held,
+            0,
+            "{text}: after the LIMIT's answer was consumed the budget still holds {held} bytes; \
+             it should hold 0 (the first pattern's {ROWS} rows of two columns are {} bytes)",
+            ROWS * 2 * 8
+        );
+    }
+}
+
+/// Spec: a small LIMIT whose first rows bring too few reads the first pattern whole with nothing
+/// of them held but the rows they gave. That read takes twice the pattern's bytes for a moment
+/// (asserted and inferred statements, merged); with room for that and little more the query
+/// answers. Here the first subject has 4,000 partners, none of which its filter keeps, and the
+/// ten rows come from subjects behind the first 64.
+#[test]
+fn a_limit_that_reads_the_whole_after_its_first_rows_has_let_them_go() {
+    use nrese_sparql_syntax::Query;
+    const ROWS: usize = 20_000;
+    let mut statements = vec![];
+    for i in 0..ROWS {
+        statements.push((format!("s{i}"), "p", format!("a{i}")));
+    }
+    for i in 0..4_000 {
+        statements.push(("s0".to_owned(), "q", format!("b{i}")));
+    }
+    for i in 65..75 {
+        statements.push((format!("s{i}"), "q", format!("a{i}")));
+    }
+    for i in 0..ROWS {
+        statements.push((format!("z{i}"), "q", "b".to_owned()));
+    }
+    let engine = default_store([]);
+    let mut tx = engine.transaction();
+    for (i, (s, p, o)) in statements.iter().enumerate() {
+        // Half of the first pattern is inferred.
+        if *p == "p" && i % 2 == 1 {
+            let [s, p, o] =
+                [s.as_str(), *p, o.as_str()].map(|name| tx.intern(node(name).as_ref().into()));
+            assert!(tx.insert_inferred(nrese_engine::EncodedTriple::new(s, p, o)));
+        } else {
+            let quad = Quad::new(node(s), node(p), node(o), GraphName::DefaultGraph);
+            tx.insert(quad.as_ref());
+        }
+    }
+    tx.commit().unwrap();
+    engine.compact();
+    let snapshot = engine.snapshot();
+    let text = "SELECT * WHERE { ?s <urn:p> ?a . ?s <urn:q> ?b FILTER(sameTerm(?a, ?b)) } LIMIT 10";
     let Query::Select { pattern, .. } = SparqlParser::new().parse_query(text).unwrap() else {
         panic!("a SELECT")
     };
+    let whole = 2 * ROWS * 2 * 8;
+    let limit = own_bytes(&snapshot) + whole + (32 << 10);
+    let mut options = QueryOptions {
+        index_joins: Some(true),
+        ..QueryOptions::default()
+    };
+    options.resources.memory = Envelope::new(Some(limit), None);
     let ctx = Context::new(&snapshot, &options, None, None);
-    let before = ctx.budget.used();
-    let answer = ctx.eval(&pattern).ok().expect("room");
-    assert!(answer.table.len() >= 10, "the limit's rows");
-    ctx.consumed(answer);
-    let held = ctx.budget.used() as i64 - before as i64;
-    assert_eq!(
-        held,
-        0,
-        "after the LIMIT's answer was consumed the budget still holds {held} bytes; it should \
-         hold 0 (the first pattern's {ROWS} rows of two columns are {} bytes)",
-        ROWS * 2 * 8
+    let found = match ctx.eval(&pattern).map_err(QueryEvaluationError::from) {
+        Ok(answer) => Ok(answer.table.len()),
+        Err(error) => Err(error.to_string()),
+    };
+    assert_eq!(found, Ok(10), "within {limit} bytes");
+}
+
+/// Spec: a join under a LIMIT whose first pattern has asserted and inferred statements that memory
+/// has no room to merge reads them row by row, in stages, each from where the last one ended. The
+/// answer is the one given with room, in its order; once it is consumed, nothing stays charged.
+///
+/// - Input: 40,000 statements `s p a`, in turn asserted and inferred; every hundredth subject has a
+///   partner, and 120 rows are wanted. All the statements' rows are 640,000 bytes; the budget has
+///   560,000.
+/// - Expected: 120 rows, the same as with room. With room one scan gives all 40,000 statements;
+///   without, several give fewer.
+#[test]
+fn a_limit_reads_in_stages_what_memory_has_no_room_to_merge() {
+    use nrese_sparql_syntax::Query;
+    const ROWS: usize = 40_000;
+    let engine = default_store([]);
+    let mut tx = engine.transaction();
+    for i in 0..ROWS {
+        let [s, p, o] = [format!("s{i}"), "p".to_owned(), format!("a{i}")]
+            .map(|name| tx.intern(node(&name).as_ref().into()));
+        let one = nrese_engine::EncodedTriple::new(s, p, o);
+        assert!(match i % 2 {
+            0 => tx.insert_encoded(one.in_default_graph()),
+            _ => tx.insert_inferred(one),
+        });
+    }
+    let partners = (0..ROWS).step_by(100).map(|i| format!("s{i}"));
+    for s in partners.chain((0..2 * ROWS).map(|i| format!("z{i}"))) {
+        let quad = Quad::new(node(&s), node("q"), node("b"), GraphName::DefaultGraph);
+        tx.insert(quad.as_ref());
+    }
+    tx.commit().unwrap();
+    engine.compact();
+    let snapshot = engine.snapshot();
+    let text = "SELECT * WHERE { ?s <urn:p> ?a . ?s <urn:q> ?b } LIMIT 120";
+    let Query::Select { pattern, .. } = SparqlParser::new().parse_query(text).unwrap() else {
+        panic!("a SELECT")
+    };
+    let read = |limit: Option<usize>| {
+        let mut options = QueryOptions {
+            index_joins: Some(true),
+            ..QueryOptions::default()
+        };
+        options.resources.memory = Envelope::new(limit, None);
+        let mut ctx = Context::new(&snapshot, &options, None, None);
+        ctx.trace = Some(RefCell::default());
+        let before = ctx.budget.used();
+        let answer = ctx.eval(&pattern).map_err(QueryEvaluationError::from);
+        let answer = answer.unwrap_or_else(|error| panic!("within {limit:?} bytes: {error}"));
+        let columns: Vec<Vec<u64>> = answer.table.columns().iter().map(|c| c.to_vec()).collect();
+        ctx.consumed(answer);
+        // Planning's counts stay for the query.
+        let left = ctx.budget.used() - before - ctx.distinct_counts.borrow().charged();
+        assert_eq!(left, 0, "left charged within {limit:?}");
+        let steps = ctx.trace.take().expect("traced").into_inner();
+        let scans = steps.iter().filter(|s| s.operator == "scan");
+        let scans = scans.filter(|s| s.detail.contains("urn:p"));
+        (columns, scans.map(|s| s.rows).collect::<Vec<u64>>())
+    };
+    let (answer, whole) = read(None);
+    assert_eq!((answer[0].len(), &whole[..]), (120, &[ROWS as u64][..]));
+    let (staged, stages) = read(Some(own_bytes(&snapshot) + 560_000));
+    assert!(
+        stages.len() > 1 && stages.iter().sum::<u64>() < ROWS as u64,
+        "read in stages: {stages:?}"
     );
+    assert!(staged == answer, "other rows in stages of {stages:?}");
+}
+
+/// Spec: of what a morsel's joins bring, a LIMIT keeps the rows it still wants, and copies no
+/// others into its answer. The first 64 subjects have no partner, so the first rows bring none; the
+/// next 960 have 54 each, 51,840 rows for ten wanted. The budget has room for joining them, by
+/// doubling, but not for a copy of them all beside them.
+#[test]
+fn a_limit_over_several_patterns_copies_only_the_rows_it_wants() {
+    use nrese_sparql_syntax::Query;
+    let first = (0..2_000).map(|i| (format!("s{i}"), "p".to_owned(), format!("a{i}")));
+    let partners = (64..1_024)
+        .flat_map(|i| (0..54).map(move |j| (format!("s{i}"), "q".to_owned(), format!("b{j}"))));
+    let engine = default_store(first.chain(partners));
+    engine.compact();
+    let snapshot = engine.snapshot();
+    let text = "SELECT * WHERE { ?s <urn:p> ?a . ?s <urn:q> ?b } LIMIT 10";
+    let Query::Select { pattern, .. } = SparqlParser::new().parse_query(text).unwrap() else {
+        panic!("a SELECT")
+    };
+    let limit = own_bytes(&snapshot) + 2_630_000;
+    let mut options = QueryOptions {
+        index_joins: Some(true),
+        ..QueryOptions::default()
+    };
+    options.resources.memory = Envelope::new(Some(limit), None);
+    let ctx = Context::new(&snapshot, &options, None, None);
+    let found = match ctx.eval(&pattern).map_err(QueryEvaluationError::from) {
+        Ok(answer) => Ok(answer.table.len()),
+        Err(error) => Err(error.to_string()),
+    };
+    assert_eq!(found, Ok(10), "within {limit} bytes");
+}
+
+/// The rows `text` finds in `snapshot` within `room` bytes beside the context's own, or why not;
+/// `probed`: with every join by lookups, so that the first rows are joined alone.
+fn found_within(
+    snapshot: &Snapshot,
+    text: &str,
+    room: usize,
+    probed: bool,
+) -> Result<usize, String> {
+    let query = SparqlParser::new().parse_query(text).unwrap();
+    let nrese_sparql_syntax::Query::Select { pattern, .. } = query else {
+        panic!("a SELECT")
+    };
+    let mut options = QueryOptions {
+        equality_early_expansion: true,
+        index_joins: probed.then_some(true),
+        ..QueryOptions::default()
+    };
+    options.resources.memory = Envelope::new(Some(own_bytes(snapshot) + room), None);
+    let ctx = Context::new(snapshot, &options, None, None);
+    match ctx.eval(&pattern).map_err(QueryEvaluationError::from) {
+        Ok(answer) => Ok(answer.table.len()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Spec: a filter on the first pattern doesn't change which of its rows a LIMIT joins at once: the
+/// rows that it leaves go through the joins 1,024 at a time, wherever a stage of the read ends.
+///
+/// - Input: 8,192 subjects, the first 64 dropped by the filter, or 54 of them, so that ten of the
+///   first rows are left and joined alone. Of those left the first nine and the 2,048th have one
+///   partner each, the 2,049th 50,000. The budget has no room for its rows.
+/// - Expected: ten rows, from the first 2,048.
+#[test]
+fn a_filtered_limit_joins_no_more_rows_at_once_than_a_whole_read() {
+    for (dropped, probed) in [(64, false), (54, true)] {
+        let first = (0..8_192).map(|i| match i < dropped {
+            true => (format!("s{i}"), "p".to_owned(), "drop".to_owned()),
+            false => (format!("s{i}"), "p".to_owned(), format!("a{i}")),
+        });
+        let one = (dropped..dropped + 9).chain([dropped + 2_047]);
+        let one = one.map(|i| (format!("s{i}"), "q".to_owned(), "b".to_owned()));
+        let last = format!("s{}", dropped + 2_048);
+        let many = (0..50_000).map(|j| (last.clone(), "q".to_owned(), format!("b{j}")));
+        let engine = default_store(first.chain(one).chain(many));
+        engine.compact();
+        let text = "SELECT * WHERE { ?s <urn:p> ?a . ?s <urn:q> ?b FILTER(!sameTerm(?a, <urn:drop>)) } LIMIT 10";
+        let found = found_within(&engine.snapshot(), text, 1_000_000, probed);
+        assert_eq!(found, Ok(10), "{dropped} dropped");
+    }
+}
+
+/// Spec: rows read for a LIMIT's join are held once while it runs.
+///
+/// - Input: 8,192 statements, 1,024 of them loops, each of whose subjects has one partner. The budget
+///   has room for the loops' rows, and for the join over them, but not for a copy of them beside it.
+/// - Expected: ten rows.
+#[test]
+fn a_limit_joins_the_rows_it_read_without_a_copy_beside_them() {
+    let first = (0..8_192).map(|i| match i < 1_024 {
+        true => (format!("s{i}"), "p".to_owned(), format!("s{i}")),
+        false => (format!("s{i}"), "p".to_owned(), "o".to_owned()),
+    });
+    let partners = (0..1_024).map(|i| (format!("s{i}"), "q".to_owned(), "b".to_owned()));
+    let others = (0..40_000).map(|i| (format!("z{i}"), "q".to_owned(), "b".to_owned()));
+    let engine = default_store(first.chain(partners).chain(others));
+    engine.compact();
+    let text = "SELECT * WHERE { ?s <urn:p> ?s . ?s <urn:q> ?b } LIMIT 10";
+    let found = found_within(&engine.snapshot(), text, 45_000, false);
+    assert_eq!(found, Ok(10));
+}
+
+/// Spec: a LIMIT's joins run without the memory of the read before them, also where that read
+/// expands equal names, whose merge holds a key for each: 16,384 names of one thing, 512 KiB.
+///
+/// - Input: `s p` each of the names, `s q` 64 others. The budget has room for the names' rows and
+///   for a join over them, not for the merge beside it.
+/// - Expected: ten rows.
+#[test]
+fn a_limit_over_equal_names_joins_without_their_merge() {
+    let names = 16_384;
+    let first = (0..names).map(|i| ("s".to_owned(), "p".to_owned(), format!("a{i}")));
+    let partners = (0..64).map(|j| ("s".to_owned(), "q".to_owned(), format!("b{j}")));
+    let others = (0..40_000).map(|i| (format!("z{i}"), "q".to_owned(), "b".to_owned()));
+    let engine = default_store(first.chain(partners).chain(others));
+    let mut tx = engine.transaction();
+    let same_as = NamedNode::new_unchecked("http://www.w3.org/2002/07/owl#sameAs");
+    let link = tx.intern(same_as.as_ref().into());
+    let own = tx.intern(node("a0").as_ref().into());
+    for i in 1..names {
+        let alias = tx.intern(node(&format!("a{i}")).as_ref().into());
+        assert!(tx.insert_inferred(nrese_engine::EncodedTriple::new(alias, link, own)));
+    }
+    tx.commit().unwrap();
+    engine.compact();
+    let snapshot = engine.snapshot().with_equality(Some(link));
+    let text = "SELECT * WHERE { ?s <urn:p> ?a . ?s <urn:q> ?b } LIMIT 10";
+    assert_eq!(found_within(&snapshot, text, 3_500_000, false), Ok(10));
 }
 
 /// Spec: a query that has room for its evaluation answers, whatever room the key of its part in
@@ -1236,8 +1501,8 @@ fn a_limit_over_several_patterns_refused_at_a_morsel_leaves_nothing_charged() {
     let Query::Select { pattern, .. } = SparqlParser::new().parse_query(text).unwrap() else {
         panic!("a SELECT")
     };
-    // The first morsel: `MIN_MORSEL` rows of the first pattern's two columns.
-    let morsel = MIN_MORSEL * 2 * 8;
+    // The first morsel: `MIN_MORSEL` rows of the first pattern, each of its columns charged alone.
+    let morsel = MIN_MORSEL * 8;
     let own = own_bytes(&snapshot);
     let (mut refused, mut at_morsel, mut failures) = (Vec::new(), 0, Vec::new());
     // From nothing beyond the reader's state to room for every table eight times over.

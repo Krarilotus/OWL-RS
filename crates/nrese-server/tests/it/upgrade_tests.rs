@@ -33,7 +33,7 @@ fn fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/main-store")
 }
 
-fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+pub fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(to)?;
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
@@ -425,6 +425,27 @@ impl Server {
         self.process.output()
     }
 
+    /// [`Self::output`] once a line `seen` takes is in it, within `limit`. A line a request
+    /// logs is written before its answer, but reaches the output through a pipe and a reader
+    /// thread, which can come later. An error, with the output, if none comes in time.
+    pub(super) async fn output_with(
+        &self,
+        limit: Duration,
+        seen: impl Fn(&str) -> bool,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        let until = Instant::now() + limit;
+        loop {
+            let output = self.output();
+            if output.lines().any(&seen) {
+                return Ok(output);
+            }
+            if Instant::now() >= until {
+                return Err(self.failed(&format!("the line wasn't written within {limit:?}")));
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     /// `what` failed, with what the server wrote.
     fn failed(&self, what: &str) -> Box<dyn std::error::Error> {
         format!(
@@ -764,12 +785,13 @@ fn contains(main: &serde_json::Value, v2: &serde_json::Value, at: &str) -> Vec<S
     }
 }
 
-/// `ruleset` and `fingerprint` of a store's reasoning marker.
+/// `ruleset` and `fingerprint` of a store's reasoning marker, the fingerprint without what its
+/// line says of literals.
 fn marker(store: &Path) -> BTreeMap<String, String> {
     std::fs::read_to_string(store.join("reasoning.state"))
         .expect("a reasoning marker")
         .lines()
-        .filter_map(|line| line.split_once(' '))
+        .filter_map(|line| line.trim_end_matches(" literals-clear").split_once(' '))
         .map(|(key, value)| (key.to_owned(), value.to_owned()))
         .collect()
 }

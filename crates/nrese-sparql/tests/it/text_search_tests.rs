@@ -574,7 +574,7 @@ fn default_graph_aliases_respect_reader_scope() {
     let mut tx = vectors.transaction();
     let vector = Literal::new_typed_literal(
         "[1, 0]",
-        NamedNode::new_unchecked(nrese_engine::vector::DATATYPE),
+        nrese_rdf::Datatype::new(NamedNode::new_unchecked(nrese_engine::vector::DATATYPE)).unwrap(),
     );
     tx.insert(Quad::new(ex("s"), ex("p"), vector, GraphName::DefaultGraph).as_ref());
     tx.commit().unwrap();

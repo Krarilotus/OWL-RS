@@ -16,7 +16,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
 import isolation  # noqa: E402
-from suitekit import cases  # noqa: E402
+from suitekit import cases, workloads  # noqa: E402
 
 READS = ("benches/CATALOG.md", "benches/cases/core.toml", "benches/cases/sparql.toml", "benches/datasets.toml",
          "benches/fast/fast.py", "benches/hosts.toml", "benches/suite/suitekit/*",
@@ -49,6 +49,11 @@ class Repository(unittest.TestCase):
         start, end = "<!-- fast-cases:start (fast.py table --write) -->", "<!-- fast-cases:end -->"
         committed = catalog[catalog.index(start) + len(start):catalog.index(end)]
         self.assertEqual(committed.strip(), made.strip(), "run: python benches/fast/fast.py table --write")
+
+    def test_a_generated_file_s_ending_is_its_format_s(self):
+        """Spec: a bulk load takes a file's format from its ending, so a generated file has its own."""
+        for kind, ending in (("entities", ".nt"), ("turtle", ".ttl"), ("entities-turtle", ".ttl"), ("social4", ".nq")):
+            self.assertEqual(Path(workloads.fast_data_name(f"{kind} entities=1")).suffix, ending, kind)
 
 
 class Mistakes(unittest.TestCase):

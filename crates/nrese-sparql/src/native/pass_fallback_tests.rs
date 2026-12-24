@@ -154,6 +154,82 @@ fn a_pass_that_does_not_fit_leaves_the_answer_to_the_per_column_route() {
     );
 }
 
+/// SPARQL 1.1 §18.5.1: in the one pass each aggregate gives its own column's value, wherever it
+/// stands beside others of the same column, of another one or of the rows. A group with an
+/// unbound value has no `SUM` of it, and `COUNT` leaves that value out.
+#[test]
+fn aggregates_of_one_pass_keep_to_their_own_columns() {
+    let snapshot = snapshot();
+    let options = options(None);
+    // Per group: the rows, SUM and COUNT of ?v, SUM and COUNT of ?w, MIN and COUNT of ?z, which
+    // holds two datatypes.
+    let (n, v, vs, w, ws, z, zs) = (0, 1, 2, 3, 4, 5, 6);
+    let expected = [
+        [
+            Some(3),
+            Some(6),
+            Some(3),
+            Some(600),
+            Some(3),
+            Some(7),
+            Some(3),
+        ],
+        [Some(2), None, Some(1), Some(900), Some(2), Some(5), Some(2)],
+        [Some(4), Some(26), Some(4), None, Some(3), Some(4), Some(4)],
+    ];
+    for (aggregates, asked) in [
+        (
+            "(SUM(?v) AS ?a) (COUNT(?v) AS ?b) (SUM(?w) AS ?c)",
+            vec![v, vs, w],
+        ),
+        ("(COUNT(*) AS ?a) (SUM(?v) AS ?b)", vec![n, v]),
+        (
+            "(MIN(?z) AS ?a) (SUM(?w) AS ?b) (COUNT(?z) AS ?c)",
+            vec![z, w, zs],
+        ),
+        (
+            "(COUNT(?w) AS ?a) (COUNT(*) AS ?b) (COUNT(?v) AS ?c) (SUM(?w) AS ?d) (SUM(?v) AS ?e)",
+            vec![ws, n, vs, w, v],
+        ),
+    ] {
+        let text = format!(
+            "PREFIX x: <http://www.w3.org/2001/XMLSchema#> SELECT ?g {aggregates} WHERE {{ \
+             VALUES (?g ?v ?w ?z) {{ (1 1 100 9) (1 2 200 '7'^^x:byte) (1 3 300 8) \
+             (2 4 400 '5'^^x:byte) (2 UNDEF 500 6) (3 5 600 5) (3 6 UNDEF 4) \
+             (3 7 800 '4'^^x:byte) (3 8 900 6) }} }} GROUP BY ?g"
+        );
+        let query = SparqlParser::new().parse_query(&text).unwrap();
+        let Query::Select { pattern, .. } = &query else {
+            panic!("a SELECT")
+        };
+        let (inner, variables, aggregates) = group_in(pattern);
+        let ctx = Context::new(&snapshot, &options, None, None);
+        let solutions = ctx.eval(inner).ok().unwrap();
+        let (groups, _) = aggregate::groups_of(&solutions, variables).ok().unwrap();
+        let found = aggregate::aggregate_in_one_pass(
+            &solutions,
+            &groups.group_of,
+            groups.len(),
+            aggregates,
+            &mut |_| Ok(()),
+        );
+        let found = found.unwrap().expect("the one pass takes these");
+        // Each group by its first row.
+        for (row, expected) in [0, 3, 5].into_iter().zip(expected) {
+            let values: Vec<Option<i64>> = found[groups.group_of[row] as usize]
+                .iter()
+                .map(|value| match value {
+                    aggregate::Agg::Id(UNDEF) => None,
+                    aggregate::Agg::Id(id) => TermId::from_raw(*id).as_inline_integer(),
+                    aggregate::Agg::Term(term) => Some(integer_of(term)),
+                })
+                .collect();
+            let expected: Vec<Option<i64>> = asked.iter().map(|&i| expected[i]).collect();
+            assert_eq!(values, expected, "{text}, row {row}");
+        }
+    }
+}
+
 /// Which route aggregates the groups: the general one, from one pass where it applies and
 /// fits ([`Context::aggregate_columns`]), or an aggregate at a time alone
 /// ([`Context::aggregate_column`]).

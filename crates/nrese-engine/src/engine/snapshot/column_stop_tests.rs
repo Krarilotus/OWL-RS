@@ -1,7 +1,7 @@
 //! A column read asks its query's stop as it decodes and as it merges two stacks: stopped, it
 //! gives no columns and holds nothing.
 
-use nrese_exec::{Budget, NEVER_CANCELLED, POLL_UNITS, PartStop};
+use nrese_exec::{Budget, ChargedVec, NEVER_CANCELLED, POLL_UNITS, PartStop};
 use nrese_rdf::NamedNode;
 
 use crate::quad::{Permutation, QuadPattern};
@@ -12,11 +12,11 @@ use crate::{EncodedTriple, Engine, EngineConfig, ReadModel, Snapshot, TermId};
 /// and a stopped read answers the stop, never the columns so far.
 ///
 /// - Input: 5 x `POLL_UNITS` statements asserted and as many inferred, read whole; a stop set
-///   after the first row decoded, inside a later piece, inside the second stack's, after the
-///   first row the merge writes, and inside the last piece. Then a store without statements,
-///   read already stopped and never stopped. And the asserted statements all before the
-///   inferred ones: a stop set after the merge's first row, and among the rows that are left
-///   of the second stack alone.
+///   after the first row decoded, inside a later piece, and inside the last one. Then a store
+///   without statements, read already stopped and never stopped. Both stacks, which are merged
+///   as they are decoded: a stop set after the first row, and far into the merge; with the
+///   asserted statements all before the inferred ones, there and among the rows that are left
+///   of the second stack alone. Every read with a stop set also as a range of the subjects.
 /// - Expected: [`PartStop::Cancelled`] with at most `POLL_UNITS` rows decoded or merged after
 ///   the stop was set, and nothing left charged. Set inside the last piece, or never, every
 ///   row. Of the empty store the stop, and no row.
@@ -55,7 +55,7 @@ fn a_stopped_column_read_ends_within_a_piece() {
     let one_after_the_other = store(&|n| n < stack);
     let budget = Budget::unlimited();
     // The rows of the answer, the rows decoded and merged for it, and what stays charged.
-    let read = |snapshot: &Snapshot, model, set_after: Option<u64>| {
+    let read_as = |ranged, snapshot: &Snapshot, model, set_after: Option<u64>| {
         let before = witness::get(Site::ColumnRows);
         let done = || witness::get(Site::ColumnRows) - before;
         let set = || set_after.is_some_and(|rows| done() >= rows);
@@ -64,36 +64,59 @@ fn a_stopped_column_read_ends_within_a_piece() {
             None => NEVER_CANCELLED,
         };
         let (all, order) = (QuadPattern::all(), Permutation::Spog);
-        let answer = snapshot
-            .scan_columns_in(model, &all, order, &[0, 1, 2, 3], &budget, stop)
-            .map(|columns| columns.expect("one run a stack").columns()[0].len() as u64);
+        let whole = [0, 1, 2, 3];
+        let answer = if ranged {
+            let (low, high) = TermId::kind_range(crate::TermKind::Iri);
+            let mut table = whole.map(|_| ChargedVec::new(&budget));
+            let written = snapshot.scan_range_columns_into(
+                model,
+                &all,
+                order,
+                low,
+                high,
+                &whole,
+                |rows| table.iter_mut().map(|column| column.room(rows)).collect(),
+                stop,
+            );
+            written.map(|written| {
+                assert!(written, "one run a stack");
+                table[0].len() as u64
+            })
+        } else {
+            snapshot
+                .scan_columns_in(model, &all, order, &whole, 0..usize::MAX, &budget, stop)
+                .map(|columns| columns.expect("one run a stack").columns()[0].len() as u64)
+        };
         (answer, done(), budget.used())
     };
+    let read = |snapshot: &Snapshot, model, set_after| read_as(false, snapshot, model, set_after);
     let (one, both) = (ReadModel::Asserted, ReadModel::Materialised);
     let cancelled = Err(PartStop::Cancelled);
     assert_eq!(read(&empty, both, Some(0)), (cancelled, 0, 0));
     assert_eq!(read(&empty, both, None), (Ok(0), 0, 0));
     assert_eq!(read(&snapshot, one, None), (Ok(stack), stack, 0));
-    assert_eq!(read(&snapshot, both, None), (Ok(2 * stack), 4 * stack, 0));
+    // Decoded once and merged once, but for the last row, which is left alone.
+    let all = (Ok(2 * stack), 4 * stack - 1, 0);
+    assert_eq!(read(&snapshot, both, None), all);
     let last_piece = Some(stack - piece + 1);
     assert_eq!(read(&snapshot, one, last_piece), (Ok(stack), stack, 0));
-    let merged = |rows| 2 * stack + rows;
+    // Of the first stack each row counts twice, decoded and merged; then the second's once.
+    let left_alone = 2 * stack + 2 * piece + 1;
     for (snapshot, model, set_after) in [
         (&snapshot, one, 1),
         (&snapshot, one, 2 * piece + 1),
-        (&snapshot, both, stack + 1),
-        (&snapshot, both, merged(1)),
-        (&snapshot, both, merged(5 * piece + 1)),
-        (&one_after_the_other, both, merged(1)),
-        (&one_after_the_other, both, merged(stack + 2 * piece + 1)),
+        (&snapshot, both, 1),
+        (&snapshot, both, 3 * stack + 1),
+        (&one_after_the_other, both, stack + 1),
+        (&one_after_the_other, both, left_alone),
     ] {
-        let (answer, done, held) = read(snapshot, model, Some(set_after));
-        assert_eq!(answer, cancelled, "{model:?}, set after {set_after}");
-        assert_eq!(held, 0, "{model:?}, set after {set_after}");
-        assert!(
-            done - set_after <= piece,
-            "{model:?}, set after {set_after}: {} rows more",
-            done - set_after
-        );
+        for ranged in [false, true] {
+            let case = format!("{model:?}, ranged {ranged}, set after {set_after}");
+            let (answer, done, held) = read_as(ranged, snapshot, model, Some(set_after));
+            assert_eq!(answer, cancelled, "{case}");
+            assert_eq!(held, 0, "{case}");
+            let more = done - set_after;
+            assert!(more <= piece, "{case}: {more} rows more");
+        }
     }
 }

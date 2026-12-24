@@ -119,8 +119,8 @@ fn a_refused_first_open_leaves_the_settings_unset() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    // The role recorded, no store opened yet in this process.
-    drop(crate::store_role::claim(dir.path(), StoreRole::System).unwrap());
+    // The role said, no store opened yet in this process.
+    crate::store_role::record(dir.path(), StoreRole::System).unwrap();
     let refused = StoreService::new(StoreConfig::on_disk(dir.path()));
     assert!(matches!(refused, Err(StoreError::OtherRole { .. })));
     assert_eq!(process_settings(), None, "after the refused open");

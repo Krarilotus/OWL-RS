@@ -31,11 +31,12 @@ struct Detail {
     lines: bool,
     /// A triple term nested past the reader's limit: not a recoverable syntax error.
     too_deep: Option<nrese_rdf::TermTooDeep>,
+    /// A language string without its language tag.
+    untagged: bool,
 }
 
-/// The longest text of a skipped statement a consumer keeps whole (a quarantine), and so the
-/// most a recovering Turtle or TriG parser reads ahead for a string's closing quote: a
-/// statement longer than that can't be kept, and past it the error ends the document.
+/// The most a recovering Turtle or TriG parser reads ahead for a string's closing quote: past
+/// it the error ends the document.
 pub const MAX_STATEMENT_TEXT: usize = 1 << 20;
 
 /// The statement a syntax error is in: where it is in the document, and what reading it
@@ -69,6 +70,7 @@ impl RdfSyntaxError {
             cut: false,
             lines: true,
             too_deep: None,
+            untagged: false,
         }))
     }
 
@@ -83,6 +85,18 @@ impl RdfSyntaxError {
     /// refusal a store gives for a term past its bound, never a statement to skip.
     pub fn term_too_deep(&self) -> Option<nrese_rdf::TermTooDeep> {
         self.0.too_deep
+    }
+
+    /// The error as the refusal of a language string without its language tag.
+    pub(crate) fn untagged(mut self) -> Self {
+        self.0.untagged = true;
+        self
+    }
+
+    /// Whether it is that refusal: a repairing parser reads the input
+    /// ([`crate::RdfParser::repairing`]).
+    pub fn is_untagged_language_string(&self) -> bool {
+        self.0.untagged
     }
 
     /// The error with its location's offset only: no line or column it doesn't know.
@@ -161,6 +175,14 @@ impl RdfParseError {
     /// always): skipping it would take the document's first part for the whole.
     pub fn ends_document(&self) -> bool {
         !matches!(self, Self::Syntax(error) if !error.0.ends)
+    }
+
+    /// [`RdfSyntaxError::untagged`].
+    pub(crate) fn untagged(self) -> Self {
+        match self {
+            Self::Syntax(error) => Self::Syntax(error.untagged()),
+            other => other,
+        }
     }
 
     /// The error, as the document's last if `ends`; `cut`: the document ended inside the

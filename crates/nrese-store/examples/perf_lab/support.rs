@@ -24,7 +24,7 @@ use std::time::Instant;
 
 use nrese_engine::ReadModel;
 use nrese_reasoner::{ReasonerConfig, ReasonerService};
-use nrese_sparql::{GraphAccess, GraphPatterns};
+use nrese_sparql::GraphAccess;
 use nrese_store::support::SupportStatistics;
 use nrese_store::{
     CancellationToken, MutationCommand, MutationPipeline, MutationTicket, PreparedQuery, ReadScope,
@@ -34,22 +34,44 @@ use nrese_store::{
 
 use crate::Phase;
 
+/// Access to `graphs` and, where `default_graph`, to the store's own, with no right beside them.
+#[cfg(not(flat_graphs))]
+pub fn access(graphs: Vec<String>, default_graph: bool) -> GraphAccess {
+    GraphAccess {
+        patterns: nrese_sparql::GraphPatterns {
+            graphs,
+            default_graph,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+/// The same over v1.5.0, whose access holds its graphs itself (`--cfg flat_graphs`).
+#[cfg(flat_graphs)]
+pub fn access(graphs: Vec<String>, default_graph: bool) -> GraphAccess {
+    GraphAccess {
+        graphs,
+        default_graph,
+        ..Default::default()
+    }
+}
+
+/// The named graphs of `access`.
+fn graphs(access: &GraphAccess) -> &[String] {
+    #[cfg(not(flat_graphs))]
+    let access = &access.patterns;
+    &access.graphs
+}
+
 /// The reader of the default graph and the named graphs listed in `file`, one per line.
 pub fn reader(file: &Path) -> Result<Arc<GraphAccess>, String> {
     let text = std::fs::read_to_string(file).map_err(|e| format!("--support-reader: {e}"))?;
+    let named = text.lines().filter(|l| !l.is_empty()).map(str::to_owned);
     Ok(Arc::new(GraphAccess {
-        patterns: GraphPatterns {
-            graphs: text
-                .lines()
-                .filter(|l| !l.is_empty())
-                .map(str::to_owned)
-                .collect(),
-            default_graph: true,
-            ..GraphPatterns::default()
-        },
         inferred: true,
         inferred_by_support: true,
-        ..GraphAccess::default()
+        ..self::access(named.collect(), true)
     }))
 }
 
@@ -243,13 +265,7 @@ pub fn measure(
     let scope = ReadScope::Graphs(Arc::clone(access));
     let writer = Requester::new(
         scope.clone(),
-        WriteScope::Graphs(Arc::new(GraphAccess {
-            patterns: GraphPatterns {
-                graphs: access.patterns.graphs.clone(),
-                ..GraphPatterns::default()
-            },
-            ..GraphAccess::default()
-        })),
+        WriteScope::Graphs(Arc::new(self::access(graphs(access).to_vec(), false))),
     );
     let mut request = SparqlQueryRequest::new(tally(), scope);
     request.solutions_format = SolutionsResultFormat::Tsv;
@@ -299,7 +315,7 @@ pub fn measure(
     let support = format!(
         "{{\"cap\": {cap}, \"reader_graphs\": {}, \"inferred\": {inferred}, \"first\": {{{}}}, \
          \"commits\": [{}], \"updates\": {{{}}}}}",
-        access.patterns.graphs.len(),
+        graphs(access).len(),
         first.json(),
         done.join(", "),
         applied.join(", ")

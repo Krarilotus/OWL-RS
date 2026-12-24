@@ -99,8 +99,29 @@ impl WalDamage {
     }
 }
 
+/// The format an open writes a store's log and checkpoints in from then on. The raised one says
+/// that the store holds no language string without a language that could be made a plain one
+/// ([`crate::Snapshot::untagged_language_strings`]), and that its ways of writing have refused
+/// them since; versions before 1.5.2 can't open it. The newest log file kept says whether a store
+/// is raised, else its checkpoint.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StoreFormat {
+    /// The one the store has; a new store gets the earlier one.
+    #[default]
+    AsFound,
+    /// The earlier one, also after files of the raised one: a replica's, whose primary may be of
+    /// a version that still stores what a raised store doesn't hold.
+    Earlier,
+    /// The raised one for a new store, and for one that is raised or holds nothing to convert.
+    /// One that does keeps the earlier until it is converted and opened again
+    /// ([`crate::Engine::needs_conversion`]); so does one with a checkpoint of a format before 9,
+    /// until it has written another.
+    Raised,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DurabilityConfig {
+    pub format: StoreFormat,
     pub sync: SyncPolicy,
     /// A new WAL segment is started once the active one reaches this size.
     pub wal_segment_bytes: u64,
@@ -205,6 +226,7 @@ pub struct RestoreReport {
 impl Default for DurabilityConfig {
     fn default() -> Self {
         Self {
+            format: StoreFormat::AsFound,
             sync: SyncPolicy::EveryCommit,
             wal_segment_bytes: 64 << 20,
             checkpoint_after_wal_bytes: 256 << 20,
@@ -276,11 +298,17 @@ pub(crate) struct Durable {
     pub(crate) wal: Mutex<Wal>,
     pub(crate) checkpoint_slot: Mutex<()>,
     pub(crate) config: DurabilityConfig,
+    /// What kept the open from raising the store ([`StoreFormat::Raised`]).
+    pub(crate) needs_conversion: bool,
     /// Set once the names a reopen left pending are synced ([`Self::settle_names`]): read
     /// without the WAL's lock, so the log is served without taking it after that.
     names_settled: std::sync::atomic::AtomicBool,
     _lock: StoreLock,
 }
+
+/// What an open asks before it writes: whether the store recovered is one it opens. It may write in
+/// the directory itself, which is locked. The open fails where it keeps a clone of the snapshot.
+pub type Judge<'a> = &'a mut dyn FnMut(&crate::Snapshot) -> bool;
 
 /// State reconstructed by [`Durable::open`].
 pub(crate) struct Recovered {
@@ -294,15 +322,17 @@ pub(crate) struct Recovered {
 impl Durable {
     /// Locks `root`, recovers checkpoint + WAL into `dictionary`, and opens the WAL for
     /// appending. The replay merges runs per `policy` within `compaction_memory`. Under `lock`,
-    /// the caller has locked `root` and checked it. `restoring`: a restore's replay, which
-    /// refuses a log with revisions missing.
+    /// the caller has locked `root` and checked it; the judge it may give is asked with what was
+    /// recovered before anything but the lock file is written, and its `false` ends the open
+    /// ([`EngineError::Refused`]). `restoring`: a restore's replay, which refuses a log with
+    /// revisions missing.
     pub(crate) fn open(
         root: &Path,
-        dictionary: &Dictionary,
+        dictionary: &std::sync::Arc<Dictionary>,
         policy: &CompactionPolicy,
         compaction_memory: Option<u64>,
         config: DurabilityConfig,
-        lock: Option<StoreLock>,
+        lock: Option<(StoreLock, Option<Judge<'_>>)>,
         restoring: bool,
     ) -> EngineResult<Recovered> {
         // Durably named, every level of it: commits acknowledged in it must
@@ -319,16 +349,14 @@ impl Durable {
         // Whether the open changes the store on disk: then what it changed, and the names
         // with it, are synced before it returns, as before.
         let mut changed = !found;
-        let lock = match lock {
-            Some(lock) => lock,
+        let (lock, judge) = match lock {
+            Some(locked) => locked,
             None => {
                 let lock = StoreLock::acquire(root)?;
                 check_unfinished_restore(root)?;
-                lock
+                (lock, None)
             }
         };
-        checkpoint::remove_temporaries(root)?;
-        crate::engine::spill::remove_leftovers(root)?;
         let clock = std::time::Instant::now();
         let loaded = checkpoint::load_latest(root, dictionary, config.verify_on_open)?;
         let checkpoint_path = loaded.as_ref().map(|loaded| loaded.path.clone());
@@ -340,6 +368,9 @@ impl Durable {
         // The store's encoding of integer-derived literals: its checkpoint's, else its
         // first WAL segment's, else (a new store) inline.
         let mut integers_in_dictionary = loaded.as_ref().map(|l| l.integers_in_dictionary);
+        // Whether the store is raised: what its checkpoint says, then each segment kept.
+        let mut raised = loaded.as_ref().map(|l| l.raised);
+        let before_9 = loaded.as_ref().is_some_and(|l| l.before_9);
         // The store's commit clock: the checkpoint's, then every logged time, covered or not.
         let mut store_clock = loaded.as_ref().map_or(0, |l| l.clock_micros);
         let mut version = match loaded {
@@ -398,27 +429,6 @@ impl Durable {
         );
 
         let wal_dir = wal::wal_dir(root);
-        // Named in the root: the root's sync after replay (or before the first durable write)
-        // names them. One found may itself be a link to a directory elsewhere:
-        // the names its resolution reads (the link's holder, its target's chain) join
-        // the holders, under the same found-level rule, as the store's records live there.
-        // Resolved from where the root's resolution ended (one walk of their common chain).
-        let mut found_inside = Vec::new();
-        let mut internal = |dir: &Path| -> EngineResult<bool> {
-            let made = place::create_store_dir(dir)?;
-            if !made && found {
-                let name = dir
-                    .file_name()
-                    .expect("a store's internal directory has a name");
-                found_inside.push(name.to_owned());
-            }
-            Ok(made)
-        };
-        changed |= internal(&wal_dir)?;
-        let archive = config.wal_archive.then(|| wal::archive_dir(root));
-        if let Some(archive) = &archive {
-            changed |= internal(archive)?;
-        }
         let segments = wal::list_segments(&wal_dir)?;
         let last = segments.len().checked_sub(1);
         if let Some(until) = config.recover_until
@@ -459,11 +469,13 @@ impl Durable {
         let mut stop = RestoreStop::EndOfLog;
         // What the checkpoint holds, and the segments records were replayed from.
         let covered_through = version.revision;
-        let mut replayed = Vec::new();
+        let (mut replayed, mut replayed_bytes) = (Vec::new(), 0);
         // The newest segment left in place, which `Wal::open` appends to (known here, not by listing the log again):
         // one covered by the checkpoint included,
         // one the replay removed (a point-in-time cut, a tail without even a header) not.
         let mut newest = None;
+        // The newest segment's tail to cut, with its bytes and where it starts.
+        let mut tail = None;
         // The newest segment's name where it says that revisions are missing: it holds no record
         // and starts after the next revision, and not only because the segment before it does
         // (`Wal::rotate` names it after `follows`, that one's name).
@@ -487,6 +499,7 @@ impl Durable {
                 tracing::debug!(segment = %path.display(), "skipped a WAL segment the checkpoint covers");
                 let damaged = match wal::read_segment(path) {
                     Ok(contents) => {
+                        raised = contents.raised.or(raised);
                         let mut damaged = contents.torn;
                         // A time past what a store keeps is damage here too: not taken.
                         for record in &contents.records {
@@ -582,6 +595,10 @@ impl Durable {
                     (policy, compaction_memory),
                     record,
                 )?;
+                let start = index
+                    .checked_sub(1)
+                    .map_or(wal::HEADER, |i| contents.ends[i]);
+                replayed_bytes += contents.ends[index] - start;
                 if replayed.last() != Some(&path) {
                     replayed.push(path);
                 }
@@ -608,49 +625,33 @@ impl Durable {
                 let at = contents.valid_len;
                 // Every record that could be lost is past what is recovered.
                 let next = version.revision.saturating_add(1);
-                let cut_bytes = (bytes.len() as u64).saturating_sub(at);
-                match (tail::classify(&bytes, at as usize, next), config.wal_damage) {
-                    (tail::Tail::Torn, _) => {
-                        let kept = tail::keep(root, path, &bytes, at)?;
-                        tracing::warn!(segment = %path.display(), offset = at, bytes = cut_bytes, kept = %kept.display(), "cut a torn WAL tail (an append a crash interrupted)");
-                    }
-                    (tail::Tail::Damaged { intact_after }, WalDamage::Refuse) => {
-                        let after = intact_after.map_or(String::new(), |(offset, revision)| {
-                            format!(
-                                "; an intact record of revision {revision} follows at byte {offset}"
-                            )
-                        });
-                        return Err(EngineError::Corruption(format!(
-                            "damaged WAL record in {} at byte {at}, after revision {}{after}. \
+                let found = tail::classify(&bytes, at as usize, next);
+                if let (tail::Tail::Damaged { intact_after }, WalDamage::Refuse) =
+                    (&found, config.wal_damage)
+                {
+                    let after = intact_after.map_or(String::new(), |(offset, revision)| {
+                        format!(
+                            "; an intact record of revision {revision} follows at byte {offset}"
+                        )
+                    });
+                    return Err(EngineError::Corruption(format!(
+                        "damaged WAL record in {} at byte {at}, after revision {}{after}. \
                              The log is left as it is. To open with the log up to revision {} \
                              (the rest copied to {}/), set the WAL damage policy to keep the \
                              prefix (server: store.wal_damage = \"keep-prefix\")",
-                            path.display(),
-                            version.revision,
-                            version.revision,
-                            tail::CUT_DIR,
-                        )));
-                    }
-                    (tail::Tail::Damaged { intact_after }, WalDamage::KeepPrefix) => {
-                        let kept = tail::keep(root, path, &bytes, at)?;
-                        tracing::error!(
-                            segment = %path.display(),
-                            offset = at,
-                            bytes = cut_bytes,
-                            kept_through_revision = version.revision,
-                            intact_after = ?intact_after,
-                            kept = %kept.display(),
-                            "cut a damaged WAL tail: commits acknowledged after the damage are only in the copy"
-                        );
-                    }
+                        path.display(),
+                        version.revision,
+                        version.revision,
+                        tail::CUT_DIR,
+                    )));
                 }
-                forget_before_cut(root, &config)?;
-                kept = wal::truncate_segment(path, at)?;
-                changed = true;
+                kept = at >= wal::HEADER; // what the cut below leaves
+                tail = Some((path, bytes, at, found));
             }
             if kept {
                 newest = Some(path);
                 let empty = contents.records.is_empty();
+                raised = contents.raised.or(raised);
                 let next = version.revision.max(follows).saturating_add(1);
                 late = (empty && *first > next).then_some(*first);
                 follows = if empty { 0 } else { *first };
@@ -689,6 +690,80 @@ impl Durable {
                 tracing::warn!("{why}");
             }
         }
+        version.dictionary_len = dictionary.len();
+        // Nothing is written in the directory before this, but its lock file.
+        if let Some(judge) = judge {
+            let recovered = std::sync::Arc::new(version);
+            let accepted = judge(&crate::engine::recovered_snapshot(&recovered, dictionary));
+            if !accepted {
+                return Err(EngineError::Refused(root.to_path_buf()));
+            }
+            version = std::sync::Arc::into_inner(recovered).ok_or_else(|| {
+                EngineError::Configuration(
+                    "an open's judge kept the snapshot it was asked with".to_owned(),
+                )
+            })?;
+        }
+        checkpoint::remove_temporaries(root)?;
+        crate::engine::spill::remove_leftovers(root)?;
+        // Named in the root: the root's sync after replay (or before the first durable write)
+        // names them. One found may itself be a link to a directory elsewhere:
+        // the names its resolution reads (the link's holder, its target's chain) join
+        // the holders, under the same found-level rule, as the store's records live there.
+        // Resolved from where the root's resolution ended (one walk of their common chain).
+        let mut found_inside = Vec::new();
+        let mut internal = |dir: &Path| -> EngineResult<bool> {
+            let made = place::create_store_dir(dir)?;
+            if !made && found {
+                let name = dir
+                    .file_name()
+                    .expect("a store's internal directory has a name");
+                found_inside.push(name.to_owned());
+            }
+            Ok(made)
+        };
+        changed |= internal(&wal_dir)?;
+        let archive = config.wal_archive.then(|| wal::archive_dir(root));
+        if let Some(archive) = &archive {
+            changed |= internal(archive)?;
+        }
+        if let Some((path, bytes, at, found)) = tail {
+            let cut_bytes = (bytes.len() as u64).saturating_sub(at);
+            let kept = tail::keep(root, path, &bytes, at)?;
+            match found {
+                tail::Tail::Torn => {
+                    tracing::warn!(segment = %path.display(), offset = at, bytes = cut_bytes, kept = %kept.display(), "cut a torn WAL tail (an append a crash interrupted)");
+                }
+                tail::Tail::Damaged { intact_after } => tracing::error!(
+                    segment = %path.display(),
+                    offset = at,
+                    bytes = cut_bytes,
+                    kept_through_revision = version.revision,
+                    intact_after = ?intact_after,
+                    kept = %kept.display(),
+                    "cut a damaged WAL tail: commits acknowledged after the damage are only in the copy"
+                ),
+            }
+            forget_before_cut(root, &config)?;
+            wal::truncate_segment(path, at)?;
+            changed = true;
+        }
+        // The format from here on, chosen before a commit or a checkpoint is written.
+        let mut needs_conversion = false;
+        let raise = match (config.format, raised) {
+            (StoreFormat::Earlier, _) | (StoreFormat::AsFound, None | Some(false)) => false,
+            // A restore always looks: its log may be another copy's, or a replica's.
+            (_, None | Some(true)) if !restoring => true,
+            _ if before_9 => {
+                tracing::warn!(dir = %root.display(), "the store has a checkpoint of a format before 9: it is opened as it is, and brought to the new format by the first open after its next checkpoint");
+                false
+            }
+            _ => {
+                (version, needs_conversion) = holds_convertible(version, dictionary)?;
+                !needs_conversion
+            }
+        };
+        dictionary.set_raised(raise);
         // What was recovered is durable before a new commit is acknowledged (F5): replayed
         // records may be in the page cache only (written under `OsBuffered`, or not synced yet
         // when the process died), and new commits may go to a segment after them. A
@@ -732,21 +807,29 @@ impl Durable {
         };
         let integers_in_dictionary = integers_in_dictionary.unwrap_or(false);
         dictionary.set_integers_in_dictionary(integers_in_dictionary);
-        let wal = Wal::open(
+        let mut wal = Wal::open(
             &wal_dir,
             version.revision + 1,
             config.wal_segment_bytes,
             config.sync,
-            integers_in_dictionary,
+            wal::segment_magic(integers_in_dictionary, raise),
             archive,
             pending,
         )?;
+        wal.bytes_since_checkpoint = replayed_bytes;
+        if raise && raised == Some(false) {
+            tracing::warn!(
+                "The store in {} is now in the format of v1.5.2. Earlier versions can't open it. The way back is a copy of its directory or a backup from before.",
+                root.display()
+            );
+        }
         Ok(Recovered {
             durable: Self {
                 root: root.to_path_buf(),
                 wal: Mutex::new(wal),
                 checkpoint_slot: Mutex::new(()),
                 config,
+                needs_conversion,
                 names_settled: std::sync::atomic::AtomicBool::new(false),
                 _lock: lock,
             },
@@ -776,6 +859,36 @@ impl Durable {
         self.names_settled.store(true, Ordering::Release);
         Ok(())
     }
+}
+
+/// Whether the recovered `version`, given back, holds a language string without a language that
+/// can be made a plain string. One in a triple term nested too deep to be written again can't:
+/// it stays, and is told here.
+fn holds_convertible(
+    version: Version,
+    dictionary: &std::sync::Arc<Dictionary>,
+) -> EngineResult<(Version, bool)> {
+    let version = std::sync::Arc::new(version);
+    let snapshot = crate::engine::recovered_snapshot(&version, dictionary);
+    let (mut convertible, mut too_deep) = (false, 0);
+    for id in snapshot.untagged_language_strings() {
+        match snapshot.decode_as_written(id) {
+            Err(EngineError::TermTooDeep(_)) => too_deep += 1,
+            term => convertible = term?.is_some(),
+        }
+        if convertible {
+            break;
+        }
+    }
+    if !convertible && too_deep > 0 {
+        tracing::warn!(
+            too_deep,
+            "language strings without a language stay in triple terms nested too deep to be written again"
+        );
+    }
+    drop(snapshot);
+    let version = std::sync::Arc::into_inner(version).expect("its one snapshot is gone");
+    Ok((version, convertible))
 }
 
 /// Applies one logged commit to both stacks. Compacts per policy as it goes, within

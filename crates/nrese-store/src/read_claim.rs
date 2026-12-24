@@ -260,7 +260,7 @@ impl StoreService {
                 rewritten,
                 cache,
             } => {
-                let mut status = self.compose_query_status(prepared, at, route);
+                let mut status = self.compose_query_status(prepared, at, route, rewritten);
                 if !restricted && let (Some(ql), Some(status)) = (ql, status.as_mut()) {
                     ql.mark(basis, status, prepared.reads());
                 }
@@ -288,7 +288,7 @@ impl StoreService {
                 cache,
             } => {
                 let status = self
-                    .compose_query_status(prepared, at, || Some(route))
+                    .compose_query_status(prepared, at, || Some(route), false)
                     .unwrap_or_else(Completeness::not_certified);
                 if let Some((mode, cache)) = cache {
                     *cache = dl_context(mode, &status);

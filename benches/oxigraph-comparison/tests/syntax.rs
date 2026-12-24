@@ -27,7 +27,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use nrese_rdf::vocab::xsd;
-use nrese_rdf::{BaseDirection, BlankNode, Literal, NamedNode, Variable};
+use nrese_rdf::{BaseDirection, BlankNode, Datatype, Literal, NamedNode, Variable};
 use nrese_sparql_syntax::algebra::{
     AggregateExpression as A, AggregateFunction as AF, Expression as E, Function as F,
     GraphPattern as P, GraphTarget, OrderExpression as O, PropertyPathExpression as PP,
@@ -91,7 +91,10 @@ fn lit(l: &oxrdf::Literal) -> Literal {
             },
         ),
         (Some(lang), None) => Literal::new_language_tagged_literal_unchecked(l.value(), lang),
-        _ => Literal::new_typed_literal(l.value(), nn(&l.datatype().into_owned())),
+        _ => Literal::new_typed_literal(
+            l.value(),
+            Datatype::new(nn(&l.datatype().into_owned())).unwrap(),
+        ),
     }
 }
 
@@ -758,7 +761,7 @@ fn fold_sign(expression: &mut E) {
     };
     *expression = if sign == '-' && canonical_integer(&number) {
         let signed = format!("-{}", number.value());
-        E::Literal(Literal::new_typed_literal(signed, number.datatype()))
+        E::Literal(number.with_value(signed))
     } else {
         let marker = NamedNode::new_unchecked(format!("{UNRESOLVED}{sign}"));
         E::FunctionCall(F::Custom(marker), vec![E::Literal(number)])
@@ -783,10 +786,7 @@ fn signed_number(expression: &E) -> Option<(char, Literal)> {
         E::Literal(literal) => {
             let unsigned = literal.value().strip_prefix(['+', '-'])?;
             let sign = literal.value().chars().next()?;
-            (
-                sign,
-                Literal::new_typed_literal(unsigned, literal.datatype()),
-            )
+            (sign, literal.with_value(unsigned))
         }
         _ => return None,
     };

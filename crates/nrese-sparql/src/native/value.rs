@@ -543,11 +543,44 @@ pub fn order(a: Option<&Term>, b: Option<&Term>) -> Ordering {
         }
         (Some(Term::BlankNode(x)), Some(Term::BlankNode(y))) => x.as_str().cmp(y.as_str()),
         (Some(Term::NamedNode(x)), Some(Term::NamedNode(y))) => x.as_str().cmp(y.as_str()),
-        (Some(Term::Literal(x)), Some(Term::Literal(y))) => {
-            order_literals(&Value::of_literal(x), x, &Value::of_literal(y), y)
+        // Two texts, compared where they stand: a value would be a copy of each.
+        (Some(Term::Literal(x)), Some(Term::Literal(y)))
+            if [x, y]
+                .iter()
+                .all(|text| text.is_plain() && text.language().is_none()) =>
+        {
+            x.value().cmp(y.value())
         }
+        (Some(Term::Literal(x)), Some(Term::Literal(y))) if x == y => Ordering::Equal,
+        (Some(Term::Literal(x)), Some(Term::Literal(y))) => order_numbers(x, y)
+            .unwrap_or_else(|| order_literals(&Value::of_literal(x), x, &Value::of_literal(y), y)),
         _ => rank(a).cmp(&rank(b)),
     }
+}
+
+/// [`order_literals`] of two numbers, dates or times of one datatype that differ in value, read
+/// without a [`Value`] of each. `None` for any other two, NaN and a text that is none of its
+/// datatype among them.
+fn order_numbers(x: &Literal, y: &Literal) -> Option<Ordering> {
+    fn read<T: FromStr>(x: &Literal, y: &Literal) -> Option<(T, T)> {
+        let alike = x.datatype() == y.datatype();
+        alike.then(|| Some((x.value().parse().ok()?, y.value().parse().ok()?)))?
+    }
+    let order = match x.datatype().as_str().strip_prefix(xsd::NAMESPACE)? {
+        "double" => read::<Double>(x, y).and_then(|(x, y)| x.partial_cmp(&y)),
+        "decimal" => read::<Decimal>(x, y).map(|(x, y)| x.cmp(&y)),
+        "integer" => read::<Integer>(x, y).map(|(x, y)| x.cmp(&y)),
+        "date" => read::<Date>(x, y).map(|(x, y)| utc(x, y, Date::or_timezone)),
+        "dateTime" => read::<DateTime>(x, y).map(|(x, y)| utc(x, y, DateTime::or_timezone)),
+        "time" => read::<Time>(x, y).map(|(x, y)| utc(x, y, Time::or_timezone)),
+        "gYear" => read::<GYear>(x, y).map(|(x, y)| utc(x, y, GYear::or_timezone)),
+        "gYearMonth" => read::<GYearMonth>(x, y).map(|(x, y)| utc(x, y, GYearMonth::or_timezone)),
+        "gMonth" => read::<GMonth>(x, y).map(|(x, y)| utc(x, y, GMonth::or_timezone)),
+        "gMonthDay" => read::<GMonthDay>(x, y).map(|(x, y)| utc(x, y, GMonthDay::or_timezone)),
+        "gDay" => read::<GDay>(x, y).map(|(x, y)| utc(x, y, GDay::or_timezone)),
+        _ => None,
+    };
+    order.filter(|order| order.is_ne())
 }
 
 /// [`order`] of equal inline integers is by datatype IRI: each datatype's rank among the
@@ -603,11 +636,12 @@ pub(crate) fn inline_integer_rank(id: TermId) -> Option<u64> {
     order_key(id).map(|key| key & 15)
 }
 
-/// Over a column's ids (`UNDEF` aside), in one pass over their raw bits: `None` unless each
-/// is an inline integer; then whether they hold several datatypes, as [`inline_integer_rank`]
-/// tells them apart, and whether one has no order key. Each id's datatype is its kind's tag
-/// above a derived integer's code (0 for `xsd:integer`), with every code no datatype has as
-/// one; it stops within 64 ids of one that isn't an inline integer.
+/// Over a column's ids (`UNDEF` aside): `None` unless each is an inline integer; then whether they
+/// hold several datatypes, as [`inline_integer_rank`] tells them apart, and whether one has no
+/// order key. Each id's datatype is its kind's tag above a derived integer's code (0 for
+/// `xsd:integer`), with every code no datatype has as one. Up to the first id of another datatype
+/// than the first's, only that is asked; from there on it stops within 64 ids of one that isn't
+/// an inline integer.
 pub(crate) fn inline_integer_datatypes(ids: &[u64]) -> Option<(bool, bool)> {
     const DERIVED: u64 = TermKind::DerivedInteger as u64;
     const INTEGER: u64 = (TermKind::Integer as u64) << CODE_BITS;
@@ -617,12 +651,20 @@ pub(crate) fn inline_integer_datatypes(ids: &[u64]) -> Option<(bool, bool)> {
         let code = (raw & ((1 << CODE_BITS) - 1)).min(DERIVED_RANK.len() as u64);
         (tag << CODE_BITS) | (code * u64::from(tag == DERIVED))
     };
-    let Some(first) = ids.iter().find(|&&raw| raw != UNDEF) else {
+    let Some(&first) = ids.iter().find(|&&raw| raw != UNDEF) else {
         return Some((false, false));
     };
-    let first = datatype(*first);
-    let (mut several, mut keyless) = (false, false);
-    for chunk in ids.chunks(64) {
+    let derived = first >> PAYLOAD_BITS == DERIVED;
+    if !derived && datatype(first) != INTEGER {
+        return None;
+    }
+    let code = u64::from(derived) * ((1 << CODE_BITS) - 1);
+    let as_first = |raw: u64| (raw ^ first) & (u64::MAX << PAYLOAD_BITS | code) == 0;
+    let same = ids.iter().take_while(|&&raw| as_first(raw) || raw == UNDEF);
+    let rest = &ids[same.count()..];
+    let first = datatype(first);
+    let (mut several, mut keyless) = (false, first == KEYLESS);
+    for chunk in rest.chunks(64) {
         let mut other = false;
         for &raw in chunk {
             let (bound, datatype) = (raw != UNDEF, datatype(raw));
@@ -712,6 +754,7 @@ fn within_kind(a: &Value, b: &Value) -> Ordering {
         (Value::GMonth(x), Value::GMonth(y)) => utc(*x, *y, GMonth::or_timezone),
         (Value::GMonthDay(x), Value::GMonthDay(y)) => utc(*x, *y, GMonthDay::or_timezone),
         (Value::GDay(x), Value::GDay(y)) => utc(*x, *y, GDay::or_timezone),
+        (Value::Integer(x), Value::Integer(y)) => x.cmp(y),
         _ if a.is_numeric() && b.is_numeric() => numeric_key(a).cmp(&numeric_key(b)),
         _ => match (a.duration(), b.duration()) {
             (Some(x), Some(y)) => duration_key(x).cmp(&duration_key(y)),
@@ -790,9 +833,7 @@ pub fn canonical(term: Term) -> Term {
     let Term::Literal(literal) = &term else {
         return term;
     };
-    let datatype = literal.datatype();
-    let canonical =
-        |lexical: String| Literal::new_typed_literal(lexical, datatype.into_owned()).into();
+    let canonical = |lexical: String| literal.with_value(lexical).into();
     match Value::of_literal(literal) {
         // Every integer type becomes xsd:integer.
         Value::Integer(i) => Literal::new_typed_literal(i.to_string(), xsd::INTEGER).into(),
@@ -833,11 +874,8 @@ mod tests {
     use super::*;
 
     fn typed(lexical: &str, datatype: &str) -> Term {
-        Literal::new_typed_literal(
-            lexical,
-            NamedNode::new_unchecked(format!("http://www.w3.org/2001/XMLSchema#{datatype}")),
-        )
-        .into()
+        let iri = NamedNode::new_unchecked(format!("{}{datatype}", xsd::NAMESPACE));
+        Literal::new_typed_literal(lexical, nrese_rdf::Datatype::new(iri).unwrap()).into()
     }
 
     /// An integer-derived literal outside its datatype's range is ill-typed: not a number
@@ -866,6 +904,18 @@ mod tests {
             (" 7", "integer", false),
             ("7 ", "byte", false),
             ("7.0", "integer", false),
+            ("32767", "short", true),
+            ("32768", "short", false),
+            ("-32768", "short", true),
+            ("-32769", "short", false),
+            ("65535", "unsignedShort", true),
+            ("65536", "unsignedShort", false),
+            ("-2147483648", "int", true),
+            ("-2147483649", "int", false),
+            ("0", "nonPositiveInteger", true),
+            ("1", "nonPositiveInteger", false),
+            ("7", "token", false),
+            ("7", "unknownType", false),
         ] {
             let value = Value::of(&typed(lexical, datatype));
             assert_eq!(
@@ -996,8 +1046,14 @@ mod tests {
             typed("0", "integer"),
             typed("INF", "float"),
             typed("1e300", "double"),
+            // Integers of one double value.
             typed("9007199254740993", "integer"),
+            typed("9007199254740992", "integer"),
+            typed("-9007199254740993", "integer"),
+            typed("-9007199254740992", "integer"),
+            typed("9007199254740992.5", "decimal"),
             typed("9007199254740992", "double"),
+            typed("9223372036854775806", "integer"),
             typed("9223372036854775807", "integer"),
             typed("9223372036854775808", "integer"),
             typed("9223372036854775808", "unsignedLong"),
@@ -1019,6 +1075,7 @@ mod tests {
             typed("340282356779733661637539395458142568447", "integer"),
             typed("340282356779733661637539395458142568448", "integer"),
             typed("-340282356779733661637539395458142568448", "integer"),
+            typed("-9223372036854775807", "integer"),
             typed("-9223372036854775808", "integer"),
             typed("-9223372036854775809", "integer"),
             typed("-9223372036854775809", "negativeInteger"),
@@ -1039,16 +1096,68 @@ mod tests {
             typed("2000-01-02T00:00:00+14:00", "dateTime"),
             typed("2000-01-01", "date"),
             typed("2000-01-01Z", "date"),
+            typed("2000-01-01+01:00", "date"),
+            typed("1999-12-31", "date"),
+            typed("2000-13-01", "date"),
+            typed("2000-01-01T11:00:00+01:00", "dateTime"),
+            typed("2000-01-01T10:00:00", "dateTime"),
+            typed("2000-01-01T10:00:00.0Z", "dateTime"),
+            typed("10:00:00", "time"),
+            typed("10:00:00Z", "time"),
+            typed("11:00:00+01:00", "time"),
+            typed("24:00:00", "time"),
+            typed("09:59:59.5", "time"),
+            typed("ten", "time"),
+            typed("2000", "gYear"),
+            typed("2000Z", "gYear"),
+            typed("1999-14:00", "gYear"),
+            typed("-0044", "gYear"),
+            typed("12000", "gYear"),
+            typed("2000-02", "gYearMonth"),
+            typed("2000-02Z", "gYearMonth"),
+            typed("1999-12", "gYearMonth"),
+            typed("--02", "gMonth"),
+            typed("--02Z", "gMonth"),
+            typed("--11", "gMonth"),
+            typed("--02-28", "gMonthDay"),
+            typed("--02-28+14:00", "gMonthDay"),
+            typed("--02-27", "gMonthDay"),
+            typed("---02", "gDay"),
+            typed("---02Z", "gDay"),
+            typed("---11", "gDay"),
             typed("P1M", "duration"),
             typed("P30D", "duration"),
             typed("P31D", "dayTimeDuration"),
             typed("P1Y", "yearMonthDuration"),
             typed("abc", "unknownType"),
+            // Doubles, then decimals: equal values written differently, neighbours, no numbers.
+            typed("1.0", "double"),
+            typed("1.00", "double"),
+            typed("1e0", "double"),
+            typed("1.0000000000000002", "double"),
+            typed("0", "double"),
+            typed("-1", "double"),
+            typed("5e-324", "double"),
+            typed("abc", "double"),
+            typed("1.0", "decimal"),
+            typed("1.00", "decimal"),
+            typed("-0.0", "decimal"),
+            typed("-1", "decimal"),
+            // One double: two values 18 digits tell apart, and two that differ past them, read as one.
+            typed("1.000000000000000001", "decimal"),
+            typed("1.00000000000000000001", "decimal"),
+            typed("0.100000000000000001", "decimal"),
+            typed("9007199254740992.6", "decimal"),
+            typed("1e0", "decimal"),
+            typed(&format!("1{}", "0".repeat(40)), "decimal"),
+            typed(&format!("2{}", "0".repeat(40)), "decimal"),
             Literal::new_simple_literal("15").into(),
             Literal::new_simple_literal("2").into(),
             Literal::new_simple_literal("10").into(),
             Literal::new_language_tagged_literal_unchecked("b", "en").into(),
             Literal::new_language_tagged_literal_unchecked("a", "de").into(),
+            Literal::new_language_tagged_literal_unchecked("c", "de").into(),
+            Literal::new_language_tagged_literal_unchecked("15", "en").into(),
         ];
         terms.push(NamedNode::new_unchecked("http://example.com/x").into());
         terms
@@ -1091,6 +1200,174 @@ mod tests {
             let mut sorted = shuffled.clone();
             sorted.sort_by(|a, b| order(*a, *b));
         }
+    }
+
+    /// The order has a term equal to itself, and to no other; `=` compares values (SPARQL 1.1 §17.3,
+    /// XPath's op:numeric-equal and op:dateTime-equal). So NaN is itself in the order and not by `=`,
+    /// a text that is no date is itself by both, and one moment written in two ways is equal by `=`
+    /// alone.
+    #[test]
+    fn a_term_is_itself_in_the_order_whatever_its_value_equals() {
+        let (nan, one, same) = (
+            typed("NaN", "double"),
+            typed("2000-01-01T10:00:00Z", "dateTime"),
+            typed("2000-01-01T11:00:00+01:00", "dateTime"),
+        );
+        let no_date = typed("2000-13-01", "date");
+        for (a, b, ordering, equal) in [
+            (&nan, &nan, Ordering::Equal, Some(false)),
+            (&no_date, &no_date, Ordering::Equal, Some(true)),
+            (&one, &one, Ordering::Equal, Some(true)),
+            (&one, &same, Ordering::Less, Some(true)),
+        ] {
+            assert_eq!(order(Some(a), Some(b)), ordering, "in order: {a} and {b}");
+            assert_eq!(equals(&Value::of(a), &Value::of(b)), equal, "{a} = {b}");
+        }
+    }
+
+    /// Dates before date-times, each by its moment, one without a timezone as in UTC ([`order`]);
+    /// two of one moment by their canonical forms, then as they are written. What is no date comes
+    /// after them. Written down by hand from XSD 1.1 (a timezone is taken off, 24:00:00 is the next
+    /// day's start, a year may be negative or have more than four digits), so also the first and the
+    /// last of a column (MIN, MAX), in whatever order its rows stand.
+    #[test]
+    fn dates_and_date_times_are_ordered_by_their_moments() {
+        let dates = [
+            "-0044-03-15",
+            "1999-12-31",
+            "2000-01-01+14:00", // 1999-12-31T10:00:00Z
+            "2000-01-01+01:00", // 1999-12-31T23:00:00Z
+            "2000-01-01",
+            "2000-01-01Z",
+            "2000-01-01-14:00", // 2000-01-01T14:00:00Z
+            "2000-01-02",
+            "12000-01-01",
+        ];
+        let date_times = [
+            "-0044-03-15T00:00:00Z",
+            "2000-01-01T12:00:00+14:00", // 1999-12-31T22:00:00Z
+            "1999-12-31T24:00:00",       // 2000-01-01T00:00:00
+            "2000-01-01T00:00:00",
+            "2000-01-01T00:00:00Z",
+            "2000-01-01T10:00:00Z",
+            "2000-01-01T11:00:00+01:00", // 2000-01-01T10:00:00Z
+            "2000-01-01T10:00:00.25Z",
+            "2000-01-01T10:00:00.5",
+            "2000-01-01T12:00:00-14:00", // 2000-01-02T02:00:00Z
+            "12000-01-01T00:00:00Z",
+        ];
+        let dates = dates.map(|text| typed(text, "date"));
+        let date_times = date_times.map(|text| typed(text, "dateTime"));
+        // A type of another namespace is no date, whatever its name ends with: ordered as texts, so
+        // the year 12000 comes first.
+        let other = |text: &str| -> Term {
+            let iri = NamedNode::new_unchecked("http://example.org/other#date");
+            Literal::new_typed_literal(text, nrese_rdf::Datatype::new(iri).unwrap()).into()
+        };
+        let others = ["12000-01-01", "1999-12-31", "2000-01-01"].map(other);
+        let ill_typed = [typed("2000-13-01", "date"), typed("abc", "dateTime")];
+        let none = [&others[..], &ill_typed[..]].concat();
+        let ordered: Vec<&Term> = dates.iter().chain(&date_times).chain(&none).collect();
+        for (i, a) in ordered.iter().enumerate() {
+            for (j, b) in ordered.iter().enumerate() {
+                assert_eq!(order(Some(a), Some(b)), i.cmp(&j), "{a} and {b}");
+            }
+        }
+        let snapshot = nrese_engine::Engine::new(nrese_engine::EngineConfig::default())
+            .unwrap()
+            .snapshot();
+        let both = [&dates[..], &date_times[..]].concat();
+        let all = [&both[..], &none[..]].concat();
+        for column in [
+            &dates[..],
+            &date_times[..],
+            &both[..],
+            &others[..],
+            &all[..],
+        ] {
+            // Every other one from the front, then the rest from the back.
+            let (even, odd): (Vec<_>, Vec<_>) = (0..column.len()).partition(|i| i % 2 == 0);
+            let mixed = even.into_iter().chain(odd.into_iter().rev());
+            let rows: String = mixed.map(|i| format!("{} ", column[i])).collect();
+            let answer = |text: &str| -> Vec<Term> {
+                let query = format!("SELECT {text} {{ VALUES ?d {{ {rows} }} }}");
+                let (query, order) = match text {
+                    "?d" => (
+                        format!("{query} ORDER BY (IF(BOUND(?d), ?d, 0))"),
+                        "ORDER BY",
+                    ),
+                    _ => (query, "MIN, MAX"),
+                };
+                let query = nrese_sparql_syntax::SparqlParser::new().parse_query(&query);
+                let query = query.unwrap_or_else(|e| panic!("{order}: {e}"));
+                let options = crate::QueryOptions::default();
+                match crate::evaluate_query(&snapshot, &query, &options).unwrap() {
+                    crate::QueryResults::Solutions(found) => found
+                        .flat_map(|row| {
+                            let row = row.unwrap();
+                            row.iter().map(|(_, term)| term.clone()).collect::<Vec<_>>()
+                        })
+                        .collect(),
+                    _ => panic!("a SELECT"),
+                }
+            };
+            assert_eq!(answer("?d"), column, "ORDER BY");
+            let ends = [column[0].clone(), column[column.len() - 1].clone()];
+            assert_eq!(answer("(MIN(?d) AS ?a) (MAX(?d) AS ?b)"), ends);
+        }
+    }
+
+    /// What [`inline_integer_datatypes`] tells of a column doesn't depend on where in it one
+    /// other id stands: whether it holds several datatypes, one that no datatype has, or an id
+    /// that is no inline integer. An unbound value is none of these.
+    #[test]
+    fn a_column_tells_its_datatypes_wherever_one_stands() {
+        use nrese_engine::{Engine, EngineConfig};
+        let snapshot = Engine::new(EngineConfig::default()).unwrap().snapshot();
+        let id = |lexical: &str, datatype: &str| {
+            let term = typed(lexical, datatype);
+            snapshot.lookup(term.as_ref()).unwrap().raw()
+        };
+        let (integer, byte) = (id("5", "integer"), id("5", "byte"));
+        let reserved = (byte & !15) | 12;
+        for (filled, other, expected) in [
+            (integer, integer, Some((false, false))),
+            (integer, UNDEF, Some((false, false))),
+            (integer, byte, Some((true, false))),
+            (integer, id("5", "unsignedShort"), Some((true, false))),
+            (integer, reserved, Some((true, true))),
+            (integer, id("true", "boolean"), None),
+            (byte, byte, Some((false, false))),
+            (byte, UNDEF, Some((false, false))),
+            (byte, integer, Some((true, false))),
+            (byte, id("5", "unsignedShort"), Some((true, false))),
+            (UNDEF, integer, Some((false, false))),
+            (UNDEF, byte, Some((false, false))),
+            (reserved, reserved, Some((false, true))),
+        ] {
+            for place in [0, 1, 63, 64, 65, 128, 129] {
+                let mut ids = [filled; 130];
+                ids[place] = other;
+                let told = inline_integer_datatypes(&ids);
+                assert_eq!(told, expected, "{filled:x} with {other:x} at {place}");
+            }
+        }
+        // Two others, the second far behind the first.
+        for (last, expected) in [
+            (id("true", "boolean"), None),
+            (reserved, Some((true, true))),
+            (integer, Some((true, false))),
+        ] {
+            let mut ids = [integer; 200];
+            (ids[1], ids[129]) = (byte, last);
+            assert_eq!(inline_integer_datatypes(&ids), expected, "{last:x} at 129");
+        }
+        for none in [&[][..], &[UNDEF; 130]] {
+            assert_eq!(inline_integer_datatypes(none), Some((false, false)));
+        }
+        // Two codes that no datatype has are one datatype.
+        let two = [reserved, reserved + 1];
+        assert_eq!(inline_integer_datatypes(&two), Some((false, true)));
     }
 
     /// [`order_key`] on canonical inline integers: each of the 13 datatypes at the bounds of

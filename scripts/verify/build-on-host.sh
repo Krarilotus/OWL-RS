@@ -20,7 +20,7 @@
 #
 # The contract's one sweep, under the lock after every build or reuse: entries bin-* unused for 7
 # days and target-* and py-* unused for 14 go, by each entry's .last-used (written by whoever builds in or
-# uses it). Nothing goes for the budget (NRESE_HOST_CACHE_GB, 100: two lanes of gates, each target within
+# uses it). Nothing goes for the budget (NRESE_HOST_CACHE_GB, 140: three lanes of gates, each target within
 # 40), which build.json only compares: a gate's target may only be idle while this holds its lane's lock,
 # and a tool may be in use without it; never this commit's binary, never wt (but its wt/target, a gate
 # tree's Miri build, by its age), bin, rustup or cargo. Exact
@@ -151,7 +151,7 @@ date +%s > "$bin/.last-used"
 kill "$sampler" 2> /dev/null || true
 
 VERIFY_SHA=$sha VERIFY_BIN=$bin VERIFY_CACHE=$cache VERIFY_BUILT=$built \
-  VERIFY_SECONDS=$(($(date +%s) - start)) VERIFY_CACHE_GB=${NRESE_HOST_CACHE_GB:-100} VERIFY_MIGRATED=$migrated \
+  VERIFY_SECONDS=$(($(date +%s) - start)) VERIFY_CACHE_GB=${NRESE_HOST_CACHE_GB:-140} VERIFY_MIGRATED=$migrated \
   VERIFY_RUSTC=$(rustc -vV | tr '\n' ';') VERIFY_HOST=$(hostname) VERIFY_CGROUP=$cgroup \
   VERIFY_PYTHON=$(python3 -c 'import sys; print(sys.version.split()[0])' 2>&1 || echo none) python3 - "$out" << 'EOF'
 import glob, json, os, shutil, sys, time

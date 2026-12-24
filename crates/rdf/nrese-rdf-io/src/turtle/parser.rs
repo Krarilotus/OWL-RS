@@ -24,8 +24,8 @@ use std::io::{self, Read};
 
 use nrese_rdf::vocab::{rdf, xsd};
 use nrese_rdf::{
-    BaseDirection, BlankNodeRef, GraphNameRef, Iri, LiteralRef, NamedNodeRef, NamedOrBlankNodeRef,
-    QuadRef, TermRef, TripleRef,
+    BaseDirection, BlankNodeRef, DatatypeRef, GraphNameRef, Iri, LiteralRef, NamedNodeRef,
+    NamedOrBlankNodeRef, QuadRef, TermRef, TripleRef,
 };
 
 use super::lexer::{
@@ -36,6 +36,7 @@ use crate::blank::BlankNodes;
 use crate::error::{
     MAX_STATEMENT_TEXT, RdfParseError, RdfSyntaxError, SkippedStatement, TextPosition,
 };
+use crate::repair::{LanguageStrings, UNTAGGED, read_datatype};
 use crate::text::{NOT_IN_IRI, decode_iri, decode_string};
 
 mod n3;
@@ -47,6 +48,7 @@ pub(crate) struct TurtleSettings {
     pub(crate) base: Option<Iri<String>>,
     pub(crate) blank_nodes: BlankNodes,
     pub(crate) unchecked: bool,
+    pub(crate) language_strings: LanguageStrings,
     pub(crate) max_depth: usize,
     /// Notation3 rather than Turtle or TriG.
     pub(crate) n3: bool,
@@ -296,7 +298,7 @@ enum Lit {
     Language(Span),
     DirectionalLanguage(Span, BaseDirection),
     Typed(Span),
-    TypedStatic(NamedNodeRef<'static>),
+    TypedStatic(DatatypeRef<'static>),
 }
 
 #[derive(Clone, Copy)]
@@ -461,6 +463,18 @@ impl<'a, R: Read> TurtleParser<'a, R> {
             triple_terms: Vec::new(),
             owned_triple_terms: Vec::new(),
         }
+    }
+
+    pub(crate) fn reader(&self) -> Option<&R> {
+        match &self.input.source {
+            Source::Slice(_) => None,
+            Source::Reader { reader, .. } => Some(reader),
+        }
+    }
+
+    /// The byte reached: past the current statement.
+    pub(crate) fn offset(&self) -> u64 {
+        self.input.here().offset
     }
 
     /// The next quad, borrowed until the next call; `None` at the end.
@@ -750,8 +764,7 @@ impl<'a, R: Read> TurtleParser<'a, R> {
     /// for a string still open there, whatever follows its quote (the document ends inside
     /// it: skipping only the quote would read the string's text as statements); when the
     /// string's end can't be read (the error then held); or when it isn't within
-    /// [`MAX_STATEMENT_TEXT`] bytes: a statement the quarantine couldn't keep, and the search
-    /// would hold the rest of the document.
+    /// [`MAX_STATEMENT_TEXT`] bytes: the search would hold the rest of the document.
     fn skip_malformed(&mut self) -> bool {
         loop {
             let data = &self.input.data()[self.input.position..];
@@ -818,11 +831,10 @@ impl<'a, R: Read> TurtleParser<'a, R> {
                         )
                         .into()
                     }
-                    Lit::Typed(datatype) => LiteralRef::new_typed_literal(
-                        text(value),
-                        NamedNodeRef::new_unchecked(text(datatype)),
-                    )
-                    .into(),
+                    Lit::Typed(datatype) => {
+                        LiteralRef::new_typed_literal(text(value), read_datatype(text(datatype)))
+                            .into()
+                    }
                     Lit::TypedStatic(datatype) => {
                         LiteralRef::new_typed_literal(text(value), datatype).into()
                     }
@@ -1746,11 +1758,8 @@ impl<'a, R: Read> TurtleParser<'a, R> {
                     let datatype = self.take()?;
                     let span = self.iri(&datatype)?;
                     let iri = &self.arena[span.start as usize..span.end as usize];
-                    if crate::ntriples::is_language_string(iri) {
-                        return Err(self.error(
-                            datatype.start,
-                            "a language-string datatype without a language tag",
-                        ));
+                    if self.settings.language_strings.check(iri).is_err() {
+                        return Err(self.error(datatype.start, UNTAGGED).untagged());
                     }
                     Lit::Typed(span)
                 }

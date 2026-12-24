@@ -135,11 +135,17 @@ fn all_patterns() -> Vec<QuadPattern> {
     patterns
 }
 
-/// `plan`'s quads as a column scan of every component gives them; `None` where it can't answer.
-fn by_column(version: &IndexVersion, plan: &AccessPlan) -> Option<Vec<EncodedQuad>> {
-    let scan = version.column_scan(plan, &[0, 1, 2, 3])?;
+/// The quads `rows` of `plan`'s as a column scan of every component gives them; `None` where it
+/// can't answer.
+fn by_column(
+    version: &IndexVersion,
+    plan: &AccessPlan,
+    rows: std::ops::Range<usize>,
+) -> Option<Vec<EncodedQuad>> {
+    let mut scan = version.column_scan(plan, &[0, 1, 2, 3])?;
+    scan.narrow(rows);
     let mut columns = vec![Vec::new(); 4];
-    scan.decode(&mut columns, nrese_exec::NEVER_CANCELLED)
+    scan.decode(0, &mut columns, nrese_exec::NEVER_CANCELLED)
         .expect("never stopped");
     let lengths = columns.iter().map(Vec::len);
     assert!(lengths.eq([scan.rows(); 4]), "other rows than announced");
@@ -185,10 +191,29 @@ fn assert_matches_model(version: &IndexVersion, model: &BTreeSet<EncodedQuad>, c
             let mut sorted = expected.clone();
             sorted.sort_by_key(|q| permutation.to_key(q));
             assert_eq!(got, sorted, "{context}: {pattern:?} in {permutation:?}");
-            if let Some(columns) = by_column(version, &plan) {
+            if let Some(columns) = by_column(version, &plan, 0..usize::MAX) {
                 assert_eq!(
                     columns, sorted,
                     "{context}: columns of {pattern:?} in {permutation:?}"
+                );
+                // Read in stages, each behind the last until one is empty, they are the same.
+                let (most, mut staged) = (1 + sorted.len() / 3, Vec::new());
+                loop {
+                    let next = staged.len()..staged.len() + most;
+                    let stage = by_column(version, &plan, next).expect("a part of a column scan");
+                    assert!(
+                        stage.len() <= most,
+                        "{context}: a stage of {} rows",
+                        stage.len()
+                    );
+                    if stage.is_empty() {
+                        break;
+                    }
+                    staged.extend(stage);
+                }
+                assert_eq!(
+                    staged, sorted,
+                    "{context}: stages of {pattern:?} in {permutation:?}"
                 );
             }
             assert_eq!(
@@ -269,7 +294,7 @@ fn a_range_one_run_alone_holds_is_read_by_column() {
                         let Some(plan) = plan else { continue };
                         let merged: Vec<_> = version.scan_plan(&plan).collect();
                         assert_eq!(
-                            by_column(&version, &plan),
+                            by_column(&version, &plan, 0..usize::MAX),
                             one.then_some(merged),
                             "{layout:?} seed {seed} step {step}: {pattern:?} in {permutation:?}"
                         );
