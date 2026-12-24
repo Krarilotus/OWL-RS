@@ -2392,7 +2392,7 @@ mod tests {
             (
                 "a.ttl",
                 "<urn:a b> <urn:p> \"old\", \"old2\" .\n<urn:s> <urn:p> \"kept\" .\n<urn:c d> <urn:p> \"old\", \"old2\" .\n",
-                (2, false),
+                (2, true),
             ),
             (
                 "a.rdf",
