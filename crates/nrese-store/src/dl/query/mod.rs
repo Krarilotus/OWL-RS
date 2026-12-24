@@ -1111,7 +1111,7 @@ pub(crate) fn certify(
 /// `ask(snapshot)`, a question about all a reader reads: for a reader of every graph (no
 /// `access`) worked out once a version, in its publication's `slot`; one of some graphs, whose
 /// answer is theirs alone, asks each time.
-pub(crate) fn of_the_version<T: Clone>(
+fn of_the_version<T: Clone>(
     snapshot: &Snapshot,
     access: Option<&nrese_sparql::GraphAccess>,
     slot: fn(&crate::service::PublicationBasis) -> &crate::service::Kept<T>,
@@ -1675,21 +1675,24 @@ pub(crate) fn key_without_property(
     snapshot: &Snapshot,
     access: Option<&nrese_sparql::GraphAccess>,
 ) -> Option<String> {
-    let id = |iri: &str| snapshot.lookup(NamedNodeRef::new_unchecked(iri).into());
-    let nil = id("http://www.w3.org/1999/02/22-rdf-syntax-ns#nil")?;
-    let key = id("http://www.w3.org/2002/07/owl#hasKey")?;
-    let model = access.map_or(ReadModel::Materialised, |_| ReadModel::Asserted);
-    let class = (snapshot.quads_for_pattern_in(model, &any_graph(None, Some(key), Some(nil))))
-        .filter(|q| access.is_none_or(|a| a.patterns.allows_id(snapshot, q.graph)))
-        .map(|q| match snapshot.decode(q.subject) {
-            Some(class @ Term::NamedNode(_)) => class.to_string(),
-            // A label would differ from load to load; it sorts after every `<iri>`.
-            _ => "an unnamed class".to_owned(),
-        })
-        .min()?;
-    Some(format!(
-        "the data holds a key without a property: {class}; OWL 2 has no such key"
-    ))
+    let told = |snapshot: &Snapshot| {
+        let id = |iri: &str| snapshot.lookup(NamedNodeRef::new_unchecked(iri).into());
+        let nil = id("http://www.w3.org/1999/02/22-rdf-syntax-ns#nil")?;
+        let key = id("http://www.w3.org/2002/07/owl#hasKey")?;
+        let model = access.map_or(ReadModel::Materialised, |_| ReadModel::Asserted);
+        let class = (snapshot.quads_for_pattern_in(model, &any_graph(None, Some(key), Some(nil))))
+            .filter(|q| access.is_none_or(|a| a.patterns.allows_id(snapshot, q.graph)))
+            .map(|q| match snapshot.decode(q.subject) {
+                Some(class @ Term::NamedNode(_)) => class.to_string(),
+                // A label would differ from load to load; it sorts after every `<iri>`.
+                _ => "an unnamed class".to_owned(),
+            })
+            .min()?;
+        Some(format!(
+            "the data holds a key without a property: {class}; OWL 2 has no such key"
+        ))
+    };
+    of_the_version(snapshot, access, |kept| &kept.key_without_property, told)
 }
 
 /// The first ontology an asserted `owl:imports` names that the statements a read reasons over

@@ -2996,18 +2996,11 @@ impl StoreService {
             ),
         };
         status.incomplete("rules", reason);
-        if status.regime == Some(nrese_sparql::Regime::Owl2Rl) {
-            use crate::dl::query::{key_without_property, of_the_version};
-            let access = prepared.access().map(|a| &**a);
-            let ask = |snapshot: &Snapshot| key_without_property(snapshot, access);
-            if let Some(key) = of_the_version(
-                at.snapshot(),
-                access,
-                |kept| &kept.key_without_property,
-                ask,
-            ) {
-                status.incomplete("rules", key);
-            }
+        let access = prepared.access().map(|a| &**a);
+        if status.regime == Some(nrese_sparql::Regime::Owl2Rl)
+            && let Some(key) = crate::dl::query::key_without_property(at.snapshot(), access)
+        {
+            status.incomplete("rules", key);
         }
         certify_closure(
             &mut status,
