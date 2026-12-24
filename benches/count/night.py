@@ -59,7 +59,9 @@ def listed(crates: str = "all") -> dict[str, dict]:
         return rows
     asked = set(crates.split(","))
     if missing := asked - {crate for row in rows.values() for crate in row["crates"]}:
-        raise ValueError(f"no row covers {', '.join(sorted(missing))}: leave it out, and say so beside the table")
+        full = [f"nrese-{crate}" for crate in sorted(missing) if any(f"nrese-{crate}" in row["crates"] for row in rows.values())]
+        hint = f"the name is {', '.join(full)}" if full else "leave it out, and say so beside the table"
+        raise ValueError(f"no row covers {', '.join(sorted(missing))}: {hint}")
     planted = {x for name, row in rows.items() if "planted" in row for x in (name, row["planted"])}
     return {name: row for name, row in rows.items() if name in planted or asked & set(row["crates"])}
 
@@ -303,16 +305,15 @@ def stands_for(rows: dict, tool: str) -> str:
 
 
 def earlier(files: list[str], pair: str) -> tuple[list[dict], list[str]]:
-    """The tables of FILES that PAIR can be held against, and why each of the others can't."""
+    """The tables of FILES that PAIR can be held against, and why each of the others can't. ValueError for a file that is no table."""
     tables, left, (release, _, head) = [], [], pair.partition(" to ")
     for file in files:
         try:
             table = json.loads(Path(file).read_text(encoding="utf-8"))
             then, _, counted = table["pair"].partition(" to ")
             name, _, _, _ = (table[x] for x in ("job", "lab", "crates", "rows"))
-        except (OSError, ValueError, KeyError, TypeError):
-            left.append(f"{Path(file).name} isn't a table")
-            continue
+        except (OSError, ValueError, KeyError, TypeError) as why:
+            raise ValueError(f"{file} isn't a table that --json left: {why!r}") from why
         if then != release or not counted:
             left.append(f"{name} is against another release")
         elif git("merge-base", "--is-ancestor", counted, head) is None:
@@ -434,14 +435,18 @@ def main(argv: list[str]) -> int:
                 return 2
         case ["run", crates, work, out]:
             job(crates, Path(work), Path(out))
-        case ["report", job_id, *form] if (tables := form[form[:1] == ["--json"]:])[:1] in ([], ["--best"]) and len(tables) != 1:
+        case ["report", job_id, *form] if (tables := [x for x in form if x != "--json"])[:1] in ([], ["--best"]) and len(tables) != 1:
             try:
                 given = json.load(sys.stdin)
             except (OSError, ValueError):
                 given = None
             sys.stdout.reconfigure(encoding="utf-8")  # an error's text may hold anything
-            said = night(job_id, given, tables[1:])
-            sys.stdout.write(json.dumps(said, indent=1) + "\n" if form[:1] == ["--json"] else table(said))
+            try:
+                said = night(job_id, given, tables[1:])
+            except ValueError as why:
+                print(f"count: {why}", file=sys.stderr)
+                return 2
+            sys.stdout.write(json.dumps(said, indent=1) + "\n" if "--json" in form else table(said))
         case _:
             print(__doc__, file=sys.stderr)
             return 2

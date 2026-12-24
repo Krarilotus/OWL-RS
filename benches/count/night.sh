@@ -17,6 +17,14 @@ fleet_ready || exit 2
 
 if [ "${1:-}" = report ] && [ $# -ge 2 ]; then
   job=$2 root=$PWD; shift 2
+  state=$(fleet_job_now "$job")
+  case $state in
+    done | failed | cancelled | blocked | never | lost) ;;
+    # What the fleet says itself: it knows no such job, or can't answer.
+    "" | unknown) said=$(timeout --kill-after=10 30 "$fleet_bin" status "$job" 2>&1 | tr -d '\r' | head -1)
+                  echo "count: ${said:-the fleet gives no answer}" >&2; exit 4 ;;
+    *) echo "count: $job hasn't ended: it is $state" >&2; exit 3 ;;
+  esac
   # The fleet exits 1 with its answer on stdout where the job failed, and the report says so. A TABLE is the caller's path.
   timeout --kill-after=10 300 "$fleet_bin" results "$job" --json 2> /dev/null \
     | (cd "$from" && python "$root/benches/count/night.py" report "$job" "$@")
@@ -39,6 +47,8 @@ tool=$(git rev-parse HEAD) && head=$(git rev-parse -q --verify "$head^{commit}")
 for side in "$before" "$head"; do
   git merge-base --is-ancestor "$side" "$tool" || { echo "count: ${side:0:9} isn't in this checkout's history" >&2; exit 2; }
 done
+changed=$(git status --porcelain --untracked-files=no | wc -l)
+[ "$changed" -eq 0 ] || echo "count: $((changed)) changed files here aren't committed and aren't counted: what is counted is ${head:0:9}" >&2
 IFS=', ' read -ra hosts <<< "${COUNT_HOST:-$(python -I benches/suite/suitekit/hosts.py fleet night 2> /dev/null | tr -d '\r')}"
 [ "${#hosts[@]}" -gt 0 ] || { echo "count: no host: set COUNT_HOST or the overlay's [fleet] night" >&2; exit 2; }
 listed=$(for host in "${hosts[@]}"; do q "$host"; echo -n ', '; done)
@@ -67,3 +77,4 @@ trap 'rm -f "$job"' EXIT
   echo "source = { git = $(q "$(fleet_repo)"), rev = $(q "$tool") }"; } > "$job"
 fleet_submit "$job" || { echo "count: the fleet refused the job"; exit 1; }
 echo "$fleet_id"
+echo "count: its table, once it has ended: bash $0 report $fleet_id" >&2
