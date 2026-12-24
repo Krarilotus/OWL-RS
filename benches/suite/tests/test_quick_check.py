@@ -80,7 +80,8 @@ class QuickOnTheFleet(fixture.Repo):
         self.fleet("done", self.tree(tip), ["a.txt"], tier="quick")
         done = self.quick(NRESE_PUSH_REF="refs/heads/refactor/engine-v2", NRESE_GATE_START_S="",
                           NRESE_GATE_CORES="8", NRESE_GATE_RAM_GB="12")
-        self.assertIn("a start within 86400 s, a verdict within 90000 s", done.stderr, "SPEC quick-job")
+        self.assertIn("a start within 86400 s, a verdict within 93600 s", done.stderr, "SPEC quick-job")
+        self.assertIn("NRESE_GATE_CORES and NRESE_GATE_RAM_GB don't change it", done.stderr, "SPEC quick-job: the caller isn't told")
         # A head without the line as it stands is told that this isn't the check to file it with.
         self.git(self.repo, "update-ref", "refs/remotes/origin/refactor/engine-v2",
                  self.git(self.repo, "commit-tree", f"{self.base}^{{tree}}", "-p", self.base, "-m", "the line"))
@@ -89,7 +90,7 @@ class QuickOnTheFleet(fixture.Repo):
         job = (self.fake / "job-0.toml").read_text()
         got = {line for line in job.splitlines() if line.startswith(("kind", "est_min", "step_deadline_min",
                                                                       "start_deadline_min", "priority_class", "cores", "ram_gb"))}
-        self.assertEqual(got, {'kind = "owlrs.gate"', "est_min = 25", "start_deadline_min = 1475", "cores = 4", "ram_gb = 8"},
+        self.assertEqual(got, {'kind = "owlrs.gate"', "est_min = 25", "start_deadline_min = 1535", "cores = 4", "ram_gb = 8"},
                          "SPEC quick-job")
 
     def test_a_pass_is_its_tiers_by_tree_and_never_opens_a_push(self):
