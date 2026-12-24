@@ -551,28 +551,34 @@ pub fn order(a: Option<&Term>, b: Option<&Term>) -> Ordering {
         {
             x.value().cmp(y.value())
         }
+        (Some(Term::Literal(x)), Some(Term::Literal(y))) if x == y => Ordering::Equal,
         (Some(Term::Literal(x)), Some(Term::Literal(y))) => order_numbers(x, y)
             .unwrap_or_else(|| order_literals(&Value::of_literal(x), x, &Value::of_literal(y), y)),
         _ => rank(a).cmp(&rank(b)),
     }
 }
 
-/// [`order_literals`] of two doubles, decimals or integers that differ in value, read without a
-/// [`Value`] of each. `None` for any other two, NaN and a text that is no such number among them.
+/// [`order_literals`] of two numbers, dates or times of one datatype that differ in value, read
+/// without a [`Value`] of each. `None` for any other two, NaN and a text that is none of its
+/// datatype among them.
 fn order_numbers(x: &Literal, y: &Literal) -> Option<Ordering> {
     fn read<T: FromStr>(x: &Literal, y: &Literal) -> Option<(T, T)> {
         let alike = x.datatype() == y.datatype();
         alike.then(|| Some((x.value().parse().ok()?, y.value().parse().ok()?)))?
     }
-    let datatype = x.datatype();
-    let order = if datatype == xsd::DOUBLE {
-        read::<Double>(x, y).and_then(|(x, y)| x.partial_cmp(&y))
-    } else if datatype == xsd::DECIMAL {
-        read::<Decimal>(x, y).map(|(x, y)| x.cmp(&y))
-    } else if datatype == xsd::INTEGER {
-        read::<Integer>(x, y).map(|(x, y)| x.cmp(&y))
-    } else {
-        None
+    let order = match x.datatype().as_str().strip_prefix(xsd::NAMESPACE)? {
+        "double" => read::<Double>(x, y).and_then(|(x, y)| x.partial_cmp(&y)),
+        "decimal" => read::<Decimal>(x, y).map(|(x, y)| x.cmp(&y)),
+        "integer" => read::<Integer>(x, y).map(|(x, y)| x.cmp(&y)),
+        "date" => read::<Date>(x, y).map(|(x, y)| utc(x, y, Date::or_timezone)),
+        "dateTime" => read::<DateTime>(x, y).map(|(x, y)| utc(x, y, DateTime::or_timezone)),
+        "time" => read::<Time>(x, y).map(|(x, y)| utc(x, y, Time::or_timezone)),
+        "gYear" => read::<GYear>(x, y).map(|(x, y)| utc(x, y, GYear::or_timezone)),
+        "gYearMonth" => read::<GYearMonth>(x, y).map(|(x, y)| utc(x, y, GYearMonth::or_timezone)),
+        "gMonth" => read::<GMonth>(x, y).map(|(x, y)| utc(x, y, GMonth::or_timezone)),
+        "gMonthDay" => read::<GMonthDay>(x, y).map(|(x, y)| utc(x, y, GMonthDay::or_timezone)),
+        "gDay" => read::<GDay>(x, y).map(|(x, y)| utc(x, y, GDay::or_timezone)),
+        _ => None,
     };
     order.filter(|order| order.is_ne())
 }
@@ -1090,6 +1096,35 @@ mod tests {
             typed("2000-01-02T00:00:00+14:00", "dateTime"),
             typed("2000-01-01", "date"),
             typed("2000-01-01Z", "date"),
+            typed("2000-01-01+01:00", "date"),
+            typed("1999-12-31", "date"),
+            typed("2000-13-01", "date"),
+            typed("2000-01-01T11:00:00+01:00", "dateTime"),
+            typed("2000-01-01T10:00:00", "dateTime"),
+            typed("2000-01-01T10:00:00.0Z", "dateTime"),
+            typed("10:00:00", "time"),
+            typed("10:00:00Z", "time"),
+            typed("11:00:00+01:00", "time"),
+            typed("24:00:00", "time"),
+            typed("09:59:59.5", "time"),
+            typed("ten", "time"),
+            typed("2000", "gYear"),
+            typed("2000Z", "gYear"),
+            typed("1999-14:00", "gYear"),
+            typed("-0044", "gYear"),
+            typed("12000", "gYear"),
+            typed("2000-02", "gYearMonth"),
+            typed("2000-02Z", "gYearMonth"),
+            typed("1999-12", "gYearMonth"),
+            typed("--02", "gMonth"),
+            typed("--02Z", "gMonth"),
+            typed("--11", "gMonth"),
+            typed("--02-28", "gMonthDay"),
+            typed("--02-28+14:00", "gMonthDay"),
+            typed("--02-27", "gMonthDay"),
+            typed("---02", "gDay"),
+            typed("---02Z", "gDay"),
+            typed("---11", "gDay"),
             typed("P1M", "duration"),
             typed("P30D", "duration"),
             typed("P31D", "dayTimeDuration"),
@@ -1164,6 +1199,121 @@ mod tests {
             shuffled.swap(round % n, (round * 13) % n);
             let mut sorted = shuffled.clone();
             sorted.sort_by(|a, b| order(*a, *b));
+        }
+    }
+
+    /// The order has a term equal to itself, and to no other; `=` compares values (SPARQL 1.1 §17.3,
+    /// XPath's op:numeric-equal and op:dateTime-equal). So NaN is itself in the order and not by `=`,
+    /// a text that is no date is itself by both, and one moment written in two ways is equal by `=`
+    /// alone.
+    #[test]
+    fn a_term_is_itself_in_the_order_whatever_its_value_equals() {
+        let (nan, one, same) = (
+            typed("NaN", "double"),
+            typed("2000-01-01T10:00:00Z", "dateTime"),
+            typed("2000-01-01T11:00:00+01:00", "dateTime"),
+        );
+        let no_date = typed("2000-13-01", "date");
+        for (a, b, ordering, equal) in [
+            (&nan, &nan, Ordering::Equal, Some(false)),
+            (&no_date, &no_date, Ordering::Equal, Some(true)),
+            (&one, &one, Ordering::Equal, Some(true)),
+            (&one, &same, Ordering::Less, Some(true)),
+        ] {
+            assert_eq!(order(Some(a), Some(b)), ordering, "in order: {a} and {b}");
+            assert_eq!(equals(&Value::of(a), &Value::of(b)), equal, "{a} = {b}");
+        }
+    }
+
+    /// Dates before date-times, each by its moment, one without a timezone as in UTC ([`order`]);
+    /// two of one moment by their canonical forms, then as they are written. What is no date comes
+    /// after them. Written down by hand from XSD 1.1 (a timezone is taken off, 24:00:00 is the next
+    /// day's start, a year may be negative or have more than four digits), so also the first and the
+    /// last of a column (MIN, MAX), in whatever order its rows stand.
+    #[test]
+    fn dates_and_date_times_are_ordered_by_their_moments() {
+        let dates = [
+            "-0044-03-15",
+            "1999-12-31",
+            "2000-01-01+14:00", // 1999-12-31T10:00:00Z
+            "2000-01-01+01:00", // 1999-12-31T23:00:00Z
+            "2000-01-01",
+            "2000-01-01Z",
+            "2000-01-01-14:00", // 2000-01-01T14:00:00Z
+            "2000-01-02",
+            "12000-01-01",
+        ];
+        let date_times = [
+            "-0044-03-15T00:00:00Z",
+            "2000-01-01T12:00:00+14:00", // 1999-12-31T22:00:00Z
+            "1999-12-31T24:00:00",       // 2000-01-01T00:00:00
+            "2000-01-01T00:00:00",
+            "2000-01-01T00:00:00Z",
+            "2000-01-01T10:00:00Z",
+            "2000-01-01T11:00:00+01:00", // 2000-01-01T10:00:00Z
+            "2000-01-01T10:00:00.25Z",
+            "2000-01-01T10:00:00.5",
+            "2000-01-01T12:00:00-14:00", // 2000-01-02T02:00:00Z
+            "12000-01-01T00:00:00Z",
+        ];
+        let dates = dates.map(|text| typed(text, "date"));
+        let date_times = date_times.map(|text| typed(text, "dateTime"));
+        // A type of another namespace is no date, whatever its name ends with: ordered as texts, so
+        // the year 12000 comes first.
+        let other = |text: &str| -> Term {
+            let iri = NamedNode::new_unchecked("http://example.org/other#date");
+            Literal::new_typed_literal(text, nrese_rdf::Datatype::new(iri).unwrap()).into()
+        };
+        let others = ["12000-01-01", "1999-12-31", "2000-01-01"].map(other);
+        let ill_typed = [typed("2000-13-01", "date"), typed("abc", "dateTime")];
+        let none = [&others[..], &ill_typed[..]].concat();
+        let ordered: Vec<&Term> = dates.iter().chain(&date_times).chain(&none).collect();
+        for (i, a) in ordered.iter().enumerate() {
+            for (j, b) in ordered.iter().enumerate() {
+                assert_eq!(order(Some(a), Some(b)), i.cmp(&j), "{a} and {b}");
+            }
+        }
+        let snapshot = nrese_engine::Engine::new(nrese_engine::EngineConfig::default())
+            .unwrap()
+            .snapshot();
+        let both = [&dates[..], &date_times[..]].concat();
+        let all = [&both[..], &none[..]].concat();
+        for column in [
+            &dates[..],
+            &date_times[..],
+            &both[..],
+            &others[..],
+            &all[..],
+        ] {
+            // Every other one from the front, then the rest from the back.
+            let (even, odd): (Vec<_>, Vec<_>) = (0..column.len()).partition(|i| i % 2 == 0);
+            let mixed = even.into_iter().chain(odd.into_iter().rev());
+            let rows: String = mixed.map(|i| format!("{} ", column[i])).collect();
+            let answer = |text: &str| -> Vec<Term> {
+                let query = format!("SELECT {text} {{ VALUES ?d {{ {rows} }} }}");
+                let (query, order) = match text {
+                    "?d" => (
+                        format!("{query} ORDER BY (IF(BOUND(?d), ?d, 0))"),
+                        "ORDER BY",
+                    ),
+                    _ => (query, "MIN, MAX"),
+                };
+                let query = nrese_sparql_syntax::SparqlParser::new().parse_query(&query);
+                let query = query.unwrap_or_else(|e| panic!("{order}: {e}"));
+                let options = crate::QueryOptions::default();
+                match crate::evaluate_query(&snapshot, &query, &options).unwrap() {
+                    crate::QueryResults::Solutions(found) => found
+                        .flat_map(|row| {
+                            let row = row.unwrap();
+                            row.iter().map(|(_, term)| term.clone()).collect::<Vec<_>>()
+                        })
+                        .collect(),
+                    _ => panic!("a SELECT"),
+                }
+            };
+            assert_eq!(answer("?d"), column, "ORDER BY");
+            let ends = [column[0].clone(), column[column.len() - 1].clone()];
+            assert_eq!(answer("(MIN(?d) AS ?a) (MAX(?d) AS ?b)"), ends);
         }
     }
 
