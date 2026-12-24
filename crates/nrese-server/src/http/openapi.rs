@@ -106,7 +106,7 @@ const SHARED: [(&str, &str, &str); 8] = [
     ("408", "Timeout", "Timed out; nothing committed"),
     ("413", "TooLarge", "Past a size or memory budget"),
     ("429", "TooManyRequests", "Rate limited"),
-    ("500", "ServerFault", "A fault of the server"),
+    ("500", "ServerFault", "The server's fault; see `detail`"),
     ("503", "Unavailable", "Not ready, or full; try again"),
 ];
 

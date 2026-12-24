@@ -266,7 +266,7 @@
             }
           }
         },
-        "description": "A fault of the server"
+        "description": "The server's fault; see `detail`"
       },
       "Timeout": {
         "content": {
@@ -6640,7 +6640,7 @@
                 }
               }
             },
-            "description": "Server error during import"
+            "description": "The server's fault: `detail` says what to do, `load_effect` what the load published"
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"

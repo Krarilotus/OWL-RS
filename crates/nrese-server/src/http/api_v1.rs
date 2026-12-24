@@ -917,7 +917,7 @@ fn invalid_statements(
         (status = 202, description = "With `async=true`: started", body = JobStarted, headers(("Location"))),
         (status = 400, description = "Data that can't be read, a parameter value it doesn't take, or a SHACL gate that refuses unchecked loads", body = crate::http::openapi::Problem),
         (status = 415, description = crate::http::openapi::NOT_RDF, body = crate::http::openapi::Problem),
-        (status = 500, description = "Server error during import", body = crate::http::openapi::Problem)))]
+        (status = 500, description = "The server's fault: `detail` says what to do, `load_effect` what the load published", body = crate::http::openapi::Problem)))]
 /// Bulk-loads the RDF document in the body (its format from `Content-Type`): into the
 /// graph `graph` for triple formats (the default graph without), replacing the
 /// repository's statements with `replace=true`. Statements with syntax errors go into the
