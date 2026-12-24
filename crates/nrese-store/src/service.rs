@@ -948,7 +948,7 @@ impl StoreService {
         if held > 0 && !service.config.replica {
             let dir = service.config.data_dir.display();
             tracing::warn!(
-                "{held} values of the store in {dir} are language strings without a language, which its rules or the server's name. They stay, and such rules match no plain string by that name. Change the rules: the next start then makes such values plain strings"
+                "{held} values of the store in {dir} are language strings without a language, which its rules or the server's name. They stay, and such rules match no plain string by that name. Once neither names one, the next start makes them plain strings"
             );
         }
         // Under the writer slot, as every change of the certificate (Q06 remainder, invariant C).

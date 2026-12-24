@@ -96,7 +96,7 @@ impl MutationPipeline {
         if reasoner.config().names_untagged() && store.untagged_language_strings() == 0 {
             let dir = store.config().data_dir.display();
             tracing::warn!(
-                "the rules of the store in {dir} name a language string without a language, and the store holds none: one opened for writing without these rules has plain strings instead. Name the plain string in the rules"
+                "the rules of the store in {dir} name a language string without a language, and the store holds none that is stated: one opened for writing without these rules has plain strings instead. Name the plain string in the rules"
             );
         }
         Ok(Self::new(store, reasoner))

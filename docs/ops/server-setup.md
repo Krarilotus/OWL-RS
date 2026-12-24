@@ -440,7 +440,7 @@ versions can't open it after that:** take the copy in step 1 before it.
   replicas don't carry these files ([limits](../limits.md#language-datatypes)).
   A store whose GraphDB ruleset or the server's configured one names such a value keeps its values
   and its format, so that the rules match as before, also while its own reasoning doesn't use them.
-  The log says so at each start. Change the ruleset, and the next start converts the store. So does
+  The log says so at each start. Once neither names one, the next start converts the store. So does
   any open for writing without these rules: a start with the configured ones taken out, or a `load`
   or `query` with another configuration. That can't be undone, and the rules match none of the
   converted values.
