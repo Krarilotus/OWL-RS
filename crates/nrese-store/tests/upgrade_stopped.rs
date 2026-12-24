@@ -1,5 +1,5 @@
 //! The upgrade of a store (`docs/ops/server-setup.md`, upgrading), stopped at each change it makes
-//! on disk, and each change refused.
+//! on disk, and each change refused. And the first open of a directory, which gives it its role.
 //!
 //! This binary has its own definitions of the libc functions listed under `in_front_of_libc!`, so it sees each
 //! call of them, wherever the store makes it, and a step added later that uses them is stopped too.
@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use nrese_engine::{EncodedQuad, Engine, EngineConfig, QuadPattern, TermId};
 use nrese_rdf::vocab::rdf;
 use nrese_rdf::{Datatype, GraphName, Literal, NamedNode, Quad, Term};
-use nrese_store::{ReadModel, StoreConfig, StoreService};
+use nrese_store::{ReadModel, StoreConfig, StoreService, SystemStore};
 use parking_lot::Mutex;
 
 /// What the changes in a directory meet.
@@ -431,4 +431,92 @@ fn an_upgrade_refused_a_change_is_ended_by_the_next_open() {
 #[test]
 fn an_upgrade_refused_every_later_change_is_ended_by_the_next_open() {
     refused(true);
+}
+
+/// Spec (`docs/ops/server-setup.md`, data directories): a directory gets the same role whenever its first
+/// open is stopped: before the role is written nothing else in it has changed, and after it the file
+/// says it. A new directory, one that holds a repository and one that holds the server's own store.
+#[test]
+fn a_first_open_stopped_at_any_change_leaves_the_role_to_the_next() {
+    let system = |data: &Path| {
+        let runtime = std::sync::Arc::new(nrese_store::Runtime::new(0, 0));
+        SystemStore::beside(&StoreConfig::on_disk(data), runtime).map(drop)
+    };
+    let repository = |data: &Path| open(&data.join("system"), false).map(drop);
+    let own = nrese_store::access::STATE_GRAPH;
+    for (graph, role) in [
+        (None, "repository"),
+        (Some(""), "repository"),
+        (Some(own), "system"),
+    ] {
+        let holder = tempfile::tempdir().expect("dir");
+        let (data, copies) = (directory(&holder, "data"), directory(&holder, "copies"));
+        let dir = data.join("system");
+        std::fs::create_dir_all(&dir).expect("a directory");
+        if let Some(graph) = graph {
+            let engine = Engine::open(&dir, EngineConfig::default()).expect("a new store");
+            let mut statement = quad("a", plain("a"));
+            if !graph.is_empty() {
+                statement.graph_name = NamedNode::new_unchecked(graph).into();
+            }
+            let mut tx = engine.transaction();
+            assert!(tx.insert(statement.as_ref()));
+            tx.commit().expect("committed");
+        }
+        let opens = |data: &Path| match role {
+            "system" => system(data),
+            _ => repository(data),
+        };
+        let before = contents(&dir);
+        let (opened, seen) = watched(&dir, Watch::Copy(copies.clone()), || opens(&data));
+        opened.expect("the directory opens");
+        let said = format!("role {role}\n");
+        let mut undecided = 0;
+        for (number, (function, path)) in seen.iter().enumerate() {
+            if SYNCS.contains(function) {
+                continue;
+            }
+            let after = format!(
+                "{role}, stopped before change {number}, {function} {}",
+                path.display()
+            );
+            let stopped = directory(&holder, &format!("stopped-{number}"));
+            std::fs::create_dir(&stopped).expect("a directory");
+            let dir = stopped.join("system");
+            std::fs::rename(copies.join(format!("{number:04}")), &dir).expect("moved");
+            if !dir.join("store.role").exists() {
+                undecided += 1;
+                assert!(contents(&dir) == before, "{after}: changed");
+            }
+            opens(&stopped).unwrap_or_else(|error| panic!("{after}: {error}"));
+            let file = std::fs::read_to_string(dir.join("store.role")).expect("a role");
+            assert_eq!(file, said, "{after}");
+            if role == "system" {
+                assert!(repository(&stopped).is_err(), "{after}: a repository too");
+            }
+        }
+        assert!(
+            undecided > 1 && undecided < seen.len(),
+            "{role}: {undecided} of {}",
+            seen.len()
+        );
+    }
+}
+
+/// The files in `dir` with their bytes, but the lock file and the role on its way to its name.
+fn contents(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).expect("a listing") {
+        let path = entry.expect("an entry").path();
+        let name = PathBuf::from(path.file_name().expect("a name"));
+        if path.is_dir() {
+            let within = contents(&path).into_iter();
+            found.push((name.clone(), Vec::new()));
+            found.extend(within.map(|(inner, bytes)| (name.join(inner), bytes)));
+        } else if name != Path::new("LOCK") && name != Path::new("store.role.tmp") {
+            found.push((name, std::fs::read(&path).expect("a file")));
+        }
+    }
+    found.sort_unstable();
+    found
 }

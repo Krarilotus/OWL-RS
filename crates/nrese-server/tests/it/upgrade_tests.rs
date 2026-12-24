@@ -764,12 +764,13 @@ fn contains(main: &serde_json::Value, v2: &serde_json::Value, at: &str) -> Vec<S
     }
 }
 
-/// `ruleset` and `fingerprint` of a store's reasoning marker.
+/// `ruleset` and `fingerprint` of a store's reasoning marker, the fingerprint without what its
+/// line says of literals.
 fn marker(store: &Path) -> BTreeMap<String, String> {
     std::fs::read_to_string(store.join("reasoning.state"))
         .expect("a reasoning marker")
         .lines()
-        .filter_map(|line| line.split_once(' '))
+        .filter_map(|line| line.trim_end_matches(" literals-clear").split_once(' '))
         .map(|(key, value)| (key.to_owned(), value.to_owned()))
         .collect()
 }

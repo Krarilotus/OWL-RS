@@ -554,15 +554,19 @@ async fn cache_hits(server: &Server) -> TestResult<u64> {
         .ok_or_else(|| format!("no hits in {view}").into())
 }
 
-/// The marker `text` with its fingerprint changed: one of another semantics.
+/// The marker `text` with its fingerprint changed: one of another semantics. What the line says
+/// after the number stays.
 fn other_semantics(text: &str) -> String {
     text.lines()
         .map(|line| {
-            match line
+            let number = line
                 .strip_prefix("fingerprint ")
-                .and_then(|hex| u64::from_str_radix(hex, 16).ok())
-            {
-                Some(fingerprint) => format!("fingerprint {:016x}\n", fingerprint ^ 1),
+                .and_then(|value| value.split_at_checked(16))
+                .and_then(|(hex, rest)| Some((u64::from_str_radix(hex, 16).ok()?, rest)));
+            match number {
+                Some((fingerprint, rest)) => {
+                    format!("fingerprint {:016x}{rest}\n", fingerprint ^ 1)
+                }
                 None => format!("{line}\n"),
             }
         })

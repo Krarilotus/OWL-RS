@@ -99,7 +99,7 @@ impl StoreLock {
             &CompactionPolicy::default(),
             compaction_memory,
             config,
-            Some(self),
+            Some((self, None)),
             true,
         )?;
         Ok((

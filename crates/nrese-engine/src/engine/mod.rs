@@ -1185,18 +1185,26 @@ impl Engine {
     }
 
     /// [`Self::open`] under `lock`, which the caller took on `dir` and under which it checked
-    /// the directory ([`crate::check_unfinished_restore`] among its checks).
+    /// the directory ([`crate::check_unfinished_restore`] among its checks). `judge` is asked with
+    /// what was recovered before anything else is written there; not with a cut
+    /// (`DurabilityConfig::recover_until` and its time), which is made before.
     pub fn open_locked(
         dir: impl AsRef<Path>,
         lock: crate::StoreLock,
         config: EngineConfig,
+        judge: Option<crate::Judge<'_>>,
     ) -> EngineResult<Self> {
-        Self::open_under(dir.as_ref(), Some(lock), config)
+        let until = &config.durability;
+        if judge.is_some() && (until.recover_until, until.recover_until_micros) != (None, None) {
+            let why = "an open that asks before it writes doesn't cut the log back";
+            return Err(EngineError::Configuration(why.to_owned()));
+        }
+        Self::open_under(dir.as_ref(), Some((lock, judge)), config)
     }
 
     fn open_under(
         dir: &Path,
-        lock: Option<crate::StoreLock>,
+        lock: Option<(crate::StoreLock, Option<crate::Judge<'_>>)>,
         mut config: EngineConfig,
     ) -> EngineResult<Self> {
         if config.replica {

@@ -16,6 +16,9 @@
 
 use nrese_reasoner::RuleProgram;
 
+/// What the fingerprint's line ends in where [`ReasoningState::literals_clear`].
+const CLEAR: &str = " literals-clear";
+
 /// The persisted reasoning state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReasoningState {
@@ -36,6 +39,10 @@ pub struct ReasoningState {
     /// is current only for data that doesn't equate `rdf:nil` with another term, so only a
     /// store whose data does rebuilds, once.
     pub nil_lists: bool,
+    /// The rules have equated no literal with another term, from the rebuild that wrote this
+    /// on: a commit that equates two takes it back before it is logged. The marker says so on the
+    /// fingerprint's line, which a version that doesn't know it can't read: it rebuilds.
+    pub literals_clear: bool,
 }
 
 /// Whether the stored data is consistent under the configured ruleset.
@@ -195,6 +202,7 @@ impl ReasoningState {
             undecided: None,
             compact_equality,
             nil_lists: !compact_equality,
+            literals_clear: false,
         }
     }
 
@@ -240,8 +248,11 @@ impl ReasoningState {
     /// The file form: `key value` lines.
     pub(crate) fn to_text(&self) -> String {
         let mut text = format!(
-            "ruleset {}\nfingerprint {:016x}\nviolations {}\n",
-            self.ruleset, self.fingerprint, self.violations
+            "ruleset {}\nfingerprint {:016x}{}\nviolations {}\n",
+            self.ruleset,
+            self.fingerprint,
+            if self.literals_clear { CLEAR } else { "" },
+            self.violations
         );
         if self.compact_equality {
             text.push_str("equality compact\n");
@@ -257,12 +268,16 @@ impl ReasoningState {
     /// then rematerialises once).
     pub(crate) fn from_text(text: &str) -> Option<Self> {
         let (mut ruleset, mut fingerprint, mut violations) = (None, None, None);
-        let (mut compact_equality, mut nil_lists) = (false, false);
+        let (mut compact_equality, mut nil_lists, mut literals_clear) = (false, false, false);
         for line in text.lines() {
             let (key, value) = line.split_once(' ')?;
             match key {
                 "ruleset" => ruleset = Some(value.to_owned()),
-                "fingerprint" => fingerprint = u64::from_str_radix(value, 16).ok(),
+                "fingerprint" => {
+                    let clear = value.strip_suffix(CLEAR);
+                    literals_clear = clear.is_some();
+                    fingerprint = u64::from_str_radix(clear.unwrap_or(value), 16).ok();
+                }
                 "violations" => violations = value.parse().ok(),
                 "equality" if value == "compact" => compact_equality = true,
                 "lists" if value == "nil-class" => nil_lists = true,
@@ -276,6 +291,7 @@ impl ReasoningState {
             undecided: None,
             compact_equality,
             nil_lists,
+            literals_clear,
         })
     }
 }
@@ -318,6 +334,22 @@ mod tests {
         );
         // The marker before semantic fingerprints: just the name.
         assert_eq!(ReasoningState::from_text("owl2-rl"), None);
+        // That no literals were equated stands with the fingerprint, on the one line every
+        // version reads as a hexadecimal number: an earlier one, which would keep a line of its
+        // own while it equates two, finds no state there and rebuilds.
+        let clear = format!(
+            "ruleset owl2-rl\nfingerprint {:016x} literals-clear\nviolations 3\nlists nil-class\n",
+            state.fingerprint
+        );
+        let read = ReasoningState::from_text(&clear).map(|read| read.to_text());
+        assert_eq!(read, Some(clear.clone()));
+        assert_ne!(clear, state.to_text());
+        let value = clear.lines().nth(1).unwrap().split_once(' ').unwrap().1;
+        assert!(u64::from_str_radix(value, 16).is_err());
+        for other in ["other", "literals-clear literals-clear"] {
+            let text = clear.replace("literals-clear", other);
+            assert_eq!(ReasoningState::from_text(&text), None, "{other}");
+        }
         // A line or a value this version doesn't know may change what the rest says: the store
         // rebuilds rather than trust it.
         for unknown in ["equality other\n", "lists other\n", "later yes\n"] {

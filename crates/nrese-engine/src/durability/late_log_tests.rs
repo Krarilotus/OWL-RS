@@ -18,7 +18,7 @@ fn commit(engine: &Engine, n: u64) {
 fn a_log_that_starts_late_is_warned_of_once_until_the_next_commit() {
     warned_of_once_until_the_next_commit(|dir| Engine::open(dir, config()));
     warned_of_once_until_the_next_commit(|dir| {
-        Engine::open_locked(dir, StoreLock::acquire(dir)?, config())
+        Engine::open_locked(dir, StoreLock::acquire(dir)?, config(), None)
     });
 }
 

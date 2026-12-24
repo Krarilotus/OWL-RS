@@ -57,7 +57,7 @@ fn primary_and_replica(
     update(&primary, &format!("INSERT DATA {{ {data} }}")).expect("the primary's data");
     let manifest = primary.store().backup_image(image_dir).expect("image");
     let image = image_dir.join(&manifest.file);
-    nrese_store::image_backup::place_image(&image, manifest, replica_dir).expect("placed");
+    nrese_store::image_backup::place_image(&image, manifest, replica_dir, None).expect("placed");
     let started = StoreService::new(StoreConfig::on_disk(replica_dir)).expect("a start");
     if let Some(program) = reasoner.materialised_program() {
         started.rematerialise(program).expect("the start's marker");

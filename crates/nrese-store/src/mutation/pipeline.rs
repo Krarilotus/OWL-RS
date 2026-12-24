@@ -748,6 +748,9 @@ impl MutationPipeline {
             let quarantined = crate::service::Certificate::assessment(tx.base(), replica).held;
             if quarantined {
                 self.store.forget_marker(writer).map_err(store_error)?;
+            } else if literal_equality {
+                let marked = self.store.literals_equated(writer, tx.base());
+                marked.map_err(store_error)?;
             }
             // The commit's membership changes are noted in the rewriting its publication gets,
             // the store's, before it publishes; a publication without one notes nothing.

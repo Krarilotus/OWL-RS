@@ -658,9 +658,9 @@ impl Catalog {
                         continue;
                     }
                 }
-                // A store opens only in its own role; one of another is left as it is.
+                // A server's own store is left as it is.
                 if let Err(error @ crate::StoreError::OtherRole { .. }) =
-                    crate::store_role::check(&entry.path(), crate::StoreRole::Repository)
+                    crate::store_role::says(&entry.path(), crate::StoreRole::Repository)
                 {
                     tracing::warn!(%error, "left as it is");
                     continue;
@@ -688,16 +688,19 @@ impl Catalog {
                 // Known where its settings were read, though its store may not open.
                 let title = settings.as_ref().ok().and_then(|s| s.title.clone());
                 let started = |settings| {
-                    repositories
-                        .start(&id, settings)
-                        .map_err(|error| repair_files(&entry.path(), &error.to_string()))
+                    let started = repositories.start(&id, settings);
+                    started.map_err(|error| match error {
+                        // It says itself what to do.
+                        CatalogError::Unavailable(why) => why,
+                        error => repair_files(&entry.path(), &error.to_string()),
+                    })
                 };
                 match settings.and_then(started) {
                     Ok(repository) => {
                         repositories.others.write().insert(id, repository);
                     }
                     Err(error) => {
-                        tracing::error!(repository = %id, %error, "repository unavailable");
+                        tracing::error!(repository = %id, %error, "repository not opened");
                         repositories.unavailable.write().insert(id, (error, title));
                     }
                 }
@@ -744,8 +747,13 @@ impl Catalog {
             },
             ..self.template.clone()
         };
-        let store = StoreService::with_runtime(config, Arc::clone(&self.runtime))
-            .map_err(|error| CatalogError::Store(error.to_string()))?;
+        let store =
+            StoreService::with_runtime(config, Arc::clone(&self.runtime)).map_err(|error| {
+                match error {
+                    StoreError::UnknownRole(_) => CatalogError::Unavailable(error.to_string()),
+                    error => CatalogError::Store(error.to_string()),
+                }
+            })?;
         // Its SERVICE calls go where the default repository's may: the server's client.
         let services = self.default.pipeline.read().store().services();
         if let Some(services) = services {
