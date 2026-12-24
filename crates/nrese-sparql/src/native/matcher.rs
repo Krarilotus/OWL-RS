@@ -28,6 +28,8 @@ struct Fixed {
 struct Start {
     /// What a character directly before the fixed text must be of, if the run takes one at least.
     class: Option<ClassUnicode>,
+    /// The ASCII characters of the class, as bits.
+    ascii: u128,
     /// Whether the fixed text ends the pattern.
     ends: bool,
     /// The pattern without its run, built once so many searches have asked for it: about as many as
@@ -89,6 +91,9 @@ impl Fixed {
             text: Finder::new(&text.0).into_owned(),
             start: start.map(|(run, class, _)| Start {
                 class: (run.min == 1).then(|| class.clone()),
+                ascii: (class.iter())
+                    .flat_map(|r| r.start()..=r.end().min('\x7f'))
+                    .fold(0, |bits, c| bits | 1 << u32::from(c)),
                 ends: all.len() == 2,
                 rest: OnceLock::new(),
                 asked: AtomicU32::new(0),
@@ -134,9 +139,14 @@ impl Fixed {
 
 impl Start {
     fn fits(&self, before: &str) -> bool {
-        let last = || before.chars().next_back();
-        let holds = |class| last().is_some_and(|c| holds(class, c));
-        self.class.as_ref().is_none_or(holds)
+        let Some(class) = &self.class else {
+            return true;
+        };
+        match before.as_bytes().last() {
+            None => false,
+            Some(&last) if last < 128 => (self.ascii >> last) & 1 == 1,
+            Some(_) => (before.chars().next_back()).is_some_and(|c| holds(class, c)),
+        }
     }
 }
 
