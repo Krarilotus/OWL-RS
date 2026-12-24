@@ -2762,6 +2762,111 @@ systems = []
 est_min = 1
 
 [[case]]
+name = "ten-patterns"
+area = "query"
+what = "one query of ten triple patterns around one subject, one row, repeated with the result cache on: it watches what a larger query costs before it runs"
+semantics = "none"
+data = "pages rows=100000 partners=1"
+args = ["--runs", "50", "--batch", "1000", "--cache-bytes", "default", "--cache-hits"]
+queries = "ten-patterns"
+metric = "sum_p50_ms"
+check = { "q.ten.rows" = 1, "q.ten.cache_hits" = ">= 1" }
+route = { "q.ten.operators" = "has cross product" }
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "filter-ids"
+area = "operator"
+what = "a FILTER with an OR that is decided on ids, without a term's text, over 100,000 rows of which it keeps one in a hundred: its cost a row"
+semantics = "none"
+data = "kinds rows=100000 keep=100"
+args = ["--runs", "100"]
+queries = "filter-ids"
+metric = "sum_p50_ms"
+check = { "q.or.value" = "expect.kept" }
+route = { "q.or.operators" = "has filter" }
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "exists-ql"
+area = "query"
+what = "FILTER EXISTS over 20 outer rows, every second one without a value, and 20 rows inside, under OWL 2 QL: what preparing a tiny one costs"
+semantics = "owl2-ql"
+data = "outer rows=20 values=20 matches=20"
+args = ["--reason", "owl2-ql", "--runs", "50", "--batch", "100"]
+queries = "exists-ql"
+metric = "sum_p50_ms"
+check = { "q.exists.rows" = 20 }
+route = { "q.exists.operators" = "has semi join" }
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "exists-ql-large"
+area = "query"
+what = "FILTER NOT EXISTS over 300 outer rows and two patterns of 100,000 rows each that don't join, under OWL 2 QL: the walk over the inner patterns' groups"
+semantics = "owl2-ql"
+data = "outer rows=300 values=100 matches=100000 apart=1"
+args = ["--reason", "owl2-ql", "--runs", "50"]
+queries = "exists-ql-large"
+metric = "sum_p50_ms"
+check = { "q.not-exists.rows" = 300 }
+route = { "q.not-exists.operators" = "has group walk" }
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "filter-pattern"
+area = "operator"
+what = "a FILTER with one regular expression, a word in ing and a word in small letters after it, over 65,536 short texts, one thread. Read by time, not by count: what a search costs here lies in memory and shared tables, which instructions don't show"
+semantics = "none"
+data = "labels rows=65536"
+args = ["--threads", "1", "--runs", "50"]
+queries = "filter-pattern"
+metric = "sum_p50_ms"
+check = { "q.ing.value" = "expect.ing_then_small" }
+route = {}
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "shacl-pattern"
+area = "service"
+what = "the validation of sh:pattern \"@\" on 65,536 short texts, one thread, the shape compiled each time. Read by time, not by count: what a search costs here lies in memory and shared tables, which instructions don't show. The one result is that of a second shape, which must fail"
+semantics = "none"
+data = "labels rows=65536"
+args = ["--threads", "1", "--runs", "30", "--shapes", "/src/benches/fast/shapes/pattern.ttl"]
+queries = ""
+metric = "shacl.p50_ms"
+check = { "shacl.results" = 1, "loaded" = "expect.statements" }
+route = {}
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
+name = "load-turtle"
+area = "load"
+what = "a bulk load of Turtle, 200,000 statements with prefixed names, into memory. A watch: no other case loads Turtle in bulk (they upload, parse or split it)"
+semantics = "none"
+data = "entities-turtle entities=50000"
+args = []
+queries = ""
+metric = "load_s"
+check = { "loaded" = "expect.statements" }
+route = {}
+cap_gb = 4
+systems = []
+est_min = 1
+
+[[case]]
 name = "parse-turtle-flat"
 area = "parse"
 what = "the Turtle parser alone, one thread, from memory: 1 M flat IRI triples (250,000 subjects, four each, no brackets), the parser's per-token cost"
