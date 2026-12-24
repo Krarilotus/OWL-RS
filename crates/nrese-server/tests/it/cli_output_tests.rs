@@ -553,7 +553,7 @@ fn a_load_whose_rebuild_fails_names_its_revision() -> Result<(), Box<dyn std::er
         (
             "new.nt",
             format!("{stored}_:c <urn:p> <urn:b> .\n"),
-            "Error: the load completed at published revision 1. Don't load it again. Rebuilding the inferences failed",
+            "Error: the load completed at published revision 1. Don't load it again. The rebuild of the inferences didn't complete",
         ),
         (
             "known.nt",

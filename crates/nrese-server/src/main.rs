@@ -837,6 +837,37 @@ fn bulk_load(store: &StoreService, load: LoadCommand, progress: &LoadProgress) -
     Ok(())
 }
 
+/// A load whose checkpoint is in place and may not last (its directory's sync fails) is told as
+/// unknown, not as failed. Here the store opened again holds it.
+#[test]
+fn a_load_of_unknown_outcome_is_told_as_unknown() -> Result<()> {
+    use nrese_engine::fault_points::fail_dir_sync_of;
+    let dir = tempfile::tempdir()?;
+    let data = dir.path().join("data");
+    let file = dir.path().join("one.nt");
+    std::fs::write(&file, "_:a <urn:p> <urn:b> .\n")?;
+    let store = StoreService::new(nrese_store::StoreConfig::on_disk(&data))?;
+    fail_dir_sync_of(Some((&data, std::io::ErrorKind::Other)));
+    let load = LoadCommand {
+        files: vec![file],
+        ..LoadCommand::default()
+    };
+    let told = load_and_settle(&store, load, None);
+    fail_dir_sync_of(None);
+    let told = format!("{:?}", told.expect_err("the load's sync failed"));
+    assert_eq!(
+        told.lines().next(),
+        Some("whether the load was applied is unknown: read the data before loading it again"),
+        "{told}"
+    );
+    assert!(told.contains("revision 1 may be committed"), "{told}");
+    drop(store);
+    let store = StoreService::new(nrese_store::StoreConfig::on_disk(&data))?;
+    assert_eq!(store.current_revision(), 1);
+    assert_eq!(store.stats()?.quad_count, 1);
+    Ok(())
+}
+
 /// Log lines go to standard error, except the server's: a command's standard output is its
 /// result (`query`'s answers, `print-query`'s query, the configuration schema), which a log
 /// line before it would corrupt. The server's stay on standard output, where its operators
