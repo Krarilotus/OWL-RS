@@ -187,15 +187,15 @@ fn a_filters_pattern_keeps_tables_for_the_rows_it_leaves_over() {
 }
 
 /// Spec: patterns that rows supplied and nobody uses any more leave the memory to what comes after
-/// them: they take a quarter of it at most, and a little.
+/// them: they take half of it at most.
 #[test]
 fn unused_patterns_leave_most_of_the_memory_free() {
     let limit = 64 << 20;
     let (envelope, patterns) = patterns(limit);
-    for i in 0..5000 {
+    for i in 0..20_000 {
         assert!(patterns.get(&format!("^{i}$"), "", false).is_ok(), "{i}");
     }
-    assert!(envelope.used() < limit / 3, "{}", envelope.used());
+    assert!(envelope.used() < limit / 2, "{}", envelope.used());
 }
 
 /// Spec: only a replacement that names a group pays for the places of the groups: an escaped `$` is a
@@ -505,6 +505,26 @@ fn each_limit_refuses_by_its_name() {
         ("[[:^digit:]0&&0]".repeat(256), "i", PatternLimit::Classes),
         (scattered(16_000, r"\s", 4_500), "", PatternLimit::Classes),
         (scattered(16_000, "[a]", 4_500), "", PatternLimit::Classes),
+        (
+            scattered(16_000, "", 0) + &r"|\s".repeat(4_500),
+            "",
+            PatternLimit::Classes,
+        ),
+        (
+            scattered(16_000, "", 0) + &"|(?:b|a)".repeat(4_500),
+            "",
+            PatternLimit::Classes,
+        ),
+        (
+            scattered(16_000, "", 0) + &"|a".repeat(4_500),
+            "i",
+            PatternLimit::Classes,
+        ),
+        (
+            scattered(16_000, "", 0) + &r"|(?:(?:){2}\s{1})".repeat(4_500),
+            "",
+            PatternLimit::Classes,
+        ),
         (r"\w{1,30}".to_owned(), "", PatternLimit::Program),
     ] {
         let error = refused(&text, flags);

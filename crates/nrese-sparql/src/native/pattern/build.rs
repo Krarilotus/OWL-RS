@@ -4,7 +4,8 @@ use std::collections::HashMap;
 
 use regex_automata::meta;
 use regex_automata::nfa::thompson::{self, WhichCaptures};
-use regex_syntax::ast::{self, Ast, ClassSetItem, Flag};
+use regex_syntax::ast::RepetitionRange::{Bounded, Exactly};
+use regex_syntax::ast::{self, Ast, ClassSetItem, Flag, RepetitionKind};
 use regex_syntax::hir::{
     self, Hir, HirKind, Look, literal::Extractor, translate::TranslatorBuilder,
 };
@@ -171,14 +172,48 @@ struct Open {
     /// Its characters, to look up, and the ranges their cases may add.
     characters: usize,
     cases: usize,
-    /// Its ranges so far: those written one by one, and those of classes with a name.
+    /// Its ranges so far, but for those of classes with a name.
     listed: usize,
-    named: usize,
+}
+
+/// Whether the library makes a class of it; `None`: it makes nothing of it. `i`: that flag holds.
+fn is_class(ast: &Ast, i: &mut bool) -> Option<bool> {
+    let set = |flags: &ast::Flags, i| flags.flag_state(Flag::CaseInsensitive).unwrap_or(i);
+    match ast {
+        Ast::Empty(_) => None,
+        Ast::Flags(flags) => {
+            *i = set(&flags.flags, *i);
+            None
+        }
+        Ast::Dot(_) | Ast::ClassUnicode(_) | Ast::ClassPerl(_) | Ast::ClassBracketed(_) => {
+            Some(true)
+        }
+        Ast::Literal(_) => Some(*i),
+        Ast::Group(group) if !group.is_capturing() => is_class(
+            &group.ast,
+            &mut group.flags().map_or(*i, |flags| set(flags, *i)),
+        ),
+        Ast::Repetition(of) => match (is_class(&of.ast, i), &of.op.kind) {
+            (None, _) | (_, RepetitionKind::Range(Exactly(0) | Bounded(0, 0))) => None,
+            (sub, RepetitionKind::Range(Exactly(1) | Bounded(1, 1))) => sub,
+            _ => Some(false),
+        },
+        Ast::Concat(all) => {
+            let mut parts = all.asts.iter().filter_map(|ast| is_class(ast, i));
+            let first = parts.next()?;
+            Some(first && parts.next().is_none())
+        }
+        // Of characters too, whatever the flag.
+        Ast::Alternation(all) => {
+            Some((all.asts.iter()).all(|ast| is_class(ast, &mut true) == Some(true)))
+        }
+        _ => Some(false),
+    }
 }
 
 const ALL: usize = 0x11_0000;
 /// The ranges that classes with a name join to, however many: 36 of the largest join to 736.
-const NAMED: usize = 1 << 11;
+const NAMED: usize = 1 << 10;
 /// The cases Unicode's simple folding knows, at most three of one character: folding a class adds
 /// a range for each.
 const CASES: usize = 3034;
@@ -227,7 +262,7 @@ impl Classes<'_> {
         // The cases are looked up before a class is negated.
         let looked_up = characters.abs_diff(ALL * usize::from(class.is_negated()));
         self.fold(looked_up, 3 * looked_up)?;
-        self.join(0, ranges);
+        self.join(0)?;
         self.class(ranges, characters, 3 * characters)
     }
 
@@ -236,7 +271,7 @@ impl Classes<'_> {
     fn perl(&mut self, class: &ast::ClassPerl) -> Result<(), PatternError> {
         let (ranges, characters) = self.named(class.span, Ast::class_perl(class.clone()))?;
         let cased = class.negated || class.kind == ast::ClassPerlKind::Word;
-        self.join(0, ranges);
+        self.join(0)?;
         self.class(ranges, characters, 3 * characters * usize::from(cased))
     }
 
@@ -245,22 +280,24 @@ impl Classes<'_> {
         let open = self.open.last_mut().expect("the outermost");
         open.characters += chars;
         open.cases += cases;
+        open.listed += usize::from(ranges == 1);
         self.ranges += ranges;
         self.within()
     }
 
-    fn listed(&mut self) {
-        self.open.last_mut().expect("the outermost").listed += 1;
+    fn open(&mut self) -> Result<(), PatternError> {
+        self.open.push(Open::default());
+        Ok(())
     }
 
     /// Another class joins the open one. The library then goes through all ranges of both, which takes
     /// as long for each as to look up two characters.
-    fn join(&mut self, listed: usize, named: usize) {
+    fn join(&mut self, listed: usize) -> Result<(), PatternError> {
         if let [_, .., open] = &mut self.open[..] {
             open.listed += listed;
-            open.named = NAMED.min(open.named + named);
-            self.folded += 2 * (open.listed + open.named);
+            self.folded += 2 * (open.listed + NAMED);
         }
+        self.within()
     }
 
     fn fold(&mut self, characters: usize, cases: usize) -> Result<(), PatternError> {
@@ -283,7 +320,7 @@ impl Classes<'_> {
         let (characters, cases) = (open.characters, open.cases);
         self.fold(characters, cases)?;
         let folded = cases.min(CASES) * usize::from(self.flags().0);
-        self.join(open.listed + folded, open.named);
+        self.join(open.listed + folded)?;
         match negated {
             true => self.class(1, ALL, CASES),
             false => self.class(1, characters.min(ALL), cases.min(CASES)),
@@ -303,9 +340,17 @@ impl ast::Visitor for Classes<'_> {
         match ast {
             Ast::ClassUnicode(c) => self.property(c),
             Ast::ClassPerl(c) => self.perl(c),
-            Ast::ClassBracketed(_) => {
-                self.open.push(Open::default());
-                Ok(())
+            Ast::ClassBracketed(_) => self.open(),
+            // The library joins them to one class, up to the first that is none. Each has hardly more
+            // ranges than bytes, but for classes with a name.
+            Ast::Alternation(all) => {
+                let (mut i, mut listed) = (self.flags().0, 0);
+                let class = |ast: &&Ast| is_class(ast, &mut i) == Some(true);
+                for ast in all.asts.iter().take_while(class) {
+                    listed += ast.span().end.offset - ast.span().start.offset;
+                    self.folded += 2 * (listed + NAMED);
+                }
+                self.within()
             }
             Ast::Flags(set) => {
                 self.set(&set.flags);
@@ -338,19 +383,12 @@ impl ast::Visitor for Classes<'_> {
             ClassSetItem::Perl(c) => self.perl(c),
             ClassSetItem::Range(r) => {
                 let characters = (r.end.c as usize + 1).saturating_sub(r.start.c as usize);
-                self.listed();
                 self.class(1, characters, 3 * characters)
             }
-            ClassSetItem::Bracketed(_) => {
-                self.open.push(Open::default());
-                Ok(())
-            }
-            ClassSetItem::Literal(_) => {
-                self.listed();
-                self.class(1, 1, 3)
-            }
+            ClassSetItem::Bracketed(_) => self.open(),
+            ClassSetItem::Literal(_) => self.class(1, 1, 3),
             ClassSetItem::Ascii(c) => {
-                self.join(0, 5);
+                self.join(0)?;
                 match c.negated && self.flags().1 {
                     true => self.class(5, ALL, CASES),
                     false => self.class(4, 128, 3 * 128),

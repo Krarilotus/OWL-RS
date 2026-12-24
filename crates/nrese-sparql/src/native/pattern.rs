@@ -207,8 +207,6 @@ pub struct Patterns {
     known: Mutex<KnownPatterns>,
     /// How many have tables of their own.
     shared: AtomicUsize,
-    /// What all may take before the unused ones go.
-    full: AtomicUsize,
 }
 
 impl Default for Patterns {
@@ -245,7 +243,6 @@ impl Patterns {
             },
             known: Mutex::default(),
             shared: AtomicUsize::new(0),
-            full: AtomicUsize::new(0),
         }
     }
 
@@ -315,13 +312,11 @@ impl Patterns {
         if built > self.text {
             return Err(PatternError::Limit(PatternLimit::Text(self.text)));
         }
-        // Those nobody uses take a quarter of the memory at most, for a sort that comes after them. Where
-        // more is in use they are looked through again once it has doubled.
-        let used = self.budget.used();
-        let quarter = used.saturating_add(self.budget.remaining()) / 4;
-        if used > quarter.max(self.full.load(Relaxed)) {
+        // Those nobody uses leave half of the memory to a sort that comes after them: from a quarter on
+        // they are looked for whenever the map is full, so not for each pattern.
+        let quarter = self.budget.remaining() / 3;
+        if known.len() == known.capacity() && self.budget.used() > quarter {
             forget_unused(&mut known);
-            self.full.store(2 * self.budget.used(), Relaxed);
         }
         // Its key, its fixed text and its place in the map, which grows to twice its size.
         let kept = 2 * (text.len() + flags.len()) + 4 * size_of::<(Written, Known)>();
@@ -330,8 +325,8 @@ impl Patterns {
         // few need more, and one that does is then built twice.
         let mut reserved = Reservation::new(Arc::clone(&self.budget));
         let most = ceiling(build::PROGRAM);
-        let plenty = || self.budget.remaining() / 16 >= most;
-        let large = built > build::SHORT || plenty() && reserved.charge_unrecorded(most).is_ok();
+        let large = built > build::SHORT
+            || self.budget.remaining() / 16 >= most && reserved.charge_unrecorded(most).is_ok();
         let mut program = if large { build::PROGRAM } else { build::SMALL };
         let mut forget = || forget_unused(&mut known);
         let compiled = loop {
