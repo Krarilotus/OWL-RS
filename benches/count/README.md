@@ -61,3 +61,56 @@ The crate isn't listed in the root workspace: the product's Dockerfile copies `c
 manifests only, and a member elsewhere would break its build. `job-parts.sh` adds it on both sides alike. The
 price: no gate builds or lints the runner. A store call that changed shows as "not comparable" or "no
 count" in the next count and is repaired then. Each job runs the runner's tests and clippy first.
+
+## The night plan
+
+A second plan, with its own list and report: the catalogue's cases on the last release and on one head.
+
+    export FLEET_OWNER=t3:<your own thread>
+    bash benches/count/night.sh [HEAD] [--crates A,B]   # prints the job's name; --crates: only their rows
+    bash benches/count/night.sh report JOB [--json]     # the table, what got worse first
+
+`night.toml` is the list and says what a row can be. A row names its catalogued case, its executions, the
+rows of its answer, the operators its plan must have and the crates whose code it runs.
+
+**A row's figure** is what one call costs: the median of five processes with twice the calls less the median
+of five with the calls, over the calls. A load is a file against one of twice its size, so it is the second
+half's cost.
+
+**It says what it saw of the instructions, never "level" or "faster".** A pool, a table or a lock that threads
+share can cost far more time than instructions. So every row is marked "needs a time", whichever way its count
+went, and is level only with a timed run beside it. `alone` in the list frees a row, with the
+reason: it runs on one thread at any size a user has, and shares no table, pool or lock between threads.
+
+| It says | When |
+|---|---|
+| **more**, fewer | by more than the spread and more than the bound (0.5 %; 1 % for the classifications) |
+| no more | the rest that was compared |
+| **gain shrank** | the row's bound is below 0, a gain that has to stay, and it no longer does |
+| unsteady | equal runs lie further apart than the bound: a change of that size wouldn't show |
+| fits, **no longer fits** | the query was answered within the row's memory limit, or no more on the head; it is not counted |
+| not comparable, not compared | the sides answer differently or one of them doesn't build; both are one program |
+| no count | a run failed or answered wrongly; every row, if the job didn't end well or a file is missing |
+| planted | see below |
+
+- **The planted loss:** one row's query runs 2 % more often on the head than the row says. If the report
+  doesn't find that, beyond what the same query's own row shows, no row counts.
+- **The route:** where a side's plan lacks an operator the row names, the row says so beside its figure. That
+  figure may show nothing of what the row is there for.
+- **What both sides share:** the perf lab, the runner and `.cargo/config.toml` come from the commit you
+  submit from, whatever HEAD is. So a head without this tool can be counted, if it is in your history.
+- **A finished job is reported with its own plan,** not with today's list.
+- **One commit against itself** (`COUNT_BEFORE=X night.sh X`) checks the tool and shows the spread; the report's
+  first line says that it is no comparison.
+- **Hosts:** 16 cores or more, and valgrind exactly as `job-parts.sh` pins it in the host's package sources.
+  A host with another version there can't run the job, and two versions' counts can't be compared.
+
+**With the result cache,** a small query's two rows count two ways: a hit, and setting up, evaluating and
+keeping an answer. The cache keeps a part of a query only if it took 20 microseconds or more. Under the
+counter everything takes longer, so the second row also counts keeping what a server would let go.
+
+**What reads as no more here and may be slower,** besides time, memory, disk, waiting and HTTP: what a process
+does once (its start, the first execution, the first half of a load); parsing, in the rows of a repeated query;
+work on more threads than the row's one or its `threads`; a change of `.cargo/config.toml`, which both sides
+get, or of a setting only the server has; a wrong answer with the right number of rows where a row compares
+only that.
