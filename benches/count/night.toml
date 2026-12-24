@@ -25,7 +25,8 @@
 
 [release]
 name = "v1.5.0"
-# The commit of this line that has the tag's tree: the tag itself isn't in the line's history.
+# The commit of this line that has the tag's tree: the tag itself isn't in the line's history. Keep the form of
+# `commit`: scripts/lib/over-release.sh reads it too.
 commit = "177a1c070305f7be4c8789d46056333b9dfd27cf"
 tree = "c8fee816ad0f78f66e6242a5a367034819983b08"
 

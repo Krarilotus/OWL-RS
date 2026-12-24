@@ -68,7 +68,7 @@ A second plan, with its own list and report: the catalogue's cases on the last r
 
     export FLEET_OWNER=t3:<your own thread>
     bash benches/count/night.sh [HEAD] [--crates A,B]   # prints the job's name; --crates: only their rows
-    bash benches/count/night.sh report JOB [--since LAST] [--json]   # the table, what counted more first
+    bash benches/count/night.sh report JOB [--json] [--best TABLE.json ...]   # the table, what counted more first
 
 `night.toml` is the list and says what a row can be. **A row's figure** is what one call costs: the median of
 five processes with twice the calls less the median of five with the calls, over the calls. A load is a file
@@ -77,19 +77,26 @@ against one of twice its size, so it is the second half's cost.
 **It says what it saw of the instructions, never "level" or "faster".** A pool, a table or a lock that threads
 share can cost far more time than instructions, so only a time beside a row clears it.
 
-**Since the last count:** with `--since LAST`, an earlier job, each row also says how its ratio to the release
-has changed since. A row that rose by more than its bound stands with those that counted more, whatever it says
-against the release: a loss of today is easily hidden under a gain of last month. For a package, LAST is the last
-night of the line, so that you see the package and not the whole line. "-" is a row that wasn't the same then.
-Under the table stands whether the perf lab has changed since: a change of a row may then be the lab's.
+**Above its best:** keep each night's `--json`, and give the earlier ones with `--best`. Each row then says how far its
+ratio to the release stands above its lowest in them, and at which commit that was. A row that is above it by more
+than its bound, both spreads taken off, stands first every night, whatever it says against the release, until it is
+back or somebody accepts it: from then on, the tables before that day are no longer given.
+
+- Only the same row counts: its definition, its query's and update's text, for a landing row the runner's source, and
+  the head's own answer. If the perf lab has changed, the row says so: the change may then be the lab's.
+- Only a head in this head's history counts, so a package isn't held against a line it doesn't hold.
+- "Not known" is not "unchanged". Under the table stands how many rows have a best, and which tables were left out.
+
+**A table clears only what its rows run.** A change in code that no row runs shows as no more.
 
 | It says | When |
 |---|---|
-| **more**, fewer | by more than the spread and more than the bound (0.5 %; 1 % for the classifications) |
+| **more** | by more than the bound (0.5 %; 1 % for the classifications), the spread taken off |
+| fewer | by more than the spread and more than the bound |
 | more, within its bound | by more than the spread |
 | no more | the rest that was compared |
 | **gain shrank** | the row's bound is below 0, a gain that has to stay, and it no longer does |
-| unsteady | equal runs lie further apart than the bound: no verdict, however large the change |
+| **unsteady** | the spread leaves open whether the change is beyond the bound |
 | fits, **no longer fits** | the query was answered within the row's memory limit, or no more on the head; it is not counted |
 | not comparable, not compared | the sides answer differently, or one of them doesn't build; both are one program |
 | no count | a run failed or answered wrongly; every row, if the job didn't end well or a file is missing |

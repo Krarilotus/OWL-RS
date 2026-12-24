@@ -28,7 +28,8 @@ lab() {
   cd "$work/src"
   cargo tree --locked -e normal,dev,features --prefix none -p nrese-store > "$work/tree"
   grep -oE '^nrese-[a-z0-9-]+ feature "[^"]+"' "$work/tree" | sort -u > "$out/lab-features-$1.txt"
-  # A release without the type for a set of graphs keeps them in the access itself (perf_lab/support.rs).
+  # A release without the type for a set of graphs keeps them in the access itself (perf_lab/support.rs);
+  # scripts/lib/over-release.sh repeats this test.
   local flat=()
   grep -rqs 'pub struct GraphPatterns' crates/nrese-sparql/src \
     || { flat=(--cfg flat_graphs); echo "perf_lab built with ${flat[*]}" >> "$out/lab-features-$1.txt"; }

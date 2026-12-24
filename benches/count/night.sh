@@ -2,12 +2,13 @@
 # The night plan: the catalogue's cases on the last release and on one head (benches/count/README.md).
 #
 #   night.sh [HEAD] [--crates A,B]   submits the job for HEAD (default: this checkout's); only A's and B's rows
-#   night.sh report JOB [--since LAST] [--json]   its table, what counted more first, or the same as JSON; with
-#                                    what each row did since the job LAST: the line's last night, for a package too
+#   night.sh report JOB [--json] [--best TABLE.json ...]   its table, what counted more first, or the same as JSON,
+#                                    each row held against its best in the earlier tables given (their --json)
 #
 # FLEET_OWNER is your own thread. COUNT_HOST names the hosts, comma-separated, else the private overlay's
 # [fleet] list `night`; COUNT_BEFORE another commit than the release, or HEAD itself, to check the tool.
 set -uo pipefail
+from=$PWD
 cd "$(dirname "$0")/../.." || exit 2
 fleet_label=count
 # shellcheck source=../../scripts/lib/fleet-job.sh
@@ -15,12 +16,10 @@ fleet_label=count
 fleet_ready || exit 2
 
 if [ "${1:-}" = report ] && [ $# -ge 2 ]; then
-  job=$2 last=-; shift 2
-  if [ "${1:-}" = --since ] && [ $# -ge 2 ]; then last=$2; shift 2; fi
-  # What the fleet knows of a job; it exits 1 with its answer on stdout where the job failed, and the report says so.
-  known() { [ "$1" = - ] || timeout --kill-after=10 300 "$fleet_bin" results "$1" --json 2> /dev/null; }
-  now=$(known "$job") then=$(known "$last")
-  printf '[%s, %s]' "${now:-null}" "${then:-null}" | python benches/count/night.py report "$job" "$last" "$@"
+  job=$2 root=$PWD; shift 2
+  # The fleet exits 1 with its answer on stdout where the job failed, and the report says so. A TABLE is the caller's path.
+  timeout --kill-after=10 300 "$fleet_bin" results "$job" --json 2> /dev/null \
+    | (cd "$from" && python "$root/benches/count/night.py" report "$job" "$@")
   exit "${PIPESTATUS[1]}"
 fi
 head=HEAD crates=all
