@@ -617,9 +617,12 @@ pub(crate) fn inline_integer_datatypes(ids: &[u64]) -> Option<(bool, bool)> {
         let code = (raw & ((1 << CODE_BITS) - 1)).min(DERIVED_RANK.len() as u64);
         (tag << CODE_BITS) | (code * u64::from(tag == DERIVED))
     };
-    let Some(first) = ids.iter().find(|&&raw| raw != UNDEF) else {
+    // Mostly every id is an `xsd:integer`.
+    let integer = |raw: u64| raw >> PAYLOAD_BITS == TermKind::Integer as u64;
+    let Some(first) = ids.iter().find(|&&raw| raw != UNDEF && !integer(raw)) else {
         return Some((false, false));
     };
+    let first = ids.iter().find(|&&raw| raw != UNDEF).unwrap_or(first);
     let first = datatype(*first);
     let (mut several, mut keyless) = (false, false);
     for chunk in ids.chunks(64) {
@@ -712,6 +715,7 @@ fn within_kind(a: &Value, b: &Value) -> Ordering {
         (Value::GMonth(x), Value::GMonth(y)) => utc(*x, *y, GMonth::or_timezone),
         (Value::GMonthDay(x), Value::GMonthDay(y)) => utc(*x, *y, GMonthDay::or_timezone),
         (Value::GDay(x), Value::GDay(y)) => utc(*x, *y, GDay::or_timezone),
+        (Value::Integer(x), Value::Integer(y)) => x.cmp(y),
         _ if a.is_numeric() && b.is_numeric() => numeric_key(a).cmp(&numeric_key(b)),
         _ => match (a.duration(), b.duration()) {
             (Some(x), Some(y)) => duration_key(x).cmp(&duration_key(y)),
@@ -1008,8 +1012,14 @@ mod tests {
             typed("0", "integer"),
             typed("INF", "float"),
             typed("1e300", "double"),
+            // Integers of one double value.
             typed("9007199254740993", "integer"),
+            typed("9007199254740992", "integer"),
+            typed("-9007199254740993", "integer"),
+            typed("-9007199254740992", "integer"),
+            typed("9007199254740992.5", "decimal"),
             typed("9007199254740992", "double"),
+            typed("9223372036854775806", "integer"),
             typed("9223372036854775807", "integer"),
             typed("9223372036854775808", "integer"),
             typed("9223372036854775808", "unsignedLong"),
@@ -1031,6 +1041,7 @@ mod tests {
             typed("340282356779733661637539395458142568447", "integer"),
             typed("340282356779733661637539395458142568448", "integer"),
             typed("-340282356779733661637539395458142568448", "integer"),
+            typed("-9223372036854775807", "integer"),
             typed("-9223372036854775808", "integer"),
             typed("-9223372036854775809", "integer"),
             typed("-9223372036854775809", "negativeInteger"),
@@ -1102,6 +1113,42 @@ mod tests {
             shuffled.swap(round % n, (round * 13) % n);
             let mut sorted = shuffled.clone();
             sorted.sort_by(|a, b| order(*a, *b));
+        }
+    }
+
+    /// What [`inline_integer_datatypes`] tells of a column doesn't depend on where in it one
+    /// other id stands: whether it holds several datatypes, one that no datatype has, or an id
+    /// that is no inline integer. An unbound value is none of these.
+    #[test]
+    fn a_column_tells_its_datatypes_wherever_one_stands() {
+        use nrese_engine::{Engine, EngineConfig};
+        let snapshot = Engine::new(EngineConfig::default()).unwrap().snapshot();
+        let id = |lexical: &str, datatype: &str| {
+            let term = typed(lexical, datatype);
+            snapshot.lookup(term.as_ref()).unwrap().raw()
+        };
+        let (integer, byte) = (id("5", "integer"), id("5", "byte"));
+        let reserved = (byte & !15) | 12;
+        for (filled, other, expected) in [
+            (integer, integer, Some((false, false))),
+            (integer, UNDEF, Some((false, false))),
+            (integer, byte, Some((true, false))),
+            (integer, id("5", "unsignedShort"), Some((true, false))),
+            (integer, reserved, Some((true, true))),
+            (integer, id("true", "boolean"), None),
+            (byte, byte, Some((false, false))),
+            (byte, UNDEF, Some((false, false))),
+            (byte, integer, Some((true, false))),
+            (UNDEF, integer, Some((false, false))),
+            (UNDEF, byte, Some((false, false))),
+            (reserved, reserved, Some((false, true))),
+        ] {
+            for place in [0, 1, 63, 64, 65, 128, 129] {
+                let mut ids = [filled; 130];
+                ids[place] = other;
+                let told = inline_integer_datatypes(&ids);
+                assert_eq!(told, expected, "{filled:x} with {other:x} at {place}");
+            }
         }
     }
 
