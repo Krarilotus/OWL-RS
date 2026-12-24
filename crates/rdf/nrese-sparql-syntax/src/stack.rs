@@ -27,7 +27,7 @@ const FLOOR: usize = 2 << 20;
 /// Windows reserves stacks in steps of this size.
 const STEP: usize = 64 << 10;
 
-/// [`STACK_BASE`] and `levels` × [`STACK_PER_LEVEL`], in whole [`STEP`]s, at least std's
+/// [`STACK_BASE`] and `levels` × [`STACK_PER_LEVEL`], in whole `STEP`s, at least std's
 /// default of 2 MiB.
 pub const fn stack_for(levels: usize) -> usize {
     let bytes = (STACK_BASE + levels * STACK_PER_LEVEL).div_ceil(STEP) * STEP;
