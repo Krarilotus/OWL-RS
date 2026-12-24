@@ -212,7 +212,10 @@ impl Group {
                 && (!searches(text) && variables(text).contains(&v)
                     || text.contains(&format!("{v} :p ")))
         };
-        let named = |(_, text): &(Kind, String)| variables(text).contains(&v);
+        // A FILTER binds nothing. (What this allows an `EXISTS` goes once one is exact over a
+        // variable that is unbound outside.)
+        let named =
+            |(kind, text): &(Kind, String)| *kind != Kind::Filter && variables(text).contains(&v);
         match open || one(&self.never) {
             true => !one(&self.unbound) && parts.iter().any(stated),
             false => !one(&self.unbound) && parts.iter().any(named),
