@@ -115,6 +115,8 @@ fn map_error(policy: &PolicyConfig, error: MutationError, timeout_message: &str)
                 // pattern met): the server is busy, and the same write may succeed later. An
                 // unreadable memory stays its fault, told as the write's failure below.
                 crate::http::sparql::at_the_limit(stop)
+            } else if let Some(failed) = crate::http::sparql::endpoint_failed(&source) {
+                failed
             } else if !source.is_request_error() {
                 ApiError::internal(format!("{} failed: {source}", kind_name(kind)))
             } else if matches!(source, StoreError::SparqlSyntax(_)) {
