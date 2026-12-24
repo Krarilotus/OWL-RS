@@ -42,6 +42,8 @@ const RDF: &str = rdf::NAMESPACE;
 const XML: &str = "http://www.w3.org/XML/1998/namespace";
 const ITS: &str = "http://www.w3.org/2005/11/its";
 
+const MARK: &[u8] = "\u{FEFF}".as_bytes();
+
 const CUT: &str = "the document ends inside an element";
 
 /// The settings an RDF/XML parser takes from [`crate::RdfParser`].
@@ -288,7 +290,8 @@ impl<R: BufRead> RdfXmlParser<R> {
         }
     }
 
-    /// `true` before the first event, with the byte order mark looked for; at the end `false`.
+    /// `true` before the first event, past a byte order mark; at the end `false`. The mark is
+    /// taken here, piece by piece: `quick-xml` looks for one in the first piece only.
     #[cold]
     fn begin(&mut self) -> Step<bool> {
         if let Some(error) = self.pending.take() {
@@ -297,13 +300,27 @@ impl<R: BufRead> RdfXmlParser<R> {
         if self.mark.replace(0).is_some() {
             return Ok(false);
         }
-        let marked = loop {
-            match self.reader.get_mut().fill_buf() {
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                start => break start?.starts_with(b"\xEF\xBB\xBF"),
+        let mut taken = 0;
+        let second = loop {
+            let piece = match self.reader.get_mut().fill_buf() {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                piece => piece?,
+            };
+            let rest = MARK[taken..].iter().zip(piece);
+            let more = rest.take_while(|(mark, byte)| mark == byte).count();
+            if more == 0 {
+                break piece.starts_with(MARK);
             }
+            self.reader.get_mut().consume(more);
+            taken += more;
         };
-        self.mark = Some(if marked { 3 } else { 0 });
+        self.mark = Some(taken as u64);
+        // `quick-xml` would take a second one.
+        if second || taken % MARK.len() != 0 {
+            return Err(self
+                .error("text before the root element")
+                .ending(true, false));
+        }
         self.done = false;
         Ok(true)
     }
