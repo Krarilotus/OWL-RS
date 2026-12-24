@@ -437,7 +437,7 @@ impl PreparedQuery {
     /// query or any of its clones); later ones keep that decision.
     pub(crate) fn announce_on(&self, view: &nrese_engine::Snapshot) {
         let access = self.access.as_deref();
-        let read = |graph| access.is_none_or(|a| a.allows_id(view, graph));
+        let read = |graph| access.is_none_or(|a| a.patterns.allows_id(view, graph));
         let holds = || view.holds_triple_terms(self.read_model, read);
         self.holds_rdf12.get_or_init(holds);
     }
@@ -625,7 +625,7 @@ fn scoped_dataset(
     request: &SparqlQueryRequest,
     query: &mut Query,
 ) -> StoreResult<(QueryDatasetSpecification, nrese_sparql::GraphAccess)> {
-    use nrese_sparql::{GraphAccess, QueryEvaluationError::Argument};
+    use nrese_sparql::QueryEvaluationError::Argument;
     let bad = |reason: &str| StoreError::from(Argument(reason.into()));
     if request.read_model.unwrap_or_default() != ReadModel::Materialised {
         return Err(bad("inference-scope=dataset conflicts with infer=false"));
@@ -647,7 +647,7 @@ fn scoped_dataset(
     }) {
         return Err(bad("every FROM NAMED graph must also be a FROM graph"));
     }
-    let mut graphs: Vec<_> = defaults
+    let graphs: Vec<_> = defaults
         .iter()
         .filter_map(|graph| match graph {
             GraphName::NamedNode(iri) => Some(iri.as_str().to_owned()),
@@ -665,19 +665,9 @@ fn scoped_dataset(
             "a pseudo-graph or default graph name cannot scope inference",
         ));
     }
-    if let Some(access) = request.scope.access() {
-        graphs.retain(|iri| access.allows(iri));
-    }
-    graphs.sort_unstable();
-    graphs.dedup();
     dataset.include_scoped_inference();
-    let scope = GraphAccess {
-        graphs,
-        inferred: true,
-        inferred_by_support: true,
-        ..Default::default()
-    };
-    Ok((dataset, scope))
+    let premises = crate::scopes::of_dataset(graphs, &request.scope);
+    Ok((dataset, premises))
 }
 
 fn pseudo_graph_model(explicit: bool, implicit: bool) -> Option<ReadModel> {

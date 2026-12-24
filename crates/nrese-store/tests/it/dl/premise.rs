@@ -306,8 +306,9 @@ fn descriptions_only_the_rules_equate_are_never_told_sound() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// The same for the names of two classes, of two properties, and of a built-in annotation
-/// property and an undeclared one, which an enumeration no axiom uses lists: the reader calls
+/// The same for the names of two classes, of two properties, and of an undeclared name and a
+/// built-in annotation property, an ontology header's property, its `owl:versionIRI`,
+/// `rdf:type` or `owl:Thing`, which an enumeration no axiom uses lists: the reader calls
 /// neither an individual, the rules equate them. The data have a model without the pattern,
 /// and without the enumeration the answer is `false` and complete.
 #[test]
@@ -327,6 +328,18 @@ fn names_only_the_rules_equate_are_never_told_sound() {
             ":x :p :y",
         ),
         (":x rdfs:label \"v\" .", "rdfs:label :p", ":x :p \"v\""),
+        (":h a owl:Ontology ; :q \"v\" .", ":q :p", ":h :p \"v\""),
+        (
+            ":h a owl:Ontology ; owl:versionIRI :v .",
+            "owl:versionIRI :p",
+            ":h :p :v",
+        ),
+        (
+            ":A a owl:Class . :x a :A .",
+            "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type> :p",
+            ":x :p :A",
+        ),
+        (":A a owl:Class . :x a :A .", "owl:Thing :C", ":x a :C"),
     ] {
         exact(&committed(&format!("{data} {all}")).0, pattern, false);
         let listed = format!("{data} {all} [] a owl:Class ; owl:oneOf ( {names} ) .");
@@ -336,6 +349,54 @@ fn names_only_the_rules_equate_are_never_told_sound() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The same for what the schema says: of a datatype declared, built in, or used and never
+/// declared, and of a built-in annotation property no statement uses, whose typing the rules
+/// state themselves.
+#[test]
+fn schema_statements_only_the_rules_copy_are_never_told_sound() {
+    let all = ":f a owl:ObjectProperty , owl:InverseFunctionalProperty . owl:Thing \
+               rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :f ; owl:hasValue :o ] .";
+    let range = ":d a owl:DatatypeProperty ; rdfs:range";
+    let mut wrong = Vec::new();
+    for (data, names, pattern) in [
+        (":D a rdfs:Datatype .", ":D :E", ":E a rdfs:Datatype"),
+        ("", "xsd:integer :E", ":E a rdfs:Datatype"),
+        (
+            &*format!("{range} xsd:date ."),
+            "xsd:date :E",
+            ":d rdfs:range :E",
+        ),
+        (&*format!("{range} :D ."), ":D :E", ":d rdfs:range :E"),
+        ("", "rdfs:comment :p", ":p a owl:AnnotationProperty"),
+    ] {
+        let ask = format!("ASK {{ {pattern} }}");
+        let (answers, status) = query(&committed(&format!("{data} {all}")).0, &ask);
+        assert_eq!(answers, ["false"], "{names}");
+        assert!(status.shared.sound, "{names}: {:?}", status.reasons());
+        let listed = format!("{data} {all} [] a owl:Class ; owl:oneOf ( {names} ) .");
+        let (answers, status) = query(&committed(&listed).0, &ask);
+        if answers != ["true"] || status.shared.sound {
+            wrong.push(format!("{names}: {answers:?} {:?}", status.reasons()));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The same where the data equate the header's undeclared property themselves, in one commit
+/// or in a later one: a property of an annotation is a name, so its equality leaves the rules
+/// route.
+#[test]
+fn an_equated_property_of_the_header_is_never_told_sound() {
+    let (header, equality) = (":h a owl:Ontology ; :q \"v\" .", ":q owl:sameAs :p .");
+    let (one, route, _) = committed(&format!("{header} {equality}"));
+    assert_ne!(route, "rules");
+    true_never_sound(&one, ":h :p \"v\"");
+    let (two, _, _) = committed(header);
+    exact(&two, ":h :p \"v\"", false);
+    insert(&two, equality).expect("the commit is admitted");
+    true_never_sound(&two, ":h :p \"v\"");
 }
 
 /// The same for data ranges: the rules type `:d`'s value by the range of `:e` and clash

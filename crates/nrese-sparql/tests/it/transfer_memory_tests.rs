@@ -171,9 +171,12 @@ fn a_missing_right_is_told_before_the_memory() {
     let all_but = |names: &[&str]| {
         let seen = ["a", "b", "c", "d", "e", "none", "deep"].into_iter();
         Some(Arc::new(nrese_sparql::GraphAccess {
-            graphs: (seen.filter(|name| !names.contains(name)))
-                .map(|name| format!("{EX}{name}"))
-                .collect(),
+            patterns: nrese_sparql::GraphPatterns {
+                graphs: (seen.filter(|name| !names.contains(name)))
+                    .map(|name| format!("{EX}{name}"))
+                    .collect(),
+                ..nrese_sparql::GraphPatterns::default()
+            },
             ..nrese_sparql::GraphAccess::default()
         }))
     };

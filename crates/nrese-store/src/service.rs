@@ -2132,18 +2132,19 @@ impl StoreService {
         self.view_of(
             &self.engine.snapshot(),
             access,
-            &self.settings.envelope(None),
+            || self.settings.envelope(None),
             None,
         )
     }
 
     /// [`Self::read_snapshot`] for a request, its view's working memory charged to the
-    /// request's envelope `memory`; cancelling the request (its time running out) stops
-    /// the view's computation with the request's cancellation error.
+    /// request's envelope, which `memory` gives where a view is made; cancelling the request
+    /// (its time running out) stops the view's computation with the request's cancellation
+    /// error.
     pub(crate) fn read_snapshot_within(
         &self,
         access: Option<&std::sync::Arc<nrese_sparql::GraphAccess>>,
-        memory: &nrese_exec::Envelope,
+        memory: impl FnOnce() -> nrese_exec::Envelope,
         cancellation: &CancellationToken,
     ) -> StoreResult<nrese_engine::Snapshot> {
         let read = self.view_of(&self.engine.snapshot(), access, memory, Some(cancellation));
@@ -2161,7 +2162,7 @@ impl StoreService {
     ) -> StoreResult<nrese_engine::Snapshot> {
         self.read_snapshot_within(
             read.scope.access(),
-            &self.settings.envelope(None),
+            || self.settings.envelope(None),
             &read.cancel,
         )
     }
@@ -2177,39 +2178,39 @@ impl StoreService {
     }
 
     /// [`Self::read_snapshot_within`] of `snapshot`, a committed revision
-    /// ([`crate::support::Reading::committed`]). The unrestricted path (every graph, or no
+    /// ([`crate::scopes::Layer::committed`]). The unrestricted path (every graph, or no
     /// inferences, or every inference over every named graph) is the snapshot itself: no
     /// support state is read.
     fn view_of(
         &self,
         snapshot: &nrese_engine::Snapshot,
         access: Option<&std::sync::Arc<nrese_sparql::GraphAccess>>,
-        memory: &nrese_exec::Envelope,
+        memory: impl FnOnce() -> nrese_exec::Envelope,
         cancellation: Option<&CancellationToken>,
     ) -> StoreResult<nrese_engine::Snapshot> {
         #[cfg(feature = "fault-points")]
         self.record_explanation_work(ExplanationStage::ViewAdmission);
-        match self.reading(access, memory, cancellation) {
-            Some(reading) => Ok(reading.committed(snapshot)?),
+        let rights = crate::ReadScope::of(access.cloned());
+        let own = std::cell::OnceCell::new();
+        let means = || self.means(own.get_or_init(memory), cancellation);
+        match crate::scopes::resolve(means, &rights, None).layer {
+            Some(layer) => Ok(layer.committed(snapshot)?),
             None => Ok(snapshot.clone()),
         }
     }
 
-    /// What a read by a reader with `access` sees ([`crate::support::Reading::of`]).
-    fn reading(
-        &self,
-        access: Option<&std::sync::Arc<nrese_sparql::GraphAccess>>,
-        memory: &nrese_exec::Envelope,
-        cancellation: Option<&CancellationToken>,
-    ) -> Option<crate::support::Reading> {
-        crate::support::Reading::of(
-            &self.supports,
-            self.support_compilation(),
-            &crate::ReadScope::of(access.cloned()),
+    /// What this store makes a read's layer with ([`crate::scopes::resolve`]).
+    fn means<'a>(
+        &'a self,
+        memory: &'a nrese_exec::Envelope,
+        cancellation: Option<&'a CancellationToken>,
+    ) -> crate::scopes::Means<'a> {
+        crate::scopes::Means {
+            supports: &self.supports,
+            compilation: self.support_compilation(),
             memory,
             cancellation,
-        )
-        .1
+        }
     }
 
     fn query_view(
@@ -2223,13 +2224,11 @@ impl StoreService {
         if let Some(view) = hooks::QUERY_VIEW.with_borrow_mut(Option::take) {
             return Ok(view(base));
         }
-        let Some(scope) = &prepared.inference_scope else {
-            return self.view_of(base, prepared.access(), memory, Some(cancel));
+        let means = || self.means(memory, Some(cancel));
+        let Some(layer) = crate::scopes::of_dataset_query(means, prepared) else {
+            return self.view_of(base, prepared.access(), || memory.clone(), Some(cancel));
         };
-        let view = self
-            .reading(Some(scope), memory, Some(cancel))
-            .expect("the dataset's selector requests inferred statements")
-            .scoped(base, prepared.read_model(), prepared.access().is_some())?;
+        let view = layer.scoped(base, prepared.read_model())?;
         self.refuse_exact(prepared, base, || {
             let at = Revision::View {
                 base,
@@ -2717,7 +2716,7 @@ impl StoreService {
         at: Revision<'_>,
         cache: Option<&mut Vec<u8>>,
     ) -> Claim {
-        let route = match ql {
+        let route = || match ql {
             Some(ql) => Some(ql.completeness.clone()),
             None => self.status_without_dl_at(prepared, at),
         };
@@ -2725,7 +2724,7 @@ impl StoreService {
             at,
             Evidence::Query {
                 prepared,
-                route,
+                route: &route,
                 rewritten: ql.is_some(),
                 cache,
             },
@@ -2733,9 +2732,10 @@ impl StoreService {
     }
 
     /// The one composition of a read's status (T3), on the snapshot `at` it read, after the
-    /// status of its `route` (the closure's, the QL report's or the bounds'), each step only
-    /// taking away. A read of a version no one vouched for, or of an unpublished one passed
-    /// as committed, is `not-certified`: `None` only where the version carries no
+    /// status of its `route` (the closure's, the QL report's or the bounds'; asked for only
+    /// where the read's rests on it), each step only taking away. A read of a version no one
+    /// vouched for, or of an unpublished one passed as committed, is `not-certified`: `None`
+    /// only where the version carries no
     /// certificate, no reasoner was ever registered on the store (clearing the rules
     /// doesn't count) and the inferred stack is empty. Pending
     /// operations aren't reasoned over before the commit, and may delete what their
@@ -2746,7 +2746,7 @@ impl StoreService {
         &self,
         prepared: &PreparedQuery,
         at: Revision<'_>,
-        route: Option<nrese_sparql::Completeness>,
+        route: impl FnOnce() -> Option<nrese_sparql::Completeness>,
     ) -> Option<nrese_sparql::Completeness> {
         let snapshot = at.snapshot();
         if prepared.inference_scope.is_some() {
@@ -2763,7 +2763,7 @@ impl StoreService {
             let bare = Certificate::bare(snapshot, ever);
             return (!bare).then(nrese_sparql::Completeness::not_certified);
         };
-        let mut status = route?;
+        let mut status = route()?;
         let source = if certificate.dl { "dl" } else { "transaction" };
         if let Revision::Pending { deletes, .. } = at {
             // Under `owl2-dl` a pending read has no DL bounds whatever its dataset; it reads the
@@ -3197,7 +3197,7 @@ impl StoreService {
         };
         read.scope.told(
             crate::EntryPoint::GraphRead,
-            &self.read_memory(read),
+            || self.read_memory(read),
             whole(),
         )
     }
@@ -3217,7 +3217,7 @@ impl StoreService {
         };
         read.scope.told(
             crate::EntryPoint::GraphExists,
-            &self.read_memory(read),
+            || self.read_memory(read),
             whole(),
         )
     }
@@ -3225,7 +3225,7 @@ impl StoreService {
     /// Whether the read's scope reads `target`: a graph it doesn't read doesn't exist for it.
     fn readable(&self, read: &crate::ReadContext<'_>, target: &GraphTarget) -> StoreResult<bool> {
         Ok(match read.scope.access() {
-            Some(access) => access.allows_graph(&target.graph_name()?),
+            Some(access) => access.patterns.allows_graph(&target.graph_name()?),
             None => true,
         })
     }
@@ -3303,8 +3303,9 @@ impl StoreService {
         // A stop inside the check answers "don't keep" for this request alone: it ends
         // cancelled, as its other stops end it, and its session keeps nothing of it.
         cancellation.check()?;
-        let view = match self.reading(scope.access(), memory, Some(cancellation)) {
-            Some(reading) => reading.pending(&tx, &budget)?,
+        let means = || self.means(memory, Some(cancellation));
+        let view = match crate::scopes::resolve(means, scope, None).layer {
+            Some(layer) => layer.pending(&tx, &budget)?,
             // Operations that touch no input of the list scan (a list fact; under compact
             // equality, any) leave out the lists their base does (a reader's own view, above,
             // may drop equality's copies of list cells: it scans).
@@ -3396,7 +3397,8 @@ impl StoreService {
         // Announced on the committed view, as outside a transaction: what the transaction
         // asserts itself isn't (a refused view is told as the run's refusal is).
         let latest = self.engine.snapshot();
-        let committed = self.view_of(&latest, prepared.access(), &memory, Some(cancellation));
+        let own = || memory.clone();
+        let committed = self.view_of(&latest, prepared.access(), own, Some(cancellation));
         if let Err(error) = committed.map(|view| prepared.announce_on(&view)) {
             let run = Err(error);
             return for_its_reader(
@@ -3500,14 +3502,14 @@ impl StoreService {
                 continue;
             }
             if graph == TermId::DEFAULT_GRAPH {
-                if access.is_none_or(|access| access.default_graph) {
+                if access.is_none_or(|access| access.patterns.default_graph) {
                     sizes.insert(0, (None, count));
                 }
                 continue;
             }
             let name = match snapshot.decode(graph) {
                 Some(nrese_rdf::Term::NamedNode(node)) => {
-                    if access.is_some_and(|access| !access.allows(node.as_str())) {
+                    if access.is_some_and(|access| !access.patterns.allows(node.as_str())) {
                         continue;
                     }
                     nrese_rdf::NamedOrBlankNode::NamedNode(node)
@@ -3591,7 +3593,7 @@ impl StoreService {
                 read,
             ),
         };
-        context.scope.told(entry, &self.read_memory(context), whole)
+        (context.scope).told(entry, || self.read_memory(context), whole)
     }
 
     /// Writes an image backup of the latest snapshot into `dir` ([`crate::image_backup`]).
@@ -3711,7 +3713,7 @@ impl StoreService {
         let mut graphs = crate::statements::contexts(&self.engine.snapshot());
         if let Some(access) = scope.access() {
             graphs.retain(|graph| match graph {
-                nrese_rdf::Term::NamedNode(node) => access.allows(node.as_str()),
+                nrese_rdf::Term::NamedNode(node) => access.patterns.allows(node.as_str()),
                 _ => false,
             });
         }
@@ -3952,7 +3954,7 @@ impl StoreService {
     ) -> StoreResult<Option<Vec<crate::reasoning::InferenceStep>>> {
         let snapshot = self.explanation_snapshot();
         let envelope = self.explanation_envelope();
-        self.view_of(&snapshot, None, &envelope, None)?;
+        self.view_of(&snapshot, None, || envelope.clone(), None)?;
         let regime = nrese_sparql::Regime::of_ruleset(&program.name());
         let program = self.bound_program(&snapshot, self.program(program))?;
         let Some(fact) = Self::fact_of(&snapshot, statement) else {
@@ -4002,7 +4004,7 @@ impl StoreService {
     ) -> StoreResult<Option<StatementJustification>> {
         let snapshot = self.explanation_snapshot();
         let envelope = self.explanation_envelope();
-        self.view_of(&snapshot, None, &envelope, None)?;
+        self.view_of(&snapshot, None, || envelope.clone(), None)?;
         let regime = nrese_sparql::Regime::of_ruleset(&program.name());
         let program = self.bound_program(&snapshot, self.program(program))?;
         let Some(fact) = Self::fact_of(&snapshot, statement) else {
@@ -4736,7 +4738,7 @@ fn for_its_reader<T>(
     redact: impl FnOnce(&mut T),
 ) -> StoreResult<T> {
     let scope = crate::ReadScope::of(prepared.access().cloned());
-    let mut whole = scope.told(entry, memory, whole)?;
+    let mut whole = scope.told(entry, || memory.clone(), whole)?;
     if !scope.reads_everything() || prepared.inference_scope.is_some() {
         redact(&mut whole);
     }
@@ -5867,7 +5869,7 @@ mod context_tests {
         };
         use nrese_engine::{EncodedTriple, InferredMask};
         use nrese_reasoner::rulesets::Ruleset;
-        use nrese_sparql::{GraphAccess, QueryEvaluationError};
+        use nrese_sparql::{GraphAccess, GraphPatterns, QueryEvaluationError};
         use std::sync::Arc;
 
         let prefixes = "PREFIX : <http://example.org/> \
@@ -5965,39 +5967,45 @@ mod context_tests {
             (
                 "g1-no-inf",
                 Some(GraphAccess {
-                    graphs: vec!["urn:g1".to_owned()],
-                    prefixes: Vec::new(),
-                    default_graph: false,
+                    patterns: GraphPatterns {
+                        graphs: vec!["urn:g1".to_owned()],
+                        prefixes: Vec::new(),
+                        default_graph: false,
+                        excluded: Vec::new(),
+                        excluded_prefixes: Vec::new(),
+                    },
                     inferred: false,
                     inferred_by_support: false,
-                    excluded: Vec::new(),
-                    excluded_prefixes: Vec::new(),
                     service: false,
                 }),
             ),
             (
                 "g1-with-inf",
                 Some(GraphAccess {
-                    graphs: vec!["urn:g1".to_owned()],
-                    prefixes: Vec::new(),
-                    default_graph: true,
+                    patterns: GraphPatterns {
+                        graphs: vec!["urn:g1".to_owned()],
+                        prefixes: Vec::new(),
+                        default_graph: true,
+                        excluded: Vec::new(),
+                        excluded_prefixes: Vec::new(),
+                    },
                     inferred: true,
                     inferred_by_support: false,
-                    excluded: Vec::new(),
-                    excluded_prefixes: Vec::new(),
                     service: false,
                 }),
             ),
             (
                 "g1-by-support",
                 Some(GraphAccess {
-                    graphs: vec!["urn:g1".to_owned()],
-                    prefixes: Vec::new(),
-                    default_graph: false,
+                    patterns: GraphPatterns {
+                        graphs: vec!["urn:g1".to_owned()],
+                        prefixes: Vec::new(),
+                        default_graph: false,
+                        excluded: Vec::new(),
+                        excluded_prefixes: Vec::new(),
+                    },
                     inferred: true,
                     inferred_by_support: true,
-                    excluded: Vec::new(),
-                    excluded_prefixes: Vec::new(),
                     service: false,
                 }),
             ),
