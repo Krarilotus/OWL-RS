@@ -23,8 +23,10 @@ pub(crate) fn gathered(
     pattern: &GraphPattern,
     returned: Option<&[Variable]>,
 ) -> Option<GraphPattern> {
-    holds(pattern).2.then_some(())?;
-    let open = &opened(pattern);
+    let (_, outside, blanks) = holds(pattern);
+    (blanks > 1).then_some(())?;
+    let open = outside.then(|| opened(pattern));
+    let open = &open.unwrap_or_default();
     let labels: HashSet<Variable> = (shared_blanks(pattern, open).0.iter())
         .map(internal::blank_variable)
         .collect();
@@ -347,26 +349,34 @@ pub(super) fn plain(t: &TriplePattern) -> bool {
         if super::search::names_search(p.as_str()))
 }
 
-/// Whether `pattern` holds a search, a predicate a value could make one, and a blank node: all this
-/// module is for. Most queries hold none, and are spared its work.
-pub(super) fn holds(pattern: &GraphPattern) -> (bool, bool, bool) {
-    let (mut search, mut variable, mut blank) = (false, false, false);
+/// Whether `pattern` holds a search, whether a value from outside could make or unmake one
+/// ([`opened`]), and how many of its nodes hold a blank node: all this module is for. Most queries
+/// hold none, and are spared its work.
+pub(super) fn holds(pattern: &GraphPattern) -> (bool, bool, usize) {
+    let (mut search, mut variable, mut outside, mut blanks) = (false, false, false, 0);
     let named = |t: &TermPattern| !matches!(t, TermPattern::BlankNode(_) | TermPattern::Triple(_));
     pattern.find(&mut |n| {
         match n {
-            Node::Pattern(GraphPattern::Bgp { patterns }) => patterns.iter().for_each(|t| {
-                search |= !plain(t);
-                variable |= matches!(t.predicate, NamedNodePattern::Variable(_));
-                blank |= !named(&t.subject) || !named(&t.object);
-            }),
+            Node::Pattern(GraphPattern::Bgp { patterns }) => {
+                patterns.iter().for_each(|t| {
+                    search |= !plain(t);
+                    variable |= matches!(t.predicate, NamedNodePattern::Variable(_));
+                });
+                let blank = |t: &TriplePattern| !named(&t.subject) || !named(&t.object);
+                blanks += usize::from(patterns.iter().any(blank));
+            }
             Node::Pattern(GraphPattern::Path {
                 subject, object, ..
-            }) => blank |= !named(subject) || !named(object),
+            }) => blanks += usize::from(!named(subject) || !named(object)),
+            Node::Pattern(GraphPattern::Lateral { .. })
+            | Node::Expression(Expression::Exists(_)) => {
+                outside = true;
+            }
             _ => {}
         }
         false
     });
-    (search, variable, blank)
+    (search, outside && (search || variable), blanks)
 }
 
 /// The triples of `pattern` that may be a search's or not by what a `LATERAL` or an `EXISTS` puts in
@@ -537,7 +547,7 @@ fn shared_among(
     }
     let mut variables = HashSet::new();
     pattern.on_used_variable(&mut |v| {
-        variables.insert(v.clone());
+        variables.extend(internal::is_variable(v).then(|| v.clone()));
     });
     let lowered = (first.into_keys())
         .filter(|b| variables.contains(&internal::blank_variable(b)))
