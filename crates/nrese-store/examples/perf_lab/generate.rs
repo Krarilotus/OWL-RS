@@ -953,22 +953,19 @@ fn gate_shapes(p: &Params, out: &str) -> std::io::Result<()> {
 /// data has them, ten statements each: a label with a language, a text with an entity, datatypes
 /// by entity and in full, relative IRIs and a nested node.
 fn documents(p: &Params, nt: &mut Nt, out: &str) -> std::io::Result<Expect> {
-    use nrese_rdf::{GraphName, Literal, NamedNode, Quad};
+    use nrese_rdf_io::{RdfFormat, RdfParser, RdfSerializer};
     let (literals, nodes) = (p.get("literals", 20_000), p.get("nodes", 5_000));
     let file = File::create(format!("{out}.brf"))?;
-    let mut brf = nrese_rdf_io::RdfSerializer::from_format(nrese_rdf_io::RdfFormat::BinaryRdf)
-        .for_writer(BufWriter::new(file));
+    let mut brf = RdfSerializer::from_format(RdfFormat::BinaryRdf).for_writer(BufWriter::new(file));
     for i in 0..literals {
         let datatype = ["integer", "date", "token"][(i % 3) as usize];
-        nt.t(&ex(format!("s{i}")), &ex("p"), &typed(i, datatype))?;
-        let datatype = NamedNode::new_unchecked(format!("{XSD}{datatype}"));
-        let quad = Quad::new(
-            NamedNode::new_unchecked(format!("{EX}s{i}")),
-            NamedNode::new_unchecked(format!("{EX}p")),
-            Literal::new_typed_literal(i.to_string(), datatype),
-            GraphName::DefaultGraph,
-        );
-        brf.serialize_quad(&quad)?;
+        let (s, p, o) = (ex(format!("s{i}")), ex("p"), typed(i, datatype));
+        nt.t(&s, &p, &o)?;
+        // Read back, not built: a typed literal isn't built alike on every release this lab runs over.
+        let line = format!("{s} {p} {o} .\n");
+        for quad in RdfParser::from_format(RdfFormat::NTriples).for_slice(line.as_bytes()) {
+            brf.serialize_quad(&quad?)?;
+        }
     }
     brf.finish()?.flush()?;
     let mut rdf = BufWriter::new(File::create(format!("{out}.rdf"))?);
