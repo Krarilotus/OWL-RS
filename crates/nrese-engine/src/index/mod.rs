@@ -1446,7 +1446,7 @@ impl ColumnScan<'_> {
 
     /// [`Self::decode`] of the rows from `from` to the end of their block of the index alone:
     /// how many there are.
-    pub(crate) fn decode_block(&self, from: usize, out: &mut [keys::Piece]) -> usize {
+    pub(crate) fn decode_block(&self, from: usize, out: &mut [Vec<u64>]) -> usize {
         let start = self.start + from;
         let end = self.end.min((start / keys::BLOCK + 1) * keys::BLOCK);
         if let Some(keys) = self.keys {

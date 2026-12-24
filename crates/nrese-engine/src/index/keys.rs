@@ -338,7 +338,7 @@ const _: () = assert!(HEADER_BYTES == HEADER_BYTES_V5 + 4);
 /// What packed keys keep per block beside its data: its header and its first key.
 pub(crate) const BLOCK_META_BYTES: usize = HEADER_BYTES + size_of::<Key>();
 
-/// A column values are decoded into: a vector, the room a charged one lends, or a [`Piece`].
+/// A column values are decoded into: a vector, or the room a charged one lends.
 /// Whoever hands one over has made its room.
 pub(crate) trait Column {
     fn append(&mut self, values: impl ExactSizeIterator<Item = u64>);
@@ -353,37 +353,6 @@ impl Column for Vec<u64> {
 impl Column for nrese_exec::Room<'_, u64> {
     fn append(&mut self, values: impl ExactSizeIterator<Item = u64>) {
         self.extend(values);
-    }
-}
-
-/// Up to a block's values of one column, held where it is made: on the stack.
-pub(crate) struct Piece {
-    values: [u64; BLOCK],
-    len: usize,
-}
-
-impl Piece {
-    pub(crate) const EMPTY: Self = Self {
-        values: [0; BLOCK],
-        len: 0,
-    };
-
-    pub(crate) fn values(&self) -> &[u64] {
-        &self.values[..self.len]
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.len = 0;
-    }
-}
-
-impl Column for Piece {
-    fn append(&mut self, values: impl ExactSizeIterator<Item = u64>) {
-        let len = self.len + values.len();
-        for (slot, value) in self.values[self.len..len].iter_mut().zip(values) {
-            *slot = value;
-        }
-        self.len = len;
     }
 }
 

@@ -11,7 +11,7 @@ use super::equality::{
 use super::statistics::Statistics;
 use super::{ReadModel, Stack, Version, VersionData, Watch, WatchedRef};
 use crate::error::{EngineError, EngineResult};
-use crate::index::keys::{BLOCK, Column, Piece};
+use crate::index::keys::{BLOCK, Column};
 use crate::index::{IndexVersion, QuadScan};
 use crate::quad::{AccessPlan, EncodedQuad, GraphSelector, Permutation, QuadPattern};
 use crate::term::resolve::Vocabulary;
@@ -3144,38 +3144,40 @@ struct Side<'a> {
     scan: &'a crate::index::ColumnScan<'a>,
     /// Its rows decoded so far, those of `piece` included.
     decoded: usize,
-    piece: [Piece; 4],
+    /// A column a component.
+    piece: Vec<Vec<u64>>,
     /// The next row of `piece`.
     at: usize,
 }
 
 impl<'a> Side<'a> {
-    fn new(scan: &'a crate::index::ColumnScan<'a>) -> Self {
+    fn new(scan: &'a crate::index::ColumnScan<'a>, width: usize) -> Self {
+        let rows = scan.rows().min(BLOCK);
         Self {
             scan,
             decoded: 0,
-            piece: [Piece::EMPTY; 4],
+            piece: (0..width).map(|_| Vec::with_capacity(rows)).collect(),
             at: 0,
         }
     }
 
     /// Whether a row is left, the next ones decoded where the piece is used up.
     fn has_row(&mut self) -> bool {
-        if self.at == self.piece[0].values().len() {
-            self.piece.iter_mut().for_each(Piece::clear);
+        if self.at == self.piece[0].len() {
+            self.piece.iter_mut().for_each(Vec::clear);
             self.decoded += self.scan.decode_block(self.decoded, &mut self.piece);
             self.at = 0;
         }
-        self.at < self.piece[0].values().len()
+        self.at < self.piece[0].len()
     }
 }
 
 /// The rows of two stacks (`components` of quads), each sorted in `permutation`'s order,
 /// appended to `out` in that order: rows compared on the components by their place in the
-/// order. Merged as they are decoded, so that nothing but `out` holds them, and two blocks of
-/// the index on the stack. A block at a time: first which side each row comes from, then
-/// column by column its values. What is left of one side alone is decoded into `out`. `stop`
-/// is asked at least once in `POLL_UNITS` rows.
+/// order. Merged as they are decoded, so that nothing but `out` and a block of each holds
+/// them. A block at a time: first which side each row comes from, then column by column its
+/// values. What is left of one side alone is decoded into `out`. `stop` is asked at least once
+/// in `POLL_UNITS` rows.
 fn merge_columns(
     scans: [&crate::index::ColumnScan<'_>; 2],
     permutation: Permutation,
@@ -3189,19 +3191,18 @@ fn merge_columns(
     let Some((&first, rest)) = keys.split_first() else {
         return Ok(());
     };
-    debug_assert!(components.len() <= 4, "a component twice");
-    let [mut left, mut right] = scans.map(Side::new);
+    let [mut left, mut right] = scans.map(|scan| Side::new(scan, components.len()));
     let mut sides = [false; 2 * BLOCK];
     while left.has_row() && right.has_row() {
         if stop() {
             return Err(PartStop::Cancelled);
         }
-        let (left_first, right_first) = (left.piece[first].values(), right.piece[first].values());
+        let (left_first, right_first) = (&left.piece[first][..], &right.piece[first][..]);
         // Most rows differ in the first component of the order.
         let less = |a: usize, b: usize| match left_first[a].cmp(&right_first[b]) {
             std::cmp::Ordering::Equal => rest
                 .iter()
-                .map(|&k| left.piece[k].values()[a].cmp(&right.piece[k].values()[b]))
+                .map(|&k| left.piece[k][a].cmp(&right.piece[k][b]))
                 .find(|ordering| ordering.is_ne())
                 .is_some_and(std::cmp::Ordering::is_lt),
             ordering => ordering.is_lt(),
@@ -3217,7 +3218,7 @@ fn merge_columns(
         }
         let sides = &sides[..(i - left.at) + (j - right.at)];
         for ((column, values), others) in out.iter_mut().zip(&left.piece).zip(&right.piece) {
-            let (values, others) = (values.values(), others.values());
+            let (values, others) = (&values[..], &others[..]);
             let (mut a, mut b) = (left.at, right.at);
             column.append(sides.iter().map(|&from_left| {
                 let value = if from_left { values[a] } else { others[b] };
@@ -3232,7 +3233,7 @@ fn merge_columns(
     }
     for side in [&left, &right] {
         for (column, piece) in out.iter_mut().zip(&side.piece) {
-            column.append(piece.values()[side.at..].iter().copied());
+            column.append(piece[side.at..].iter().copied());
         }
         side.scan.decode(side.decoded, out, stop)?;
     }
