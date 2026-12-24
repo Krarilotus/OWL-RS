@@ -950,6 +950,88 @@ fn a_limit_over_several_patterns_leaves_nothing_charged() {
     );
 }
 
+/// Spec: a cross product below a GROUP BY is grouped in chunks, within memory that has no room for
+/// the product. Two runs of BINDs that each compare a pre-bound variable's value share no variable
+/// by that, whether they label a blank node or not: 300 groups of 300, by chunks of 1,000 rows.
+#[test]
+fn runs_that_compare_a_value_share_nothing_below_a_group_by() {
+    const NODES: usize = 300;
+    let loops = |i: usize| (format!("s{i}"), "p".to_owned(), format!("s{i}"));
+    let engine = default_store((0..NODES).map(loops));
+    engine.compact();
+    let snapshot = engine.snapshot();
+    for bind in ["IF(isBlank(BNODE('k')), 1, 0)", "1"] {
+        let side = |v: &str| format!("{{ ?{v} <urn:p> ?{v} BIND({bind} AS ?x) }}");
+        let text = format!(
+            "SELECT ?i (COUNT(DISTINCT *) AS ?n) WHERE {{ {} {} }} GROUP BY ?i",
+            side("i"),
+            side("j")
+        );
+        let query = SparqlParser::new().parse_query(&text).unwrap();
+        let one = (
+            Variable::new_unchecked("x"),
+            Term::from(nrese_rdf::Literal::from(1)),
+        );
+        let mut options = QueryOptions {
+            pre_bound: Some(Arc::new(HashMap::from([one]))),
+            cross_chunk_rows: Some(1_000),
+            ..QueryOptions::default()
+        };
+        options.resources.memory = Envelope::new(Some(own_bytes(&snapshot) + (1 << 20)), None);
+        let crate::QueryResults::Solutions(solutions) =
+            crate::evaluate_query(&snapshot, &query, &options).expect("room for the chunks")
+        else {
+            panic!("a SELECT")
+        };
+        let counts: Vec<String> = solutions
+            .map(|s| s.unwrap().get("n").unwrap().to_string())
+            .collect();
+        let all = Term::from(nrese_rdf::Literal::from(NODES as i64)).to_string();
+        assert_eq!(counts, vec![all; NODES], "{text}");
+    }
+}
+
+/// Spec (SEP-0006): LATERAL evaluates its right side for each solution of its left, so for none not
+/// at all. In an EXISTS inside a run that compares a value put in, a run of its own compares one that
+/// never fits, for the same variable or another: the product behind it, which the memory has no room
+/// for, is not made.
+#[test]
+fn a_run_inside_a_run_compares_its_own_value() {
+    const NODES: usize = 300;
+    let loops = |i: usize| (format!("s{i}"), "p".to_owned(), format!("s{i}"));
+    let engine = default_store((0..NODES).map(loops));
+    engine.compact();
+    let snapshot = engine.snapshot();
+    for inner in ["x", "z"] {
+        let text = format!(
+            "SELECT ?v ?ok WHERE {{ VALUES ?v {{ 0 1 }} BIND(?v AS ?x) BIND(BNODE('k') AS ?a) \
+             BIND(EXISTS {{ BIND(0 AS ?{inner}) BIND(BNODE('k') AS ?b) \
+             LATERAL {{ ?i <urn:p> ?i . ?j <urn:p> ?j }} }} AS ?ok) }}"
+        );
+        let query = SparqlParser::new().parse_query(&text).unwrap();
+        let one = |name: &str| {
+            let one = Term::from(nrese_rdf::Literal::from(1));
+            (Variable::new_unchecked(name), one)
+        };
+        let mut options = QueryOptions {
+            pre_bound: Some(Arc::new(HashMap::from([one("x"), one("z")]))),
+            ..QueryOptions::default()
+        };
+        options.resources.memory = Envelope::new(Some(own_bytes(&snapshot) + (1 << 20)), None);
+        let crate::QueryResults::Solutions(solutions) =
+            crate::evaluate_query(&snapshot, &query, &options).expect("no product is made")
+        else {
+            panic!("a SELECT")
+        };
+        let rows: Vec<[String; 2]> = solutions
+            .map(|s| s.unwrap())
+            .map(|s| ["v", "ok"].map(|name| s.get(name).unwrap().to_string()))
+            .collect();
+        let expected = [nrese_rdf::Literal::from(1), nrese_rdf::Literal::from(false)];
+        assert_eq!(rows, [expected.map(|value| value.to_string())], "{text}");
+    }
+}
+
 /// Spec (D16-579): the same LIMIT's morsels hold no more than they are charged at any moment
 /// ([`measure_within`]), so the query's budget never reads below the memory it holds. Its
 /// joins meet only three rows, under the limit, so every first-pattern row goes through a

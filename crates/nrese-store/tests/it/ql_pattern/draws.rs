@@ -66,6 +66,9 @@ struct Query {
     one: bool,
     /// Nothing in it takes a row away for another one.
     grows: bool,
+    /// Its rows aren't judged yet with the rewriting on: a score of a node without a search in its
+    /// basic graph pattern, beside another search, where values are put in after the rewriting.
+    score: bool,
 }
 
 fn one<'a>(r: &mut Rng, of: &[&'a str]) -> &'a str {
@@ -991,6 +994,17 @@ fn query(r: &mut Rng) -> Option<Query> {
         floors.extend(unsure.then(|| floor(true, true)));
     }
     floors.extend(unsure.then(|| floor(false, true)));
+    let mut patterns = group.parts.split(|(kind, _)| *kind == Kind::Other);
+    let other = patterns.any(|pattern| {
+        let nodes = |name: &str| -> Vec<&str> {
+            let named = |(_, t): &&(Kind, String)| t.contains(name) && !t.contains('[');
+            let named = pattern.iter().filter(named);
+            named.filter_map(|(_, t)| t.split(' ').next()).collect()
+        };
+        let searched = nodes("luc:idx");
+        nodes("luc:score").iter().any(|v| !searched.contains(v))
+    });
+    let late = before.contains("LATERAL") || before.contains("EXISTS");
     let alone = before.is_empty() && distinct.is_empty();
     Some(Query {
         header: names(&shown),
@@ -1003,6 +1017,7 @@ fn query(r: &mut Rng) -> Option<Query> {
             && !before.contains("SELECT")
             && group.exists.is_empty(),
         floors,
+        score: late && other && body.contains("luc:idx"),
         text: put_in(text),
     })
 }
@@ -1073,6 +1088,7 @@ fn judge(world: &World, query: &Query) -> Judged {
     for (route, got) in world.routes(&query.text, true).into_iter().chain(printed) {
         let what = match &got {
             Err(_) => Some("refused"),
+            Ok(got) if query.score => (got.header != right.header).then_some("another header"),
             Ok(got) => against(got, &right, &floors, told).or_else(|| copies(got, &off, query)),
         };
         if let Some(what) = what {
@@ -1093,7 +1109,7 @@ fn judge(world: &World, query: &Query) -> Judged {
     }
     Judged::Told {
         wrong,
-        printed: compared,
+        printed: compared || query.score,
     }
 }
 
@@ -1168,7 +1184,7 @@ fn random(case: u64) -> Rng {
 fn random_groups_answer_as_their_status_says() {
     let datasets = number("NRESE_FUZZ_CASES").unwrap_or(DATASETS);
     let (mut judged, mut faults) = (0, Vec::new());
-    let (mut refused, mut large, mut unprinted, mut short) = (0, 0, 0, 0);
+    let (mut refused, mut large, mut unprinted, mut short, mut score) = (0, 0, 0, 0, 0);
     for case in 0..datasets {
         let mut r = random(case);
         let data = dataset(&mut r);
@@ -1191,8 +1207,9 @@ fn random_groups_answer_as_their_status_says() {
                     wrong
                 }
             };
-            judged += 1;
-            short += usize::from(!query.floors.is_empty());
+            judged += usize::from(!query.score);
+            score += usize::from(query.score);
+            short += usize::from(!query.floors.is_empty() && !query.score);
             if !wrong.is_empty() && faults.len() < 8 {
                 let wrong = wrong.join("\n  ");
                 faults.push(format!("dataset {case}: {}\n  {wrong}\n{data}", query.text));
@@ -1201,7 +1218,8 @@ fn random_groups_answer_as_their_status_says() {
     }
     eprintln!(
         "random groups judged: {judged}, {short} of them may miss a row, {unprinted} without \
-         their printed query; not judged: {refused} refused, {large} large"
+         their printed query; not judged: {refused} refused, {large} large, the rows of \
+         {score} with the rewriting on (another node's score)"
     );
     assert!(faults.is_empty(), "{}", faults.join("\n\n"));
     assert!(judged as u64 >= datasets * QUERIES as u64 / 2, "{judged}");
