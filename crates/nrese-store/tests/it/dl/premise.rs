@@ -362,11 +362,7 @@ fn schema_statements_only_the_rules_copy_are_never_told_sound() {
     let mut wrong = Vec::new();
     for (data, names, pattern) in [
         (":D a rdfs:Datatype .", ":D :E", ":E a rdfs:Datatype"),
-        (
-            &*format!("{range} xsd:integer ."),
-            "xsd:integer :E",
-            ":d rdfs:range :E",
-        ),
+        ("", "xsd:integer :E", ":E a rdfs:Datatype"),
         (
             &*format!("{range} xsd:date ."),
             "xsd:date :E",
@@ -386,6 +382,21 @@ fn schema_statements_only_the_rules_copy_are_never_told_sound() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The same where the data equate the header's undeclared property themselves, in one commit
+/// or in a later one: a property of an annotation is a name, so its equality leaves the rules
+/// route.
+#[test]
+fn an_equated_property_of_the_header_is_never_told_sound() {
+    let (header, equality) = (":h a owl:Ontology ; :q \"v\" .", ":q owl:sameAs :p .");
+    let (one, route, _) = committed(&format!("{header} {equality}"));
+    assert_ne!(route, "rules");
+    true_never_sound(&one, ":h :p \"v\"");
+    let (two, _, _) = committed(header);
+    exact(&two, ":h :p \"v\"", false);
+    insert(&two, equality).expect("the commit is admitted");
+    true_never_sound(&two, ":h :p \"v\"");
 }
 
 /// The same for data ranges: the rules type `:d`'s value by the range of `:e` and clash

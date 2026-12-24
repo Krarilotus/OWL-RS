@@ -125,7 +125,7 @@ fn record_difference(store: &StoreService) -> Option<String> {
 }
 
 #[test]
-fn the_five_carry_traces_match_a_fresh_read() {
+fn the_carry_traces_match_a_fresh_read() {
     let cases = [
         (
             "directional",
@@ -143,6 +143,11 @@ fn the_five_carry_traces_match_a_fresh_read() {
             "DELETE DATA { :a sh:path :b . }",
         ),
         ("last class", ":a a :C .", "DELETE DATA { :a a :C . }"),
+        (
+            "first label",
+            ":a a :C .",
+            "INSERT DATA { :a <http://www.w3.org/2000/01/rdf-schema#label> \"a\" . }",
+        ),
         (
             "last object property",
             ":a :p :b .",
