@@ -838,3 +838,30 @@ fn the_rewriting_paths_end_in_a_status_at_their_budgets() {
         assert_eq!(rows(&realised, query, &options), ["?x=<ann>"]);
     }
 }
+
+/// Spec: OWL 2 Profiles §3 and ADR-0012, decision 1. Every individual is in `:A`
+/// (`owl:Thing rdfs:subClassOf :A`), so `?v a :A` holds of any individual a statement binds
+/// to `?v`. A query that types six bound variables by `:A` has the one row its statements
+/// give. Asked as a set (`SELECT DISTINCT`, rewritten to its branches alone, without the bag
+/// form's own `FILTER NOT EXISTS`), its branch puts its six conditions in one filter: a level
+/// or two, not a level per condition.
+#[test]
+fn a_branchs_conditions_are_one_filter_and_give_its_row() {
+    let e = engine("owl:Thing rdfs:subClassOf :A . :s :p :o .");
+    let n = 6;
+    let statements: String = (1..=n).map(|i| format!("?s :p ?v{i} . ")).collect();
+    let types: String = (1..=n).map(|i| format!("?v{i} a :A . ")).collect();
+    let query = format!("SELECT DISTINCT * WHERE {{ {statements}{types}}}");
+    let row: Vec<String> = std::iter::once("?s=<s>".to_owned())
+        .chain((1..=n).map(|i| format!("?v{i}=<o>")))
+        .collect();
+    assert_eq!(rows(&e, &query, &on()), [row.join(" ")]);
+    let parsed = parse(&query);
+    let (prepared, _) = nrese_sparql::prepare_ql_query(&e.snapshot(), &parsed, &on()).unwrap();
+    let text = prepared.to_string();
+    assert!(
+        matches!(prepared, std::borrow::Cow::Owned(_)),
+        "not rewritten: {text}"
+    );
+    assert_eq!(text.matches("FILTER").count(), 1, "{text}");
+}
